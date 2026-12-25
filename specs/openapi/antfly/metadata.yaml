@@ -7628,6 +7628,15 @@ components:
             means the primary write committed, but a terminal background materialization
             failure needs operator repair and will not be retried indefinitely. Inspect
             `failure` when present; retrying the document write is unnecessary.
+        revision_token:
+          type: string
+          description: |
+            Optional opaque commit revision for a distributed proposal with
+            asynchronous participant delivery. Pass this value as
+            consistency.minimum_revision_token with mode at_least on the same
+            table to wait for visibility. A committed_pending response is a
+            durable decision even when the token is absent. Do not resubmit
+            the write. The token retains no snapshot and grants no access.
         inserted:
           type: integer
           description: Number of documents successfully inserted
@@ -13544,7 +13553,7 @@ components:
           description: Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
         minimum_revision_token:
           type: string
-          description: Opaque revision_token returned by a query on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
+          description: Opaque revision_token returned by a query or batch on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
     SearchShardRead:
       type: object
       required: [group_id, consistency, freshness]

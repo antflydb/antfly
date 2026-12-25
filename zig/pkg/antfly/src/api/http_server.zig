@@ -19774,6 +19774,9 @@ pub const ApiHttpServer = struct {
                 }
             }
         }
+        // Keep read_index for legacy owners and fallback execution. Only a
+        // timeline-backed cohort can relax this default for ordinary queries.
+        query_req.req.prefer_published_statement = query_req.req.read_mode == null;
         const result = (queryWithTransientReadRetryAndDelivery(
             alloc,
             self.sharedApiIo(),
@@ -26419,6 +26422,9 @@ pub const ApiHttpServer = struct {
             const selected = try system_catalog.nextRelationOid(oid_reader, next_relation_oid);
             source.destination_relation_oid = selected;
             next_relation_oid = selected + 1;
+        }
+        if (comptime @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh) {
+            for (sources) |*source| source.fresh_timeline = self.cfg.deployment_mode != .standalone;
         }
         const selection = try driver.buildPlan(a, id, digest, sources, snapshot.tables, snapshot.ranges, req.restore_mode orelse "fail_if_exists");
         var plan = selection.plan orelse {

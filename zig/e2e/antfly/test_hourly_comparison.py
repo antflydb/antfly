@@ -708,7 +708,7 @@ def test_control_rejects_torn_bins_and_wrong_mode():
 def test_hourly_comparison(stateful_api):
     api = stateful_api
     arm = os.environ["ANTFLY_COMPARISON_ARM"]
-    assert arm in ("upstream", "v03", "off", "migrate")
+    assert arm in ("upstream", "v03", "off", "migrate", "fresh")
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
@@ -721,7 +721,7 @@ def test_hourly_comparison(stateful_api):
     }[os.environ["ANTFLY_COMPARISON_SIZE"]]
     hours, prefixes = hourly_fields()
     expected = Counter({h: rows // 24 for h in hours})
-    active = arm == "migrate"
+    active = arm in ("migrate", "fresh")
     api.s.headers["Connection"] = "keep-alive"
     require_disk_headroom(api._server.root)
     enroll_local_owner(api)
@@ -747,6 +747,7 @@ def test_hourly_comparison(stateful_api):
     )
     url = api.url + table + "/query"
     startup_failure = None
+    pending_reads = Counter()
     deadline = time.monotonic() + 90
     while True:
         response = api.s.post(
@@ -759,11 +760,29 @@ def test_hourly_comparison(stateful_api):
             startup_failure = "empty_query_404"
             print(startup_failure, flush=True)
             break
+        if response.status_code not in (200, 503):
+            pytest.fail(
+                f"activation HTTP {response.status_code}: {response.text[:512]}"
+            )
         state = activated_read(response, shards)
         if state == ("active" if active else "legacy"):
             break
-        assert active and state == "legacy" and time.monotonic() < deadline, state
+        # Fresh tables must never answer on the legacy path, even once.
+        # Record unavailable responses separately during initial placement.
+        # Once active, every error counts against the measurement.
+        if arm == "fresh":
+            pending_reads[state] += 1
+            assert state in ("query_503", "http_503") and time.monotonic() < deadline, (
+                state,
+                pending_reads,
+                response.text[:512],
+            )
+        else:
+            assert active and state == "legacy" and time.monotonic() < deadline, state
         time.sleep(0.25)
+
+    activation_ms = round((time.monotonic() - started) * 1000)
+    print(f"activation after {activation_ms} ms, pending {pending_reads}", flush=True)
 
     def write(ids, shift, on_ack=None):
         confirm_batch(
@@ -1025,6 +1044,8 @@ def test_hourly_comparison(stateful_api):
         requested=rounds,
         startup_failure=startup_failure,
         visibility_ms=ready_ms,
+        activation_ms=activation_ms,
+        pending_reads=dict(pending_reads),
         catalog_misses=missing,
         stopped=stopped,
         admission=admission_evidence(api._server.data_log_path),
@@ -1099,3 +1120,65 @@ def test_hourly_comparison(stateful_api):
     assert not compiler_overlap, (
         f"Zig overlap invalidates timing comparison {compiler_overlap}"
     )
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_COMPARISON_ARM") != "fresh", reason="fresh distributed fixture"
+)
+@pytest.mark.parametrize("crash", [False, True], ids=["live", "restart"])
+def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
+    """One proposal, one minimum read. Never retry an acknowledged mutation."""
+    marker = tmp_path / "hold-decision-delivery"
+    if crash:
+        if os.getenv("ANTFLY_HOURLY_RETIREMENT") != "1":
+            pytest.skip("requires statement terminal tracing")
+        monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    api = request.getfixturevalue("stateful_api")
+    assert not os.getenv("ANTFLY_STATEFUL_URL")
+    assert os.environ["ANTFLY_E2E_STATEFUL_RAFT"] == "1"
+    assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
+    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert name == "hourly_activation"
+    require_disk_headroom(api._server.root)
+    enroll_local_owner(api)
+    hours, prefixes = hourly_fields()
+    config, _ = hourly_config(4, "distributed")
+    table = f"/tables/{name}"
+    finish_create_table(api, name, api._request("POST", table, config))
+    url = api.url + table + "/query"
+    deadline = time.monotonic() + 90
+    query = hourly_query(hours, "h", 0, False, False)
+    while True:
+        response = api.s.post(url, json=query, timeout=10)
+        if response.status_code != 404:
+            state = activated_read(response, 4)
+            if state == "active":
+                break
+            assert state in ("query_503", "http_503"), state
+        assert time.monotonic() < deadline, response.text[:512]
+        time.sleep(0.25)
+
+    if crash:
+        marker.touch()
+        offset = api._server.data_log_path.stat().st_size
+    docs = hourly_documents(hours, prefixes, range(96), 0)
+    result = api.batch_write(name, inserts=docs, sync_level="propose")
+    assert result["status"] == "committed_pending", result
+    token = result["revision_token"]
+    assert token.startswith("rev3_")
+    if crash:
+        # A queued closure cannot be the recovery authority. Kill the
+        # process after the acknowledgement but before a follower seals.
+        api._server.pause(crash=True)
+        with api._server.data_log_path.open("rb") as trace:
+            trace.seek(offset)
+            evidence = trace.read()
+        assert evidence.count(b" event=commit") == 1
+        assert b" event=seal" not in evidence and b" event=retire" not in evidence
+        marker.unlink()
+        api.s.close()
+        api.resume_server()
+    query["consistency"] = {"mode": "at_least", "minimum_revision_token": token}
+    response = api.s.post(url, json=query, timeout=30)
+    expected = Counter({hour: 4 for hour in hours})
+    assert check_read(response, expected, True, False) == "ok", response.text[:512]

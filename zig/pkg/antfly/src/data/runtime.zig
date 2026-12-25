@@ -6258,9 +6258,6 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         // on the next control turn. This says nothing about mutation admission.
         error.DeadlineExceeded,
         error.Timeout,
-        // The store-report worker hands expired catalog read and publication
-        // budgets back to the control loop. Retry from its durable cursor.
-        error.DeadlineExceeded,
         error.BrokenPipe,
         error.EndOfStream,
         error.UnexpectedHttpStatus,
@@ -7834,6 +7831,7 @@ pub const DataServer = struct {
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
         self.write_source.sealed_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
+        self.write_source.decision_handoff = .{ .ptr = self, .submit = submitCommittedDecision };
         owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor, .prove_read_fn = proveRestoreRead });
@@ -8798,6 +8796,31 @@ pub const DataServer = struct {
     // A hint is advisory. Avoid taking a legacy work claim from a drained
     // voter. Each job proves its exact mounted prefix or Raft leadership
     // independently and must still pass ordered mutation admission.
+    fn submitCommittedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64) !u128 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        if (!owner.hasDurableTimelineRecovery()) return error.ReadUnavailable;
+        const group = fence.route.group_id;
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        const decision = try readStatementParticipant(ptr, alloc, group, table, id, fence, deadline);
+        const instant = try committedDecisionInstant(decision, group, version, groups);
+        const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, until);
+        defer desc.deinit(alloc);
+        const binding = try owner.statementVerifier(group, table, desc, deadline).statementBinding();
+        const incarnation = binding.domain() orelse return error.InvalidTimelineOwner;
+        if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        try self.scheduleTimelineRecovery(table, id, timeline.lineage, incarnation, decision, 0);
+        return instant;
+    }
+
+    fn committedDecisionInstant(decision: @import("kernel_owner_abi").StatementParticipantResult, group: u64, version: u64, groups: []const u64) !u128 {
+        try decision.validate(group);
+        if (decision.phase != .committed or decision.ordinal != 0 or decision.timestamp != version or
+            !std.mem.eql(u64, decision.groups[0..decision.count], groups)) return error.InvalidTimelineDecision;
+        return std.mem.readInt(u128, &decision.logical, .big);
+    }
+
     fn acceptsTimelineHint(self: *DataServer, group: u64) !bool {
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
@@ -8822,11 +8845,18 @@ pub const DataServer = struct {
 
     fn enqueueTimelineRecovery(ptr: *anyopaque, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult, retry_cut: u64) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        self.scheduleTimelineRecovery(table, id, lineage, incarnation, decision, retry_cut) catch |err| switch (err) {
+            error.NotLeader => return, // best-effort sweep on every replica
+            else => return err,
+        };
+    }
+
+    fn scheduleTimelineRecovery(self: *DataServer, table: []const u8, id: [16]u8, lineage: [16]u8, incarnation: [16]u8, decision: @import("kernel_owner_abi").StatementParticipantResult, retry_cut: u64) !void {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         const runtime = self.backend_runtime orelse return error.ResourceBudgetExceeded;
         if (runtime.durable_jobs.executesInline()) return error.ResourceBudgetExceeded;
         try decision.validate(decision.groups[0]);
-        if (!try self.acceptsTimelineHint(decision.groups[0])) return;
+        if (!try self.acceptsTimelineHint(decision.groups[0])) return error.NotLeader;
         const pending = decision.phase == .begun or decision.phase == .prepared;
         if (pending and (decision.created_at == 0 or retry_cut != 0)) return error.InvalidTimelineDecision;
         if (table.len == 0 or table.len > 1024 or decision.ordinal != 0 or (!pending and decision.phase != .committed and decision.phase != .aborted))
@@ -17141,7 +17171,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .published_prefix = publishedReadPrefix, .ranked_progress = rankedReadProgress, .capture_frozen = captureFrozenReadProof, .retained_placement = retainedStatementPlacement, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -18632,6 +18662,37 @@ pub const DataServer = struct {
         defer apply.statement_permit = null;
         try host.proposeWithReceipt(group, bytes, accepted_index);
         if (accepted_index.* != proof.applied_index + 1) return error.InvalidTimelinePosition;
+    }
+
+    fn publishedReadPrefix(ptr: *anyopaque, group: u64, expected: ?antfly.raft.ReadSafetyBarrier.FrozenProof) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| {
+                const barrier = mounted.readSafetyBarrier();
+                const observe = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
+                return observe(barrier.ptr, group, expected);
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        if (!self.data_raft_mutex.tryLock()) return if (expected != null) error.PublishedPrefixBusy else error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return error.NotLeader;
+        const apply = self.data_raft_apply orelse return error.NotLeader;
+        const host = raft.host.http_host.host;
+        if (!host.isLocalLeader(group)) return error.NotLeader;
+        const status = host.raftStatus(group) orelse return error.UnknownGroup;
+        try self.seedCompletedDataReadIndexLocked(group);
+        const completed = apply.read_barriers.appliedIndex(group);
+        if (completed == 0 or completed > status.hard.commit_index) return error.ReadUnavailable;
+        const proof = antfly.raft.ReadSafetyBarrier.FrozenProof{
+            .incarnation = apply.read_barriers.incarnation,
+            .term = status.hard.current_term,
+            .applied_index = completed,
+            .local_mount = host.runtime_host.group_incarnations.get(group) orelse return error.NotLeader,
+        };
+        if (expected) |prior| try prior.validateRetained(proof);
+        return proof;
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -27561,6 +27622,7 @@ pub const DataServer = struct {
                     .begin, .prepare, .resolve, .acknowledge, .acknowledge_many, .cleanup => {
                         const remaining = deadline_ns -| self.dataRaftMonotonicNs();
                         const fence = self.statementGroupFence(alloc, table_name, group_id, platform_time.monotonicNs() +| remaining) catch |err| return antfly.public_api.table_catalog.catalogAdmissionFailure(req.transaction.? == .begin, err);
+                        try fence.requireStatementReady();
                         if (fence.statement_timeline != null) route.write_route_fence = fence;
                         try ensureDataRaftBatchRouteActive(route);
                     },
@@ -27580,6 +27642,7 @@ pub const DataServer = struct {
                 const until = platform_time.monotonicNs() +| remaining;
                 const fence = route.write_route_fence orelse try self.statementGroupFence(alloc, table_name, group_id, until);
                 try ensureDataRaftBatchRouteActive(route);
+                try fence.requireStatementReady();
                 if (fence.statement_timeline == null) break :backup route.write_route_fence;
                 try IntegrityTopology.validateBackupControlBatch(req);
                 if (control.fence.owner_group_id != group_id or !control.fence.namespace.eql(.{
@@ -44224,6 +44287,7 @@ const RemoteMetadataSource = struct {
     } = null,
     diagnostic_refresh_mutex: std.atomic.Mutex = .unlocked,
     diagnostic_snapshot: ?antfly.metadata_api.AdminSnapshot = null,
+    diagnostic_owner: ?*ControlSnapshotOwner = null,
     diagnostic_snapshot_at_ms: u64 = 0,
     diagnostic_snapshot_generation: u64 = 0,
     cached_snapshot_owner: ?*ControlSnapshotOwner = null,
@@ -44393,7 +44457,7 @@ const RemoteMetadataSource = struct {
         if (self.join_planning_generation) |planning| planning.release();
         if (self.control_read_generation) |routing| routing.release();
         if (self.forwarding_hint_generation) |routing| routing.release();
-        if (self.diagnostic_snapshot) |*snapshot| freeAdminSnapshotOwned(self.alloc, snapshot);
+        releaseSnapshot(self.alloc, self.diagnostic_owner, self.diagnostic_snapshot);
         releaseSnapshot(self.alloc, self.cached_snapshot_owner, self.cached_snapshot);
         releaseSnapshot(self.alloc, self.cached_peer_snapshot_owner, self.cached_peer_snapshot);
         if (self.cached_routing_snapshot) |snapshot| snapshot.release(self.alloc);
@@ -45276,6 +45340,7 @@ const RemoteMetadataSource = struct {
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = remoteLinearizableTableRoutingSnapshot,
                 .owner_readiness = remoteOwnerReadiness,
+                .validate_identity_snapshot = remoteValidateIdentitySnapshot,
                 .decision_admission = remoteDecisionAdmission,
                 .privacy_policy_binding = remotePrivacyPolicyBinding,
                 .free_routing_snapshot = remoteFreeRoutingSnapshot,
@@ -46316,13 +46381,27 @@ const RemoteMetadataSource = struct {
     }
 
     fn cachedDiagnosticSnapshot(self: *RemoteMetadataSource) !?antfly.metadata_api.AdminSnapshot {
-        const now_ms = self.awakeMs();
-        lockAtomic(&self.cache_mutex);
+        const owner = try self.cachedDiagnosticOwner(null) orelse return null;
+        defer owner.release();
+        return try cloneAdminSnapshotOwned(self.alloc, owner.snapshot);
+    }
+
+    fn cachedDiagnosticOwner(self: *RemoteMetadataSource, budget: ?antfly.metadata_http_client.RequestBudget) !?*ControlSnapshotOwner {
+        try self.lockWithBudget(&self.cache_mutex, budget);
         defer self.cache_mutex.unlock();
+        const now_ms = self.awakeMs();
         if (self.diagnostic_snapshot_generation == self.snapshot_fence_generation and
             now_ms -| self.diagnostic_snapshot_at_ms <= metadata_snapshot_cache_ttl_ms)
         {
-            if (self.diagnostic_snapshot) |snapshot| return try cloneAdminSnapshotOwned(self.alloc, snapshot);
+            if (self.diagnostic_snapshot) |snapshot| {
+                if (self.diagnostic_owner == null) {
+                    const owner = try self.alloc.create(ControlSnapshotOwner);
+                    owner.* = .{ .alloc = self.alloc, .snapshot = snapshot };
+                    self.diagnostic_owner = owner;
+                }
+                self.diagnostic_owner.?.retain();
+                return self.diagnostic_owner;
+            }
         }
         return null;
     }
@@ -46359,18 +46438,47 @@ const RemoteMetadataSource = struct {
 
     fn remoteAdminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        if (try self.cachedDiagnosticSnapshot()) |snapshot| return snapshot;
-        const budget: antfly.metadata_http_client.RequestBudget = .{
+        const owner = try self.acquireDiagnosticOwner(.{
             .deadline_ns = self.awakeNs() +| remote_metadata_snapshot_timeout_ns,
             .io = self.io,
-        };
+        });
+        defer owner.release();
+        return cloneAdminSnapshotOwned(self.alloc, owner.snapshot);
+    }
+
+    fn remoteValidateIdentitySnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, require_status: bool, budget: antfly.public_api.table_catalog.RoutingBudget) !void {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
+        const cap = self.awakeNs() +| remote_metadata_snapshot_timeout_ns;
+        const owner = try self.acquireDiagnosticOwner(.{
+            .deadline_ns = @min(budget.deadline_ns orelse cap, cap),
+            .io = self.io,
+            .cancellation = &cancellation,
+        });
+        defer owner.release();
+        try antfly.public_api.table_catalog.validateIdentitySnapshot(alloc, owner.snapshot, table, require_status);
+        try budget.checkpoint();
+    }
+
+    fn acquireDiagnosticOwner(self: *RemoteMetadataSource, budget: antfly.metadata_http_client.RequestBudget) !*ControlSnapshotOwner {
+        if (try self.cachedDiagnosticOwner(budget)) |owner| return owner;
         // Concurrent writes can all enter integrity preparation on a cold or
         // expired cache. Let one requester refresh the snapshot while others
         // wait for the same cached view within their own read budgets.
         try self.lockWithBudget(&self.diagnostic_refresh_mutex, budget);
         defer self.diagnostic_refresh_mutex.unlock();
-        if (try self.cachedDiagnosticSnapshot()) |snapshot| return snapshot;
-        lockAtomic(&self.cache_mutex);
+        // Another metadata observer may replace the cache head during
+        // fetch without changing any table routes. Only repeat the
+        // read-only fetch, never the enclosing mutation or transaction.
+        while (true) {
+            try ensureBudgetActive(budget);
+            if (try self.cachedDiagnosticOwner(budget)) |owner| return owner;
+            if (try self.refreshDiagnosticOwner(budget)) |owner| return owner;
+        }
+    }
+
+    fn refreshDiagnosticOwner(self: *RemoteMetadataSource, budget: antfly.metadata_http_client.RequestBudget) !?*ControlSnapshotOwner {
+        try self.lockWithBudget(&self.cache_mutex, budget);
         const generation = self.snapshot_fence_generation;
         self.cache_mutex.unlock();
         const Fetch = struct {
@@ -46393,17 +46501,32 @@ const RemoteMetadataSource = struct {
             break snapshot;
         };
         errdefer freeAdminSnapshotOwned(self.alloc, &result);
-        const now_ms = self.awakeMs();
-        lockAtomic(&self.cache_mutex);
-        defer self.cache_mutex.unlock();
-        if (generation == self.snapshot_fence_generation) {
-            const copy = try cloneAdminSnapshotOwned(self.alloc, result);
-            if (self.diagnostic_snapshot) |*old| freeAdminSnapshotOwned(self.alloc, old);
-            self.diagnostic_snapshot = copy;
-            self.diagnostic_snapshot_at_ms = now_ms;
-            self.diagnostic_snapshot_generation = generation;
+        // Publish by reference. The cache and each caller own one reference.
+        // Never clone, validate or free a snapshot under the cache mutex.
+        const owner = try self.alloc.create(ControlSnapshotOwner);
+        errdefer self.alloc.destroy(owner);
+        owner.* = .{ .alloc = self.alloc, .snapshot = result };
+        if (try self.publishDiagnosticOwner(owner, generation, budget)) return owner;
+        owner.release();
+        return null;
+    }
+
+    fn publishDiagnosticOwner(self: *RemoteMetadataSource, owner: *ControlSnapshotOwner, generation: u64, budget: antfly.metadata_http_client.RequestBudget) !bool {
+        try self.lockWithBudget(&self.cache_mutex, budget);
+        if (generation != self.snapshot_fence_generation) {
+            self.cache_mutex.unlock();
+            return false;
         }
-        return result;
+        const old_owner = self.diagnostic_owner;
+        const previous = self.diagnostic_snapshot;
+        owner.retain();
+        self.diagnostic_owner = owner;
+        self.diagnostic_snapshot = owner.snapshot;
+        self.diagnostic_snapshot_at_ms = self.awakeMs();
+        self.diagnostic_snapshot_generation = generation;
+        self.cache_mutex.unlock();
+        releaseSnapshot(self.alloc, old_owner, previous);
+        return true;
     }
 
     fn remoteCatalogIdentity(ptr: *anyopaque) !antfly.metadata_api.CatalogIdentity {
@@ -66932,6 +67055,25 @@ fn consumerTests() type {
             }
         }
 
+        test "statement protocol preflight only hands off the exact durable coordinator decision" {
+            var observed: @import("kernel_owner_abi").StatementParticipantResult = .{
+                .phase = .committed,
+                .timestamp = 19,
+                .count = 3,
+            };
+            observed.groups[0..3].* = .{ 8, 16, 5 };
+            std.mem.writeInt(u128, &observed.logical, 123, .big);
+            const roster = &[_]u64{ 8, 16, 5 };
+            try std.testing.expectEqual(@as(u128, 123), try DataServer.committedDecisionInstant(observed, 8, 19, roster));
+            try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(observed, 8, 20, roster));
+            try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(observed, 8, 19, &.{ 8, 5, 16 }));
+            observed.phase = .prepared;
+            try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(observed, 8, 19, roster));
+            observed.phase = .committed;
+            observed.ordinal = 1;
+            try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(observed, 16, 19, roster));
+        }
+
         test "statement protocol preflight rejects expiry authority after a same-term remount" {
             const work = try RaftLocalWork.fromProof(.{ .term = 5, .local_mount = 8 });
             try work.requireCurrent(.{ .term = 5, .replica_epoch = 8 });
@@ -70477,6 +70619,21 @@ fn consumerTests() type {
             const publication_ns = platform_time.monotonicNs() - publication_started;
             source.diagnostic_snapshot = try cloneAdminSnapshotOwned(alloc, snapshot);
             source.diagnostic_snapshot_generation = source.snapshot_fence_generation;
+            source.diagnostic_snapshot_at_ms = source.awakeMs();
+            {
+                const lease = (try source.cachedDiagnosticOwner(null)).?;
+                defer lease.release();
+                const again = (try source.cachedDiagnosticOwner(null)).?;
+                defer again.release();
+                try std.testing.expect(lease == again);
+                const before = source.snapshot_fence_generation;
+                source.snapshot_fence_generation +%= 1;
+                const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = source.awakeNs() +| std.time.ns_per_s, .io = source.io };
+                try std.testing.expect(!try source.publishDiagnosticOwner(lease, before, budget));
+                try std.testing.expect(try source.cachedDiagnosticOwner(null) == null);
+                try std.testing.expectEqual(count, lease.snapshot.tables.len);
+                source.snapshot_fence_generation -%= 1;
+            }
             var copied_ns: [7]u64 = @splat(0);
             var retained_ns: [7]u64 = @splat(0);
             for (0..if (benchmark) @as(usize, 8) else 1) |sample| {

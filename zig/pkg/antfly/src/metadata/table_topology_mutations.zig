@@ -139,6 +139,9 @@ pub fn create(
     try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, expanded_indexes_json);
 
     var table = tables_api.deriveTableRecord(table_name, normalized_req);
+    if (comptime @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh) {
+        table.requires_statement_timeline = table.eligibleForFreshTimeline();
+    }
     table.schema_reader_requirements = try @import("antfly_local_sources").schema_mod.creationReaderRequirementsForDefinitions(
         alloc,
         table.schema_json,
@@ -210,10 +213,19 @@ pub fn restore(
     svc: anytype,
     alloc: std.mem.Allocator,
     request: operation.RequestContext,
-    table: metadata_table_manager.TableRecord,
+    source_table: metadata_table_manager.TableRecord,
     ranges: []const metadata_table_manager.RangeRecord,
 ) !void {
     try request.ensureActive();
+    // Restore creates a new physical history. An old timeline or a
+    // missing marker from the backup must never authorize the new owners.
+    var table = source_table;
+    if (comptime @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh) {
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+            std.log.info("statement destination direct eligible={} read_schema={} backup={} location={}", .{ table.eligibleForFreshTimeline(), table.read_schema_json.len, table.restore_backup_id.len, table.restore_location.len });
+        table.statement_timeline = null;
+        table.requires_statement_timeline = table.eligibleForFreshTimeline();
+    }
     if (table.table_id == 0 or table.name.len == 0 or
         ranges.len == 0 or ranges.len > topology_protocol.max_initial_ranges or
         ranges.len != @as(usize, table.min_ranges))

@@ -1162,10 +1162,26 @@ pub const TableHost = struct {
         return .{ .ptr = self, .vtable = &.{
             .wait_read_safe = wait,
             .wait_read_safe_controlled = waitControlled,
+            .published_prefix = publishedPrefix,
             .capture_frozen = captureFrozen,
             .validate_frozen = validateFrozen,
             .validate_retained = validateRetained,
         } };
+    }
+
+    fn publishedPrefix(ptr: *anyopaque, group: u64, expected: ?ReadSafetyBarrier.FrozenProof) !ReadSafetyBarrier.FrozenProof {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        if (expected) |prior| {
+            const cut = prior.quepaxa orelse return error.SqlRelationOwnerChanged;
+            if (cut.mount_generation != entry.generation) return error.SqlRelationOwnerChanged;
+        }
+        const observe = entry.reads.vtable.published_prefix orelse return error.ReadUnavailable;
+        var proof = try observe(entry.reads.ptr, group, expected);
+        if (proof.quepaxa == null) return error.ReadUnavailable;
+        proof.quepaxa.?.mount_generation = entry.generation;
+        return proof;
     }
 
     fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
@@ -2490,9 +2506,36 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .ptr = self, .vtable = &.{
                 .wait_read_safe = waitReadSafe,
                 .wait_read_safe_controlled = waitReadSafeControlled,
+                .published_prefix = publishedPrefix,
                 .capture_frozen = captureFrozen,
                 .validate_frozen = validateFrozen,
                 .validate_retained = validateRetained,
+            } };
+        }
+
+        fn publishedPrefix(ptr: *anyopaque, group: u64, expected: ?ReadSafetyBarrier.FrozenProof) !ReadSafetyBarrier.FrozenProof {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!self.publicServing()) return error.ReadUnavailable;
+            if (!self.peer.mutex.tryLock()) return if (expected != null) error.PublishedPrefixBusy else error.ReadUnavailable;
+            defer self.peer.mutex.unlock(self.peer.io);
+            const log = self.peer.log;
+            const cfg = log.config;
+            if (group != cfg.group or log.sealed != null) return error.ReadUnavailable;
+            const incarnation = cfg.incarnation orelse return error.ReadUnavailable;
+            const applied = try self.sink.appliedIndex(group);
+            if (applied == 0 or applied > log.committed) return error.ReadUnavailable;
+            if (expected) |prior| {
+                const cut = prior.quepaxa orelse return error.SqlRelationOwnerChanged;
+                if (cut.configuration != cfg.epoch or !std.meta.eql(cut.incarnation, incarnation) or
+                    prior.applied_index > applied or prior.applied_index == 0) return error.SqlRelationOwnerChanged;
+                const hash = log.prefixHash(prior.applied_index) catch return error.SqlRelationOwnerChanged;
+                if (!std.meta.eql(hash, cut.prefix)) return error.SqlRelationOwnerChanged;
+                return prior;
+            }
+            return .{ .applied_index = applied, .quepaxa = .{
+                .incarnation = incarnation,
+                .configuration = cfg.epoch,
+                .prefix = try log.prefixHash(applied),
             } };
         }
 
@@ -3447,6 +3490,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             req.seed_report = null;
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const group = self.peer.log.config.group;
+            try fence.requireStatementReady();
             if (fence.statement_timeline != null or fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -4665,7 +4709,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const table = catalog.findTableByName(snapshot.tables, self.binding.table) orelse return error.TopologyChanged;
             if (table.table_id != fence.table_id or table.storage.engine != .local or
                 table.storage_migration != null or table.sql_persistence != null) return error.TopologyChanged;
-            if (!std.meta.eql(table.statement_timeline, fence.statement_timeline)) return error.TopologyChanged;
+            if (table.requires_statement_timeline != fence.requires_statement_timeline or !std.meta.eql(table.statement_timeline, fence.statement_timeline)) return error.TopologyChanged;
             for (snapshot.split_transitions) |record| {
                 if (record.source_group_id != group or record.transition_id != command.transition_id or
                     record.attempt_epoch != command.attempt_epoch or record.destination_group_id != command.destination_group_id) continue;
@@ -4893,6 +4937,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn checkRouteScope(fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot) !void {
             const current = routing.fenceForRoute(fence.route);
+            try current.validateStatementRoute(fence);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
         }

@@ -16000,6 +16000,14 @@ test "metadata raft apply store statement frontier overwrites checkpoint while a
 }
 
 test "metadata raft apply store statement frontier rejects stale proposals and survives cold open" {
+    try checkStatementColdOpen(false);
+}
+
+test "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" {
+    try checkStatementColdOpen(true);
+}
+
+fn checkStatementColdOpen(marked: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16012,7 +16020,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         .{ .placement = placement, .group = 301, .shard = 12, .range = 21, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", "m"), .domain = @splat(3), .revision = 105, .identity = 8 },
         .{ .placement = placement, .group = 302, .shard = 302, .range = 302, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("m", ""), .domain = @splat(4), .revision = 207, .identity = 9 },
     };
-    const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}" };
+    const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = marked };
     var head = statement_frontier.Head{ .table = 9, .definition = metadata_table_manager.tableDefinitionFingerprint(table), .incarnation = incarnation, .metadata_group = group, .generation = 5, .schema_version = null, .participants = &rows };
     const first = try std.json.Stringify.valueAlloc(a, head, .{});
     defer a.free(first);
@@ -16059,6 +16067,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         const definition = try encodeTableRecord(a, table);
         defer a.free(definition);
         try txn.put(try tableKeyForGroup(&buf, group, 9), definition);
+        if (marked) try txn.put(try statementInitializationKey(&buf, group, 9), "1");
         for ([_]metadata.RangeRecord{
             .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 },
             .{ .table_id = 9, .group_id = 302, .start_key = "m" },
@@ -16273,6 +16282,8 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
     try std.testing.expectEqual(@as(?u64, 9), try reopened.nextPendingStatement(group, &resume_after, .{}));
     try std.testing.expect(try reopened.nextPendingStatement(group, &resume_after, .{}) == null);
     try std.testing.expectEqual(0, resume_after);
+    var fresh_after: u64 = 0;
+    try std.testing.expectEqual(if (marked) @as(?u64, 9) else null, try reopened.nextFreshStatement(group, &fresh_after, .{}));
     const recovered_intent = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered_intent);
     try std.testing.expectEqualSlices(u8, prepare, recovered_intent);
@@ -16297,7 +16308,7 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, &prior, &absent, &incoming));
         encodeTableTransitionFence(&encoded, .{ .generation = activation_plan.generation + 3 });
         try checkPreparedTimelines(a, group, &prior, &absent, &incoming);
-        try incoming.put(a, 9, null);
+        try incoming.put(a, 9, .{});
         try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, &prior, &absent, &incoming));
     }
     {
@@ -16433,6 +16444,8 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
         try std.testing.expectEqualDeep(active_table.statement_timeline, after[0].statement_timeline);
         try std.testing.expect(try target.getStatementPreparationWithBudget(a, group, 9, .{}) == null);
         try std.testing.expect(try target.nextPendingStatement(group, &resume_after, .{}) == null);
+        fresh_after = 0;
+        try std.testing.expect(try target.nextFreshStatement(group, &fresh_after, .{}) == null);
         try target.requireStatementActivation(group, activation_plan, .{});
         // A removal proposed under the old catalog may commit after the
         // receipt. It cannot strand an active timeline with partial coverage.
@@ -23471,6 +23484,17 @@ pub const ApplyStore = struct {
         const stable = stable: {
             for (tables) |table| {
                 try budget.checkpoint();
+                // A matching revision does not grant permission to start a
+                // transaction before installation. Read on the admission cut.
+                var table_key_buf: [160]u8 = undefined;
+                const key = try tableKeyForGroup(&table_key_buf, group, table.table_id);
+                if (try stagingGet(&txn, key)) |bytes| {
+                    const state = try borrowTableProjection(bytes, .identity);
+                    if (state.requires_statement_timeline and state.statement_timeline == null) {
+                        rejected_table_id = table.table_id;
+                        break :stable false;
+                    }
+                }
                 const id_prefix = try std.fmt.bufPrint(&buf, decision_prefix ++ "{d}:id:{d}:", .{ group, table.table_id });
                 if (try cursor.seekAtOrAfter(id_prefix)) |kv| if (std.mem.startsWith(u8, kv.key, id_prefix)) {
                     rejected_table_id = table.table_id;
@@ -36566,6 +36590,15 @@ pub const ApplyStore = struct {
 
     // A stale proposal is a deterministic no-op. Recheck the exact range
     // cover on recovery too, since a transition can retire an earlier head.
+    fn dropStatementStateTxn(txn: *docstore.DocStore.Txn, group: u64, table: u64) !void {
+        try retireStatementFrontierTxn(txn, group, table);
+        var buf: [192]u8 = undefined;
+        const initial = try statementInitializationKey(&buf, group, table);
+        if (try stagingGet(txn, initial) != null) try txn.delete(initial);
+    }
+
+    // PREPARE also retires the old frontier. It must keep initial work
+    // discoverable until the durable activation receipt replaces the intent.
     fn retireStatementFrontierTxn(txn: *docstore.DocStore.Txn, group: u64, table: u64) !void {
         var buf: [192]u8 = undefined;
         const key = try statementFrontierKey(&buf, group, table);
@@ -37491,6 +37524,34 @@ pub const ApplyStore = struct {
     /// The cursor is an exclusive resume key in storage order, not a
     /// numeric high watermark. Discovery grants no authority to install.
     /// Do not retain a transaction or decode a range plan across RPCs.
+    /// One seek per turn. A failed installation never monopolizes the queue.
+    /// Restarting the cursor is safe because the table is checked again under
+    /// leader authority before installation and successful activation unlinks it.
+    pub fn nextFreshStatement(self: *ApplyStore, group: u64, after: *u64, budget: StatementBudget) !?u64 {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var buf: [192]u8 = undefined;
+        var resume_buf: [192]u8 = undefined;
+        const prefix = try statementInitializationPrefix(&buf, group);
+        const resume_key = if (after.* == 0) prefix else try statementInitializationKey(&resume_buf, group, after.*);
+        var row = try cursor.seekAtOrAfter(resume_key);
+        if (row) |entry| {
+            if (after.* != 0 and std.mem.eql(u8, entry.key, resume_key)) row = try cursor.next();
+        }
+        try budget.checkpoint();
+        after.* = 0;
+        const item = row orelse return null;
+        if (!std.mem.startsWith(u8, item.key, prefix)) return null;
+        const id = std.fmt.parseUnsigned(u64, item.key[prefix.len..], 10) catch return error.InvalidTableTransitionFence;
+        if (id == 0 or !std.mem.eql(u8, item.key, try statementInitializationKey(&resume_buf, group, id)) or
+            !std.mem.eql(u8, item.value, "1")) return error.InvalidTableTransitionFence;
+        after.* = id;
+        return id;
+    }
+
     pub fn nextPendingStatement(self: *ApplyStore, group: u64, after: *u64, budget: StatementBudget) !?u64 {
         return self.nextStatementWork(group, after, budget, false);
     }
@@ -41369,6 +41430,7 @@ pub const ApplyStore = struct {
         statement_split_freeze,
         statement_split_decision,
         quepaxa_merge_donor,
+        statement_initialization,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -41445,6 +41507,7 @@ pub const ApplyStore = struct {
         .{ .projection = .restore_job, .key = .{ .prefix = restoreJobPrefixForGroup } },
         .{ .projection = .statement_split_freeze, .key = .{ .prefix = statementSplitFreezePrefix } },
         .{ .projection = .statement_split_decision, .key = .{ .prefix = statementSplitDecisionPrefix } },
+        .{ .projection = .statement_initialization, .key = .{ .prefix = statementInitializationPrefix } },
         .{ .projection = .statement_activation_intent, .key = .{ .prefix = statementActivationPrefix } },
         .{ .projection = .statement_frontier_head, .key = .{ .prefix = statementFrontierPrefix } },
         .{ .projection = .backup_cohort, .key = .{ .prefix = backupCohortPrefixForGroup } },
@@ -41646,7 +41709,7 @@ pub const ApplyStore = struct {
         };
         // Table publication and DROP update lifecycle roots in the same cut.
         const expanded = if ((mask & metadataSnapshotProjectionBit(.table)) != 0)
-            mask | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
+            mask | metadataSnapshotProjectionBit(.statement_initialization) | metadataSnapshotProjectionBit(.statement_frontier_head) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
                 metadataSnapshotProjectionBit(.index_publication_proof) | metadataSnapshotProjectionBit(.index_publication_inputs) | metadataSnapshotProjectionBit(.index_publication_dispatch) | metadataSnapshotProjectionBit(.index_publication_owner_group) | metadataSnapshotProjectionBit(.index_publication_plan) | metadataSnapshotProjectionBit(.index_publication_head) | metadataSnapshotProjectionBit(.index_publication_active) | metadataSnapshotProjectionBit(.index_publication_owner) | metadataSnapshotProjectionBit(.lake_index_lifecycle) | metadataSnapshotProjectionBit(.relation_writer) | metadataSnapshotProjectionBit(.relation_names) |
                 metadataSnapshotProjectionBit(.relation_reconciliation) | metadataSnapshotProjectionBit(.relation_candidates) |
                 metadataSnapshotProjectionBit(.relation_retirements) | metadataSnapshotProjectionBit(.relation_root) | metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_source)
@@ -46322,7 +46385,7 @@ pub const ApplyStore = struct {
             if (try stagingGet(txn, cohort_key) != null) try txn.delete(cohort_key);
         }
         if (existing_table_name) |name| try self.deleteTableNameIndexTxn(txn, group_id, name);
-        try retireStatementFrontierTxn(txn, group_id, table_id);
+        try dropStatementStateTxn(txn, group_id, table_id);
         self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = key });
         self.notifyProjectionListeners(.{ .kind = .table, .metadata_group_id = group_id, .table_name = existing_table_name, .table_id = table_id });
     }
@@ -49044,7 +49107,7 @@ pub const ApplyStore = struct {
                             try txn.delete(old_key);
                             try self.deleteColumnIdentitiesTxn(txn, group_id, old.table.table_id);
                             try self.deleteTableNameIndexTxn(txn, group_id, old.table.name);
-                            try retireStatementFrontierTxn(txn, group_id, old.table.table_id);
+                            try dropStatementStateTxn(txn, group_id, old.table.table_id);
                             try self.advanceTableTransitionGenerationWithRangeChangesTxn(txn, group_id, old.table.table_id, &.{}, removed.items);
                             self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = old_key });
                             self.notifyProjectionListeners(.{ .kind = .table, .metadata_group_id = group_id, .table_name = old.table.name, .table_id = old.table.table_id });
@@ -49196,6 +49259,24 @@ pub const ApplyStore = struct {
                 // A create cannot act as a migration or append ranges
                 // after the table write declined the supplied timeline.
                 if (create.table.statement_timeline != null) return false;
+                if (create.table.requires_statement_timeline) {
+                    if (!create.table.eligibleForFreshTimeline()) return false;
+                    // A restore needs the same durable work item as an
+                    // empty create. Activation waits for every range's
+                    // restore intent to clear before capturing its baseline.
+                    const restoring = create.ranges.len != 0 and create.ranges[0].restore_backup_id.len != 0;
+                    for (create.ranges) |range| {
+                        if (restoring) {
+                            if (range.restore_backup_id.len == 0 or range.restore_location.len == 0) return false;
+                            continue;
+                        }
+                        if (range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
+                            range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or
+                            range.restore_connection.len != 0 or range.restore_artifact_sha256.len != 0 or
+                            range.restore_artifact_size_bytes != 0 or range.restore_native_manifest_size_bytes != 0 or
+                            range.restore_native_manifest_sha256.len != 0) return false;
+                    }
+                }
                 var arena = std.heap.ArenaAllocator.init(self.alloc);
                 defer arena.deinit();
                 const admitted = (try self.admittedResolverProjectionTxn(arena.allocator(), txn, group_id, create.table)) orelse return false;
@@ -49399,7 +49480,7 @@ pub const ApplyStore = struct {
                 try self.retireTableRuntimeBindingsTxn(txn, group_id, existing);
                 if (binding_owner == .topology) try self.removeSystemCatalogTableTxn(txn, group_id, drop.table_id);
                 try txn.delete(table_key);
-                try retireStatementFrontierTxn(txn, group_id, drop.table_id);
+                try dropStatementStateTxn(txn, group_id, drop.table_id);
                 try self.deleteColumnIdentitiesTxn(txn, group_id, drop.table_id);
                 try synchronizeIndexAliasTableTxn(txn, group_id, drop.table_id, false);
                 try synchronizeIndexAliasLifecycleTableTxn(txn, group_id, drop.table_id, false);
@@ -53232,6 +53313,9 @@ pub const ApplyStore = struct {
             if (!std.meta.eql(previous_identity.sql_persistence, record.sql_persistence)) return error.SqlRelationOwnerChanged;
         }
         const trigger_before = if (encoded_existing) |bytes| try decodeTableRecord(resolver_arena.allocator(), bytes) else null;
+        if (trigger_before) |prior| {
+            if (prior.requires_statement_timeline != record.requires_statement_timeline) return null;
+        } else if (record.requires_statement_timeline and !record.eligibleForFreshTimeline()) return null;
         if (activating) {
             if (trigger_before == null or trigger_before.?.statement_timeline != null or record.statement_timeline == null) return null;
         } else if (!unchangedStatementTimeline(if (trigger_before) |prior| prior.statement_timeline else null, record.statement_timeline)) return null;
@@ -53434,6 +53518,17 @@ pub const ApplyStore = struct {
         if (definition.sql_persistence != null and
             !try self.activateDataTopologyFloorTxn(txn, group_id, metadata_table_manager.native_relation_protocol_version)) return error.TableTopologyProtocolUpgradeRequired;
         const previous = if (try stagingGet(txn, key)) |bytes| try decodeTableRecord(resolver_arena.allocator(), bytes) else null;
+        // Table identity and its outstanding work share one replicated cut.
+        // No activation worker needs to enumerate namespaces or legacy tables.
+        if (definition.requires_statement_timeline) {
+            var init_buf: [192]u8 = undefined;
+            const init_key = try statementInitializationKey(&init_buf, group_id, definition.table_id);
+            if (previous == null) {
+                try txn.put(init_key, "1");
+            } else if (previous.?.statement_timeline == null and definition.statement_timeline != null) {
+                try txn.delete(init_key);
+            }
+        }
         if (try trigger_catalog.present(resolver_arena.allocator(), previous, definition)) {
             _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.sql_table_triggers_version);
             try trigger_catalog.stageTable(resolver_arena.allocator(), txn, group_id, previous, definition, try catalogIncarnationTxn(txn, group_id));
@@ -64354,6 +64449,7 @@ fn decodeTableQueryProjection(alloc: std.mem.Allocator, encoded: []const u8, inc
 // the SQL name resolver deliberately omits. Keep only value fields so
 // advancing the catalog cursor cannot invalidate this result.
 const RoutingIdentity = struct {
+    requires_statement_timeline: bool = false,
     table_id: u64,
     statement_timeline: ?metadata.TableRecord.StatementTimeline,
 
@@ -64361,6 +64457,7 @@ const RoutingIdentity = struct {
         return metadata_table_manager.cloneRoutingTable(alloc, .{
             .table_id = self.table_id,
             .name = name,
+            .requires_statement_timeline = self.requires_statement_timeline,
             .statement_timeline = self.statement_timeline,
         });
     }
@@ -64369,11 +64466,12 @@ const RoutingIdentity = struct {
 fn routingIdentity(bytes: []const u8, id: u64, name: []const u8) !RoutingIdentity {
     const view = try borrowTableProjection(bytes, .identity);
     if (view.table_id != id or !std.mem.eql(u8, view.name, name)) return error.InvalidDerivedCatalogIndex;
-    return .{ .table_id = id, .statement_timeline = view.statement_timeline };
+    return .{ .table_id = id, .requires_statement_timeline = view.requires_statement_timeline, .statement_timeline = view.statement_timeline };
 }
 
 const TableProjectionMode = enum { identity, schema, query, admission };
 const BorrowedTableProjection = struct {
+    requires_statement_timeline: bool = false,
     statement_timeline: ?metadata.TableRecord.StatementTimeline = null,
     relational_retirement_json: []const u8 = "",
     sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
@@ -64412,6 +64510,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     var full_text_read_index: ?[]const u8 = null;
     var materialized_view_id: ?u64 = null;
     var sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null;
+    var requires_statement_timeline = false;
     var statement_timeline: ?metadata.TableRecord.StatementTimeline = null;
     var object_storage_generation: u64 = 0;
     var relational_retirement_json: []const u8 = "";
@@ -64434,6 +64533,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
         lake_index_catalog_json = try readLakeIndexCatalogExtension(encoded, &pos);
         sql_native_indexes_json = try readSqlNativeIndexNamesExtension(encoded, &pos);
         const extension = try readTableStorageExtension(encoded, &pos);
+        requires_statement_timeline = extension.requires_statement_timeline;
         statement_timeline = extension.statement_timeline;
         storage = extension.storage;
         reader_requirements = extension.schema_reader_requirements;
@@ -64447,7 +64547,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     // framed fields to validate the encoding, but copy only query-owned data.
     if (count != 5 and count != 6 and count != 8) return error.InvalidMetadataTransitionEncoding;
     if (materialized_view_id == table_id) return error.InvalidMetadataTransitionEncoding;
-    return .{ .statement_timeline = statement_timeline, .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
+    return .{ .requires_statement_timeline = requires_statement_timeline, .statement_timeline = statement_timeline, .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
         .table_id = table_id,
@@ -66610,6 +66710,7 @@ fn appendPlacementIntent(
 
 // ATL1 is independent of the branch-specific ATS1 versions. The marker
 // occurs exactly once before optional storage and query projection data.
+const statement_required_magic: u32 = 0x31525341; // ASR1
 const statement_timeline_magic: u32 = 0x314c5441;
 
 fn unchangedStatementTimeline(before: ?metadata.TableRecord.StatementTimeline, after: ?metadata.TableRecord.StatementTimeline) bool {
@@ -66666,6 +66767,7 @@ fn appendTableRecord(
         try appendInt(alloc, out, u32, sql_native_index_names_magic);
         try appendRequiredString(alloc, out, record.sql_native_indexes_json);
     }
+    if (record.requires_statement_timeline) try appendInt(alloc, out, u32, statement_required_magic);
     if (record.statement_timeline) |timeline| {
         try timeline.validate();
         try appendInt(alloc, out, u32, statement_timeline_magic);
@@ -67151,6 +67253,7 @@ fn readTableRecordWithReadSchema(
 }
 
 const BorrowedTableStorage = struct {
+    requires_statement_timeline: bool = false,
     statement_timeline: ?metadata.TableRecord.StatementTimeline = null,
     sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     sql_materialized_view_id: ?u64 = null,
@@ -67197,6 +67300,10 @@ fn readQueryIndexesExtension(encoded: []const u8, pos: *usize) ![]const u8 {
 
 fn readTableStorageExtension(encoded: []const u8, pos: *usize) !BorrowedTableStorage {
     var result: BorrowedTableStorage = .{};
+    if (encoded.len - pos.* >= 4 and std.mem.readInt(u32, encoded[pos.*..][0..4], .little) == statement_required_magic) {
+        pos.* += 4;
+        result.requires_statement_timeline = true;
+    }
     if (encoded.len - pos.* >= 4 and std.mem.readInt(u32, encoded[pos.*..][0..4], .little) == statement_timeline_magic) {
         pos.* += 4;
         var lineage: [16]u8 = undefined;
@@ -67339,6 +67446,7 @@ fn readTableRecordWithRestoreIntent(
         .storage = extension.storage,
         .object_storage_generation = extension.object_storage_generation,
         .object_storage_identity = extension.object_storage_identity,
+        .requires_statement_timeline = extension.requires_statement_timeline,
         .statement_timeline = extension.statement_timeline,
         .storage_migration = extension.migration,
         .relational_retirement_json = relational_retirement_json,
@@ -68463,7 +68571,10 @@ fn validateMetadataSnapshotRows(
     return validateMetadataSnapshotRowsCancelable(alloc, group_id, rows, null);
 }
 
-const SnapshotTimelines = std.AutoHashMapUnmanaged(u64, ?metadata.TableRecord.StatementTimeline);
+const SnapshotTimelines = std.AutoHashMapUnmanaged(u64, struct {
+    required: bool = false,
+    timeline: ?metadata.TableRecord.StatementTimeline = null,
+});
 
 /// Decoding ATL1 verifies framing only. Bind each table to the incoming
 /// metadata authority before consulting any local state, even on first boot.
@@ -68663,9 +68774,10 @@ fn checkSnapshotTimelines(group: u64, existing: []const docstore.OwnedKVPair, in
     for (existing) |row| {
         if (!std.mem.startsWith(u8, row.key, prefix)) continue;
         const prior = try snapshotTableIdentity(group, row);
-        if (prior.statement_timeline == null) continue;
-        const replacement = incoming.getPtr(prior.table_id) orelse continue;
-        if (!unchangedStatementTimeline(prior.statement_timeline, replacement.*)) return error.InvalidMetadataSnapshot;
+        const replacement = incoming.get(prior.table_id) orelse continue;
+        if (prior.requires_statement_timeline != replacement.required) return error.InvalidMetadataSnapshot;
+        if (prior.statement_timeline != null and
+            !unchangedStatementTimeline(prior.statement_timeline, replacement.timeline)) return error.InvalidMetadataSnapshot;
     }
 }
 
@@ -68819,11 +68931,13 @@ test "metadata.table storage extension preserves statement timeline on snapshot 
     var incoming: SnapshotTimelines = .empty;
     defer incoming.deinit(a);
     try checkSnapshotTimelines(group, &.{row}, &incoming);
-    try incoming.put(a, 7, null);
+    try incoming.put(a, 7, .{});
     try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
-    try incoming.put(a, 7, try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 6));
+    try incoming.put(a, 7, .{ .timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 6) });
     try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
-    try incoming.put(a, 7, timeline);
+    try incoming.put(a, 7, .{ .timeline = timeline, .required = true });
+    try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
+    try incoming.put(a, 7, .{ .timeline = timeline });
     try checkSnapshotTimelines(group, &.{row}, &incoming);
     try std.testing.expectError(error.InvalidMetadataSnapshot, snapshotTableIdentity(group + 1, row));
 }
@@ -68927,6 +69041,8 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
     const frontier_prefix = try statementFrontierPrefix(&prefix_buf, group_id);
     var activation_buf: [192]u8 = undefined;
     const activation_prefix = try statementActivationPrefix(&activation_buf, group_id);
+    var initial_buf: [192]u8 = undefined;
+    const initial_prefix = try statementInitializationPrefix(&initial_buf, group_id);
     var has_frontier = false;
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
@@ -69037,15 +69153,26 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
             }
             if (lower != null or !membership.finish(intent.table).eql(fence.membership(intent.table))) return error.InvalidMetadataSnapshot;
         }
+        var work_buf: [192]u8 = undefined;
+        if (std.mem.startsWith(u8, row.key, initial_prefix)) {
+            const id = std.fmt.parseUnsigned(u64, row.key[initial_prefix.len..], 10) catch return error.InvalidMetadataSnapshot;
+            if (id == 0 or !std.mem.eql(u8, row.value, "1") or
+                !std.mem.eql(u8, row.key, try statementInitializationKey(&work_buf, group_id, id))) return error.InvalidMetadataSnapshot;
+            const table_bytes = seen.get(try tableKeyForGroup(&work_buf, group_id, id)) orelse return error.InvalidMetadataSnapshot;
+            const owner = borrowTableProjection(table_bytes, .identity) catch return error.InvalidMetadataSnapshot;
+            if (!owner.requires_statement_timeline or owner.statement_timeline != null) return error.InvalidMetadataSnapshot;
+        }
         if (!std.mem.startsWith(u8, row.key, tables_prefix)) continue;
         const view = try snapshotTableIdentity(group_id, row);
         try requireSnapshotAuthority(view, authority);
+        if (view.requires_statement_timeline and view.statement_timeline == null and
+            !seen.contains(try statementInitializationKey(&work_buf, group_id, view.table_id))) return error.InvalidMetadataSnapshot;
         if (view.statement_timeline != null) {
             var receipt_buf: [192]u8 = undefined;
             const receipt_bytes = seen.get(try statementActivationKey(&receipt_buf, group_id, view.table_id)) orelse return error.InvalidMetadataSnapshot;
             if ((StatementActivationReceipt.read(receipt_bytes) catch return error.InvalidMetadataSnapshot) == null) return error.InvalidMetadataSnapshot;
         }
-        if (incoming) |out| try out.put(alloc, view.table_id, view.statement_timeline);
+        if (incoming) |out| try out.put(alloc, view.table_id, .{ .required = view.requires_statement_timeline, .timeline = view.statement_timeline });
     }
     const ReferenceReader = struct {
         values: *const std.StringHashMapUnmanaged([]const u8),
@@ -72370,6 +72497,16 @@ fn statementSplitDecisionKey(buf: []u8, group: u64, table: u64) ![]const u8 {
     return buf[0 .. base.len + suffix.len];
 }
 
+fn statementInitializationPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_initialization:{d}:", .{group});
+}
+
+fn statementInitializationKey(buf: []u8, group: u64, table: u64) ![]const u8 {
+    const base = try statementInitializationPrefix(buf, group);
+    const suffix = try std.fmt.bufPrint(buf[base.len..], "{d}", .{table});
+    return buf[0 .. base.len + suffix.len];
+}
+
 fn statementActivationPrefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:statement_activation:{d}:", .{group});
 }
@@ -75022,7 +75159,7 @@ test "metadata raft apply store restore admission accepts ranges completed immed
     defer std.testing.allocator.free(root);
 
     const metadata_group_id: u64 = 41;
-    const table = metadata.TableRecord{ .table_id = 42, .name = "docs", .min_ranges = 2 };
+    const table = metadata.TableRecord{ .table_id = 42, .name = "docs", .min_ranges = 2, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{
         .{
             .group_id = 4201,
@@ -75088,6 +75225,10 @@ test "metadata raft apply store restore admission accepts ranges completed immed
     const active_restores = try store.listActiveRestoreRanges(std.testing.allocator, metadata_group_id);
     defer store.freeRanges(std.testing.allocator, active_restores);
     try std.testing.expectEqual(@as(usize, 0), active_restores.len);
+
+    var after: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, table.table_id), try store.nextFreshStatement(metadata_group_id, &after, .{}));
+    try std.testing.expect(try store.nextFreshStatement(metadata_group_id, &after, .{}) == null);
 
     const fence = try store.getTableTransitionFence(metadata_group_id, table.table_id);
     const restore_admission = try store.captureTableRestoreAdmission(
@@ -76295,6 +76436,29 @@ test "metadata.table storage extension preserves statement timeline and rejects 
     changed.lineage[0] ^= 1;
     try std.testing.expect(!unchangedStatementTimeline(timeline, changed));
 
+    var fresh = legacy;
+    fresh.requires_statement_timeline = true;
+    const legacy_json = try std.json.Stringify.valueAlloc(a, legacy, .{});
+    defer a.free(legacy_json);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_json, "requires_statement_timeline") == null);
+    for (0..2) |phase| {
+        if (phase == 1) fresh.statement_timeline = timeline;
+        const raw = try encodeTableRecord(a, fresh);
+        defer a.free(raw);
+        try std.testing.expectEqualSlices(u8, plain, raw[0..plain.len]);
+        const restored = try decodeTableRecord(a, raw);
+        defer metadata_table_manager.freeTable(a, restored);
+        try std.testing.expect(restored.requires_statement_timeline);
+        try std.testing.expectEqualDeep(fresh.statement_timeline, restored.statement_timeline);
+        const identity = try routingIdentity(raw, fresh.table_id, fresh.name);
+        try std.testing.expect(identity.requires_statement_timeline);
+        const route = try identity.clone(a, fresh.name);
+        defer metadata_table_manager.freeTable(a, route);
+        try std.testing.expect(route.requires_statement_timeline);
+        const repeated = try std.mem.concat(a, u8, &.{ raw, raw[plain.len..] });
+        defer a.free(repeated);
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, repeated));
+    }
     var table = legacy;
     table.statement_timeline = timeline;
     const bytes = try encodeTableRecord(a, table);
@@ -80666,6 +80830,32 @@ test "system catalog publishes names and table topology atomically and fences st
     const repaired = (try restored.resolveSystemCatalogTable(alloc, 21, .{ .database = "reports", .table = "events" })).?;
     defer metadata_table_manager.freeTable(alloc, repaired);
     try std.testing.expectEqualStrings("table:42", repaired.name);
+}
+
+test "metadata raft apply store statement frontier fresh work survives reopen skips legacy and retires on drop" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/fresh-work", .{tmp.sub_path});
+    defer a.free(root);
+    const group: u64 = 21;
+    {
+        var store = try ApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 1, .name = "legacy" } });
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 2, .name = "second", .requires_statement_timeline = true } });
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 11, .name = "first", .requires_statement_timeline = true } });
+    }
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var after: u64 = 0;
+    // Resume in storage order even if the previous candidate disappears.
+    try std.testing.expectEqual(@as(?u64, 11), try store.nextFreshStatement(group, &after, .{}));
+    const fence = try store.getTableTransitionFence(group, 11);
+    try store.applyStandaloneCommand(group, .{ .remove_table = .{ .table_id = 11, .expected_transition_generation = fence.generation } });
+    try std.testing.expectEqual(@as(?u64, 2), try store.nextFreshStatement(group, &after, .{}));
+    try std.testing.expectEqual(@as(?u64, null), try store.nextFreshStatement(group, &after, .{}));
+    try std.testing.expectEqual(@as(?u64, 2), try store.nextFreshStatement(group, &after, .{}));
 }
 
 test "metadata raft apply store statement frontier activation scan resumes across namespaces and databases and wraps" {

@@ -66157,6 +66157,9 @@ pub const DB = struct {
         // Schema routing validates the prepared table against the owner
         // before pinning. These transport fields do not affect row selection.
         remaining.prepared_read_table_id = 0;
+        // Only the coordinator chooses admission. This hint cannot change
+        // visibility, the requested minimum or snapshot eligibility.
+        remaining.prefer_published_statement = false;
         remaining.response_live_read = false;
         remaining.omit_resolved_indexes = false;
         remaining.response_table_name = null;
@@ -176631,6 +176634,11 @@ test "query snapshot eligibility declines residual and future request features" 
     var empty_fields = [_][]const u8{"unused"};
     var empty_prefix = [_]u8{'x'};
     var decoded = req;
+    decoded.prefer_published_statement = true;
+    try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);
+    decoded.minimum_revision = 7;
+    try std.testing.expectEqualStrings("minimum_revision", DB.snapshotDenseRequestBlocker(decoded).?);
+    decoded.minimum_revision = null;
     decoded.fields = empty_fields[0..0];
     decoded.filter_prefix = empty_prefix[0..0];
     try std.testing.expect(DB.snapshotDenseRequestBlocker(decoded) == null);

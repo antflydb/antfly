@@ -75,6 +75,10 @@ pub const ReadSafetyBarrier = struct {
         retained_placement: ?*const fn (*anyopaque, u64, FrozenProof) anyerror!?Placement = null,
         wait_read_safe: *const fn (ptr: *anyopaque, group_id: u64, request_ctx: []const u8) anyerror!void,
         wait_read_safe_controlled: ?*const fn (*anyopaque, u64, []const u8, Controls) anyerror!void = null,
+        /// Observe a locally completed immutable prefix or revalidate a
+        /// previous observation on the same mount. Never performs ReadIndex.
+        /// Requires a separate native visibility window and current authority.
+        published_prefix: ?*const fn (*anyopaque, u64, ?FrozenProof) anyerror!FrozenProof = null,
         ranked_progress: ?*const fn (*anyopaque, u64) ?Progress = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,

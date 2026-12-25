@@ -18,6 +18,7 @@
 const options = @import("build_options");
 pub const statement_decoder = @hasDecl(options, "statement_decoder") and options.statement_decoder;
 pub const statement_migrate = @hasDecl(options, "statement_migrate") and options.statement_migrate;
+pub const statement_fresh = @hasDecl(options, "statement_fresh") and options.statement_fresh;
 pub const statement_mounted_migration = @hasDecl(options, "statement_mounted_migration") and options.statement_mounted_migration;
 pub const statement_ordered_apply = @hasDecl(options, "statement_ordered_apply") and options.statement_ordered_apply;
 pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;

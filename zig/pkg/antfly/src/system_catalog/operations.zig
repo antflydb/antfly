@@ -1247,6 +1247,10 @@ fn mutateOrPrepare(svc: anytype, alloc: std.mem.Allocator, context: operation.Re
         try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(a, req.indexes_json.?);
         try managed_embedder.validateEmbeddingProducerOwnershipJson(a, req.indexes_json.?);
         var table = tables_api.deriveTableRecord(storage_name, req);
+        if (comptime @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh) {
+            table.requires_statement_timeline = request.mutation.sql_owner == null and request.mutation.sql_temporary_owner == null and
+                request.mutation.native_service == null and table.eligibleForFreshTimeline();
+        }
         if (creation_readers) |requirements| table.schema_reader_requirements = requirements;
         if (!try store.resolverProjectionValid(a, svc.metadata_group_id, table)) return error.ResolverCurationConflict;
         if (try fk_publication.schemaHasForeignKeys(a, table.schema_json)) return error.ForeignKeyGenerationPublicationRequired;

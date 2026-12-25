@@ -6087,6 +6087,8 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
         const read = successor.readSafetyBarrier();
         const retained = try read.vtable.capture_frozen.?(read.ptr, group);
+        const observe = read.vtable.published_prefix.?;
+        try std.testing.expectEqualDeep(retained, try observe(read.ptr, group, null));
         try read.vtable.validate_frozen.?(read.ptr, group, retained, null, .none);
         try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
         try voters[2].expectRow(io, "{\"count\":2}");
@@ -6105,6 +6107,12 @@ const QuePaxaWorkHandoff = struct {
         network.isolated.store(members[1].node_id, .release);
         try std.testing.expectError(error.ReadUnavailable, read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none));
         try std.testing.expectError(error.ReadUnavailable, read.validateRetainedProof(group, retained, null, .none));
+        // A local published prefix remains provable after new writes and
+        // loss of quorum. Visibility and route checks are still mandatory.
+        try std.testing.expectEqualDeep(retained, try observe(read.ptr, group, retained));
+        try std.testing.expectEqualDeep(captured, try observe(read.ptr, group, null));
+        try std.testing.expectError(error.SqlRelationOwnerChanged, observe(read.ptr, group, wrong_mount));
+        try std.testing.expectError(error.SqlRelationOwnerChanged, observe(read.ptr, group, wrong_prefix));
 
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));

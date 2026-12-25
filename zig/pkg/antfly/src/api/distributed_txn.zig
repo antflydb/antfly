@@ -1992,7 +1992,15 @@ pub const SealedRetirement = struct {
     }
 };
 
+/// An accepted submission owns a copy of the verified decision. Declining
+/// the handoff leaves the original phase-two path wholly responsible.
+pub const DecisionHandoff = struct {
+    ptr: *anyopaque,
+    submit: *const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, [16]u8, u64, []const u64, u64) anyerror!u128,
+};
+
 pub const ExecuteOptions = struct {
+    decision_handoff: ?DecisionHandoff = null,
     sealed_retirement: ?SealedRetirement.Port = null,
     dag_vote_planner: ?DagVotePlanner = null,
     dag_source_resolver: ?DagSourceResolver = null,
@@ -3460,7 +3468,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 try bindParticipantRoute(participant, .{
                     .group_id = routing.metadata_group_id,
                     .incarnation = routing.metadata_incarnation,
-                }, if (routing.compact) |cut| cut.snapshot.value.catalog_revision else 0, topology_epoch, range, if (routing.compact) |cut| cut.statement_timeline else null, bound_incarnation != null);
+                }, if (routing.compact) |cut| cut.snapshot.value.catalog_revision else 0, topology_epoch, range, if (routing.compact) |cut| cut.requires_statement_timeline else false, if (routing.compact) |cut| cut.statement_timeline else null, bound_incarnation != null);
                 remaining -= 1;
             }
             if (remaining != 0) return error.TopologyChanged;
@@ -3770,7 +3778,8 @@ fn executeMultiTableCommitOnce(
 
     // Before BEGIN, reject a mixed timeline or an owner incapable of
     // the ordered completion round. Do not discover it after commit.
-    if (try statementParticipants(participants.items)) {
+    const native_timeline = try statementParticipants(participants.items);
+    if (native_timeline) {
         if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     }
 
@@ -4206,6 +4215,22 @@ fn executeMultiTableCommitOnce(
     }
 
     timing.lap("decision", participants.items.len);
+    // The coordinator has applied COMMIT at .write. Only a fresh public
+    // proposal may defer delivery. Explicit durability and index visibility
+    // levels, stable sessions and ambiguous decisions keep their barriers.
+    if (native_timeline and !special_routes and !resume_committed and
+        !visibility_pending and !propagation_pending and !propagation_failed and
+        tryDecisionHandoff(alloc, options, participants.items, txn_id, commit_version, sync_level))
+    {
+        const first = participants.items[0];
+        if (trace_writer) |tw| tw.traceEvent(&.{ .name = "CommitTransaction", .txn_id = txn_id, .shard_id = "", .timestamp = commit_version });
+        return .{ .committed = .{
+            .participant_count = participants.items.len,
+            .coordinator_group_id = first.group_id,
+            .coordinator_table_name = first.table_name,
+            .propagation_pending = true,
+        } };
+    }
     var delivery_options = options;
     if (resume_committed or sync_level == .propose or visibility_pending or propagation_pending)
         delivery_options.sealed_retirement = null;
@@ -5078,18 +5103,19 @@ test "retained read client search cohort preserves participant catalog revision 
     const range = TableRoutes.manager.RangeRecord{ .group_id = 11, .range_id = 2, .table_id = 7, .start_key = "" };
     const incarnation: [32]u8 = @splat('a');
     const identity: RoutingIdentity = .{ .group_id = 1, .incarnation = incarnation };
-    try bindParticipantRoute(&participant, identity, 107, 3, &range, null, true);
+    try bindParticipantRoute(&participant, identity, 107, 3, &range, false, null, true);
     try std.testing.expectEqual(107, participant.route_fence.?.catalog_revision);
     participant.route_fence.?.catalog_revision = 45;
-    try bindParticipantRoute(&participant, identity, 107, 3, &range, null, true);
+    try bindParticipantRoute(&participant, identity, 107, 3, &range, false, null, true);
     try std.testing.expectEqual(45, participant.route_fence.?.catalog_revision);
 }
 
-fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, catalog_revision: u64, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
+fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, catalog_revision: u64, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, required: bool, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
     const manager = @import("../metadata/table_manager.zig");
     const range_id = manager.rangeDocIdentityRangeId(range.*);
     const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
         .metadata_group_id = identity.group_id,
+        .requires_statement_timeline = required,
         .statement_timeline = timeline,
         .metadata_incarnation = identity.incarnation,
         .catalog_revision = catalog_revision,
@@ -5099,6 +5125,7 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     };
     if (participant.route_fence) |observed| {
         if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
+            observed.requires_statement_timeline != fence.requires_statement_timeline or
             !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
             !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
     } else if (bound or timeline != null) {
@@ -5360,14 +5387,14 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                     const participant = &participants.items[index];
                     const range = try generation.?.indexed.rangeForGroup(routes.ranges[0].table_id, participant.group_id, budget);
                     const participant_route = try table_catalog.generationDecisionRoute(generation.?, table.table_name, participant.group_id, budget);
-                    try bindParticipantRoute(participant, identity, participant_route.catalog_revision, topology_epoch, range, participant_route.statement_timeline, bound_incarnation != null);
+                    try bindParticipantRoute(participant, identity, participant_route.catalog_revision, topology_epoch, range, participant_route.requires_statement_timeline, participant_route.statement_timeline, bound_incarnation != null);
                 }
             } else {
                 var remaining = groups.count();
                 for (routes.ranges) |range| {
                     if (remaining == 0) break;
                     const index = groups.get(range.group_id) orelse continue;
-                    try bindParticipantRoute(&participants.items[index], identity, 0, topology_epoch, range, routes.descriptor.?.statement_timeline, bound_incarnation != null);
+                    try bindParticipantRoute(&participants.items[index], identity, 0, topology_epoch, range, routes.descriptor.?.requires_statement_timeline, routes.descriptor.?.statement_timeline, bound_incarnation != null);
                     remaining -= 1;
                 }
                 if (remaining != 0) return error.TopologyChanged;
@@ -5384,7 +5411,7 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                     const range = for (routes.ranges) |range| {
                         if (range.group_id == participant.group_id) break range;
                     } else return error.TopologyChanged;
-                    try bindParticipantRoute(participant, identity, 0, topology_epoch, range, routes.descriptor.?.statement_timeline, true);
+                    try bindParticipantRoute(participant, identity, 0, topology_epoch, range, routes.descriptor.?.requires_statement_timeline, routes.descriptor.?.statement_timeline, true);
                 }
             }
             participant.decision_epoch = decision_epoch;
@@ -7237,6 +7264,23 @@ const AbortFollowerFanoutTask = struct {
         slot.acknowledgement_ready = true;
     }
 };
+
+fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, level: db_mod.types.SyncLevel) bool {
+    if (level != .propose or options.retain_terminal or options.report_post_commit_failure or
+        participants.len < 2 or participants.len > 64) return false;
+    const port = options.decision_handoff orelse return false;
+    const receipt = options.completion_context.batch_decision orelse return false;
+    const first = participants[0];
+    const fence = first.route_fence orelse return false;
+    const timeline = fence.statement_timeline orelse return false;
+    const context = options.completion_context.platformDeadline() catch return false;
+    const cap = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    var groups: [64]u64 = undefined;
+    for (participants, 0..) |participant, i| groups[i] = participant.group_id;
+    const instant = port.submit(port.ptr, alloc, first.table_name, fence, id, version, groups[0..participants.len], @min(context.deadline_ns orelse cap, cap)) catch return false;
+    receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
+    return true;
+}
 
 fn statementParticipants(participants: []const ParticipantTxn) !bool {
     var activated: usize = 0;

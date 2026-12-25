@@ -421,7 +421,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const statement_metadata = b.addTest(.{
         .name = "statement-metadata",
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{ "relational integrity restore staging publishes all targets only", "metadata.table storage extension preserves statement timeline", "table manager preserves the statement timeline", "catalog route fence preserves legacy bytes" },
+        .filters = &.{ "metadata raft apply store restore admission accepts ranges completed immediately after publication", "relational integrity restore staging publishes all targets only", "metadata.table storage extension preserves statement timeline", "table manager preserves the statement timeline", "catalog route fence preserves legacy bytes" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("statement-metadata-test", "Verify timeline persistence, immutability and route encoding")
@@ -1397,7 +1397,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const mounted_batch_tests = @import("linked_tests.zig").add(b, .{
         .name = "raft-mounted-batch-writer",
         .root_module = data_consumer_module,
-        .filters = &.{ "Raft mounted batch writer reports", "statement protocol preflight rejects expiry authority after a same-term remount" },
+        .filters = &.{ "Raft mounted batch writer reports", "statement protocol preflight rejects expiry authority after a same-term remount", "statement protocol preflight only hands off the exact durable coordinator decision", "system catalog join planning retained acquisition workload" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const mounted_batch_run = mounted_batch_tests.run(b);

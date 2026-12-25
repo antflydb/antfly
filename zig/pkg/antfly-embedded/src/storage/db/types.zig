@@ -1942,6 +1942,8 @@ pub const sql_view_index_requirements = @import("../../common/sql_view_index_req
 pub const ScanOptions = struct {
     /// Internal acquisition hint. This fence cannot open scans or snapshots.
     ranked_fence_only: bool = false,
+    /// Internal single-statement admission. Never valid for SQL snapshots.
+    published_statement: bool = false,
     /// Trusted owner input for a definition-bound SQL document view.
     required_sql_indexes: []const @import("../../common/sql_view_index_requirement.zig").Requirement = &.{},
     /// Trusted local authority capsule; transport serializers never emit it.
@@ -2722,6 +2724,9 @@ pub const SearchRequest = struct {
     response_table_name: ?[]const u8 = null,
     /// Trusted coordinator response annotation. Never accepted from public JSON.
     read_mode: ?ReadMode = null,
+    /// Public query default. A native timeline can satisfy this request at a
+    /// published cut. Legacy and non-statement execution retain their barrier.
+    prefer_published_statement: bool = false,
     minimum_revision: ?u64 = null,
     minimum_revision_token: ?[]const u8 = null,
     minimum_revision_domain: ?[16]u8 = null,
@@ -2964,6 +2969,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "response_table_name",
     "response_live_read",
     "read_mode",
+    "prefer_published_statement",
     "minimum_revision",
     "minimum_revision_token",
     "minimum_revision_domain",

@@ -757,6 +757,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
     statement_frontier: u64,
     statement_activation_page: struct { prefix: ?[]const u8, scan: ActivationScan },
+    statement_fresh_page: u64,
     statement_pending_page: u64,
     statement_split_page: u64,
     // Return raw SSD1 bytes, empty if absent. Delivery prefixes the

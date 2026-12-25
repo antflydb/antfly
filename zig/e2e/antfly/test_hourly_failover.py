@@ -36,6 +36,18 @@ def activation_errors(cluster):
         with path.open("rb") as stream:
             stream.seek(max(0, path.stat().st_size - 65536))
             for line in stream:
+                destination = re.search(
+                    rb"statement destination (\w+)((?: \w+=(?:true|false|[0-9]+))+)",
+                    line,
+                )
+                if destination:
+                    counts[
+                        (
+                            "destination",
+                            destination[1].decode(),
+                            destination[2].decode(),
+                        )
+                    ] += 1
                 rejection = re.search(
                     rb"retained read rejected operation=(\w+) status=(\d+) catalog_ack=(true|false) reason=(\w+)",
                     line,
@@ -133,7 +145,12 @@ def test_hourly_owner_replacement(replicated_cluster):
             state = activated_read(response, len(groups))
             if state == "active":
                 break
-            assert state == "legacy" and time.monotonic() < deadline, (
+            pending = (
+                {"http_503", "query_503"}
+                if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh"
+                else {"legacy"}
+            )
+            assert state in pending and time.monotonic() < deadline, (
                 state,
                 activation_errors(cluster),
             )
@@ -292,6 +309,18 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
         deadline = time.monotonic() + 90
         while True:
             reply = session.post(urls[node] + "/query", json=body, timeout=30)
+            if activating and os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
+                state = activated_read(reply, 3)
+                if state != "active":
+                    assert (
+                        state in ("http_503", "query_503")
+                        and time.monotonic() < deadline
+                    ), (
+                        state,
+                        activation_errors(cluster),
+                    )
+                    time.sleep(0.25)
+                    continue
             assert reply.status_code == 200, reply.text[:256]
             data = reply.json()
             row = data.get("responses", [data])[0]

@@ -120,6 +120,7 @@ pub const CatalogRouteFence = struct {
     table_id: u64,
     topology_epoch: u64,
     route: CatalogGroupRoute,
+    requires_statement_timeline: bool = false,
     statement_timeline: ?StatementTimeline = null,
     /// Immutable initialized image pinned before native participant admission.
     /// It authorizes no user work and never changes with a process restart.
@@ -154,10 +155,12 @@ pub const CatalogRouteFence = struct {
         table_id: u64,
         topology_epoch: u64,
         route: CatalogGroupRoute,
+        requires_statement_timeline: bool = false,
         statement_timeline: ?StatementTimeline = null,
         native_participant: ?@import("../common/relation_persistence.zig").PhysicalPin = null,
 
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+            if (comptime std.mem.eql(u8, field, "requires_statement_timeline")) return !self.requires_statement_timeline;
             if (comptime std.mem.eql(u8, field, "statement_timeline")) return self.statement_timeline == null;
             return (comptime std.mem.eql(u8, field, "native_participant")) and self.native_participant == null;
         }
@@ -182,6 +185,7 @@ pub const CatalogRouteFence = struct {
             .table_id = self.table_id,
             .topology_epoch = self.topology_epoch,
             .route = self.route,
+            .requires_statement_timeline = self.requires_statement_timeline,
             .statement_timeline = self.statement_timeline,
             .native_participant = self.native_participant,
         };
@@ -207,9 +211,26 @@ pub const CatalogRouteFence = struct {
             .table_id = value.table_id,
             .topology_epoch = value.topology_epoch,
             .route = value.route,
+            .requires_statement_timeline = value.requires_statement_timeline,
             .statement_timeline = value.statement_timeline,
             .native_participant = value.native_participant,
         };
+    }
+
+    /// Pending routes remain structurally valid for placement and installation.
+    /// Only user admission requires the immutable baseline to be published.
+    pub fn requireStatementReady(self: @This()) !void {
+        if (self.requires_statement_timeline and self.statement_timeline == null)
+            return error.StorageReadTemporarilyUnavailable;
+    }
+
+    /// Always check the owner's current projection first. A caller may have
+    /// omitted the marker or presented a projected post-installation route.
+    pub fn validateStatementRoute(self: @This(), offered: @This()) !void {
+        try self.requireStatementReady();
+        if (self.requires_statement_timeline != offered.requires_statement_timeline or
+            !std.meta.eql(self.statement_timeline, offered.statement_timeline))
+            return error.TopologyChanged;
     }
 
     pub fn validate(self: @This()) !void {
@@ -236,6 +257,7 @@ pub const CatalogRouteFence = struct {
             .table_id = parsed.table_id,
             .topology_epoch = parsed.topology_epoch,
             .route = parsed.route,
+            .requires_statement_timeline = parsed.requires_statement_timeline,
             .statement_timeline = parsed.statement_timeline,
             .native_participant = parsed.native_participant,
         };
@@ -301,6 +323,11 @@ test "catalog route fence preserves legacy bytes and binds statement activation"
     try std.testing.expectEqualStrings(legacy, durable);
 
     const incarnation: [32]u8 = @splat('a');
+    try fence.requireStatementReady();
+    fence.requires_statement_timeline = true;
+    try fence.validate();
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fence.requireStatementReady());
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fence.validateStatementRoute(parsed.value));
     const activation = try StatementTimeline.derive(incarnation, fence.table_id, 7);
     fence.statement_timeline = activation;
     try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
@@ -315,6 +342,10 @@ test "catalog route fence preserves legacy bytes and binds statement activation"
         try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
     }
     fence.statement_timeline = activation;
+    try fence.validateStatementRoute(fence);
+    var unmarked = fence;
+    unmarked.requires_statement_timeline = false;
+    try std.testing.expectError(error.TopologyChanged, fence.validateStatementRoute(unmarked));
     const wire = try std.json.Stringify.valueAlloc(a, fence, .{});
     defer a.free(wire);
     const native = try std.json.Stringify.valueAlloc(a, Durable{ .value = fence }, .{});
@@ -323,6 +354,7 @@ test "catalog route fence preserves legacy bytes and binds statement activation"
         var decoded = try std.json.parseFromSlice(CatalogRouteFence, a, bytes, .{});
         defer decoded.deinit();
         try decoded.value.validate();
+        try std.testing.expect(decoded.value.requires_statement_timeline);
         try std.testing.expectEqualDeep(fence.statement_timeline, decoded.value.statement_timeline);
         try std.testing.expect(decoded.value.admission_deadline_ns == null);
         var tree = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
@@ -330,6 +362,7 @@ test "catalog route fence preserves legacy bytes and binds statement activation"
         var from_value = try std.json.parseFromValue(CatalogRouteFence, a, tree.value, .{});
         defer from_value.deinit();
         try from_value.value.validate();
+        try std.testing.expect(from_value.value.requires_statement_timeline);
         try std.testing.expectEqualDeep(fence.statement_timeline, from_value.value.statement_timeline);
     }
     fence.statement_timeline.?.activation_epoch = 0;

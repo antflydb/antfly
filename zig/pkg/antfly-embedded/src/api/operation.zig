@@ -270,6 +270,10 @@ pub const RequestContext = struct {
     admission: ?*AdmissionReservation = null,
     /// Borrowed for the duration of the operation. This is deliberately
     /// request-scoped: std.Io tasks may resume on a different worker thread.
+    /// Owned by the synchronous public batch adapter. Only the coordinator
+    /// writes this receipt. Background decisions never retain the context.
+    batch_decision: ?*?@import("../storage/db/types.zig").StatementMinimum = null,
+
     diagnostics: ?*RequestDiagnostics = null,
     /// Durable hash of an externally sourced table definition that was
     /// authorized before asynchronous restore admission.

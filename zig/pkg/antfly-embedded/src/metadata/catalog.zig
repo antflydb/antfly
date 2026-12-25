@@ -105,6 +105,7 @@ fn cloneTableMode(alloc: std.mem.Allocator, record: TableRecord, publication: bo
         .sql_native_indexes_json = sql_native_indexes_json,
         .schema_reader_requirements = record.schema_reader_requirements,
         .full_text_read_index = full_text_read_index,
+        .requires_statement_timeline = record.requires_statement_timeline,
         .statement_timeline = record.statement_timeline,
         .storage = record.storage,
         .routing_storage_binding = record.routing_storage_binding,

@@ -230,6 +230,7 @@ pub const ranked_window_capability: u64 = 4;
 // Echo this bit only for a preparation that reserved a one-shot bind.
 pub const ranked_scope_capability: u64 = 8;
 pub const ranked_graph_keys_capability: u64 = 16;
+pub const ranked_published_capability: u64 = 32;
 pub const GraphDecisions = struct {
     token: registry.Token,
     allowed: []const bool,
@@ -345,9 +346,11 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             // Mutation freeze has a shorter safety ceiling than read snapshots.
             if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
             const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
-            const token = try owner.captureFor(scope, input.connection, route, table, deadline, input.operation == .ranked_fence);
+            const published = input.sequence == ranked_published_capability;
+            if (input.sequence != 0 and (!published or input.operation != .ranked_fence)) return error.InvalidRetainedReadQuery;
+            const token = try owner.captureRankedMode(scope, input.connection, route, table, deadline, input.operation == .ranked_fence, published);
             errdefer if (token) |value| owner.registry.close(value, scope) catch {};
-            return encode(alloc, .{ .token = token, .busy = token == null });
+            return encode(alloc, .{ .token = token, .busy = token == null, .sequence = input.sequence });
         },
         .validate => {
             try owner.validateCapture(scope, input.token orelse return error.InvalidRetainedReadToken);
@@ -398,7 +401,8 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             const token = try owner.prepareRankedFor(scope, input.connection, table, input.ranked_body.?, deadline, input.sequence == ranked_scope_capability);
             errdefer owner.registry.close(token, scope) catch {};
             const graph_keys: u64 = if (input.sequence == ranked_scope_capability) ranked_graph_keys_capability else 0;
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys });
+            const published: u64 = if (owner.source.remote_published_prefix) ranked_published_capability else 0;
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys | published });
         },
         .ranked_graph_keys => {
             const token = input.token orelse return error.InvalidRetainedReadToken;

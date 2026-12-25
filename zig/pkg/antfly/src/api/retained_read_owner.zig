@@ -404,6 +404,11 @@ pub const Owner = struct {
     }
 
     pub fn captureFor(self: Owner, scope: registry_mod.Scope, connection: u128, route: metadata.CatalogRouteFence, table: []const u8, deadline_ns: u64, ranked_only: bool) !?registry_mod.Token {
+        return self.captureRankedMode(scope, connection, route, table, deadline_ns, ranked_only, false);
+    }
+
+    pub fn captureRankedMode(self: Owner, scope: registry_mod.Scope, connection: u128, route: metadata.CatalogRouteFence, table: []const u8, deadline_ns: u64, ranked_only: bool, published: bool) !?registry_mod.Token {
+        if (published and (!ranked_only or !self.source.remote_published_prefix or route.route.execution != .replicated)) return error.InvalidRetainedReadQuery;
         if (scope.table_id != route.table_id or scope.group_id != route.route.group_id or scope.topology_revision != route.topology_epoch) return error.RetainedReadScopeChanged;
         const alloc = self.registry.alloc;
         const owned = try alloc.create(Capture);
@@ -418,6 +423,7 @@ pub const Owner = struct {
         source.route_fence.?.admission_deadline_io = null;
         const opts = types.ScanOptions{
             .ranked_fence_only = ranked_only,
+            .published_statement = published,
             .execution_deadline_ns = deadline_ns,
             .cancellation = CancellationToken.fromAtomic(&owned.cancelled),
         };
@@ -688,6 +694,7 @@ fn consumerTests() type {
                 capture_token: CancellationToken = .none,
                 cursor_token: CancellationToken = .none,
                 captures_closed: usize = 0,
+                published_captures: usize = 0,
                 ranked_token: CancellationToken = .none,
                 ranked_closed: usize = 0,
                 binds: usize = 0,
@@ -698,6 +705,10 @@ fn consumerTests() type {
 
                 fn capture(ptr: *anyopaque, _: std.mem.Allocator, route: metadata.CatalogRouteFence, _: u64, _: []const u8, opts: types.ScanOptions, _: @import("../raft/read_gate.zig").ReadConsistency) !?reads.StatementReadFence {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (opts.published_statement) {
+                        try std.testing.expect(opts.ranked_fence_only and route.statement_timeline != null);
+                        self.published_captures += 1;
+                    }
                     self.capture_token = opts.cancellation.?;
                     try std.testing.expectEqual(self.capture_token.ptr, route.admission_cancellation.ptr);
                     return .{ .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_ranked = captureRanked, .release = release } };
@@ -998,6 +1009,16 @@ fn consumerTests() type {
                 const remote_fence = (try Client.captureFor(a, transport, "http://peer", "rows", active_route, 5, null, true)).?;
                 defer remote_fence.deinit();
                 try remote_fence.validate();
+                try std.testing.expectEqual(0, fixture.published_captures);
+                try std.testing.expectError(error.InvalidRetainedReadQuery, peer.local.captureRankedMode(scope, 9, active_route, "rows", deadline, true, true));
+                peer.local.source.remote_published_prefix = true;
+                var negotiated = try Client.Ranked.prepare(a, transport, "http://peer", "rows", active_route, 5, payload, deadline, null, null);
+                defer negotiated.deinit();
+                try std.testing.expect(negotiated.published_supported);
+                const published = (try Client.capturePublished(a, transport, "http://peer", "rows", active_route, 5, null)).?;
+                defer published.deinit();
+                try published.validate();
+                try std.testing.expectEqual(1, fixture.published_captures);
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.captureSnapshot(scope, restricted, 8, deadline));
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));
             }

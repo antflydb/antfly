@@ -2975,6 +2975,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .ptr = self,
             .strict_read_index_absence = true,
             .standalone_statement_owner = self.standalone_snapshot_owner,
+            .remote_published_prefix = self.read_safety_barrier.vtable.published_prefix != null,
             .remote_statement_fences_safe = self.read_safety_barrier.vtable.capture_frozen != null and self.read_safety_barrier.vtable.validate_frozen != null,
             .supports_sql_range_guards = true,
             .vtable = &.{
@@ -8248,6 +8249,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         scope.close(scope);
     }
 
+    pub fn hasDurableTimelineRecovery(self: *ProvisionedKernelOwnerSource) bool {
+        const config = self.transactionRecoveryConfig();
+        return config.enabled != 0 and config.replicated_metadata != 0 and config.enqueue_timeline_fn != null;
+    }
+
     fn transactionRecoveryConfig(self: *ProvisionedKernelOwnerSource) abi.TransactionRecoveryConfig {
         const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
@@ -13128,6 +13134,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         trace: if (FenceTrace.enabled) ?FenceTrace else void = if (FenceTrace.enabled) null else {},
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
+        published: bool = false,
         graph_capture: ?*GraphCaptureState = null,
         graph_capture_mutex: std.atomic.Mutex = .unlocked,
 
@@ -13156,6 +13163,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validateLocal(self);
             if (self.frozen_proof) |proof| {
+                if (self.published) {
+                    const barrier = self.source.read_safety_barrier;
+                    const check = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
+                    _ = check(barrier.ptr, self.group, proof) catch |err| switch (err) {
+                        error.PublishedPrefixBusy => return error.ReadUnavailable,
+                        else => return err,
+                    };
+                    return;
+                }
                 if (self.route.route.execution == .native_local) {
                     try proof.requireNative(self.route.route.execution.native_local, try self.source.nativeExecutionInstance());
                     return;
@@ -13231,10 +13247,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
-            const authority = try self.snapshotAuthority();
+            const authority: RoutedStatementSnapshot.Authority = if (self.published)
+                .{ .published = self.frozen_proof orelse return error.ReadUnavailable }
+            else
+                try self.snapshotAuthority();
             try validateLocal(self);
             const native = try self.native.captureRanked(alloc, input);
             errdefer native.deinit();
+            if (self.published) {
+                const window = native.visibility_window orelse return error.CatalogGenerationChanged;
+                const timeline = self.route.statement_timeline orelse return error.CatalogGenerationChanged;
+                if (!std.meta.eql(window.lineage, timeline.lineage)) return error.CatalogGenerationChanged;
+                // Native application can finish before the shared completion
+                // cursor advances. A raw local marker is never sufficient.
+                if (window.applied_position > authority.published.applied_index) return error.ReadUnavailable;
+            }
             try validateLocal(self);
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
@@ -13250,6 +13277,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
+            if (self.published) return error.SqlStatementSnapshotRequired;
             if (self.frozen_proof) |proof| return .{ .certified = proof };
             if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
                 return .standalone;
@@ -13385,7 +13413,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const proof = switch (self.authority) {
-                .standalone => return null,
+                .standalone, .published => return null,
                 .certified => |value| value,
             };
             const barrier = self.source.read_safety_barrier;
@@ -13406,7 +13434,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         fn validateAdmission(raw: *anyopaque, deadline: u64, unchanged: bool) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.authority != .certified) return error.SqlStatementSnapshotRequired;
+            if (self.authority != .certified and (unchanged or self.authority != .published)) return error.SqlStatementSnapshotRequired;
             const opts: db_types.ScanOptions = .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation };
             if (unchanged) {
                 try RoutedStatementSnapshot.checkPosition(self, self.alloc, opts, .unchanged);
@@ -13495,7 +13523,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         deadline_ns: ?u64,
         authority: Authority,
 
-        const Authority = union(enum) { standalone, certified: read_gate.ReadSafetyBarrier.FrozenProof };
+        const Authority = union(enum) { standalone, published: read_gate.ReadSafetyBarrier.FrozenProof, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
             return checkAuthority(self, request);
@@ -13517,6 +13545,28 @@ pub const ProvisionedKernelOwnerSource = struct {
             // catalog fence before each use so replacement invalidates it.
             const proof = switch (self.authority) {
                 .standalone => return self.source.validateRoutedRead(scratch, route, self.group, self.table),
+                .published => |prior| {
+                    if (position != .prefix) return error.SqlStatementSnapshotRequired;
+                    const barrier = self.source.read_safety_barrier;
+                    const observe = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
+                    const until = @min(deadline, self.deadline_ns orelse deadline);
+                    route.admission_deadline_ns = until;
+                    var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = until }));
+                    // The immutable reader has already been acquired. A busy
+                    // local progress lock is not evidence of an owner change.
+                    while (true) {
+                        if (self.cancellation) |token| try token.check();
+                        if (request.cancellation) |token| try token.check();
+                        try budget.checkpoint();
+                        try self.source.validateRoutedRead(scratch, route, self.group, self.table);
+                        _ = observe(barrier.ptr, self.group, prior) catch |err| {
+                            if (err != error.PublishedPrefixBusy) return err;
+                            try budget.sleepNs(std.time.ns_per_ms);
+                            continue;
+                        };
+                        return;
+                    }
+                },
                 .certified => |proof| proof,
             };
             if (route.route.execution == .native_local) {
@@ -13692,6 +13742,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (route.route.execution != .replicated or cut.execution != .replicated or
                 route.metadata_group_id != snap.metadata_group_id or !std.meta.eql(route.metadata_incarnation, snap.metadata_incarnation) or
                 route.table_id != cut.table_id or route.topology_epoch != cut.topology_epoch or
+                route.requires_statement_timeline != cut.requires_statement_timeline or
                 route.catalog_revision > snap.catalog_revision or !std.meta.eql(route.statement_timeline, cut.statement_timeline)) return false;
             for (snap.tables) |t| {
                 if (t.table_id == cut.table_id and std.mem.eql(u8, table, t.name)) break;
@@ -13723,7 +13774,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.prepare);
         if (route.route.execution == .native_local) try self.validateNativeRoute(route) else try self.prepareRetainedScanRead(group, "", "", opts, consistency);
         const barrier = self.read_safety_barrier;
-        const progress = if (opts.ranked_fence_only and route.statement_timeline != null and route.route.execution == .replicated)
+        if (opts.published_statement and (!opts.ranked_fence_only or route.statement_timeline == null or
+            route.route.execution != .replicated or consistency != .stale or barrier.vtable.published_prefix == null))
+            return error.SqlStatementSnapshotRequired;
+        const progress = if (!opts.published_statement and opts.ranked_fence_only and route.statement_timeline != null and route.route.execution == .replicated)
             barrier.vtable.ranked_progress
         else
             null;
@@ -13761,7 +13815,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return null;
             };
             if (route.route.execution != .native_local) {
-                if (barrier.vtable.capture_frozen) |certify| {
+                if (opts.published_statement) {
+                    if (trace) |*t| t.enter(.proof);
+                    proof = barrier.vtable.published_prefix.?(barrier.ptr, group, null) catch |err| {
+                        candidate.deinit();
+                        return err;
+                    };
+                } else if (barrier.vtable.capture_frozen) |certify| {
                     if (trace) |*t| t.enter(.proof);
                     proof = certify(barrier.ptr, group) catch |err| {
                         candidate.deinit();
@@ -13801,6 +13861,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!descriptor.eql(route.route.execution.native_local)) return error.SqlRelationOwnerChanged;
             retained.frozen_proof = try read_gate.ReadSafetyBarrier.FrozenProof.fromNative(descriptor, try self.nativeExecutionInstance(), try native.nativeSequence());
         } else retained.frozen_proof = proof;
+        retained.published = opts.published_statement;
         if (trace) |*t| t.enter(.validate);
         try RetainedStatementFence.validateLocal(retained);
         // Stop timing now but never block on diagnostic output with

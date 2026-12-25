@@ -23,6 +23,8 @@ const backup = @import("antfly_local_sources").api_backup_contract;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 
 pub const SourceTable = struct {
+    /// Supplied by the destination coordinator, never by the backup.
+    fresh_timeline: bool = false,
     source_table_id: u64,
     /// Fresh destination allocation from the authenticated target catalog cut,
     /// never copied from a portable manifest or source Resource.
@@ -280,6 +282,13 @@ pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: stagin
         if (target.schema_only_snapshot != null) if (target.replace) |old| {
             target.graph_retirement_digest = try staging.graphRetirementDigest(arena, old.table.table_id, target.table.table_id, old.table.indexes_json);
         };
+        // Bind the destination policy before hashing or publishing the plan.
+        // A restored table gets a new identity even on same-name overwrite.
+        target.table.requires_statement_timeline = source.fresh_timeline and
+            source.destination_relation_oid == null and source.native_descriptor == null and
+            manifest.persistence_kind == null and target.table.eligibleForFreshTimeline();
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+            std.log.info("statement destination staged policy={} oid={} native={} persistence={} eligible={} required={}", .{ source.fresh_timeline, source.destination_relation_oid != null, source.native_descriptor != null, manifest.persistence_kind != null, target.table.eligibleForFreshTimeline(), target.table.requires_statement_timeline });
         try targets.append(arena, target);
     }
     if (targets.items.len == 0) return .{ .plan = null, .skipped = skipped.items };

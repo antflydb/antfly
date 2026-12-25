@@ -263,6 +263,8 @@ pub const BatchFailure = struct {
 };
 
 pub const BatchResult = struct {
+    /// Stateless read-your-writes floor, even while application is pending.
+    revision_token: ?[]const u8 = null,
     status: []const u8 = "committed",
     inserted: u32,
     deleted: u32,

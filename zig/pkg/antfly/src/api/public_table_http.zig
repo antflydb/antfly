@@ -1909,7 +1909,10 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     defer seed_collector.deinit();
     var execute_req = batch_req.req;
     execute_req.seed_report = seed_collector.sink();
-    api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
+    var receipt: ?db_mod.types.StatementMinimum = null;
+    var batch_api_ctx = api;
+    if (execute_req.sync_level == .propose) batch_api_ctx.request.batch_decision = &receipt;
+    batch_api_ctx.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
@@ -2030,10 +2033,12 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
             }, .{}),
             .json = true,
         },
-        error.CommittedPending => return .{
-            .status = 202,
-            .body = try batch_api.encodeBatchResponse(alloc, batch_req.resultWithStatus("committed_pending")),
-            .json = true,
+        error.CommittedPending => {
+            var pending = batch_req.resultWithStatus("committed_pending");
+            // Encoding a hint must never turn a known commit into a retry.
+            if (receipt) |floor| pending.revision_token = query_contract.encodeStatementRevision(alloc, table_name, floor) catch null;
+            defer if (pending.revision_token) |token| alloc.free(token);
+            return .{ .status = 202, .body = try batch_api.encodeBatchResponse(alloc, pending), .json = true };
         },
         error.CommittedRepairRequired => return .{
             .status = 202,
@@ -4278,7 +4283,8 @@ test "public table batch handler returns accepted for durable pending commits" {
             } };
         }
 
-        fn executeTableBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest, _: operation.RequestContext) TableApi.ExecuteBatchError!void {
+        fn executeTableBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest, ctx: operation.RequestContext) TableApi.ExecuteBatchError!void {
+            if (ctx.batch_decision) |receipt| receipt.* = .{ .table_id = 9, .lineage = @splat(4), .instant = 123 };
             return error.CommittedPending;
         }
     };
@@ -4290,6 +4296,12 @@ test "public table batch handler returns accepted for durable pending commits" {
     try std.testing.expectEqual(@as(u16, 202), resp.status);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"inserted\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"status\":\"committed_pending\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"revision_token\":\"rev3_") != null);
+    var sync = try handleTableBatch(std.testing.allocator, "docs",
+        \\{"inserts":{"doc-a":{"title":"alpha"}},"sync_level":"write"}
+    , Backend.iface());
+    defer sync.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, sync.body, "revision_token") == null);
 }
 
 test "public table batch handler identifies committed repair-required writes" {

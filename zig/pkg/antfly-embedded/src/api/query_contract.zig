@@ -5168,6 +5168,10 @@ test "api query contract response timing includes coordinator planning" {
     try std.testing.expect(parsed.value.responses.?[0].took >= 1500);
 }
 
+pub fn encodeStatementRevision(alloc: std.mem.Allocator, table: []const u8, floor: db_mod.types.StatementMinimum) ![]const u8 {
+    return Revision.encodeStatement(alloc, table, floor);
+}
+
 // Stateless freshness hints only. The checksum catches corruption, not forgery.
 // Always acquire an authorized, independently proven statement before applying bounds.
 const Revision = struct {

@@ -12109,9 +12109,30 @@ pub const MetadataHttpService = struct {
 
     pub const ActivationCursor = struct {
         pending: u64 = 0,
+        fresh_after: u64 = 0,
         scan: metadata_storage.RaftApplyStore.ActivationScan = .{},
 
+        const Selection = enum {
+            recover,
+            fresh,
+            migrate,
+
+            fn configured() Selection {
+                const runtime = @import("root");
+                if (@hasDecl(runtime, "statement_fresh") and runtime.statement_fresh) return .fresh;
+                if (@hasDecl(runtime, "statement_migrate") and runtime.statement_migrate) return .migrate;
+                return .recover;
+            }
+
+            // This restriction applies only to new work. An elected owner
+            // must finish an existing preparation even on a legacy table.
+            fn allowsInitial(self: Selection, table: metadata_table_manager.TableRecord) bool {
+                return self != .fresh or table.requires_statement_timeline;
+            }
+        };
+
         const Work = union(enum) {
+            initialize: u64,
             recover_pending: u64,
             start: struct {
                 target: @import("antfly_local_sources").system_catalog_domain.Target,
@@ -12122,11 +12143,17 @@ pub const MetadataHttpService = struct {
         // Give recovery the first page every turn. An all-receipt page
         // advances its own cursor and leaves this turn's installation
         // budget available to the independent catalog scan.
-        fn next(self: *@This(), a: std.mem.Allocator, store: anytype, group: u64, deadline: u64, comptime migrate: bool, comptime name: []const u8) !?Work {
+        fn next(self: *@This(), a: std.mem.Allocator, store: anytype, group: u64, deadline: u64, comptime selection: Selection, comptime name: []const u8) !?Work {
+            // A marked table stays queued through prepare and is removed
+            // atomically on activation or DROP. No historical receipt scan.
+            if (comptime selection == .fresh) {
+                const id = try store.nextFreshStatement(group, &self.fresh_after, .{ .deadline_ns = deadline }) orelse return null;
+                return .{ .initialize = id };
+            }
             if (try store.nextPendingStatement(group, &self.pending, .{ .deadline_ns = deadline })) |id|
                 return .{ .recover_pending = id };
-            if (comptime migrate or std.mem.endsWith(u8, name, "*")) {
-                const prefix: ?[]const u8 = if (comptime migrate) null else name[0 .. name.len - 1];
+            if (comptime selection != .recover or std.mem.endsWith(u8, name, "*")) {
+                const prefix: ?[]const u8 = if (comptime selection != .recover) null else name[0 .. name.len - 1];
                 const candidate = try store.nextActivationCandidate(a, group, prefix, &self.scan, .{ .deadline_ns = deadline }) orelse return null;
                 return .{ .start = .{ .target = candidate.target, .id = candidate.id } };
             }
@@ -12152,32 +12179,39 @@ pub const MetadataHttpService = struct {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const runtime = @import("root");
         const name = if (@hasDecl(runtime, "statement_qualification_table")) runtime.statement_qualification_table else "";
-        const migrate = @hasDecl(runtime, "statement_migrate") and runtime.statement_migrate;
+        const selection = comptime ActivationCursor.Selection.configured();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const work = try cursor.next(a, store, self.metadata_group_id, deadline, migrate, name) orelse return;
+        const work = try cursor.next(a, store, self.metadata_group_id, deadline, selection, name) orelse return;
         const table = switch (work) {
             .start => |candidate| return startStatementMigration(self, candidate.target, candidate.id, installer, deadline, cancellation) catch |err| switch (err) {
                 error.MountedTimelineMigrationDisabled => return,
                 else => return err,
             },
-            .recover_pending => |id| id,
+            .recover_pending, .initialize => |id| id,
         };
         // Bound scanning independently of delivery.
-        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse return;
+        const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse {
+            if (work == .initialize)
+                return startStatementMigration(self, null, table, installer, deadline, cancellation);
+            return;
+        };
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
         const allowance = @as(u64, @intCast(plan.ranges.len)) * 2 * std.time.ns_per_s;
         try activateStatementFor(self, table, null, installer, .{ .deadline_ns = deadline +| allowance, .cancellation = cancellation });
     }
 
-    fn startStatementMigration(self: anytype, target: @import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
+    fn startStatementMigration(self: anytype, target: ?@import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const group = self.metadata_group_id;
-        const binding = try store.resolveSystemCatalogTable(scratch.allocator(), group, target) orelse return;
+        const binding = (if (target) |qualified|
+            try store.resolveSystemCatalogTable(scratch.allocator(), group, qualified)
+        else
+            try store.getTable(scratch.allocator(), group, expected_id orelse return error.InvalidTableTransitionFence)) orelse return;
         if (expected_id) |id| if (binding.table_id != id) return;
         if (binding.statement_timeline != null) return;
         const name = binding.name;
@@ -12185,6 +12219,7 @@ pub const MetadataHttpService = struct {
         if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return;
         const record = view.tables[0];
         if (record.table_id != binding.table_id or record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
+        if (!ActivationCursor.Selection.configured().allowsInitial(record)) return;
         // Never prepare a partial restore or an in-flight storage/schema
         // migration. The durable prepare CAS rechecks the full definition,
         // transition generation, active locks and SQL participants.
@@ -12984,6 +13019,9 @@ pub const MetadataHttpService = struct {
                 return driver.checkpoint();
             }
             const expected = initial orelse return error.MissingStatementPreparation;
+            // Recheck the authoritative record after the leader read barrier.
+            // The scan and the catalog binding are only discovery hints.
+            if (!ActivationCursor.Selection.configured().allowsInitial(current)) return error.InvalidTableTransitionFence;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             try expected.check(intent);
             // Only gate new proposals. An earlier leader may already have
@@ -23763,10 +23801,25 @@ test "statement frontier legacy replay preserves later split ranges after slow n
     try std.testing.expectEqual(69 * std.time.ns_per_s, request.deadline_ns.?);
 }
 
+test "statement frontier legacy replay fresh selection requires a durable table marker" {
+    const Selection = MetadataHttpService.ActivationCursor.Selection;
+    var table: metadata_table_manager.TableRecord = .{ .table_id = 17, .name = "hourly_events" };
+    try std.testing.expect(!Selection.fresh.allowsInitial(table));
+    try std.testing.expect(Selection.migrate.allowsInitial(table));
+    table.requires_statement_timeline = true;
+    try std.testing.expect(Selection.fresh.allowsInitial(table));
+    table.requires_statement_timeline = false;
+    try std.testing.expect(!Selection.fresh.allowsInitial(table));
+}
+
 test "statement frontier legacy replay advances catalog across full receipt pages" {
     const Cursor = MetadataHttpService.ActivationCursor;
     const Store = struct {
         scans: usize = 0,
+        fn nextFreshStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
+            after.* += 1;
+            return after.*;
+        }
         fn nextPendingStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
             // 65 completed receipts followed by one unresolved preparation.
             after.* = @min(after.* + 32, 66);
@@ -23778,16 +23831,31 @@ test "statement frontier legacy replay advances catalog across full receipt page
             return .{ .id = self.scans, .target = .{ .table = "eligible" } };
         }
     };
-    var store = Store{};
-    var cursor = Cursor{};
-    for (1..3) |step| {
-        const result = (try cursor.next(std.testing.allocator, &store, 1, 0, true, "")).?;
-        try std.testing.expectEqual(@as(?u64, step), result.start.id);
-        try std.testing.expectEqual(step * 32, cursor.pending);
+    inline for ([_]Cursor.Selection{ .recover, .fresh, .migrate }) |selection| {
+        var store = Store{};
+        var cursor = Cursor{};
+        if (selection == .fresh) {
+            for (1..4) |id| {
+                const work = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, "")).?;
+                try std.testing.expectEqual(id, work.initialize);
+            }
+            try std.testing.expectEqual(0, cursor.pending);
+            try std.testing.expectEqual(0, store.scans);
+            continue;
+        }
+        for (1..3) |step| {
+            const result = try cursor.next(std.testing.allocator, &store, 1, 0, selection, "");
+            if (selection == .recover) {
+                try std.testing.expect(result == null);
+            } else {
+                try std.testing.expectEqual(@as(?u64, step), result.?.start.id);
+            }
+            try std.testing.expectEqual(step * 32, cursor.pending);
+        }
+        const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, "")).?;
+        try std.testing.expectEqual(66, pending.recover_pending);
+        try std.testing.expectEqual(@as(usize, if (selection == .recover) 0 else 2), store.scans);
     }
-    const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, true, "")).?;
-    try std.testing.expectEqual(66, pending.recover_pending);
-    try std.testing.expectEqual(2, store.scans);
 }
 
 test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {

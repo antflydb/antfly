@@ -115,6 +115,14 @@ def test_hourly_committed_participant_loss(
         marker.unlink(missing_ok=True)
 
 
+@pytest.fixture
+def terminal_events(monkeypatch):
+    # Enable the same durable-apply observations as debt_cluster before
+    # starting any of the disjoint group's voter processes.
+    monkeypatch.setenv("ANTFLY_HOURLY_RETIREMENT", "1")
+
+
+@pytest.mark.usefixtures("terminal_events")
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
     or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
@@ -251,7 +259,10 @@ def exercise_participant_loss(
         def active():
             response = session.post(urls[0] + "/query", json=query, timeout=10)
             state = activated_read(response, len(groups))
-            assert state in ("legacy", "active"), state
+            if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
+                assert state in ("http_503", "query_503", "active"), state
+            else:
+                assert state in ("legacy", "active"), state
             return state == "active"
 
         assert wait_until(active, timeout_s=90, interval_s=0.25), activation_errors(

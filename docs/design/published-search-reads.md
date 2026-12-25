@@ -29,6 +29,113 @@ scope. Preserve existing Lite data and ordinary single-request reads.
 - [ ] Open an existing Lite database and verify unchanged writes, search,
   permissions and recovery without distributed configuration.
 
+**Main implementation evidence** (release gates remain open)
+
+- Run 1575 passed 161 build steps with 200 test passes under
+  `-Dstatement-timeline=fresh -Dstatement-mounted-migration=true`.
+  This covers metadata, statement admission, ranked cohorts and mounted
+  workers, including isolated QuePaxa prefix validation. Run 1576 exposed
+  a duplicate control-loop error case in the full distributed build.
+- Run 1578 passed 63 build steps including queue ordering, cold reopen,
+  DROP and fresh-only selection. It did not test loss of leadership after
+  PREPARE. Review found that retiring a prior frontier removed queued work
+  too early. Run 1579 identified a missing storage projection and child
+  query policy in the distributed build. Run 1580 passed 112 steps
+  with the queue repair and interrupted PREPARE regression.
+- Run 1584 passed 124 steps including 63 retained-reader tests and 80
+  additional test passes. Run 1587 explicitly requested published reads
+  and passed 500 checks over 20 replacements on four Raft shards. The
+  implicit request returned 422 because a coordinator admission hint
+  leaked into storage capability checks. Run 1590 passed the implicit
+  request after correcting that leak. All 550 reads across 20 replacements
+  were exact (429 materialized, 121 scans).
+- On 16 shards run 1592 hit a preparation 409 at seed offset 10,000.
+  Run 1593 completed 722 correct reads over 100 replacements, but compiler
+  overlap invalidated timing. Recheck after separating superseded diagnostic
+  cache refreshes from real topology conflicts. No mutation retry is allowed.
+- Run 1596 completed all 100 replacements, 709 exact reads and both
+  sentinel checks after the refresh fix. Compiler overlap again invalidated
+  timing. Run 1597 passed all 180 cases across the mounted Raft, QuePaxa,
+  ranked and retained suites. Runs 1599 and 1602 passed owner election and
+  committed participant loss on fresh local Raft clusters.
+- Run 1604 passed live and crash-after-acknowledgement checks. Hold
+  follower delivery, prove one durable decision and no seal or retirement,
+  then restart and issue one at_least histogram using the original receipt.
+  Repeat on QuePaxa and a remote coordinator before declaring parity.
+- Run 1600 rejected a restored table that answered through legacy routing
+  before initialization. Require a new timeline after all ranges restore
+  and rejection of the pre-restore floor. Runs 1605, 1608 and 1611
+  exposed a build boundary. The API kernel constructs staged restore
+  plans separately from the distributed runtime. Both must use the
+  destination policy before the plan is hashed. Run 1617 rebuilt all
+  86 steps with the API kernel policy. Run 1618 passed the three-voter
+  restore regression. It rejected the original revision token without
+  returning data and read the next hourly bucket on all three nodes
+  using the restored timeline as a lower bound.
+- QuePaxa run 1607 failed during mounted PREPARE. The authenticated
+  catalog listener omitted its verification capability. With enforced
+  verification advertised, run 1612 passed initialization, committed
+  the seed and verified its histogram. The test then lacked retirement
+  events. With the same observation fixture as Raft, run 1614 passed
+  both disjoint participant loss cases on seven data voters. A decided
+  commit recovered. An orphan prepare served 60 exact reads before
+  abort, seal and retirement. This tests full delivery and orphan
+  recovery, leaving early proposal acknowledgement as a separate gate.
+- Run 1619 passed the public API document identity and restore suites
+  (132 and 82 tests, zero leaks). Verify the accepted proposal carries
+  a revision token and the synchronous pending response omits it.
+- Local Raft published admission still uses a short driver try-lock for
+  term, mount and completed progress. A progress hint alone cannot certify
+  the current mount. Verify independent proof acquisition under contention.
+- Fresh creation persists a required-timeline marker. An initialization
+  index keyed by metadata group and table ID tracks marked tables from
+  CREATE through PREPARE. Activation and DROP remove work atomically.
+  The cursor is disposable. A new leader checks for a durable preparation
+  before attempting initial installation and revalidates owner identity.
+  A pending table may be placed but must reject ordinary data access.
+- The fresh comparison arm rejects even one successful legacy query.
+  It reports initial placement unavailability separately and accepts
+  no failed requests after the first native response.
+
+### Published admission design
+
+The HTTP default keeps the existing read barrier for legacy tables.
+On an active timeline, ordinary ranked and aggregation requests can
+instead use a locally completed prefix, including a prefix behind commit.
+Validate lineage, mount, term and completion before accepting the pinned
+storage window. Plan from the original request before the shard planner
+removes a minimum revision. A join companion, graph reader, continuation
+or explicit floor keeps its original admission requirements. A planner
+that declines the query restores the barrier outside the read activity
+and checks the route again before fallback.
+
+An owner can advertise support during ranked preparation. Use the same
+authenticated capture operation with an acknowledged capability bit.
+Missing support retains quorum admission. A response that omits the
+requested confirmation cannot prove a published capture. Losing a mount
+or term invalidates the proof. Local mutex contention can delay a check
+only within the remaining statement budget.
+
+### Commit acknowledgement
+
+For a fresh multi-shard public proposal, the coordinator applies COMMIT
+durably before it can transfer delivery to a bounded recovery worker.
+Check the original owner fence, transaction ID, timestamp, coordinator
+ordinal and ordered roster. A successful transfer returns HTTP 202 with
+`committed_pending` and an opaque `revision_token`. A caller may pass
+that token as `minimum_revision_token` in an `at_least` query. The
+token identifies the logical commit instant and confers no access.
+Publication waits for safe participant visibility, including resolution
+of earlier decisions. A queued job is a scheduling hint. Durable records
+must suffice to resume the decision after process loss.
+
+If a leader cannot validate or schedule the handoff, continue delivery
+in the foreground. Never abort or replay the mutation after commit.
+Preserve stronger guarantees for `write`, `query` and `full_index`.
+Stable sessions, restores and externally owned decisions retain their
+completion protocols. Qualify decision delivery separately from the
+full-index comparison workload, which still waits for index visibility.
+
 ### Admission and execution targets
 
 - [ ] Ordinary published reads choose a common logical instant from
@@ -196,10 +303,10 @@ runs always build from source against the current upstream main.
 Compile serially with `-Dstrip=true -j1` before measuring. Both candidate
 builds allow ordered workers and disable terminal tracing. Use
 `-Dstatement-timeline=off -Dstatement-ordered-apply=true` for the off
-control and `-Dstatement-timeline=migrate` for the rollout configuration.
+control and `-Dstatement-timeline=fresh` for the rollout configuration.
 Both select the same WAL workers without a runtime test switch. The upstream checkout receives no patches
 or candidate build flags. Compare upstream to off for changes outside
-activation, then off to migrate for the incremental timeline cost.
+activation, then off to fresh for the incremental timeline cost.
 
 The common workload uses the same authenticated local Raft fixture,
 table, seed, request bodies, full-index writes, alternating 24/120-row

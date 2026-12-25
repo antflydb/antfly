@@ -15,6 +15,12 @@
 
 //! Compiled owner of the api_kernel runtime entry points.
 
+// The API kernel plans staged restores before metadata sees the proposal.
+// Use the same destination policy as the distributed CREATE path.
+const options = @import("build_options");
+pub const statement_fresh = @hasDecl(options, "statement_fresh") and options.statement_fresh;
+pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
+
 pub const antfly_sources = @import("source_owner_common.zig");
 
 /// Native API consumers never import physical lake build sources.

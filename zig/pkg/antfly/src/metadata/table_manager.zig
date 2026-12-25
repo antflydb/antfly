@@ -148,7 +148,8 @@ pub fn privacyPolicyInstallationMatches(a: std.mem.Allocator, before: TableRecor
 }
 
 pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
-    return std.meta.eql(lhs.statement_timeline, rhs.statement_timeline) and
+    return lhs.requires_statement_timeline == rhs.requires_statement_timeline and
+        std.meta.eql(lhs.statement_timeline, rhs.statement_timeline) and
         std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
         (if (lhs.full_text_read_index) |name| if (rhs.full_text_read_index) |other| std.mem.eql(u8, name, other) else false else rhs.full_text_read_index == null) and
         @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
@@ -209,7 +210,8 @@ fn hashTableDefinitionPart(hasher: *std.crypto.hash.sha2.Sha256, value: []const 
 
 pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerprint {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    // Keep the original digest for every table without an activated timeline.
+    // Preserve every existing definition digest, including previously activated tables.
+    if (table.requires_statement_timeline) hasher.update("antfly-table-requires-statement-v1");
     if (table.statement_timeline) |timeline| {
         hasher.update("antfly-table-definition-statement-v1");
         hasher.update(&timeline.lineage);
@@ -1874,7 +1876,8 @@ pub const TableManager = struct {
             }
         }
         if (self.tables.get(record.table_id)) |existing| {
-            if (!std.meta.eql(existing.statement_timeline, record.statement_timeline))
+            if (existing.requires_statement_timeline != record.requires_statement_timeline or
+                !std.meta.eql(existing.statement_timeline, record.statement_timeline))
                 return error.StatementTimelineChanged;
             try validateObjectTableMutation(self.alloc, existing, record);
             try @import("antfly_local_sources").api_index_metadata.aliases.validateDependencyMutation(self.alloc, existing.indexes_json, record.indexes_json);
@@ -2715,6 +2718,7 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
     const restore_location = try alloc.dupe(u8, "");
     errdefer alloc.free(restore_location);
     return .{
+        .requires_statement_timeline = record.requires_statement_timeline,
         .statement_timeline = record.statement_timeline,
         .sql_persistence = record.sql_persistence,
         .storage = record.storage,
@@ -2832,6 +2836,7 @@ pub const TopologyEpoch = struct {
     hasher: std.hash.Wyhash,
     pub fn init(table: TableRecord, count: usize) !@This() {
         var hasher = std.hash.Wyhash.init(0);
+        if (table.requires_statement_timeline) hasher.update("antfly/requires-statement/v1");
         if (table.statement_timeline) |timeline| {
             try timeline.validate();
             hasher.update("antfly/statement-timeline/v1");
@@ -2913,6 +2918,9 @@ test "table manager preserves the statement timeline through projection and sche
     const original = TableDefinitionFingerprint{ 0x91, 0x28, 0x37, 0xff, 0x84, 0x83, 0x2b, 0x0c, 0xe6, 0x0f, 0x9a, 0x26, 0x49, 0x91, 0xcd, 0xd9, 0xc3, 0xa0, 0x31, 0xb6, 0x1e, 0x31, 0x3d, 0x9e, 0x1c, 0x45, 0xc4, 0xee, 0xd0, 0x4a, 0x61, 0x37 };
     try std.testing.expectEqual(original, tableDefinitionFingerprint(legacy));
     var active = legacy;
+    active.requires_statement_timeline = true;
+    try std.testing.expect(!std.meta.eql(original, tableDefinitionFingerprint(active)));
+    try std.testing.expect(!tableDefinitionsEqual(active, legacy));
     active.statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 };
     var manager = TableManager.init(a);
     defer manager.deinit();
@@ -2927,6 +2935,10 @@ test "table manager preserves the statement timeline through projection and sche
     const route = try cloneRoutingTable(a, copy);
     defer freeTable(a, route);
     try std.testing.expectEqual(active.statement_timeline, route.statement_timeline);
+    try std.testing.expect(route.requires_statement_timeline);
+    var downgrade = copy;
+    downgrade.requires_statement_timeline = false;
+    try std.testing.expectError(error.StatementTimelineChanged, manager.upsertTable(downgrade));
     const compact = try cloneCompactRoutingTable(a, route);
     defer freeTable(a, compact);
     try std.testing.expectEqual(active.statement_timeline, compact.statement_timeline);

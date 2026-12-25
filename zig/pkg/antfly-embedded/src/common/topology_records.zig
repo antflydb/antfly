@@ -23,6 +23,9 @@ pub const RelationPersistence = @import("relation_persistence.zig");
 pub const RelationPersistenceCodec = @import("relation_persistence_codec.zig");
 
 pub const TableRecord = struct {
+    /// Bound by distributed CREATE before replication. Remains true after
+    /// installation so the table cannot be silently downgraded by a rewrite.
+    requires_statement_timeline: bool = false,
     /// Internal activation decision. Ordinary table mutations preserve it.
     statement_timeline: ?StatementTimeline = null,
     /// Server-bound local row lifetime; never accepted as public table input.
@@ -107,7 +110,15 @@ pub const TableRecord = struct {
         }
     };
 
+    pub fn eligibleForFreshTimeline(self: TableRecord) bool {
+        return self.storage.engine == .local and self.storage_migration == null and
+            self.sql_persistence == null and self.sql_materialized_view_id == null and
+            self.read_schema_json.len == 0 and self.relational_retirement_json.len == 0 and
+            self.restore_backup_id.len == 0 and self.restore_location.len == 0;
+    }
+
     pub fn nativeJsonSkipField(self: TableRecord, comptime name: []const u8) bool {
+        if (comptime std.mem.eql(u8, name, "requires_statement_timeline")) return !self.requires_statement_timeline;
         return std.mem.eql(u8, name, "statement_timeline") and self.statement_timeline == null;
     }
 

@@ -318,6 +318,7 @@ pub const TableReadSource = struct {
 
     /// Requires a retained Raft ownership proof, not only a local apply lock.
     remote_statement_fences_safe: bool = false,
+    remote_published_prefix: bool = false,
     /// One non-replicated process owns all participating ranges. This
     /// never authorizes a remote capture or a standby read.
     standalone_statement_owner: bool = false,

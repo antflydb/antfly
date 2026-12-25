@@ -172,6 +172,8 @@ pub fn Server(comptime voters: usize) type {
                 .alloc = a,
                 .host = host,
                 .admin = routes.MetadataHttpServer.init(a, .{
+                    // ServiceAuth verifies signed catalog RPCs before dispatch.
+                    .internal_service_auth_capability = auth.capability(.enforce, credentials.verification_secret != null),
                     .secret_store = credentials.secret_store,
                     .setting_authority_secret = credentials.setting_authority_secret,
                     .setting_authority_issuer = credentials.setting_authority_issuer,

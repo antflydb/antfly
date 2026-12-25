@@ -117,6 +117,7 @@ fn catalogRouteFenceForGroup(
     const route = snapshot.route orelse return error.CatalogRouteFenceRequired;
     return .{
         .metadata_group_id = snapshot.metadata_group_id,
+        .requires_statement_timeline = snapshot.requires_statement_timeline,
         .statement_timeline = snapshot.statement_timeline,
         .metadata_incarnation = snapshot.metadata_incarnation,
         .catalog_revision = snapshot.catalog_revision,
@@ -1701,6 +1702,7 @@ const RoutePinnedCatalog = struct {
     routes: []const table_catalog.CatalogGroupRoute,
     metadata_group_id: u64,
     metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+    requires_statement_timeline: bool = false,
     statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
     catalog_revision: u64,
     table_id: u64,
@@ -1817,6 +1819,7 @@ const RoutePinnedCatalog = struct {
             if (route.group_id != group_id) continue;
             return .{
                 .metadata_group_id = self.metadata_group_id,
+                .requires_statement_timeline = self.requires_statement_timeline,
                 .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
@@ -1877,6 +1880,7 @@ fn routePinnedCatalogForFence(
         .table_name = table_name,
         .routes = route_storage,
         .metadata_group_id = fence.metadata_group_id,
+        .requires_statement_timeline = fence.requires_statement_timeline,
         .statement_timeline = fence.statement_timeline,
         .metadata_incarnation = fence.metadata_incarnation,
         .catalog_revision = fence.catalog_revision,
@@ -3573,6 +3577,7 @@ pub const ProvisionedTableReadSource = struct {
         route: ?table_catalog.CatalogGroupRoute,
         metadata_group_id: u64,
         metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+        requires_statement_timeline: bool = false,
         statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
         table_id: u64,
         catalog_revision: u64,
@@ -3598,6 +3603,7 @@ pub const ProvisionedTableReadSource = struct {
                 .admission_relation_minter = self.relation_owner_minter,
                 .admission_sql_relation_owner = if (self.relation_owner_minter) |minter| minter.owner else null,
                 .metadata_group_id = self.metadata_group_id,
+                .requires_statement_timeline = self.requires_statement_timeline,
                 .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
@@ -3648,7 +3654,7 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
-    /// prepareRoutedSpanRead completed the requested read-index barrier.
+    /// Each participant admits its requested consistency before pinning.
     /// Open all owners before fencing any of them. Keep DB addresses stable
     /// for the lifetime of the readers, including when this result moves.
     const RankedGroup = struct {
@@ -3664,6 +3670,7 @@ pub const ProvisionedTableReadSource = struct {
         encoded: []const u8,
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
+        published_admission: bool = false,
         admission_deadline_ns: ?u64,
         descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
@@ -3671,6 +3678,23 @@ pub const ProvisionedTableReadSource = struct {
 
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
+        }
+
+        fn publishedRemote(self: *@This()) bool {
+            const remote = self.prepared_remote orelse return false;
+            return self.published_admission and !self.needs_primary and self.graph_indexes.len == 0 and
+                self.catalog_fence.route.execution == .replicated and self.catalog_fence.statement_timeline != null and
+                remote.published_supported;
+        }
+
+        fn publishedLocal(self: *@This()) bool {
+            // Only the independent ranked reader owns a native visibility
+            // window. A join companion or a graph snapshot still needs
+            // the stronger admission path until it shares that window.
+            return self.route == .local and !self.needs_primary and self.graph_indexes.len == 0 and
+                self.catalog_fence.route.execution == .replicated and self.catalog_fence.statement_timeline != null and
+                self.source.read_safety_barrier.vtable.published_prefix != null and
+                self.published_admission;
         }
 
         fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
@@ -3695,12 +3719,11 @@ pub const ProvisionedTableReadSource = struct {
             admission.execution_deadline_ns = self.admission_deadline_ns;
             const group = self.catalog_fence.route.group_id;
             switch (self.route) {
-                .local => if (self.consistency != .stale) {
+                .local => if (self.consistency != .stale and !self.publishedLocal()) {
                     try admitRoutedStatementGroupWithRequest(self.alloc, self.source.catalog, self.source.read_safety_barrier, self.catalog_fence, group, self.table, .{ .search = admission });
                 },
                 .remote => |remote| {
                     const executor = self.source.distributedInternalExecutor();
-                    if (self.consistency != .stale) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
                     // A failed capture can leave an unconsumed remote
                     // preparation. A successful pin transferred ownership.
                     if (self.prepared_remote) |*prior| {
@@ -3711,6 +3734,9 @@ pub const ProvisionedTableReadSource = struct {
                         try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation)
                     else
                         try Client.Ranked.prepareForScope(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation);
+                    // Preparation negotiates capabilities and holds no reader.
+                    // Older owners still need quorum admission before capture.
+                    if (self.consistency != .stale and !self.publishedRemote()) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
                 },
             }
         }
@@ -3718,10 +3744,13 @@ pub const ProvisionedTableReadSource = struct {
         fn capture(raw: *anyopaque, a: std.mem.Allocator) !?sc.Fence {
             const self = get(raw);
             const req = self.request.*;
-            const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
+            const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .published_statement = self.publishedLocal(), .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
-                .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
+                .remote => |remote| if (self.publishedRemote())
+                    Client.capturePublished(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns)
+                else
+                    Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
@@ -4008,7 +4037,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (router) |r| if (r.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
             }
-            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .consistency = consistency, .admission_deadline_ns = admission_deadline };
+            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .consistency = consistency, .admission_deadline_ns = admission_deadline };
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
@@ -4202,12 +4231,14 @@ pub const ProvisionedTableReadSource = struct {
         ranked_graph_indexes: []const []const u8 = &.{},
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
         allow_recovery: bool = false,
+        published_admission: bool = false,
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
         alloc: std.mem.Allocator,
         routes: []table_catalog.CatalogGroupRoute,
         group_ids: []u64,
         metadata_group_id: u64,
         metadata_incarnation: ?metadata_api.MetadataClusterIncarnation,
+        requires_statement_timeline: bool = false,
         statement_timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline") = null,
         table_id: u64,
         catalog_revision: u64,
@@ -4244,6 +4275,7 @@ pub const ProvisionedTableReadSource = struct {
                 .admission_relation_minter = self.relation_owner_minter,
                 .admission_sql_relation_owner = if (self.relation_owner_minter) |minter| minter.owner else null,
                 .metadata_group_id = self.metadata_group_id,
+                .requires_statement_timeline = self.requires_statement_timeline,
                 .statement_timeline = self.statement_timeline,
                 .metadata_incarnation = self.metadata_incarnation,
                 .catalog_revision = self.catalog_revision,
@@ -5773,7 +5805,7 @@ pub const ProvisionedTableReadSource = struct {
                     },
                     else => return err,
                 };
-                return .{ .relation_owner_minter = owner_minter, .route = route.route, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
+                return .{ .relation_owner_minter = owner_minter, .route = route.route, .metadata_group_id = route.metadata_group_id, .requires_statement_timeline = route.requires_statement_timeline, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
             }
 
             const route = try table_catalog.routedGroupSnapshotUntil(alloc, self.catalog, table_name, key, deadline_ns);
@@ -5796,7 +5828,7 @@ pub const ProvisionedTableReadSource = struct {
                 },
                 else => return err,
             };
-            return .{ .relation_owner_minter = owner_minter, .route = route.route, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
+            return .{ .relation_owner_minter = owner_minter, .route = route.route, .metadata_group_id = route.metadata_group_id, .requires_statement_timeline = route.requires_statement_timeline, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = if (route.route) |value| value.identity_namespace.table_id else 0, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .activity = activity };
         }
         unreachable;
     }
@@ -5927,7 +5959,7 @@ pub const ProvisionedTableReadSource = struct {
                 return .{ .relation_owner_minter = switch (request) {
                     .scan => |span_scan| span_scan.opts.relation_owner_minter,
                     else => null,
-                }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
+                }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .requires_statement_timeline = route.requires_statement_timeline, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
             }
 
             const route = try requestRoutedDomainSnapshot(alloc, routing_catalog, table_name, from_key, to_key, request, deadline_ns, keys);
@@ -5955,7 +5987,7 @@ pub const ProvisionedTableReadSource = struct {
             return .{ .relation_owner_minter = switch (request) {
                 .scan => |span_scan| span_scan.opts.relation_owner_minter,
                 else => null,
-            }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
+            }, .alloc = alloc, .routes = routes, .group_ids = group_ids, .metadata_group_id = route.metadata_group_id, .requires_statement_timeline = route.requires_statement_timeline, .statement_timeline = route.statement_timeline, .metadata_incarnation = route.metadata_incarnation, .table_id = route.table_id, .catalog_revision = route.catalog_revision, .topology_epoch = route.topology_epoch, .routing_deadline_ns = deadline_ns, .activity = activity, .full_ranked_span = request == .search and keys == null and from_key.len == 0 and to_key.len == 0 };
         }
         unreachable;
     }
@@ -6480,6 +6512,9 @@ pub const ProvisionedTableReadSource = struct {
         var resolved: distributed_reachable.Rewrite = .{};
         defer resolved.deinit(alloc);
         var input = req;
+        // Admission belongs to this coordinator. Never transfer an HTTP
+        // default to a shard or use it to relax a secondary read.
+        input.prefer_published_statement = false;
         var indexes: []const []const u8 = &.{};
         if (reachable) {
             // A graph edge can have a different producer from either
@@ -6509,6 +6544,7 @@ pub const ProvisionedTableReadSource = struct {
                 .routes = span.routes,
                 .group_ids = span.group_ids,
                 .metadata_group_id = span.metadata_group_id,
+                .requires_statement_timeline = span.requires_statement_timeline,
                 .statement_timeline = span.statement_timeline,
                 .metadata_incarnation = span.metadata_incarnation,
                 .table_id = span.table_id,
@@ -6525,6 +6561,9 @@ pub const ProvisionedTableReadSource = struct {
         defer statementPhase(origin, start_ns, "released", 0);
         errdefer statementPhase(origin, start_ns, "failed", 0);
         const prepared = if (comptime hosted) &borrowed else span;
+        // Decide on the original request. The shard planner removes minimums
+        // and rewrites at_least to published after assigning the floor to us.
+        prepared.published_admission = !joining and ordinaryPublication(req, consistency);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
         var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
@@ -6680,13 +6719,17 @@ pub const ProvisionedTableReadSource = struct {
         var routed_source = self.*;
         routed_source.catalog = routing_session.catalog();
         const routed = &routed_source;
-        var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, consistency, readPreparationKindForQuery(req));
+        const defer_barrier = consistency == .read_index and ordinaryPublication(req, consistency) and
+            routed.local_read_source != null and routed.local_read_source.?.remote_statement_fences_safe and
+            routed.read_safety_barrier.vtable.published_prefix != null and
+            (try routing_session.tableRoutingView(table_name, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)))).timeline_installed;
+        var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, if (defer_barrier) .stale else consistency, readPreparationKindForQuery(req));
         defer prepared.deinit();
         const group_ids = prepared.group_ids;
         if (timing) |*timer| timer.prepare_end = platform_time.monotonicNs();
         if (group_ids.len == 0) return null;
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
-        try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
+        if (group_ids.len > 1) try validateQueryIdentity(alloc, routed.catalog, table_name, req);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
         const pinned_reachable = (routed_statement or group_ids.len > 1) and try distributed_reachable.hasPredicate(alloc, req);
@@ -6724,6 +6767,15 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         if (req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
+        if (defer_barrier) {
+            // The owner planner declined this shape. Restore the original
+            // admission guarantee before any fallback can touch storage.
+            prepared.releaseActivity();
+            try routed.prepareGroupsForReadAdmission(alloc, group_ids, .{ .search = req }, consistency);
+            prepared.activity = routed.beginPreparedRead(table_name, readPreparationKindForQuery(req));
+            try table_catalog.validateCatalogRouteFenceUntil(alloc, routed.catalog, table_name, prepared.fenceAt(0, prepared.routing_deadline_ns, req.cancellation), prepared.routing_deadline_ns);
+            if (group_ids.len > 1) try validateQueryIdentity(alloc, routed.catalog, table_name, req);
+        }
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
@@ -9665,7 +9717,7 @@ pub const HostedProvisionedTableReadSource = struct {
         if (!(@import("builtin").is_test and self.testing_allow_non_global_graph_metric_fanout)) {
             try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         }
-        try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
+        if (group_ids.len > 1) try validateQueryIdentity(alloc, self.catalog, table_name, req);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
         const pinned_reachable = try distributed_reachable.hasPredicate(alloc, req);
         const start_ns = self.monotonicNs();
@@ -11698,6 +11750,21 @@ fn validateRequiredIdentityGenerations(
 /// An explicit published query can use a proven earlier set. An implicit
 /// linearizable request, scalar minimum or retained cut keeps its barrier.
 /// A vector floor is checked against every acquired reader before use.
+fn ordinaryPublication(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) bool {
+    if (req.read_mode == .at_least or req.hasDistributedFloor() or req.minimum_revision_token != null or
+        req.search_after.len != 0 or req.search_before.len != 0) return false;
+    return permitsPublishedCut(req, if (req.prefer_published_statement and consistency == .read_index) .stale else consistency);
+}
+
+test "retained read client search cohort published admission only relaxes the public default on ordinary requests" {
+    const expect = std.testing.expect;
+    try expect(!ordinaryPublication(.{}, .read_index));
+    try expect(ordinaryPublication(.{ .prefer_published_statement = true }, .read_index));
+    try expect(ordinaryPublication(.{ .read_mode = .published }, .read_index));
+    try expect(!ordinaryPublication(.{ .read_mode = .at_least, .minimum_revision = 3 }, .read_index));
+    try expect(!ordinaryPublication(.{ .prefer_published_statement = true, .minimum_revision_token = "floor" }, .read_index));
+}
+
 fn permitsPublishedCut(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) bool {
     if (req.minimum_revision != null or req.native_query_cut != null or req.remote_snapshot != null) return false;
     if (req.read_mode) |mode| {
@@ -13300,6 +13367,12 @@ fn validateResolvedDocFilterForGroups(
         ctx.namespace.shard_id,
         ctx.namespace.range_id,
     );
+}
+
+fn validateQueryIdentity(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.SearchRequest) !void {
+    var budget = catalog.budget(queryRoutingDeadline(catalog, req));
+    budget.cancellation = req.cancellation orelse .none;
+    try table_catalog.validateIdentityWithBudget(alloc, catalog, table_name, false, budget);
 }
 
 fn tableReadsValidateDocIdentityReadyForMultiGroup(
@@ -15104,6 +15177,7 @@ fn queryHostedAcrossGroupsAtGenerations(
         .table_name = table_name,
         .routes = route_snapshot.routes,
         .metadata_group_id = route_snapshot.metadata_group_id,
+        .requires_statement_timeline = route_snapshot.requires_statement_timeline,
         .statement_timeline = route_snapshot.statement_timeline,
         .metadata_incarnation = route_snapshot.metadata_incarnation,
         .catalog_revision = route_snapshot.catalog_revision,

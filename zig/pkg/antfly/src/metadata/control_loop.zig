@@ -725,6 +725,7 @@ test "metadata control loop rewrites desired topology after finalized split" {
             errdefer alloc.free(out);
             for (self.tables, 0..) |record, i| out[i] = .{
                 .table_id = record.table_id,
+                .requires_statement_timeline = record.requires_statement_timeline,
                 .statement_timeline = record.statement_timeline,
                 .name = try alloc.dupe(u8, record.name),
                 .placement_role = try alloc.dupe(u8, record.placement_role),

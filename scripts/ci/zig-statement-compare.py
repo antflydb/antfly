@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ARMS = ("upstream", "off", "migrate")
+ARMS = ("upstream", "off", "fresh")
 
 
 def git(path, *args):

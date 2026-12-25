@@ -7177,6 +7177,7 @@ pub const ProvisionedTableWriteSource = struct {
     backup_local_node_id: ?u64 = null,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
+    decision_handoff: ?distributed_txn.DecisionHandoff = null,
     sealed_retirement: ?distributed_txn.SealedRetirement.Port = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
@@ -11998,6 +11999,7 @@ pub const ProvisionedTableWriteSource = struct {
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
         try fence.validate();
+        try fence.requireStatementReady();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
             @min(deadline_ns, fence_deadline)
         else
@@ -12055,7 +12057,7 @@ pub const ProvisionedTableWriteSource = struct {
             const budget = self.catalog.budget(admission_deadline_ns);
             var routing = (try table_catalog.captureTableRouting(alloc, self.catalog, table_name, budget, true)) orelse return error.TopologyChanged;
             errdefer routing.deinit(alloc);
-            if (!decision) try routing.validateGroupFence(fence, budget);
+            try routing.validateGroupFence(fence, budget);
             try cancellation.check();
             try fence.admission_cancellation.check();
             out.* = routing;
@@ -23551,6 +23553,7 @@ pub const ProvisionedTableWriteSource = struct {
             .{
                 .completion = completion,
                 .completion_context = context,
+                .decision_handoff = if (live_catalog and attempt == .ephemeral and owned_prepare == null and tables.len == 1) self.decision_handoff else null,
                 .sealed_retirement = if (live_catalog and attempt == .ephemeral) self.sealed_retirement else null,
                 .retain_terminal = attempt != .ephemeral,
                 .fresh_retained_id = attempt == .first,
@@ -29690,6 +29693,11 @@ test "retained read client search cohort raw fanout requires a timeline decision
         .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
         .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
     };
+    fence.requires_statement_timeline = true;
+    var pending = fence;
+    pending.statement_timeline = null;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ensureRoutedGroupBatch(alloc, &grouped, pending));
+    try std.testing.expectEqual(@as(usize, 0), grouped.items.len);
     _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
     _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
     fence.route = .{ .group_id = 11, .range_id = 12, .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 12 } };
@@ -29703,6 +29711,7 @@ fn ensureRoutedGroupBatch(
     fence: metadata_api.CatalogRouteFence,
 ) !*GroupBatch {
     try fence.validate();
+    try fence.requireStatementReady();
     const route = fence.route;
     const identity_namespace = docIdentityNamespaceFromCatalog(route.identity_namespace);
     for (grouped.items) |*group| {
