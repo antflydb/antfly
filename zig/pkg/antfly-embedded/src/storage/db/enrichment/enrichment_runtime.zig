@@ -32769,14 +32769,15 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     if (current.status != .accepted and current.status != .recovered and current.status != .needs_review) return null;
     if (current.status == .needs_review and (current.reasons.len == 0 or
         !(std.mem.eql(u8, current.reasons[0], "footer_only") or std.mem.eql(u8, current.reasons[0], "garbled_text") or std.mem.eql(u8, current.reasons[0], "uncovered_text_regions")))) return null;
-    // Only an accepted alternate or a saved review suggestion can clear
+    // Only an accepted alternate or a corroborating suggestion can clear
     // the alternate's failure state. In particular, a conflicting stamp
     // is rejected before it enters the candidate text. A literal comparison
     // alone would miss that disagreement. Keep terminal evidence visible
     // and leave interrupted reads available for an explicit bounded retry.
     const alternate_needs_review = if (next.ocr_recovery) |attempt| check: {
         switch (attempt.outcome) {
-            .recovered, .review => break :check false,
+            .recovered => break :check false,
+            .review => break :check !try grounded_page.confirmsLiteral(a, next, prior.text),
             .rejected, .partial => break :check true,
             .failed => {},
         }
@@ -32793,7 +32794,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
         // from a missing receipt during a rolling upgrade.
         if (!diagnostic.terminalSkip()) return null;
         break :check true;
-    } else false;
+    } else doc.hasGroundedCandidate(next);
     // If neither reading subsumes the other a person must resolve the
     // disagreement. Never claim that a longer or older reading is verified.
     const covers_candidate = try preservesTranscript(a, next, prior);
@@ -66667,6 +66668,48 @@ test "content aware OCR retains a verified literal without contaminating groundi
     prior.source_sha256 = null;
     try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
     prior.source_sha256 = @constCast(&digest);
+    var suggestion = candidate;
+    suggestion.ocr_rendered_width = 600;
+    suggestion.ocr_rendered_height = 700;
+    suggestion.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .review);
+    for ([_]struct { text: []const u8, disputed: bool, width: u32 = 600, reader: []const u8 = "alternate" }{
+        .{ .text = "Open  weekdays from nine until five  \n← →\nABCD00000012", .disputed = false },
+        .{ .text = "Open weekends from noon until six\nABCD00000012", .disputed = true },
+        .{ .text = "ABCD00000012", .disputed = true },
+        .{ .text = prior.text, .width = 300, .disputed = true },
+        .{ .text = prior.text, .reader = "other", .disputed = true },
+        .{ .text = "", .disputed = true },
+    }) |case| {
+        suggestion.grounded_page_json = try std.json.Stringify.valueAlloc(a, grounded_page.Page{
+            .width = 600,
+            .height = 700,
+            .recovery_reader = case.reader,
+            .candidates = &.{.{ .box = .{ 0, 0, @floatFromInt(case.width), 700 }, .text = case.text }},
+        }, .{});
+        for ([_]LiteralSelection{ .migration, .review }) |mode| {
+            const retained = (try retainLiteral(a, mode, prior, suggestion, "units", 7, "fp", digest)).?;
+            try std.testing.expectEqualStrings(prior.text, retained.text);
+            try std.testing.expectEqualStrings(suggestion.grounded_page_json.?, retained.grounded_page_json.?);
+            const quality = doc.pageQuality(retained);
+            try std.testing.expectEqual(case.disputed, quality.status == .needs_review);
+            try std.testing.expectEqual(case.disputed, doc.pageTasks(retained).?.ocr == .partial);
+            if (case.disputed) try std.testing.expectEqualStrings("literal_disagreement", quality.reasons[0]);
+            try std.testing.expect(quality.reviewReason(retained, 2) == null);
+        }
+    }
+    var redacted = prior;
+    redacted.text = @constCast("[redacted] from nine until five\nABCD00000012");
+    const guarded = (try retainLiteral(a, .review, redacted, suggestion, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings("redaction_marker", doc.pageQuality(guarded).reasons[1]);
+    var unbound = suggestion;
+    unbound.ocr_recovery = null;
+    const unchecked = (try retainLiteral(a, .migration, prior, unbound, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(unchecked).reasons[0]);
+    for ([_][]const u8{ "{}", "{", "{\"candidates\":[]}" }) |invalid| {
+        suggestion.grounded_page_json = @constCast(invalid);
+        const retained = (try retainLiteral(a, .review, prior, suggestion, "units", 7, "fp", digest)).?;
+        try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(retained).reasons[0]);
+    }
     // A crop can disagree even when the published footer matches the
     // frozen page. The conflict is in the receipt, not the primary text.
     var rejected = candidate;
@@ -66909,7 +66952,16 @@ test "content aware OCR migration binds the physical publication and recomputes 
     defer ctx.deinit();
     var next = saved;
     next.text = @constCast("ABCD00000012");
-    next.grounded_page_json = @constCast("{}");
+    next.ocr_rendered_width = 600;
+    next.ocr_rendered_height = 700;
+    const grounding = try std.json.Stringify.valueAlloc(a, grounded_page.Page{
+        .width = 600,
+        .height = 700,
+        .recovery_reader = "alternate",
+        .candidates = &.{.{ .box = .{ 0, 0, 600, 700 }, .text = saved.text }},
+    }, .{});
+    defer a.free(grounding);
+    next.grounded_page_json = grounding;
     next.ocr_recovery = document_extraction_mod.Recovery.init("alternate", 1, .quality_retry, .review);
     next.extraction_warning = @constCast("; region_recovery=review_only; region_calls=1");
     try ctx.finalizeUnit(&next, true);

@@ -1907,7 +1907,14 @@ pub fn pageQuality(u: Unit) PageQuality {
     const warning = u.extraction_warning orelse "";
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
-    if (disputedLiteral(u)) return .{ .status = .needs_review, .reasons = if (hasUncoveredDetection(u)) &.{ "uncovered_text_regions", "literal_disagreement" } else &.{"literal_disagreement"} };
+    if (disputedLiteral(u)) {
+        const uncovered = hasUncoveredDetection(u);
+        if (std.ascii.findIgnoreCase(u.text, "[redacted]") != null) return .{
+            .status = .needs_review,
+            .reasons = if (uncovered) &.{ "uncovered_text_regions", "literal_disagreement", "redaction_marker" } else &.{ "literal_disagreement", "redaction_marker" },
+        };
+        return .{ .status = .needs_review, .reasons = if (uncovered) &.{ "uncovered_text_regions", "literal_disagreement" } else &.{"literal_disagreement"} };
+    }
     const literal = literalQuality(u, status);
     if (!hasUncoveredDetection(u)) {
         if (literal.status != .needs_review and hasRejectedVisual(u)) return .{ .status = .needs_review, .reasons = &.{"invalid_visual_geometry"} };

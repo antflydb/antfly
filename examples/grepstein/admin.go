@@ -729,6 +729,19 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
 		}
 		units, e := query(children)
+		// Reread the whole bounded window if an old acceptance needs
+		// checking. Never join a transcript to a different generation's
+		// evidence, or return either of them through discovery.
+		if e == nil && p.units == correctedUnits && slices.ContainsFunc(units, func(u map[string]any) bool {
+			prov := object(object(u["_source"])["provenance"])
+			method, _ := prov["method"].(string)
+			status, _ := object(prov["quality"])["status"].(string)
+			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
+			return needsAlternate(method, status, outcome)
+		}) {
+			children["fields"] = append(children["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
+			units, e = query(children)
+		}
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -785,8 +798,17 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 					quality["reasons"] = []string{"unverified_text_layer"}
 				}
 			}
-			counts[state]++
 			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
+			if p.units == correctedUnits && prov["method"] == "ocr_retained" && (state == "accepted" || state == "recovered") {
+				var g alternateEvidence
+				raw, err := json.Marshal(prov)
+				text, _ := object(u["_source"])["text"].(string)
+				if err != nil || json.Unmarshal(raw, &g) != nil || g.alternateDisagrees(text) {
+					state, partial = "needs_review", true
+					quality["reasons"] = []string{"literal_disagreement"}
+				}
+			}
+			counts[state]++
 			if !partial && (state == "accepted" || state == "recovered") {
 				continue
 			}

@@ -989,3 +989,38 @@ func TestOpenQualifiedReviewPage(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryRechecksRetainedAlternatePrivately(t *testing.T) {
+	for _, tc := range []struct {
+		suggestion string
+		disputed   bool
+	}{{"Weekends only\nAB12345678", true}, {"Weekdays only\nAB12345678", false}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "match_all") {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			frame, literal := "", ""
+			if strings.Contains(string(body), "provenance.grounded_page_json") {
+				frame = fmt.Sprintf(`{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":%q,"box":[0,0,500,900]}]}`, tc.suggestion)
+				literal = "Weekdays only\nAB12345678"
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_source":{"text":%q,"provenance":{
+                "page_number":1,"method":"ocr_retained","ocr_attempted":true,"ocr_used":true,
+                "tasks":{"ocr":"completed"},"quality":{"status":"accepted","version":1},
+                "ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,
+                "ocr_recovery":{"route":"quality_retry","outcome":"review","calls":1,"configured_model_sha256":%q}
+            }}}]}}]}`, literal, frame, reviewHash([]byte("alternate")))
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}}
+		p, _ := selectPipeline("v3_preserved")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		b, _ := json.Marshal(result)
+		if err != nil || strings.Contains(string(b), "AB12345678") || strings.Contains(string(b), "grounded_page_json") ||
+			strings.Contains(string(b), "literal_disagreement") != tc.disputed || strings.Contains(string(b), `"needs_review":1`) != tc.disputed {
+			t.Fatal(err, string(b))
+		}
+	}
+}

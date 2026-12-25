@@ -79,7 +79,7 @@ type reviewCandidates struct {
 	Items  []reviewCandidate `json:"candidates"`
 }
 
-func (g pageGeometry) reviewCandidates() *reviewCandidates {
+func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
 	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
 	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
@@ -113,6 +113,75 @@ func (g pageGeometry) reviewCandidates() *reviewCandidates {
 		}
 	}
 	return &page.reviewCandidates
+}
+
+// Older publications could accept a retained transcript by comparing it
+// only to the primary (often just a footer). Validate the private alternate
+// even when both previous generations agree with the searchable text.
+func needsAlternate(method, status, outcome string) bool {
+	return method == "ocr_retained" && (status == "accepted" || status == "recovered") && outcome == "review"
+}
+
+func (g alternateEvidence) alternateDisagrees(text string) bool {
+	switch g.Recovery.Outcome {
+	case "":
+		// A preflight failure may have left only a warning.
+		return g.Recovery != (recoveryReceipt{}) || strings.Contains(g.Warning, "; region_recovery=")
+	case "recovered":
+		return false // The alternate is already part of the primary reading.
+	case "review":
+		candidates := g.reviewCandidates()
+		if candidates == nil || g.Recovery.Route != "quality_retry" {
+			return true
+		}
+		item := candidates.Items[0]
+		b := item.Box
+		return b[0] != 0 || b[1] != 0 || b[2] != g.Width || b[3] != g.Height || !sameLiteral(text, item.Text)
+	default:
+		return true
+	}
+}
+
+// Mirror grounded_page.sameLiteral. Preserve signs, numbers, rows, cells,
+// and every token in the frozen reading. Only the alternate may add one
+// isolated navigation ornament between matching, unstructured lines.
+func sameLiteral(text, suggestion string) bool {
+	structured := strings.ContainsAny(text, "|\t<") || strings.ContainsAny(suggestion, "|\t<")
+	next := func(s *string) string {
+		for *s != "" {
+			var line string
+			line, *s, _ = strings.Cut(*s, "\n")
+			if line = strings.Trim(line, " \r"); line != "" {
+				return line
+			}
+		}
+		return ""
+	}
+	compared, ornament := false, false
+	for {
+		a, b := next(&text), next(&suggestion)
+		if a == "" || b == "" {
+			return compared && a == b
+		}
+		if !structured && compared && !ornament && b == "← →" && a != b {
+			ornament = true
+			b = next(&suggestion)
+		}
+		if a != b {
+			if structured {
+				return false
+			}
+			for a != "" || b != "" {
+				x, ax, _ := strings.Cut(a, " ")
+				y, by, _ := strings.Cut(b, " ")
+				if x != y {
+					return false
+				}
+				a, b = strings.TrimLeft(ax, " "), strings.TrimLeft(by, " ")
+			}
+		}
+		compared = true
+	}
 }
 
 // Only show the competing literal reading. The raw quality receipt can
@@ -150,16 +219,21 @@ func (g pageGeometry) retainedReading() *retainedReading {
 	return &retainedReading{v.Artifact, v.Generation, v.Candidate, v.Disputed}
 }
 
-type pageGeometry struct {
-	Quality   string          `json:"ocr_output_quality"`
+type alternateEvidence struct {
 	Width     int             `json:"ocr_rendered_width"`
 	Height    int             `json:"ocr_rendered_height"`
 	Grounding string          `json:"grounded_page_json"`
 	Recovery  recoveryReceipt `json:"ocr_recovery"`
-	Method    string          `json:"method"`
-	Page      int             `json:"page_number"`
-	Box       [4]float64      `json:"page_bbox"`
-	Regions   pageRegionsList `json:"text_regions"`
+	Warning   string          `json:"extraction_warning"`
+}
+
+type pageGeometry struct {
+	Quality string `json:"ocr_output_quality"`
+	alternateEvidence
+	Method  string          `json:"method"`
+	Page    int             `json:"page_number"`
+	Box     [4]float64      `json:"page_bbox"`
+	Regions pageRegionsList `json:"text_regions"`
 }
 
 // Fetch coordinates only for the opened page. The first query skips preceding
@@ -239,7 +313,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			body["limit"] = n
 			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions", "provenance.method"}
 			if admin {
-				body["fields"] = append(body["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.ocr_recovery", "provenance.grounded_page_json", "provenance.ocr_output_quality")
+				body["fields"] = append(body["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.ocr_recovery", "provenance.extraction_warning", "provenance.grounded_page_json", "provenance.ocr_output_quality")
 			}
 			if skip {
 				body["fields"] = []string{"unit_id"}
@@ -318,6 +392,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			if admin {
 				out["text"] = hit.Source.Text
 				if reading := geometry.retainedReading(); reading != nil {
+					reading.Disputed = reading.Disputed || geometry.alternateDisagrees(hit.Source.Text)
 					out["retained_literal"] = reading
 				}
 				if suggestions := geometry.reviewCandidates(); suggestions != nil {
