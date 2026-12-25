@@ -1149,6 +1149,21 @@ pub const Status = enum(u32) {
     invalid_standalone_native_owner = 1195,
     invalid_snapshot = 1196,
     snapshot_range_mismatch = 1197,
+    // Context host callbacks cross the compiled storage owner boundary.
+    stored_destination_authorization_missing = 1198,
+    stored_destination_authorization_invalid = 1199,
+    stored_destination_authorization_revoked = 1200,
+    stored_destination_credential_unsupported = 1201,
+    context_budget_exceeded = 1202,
+    context_dependency_not_owner = 1203,
+    context_dependent_unavailable = 1204,
+    context_search_unavailable = 1205,
+    context_source_feedback_cycle = 1206,
+    context_source_table_unavailable = 1207,
+    invalid_context_sources_config = 1208,
+    invalid_dependency_state = 1209,
+    unknown_context_source_table = 1210,
+    unsupported_context_predicate = 1211,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

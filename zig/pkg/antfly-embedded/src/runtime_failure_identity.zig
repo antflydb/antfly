@@ -1171,6 +1171,20 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_standalone_native_owner, .err = error.InvalidStandaloneNativeOwner },
     .{ .status = .invalid_snapshot, .err = error.InvalidSnapshot },
     .{ .status = .snapshot_range_mismatch, .err = error.SnapshotRangeMismatch },
+    .{ .status = .stored_destination_authorization_missing, .err = error.StoredDestinationAuthorizationMissing },
+    .{ .status = .stored_destination_authorization_invalid, .err = error.StoredDestinationAuthorizationInvalid },
+    .{ .status = .stored_destination_authorization_revoked, .err = error.StoredDestinationAuthorizationRevoked },
+    .{ .status = .stored_destination_credential_unsupported, .err = error.StoredDestinationCredentialUnsupported },
+    .{ .status = .context_budget_exceeded, .err = error.ContextBudgetExceeded },
+    .{ .status = .context_dependency_not_owner, .err = error.ContextDependencyNotOwner },
+    .{ .status = .context_dependent_unavailable, .err = error.ContextDependentUnavailable },
+    .{ .status = .context_search_unavailable, .err = error.ContextSearchUnavailable },
+    .{ .status = .context_source_feedback_cycle, .err = error.ContextSourceFeedbackCycle },
+    .{ .status = .context_source_table_unavailable, .err = error.ContextSourceTableUnavailable },
+    .{ .status = .invalid_context_sources_config, .err = error.InvalidContextSourcesConfig },
+    .{ .status = .invalid_dependency_state, .err = error.InvalidDependencyState },
+    .{ .status = .unknown_context_source_table, .err = error.UnknownContextSourceTable },
+    .{ .status = .unsupported_context_predicate, .err = error.UnsupportedContextPredicate },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
@@ -1753,6 +1767,31 @@ test "encrypted restore cancellation survives the metadata owner boundary" {
 
 test "snapshot rejection identities survive the storage owner boundary" {
     inline for (.{ error.InvalidSnapshot, error.SnapshotRangeMismatch }, 1196..) |err, code| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, code), @backingInt(value));
+        try std.testing.expectError(err, statusToError(value));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
+        try validateFailureEnvelope(value, &failure, abi.abi_version);
+    }
+}
+
+test "context host grants and source failures survive the storage owner boundary" {
+    inline for (.{
+        error.StoredDestinationAuthorizationMissing,
+        error.StoredDestinationAuthorizationInvalid,
+        error.StoredDestinationAuthorizationRevoked,
+        error.StoredDestinationCredentialUnsupported,
+        error.ContextBudgetExceeded,
+        error.ContextDependencyNotOwner,
+        error.ContextDependentUnavailable,
+        error.ContextSearchUnavailable,
+        error.ContextSourceFeedbackCycle,
+        error.ContextSourceTableUnavailable,
+        error.InvalidContextSourcesConfig,
+        error.InvalidDependencyState,
+        error.UnknownContextSourceTable,
+        error.UnsupportedContextPredicate,
+    }, 1198..) |err, code| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@as(u32, code), @backingInt(value));
         try std.testing.expectError(err, statusToError(value));
