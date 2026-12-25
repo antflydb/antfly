@@ -992,6 +992,45 @@ fn packPerLayerInputs(cfg: Config, rows: usize) bool {
     const elements = std.math.mul(usize, rows, cfg.num_hidden_layers * cfg.per_layer_input_dim) catch return false;
     return elements <= 64 * 1024 * 1024 / @sizeOf(f32);
 }
+fn metalStreamedGroups(rows: usize) bool {
+    return rows > metalFrameRows() and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_STREAMED_GROUPS");
+}
+fn metalStreamedGroupLayers(cfg: Config, rows: usize) usize {
+    return @max(@as(usize, 1), @min(cfg.num_hidden_layers, streamed_group_row_layers / rows));
+}
+/// A Metal forward projects every layer's input from the whole projection
+/// table when the packed result is small or when one streamed frame holds
+/// every layer. Either way it takes no host slice of the table.
+fn metalWholePackedInputs(cfg: Config, rows: usize) bool {
+    return packPerLayerInputs(cfg, rows) or (metalStreamedGroups(rows) and metalStreamedGroupLayers(cfg, rows) == cfg.num_hidden_layers);
+}
+/// Host bytes a Metal forward holds in widened slices of the per-layer
+/// projection table while its frames are open. A run cannot grow its host
+/// reservation after its numerical scope is entered, so the caller declares
+/// these bytes with the run.
+pub fn metalProjectionSliceHostBytes(cfg: Config, rows: usize) usize {
+    if (rows == 0 or metalWholePackedInputs(cfg, rows)) return 0;
+    const layer_bytes = cfg.per_layer_input_dim * cfg.hidden_size * @sizeOf(f32);
+    // A streamed frame's slices are released when it finishes; the pipelined
+    // schedule keeps the submitted group's beside the encoding group's.
+    const live_groups: usize = if (metalStreamedGroups(rows)) 2 else 3;
+    const group_layers = if (metalStreamedGroups(rows)) metalStreamedGroupLayers(cfg, rows) else metalLayerGroup(cfg, rows);
+    return live_groups * (group_layers * layer_bytes + 64 * 1024);
+}
+
+test "embeddinggemma2 Metal forwards declare the projection slices they hold" {
+    const cfg = Config{};
+    // Up to 1,365 rows the packed inputs fit 64 MiB; up to 4,096 one streamed
+    // frame holds all 24 layers. Neither slices the table.
+    for ([_]usize{ 1, 512, 1365, 1366, 2048, 3932, 4096 }) |rows| {
+        try std.testing.expect(metalWholePackedInputs(cfg, rows));
+        try std.testing.expectEqual(@as(usize, 0), metalProjectionSliceHostBytes(cfg, rows));
+    }
+    const layer_bytes = cfg.per_layer_input_dim * cfg.hidden_size * @sizeOf(f32);
+    try std.testing.expect(!metalWholePackedInputs(cfg, 4097));
+    try std.testing.expectEqual(2 * (23 * layer_bytes + 64 * 1024), metalProjectionSliceHostBytes(cfg, 4097));
+    try std.testing.expectEqual(2 * (12 * layer_bytes + 64 * 1024), metalProjectionSliceHostBytes(cfg, 8192));
+}
 
 test "embeddinggemma2 video cohorts cross former frame boundaries without singleton fallback" {
     try std.testing.expectEqual(@as(usize, 4), metalBatchCapacity(386, 4));
@@ -1335,9 +1374,8 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // while Metal prepared each one. A frame of several layers, streamed
     // layer by layer, keeps the device fed; its layers stay within
     // `streamed_group_row_layers` so retained activations stay bounded.
-    const streamed_groups = cb.kind() == .metal and rows > metalFrameRows() and
-        !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_STREAMED_GROUPS");
-    const group_layers = if (streamed_groups) @max(@as(usize, 1), @min(cfg.num_hidden_layers, streamed_group_row_layers / rows)) else metalLayerGroup(cfg, rows);
+    const streamed_groups = cb.kind() == .metal and metalStreamedGroups(rows);
+    const group_layers = if (streamed_groups) metalStreamedGroupLayers(cfg, rows) else metalLayerGroup(cfg, rows);
     // Rolling two-slot schedule: retire only the completed predecessor.
     // Encoded MPS views belong to their frame, keeping two groups within
     // the admitted 128 KiB/row layer envelope without draining the successor.
@@ -1368,7 +1406,10 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // The reduced-precision source publishes the whole projection bank before
     // scaling and normalization. Preserve that GEMM geometry during capture.
     const rounded_capture = cb.kind() == .graph and (cb.arithmetic_publication_dtype == .bf16 or cb.arithmetic_publication_dtype == .f16);
-    const whole_packed = rounded_capture or (cb.kind() == .metal and packPerLayerInputs(cfg, rows));
+    // A streamed frame of every layer packs from the whole table as well: a
+    // host slice of all of it is 25 MiB the run did not declare, and a single
+    // text of 1,366 to about 4,000 tokens was refused for it.
+    const whole_packed = rounded_capture or (cb.kind() == .metal and metalWholePackedInputs(cfg, rows));
     var packed_first: usize = 0;
     packed_ple = if (whole_packed and cfg.num_hidden_layers <= frame_batch.slices.len)
         try packedPerLayerInputs(cb, cfg, embeddings, pw, rows, frame.owns)

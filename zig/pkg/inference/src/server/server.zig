@@ -51398,6 +51398,51 @@ test "embeddinggemma2 managed text tokenizer and HTTP choice abstention" {
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }
 
+test "embeddinggemma2 Metal embeds a single text at every length up to the limit" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
+    if (!platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Default budgets: a text of 1,366 to about 4,000 tokens, alone in its
+    // forward, was refused with ResourceLimitExceeded under them.
+    var node = try Node.init(a, .{ .models_dir = std.fs.path.dirname(model).?, .allow_unknown_models = true, .process_termination_available = true });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    node.session_manager.required_backend = .metal;
+    node.model_manager.session_manager.required_backend = .metal;
+    // One token a word after the prompt: packed (1,365 rows), one streamed
+    // frame of every layer (to 4,096) and streamed groups of fewer layers.
+    for ([_]usize{ 1300, 1400, 2040, 3900, 4090, 5000 }) |words| {
+        const text = try a.alloc(u8, words * 6);
+        defer a.free(text);
+        for (0..words) |i| @memcpy(text[i * 6 ..][0..6], "alpha ");
+        const alone = try node.embedDenseTextsFromPathWithExecutionControlAndTask(a, .{}, model, &.{text}, "RETRIEVAL_DOCUMENT", null);
+        defer {
+            for (alone) |vector| a.free(vector);
+            a.free(alone);
+        }
+        try std.testing.expectEqual(@as(usize, 1), alone.len);
+        try std.testing.expectEqual(@as(usize, 768), alone[0].len);
+        // The same text beside a short one runs in a compact cohort of other
+        // rows and another layer grouping.
+        const paired = try node.embedDenseTextsFromPathWithExecutionControlAndTask(a, .{}, model, &.{ text, "A fox jumps over a log." }, "RETRIEVAL_DOCUMENT", null);
+        defer {
+            for (paired) |vector| a.free(vector);
+            a.free(paired);
+        }
+        var dot: f64 = 0;
+        var norm: f64 = 0;
+        for (alone[0], paired[0]) |x, y| {
+            dot += @as(f64, x) * y;
+            norm += @as(f64, x) * x;
+        }
+        errdefer std.debug.print("embeddinggemma2 single text words={d} cosine={d:.6} norm={d:.6}\n", .{ words, dot, norm });
+        try std.testing.expectApproxEqAbs(@as(f64, 1), norm, 1e-4);
+        try std.testing.expect(dot >= 0.9999);
+    }
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+
 test "embeddinggemma2 ordered media matches official F32 oracle" {
     const model = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle = platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_MEDIA_ORACLE") orelse return error.SkipZigTest;
