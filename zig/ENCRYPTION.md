@@ -13535,6 +13535,13 @@ requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
 
+After merging `origin/main` at `38e1af4a47`, stripped Debug CLI
+`d220767eb95c` passed the encrypted APFS replacement drill in 128 seconds.
+The new voter installed the frozen checkpoint, the retained snapshot
+rewrap preserved the original snapshot, and a cold quorum requiring
+the new voter returned amount 94. COMMIT succeeded on this run, leaving
+unknown-outcome receipt resolution untested.
+
 The local replacement rerun on encrypted APFS passed in 108 seconds
 using the stripped Debug CLI (SHA-256
 `6594dd7917ebe009fc2b01f984445f37b4450bf88a4c2138dcf45685310dbf22`).
