@@ -18,9 +18,24 @@
 #
 #   server.sh start <name> <port> ours x [ENV=V]...     # $ANTFLY_BIN run, models from the model store
 #   server.sh start <name> <port> llama <model.gguf>    # $LLAMA_BIN/llama-server -ngl 99 -c ${LLAMA_CTX:-8192} -np 1
+#   server.sh start <name> <port> vllm <model dir>      # $VLLM_PY -m vllm ... serve, served as <name>, $VLLM_ARGS appended
 #   server.sh stop <name>
 #
 # LLAMA_CTX is llama-server's context (default 8192).
+#
+# vLLM runs offline from a local checkpoint directory with VLLM_PY (default
+# ~/ref/torch/bin/python) and one sequence at a time. Pass its context and
+# memory share in VLLM_ARGS, e.g. "--max-model-len 140000
+# --gpu-memory-utilization 0.4": its default share is 0.9 of the device, which
+# on a unified-memory host is most of the machine. Triton compiles a C
+# extension at startup: without the Python development headers installed, set
+# VLLM_CPATH to a directory holding them (apt-get download libpython3.12-dev,
+# dpkg -x, then <dir>/usr/include/python3.12:<dir>/usr/include). Its start can
+# take several minutes (weights, then compiled kernels), so the wait is
+# START_WAIT seconds (default 180; use 900 for vLLM). A vLLM that exits
+# during start fails the command (status 1). On a unified-memory host its
+# start-up memory profile asserts when any other process frees memory
+# meanwhile ("Error in memory profiling"): start it again.
 #
 # RUN_ARGS adds arguments to our server, e.g. RUN_ARGS="--config chunks.json"
 # with {"inference":{"generation_batching":{"max_idle_prefill_chunk_size":512}}}.
@@ -29,7 +44,12 @@
 # ~/ref/llama.cpp-build/bin; logs and pid files go to $WORK/srv (default
 # ./cuda-reference). Each server gets its own session: our server forks the
 # worker that owns the device memory, and memory_probe.sh sums the session.
+#
+# On macOS (no setsid) a server runs as a plain background process; set
+# LLAMA_BIN to the Metal build. depth_bench.py then reads memory from
+# `footprint` over the server and its children.
 cmd=$1
+command -v setsid > /dev/null || setsid() { exec "$@"; }
 name=${2:?name}
 D=${WORK:-$PWD/cuda-reference}/srv
 mkdir -p "$D"
@@ -40,6 +60,8 @@ if [ "$cmd" = stop ]; then
     kill "$p" 2>/dev/null
     for i in $(seq 30); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
     kill -9 "$p" 2>/dev/null
+    # vLLM's engine is a child in the server's own session (setsid above).
+    kill -9 -- "-$p" 2>/dev/null
     : > "$pidfile"
   fi
   exit 0
@@ -48,12 +70,23 @@ port=$3; kind=$4; gguf=$5; shift 5
 LLAMA_BIN=${LLAMA_BIN:-$HOME/ref/llama.cpp-build/bin}
 if [ "$kind" = ours ]; then
   env "$@" setsid nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 $RUN_ARGS > "$D/$name.log" 2>&1 &
+elif [ "$kind" = vllm ]; then
+  mkdir -p "$D/$name.cwd"
+  (cd "$D/$name.cwd" || exit 1
+  CPATH=${VLLM_CPATH:-$CPATH} HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 \
+    setsid nohup "${VLLM_PY:-$HOME/ref/torch/bin/python}" -I -m vllm.entrypoints.cli.main serve "$gguf" --served-model-name "$name" \
+    --host 127.0.0.1 --port "$port" --max-num-seqs 1 $VLLM_ARGS > "$D/$name.log" 2>&1 &
+  echo $! > "$pidfile")
 else
   LD_LIBRARY_PATH=$LLAMA_BIN setsid nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
 fi
-echo $! > "$pidfile"
-for i in $(seq 180); do
-  if [ "$kind" = ours ]; then curl -s -o /dev/null "http://127.0.0.1:$port/" && break; else curl -s "http://127.0.0.1:$port/health" | grep -q ok && break; fi
+[ "$kind" = vllm ] || echo $! > "$pidfile"
+for i in $(seq "${START_WAIT:-180}"); do
+  case $kind in
+    ours) curl -s -o /dev/null "http://127.0.0.1:$port/" && break;;
+    vllm) curl -s -f -o /dev/null "http://127.0.0.1:$port/health" && break; kill -0 "$(cat "$pidfile")" 2>/dev/null || { echo "vllm exited: see $D/$name.log"; exit 1; };;
+    *) curl -s "http://127.0.0.1:$port/health" | grep -q ok && break;;
+  esac
   sleep 1
 done
 echo "started $name pid=$(cat "$pidfile") after ${i}s"

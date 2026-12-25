@@ -1,5 +1,18 @@
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Benchmark the publisher's BF16 Decider API on the same cases as test-decider-cuda."""
 
 import argparse
@@ -96,8 +109,9 @@ def main():
         "--lengths",
         type=int,
         nargs="+",
-        choices=range(2048, 16385, 2048),
-        help="Exact lengths for --long (default 2048 4096)",
+        choices=range(2048, 40961, 2048),
+        help="Exact lengths for --long (default 2048 4096); one length may go to"
+        " 38912, the last multiple under the runtime's 40,000-token limit",
     )
     fixtures.add_argument(
         "--extend", type=Path, help="Write the fixture with a fourth, 2048-token state"
@@ -105,7 +119,11 @@ def main():
     args = p.parse_args()
     if args.lengths and not args.long:
         p.error("--lengths requires --long")
-    if args.lengths and len(args.lengths) * max(args.lengths) > 16384:
+    if (
+        args.lengths
+        and len(args.lengths) > 1
+        and len(args.lengths) * max(args.lengths) > 16384
+    ):
         p.error("padded batch exceeds the 16384-token benchmark budget")
     cases = json.loads(args.fixture.read_text())
     model = Decider(args.checkpoint, fast=False)

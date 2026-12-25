@@ -24,7 +24,13 @@ kind is `ours` or `llama` as in serve_bench.py. Every request streams <tokens>
 greedy tokens with a nonce in the prompt, so the time to the first token is
 the prefill and the rest over tokens - 1 is a decode step at that depth
 (llama-server's chat stream withholds its first tokens, so its split is the
-request's wall time less its own predicted_ms). Arms
+request's wall time less its own predicted_ms). Any other kind (`vllm`) is an
+OpenAI chat server measured from its stream like ours. DEPTH_BODY is a JSON
+object of extra request fields keyed by arm name, e.g.
+'{"v":{"chat_template_kwargs":{"reasoning_effort":0}},"o":{"reasoning_effort":0}}'
+for a model whose template takes an effort. DEPTH_NONCE sets the first
+nonce, so servers measured in separate runs answer the same prompts and
+their texts in out.json compare. Arms
 run in the order given every repetition (pass ours, llama, ours as three arms
 to interleave). With a server pid (server.sh's pid file) the device MiB
 nvidia-smi attributes to the server's session and the session's resident set
@@ -33,11 +39,14 @@ with the mean device utilization of the other tenants' processes (`others=`,
 a request: timings taken while another job has the device are not comparable
 with ones taken alone). A
 refused or failed request is reported with its status and body, not dropped.
-Start llama-server with LLAMA_CTX at least the depth plus <tokens>. Run under
+On macOS the device column is the
+`footprint` of the server and its children (Metal buffers are in it) and
+`others=` is 0: hold the host's lock instead. Start llama-server with
+LLAMA_CTX at least the depth plus <tokens>. Run under
 `flock ~/gpu-timing.lock` on a shared host.
 """
 
-import json, os, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
+import json, os, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prompts
@@ -49,16 +58,62 @@ out, reps, depths, tokens = (
     int(sys.argv[4]),
 )
 arms = [(a.split("=", 4) + [""])[:5] for a in sys.argv[5:]]
+extra_body = json.loads(os.environ.get("DEPTH_BODY", "{}"))
+
+
+DARWIN = sys.platform == "darwin"
 
 
 def session(pid):
+    """The session a server runs in; on macOS the server's own pid."""
+    if DARWIN:
+        return str(pid)
     return subprocess.run(
         ["ps", "-o", "sid=", "-p", pid], capture_output=True, text=True
     ).stdout.strip()
 
 
+def tree(root):
+    """A process and its descendants (macOS)."""
+    children = {}
+    for line in subprocess.run(
+        ["ps", "-e", "-o", "pid=,ppid="], capture_output=True, text=True
+    ).stdout.split("\n"):
+        f = line.split()
+        if len(f) == 2:
+            children.setdefault(f[1], []).append(f[0])
+    out, todo = [], [root]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        todo += children.get(p, [])
+    return out
+
+
+def darwin_memory(root):
+    """(footprint MiB, resident MiB) of a server and its children. On Apple
+    silicon the footprint holds the Metal buffers, so it is the device column."""
+    foot = rss = 0
+    for p in tree(root):
+        text = subprocess.run(
+            ["footprint", "-p", p], capture_output=True, text=True
+        ).stdout
+        m = re.search(r"Footprint: ([\d.]+) (KB|MB|GB)", text)
+        if m:
+            foot += (
+                float(m.group(1)) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[m.group(2)]
+            )
+        r = subprocess.run(
+            ["ps", "-o", "rss=", "-p", p], capture_output=True, text=True
+        ).stdout.strip()
+        rss += int(r or 0)
+    return int(foot), rss // 1024
+
+
 def memory(sid):
     """(device MiB, resident MiB) of every process in a session."""
+    if DARWIN:
+        return darwin_memory(sid)
     device = 0
     rows = subprocess.run(
         [
@@ -85,7 +140,10 @@ def memory(sid):
 
 
 def other_load(sid):
-    """Device utilization (percent) of compute processes outside a session: the other tenants."""
+    """Device utilization (percent) of compute processes outside a session: the
+    other tenants. macOS has no per-process GPU counter: 0 (hold the host's lock)."""
+    if DARWIN:
+        return 0
     total = 0
     try:
         rows = subprocess.run(
@@ -119,7 +177,7 @@ class Sampler(threading.Thread):
             self.done.wait(0.5)
 
 
-def call(kind, url, model, text, n):
+def call(kind, url, model, text, n, extra=None):
     body = {
         "model": model,
         "max_tokens": n,
@@ -131,6 +189,7 @@ def call(kind, url, model, text, n):
     }
     if kind == "llama":
         body["cache_prompt"] = False
+    body.update(extra or {})
     path = "/ai/v1/generate" if kind == "ours" else "/v1/chat/completions"
     r = {"text": ""}
     start = time.time()
@@ -151,7 +210,14 @@ def call(kind, url, model, text, n):
             if j.get("error"):
                 r["error"] = str(j["error"])[:400]
             for c in j.get("choices") or []:
-                piece = (c.get("delta") or {}).get("content") or ""
+                delta = c.get("delta") or {}
+                # A server with a reasoning parser streams the thinking apart.
+                piece = (
+                    delta.get("content")
+                    or delta.get("reasoning")
+                    or delta.get("reasoning_content")
+                    or ""
+                )
                 if piece:
                     r.setdefault("first_ms", round((time.time() - start) * 1000, 1))
                     r["text"] += piece
@@ -184,7 +250,7 @@ def call(kind, url, model, text, n):
 
 
 res = {}
-nonce = int(time.time()) % 100000
+nonce = int(os.environ.get("DEPTH_NONCE") or int(time.time()) % 100000)
 for depth in depths:
     body = prompts.deep(int(depth))
     for rep in range(reps):
@@ -192,7 +258,14 @@ for depth in depths:
             sampler = Sampler(session(pid)) if pid else None
             if sampler:
                 sampler.start()
-            r = call(kind, url, model, ("Run %d. " % nonce) + body, tokens)
+            r = call(
+                kind,
+                url,
+                model,
+                ("Run %d. " % nonce) + body,
+                tokens,
+                extra_body.get(name),
+            )
             nonce += 1
             if sampler:
                 sampler.done.set()
