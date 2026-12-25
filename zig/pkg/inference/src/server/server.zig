@@ -13615,7 +13615,9 @@ pub const Node = struct {
 
         fn of(pipeline: *const TranscriberPipeline) TranscriptionTurn {
             return switch (pipeline.*) {
-                .whisper => .serial,
+                // `ANTFLY_WHISPER_PIPELINED_TURNS=1` lets two Whisper
+                // requests overlap as well (a measurement switch).
+                .whisper => if (platform.env.getenvBool("ANTFLY_WHISPER_PIPELINED_TURNS")) .pipelined else .serial,
                 .parakeet => .pipelined,
             };
         }
