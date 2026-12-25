@@ -37,8 +37,7 @@ from recovery.replica_roster import (
     quepaxa_catalog_cut,
     check_committed_placements,
     check_placement_sample,
-    check_raft_restart_cut,
-    raft_joint_voter,
+    check_restart_cut,
     committed_positions,
     handoff_positions,
     placement_digest,
@@ -481,8 +480,8 @@ def rotation_step(
         }
         if joint:
             step["joint_groups"] = joint
-            if "placement" in stage and raft_joint_voter(stage, voter):
-                step["required_placement_survivors"] = _survivors(stage, voter)
+        if "placement" in stage:
+            step["required_placement_survivors"] = _survivors(stage, voter)
         step["expected_before_process"] = pin["initial_processes"][voter]
         step["expected_available_keys"] = sorted(pin["keyrings"][voter])
     elif final_sha256 is None:
@@ -512,11 +511,8 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
         or len(step["receipt_sha256"]) != index
     ):
         raise ValueError("wrong restart placement stage")
-    if raft_joint_voter(stage, voter):
-        if step.get("required_placement_survivors") != _survivors(stage, voter):
-            raise ValueError("wrong restart placement survivors")
-    elif "required_placement_survivors" in step:
-        raise ValueError("unexpected restart placement survivors")
+    if step.get("required_placement_survivors") != _survivors(stage, voter):
+        raise ValueError("wrong restart placement survivors")
     if not index:
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
@@ -991,13 +987,15 @@ def check_rolling_recovery(
             completed_count += 1
             row = observed[cluster, voter]
             restart = row["restart"]
-            joint_outage = placement and raft_joint_voter(stage, voter)
             if (
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"transition"} if handoff else set())
-                | ({"placement_before", "placement_after"} if placement else set())
-                | ({"placement_during"} if joint_outage else set())
+                | (
+                    {"placement_before", "placement_during", "placement_after"}
+                    if placement
+                    else set()
+                )
                 | ({catalog_kind} if voter in catalog else set())
                 | {
                     "before_process",
@@ -1056,14 +1054,13 @@ def check_rolling_recovery(
                 positions = check_placement_sample(
                     restart["placement_after"], stage, restart_floor
                 )
-                if joint_outage:
-                    check_raft_restart_cut(
-                        restart_floor,
-                        restart["placement_during"],
-                        positions,
-                        stage,
-                        voter,
-                    )
+                check_restart_cut(
+                    restart_floor,
+                    restart["placement_during"],
+                    positions,
+                    stage,
+                    voter,
+                )
             successor = restart["after_process"]
             if (
                 restart["before_process"] != initial[voter]

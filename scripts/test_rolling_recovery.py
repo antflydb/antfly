@@ -1255,6 +1255,7 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
 @pytest.mark.parametrize(
     "fault",
     [
+        "outage",
         "missing_snapshot",
         "wrong_store",
         "draining",
@@ -1376,6 +1377,37 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
     assert positions.applied == {
         ("17", str(node)): 8 if backend == "raft" else 0 for node in voters
     }
+    if fault == "outage":
+        from recovery.replica_roster import check_restart_cut
+
+        stage = {"groups": groups, "placement": placement}
+        captures = deepcopy(snapshots)
+        # One endpoint still has the stopped voter's cached heartbeat.
+        captures[1]["stores"].pop(0)
+        during, rows = stable_catalog_sample(
+            "prod", groups, captures, backend=backend, offline=104
+        )
+        assert during == placement and set(rows["17"]) == {"101", "102"}
+        assert check_restart_cut(positions, rows, positions, stage, "104") == (
+            {"17": 8} if backend == "raft" else {}
+        )
+        for node in (True, "104", 103):
+            with pytest.raises(ValueError, match="stopped placement voter"):
+                stable_catalog_sample(
+                    "prod", groups, captures, backend=backend, offline=node
+                )
+        captures[1]["stores"].pop()
+        with pytest.raises(VoterReportsPending):
+            stable_catalog_sample(
+                "prod", groups, captures, backend=backend, offline=104
+            )
+        captures[1]["placement_intents"].pop(0)
+        with pytest.raises(ValueError, match="planned membership"):
+            stable_catalog_sample(
+                "prod", groups, captures, backend=backend, offline=104
+            )
+        return
+
     status = snapshot["stores"][0]["group_statuses"][0]
     intent = snapshot["placement_intents"][0]
     if fault == "wrong_store":

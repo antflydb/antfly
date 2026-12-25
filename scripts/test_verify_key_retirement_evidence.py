@@ -14217,15 +14217,15 @@ def _add_placement_reports(pin, document):
             sample = _placement_heartbeats(stage, 5 if stage is pin else 25)
         restart["placement_before"] = deepcopy(sample)
         restart["placement_after"] = deepcopy(sample)
+        during = deepcopy(sample)
+        during["17"].pop(row["voter"], None)
+        restart["placement_during"] = during
         if (
             "outgoing" in stage["groups"]["17"]
             and stage["placement"]["backend"] == "raft"
         ):
-            during = deepcopy(sample)
-            del during["17"][row["voter"]]
             for record in during["17"].values():
                 record["applied_index"] = 15
-            restart["placement_during"] = during
             for record in restart["placement_after"]["17"].values():
                 record["applied_index"] = 15
     document["final"]["cluster-1"]["placement_reports"] = deepcopy(sample)
@@ -15597,6 +15597,11 @@ def test_rotation_inputs_pinned_before_scope_reads(inventories, tmp_path, fault)
         "opaque",
         "wrong_final",
         "report_missing_before",
+        "report_missing_during",
+        "report_survivor_missing",
+        "report_survivor_extra",
+        "report_survivor_generation",
+        "report_returning_behind",
         "report_missing_after",
         "report_missing_final",
         "report_generation",
@@ -15650,6 +15655,17 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
     final = document["final"][cluster]
     if fault == "report_missing_before":
         del restart["placement_before"]
+    elif fault == "report_missing_during":
+        del restart["placement_during"]
+    elif fault == "report_survivor_missing":
+        del restart["placement_during"]["17"]["2"]
+    elif fault == "report_survivor_extra":
+        restart["placement_during"] = deepcopy(restart["placement_before"])
+    elif fault == "report_survivor_generation":
+        restart["placement_during"]["17"]["2"]["relocation_generation"] += 1
+    elif fault == "report_returning_behind":
+        restart["placement_during"]["17"]["2"]["raft_applied_index"] = 6
+        restart["placement_after"]["17"]["2"]["raft_applied_index"] = 6
     elif fault == "report_missing_after":
         del restart["placement_after"]["17"]["2"]
     elif fault == "report_missing_final":
@@ -15687,6 +15703,8 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
         evidence.CLEAR if fault == "none" else evidence.UNVERIFIED
     )
     assert ("dependency_manifest" in result) == (fault == "none")
+    if fault == "report_returning_behind" and backend == "raft":
+        assert "returning Raft voter" in result["fleet"]["voter_recovery"]["reason"]
     document.update(voters=[], final={})
     result = reconcile(rotation_progress=True)
     valid_plan = fault.startswith("report_") or fault in {
@@ -16095,7 +16113,7 @@ def test_rolling_gate_replays_approved_placement_floor(
         )
 
     assert check(prior) == live
-    if backend == "raft" and not between and not after_handoff:
+    if "placement" in pin:
         survivors = step.pop("required_placement_survivors")
         with pytest.raises(ValueError, match="placement survivors"):
             check(prior)
@@ -16218,3 +16236,32 @@ def test_joint_raft_outage_gates_restart_and_retirement(
         )
         decision = reconcile(rotation_progress=True)["clusters"]["cluster-1"]
         assert decision["required_placement_survivors"] == {"17": ["1", "3", "4"]}
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize(
+    "fault", [None, "omitted", "extra", "outgoing", "generation", "raft"]
+)
+def test_joint_quepaxa_restart_requires_surviving_placements(
+    voter_plan, rolling_plan, fault
+):
+    _, _, document, reconcile = rolling_plan
+    _configure_handoff(voter_plan, rolling_plan, "quepaxa", True, False)
+    restart = document["voters"][1]["restart"]
+    during = restart["placement_during"]["17"]
+    assert set(during) == {"1", "3", "4"}
+    if fault == "omitted":
+        del during["1"]
+    elif fault == "extra":
+        during["2"] = restart["placement_before"]["17"]["2"]
+    elif fault == "outgoing":
+        during["4"]["outgoing"] = ["1", "3"]
+    elif fault == "generation":
+        during["3"]["generation"] += 1
+    elif fault == "raft":
+        during["1"].update(membership_index=10, applied_index=12)
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == (evidence.UNVERIFIED if fault else evidence.CLEAR)
+    assert ("dependency_manifest" in result) == (fault is None)
+    document.update(voters=document["voters"][:2], final={})
+    assert ("clusters" in reconcile(rotation_progress=True)) == (fault is None)

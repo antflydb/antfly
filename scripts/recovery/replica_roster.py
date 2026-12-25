@@ -297,7 +297,7 @@ def stable_voter_reports(snapshot, expected, *, backend):
 
 
 def _stable_voter_reports(
-    snapshot, expected, *, backend, incarnations=None, samples=None
+    snapshot, expected, *, backend, incarnations=None, samples=None, offline=None
 ):
     """Check stable consensus membership on each expected store in a metadata snapshot.
 
@@ -320,7 +320,7 @@ def _stable_voter_reports(
         if not isinstance(store, dict) or type(store.get("store_id")) is not int:
             return False
         store_id = store["store_id"]
-        if store_id not in selected:
+        if store_id == offline or store_id not in selected:
             continue
         if store_id in seen or (
             "node_id" in store
@@ -351,6 +351,8 @@ def _stable_voter_reports(
             return False
         fingerprint = voter_set_fingerprint(voters)
         for voter in voters:
+            if voter == offline:
+                continue
             report = reports.get((voter, group))
             if report is None:
                 pending = True
@@ -524,9 +526,6 @@ def _check_committed_reports(observed, stage, prior_views, *, offline):
         required = incoming | outgoing
         if offline is not None:
             required.discard(offline)
-            for side in (incoming, outgoing):
-                if side and len(side & required) <= len(side) // 2:
-                    raise ValueError("Raft outage loses a placement majority")
         if not isinstance(reports, dict) or reports.keys() != required:
             raise ValueError("incomplete committed voter inventory")
         for voter, report in reports.items():
@@ -667,10 +666,14 @@ def validate_raft_outage(stage, node):
     validate_raft_stage(stage)
     if not _catalog_id(node) or not raft_joint_voter(stage, str(node)):
         raise ValueError("expected a restarting joint Raft voter")
-    for config in stage["groups"].values():
+    _require_survivors(stage["groups"], str(node))
+
+
+def _require_survivors(groups, voter):
+    for config in groups.values():
         for side in (config, config.get("outgoing")):
-            if side and len(set(side["voters"]) - {str(node)}) < side["quorum"]:
-                raise ValueError("Raft outage loses a placement majority")
+            if side and len(set(side["voters"]) - {voter}) < side["quorum"]:
+                raise ValueError("outage loses a placement majority")
 
 
 def raft_outage_placements(reports, stage, *, offline):
@@ -732,12 +735,14 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     return stable_catalog_sample(cluster, groups, snapshots, backend=backend)[0]
 
 
-def stable_catalog_sample(cluster, groups, snapshots, *, backend):
+def stable_catalog_sample(cluster, groups, snapshots, *, backend, offline=None):
     """Bind a stable placement inventory to placement and voter reports.
 
     Use one fresh snapshot per metadata endpoint. This adapter is for
     numeric rosters with matching local node, store and voter IDs.
     The catalog order fixes the digest, independent of report order.
+    During a restart, ignore the stopped store's cached heartbeat only.
+    Every placement intent and the full voter fingerprint remain mandatory.
     """
     if not isinstance(snapshots, list) or not snapshots:
         raise ValueError("missing membership observations")
@@ -745,6 +750,12 @@ def stable_catalog_sample(cluster, groups, snapshots, *, backend):
     expected = {
         int(g): list(map(int, ids)) for g, ids in _catalog_groups(groups).items()
     }
+    if offline is not None:
+        if not _catalog_id(offline) or not any(
+            offline in ids for ids in expected.values()
+        ):
+            raise ValueError("expected a stopped placement voter")
+        _require_survivors(groups, str(offline))
     pending = False
     reports = {name: {} for name in groups}
     first = None
@@ -802,6 +813,7 @@ def stable_catalog_sample(cluster, groups, snapshots, *, backend):
             backend=backend,
             incarnations=incarnations,
             samples=reports,
+            offline=offline,
         )
         if status is None:
             pending = True
@@ -892,8 +904,15 @@ def check_raft_restart_cut(before, during, after, stage, voter):
     """
     if not raft_joint_voter(stage, voter):
         raise ValueError("unexpected joint Raft placement outage")
-    _check_committed_reports(during, stage, None, offline=voter)
-    survivors = committed_positions(during)
+    return check_restart_cut(before, during, after, stage, voter)
+
+
+def check_restart_cut(before, during, after, stage, voter):
+    """Verify the complete surviving roster and any reported Raft apply positions."""
+    _require_survivors(stage["groups"], voter)
+    survivors = _placement_sample(during, stage, None, offline=voter)
+    if stage["placement"]["backend"] != "raft":
+        return {}
     if before.entries != survivors.entries or after.entries != survivors.entries:
         raise ValueError("Raft placement entry changed during voter outage")
     _advance_positions(before, after)
@@ -914,11 +933,15 @@ def check_raft_restart_cut(before, during, after, stage, voter):
 
 def check_placement_sample(reports, stage, previous=None):
     """Replay a stable heartbeat sample or direct joint-consensus reports."""
+    return _placement_sample(reports, stage, previous, offline=None)
+
+
+def _placement_sample(reports, stage, previous, *, offline):
     groups = stage["groups"]
     placement = stage["placement"]
     backend = placement["backend"]
     if any("outgoing" in group for group in groups.values()):
-        check_committed_placements(reports, stage)
+        _check_committed_reports(reports, stage, None, offline=offline)
         current = committed_positions(reports)
         if previous is not None and previous.entries != current.entries:
             raise ValueError("Raft placement entry changed inside joint stage")
@@ -931,7 +954,9 @@ def check_placement_sample(reports, stage, previous=None):
         positions = {}
         for group, config in groups.items():
             rows = reports[group]
-            if not isinstance(rows, dict) or rows.keys() != set(config["voters"]):
+            if not isinstance(rows, dict) or rows.keys() != set(config["voters"]) - {
+                offline
+            }:
                 raise ValueError("incomplete placement report voters")
             expected[int(group)] = list(map(int, config["voters"]))
             for node, report in rows.items():
@@ -954,7 +979,11 @@ def check_placement_sample(reports, stage, previous=None):
         }
         if (
             _stable_voter_reports(
-                snapshot, expected, backend=backend, incarnations=generations
+                snapshot,
+                expected,
+                backend=backend,
+                incarnations=generations,
+                offline=int(offline) if offline is not None else None,
             )
             is not True
         ):

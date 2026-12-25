@@ -16958,24 +16958,35 @@ def _roll_recovered_voters(
     name = cluster.catalog_incarnation
     groups = {str(group): {"voters": order, "quorum": 2}}
 
-    def observe_placement():
+    def observe_placement(stopped=None):
         snapshots = cluster.metadata_snapshots(request_timeout_s=5)
         assert len(snapshots) == len(cluster.metadata_admin_urls)
         try:
             return stable_catalog_sample(
-                name, groups, snapshots, backend=cluster.backend
+                name, groups, snapshots, backend=cluster.backend, offline=stopped
             )
         except VoterReportsPending:
             # A heartbeat may omit a store's group reports. Discard the
             # entire sample, never combine reports across observations.
             return None
 
-    def observe_membership():
-        observed = observe_placement()
+    def observe_membership(stopped=None, *, catch_up=None, floor=0):
+        observed = observe_placement(stopped)
         if observed is None:
             return None
         placement, reports = observed
-        return placement_digest(name, groups, placement), reports
+        current_digest = placement_digest(name, groups, placement)
+        assert current_digest == membership
+        if raft and floor:
+            rows = reports[str(group)]
+            applied = (
+                rows[str(catch_up)]["raft_applied_index"]
+                if catch_up is not None
+                else max(row["raft_applied_index"] for row in rows.values())
+            )
+            if applied < floor:
+                return None
+        return current_digest, reports
 
     def processes():
         cluster.assert_processes_alive(offline_data=offline)
@@ -17182,10 +17193,26 @@ def _roll_recovered_voters(
         )
         verify_stores(node, receipt)
         assert available(node) == keys
+        pre_cut = max(
+            row["raft_applied_index"]
+            for row in sample["placement_reports"][str(group)].values()
+        )
+        _, during_reports = wait_until(
+            lambda: observe_membership(node, floor=pre_cut), timeout_s=30
+        )
+        assert (
+            sorted(during_reports[str(group)], key=int)
+            == step["required_placement_survivors"][str(group)]
+        )
+        outage_cut = max(
+            row["raft_applied_index"] for row in during_reports[str(group)].values()
+        )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
-        after_digest, after_reports = wait_until(observe_membership, timeout_s=30)
+        after_digest, after_reports = wait_until(
+            lambda: observe_membership(catch_up=node, floor=outage_cut), timeout_s=30
+        )
         assert after_digest == observed_membership
         if check_index is not None:
             check_index()
@@ -17202,6 +17229,7 @@ def _roll_recovered_voters(
                     started_at=started,
                     membership_sha256=observed_membership,
                     placement_before=sample["placement_reports"],
+                    placement_during=during_reports,
                     placement_after=after_reports,
                     before_process=str(proc.pid),
                     after_process=str(cluster.data_procs[index].pid),
