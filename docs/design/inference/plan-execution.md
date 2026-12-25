@@ -7608,14 +7608,20 @@ batch` (synthetic: restore equals a host Q8 reference bit for bit, the
 matvec is within BF16 publication of an f64 sum over the products, sliced,
 segmented and batched forms equal the one-row form);
 `CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the
-BF16 logits` (released checkpoint: raw bits released, more than 1 GiB less
-resident, winners equal to BF16's outside BF16 margins under 0.25, prefill
-against decode); `paged relative decode shares each key across its query
+BF16 logits` (released checkpoint: raw bits released; the decoder holds
+17,290 MiB against 18,791 MiB with BF16 storage; the same winner as BF16 at
+all 11 steps with logits within 1.21; 8-row Q8 prefill within 0.26 of BF16
+decode); `paged relative decode shares each key across its query
 heads from 256 keys and replays it past the window`; `Inkling Q8 attention
 blocks take an F16 scale and clamp codes to 127`; and `Inkling Metal
 grouped decoder projections match separate released weights` now runs Q8
 and BF16 storage. The initial-replay test now expects every step past the
-window to replay.
+window to replay. On the GB10 the Inkling decoder step
+(`test-cuda-inkling2-decoder` with `ANTFLY_INKLING2_QUALIFICATION_LONG=1`,
+Debug) passed all 21 tests, including replay against eager through the
+window and 48 rolling replays past it, the vision rows and DSpark; on the
+M4 Max the filtered Metal decoder, projection, endpoint, residual and GGUF
+tests passed (59 run, 18 skipped).
 
 ### Not done
 
