@@ -682,6 +682,8 @@ def require_quepaxa_catalog_restart(
         "after",
     }:
         raise ValueError("missing QuePaxa catalog restart observations")
+    if node is None:
+        raise ValueError("missing restarting QuePaxa voter")
     before = quepaxa_catalog_cut(evidence["before"], nodes, incarnation, generation)
     during = quepaxa_catalog_cut(
         evidence["during"], nodes, incarnation, generation, offline=node

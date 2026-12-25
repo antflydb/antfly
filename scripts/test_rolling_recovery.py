@@ -2369,3 +2369,43 @@ def test_quepaxa_rotation_binds_every_sample_to_quorum_and_generation(fault):
         require_quepaxa_catalog_restart(
             sample, incarnation, generation, [1, 2, 3], 1, previous
         )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "identity", "prefix", "index", "order", "offline", "invalid_index"]
+)
+def test_catalog_collection_pins_first_valid_response(fault):
+    from recovery.replica_roster import collect_quepaxa_catalog_cut
+
+    cluster = "a" * 32
+    rows = quepaxa_restart_sample(cluster)["during"]
+    requests = []
+
+    def fetch(node, body):
+        requests.append(body)
+        return rows[node - 2]
+
+    kwargs = dict(offline=1)
+    nodes = [1, 2, 3]
+    if fault == "identity":
+        rows[0]["node"] = 1
+    elif fault == "prefix":
+        rows[1]["prefix"] = "a" * 64
+    elif fault == "index":
+        kwargs["index"] = 59
+    elif fault == "order":
+        nodes.reverse()
+    elif fault == "offline":
+        kwargs["offline"] = True
+    elif fault == "invalid_index":
+        kwargs["index"] = False
+    if fault:
+        with pytest.raises(ValueError):
+            collect_quepaxa_catalog_cut(fetch, nodes, cluster, "", **kwargs)
+        assert len(requests) == {"identity": 1, "index": 1, "prefix": 2}.get(fault, 0)
+    else:
+        assert collect_quepaxa_catalog_cut(fetch, nodes, cluster, "", **kwargs) == rows
+        assert requests == [
+            dict(node=2, incarnation=cluster, generation=""),
+            dict(node=3, incarnation=cluster, generation="", index=60),
+        ]

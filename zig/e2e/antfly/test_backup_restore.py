@@ -11666,19 +11666,12 @@ def test_encrypted_quepaxa_rolling_catalog_rotation(monkeypatch, request):
 
 def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     """Confirm the same log position through each available local state machine."""
-    from recovery.replica_roster import quepaxa_catalog_cut
+    from recovery.replica_roster import collect_quepaxa_catalog_cut
 
-    generation = cluster.voter_generation or ""
-    samples = []
-    for node in (1, 2, 3):
-        if node == offline:
-            continue
+    def fetch(node, body):
         url = (
             cluster.metadata_admin_urls[node - 1] + "/internal/v1/catalog/recovery-cut"
         )
-        body = dict(node=node, incarnation=incarnation, generation=generation)
-        if cut is not None:
-            body["index"] = cut
 
         def probe():
             try:
@@ -11699,14 +11692,16 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
             )
             return response.json()
 
-        sample = wait_until(probe, timeout_s=30)
-        assert sample, node
-        if cut is None:
-            cut = sample["index"]
-        assert sample["index"] == cut
-        samples.append(sample)
-    quepaxa_catalog_cut(samples, [1, 2, 3], incarnation, generation, offline=offline)
-    return samples
+        return wait_until(probe, timeout_s=30)
+
+    return collect_quepaxa_catalog_cut(
+        fetch,
+        [1, 2, 3],
+        incarnation,
+        cluster.voter_generation or "",
+        offline=offline,
+        index=cut,
+    )
 
 
 def _rolling_catalog_rotation(monkeypatch, request, backend):

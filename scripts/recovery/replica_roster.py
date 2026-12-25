@@ -187,18 +187,17 @@ def raft_catalog_caught_up(statuses, voters, incarnation, cut):
     return len(leadership) == 1
 
 
-def quepaxa_catalog_cut(samples, voters, incarnation, generation, *, offline=None):
-    """Match a quorum read on each available voter to one committed prefix."""
+def _catalog_id(n):
+    return type(n) is int and 0 < n < 2**64
 
-    def valid(n):
-        return type(n) is int and 0 < n < 2**64
 
+def _catalog_nodes(voters, incarnation, generation, offline):
     if (
         not isinstance(voters, (list, tuple))
         or len(voters) < 3
-        or not all(map(valid, voters))
+        or not all(map(_catalog_id, voters))
         or len(set(voters)) != len(voters)
-        or (offline is not None and (not valid(offline) or offline not in voters))
+        or (offline is not None and (not _catalog_id(offline) or offline not in voters))
         or not isinstance(incarnation, str)
         or not re.fullmatch("[0-9a-f]{32}", incarnation)
         or not int(incarnation, 16)
@@ -210,47 +209,87 @@ def quepaxa_catalog_cut(samples, voters, incarnation, generation, *, offline=Non
                 or not int(generation, 16)
             )
         )
-        or not isinstance(samples, list)
+        or list(voters) != sorted(voters)
     ):
         raise ValueError("invalid QuePaxa catalog roster")
-    expected = [n for n in voters if n != offline]
-    if len(samples) != len(expected):
-        raise ValueError("incomplete QuePaxa catalog observations")
-    cuts = set()
-    for node, row in zip(expected, samples, strict=True):
-        if (
-            not isinstance(row, dict)
-            or row.keys()
-            != {
-                "version",
-                "node",
-                "group",
-                "epoch",
-                "members",
-                "incarnation",
-                "generation",
-                "index",
-                "prefix",
-            }
-            or not all(
-                valid(row[key])
-                for key in ("version", "node", "group", "epoch", "index")
-            )
-            or row["version"] != 1
-            or row["node"] != node
-            or row["group"] != CATALOG_GROUP
-            or row["epoch"] != 1
-            or row["incarnation"] != incarnation
-            or row["generation"] != generation
-            or not isinstance(row["members"], list)
-            or not all(map(valid, row["members"]))
-            or sorted(row["members"]) != sorted(voters)
-            or not isinstance(row["prefix"], str)
-            or not re.fullmatch("[0-9a-f]{64}", row["prefix"])
-            or not int(row["prefix"], 16)
+    return [n for n in voters if n != offline]
+
+
+def _catalog_sample(row, node, voters, incarnation, generation):
+    if (
+        not isinstance(row, dict)
+        or row.keys()
+        != {
+            "version",
+            "node",
+            "group",
+            "epoch",
+            "members",
+            "incarnation",
+            "generation",
+            "index",
+            "prefix",
+        }
+        or not all(
+            _catalog_id(row[key])
+            for key in ("version", "node", "group", "epoch", "index")
+        )
+        or row["version"] != 1
+        or row["node"] != node
+        or row["group"] != CATALOG_GROUP
+        or row["epoch"] != 1
+        or row["incarnation"] != incarnation
+        or row["generation"] != generation
+        or not isinstance(row["members"], list)
+        or not all(map(_catalog_id, row["members"]))
+        or sorted(row["members"]) != sorted(voters)
+        or not isinstance(row["prefix"], str)
+        or not re.fullmatch("[0-9a-f]{64}", row["prefix"])
+        or not int(row["prefix"], 16)
+    ):
+        raise ValueError("invalid QuePaxa catalog observation")
+    return row["index"], row["prefix"]
+
+
+def collect_quepaxa_catalog_cut(
+    fetch, voters, incarnation, generation, *, offline=None, index=None
+):
+    """Fetch one ordered sample per available voter using a trusted service transport.
+
+    The caller supplies fetch(node, body) and owns endpoint selection, service
+    authentication and bounded retries. Validate the first reply before using
+    its position in another request.
+    """
+    nodes = _catalog_nodes(voters, incarnation, generation, offline)
+    if index is not None and not _catalog_id(index):
+        raise ValueError("invalid requested QuePaxa catalog index")
+    samples = []
+    prefix = None
+    for node in nodes:
+        body = dict(node=node, incarnation=incarnation, generation=generation)
+        if index is not None:
+            body["index"] = index
+        row = fetch(node, body)
+        observed, digest = _catalog_sample(row, node, voters, incarnation, generation)
+        if (index is not None and index != observed) or (
+            prefix is not None and prefix != digest
         ):
-            raise ValueError("invalid QuePaxa catalog observation")
-        cuts.add((row["index"], row["prefix"]))
+            raise ValueError("inconsistent QuePaxa catalog prefix")
+        index, prefix = observed, digest
+        samples.append(row)
+    return samples
+
+
+def quepaxa_catalog_cut(samples, voters, incarnation, generation, *, offline=None):
+    """Match a quorum read on each available voter to one committed prefix."""
+
+    expected = _catalog_nodes(voters, incarnation, generation, offline)
+    if not isinstance(samples, list) or len(samples) != len(expected):
+        raise ValueError("incomplete QuePaxa catalog observations")
+    cuts = {
+        _catalog_sample(row, node, voters, incarnation, generation)
+        for node, row in zip(expected, samples, strict=True)
+    }
     if len(cuts) != 1:
         raise ValueError("inconsistent QuePaxa catalog prefix")
     return cuts.pop()

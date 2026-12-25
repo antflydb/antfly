@@ -145,6 +145,13 @@ genesis, approved generation for a rebuilt catalog).
 3. For `after`, query every voter at the exact `during` index. Preserve
    each complete response, including its authenticated log prefix.
 
+Python operator integrations can use
+`recovery.replica_roster.collect_quepaxa_catalog_cut(fetch, voters, incarnation, generation, *, offline=None, index=None)`.
+Supply ascending numeric voter IDs and a `fetch(node, body)` callback
+that returns decoded JSON over the authenticated service connection.
+Pass `offline` only during the outage and `index` when collecting the
+post-restart sample. The callback owns endpoint selection and retries.
+
 A local quorum read must cover the requested index. A 409 response can
 indicate mismatched identity or a compacted prefix. Stop the rollout and
 re-establish evidence before continuing. Substituting a newer position
