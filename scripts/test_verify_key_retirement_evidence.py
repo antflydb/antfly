@@ -2874,7 +2874,19 @@ def test_directory_walk_requires_distinct_envelope_files(
     assert result["fleet"]["unverified_scopes"] == ["local"]
 
 
-@pytest.mark.parametrize("change", ["same", "rewrap", "other_member", "different_root"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "rewrap",
+        "other_member",
+        "different_root",
+        "nested",
+        "nested_replaced",
+        "nested_added",
+        "nested_omitted",
+    ],
+)
 def test_fleet_compares_directory_walks_without_mount_access(
     directory_walk_plan, tmp_path, change
 ):
@@ -2898,6 +2910,24 @@ def test_fleet_compares_directory_walks_without_mount_access(
         root = str(tmp_path / "replica/3")
         second["scope"]["directory_envelope_roots"] = [root]
         mirror["directory_envelope_coverage"][0].update(path=root, envelope_count=1)
+    elif change.startswith("nested"):
+        root = str(tmp_path / "replica/3")
+        second["scope"]["directory_envelope_roots"] = [root]
+        walk = mirror["directory_envelope_coverage"][0]
+        walk.update(path=root, envelope_count=1)
+        if change == "nested_replaced":
+            item["path"] = "replica/3/extra/directory.key"
+        elif change == "nested_added":
+            inventory["copies"][1]["path"] = "replica/3/extra/directory.key"
+            walk["envelope_count"] = 2
+        elif change == "nested_omitted":
+            file = tmp_path / local["inventory"]
+            parent = json.loads(file.read_bytes())
+            parent["copies"][2]["path"] = "replica/3/extra/directory.key"
+            file.write_text(json.dumps(parent))
+            local["inventory_sha256"] = reports["local"]["inventory_sha256"] = (
+                hashlib.sha256(file.read_bytes()).hexdigest()
+            )
     elif change == "other_member":
         item["path"] = "replica/other/directory.key"
     elif change == "different_root":
@@ -2913,7 +2943,7 @@ def test_fleet_compares_directory_walks_without_mount_access(
         raw
     ).hexdigest()
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
-    if change in ("same", "different_root"):
+    if change in ("same", "different_root", "nested"):
         assert result["status"] == evidence.CLEAR
         return
     assert result["status"] == evidence.UNVERIFIED
@@ -2994,6 +3024,19 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
 
     # The second inventory deliberately reuses the WAL reference. Physical
     # placement ties the frozen copy to a voter.
+    if not detached:
+        # The frozen archive has a separate walk on the same volume.
+        # Scope the live audit to the voter journals it actually observed.
+        roots = [
+            str(tmp_path / name)
+            for name in ("replica/1/group-17/node-1", "replica/2", "replica/3")
+        ]
+        scope["scope"]["directory_envelope_roots"] = roots
+        walks = reports["local"]["directory_envelope_coverage"]
+        walks[0].update(path=roots[0], envelope_count=1)
+        walks.extend(
+            dict(path=r, status="verified", envelope_count=1) for r in roots[1:]
+        )
     disk = "detached" if detached else "replica/1"
     archive = f"{disk}/group-17/table-db/frozen-archive-{'ab' * 32}"
     frozen = table_owners(backend, root, 17, frozen=True)[0]
@@ -6170,8 +6213,28 @@ def test_snapshot_scope_rejects_nested_restore_root(snapshot_plan):
     entry["scope"]["directory_envelope_roots"] = [root]
     reports["restored-ebs"]["directory_envelope_coverage"][0]["path"] = root
     result = evidence.reconcile(publish(), lambda: now)
-    assert result["fleet"]["voter_recovery"]["status"] == "verified"
-    assert "overlapping" in result["fleet"]["snapshot_recovery"]["reason"]
+    # The broader walk now contradicts the live and vault inventories
+    # before either recovery receipt can qualify.
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {
+        "restored-ebs",
+        "local",
+        "restored-vaults",
+    }
+    assert result["fleet"]["voter_recovery"]["status"] == "unverified"
+    assert result["fleet"]["snapshot_recovery"]["status"] == "unverified"
+
+    # Even independent of envelope coverage, the mount admission check
+    # must reject the overlap before inspecting any restored file.
+    from recovery.snapshots import check_mounts
+
+    scopes = [
+        (s["id"], s["scope"], [])
+        for s in plan["scopes"]
+        if s["audit"] == evidence.LOCAL
+    ]
+    with pytest.raises(ValueError, match="overlapping restored audit paths"):
+        check_mounts(scopes, {"restored-ebs", "restored-vaults"})
 
 
 def test_snapshot_drill_without_any_archive_payload(snapshot_plan):

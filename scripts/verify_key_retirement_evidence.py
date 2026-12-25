@@ -1049,6 +1049,25 @@ def conflicting_table_siblings(reports):
     return conflicts
 
 
+def directory_walk_conflicts(reports):
+    """Each counted walk must include every observed envelope under its root."""
+    walks = {}
+    paths = set()
+    for _, _, scan in reports.values():
+        for key, members in scan.envelope_bindings:
+            if isinstance(key, tuple) and key[0] == "directory_walk":
+                walks.setdefault(key[1], []).append(members)
+                paths.update(members)
+    # Visit only ancestors of known paths. Comparing every pair of mounts
+    # would scale quadratically with the number of independent voter roots.
+    conflicts = set()
+    for path in paths:
+        roots = [parent for parent in path.parents if parent in walks]
+        if any(path not in members for root in roots for members in walks[root]):
+            conflicts.update(("directory_walk", root) for root in roots)
+    return conflicts
+
+
 def fleet_status(targets, reports, results, fleet_ciphers=()):
     by_key = {
         key: {"key": key, "dependencies": [], "unresolved": []}
@@ -1063,6 +1082,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
             if bindings.setdefault(digest, binding) != binding:
                 conflicts.add(digest)
     conflicts.update(predecessor_conflicts(bindings))
+    conflicts.update(directory_walk_conflicts(reports))
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
