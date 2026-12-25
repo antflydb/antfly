@@ -442,7 +442,7 @@ class LockedCheckpoint:
         self.path = path
         self.directory = directory
         self.secret = secret
-        self.initial = initial
+        self._initial = dict(initial)
         self.dry_run = dry_run
         self.fleet = fleet
         _require(
@@ -450,12 +450,18 @@ class LockedCheckpoint:
             "missing or unexpected fleet context",
         )
         self.generation = _generation(path, directory)
-        self.state = _load(
-            path, secret, initial, directory=None if dry_run else directory
+        self._state = _load(
+            path, secret, self._initial, directory=None if dry_run else directory
         )
         if fleet is not None:
-            _validate_fleet(self.state, initial, *fleet)
+            _validate_fleet(self._state, self._initial, *fleet)
         self.check()
+
+    @property
+    def state(self):
+        # Member and fleet checkpoints contain only scalar fields. Callers
+        # can prepare the next batch without changing the authenticated base.
+        return self._state.copy()
 
     def check(self):
         _require(
@@ -467,10 +473,10 @@ class LockedCheckpoint:
         """Accept only interrupted writes of this first intent in a new state dir."""
         self.check()
         _require(self.generation is None, "existing lifecycle checkpoint")
-        expected = _checkpoint_bytes(self.initial, self.secret)
+        expected = _checkpoint_bytes(self._initial, self.secret)
         # Check the public prefix and syntax only for a torn tag. A partial
         # authenticator must never be compared with a secret-derived prefix.
-        public = json.dumps(dict(self.initial, tag="")).encode()[:-2]
+        public = json.dumps(dict(self._initial, tag="")).encode()[:-2]
 
         def initial_write(data):
             if len(data) == len(expected):
@@ -509,15 +515,16 @@ class LockedCheckpoint:
     def save(self, progress, *, before_publish=None):
         _require(not self.dry_run, "cannot publish dry-run checkpoint")
         self.check()
-        _validate_checkpoint(progress, self.initial)
+        progress = dict(progress)
+        _validate_checkpoint(progress, self._initial)
         if self.fleet is not None:
-            _validate_fleet(progress, self.initial, *self.fleet)
-            if self.state["phase"] == "verifying" and self.fleet[0] == "retire":
+            _validate_fleet(progress, self._initial, *self.fleet)
+            if self._state["phase"] == "verifying" and self.fleet[0] == "retire":
                 _require(
                     progress["phase"] == "verified",
                     "fleet retirement requires verification",
                 )
-        _validate_transition(self.state, progress)
+        _validate_transition(self._state, progress)
         self.generation = _save(
             self.path,
             self.directory,
@@ -531,12 +538,12 @@ class LockedCheckpoint:
         _require(
             self.generation is not None
             and _generation(self.path, self.directory) == self.generation
-            and _load(self.path, self.secret, self.initial) == progress,
+            and _load(self.path, self.secret, self._initial) == progress,
             "lifecycle checkpoint changed after publication",
         )
         self.check()
-        self.state = progress
-        return progress
+        self._state = progress
+        return self.state
 
 
 def confirm_active_dependencies(table, secret, expected):
@@ -1130,7 +1137,7 @@ def advance(
             )
             if state["phase"] != "cancelling":
                 state = save(dict(state, phase="cancelling"))
-        elif state is initial:
+        elif cursor.generation is None:
             state = save(state)
         # Initial publication and resume both sync the checkpoint directory.
         # Recheck the caller's authority after the sync, before native work.

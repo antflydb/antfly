@@ -334,6 +334,7 @@ def run(argv=None):
             fleet=(kind, len(members)),
         )
         progress = checkpoint.state
+        resuming = checkpoint.generation is not None
 
         def preview(receipts):
             return dict(
@@ -364,7 +365,7 @@ def run(argv=None):
             check()
             checkpoint.check_initial_staging()
 
-        if progress is initial:
+        if not resuming:
             check_initial()
 
         def check_sources(remaining):
@@ -381,7 +382,7 @@ def run(argv=None):
                     raise ValueError("fleet migration source changed")
             check()
 
-        if kind == "migrate" and progress is initial:
+        if kind == "migrate" and not resuming:
             check_sources(members)
         if args.reclaim and progress["phase"] not in {
             "verified",
@@ -400,7 +401,7 @@ def run(argv=None):
             lifecycle.require_expected_progress(
                 preview([None] * len(members)), approved_progress
             )
-        if not args.dry_run and progress is initial:
+        if not args.dry_run and not resuming:
             checkpoint.save(progress, before_publish=check_initial)
         if not child.exists() and progress["phase"] == "planned" and not args.dry_run:
             child.mkdir(mode=0o700)
@@ -432,7 +433,7 @@ def run(argv=None):
             peers, receipts = _admit_members(members, progress, cancel=args.cancel)
         if (
             kind == "migrate"
-            and progress is not initial
+            and resuming
             and (phase == "planned" or (phase == "running" and args.dry_run))
         ):
             # A preview must still validate the unprocessed suffix. Execution

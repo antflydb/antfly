@@ -3473,3 +3473,35 @@ def test_fleet_preview_binds_cancel_before_first_intent(tmp_path):
     result = call(*guarded, "--cancel")
     assert result["phase"] == "cancelled"
     assert "requested_action" not in result
+
+
+def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    initial = lifecycle._initial(rotation(), "rotate", "left")
+    path = tmp_path / "rotation"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
+        progress = dict(initial, phase="copying", rows=4)
+        initial["plan_sha256"] = "ff" * 32
+        saved = cursor.save(progress, before_publish=lambda: progress.update(rows=1))
+        assert saved["rows"] == 4
+        for alias in (progress, saved, cursor.state):
+            alias["rows"] = 1
+            with pytest.raises(ValueError, match="rotation progress regressed"):
+                cursor.save(dict(alias, rows=2))
+            assert cursor.state["rows"] == 4
+        assert (
+            lifecycle.LockedCheckpoint(
+                path,
+                directory,
+                secret,
+                lifecycle._initial(rotation(), "rotate", "left"),
+            ).state
+            == cursor.state
+        )
+    finally:
+        os.close(directory)
