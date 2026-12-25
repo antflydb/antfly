@@ -204,6 +204,8 @@ pub const Decoder = struct {
     matvec: Dense = .{},
     packed_head: dense_matvec.Packed = .{},
     head_shortlist: dense_matvec.Shortlist = .{},
+    /// BF16 scratch for GEMMs over Q8 block attention weights.
+    attention_restore: DeviceBuffer = .{},
     ffn: moe.Forward = .{},
     conv: convolution.Module = .{},
     mix: residual.Module = .{},
@@ -217,6 +219,14 @@ pub const Decoder = struct {
         /// Keep the raw expert layouts for the differentiable FFN forward.
         training_graph: bool = false,
     };
+
+    /// Serving keeps the attention projections as Q8 blocks, their only
+    /// resident copy (llama.cpp's Q8_0 arithmetic for the same tensors).
+    /// `ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` restores the BF16 checkpoint
+    /// bits and their losslessly packed decode copy.
+    pub fn servingAttentionPackMode() dense_matvec.PackMode {
+        return if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_LOSSLESS_ATTENTION", false)) .lossless_bf16 else .q8_blocks;
+    }
 
     pub fn load(allocator: std.mem.Allocator, ctx: *Context, source: *const checkpoint.Checkpoint, options: LoadOptions) !Decoder {
         var model: Decoder = .{
@@ -258,6 +268,8 @@ pub const Decoder = struct {
         if (model.packed_head.storage.ptr != 0 and !options.retain_raw_head) model.weights[@backingInt(ModelWeight.unembed)].free(ctx);
         if (options.pack_attention_weights) {
             for (&model.layers) |*layer| try layer.attn.preparePackedWeights(ctx, &model.matvec, model.text, options.attention_pack_mode);
+            if (options.attention_pack_mode == .q8_blocks)
+                model.attention_restore = try DeviceBuffer.allocWithPurpose(ctx, attention.Layer.restoreBytes(model.text), .command_workspace);
         }
         return model;
     }
@@ -270,6 +282,7 @@ pub const Decoder = struct {
         self.attn.deinit(ctx);
         self.matvec.deinit(ctx);
         self.head_shortlist.deinit(ctx);
+        self.attention_restore.free(ctx);
         self.packed_head.deinit(ctx);
         for (self.layers[0..self.loaded_layers]) |*layer| layer.deinit(ctx);
         for (&self.weights) |*allocation| allocation.free(ctx);
@@ -1350,6 +1363,7 @@ pub const Request = struct {
             } else null else null,
             .matvec = if (self.use_dense and !merged) &m.matvec else null,
             .use_packed = self.use_packed_weights,
+            .weight_restore = if (m.attention_restore.ptr != 0) .{ .module = &m.matvec, .scratch = m.attention_restore } else null,
             .decode_projections = self.record_history and self.draft == null,
             .use_native_prefill = self.use_native_prefill and self.workspace.rows >= native_prefill_min_rows,
             .input = .{ .q = input[0], .k = input[1], .v = input[2] },

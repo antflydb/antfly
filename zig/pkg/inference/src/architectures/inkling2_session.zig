@@ -120,6 +120,7 @@ pub const Runtime = struct {
         const has_draft = draft_config != null and manifest.inkling2_draft_path != null;
         self.model = try decoder.Decoder.load(allocator, &self.ctx, &source, .{
             .pack_attention_weights = self.fast_matvec,
+            .attention_pack_mode = decoder.Decoder.servingAttentionPackMode(),
             .prepare_greedy = true,
             .retain_raw_head = has_draft,
         });

@@ -457,7 +457,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         inkling_decoder_root.link_libc = true;
         const inkling_decoder_test = b.addTest(.{
             .root_module = inkling_decoder_root,
-            .filters = &.{ "CUDA Inkling 2 runs the fixed loop", "CUDA BF16 patch norm reads" },
+            .filters = &.{ "CUDA Inkling 2 runs the fixed loop", "CUDA BF16 patch norm reads", "CUDA Q8 block attention projections", "CUDA Inkling 2 Q8 block attention" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_inkling_decoder = ctx.addRunArtifact(inkling_decoder_test);

@@ -850,3 +850,212 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
         try verifyLongGreedyReplay(allocator, &model);
     }
 }
+
+const dense_matvec = @import("ops/cuda/dense_bf16_matvec.zig");
+
+fn bf16Bits(value: f32) u16 {
+    const bits: u32 = @bitCast(value);
+    return @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+fn bf16Value(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+/// The Q8 block every kernel must reproduce: the absolute maximum over 127
+/// rounded to F16, codes rounded to nearest even and clamped to 127.
+fn q8Reference(weights: []const u16, restored: []u16, products: []f64) void {
+    var block: usize = 0;
+    while (block < weights.len) : (block += 32) {
+        var max_value: f32 = 0;
+        for (weights[block..][0..32]) |bits| max_value = @max(max_value, @abs(bf16Value(bits)));
+        const scale: f32 = @floatCast(@as(f16, @floatCast(max_value / 127.0)));
+        for (weights[block..][0..32], restored[block..][0..32], products[block..][0..32]) |bits, *out, *product| {
+            const ratio = if (scale == 0) 0 else bf16Value(bits) / scale;
+            // Round to nearest even, as CUDA's rintf.
+            const nearest = if (@abs(ratio - @trunc(ratio)) == 0.5) 2 * @round(ratio / 2) else @round(ratio);
+            const rounded = std.math.clamp(nearest, -127, 127);
+            out.* = bf16Bits(rounded * scale);
+            product.* = @as(f64, rounded) * scale;
+        }
+    }
+}
+
+test "CUDA Q8 block attention projections restore, project, segment and batch" {
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor > 1) return error.SkipZigTest;
+    var dense: dense_matvec.Module = .{};
+    defer dense.deinit(&ctx);
+    var prng = std.Random.DefaultPrng.init(0x51ab);
+    const random = prng.random();
+    for ([_][2]u32{ .{ 2304, 1032 }, .{ 3072, 1024 } }) |shape| {
+        const k = shape[0];
+        const n = shape[1];
+        const elements = @as(usize, k) * n;
+        const weights = try allocator.alloc(u16, elements);
+        defer allocator.free(weights);
+        for (weights, 0..) |*bits, i| {
+            // Vary the block magnitude, include zero blocks and exact halves.
+            const magnitude: f32 = if (i / 32 % 97 == 5) 0 else std.math.pow(f32, 2, @as(f32, @floatFromInt(i / 32 % 13)) - 12);
+            bits.* = bf16Bits(random.floatNorm(f32) * magnitude);
+        }
+        const restored_reference = try allocator.alloc(u16, elements);
+        defer allocator.free(restored_reference);
+        const products = try allocator.alloc(f64, elements);
+        defer allocator.free(products);
+        q8Reference(weights, restored_reference, products);
+        var raw = try buffer.DeviceBuffer.alloc(&ctx, elements * 2);
+        defer raw.free(&ctx);
+        try raw.copyFromHost(&ctx, std.mem.sliceAsBytes(weights));
+        var matrix = try dense.tryPackQ8Blocks(&ctx, raw, k, n);
+        defer matrix.deinit(&ctx);
+        try std.testing.expect(matrix.storage.len == elements + elements / 16);
+
+        // Restore rows from a warp-aligned offset: the BF16 products.
+        const first_row: u32 = 8;
+        const restored = try allocator.alloc(u16, elements);
+        defer allocator.free(restored);
+        var restore = try buffer.DeviceBuffer.alloc(&ctx, elements * 2);
+        defer restore.free(&ctx);
+        try dense.restoreBf16(&ctx, restore, matrix, first_row, n - first_row);
+        try restore.copyToHost(&ctx, std.mem.sliceAsBytes(restored[0 .. (n - first_row) * k]));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(u16, restored_reference[first_row * k ..], restored[0 .. (n - first_row) * k]);
+
+        // One row against the f64 sum over the exact products.
+        const rows_in = 4;
+        const inputs = try allocator.alloc(u16, @as(usize, k) * rows_in);
+        defer allocator.free(inputs);
+        for (inputs) |*bits| bits.* = bf16Bits(random.floatNorm(f32));
+        var input = try buffer.DeviceBuffer.alloc(&ctx, inputs.len * 2);
+        defer input.free(&ctx);
+        try input.copyFromHost(&ctx, std.mem.sliceAsBytes(inputs));
+        var output = try buffer.DeviceBuffer.alloc(&ctx, @as(usize, n) * rows_in * 2);
+        defer output.free(&ctx);
+        const single = try allocator.alloc(u16, @as(usize, n) * rows_in);
+        defer allocator.free(single);
+        for (0..rows_in) |lane| {
+            const source: buffer.DeviceBuffer = .{ .ptr = input.ptr + lane * k * 2, .len = k * 2, .borrowed = true };
+            const destination: buffer.DeviceBuffer = .{ .ptr = output.ptr + lane * n * 2, .len = n * 2, .borrowed = true };
+            try std.testing.expect(try dense.tryRunPacked(&ctx, destination, source, matrix, 0, n, .bf16));
+        }
+        try output.copyToHost(&ctx, std.mem.sliceAsBytes(single));
+        try ctx.synchronize();
+        var max_error: f64 = 0;
+        for (0..rows_in) |lane| for (0..n) |row| {
+            var sum: f64 = 0;
+            for (0..k) |j| sum += products[row * k + j] * bf16Value(inputs[lane * k + j]);
+            const got: f64 = bf16Value(single[lane * n + row]);
+            // BF16 publication plus F32 accumulation.
+            try std.testing.expect(@abs(got - sum) <= @abs(sum) * 0x1p-8 + 1e-6);
+            max_error = @max(max_error, @abs(got - sum));
+        };
+        // A sliced matvec reads the same packets as the full one.
+        var slice_out = try buffer.DeviceBuffer.alloc(&ctx, @as(usize, n - first_row) * 2);
+        defer slice_out.free(&ctx);
+        const source0: buffer.DeviceBuffer = .{ .ptr = input.ptr, .len = k * 2, .borrowed = true };
+        try std.testing.expect(try dense.tryRunPacked(&ctx, slice_out, source0, matrix, first_row, n - first_row, .bf16));
+        const sliced = try allocator.alloc(u16, n - first_row);
+        defer allocator.free(sliced);
+        try slice_out.copyToHost(&ctx, std.mem.sliceAsBytes(sliced));
+        try ctx.synchronize();
+        try std.testing.expectEqualSlices(u16, single[first_row..n], sliced);
+        if (k == 2304) {
+            // Segments select an input by output row; each equals its own matvec.
+            const ends = [_]u32{ 520, 260, n - 780 };
+            const segment_inputs = [3]buffer.DeviceBuffer{
+                .{ .ptr = input.ptr, .len = k * 2, .borrowed = true },
+                .{ .ptr = input.ptr + k * 2, .len = k * 2, .borrowed = true },
+                .{ .ptr = input.ptr + 2 * k * 2, .len = k * 2, .borrowed = true },
+            };
+            try std.testing.expect(try dense.tryRunSegmented(&ctx, output, segment_inputs, matrix, ends));
+            const segmented = try allocator.alloc(u16, n);
+            defer allocator.free(segmented);
+            try output.copyToHost(&ctx, std.mem.sliceAsBytes(segmented));
+            try ctx.synchronize();
+            for (0..n) |row| {
+                const lane: usize = if (row < 520) 0 else if (row < 780) 1 else 2;
+                try std.testing.expectEqual(single[lane * n + row], segmented[row]);
+            }
+        } else {
+            // Batched rows reuse each packet and keep every row's bits.
+            for (2..rows_in + 1) |batch| {
+                try std.testing.expect(try dense.tryRunPackedBatch(&ctx, output, input, matrix, @intCast(batch)));
+                const batched = try allocator.alloc(u16, n * batch);
+                defer allocator.free(batched);
+                try output.copyToHost(&ctx, std.mem.sliceAsBytes(batched));
+                try ctx.synchronize();
+                try std.testing.expectEqualSlices(u16, single[0 .. n * batch], batched);
+            }
+        }
+        std.debug.print("Q8 block matvec k={d} n={d}: restore exact, max error {d:.6} against the f64 products\n", .{ k, n, max_error });
+    }
+}
+
+test "CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the BF16 logits" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
+    var source = try checkpoint.Checkpoint.open(allocator, dir);
+    defer source.deinit();
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.SkipZigTest;
+    const vocab = source.config.value.text_config.unpadded_vocab_size;
+    const reference = try allocator.alloc(f32, vocab * head_tokens.len);
+    defer allocator.free(reference);
+    var resident: [2]usize = undefined;
+    for ([_]dense_matvec.PackMode{ .lossless_bf16, .q8_blocks }, 0..) |mode, pass| {
+        const before = ctx.device_allocations.snapshot().physical_live;
+        var model = try decoder.Decoder.load(allocator, &ctx, &source, .{ .pack_attention_weights = true, .attention_pack_mode = mode });
+        defer model.deinit();
+        resident[pass] = ctx.device_allocations.snapshot().physical_live - before;
+        const cap = model.text.final_logit_softcapping;
+        for (&model.layers) |*layer| {
+            try std.testing.expectEqual(mode == .q8_blocks, layer.attn.raw_released);
+            try std.testing.expectEqual(mode, layer.attn.packed_input_weights.mode);
+            if (mode == .q8_blocks) try std.testing.expectEqual(@as(usize, 0), layer.attn.packed_projection.ptr);
+        }
+        var request: decoder.Request = undefined;
+        try request.init(allocator, &model, head_tokens.len);
+        defer request.deinit() catch @panic("unable to drain Inkling Q8 attention request");
+        request.use_dense = true;
+        var max_delta: f32 = 0;
+        var near_ties: usize = 0;
+        for (head_tokens, 0..) |token, index| {
+            const logits = try request.step(token);
+            const expected = reference[index * vocab ..][0..vocab];
+            if (mode == .lossless_bf16) {
+                @memcpy(expected, logits);
+                continue;
+            }
+            for (expected, logits) |a, b| max_delta = @max(max_delta, @abs(a - b));
+            const want = try topToken(expected, cap);
+            const got = try topToken(logits, cap);
+            // A different winner is allowed only inside the BF16 margin.
+            if (want != got) {
+                try std.testing.expect(expected[want] - expected[got] < 0.25);
+                near_ties += 1;
+            }
+        }
+        if (mode == .lossless_bf16) continue;
+        try std.testing.expect(max_delta < 1.0);
+        // Prefill restores the BF16 products for its GEMMs.
+        var prefill: decoder.Request = undefined;
+        try prefill.initWithPrefill(allocator, &model, head_tokens.len, 16);
+        defer prefill.deinit() catch @panic("unable to drain Inkling Q8 attention prefill");
+        prefill.use_dense = true;
+        try prefill.appendTokens(head_tokens[0 .. head_tokens.len - 1]);
+        const logits = try prefill.step(head_tokens[head_tokens.len - 1]);
+        var prefill_delta: f32 = 0;
+        const last = reference[(head_tokens.len - 1) * vocab ..][0..vocab];
+        for (last, logits) |a, b| prefill_delta = @max(prefill_delta, @abs(a - b));
+        try std.testing.expectEqual(try topToken(last, cap), try topToken(logits, cap));
+        try std.testing.expect(prefill_delta < 4.0);
+        std.debug.print("Inkling Q8 block attention: resident {d} MiB against {d} MiB BF16, max logit delta {d:.4} over {d} steps ({d} near ties), prefill {d:.4}\n", .{
+            resident[1] >> 20, resident[0] >> 20, max_delta, head_tokens.len, near_ties, prefill_delta,
+        });
+        try std.testing.expect(resident[0] - resident[1] > 1 << 30);
+    }
+}

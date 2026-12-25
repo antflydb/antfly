@@ -51,6 +51,9 @@ pub const Layer = struct {
     packed_projection: DeviceBuffer = .{},
     packed_input_weights: dense_matvec.Packed = .{},
     packed_output_weights: dense_matvec.Packed = .{},
+    /// The checkpoint BF16 projections were freed after Q8 block packing;
+    /// GEMMs read them back through `Request.weight_restore`.
+    raw_released: bool = false,
 
     pub fn get(self: *const Layer, key: Weight) DeviceBuffer {
         return self.weights[@backingInt(key)];
@@ -100,7 +103,47 @@ pub const Layer = struct {
                 if (self.packed_input_weights.storage.ptr == 0 or self.packed_output_weights.storage.ptr == 0)
                     return error.UnsupportedInkling2Int8Attention;
             },
+            .q8_blocks => {
+                self.packed_input_weights = try dense.tryPackQ8Blocks(ctx, self.packed_projection, text.hidden_size, inputs);
+                self.packed_output_weights = try dense.tryPackQ8Blocks(ctx, self.get(.out), heads, text.hidden_size);
+                if (self.packed_input_weights.storage.ptr == 0 or self.packed_output_weights.storage.ptr == 0)
+                    return error.UnsupportedInkling2Int8Attention;
+                // One resident copy: release the checkpoint bits.
+                for (projection_weights ++ [_]Weight{.out}) |key| {
+                    self.weights[@backingInt(key)].free(ctx);
+                    self.weights[@backingInt(key)] = .{};
+                }
+                self.packed_projection.free(ctx);
+                self.packed_projection = .{};
+                self.raw_released = true;
+            },
         }
+    }
+
+    /// Bytes of BF16 scratch `restore` writes: the input projections, then
+    /// the output projection.
+    pub fn restoreBytes(text: model.TextConfig) usize {
+        return @as(usize, text.hidden_size) * (projectionSize(text, &projection_weights) + projectionWidth(text, .q)) * 2;
+    }
+
+    /// A view of this layer whose projection weights are the BF16 products
+    /// of its Q8 blocks, written to `scratch` in the checkpoint layout.
+    pub fn restore(self: *const Layer, ctx: *Context, dense: *Dense, text: model.TextConfig, scratch: DeviceBuffer) !Layer {
+        if (!self.raw_released or scratch.len < restoreBytes(text)) return error.InvalidShape;
+        var result = self.*;
+        const input_bytes = @as(usize, text.hidden_size) * projectionSize(text, &projection_weights) * 2;
+        result.packed_projection = view(scratch, 0, input_bytes);
+        try dense.restoreBf16(ctx, result.packed_projection, self.packed_input_weights, 0, self.packed_input_weights.n);
+        var offset: usize = 0;
+        for (projection_weights) |key| {
+            const bytes = @as(usize, text.hidden_size) * projectionWidth(text, key) * 2;
+            result.weights[@backingInt(key)] = view(scratch, offset, bytes);
+            offset += bytes;
+        }
+        const output_bytes = @as(usize, projectionWidth(text, .q)) * text.hidden_size * 2;
+        result.weights[@backingInt(Weight.out)] = view(scratch, input_bytes, output_bytes);
+        try dense.restoreBf16(ctx, result.weights[@backingInt(Weight.out)], self.packed_output_weights, 0, self.packed_output_weights.n);
+        return result;
     }
 
     pub fn deinit(self: *Layer, ctx: *Context) void {
@@ -238,6 +281,8 @@ pub const Request = struct {
     matvec: ?*Dense = null,
     use_packed: bool = true,
     decode_projections: bool = false,
+    /// Required when the layer released its BF16 projections.
+    weight_restore: ?struct { module: *Dense, scratch: DeviceBuffer } = null,
     output: DeviceBuffer,
     project_output: bool = true,
     workspace: Workspace,
@@ -331,8 +376,16 @@ pub const Forward = struct {
         }, upstream);
     }
 
-    pub fn run(self: *Forward, ctx: *Context, blas: *Blas, text: model.TextConfig, layer: *const Layer, r: Request) !void {
-        if ((r.visit.group == .sliding) != layer.local) return error.InvalidInkling2Layer;
+    pub fn run(self: *Forward, ctx: *Context, blas: *Blas, text: model.TextConfig, resident: *const Layer, r: Request) !void {
+        if ((r.visit.group == .sliding) != resident.local) return error.InvalidInkling2Layer;
+        // Packed matvecs read the Q8 blocks directly; GEMMs and fallbacks
+        // read their BF16 products.
+        var restored: Layer = undefined;
+        const layer = if (resident.raw_released and (r.matvec == null or !r.use_packed or (r.workspace.rows > 1 and !r.decode_projections))) blk: {
+            const source = r.weight_restore orelse return error.InvalidShape;
+            restored = try resident.restore(ctx, source.module, text, source.scratch);
+            break :blk &restored;
+        } else resident;
         if (r.training_adapters != null and (r.replay != null or !r.project_output)) return error.InvalidShape;
         const replay = if (r.replay) |capture| try r.cache_owner.replayBinding(r.visit, capture.end) else null;
         const replay_position = if (r.replay) |capture| capture.position else DeviceBuffer{};

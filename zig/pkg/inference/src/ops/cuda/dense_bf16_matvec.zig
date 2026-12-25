@@ -71,7 +71,12 @@ pub const PackedPointers = extern struct {
 };
 
 const Int8Pointers = extern struct { codes: u64, scales: u64 };
-pub const PackMode = enum { lossless_bf16, int8 };
+const Q8BlockPointers = extern struct { first: u64, second: u64, scales: u64 };
+/// `q8_blocks` is the GGUF Q8_0 arithmetic (32 INT8 codes per F16 scale)
+/// and the only resident copy: prefill restores BF16 products through
+/// `restoreBf16`.
+pub const PackMode = enum { lossless_bf16, int8, q8_blocks };
+const q8_block_values = 32;
 
 const InputSegments = extern struct {
     first: u64,
@@ -106,6 +111,16 @@ pub const Packed = struct {
             .high = base + elements + offset / 2,
             .tiles = base + elements + elements / 2 + offset / tile_values * 4,
             .spill = base + spillOffset(elements),
+        };
+    }
+
+    fn q8Pointers(self: Packed, first_row: u32) Q8BlockPointers {
+        const elements = @as(usize, self.k) * self.n;
+        const blocks = @as(usize, self.k) / q8_block_values * first_row;
+        return .{
+            .first = self.storage.ptr + blocks * 16,
+            .second = self.storage.ptr + elements / 2 + blocks * 16,
+            .scales = self.storage.ptr + elements + blocks * 2,
         };
     }
 
@@ -293,6 +308,63 @@ pub const Module = struct {
         return matrix;
     }
 
+    /// Quantize row-major BF16 weights to Q8 blocks in the matvec's packet
+    /// order. Fails on non-finite weights or a scale F16 cannot hold.
+    pub fn tryPackQ8Blocks(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32) !Packed {
+        if (!supported(ctx) or n < 1024 or (k != 2304 and k != 3072)) return .{};
+        const lanes: u32 = if (k == 2304) 8 else 16;
+        if (n % (32 / lanes) != 0) return .{};
+        const elements = @as(usize, k) * n;
+        try buffer.validateRegions(1, .{raw}, .{elements * 2}, .{16}, 1);
+        const blocks = std.math.cast(u32, elements / q8_block_values) orelse return error.InvalidShape;
+        var matrix: Packed = .{
+            .storage = try DeviceBuffer.allocWithPurpose(ctx, elements + @as(usize, blocks) * 2, .model_cache),
+            .k = k,
+            .n = n,
+            .lanes_per_row = lanes,
+            .mode = .q8_blocks,
+        };
+        errdefer matrix.deinit(ctx);
+        var invalid = try DeviceBuffer.allocWithPurpose(ctx, 4, .command_workspace);
+        defer invalid.free(ctx);
+        var host = try buffer.HostBuffer.alloc(ctx, 4);
+        defer host.free(ctx);
+        errdefer ctx.synchronize() catch {};
+        @memset(host.bytes(), 0);
+        try invalid.copyFromHost(ctx, host.constBytes());
+        try self.program.init(ctx);
+        var raw_address = raw.ptr;
+        var weights = matrix.q8Pointers(0);
+        var rows = n;
+        var width = k;
+        var lane_count = lanes;
+        var args = [_]?*anyopaque{ &raw_address, &weights, &rows, &width, &lane_count, &invalid.ptr };
+        try self.program.launch(ctx, .pack_q8_blocks, (blocks - 1) / threads + 1, 1, threads, &args);
+        try invalid.copyToHost(ctx, host.bytes());
+        try ctx.synchronize();
+        if (std.mem.readInt(u32, host.bytes()[0..4], .little) != 0) return error.InvalidMatvecWeight;
+        return matrix;
+    }
+
+    /// Write rows [first_row, first_row + rows) of a Q8 block matrix to `dst`
+    /// as row-major BF16 products of code and scale.
+    pub fn restoreBf16(self: *Module, ctx: *Context, dst: DeviceBuffer, matrix: Packed, first_row: u32, rows: u32) !void {
+        if (matrix.mode != .q8_blocks or matrix.storage.ptr == 0 or rows == 0) return error.InvalidShape;
+        if (first_row > matrix.n or rows > matrix.n - first_row) return error.InvalidShape;
+        const bytes = @as(usize, rows) * matrix.k * 2;
+        try buffer.validateRegions(1, .{dst}, .{bytes}, .{16}, 1);
+        try self.program.init(ctx);
+        var weights = matrix.q8Pointers(0);
+        var address = dst.ptr;
+        var first = first_row;
+        var count = rows;
+        var k = matrix.k;
+        var lanes = matrix.lanes_per_row;
+        const blocks = @as(u32, @intCast(@as(usize, rows) * matrix.k / q8_block_values));
+        var args = [_]?*anyopaque{ &weights, &address, &first, &count, &k, &lanes };
+        try self.program.launch(ctx, .restore_q8_blocks, (blocks - 1) / threads + 1, 1, threads, &args);
+    }
+
     pub fn runThreeF32x64(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, weights: [3]DeviceBuffer, n: u32) !void {
         if (!supported(ctx) or n == 0) return error.InvalidShape;
         const row_bytes = 64 * 2;
@@ -311,7 +383,7 @@ pub const Module = struct {
 
     pub fn tryRunPacked(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, matrix: Packed, first_row: u32, n: u32, result: Result) !bool {
         if (matrix.storage.ptr == 0) return false;
-        if (matrix.mode == .int8 and result != .bf16) return false;
+        if (matrix.mode != .lossless_bf16 and result != .bf16) return false;
         if (first_row > matrix.n or n > matrix.n - first_row) return error.InvalidShape;
         const expected_lanes: u32 = if (result == .f32) 32 else if (matrix.k == 2304) 8 else 16;
         if (matrix.lanes_per_row != expected_lanes or first_row % (32 / expected_lanes) != 0) return false;
@@ -319,7 +391,7 @@ pub const Module = struct {
     }
 
     pub fn tryRunPackedBatch(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, matrix: Packed, rows: u32) !bool {
-        if (!supported(ctx) or matrix.storage.ptr == 0 or matrix.mode != .lossless_bf16 or
+        if (!supported(ctx) or matrix.storage.ptr == 0 or matrix.mode == .int8 or
             matrix.k != 3072 or matrix.lanes_per_row != 16 or matrix.n < 1024 or rows < 2 or rows > 4)
             return false;
         try buffer.validateRegions(3, .{ input, matrix.storage, dst }, .{
@@ -329,11 +401,13 @@ pub const Module = struct {
         var output_address = dst.ptr;
         var input_address = input.ptr;
         var encoded = matrix.pointers(0);
+        var encoded_q8 = matrix.q8Pointers(0);
+        const q8 = matrix.mode == .q8_blocks;
         var n = matrix.n;
         var count = rows;
         const columns = threads / 16;
-        var args = [_]?*anyopaque{ &output_address, &input_address, &encoded, &n, &count };
-        try self.program.launch(ctx, .packed_batch_bf16_3072, (n - 1) / columns + 1, 1, threads, &args);
+        var args = [_]?*anyopaque{ &output_address, &input_address, if (q8) @ptrCast(&encoded_q8) else @ptrCast(&encoded), &n, &count };
+        try self.program.launch(ctx, if (q8) .packed_q8_batch_bf16_3072 else .packed_batch_bf16_3072, (n - 1) / columns + 1, 1, threads, &args);
         return true;
     }
 
@@ -357,11 +431,21 @@ pub const Module = struct {
             .second_end = second_end,
         };
         const stream = ctx.info.compute_minor == 1;
-        const block_threads: u32 = if (stream) stream_threads else threads;
+        const q8 = matrix.mode == .q8_blocks;
+        const block_threads: u32 = if (stream and !q8) stream_threads else threads;
         const columns = block_threads / 8;
-        const entry: Program.Entry = if (matrix.mode == .int8) .segmented_int8_bf16_2304 else if (stream) .segmented_stream_bf16_2304 else .segmented_bf16_2304;
+        const entry: Program.Entry = switch (matrix.mode) {
+            .int8 => .segmented_int8_bf16_2304,
+            .q8_blocks => .segmented_q8_bf16_2304,
+            .lossless_bf16 => if (stream) .segmented_stream_bf16_2304 else .segmented_bf16_2304,
+        };
         var encoded_int8 = matrix.int8Pointers(0);
-        const weights: *anyopaque = if (matrix.mode == .int8) &encoded_int8 else &encoded;
+        var encoded_q8 = matrix.q8Pointers(0);
+        const weights: *anyopaque = switch (matrix.mode) {
+            .int8 => &encoded_int8,
+            .q8_blocks => &encoded_q8,
+            .lossless_bf16 => &encoded,
+        };
         var args = [_]?*anyopaque{ &address, &segments, weights, &n };
         try self.program.launch(ctx, entry, (n - 1) / columns + 1, 1, block_threads, &args);
         return true;
@@ -369,8 +453,9 @@ pub const Module = struct {
 
     fn run(self: *Module, ctx: *Context, dst: DeviceBuffer, input: DeviceBuffer, weight: Weight, k: u32, n: u32, result: Result) !bool {
         if (!supported(ctx) or n < 1024 or input.ptr % 16 != 0) return false;
-        const stream = result == .bf16 and weight == .encoded and ctx.info.compute_minor == 1;
         const int8 = weight == .encoded and weight.encoded.matrix.mode == .int8;
+        const q8 = weight == .encoded and weight.encoded.matrix.mode == .q8_blocks;
+        const stream = result == .bf16 and weight == .encoded and ctx.info.compute_minor == 1 and !q8;
         const block_threads: u32 = if (stream) stream_threads else threads;
         const entry: Program.Entry = switch (result) {
             .f32 => if (k == 64 and weight == .raw) .f32_64 else if (k == 2304 and n >= 32768)
@@ -378,16 +463,16 @@ pub const Module = struct {
             else
                 return false,
             .bf16 => switch (k) {
-                2304 => if (int8) .packed_int8_bf16_2304 else if (stream) .packed_stream_bf16_2304 else if (weight == .encoded) .packed_bf16_2304 else .bf16_2304,
-                3072 => if (int8) .packed_int8_bf16_3072 else if (stream) .packed_stream_bf16_3072 else if (weight == .encoded) .packed_bf16_3072 else .bf16_3072,
+                2304 => if (q8) .packed_q8_bf16_2304 else if (int8) .packed_int8_bf16_2304 else if (stream) .packed_stream_bf16_2304 else if (weight == .encoded) .packed_bf16_2304 else .bf16_2304,
+                3072 => if (q8) .packed_q8_bf16_3072 else if (int8) .packed_int8_bf16_3072 else if (stream) .packed_stream_bf16_3072 else if (weight == .encoded) .packed_bf16_3072 else .bf16_3072,
                 else => return false,
             },
         };
         const lanes: u32 = switch (entry) {
             .f32_2304, .packed_f32_2304 => 32,
             .f32_64 => 4,
-            .bf16_2304, .packed_bf16_2304, .packed_stream_bf16_2304, .packed_int8_bf16_2304 => 8,
-            .bf16_3072, .packed_bf16_3072, .packed_stream_bf16_3072, .packed_int8_bf16_3072 => 16,
+            .bf16_2304, .packed_bf16_2304, .packed_stream_bf16_2304, .packed_int8_bf16_2304, .packed_q8_bf16_2304 => 8,
+            .bf16_3072, .packed_bf16_3072, .packed_stream_bf16_3072, .packed_int8_bf16_3072, .packed_q8_bf16_3072 => 16,
             else => unreachable,
         };
         const columns = block_threads / lanes;
@@ -404,7 +489,8 @@ pub const Module = struct {
         var addresses = [_]u64{ dst.ptr, input.ptr, backing.ptr };
         var encoded: PackedPointers = if (weight == .encoded) weight.encoded.matrix.pointers(weight.encoded.first_row) else undefined;
         var encoded_int8: Int8Pointers = if (int8) weight.encoded.matrix.int8Pointers(weight.encoded.first_row) else undefined;
-        const argument: *anyopaque = if (int8) &encoded_int8 else if (weight == .encoded) &encoded else &addresses[2];
+        var encoded_q8: Q8BlockPointers = if (q8) weight.encoded.matrix.q8Pointers(weight.encoded.first_row) else undefined;
+        const argument: *anyopaque = if (q8) &encoded_q8 else if (int8) &encoded_int8 else if (weight == .encoded) &encoded else &addresses[2];
         var count = n;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], argument, &count };
         try self.program.launch(ctx, entry, (n - 1) / columns + 1, 1, block_threads, &args);

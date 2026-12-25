@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stdint.h>
 #include <math.h>
 
@@ -578,6 +579,188 @@ extern "C" __global__ void antfly_dense_interleaved_int8_segmented_matvec_bf16_2
     __nv_bfloat16* out, const __grid_constant__ InputSegments input, const __grid_constant__ Int8Weights weights, unsigned n
 ) {
     dense_interleaved_int8<8, 2304>(out, input, weights, n);
+}
+
+// Thirty-two INT8 codes per F16 scale (the GGUF Q8_0 block). The scale is
+// the block's absolute maximum over 127 rounded to F16, and each code is
+// the weight divided by that rounded scale, rounded to nearest even and
+// clamped to [-127, 127]. Packets keep the warp-contiguous order of the
+// BF16 matvec with a block in place of an eight-value vector: the first
+// and second sixteen codes of every block are separate planes, so each
+// 16-byte load of a warp is contiguous, and the scales follow in the same
+// packet order. A weight that is the product of its code and scale is what
+// every matvec and the BF16 restore read.
+namespace antfly_dense_bf16_matvec {
+constexpr unsigned q8_block_values = 32;
+struct Q8BlockWeights { uint4* first; uint4* second; __half* scales; };
+static_assert(sizeof(Q8BlockWeights) == 24, "Q8 block weight ABI");
+
+__device__ uint32_t pack_q8_word(const float* xs, float scale) {
+    uint32_t result = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const float q = scale == 0.0f ? 0.0f : fminf(127.0f, fmaxf(-127.0f, rintf(__fdiv_rn(xs[i], scale))));
+        result |= (static_cast<uint32_t>(static_cast<int>(q)) & 255u) << (i * 8);
+    }
+    return result;
+}
+
+// One thread per block: read 32 BF16 weights of logical row-major order.
+__device__ void pack_q8_blocks(const uint4* raw, Q8BlockWeights packed, unsigned rows, unsigned width, unsigned lanes, unsigned* invalid) {
+    const unsigned row_blocks = width / q8_block_values;
+    const unsigned block = blockIdx.x * blockDim.x + threadIdx.x;
+    if (block >= rows * row_blocks) return;
+    float x[q8_block_values];
+    float max_value = 0.0f;
+    bool finite = true;
+    #pragma unroll
+    for (unsigned v = 0; v < 4; ++v) {
+        const uint4 value = raw[(size_t)block * 4 + v];
+        const uint32_t words[4] = {value.x, value.y, value.z, value.w};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            x[v * 8 + i * 2] = __uint_as_float(words[i] << 16);
+            x[v * 8 + i * 2 + 1] = __uint_as_float(words[i] & 0xffff0000u);
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < q8_block_values; ++i) {
+        finite &= isfinite(x[i]);
+        max_value = fmaxf(max_value, fabsf(x[i]));
+    }
+    const __half scale_half = __float2half_rn(__fdiv_rn(max_value, 127.0f));
+    const float scale = __half2float(scale_half);
+    if (!finite || !isfinite(scale) || (max_value != 0.0f && scale == 0.0f)) {
+        atomicExch(invalid, 1u);
+        return;
+    }
+    const size_t index = interleaved_index(block / row_blocks, block % row_blocks, row_blocks, lanes);
+    uint32_t words[8];
+    #pragma unroll
+    for (unsigned w = 0; w < 8; ++w) words[w] = pack_q8_word(x + w * 4, scale);
+    packed.first[index] = make_uint4(words[0], words[1], words[2], words[3]);
+    packed.second[index] = make_uint4(words[4], words[5], words[6], words[7]);
+    packed.scales[index] = scale_half;
+}
+
+__device__ float q8_code(uint32_t word, unsigned index) {
+    return static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(word >> (index * 8))));
+}
+
+// Sixteen codes against sixteen BF16 activations, in four accumulators.
+__device__ void q8_dot16(float* s, uint4 codes, uint4 a, uint4 b) {
+    const uint32_t c[4] = {codes.x, codes.y, codes.z, codes.w};
+    const uint32_t x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    #pragma unroll
+    for (unsigned w = 0; w < 4; ++w) {
+        s[0] = __fmaf_rn(__uint_as_float(x[w * 2] << 16), q8_code(c[w], 0), s[0]);
+        s[1] = __fmaf_rn(__uint_as_float(x[w * 2] & 0xffff0000u), q8_code(c[w], 1), s[1]);
+        s[2] = __fmaf_rn(__uint_as_float(x[w * 2 + 1] << 16), q8_code(c[w], 2), s[2]);
+        s[3] = __fmaf_rn(__uint_as_float(x[w * 2 + 1] & 0xffff0000u), q8_code(c[w], 3), s[3]);
+    }
+}
+
+// Each lane owns whole blocks: block sums in four accumulators, scaled once
+// into two totals, then the lanes of a row join in a descending reduction.
+// Batch rows of input reuse every weight packet in the same order.
+template<unsigned Lanes, unsigned Width, unsigned Batch = 1, typename Input>
+__device__ void dense_interleaved_q8_blocks(__nv_bfloat16* out, Input input, Q8BlockWeights w, unsigned n) {
+    constexpr unsigned row_blocks = Width / q8_block_values;
+    constexpr unsigned vectors = Width / 8;
+    const unsigned lane = threadIdx.x % Lanes;
+    const unsigned row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
+    if (row >= n) return;
+    const uint4* activation = row_input(input, row);
+    const size_t first = interleaved_index(row, lane, row_blocks, Lanes);
+    float total0[Batch] = {}, total1[Batch] = {};
+    #pragma unroll 3
+    for (unsigned block = lane; block < row_blocks; block += Lanes) {
+        const size_t packet = first + (block - lane) / Lanes * 32;
+        const uint4 lo = __ldcs(w.first + packet);
+        const uint4 hi = __ldcs(w.second + packet);
+        const float scale = __half2float(__ldcs(w.scales + packet));
+        #pragma unroll
+        for (unsigned item = 0; item < Batch; ++item) {
+            const uint4* a = activation + (size_t)item * vectors + block * 4;
+            float s[4] = {};
+            q8_dot16(s, lo, a[0], a[1]);
+            q8_dot16(s, hi, a[2], a[3]);
+            total0[item] = __fmaf_rn(scale, s[0] + s[1], total0[item]);
+            total1[item] = __fmaf_rn(scale, s[2] + s[3], total1[item]);
+        }
+    }
+    #pragma unroll
+    for (unsigned item = 0; item < Batch; ++item) {
+        float result = total0[item] + total1[item];
+        #pragma unroll
+        for (unsigned step = Lanes / 2; step; step >>= 1)
+            result += __shfl_down_sync(__activemask(), result, step, Lanes);
+        if (lane == 0) out[(size_t)item * n + row] = __float2bfloat16_rn(result);
+    }
+}
+} // namespace antfly_dense_bf16_matvec
+
+extern "C" __global__ void antfly_pack_interleaved_q8_block_matvec_tiles(
+    const uint4* raw, const __grid_constant__ Q8BlockWeights packed, unsigned n, unsigned k, unsigned lanes, unsigned* invalid
+) {
+    pack_q8_blocks(raw, packed, n, k, lanes, invalid);
+}
+
+// Rows [first_row, first_row + rows) as row-major BF16 products of code and
+// scale, the operand the prefill GEMM reads in place of the checkpoint bits.
+extern "C" __global__ void antfly_restore_q8_block_tiles_bf16(
+    const __grid_constant__ Q8BlockWeights packed, uint4* raw, unsigned first_row, unsigned rows, unsigned k, unsigned lanes
+) {
+    const unsigned row_blocks = k / q8_block_values;
+    const unsigned block = blockIdx.x * blockDim.x + threadIdx.x;
+    if (block >= rows * row_blocks) return;
+    const unsigned row = first_row + block / row_blocks;
+    const size_t index = interleaved_index(row, block % row_blocks, row_blocks, lanes);
+    const uint4 lo = packed.first[index];
+    const uint4 hi = packed.second[index];
+    const float scale = __half2float(packed.scales[index]);
+    const uint32_t c[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    #pragma unroll
+    for (unsigned v = 0; v < 4; ++v) {
+        uint32_t words[4];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint32_t code = c[v * 2 + i / 2];
+            const unsigned low = (i % 2) * 2;
+            const __nv_bfloat16 a = __float2bfloat16_rn(q8_code(code, low) * scale);
+            const __nv_bfloat16 b = __float2bfloat16_rn(q8_code(code, low + 1) * scale);
+            words[i] = static_cast<uint32_t>(__bfloat16_as_ushort(a)) | (static_cast<uint32_t>(__bfloat16_as_ushort(b)) << 16);
+        }
+        raw[(size_t)block * 4 + v] = make_uint4(words[0], words[1], words[2], words[3]);
+    }
+}
+
+extern "C" __global__ void antfly_dense_interleaved_q8_block_matvec_bf16_2304(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ Q8BlockWeights weights, unsigned n
+) {
+    dense_interleaved_q8_blocks<8, 2304>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_q8_block_matvec_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ Q8BlockWeights weights, unsigned n
+) {
+    dense_interleaved_q8_blocks<16, 3072>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_q8_block_segmented_matvec_bf16_2304(
+    __nv_bfloat16* out, const __grid_constant__ InputSegments input, const __grid_constant__ Q8BlockWeights weights, unsigned n
+) {
+    dense_interleaved_q8_blocks<8, 2304>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_q8_block_matvec_batch_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ Q8BlockWeights weights, unsigned n, unsigned batch
+) {
+    switch (batch) {
+        case 2: dense_interleaved_q8_blocks<16, 3072, 2>(out, input, weights, n); break;
+        case 3: dense_interleaved_q8_blocks<16, 3072, 3>(out, input, weights, n); break;
+        case 4: dense_interleaved_q8_blocks<16, 3072, 4>(out, input, weights, n); break;
+    }
 }
 
 namespace antfly_dense_bf16_matvec {
