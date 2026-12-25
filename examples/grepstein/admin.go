@@ -681,29 +681,135 @@ func reviewCrop(prov map[string]any) string {
 	return text
 }
 
+// Keep the 100-unit discovery window independent of the HTTP byte budget.
+// On overflow, retry from the same cursor. Never retain a window of private
+// evidence or combine a transcript and a suggestion from separate responses.
+func inventoryUnits(body map[string]any, corrected bool, query func(map[string]any) ([]map[string]any, error)) ([]map[string]any, error) {
+	const window = 100
+	base := body["fields"].([]string)
+	var units []map[string]any
+	size := window
+	withGrounding := false
+	for len(units) < window {
+		limit := min(size, window-len(units))
+		body["limit"], body["fields"] = limit, base
+		if withGrounding {
+			body["fields"] = append(base, "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
+		}
+		page, err := query(body)
+		if err != nil {
+			if limit > 1 && oversizedUnitResponse(err) {
+				size = limit / 2
+				continue
+			}
+			return nil, err
+		}
+		if len(page) > limit {
+			return nil, errOperation
+		}
+		if corrected && !withGrounding && slices.ContainsFunc(page, func(u map[string]any) bool {
+			prov := object(object(u["_source"])["provenance"])
+			method, _ := prov["method"].(string)
+			status, _ := object(prov["quality"])["status"].(string)
+			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
+			return needsAlternate(method, status, outcome)
+		}) {
+			withGrounding = true
+			continue
+		}
+		if corrected {
+			for _, u := range page {
+				checkInventoryReading(object(u["_source"]))
+			}
+		}
+		units = append(units, page...)
+		if len(page) < limit || len(units) == window {
+			break
+		}
+		cursor, ok := page[len(page)-1]["_sort"].([]any)
+		if !ok || len(cursor) != 2 {
+			return nil, errors.New("missing inventory cursor")
+		}
+		body["search_after"] = cursor
+		withGrounding = false
+	}
+	return units, nil
+}
+
+func checkInventoryReading(src map[string]any) {
+	prov := object(src["provenance"])
+	text, _ := src["text"].(string)
+	delete(src, "text")
+	var g alternateEvidence
+	g.Grounding, _ = prov["grounded_page_json"].(string)
+	delete(prov, "grounded_page_json")
+	quality := object(prov["quality"])
+	state, _ := quality["status"].(string)
+	if prov["method"] != "ocr_retained" || quality["version"] != float64(1) || (state != "accepted" && state != "recovered") {
+		return
+	}
+	// Decode the small receipt without copying the potentially large frame.
+	raw, err := json.Marshal(prov)
+	if err == nil && json.Unmarshal(raw, &g) == nil && !g.alternateDisagrees(text) {
+		return
+	}
+	quality["status"] = "needs_review"
+	quality["reasons"] = []string{"literal_disagreement"}
+	tasks := object(prov["tasks"])
+	if tasks == nil {
+		tasks = map[string]any{}
+		prov["tasks"] = tasks
+	}
+	tasks["ocr"] = "partial"
+}
+
 // Traverse a small keyset page, never an unbounded corpus scan on the request path.
 func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) (any, error) {
 	if after != "" && !validDocumentID(after) {
 		return nil, errOperation
 	}
 	query := func(body map[string]any) ([]map[string]any, error) {
-		raw, e := corpusRequestWithContext(ctx, o.client, "POST", o.collection.tableURL+"/query", body)
+		var headers http.Header
+		if body["hierarchy"] != nil {
+			headers = http.Header{"Prefer": {"retained-snapshot"}}
+		}
+		raw, e := corpusRequestHeaders(ctx, o.client, "POST", o.collection.tableURL+"/query", body, headers, nil)
 		var batch struct {
 			Errors    json.RawMessage
 			Responses []struct {
-				Status int
-				Errors json.RawMessage
-				Error  json.RawMessage
-				Hits   struct{ Hits []map[string]any }
+				Status   int
+				Snapshot string `json:"remote_snapshot"`
+				Live     bool   `json:"live_read"`
+				Errors   json.RawMessage
+				Error    json.RawMessage
+				Hits     struct{ Hits []map[string]any }
 			}
 		}
 		if e != nil {
 			return nil, e
 		}
-		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Errors) || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
+		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 {
 			return nil, errors.New("incomplete inventory")
 		}
-		return batch.Responses[0].Hits.Hits, nil
+		res := batch.Responses[0]
+		if res.Status == http.StatusRequestEntityTooLarge {
+			return nil, errCorpusResponseTooLarge
+		}
+		if res.Status != 200 || hasQueryErrors(res.Errors) || hasQueryErrors(res.Error) || res.Hits.Hits == nil {
+			return nil, errors.New("incomplete inventory")
+		}
+		if body["hierarchy"] != nil {
+			limit := body["limit"].(int)
+			pinned, _ := body["remote_snapshot"].(string)
+			if res.Live && (body["search_after"] != nil || len(res.Hits.Hits) == limit) ||
+				(body["remote_snapshot"] != nil || body["search_after"] != nil) && res.Snapshot != pinned {
+				return nil, errors.New("inventory snapshot changed")
+			}
+			if res.Snapshot != "" {
+				body["remote_snapshot"] = res.Snapshot
+			}
+		}
+		return res.Hits.Hits, nil
 	}
 	body := map[string]any{"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{"version", "metadata.page_start"}, "limit": 4, "order_by": []any{map[string]string{"field": "_id"}}}
 	if after != "" {
@@ -728,20 +834,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		if p.units == correctedUnits {
 			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
 		}
-		units, e := query(children)
-		// Reread the whole bounded window if an old acceptance needs
-		// checking. Never join a transcript to a different generation's
-		// evidence, or return either of them through discovery.
-		if e == nil && p.units == correctedUnits && slices.ContainsFunc(units, func(u map[string]any) bool {
-			prov := object(object(u["_source"])["provenance"])
-			method, _ := prov["method"].(string)
-			status, _ := object(prov["quality"])["status"].(string)
-			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
-			return needsAlternate(method, status, outcome)
-		}) {
-			children["fields"] = append(children["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
-			units, e = query(children)
-		}
+		units, e := inventoryUnits(children, p.units == correctedUnits, query)
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -749,9 +842,6 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		}
 		if e != nil {
 			return nil, e
-		}
-		if len(units) > 100 {
-			return nil, errOperation
 		}
 		// A full window may also be the final one. Probe just the next ID
 		// using the server's position cursor within the 100-unit limit.
@@ -799,15 +889,6 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 				}
 			}
 			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
-			if p.units == correctedUnits && prov["method"] == "ocr_retained" && (state == "accepted" || state == "recovered") {
-				var g alternateEvidence
-				raw, err := json.Marshal(prov)
-				text, _ := object(u["_source"])["text"].(string)
-				if err != nil || json.Unmarshal(raw, &g) != nil || g.alternateDisagrees(text) {
-					state, partial = "needs_review", true
-					quality["reasons"] = []string{"literal_disagreement"}
-				}
-			}
 			counts[state]++
 			if !partial && (state == "accepted" || state == "recovered") {
 				continue

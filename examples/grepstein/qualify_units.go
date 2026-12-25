@@ -104,6 +104,11 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, export, expectedAttempts, requirePDFIdentity, failedPages, nil, nil, nil)
 }
 
+func oversizedUnitResponse(err error) bool {
+	var upstream *corpusHTTPError
+	return errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == http.StatusRequestEntityTooLarge
+}
+
 func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error, comparisons ...comparisonSet) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
@@ -122,6 +127,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
+	// A publication probe checks traversal and readability. Only candidate
+	// qualification needs private evidence to attest to a retained reading.
+	checkAlternate := expectedPDF != "" && unitsArtifact == correctedUnits && baseline == nil
 	fetchAlternate := false
 	for {
 		withGrounding := fetchAlternate || export != nil
@@ -133,7 +141,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if review != nil || unitsArtifact == correctedUnits {
+			if review != nil || checkAlternate {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
@@ -151,8 +159,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
 		if err != nil {
-			var upstream *corpusHTTPError
-			if pageSize > 1 && (errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == 413) {
+			if pageSize > 1 && oversizedUnitResponse(err) {
 				pageSize /= 2
 				continue
 			}
@@ -235,7 +242,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		// Most units need no private grounding. If an older acceptance
 		// depends on a suggestion, reread just this batch under the same
 		// snapshot, before visiting any rows or advancing the cursor.
-		if !withGrounding && unitsArtifact == correctedUnits && baseline == nil {
+		if checkAlternate && !withGrounding {
 			for _, hit := range hits {
 				p := hit.Source.Provenance
 				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) {
@@ -377,7 +384,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							reason = "unverified_text_layer"
 						}
 					}
-					if reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
+					if checkAlternate && reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
 						reason = "literal_disagreement"
 					}
 					if p.Method == "reviewed_transcript" {

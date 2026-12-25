@@ -1024,3 +1024,78 @@ func TestDiscoveryRechecksRetainedAlternatePrivately(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverySplitsLargeAlternateEvidence(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Limit    int
+				Fields   []string
+				After    []string `json:"search_after"`
+				Snapshot string   `json:"remote_snapshot"`
+			}
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				t.Error("bad request")
+				return
+			}
+			if req.Limit == 4 {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			grounding := strings.Contains(strings.Join(req.Fields, ","), "grounded_page_json")
+			if r.Header.Get("Prefer") != "retained-snapshot" || (grounding || req.After != nil) && req.Snapshot != "cut" {
+				t.Error("unpinned discovery", req)
+			}
+			snapshot := "cut"
+			n := req.Limit
+			switch {
+			case req.After != nil:
+				if grounding || req.Limit != 50 || len(req.After) != 2 || req.After[0] != "pos50" || req.After[1] != "page:50" {
+					t.Error("bad continuation", req)
+				}
+				if changed {
+					snapshot = "changed"
+				}
+				n = 1
+			case grounding && req.Limit == 100:
+				fmt.Fprint(w, `{"responses":[{"status":413}]}`)
+				return
+			case grounding && req.Limit != 50 || !grounding && req.Limit != 100:
+				t.Error("unexpected evidence window", req)
+				return
+			}
+			hits := make([]any, n)
+			for i := range hits {
+				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}, "_source": map[string]any{"provenance": map[string]any{"quality": map[string]any{"version": 1, "status": "accepted"}}}}
+			}
+			if req.After == nil {
+				src := map[string]any{"provenance": map[string]any{
+					"method": "ocr_retained", "page_number": 1, "tasks": map[string]string{"ocr": "completed"},
+					"quality": map[string]any{"version": 1, "status": "accepted"}, "ocr_recovery": map[string]any{"outcome": "review"},
+				}}
+				if grounding {
+					src["text"] = "private transcript"
+					object(src["provenance"])["grounded_page_json"] = "private invalid receipt"
+				}
+				hits[0].(map[string]any)["_source"] = src
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":`, snapshot)
+			json.NewEncoder(w).Encode(hits)
+			fmt.Fprint(w, `}}]}`)
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
+		p, _ := selectPipeline("v3_preserved")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		if changed {
+			if err == nil || !strings.Contains(err.Error(), "snapshot changed") || result != nil {
+				t.Fatal("mixed inventory", err, result)
+			}
+			continue
+		}
+		b, _ := json.Marshal(result)
+		if err != nil || strings.Contains(string(b), "private") || !strings.Contains(string(b), `"accepted":50`) || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), `"ocr":"partial"`) {
+			t.Fatal(err, string(b))
+		}
+	}
+}
