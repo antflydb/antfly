@@ -109,9 +109,10 @@ def main():
         "--lengths",
         type=int,
         nargs="+",
-        choices=range(2048, 40961, 2048),
+        choices=range(2048, 262145, 2048),
         help="Exact lengths for --long (default 2048 4096); one length may go to"
-        " 38912, the last multiple under the runtime's 40,000-token limit",
+        " the backbone's 262,144 positions (Antfly refuses inputs past 40,000"
+        " tokens, so 38912 is the last length both engines take)",
     )
     fixtures.add_argument(
         "--extend", type=Path, help="Write the fixture with a fourth, 2048-token state"

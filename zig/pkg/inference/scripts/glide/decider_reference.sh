@@ -19,7 +19,7 @@
 # fixtures test-decider-cuda reads. DECIDER.md describes each timing.
 #
 #   decider_reference.sh capture                 # the three short states
-#   decider_reference.sh long <tokens>           # one repeated-text state of 2048..38912 tokens
+#   decider_reference.sh long <tokens>           # one repeated-text state of 2048..262144 tokens (ours stops at 38912)
 #   decider_reference.sh torch <fixture.json> [engine...]   # graph (default), packed, reference
 #   decider_reference.sh llama <fixture.json>
 #   decider_reference.sh ours <fixture.json>     # $DECIDER_TEST, the test-decider-cuda binary
