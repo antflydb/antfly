@@ -105,7 +105,7 @@ fn loadSentencePieceAddedTokenArray(allocator: std.mem.Allocator, json_bytes: []
 }
 
 fn manifestLooksLikeGemma(man: manifest_mod.ModelManifest, model_dir: []const u8, allocator: std.mem.Allocator) bool {
-    if (std.mem.startsWith(u8, man.config_model_arch, "gemma")) return true;
+    if (man.isDiffusionGemmaGguf() or std.mem.startsWith(u8, man.config_model_arch, "gemma")) return true;
     if (std.mem.indexOf(u8, model_dir, "gemma") != null) return true;
 
     const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir}) catch return false;
@@ -917,6 +917,15 @@ pub fn select(allocator: std.mem.Allocator, model_dir: []const u8, manifest: man
     if (shouldPreferSentencePieceOverride(manifest, model_dir, allocator)) return .sentencepiece;
     return manifest.tokenizer_type orelse error.NoTokenizerFound;
 }
+/// DiffusionGemma training and generation share the same GGUF and sidecar selection.
+pub fn loadDiffusionGemma(a: std.mem.Allocator, model_path: []const u8, man: *const manifest_mod.ModelManifest, artifacts: *PublishedArtifacts) !Loaded {
+    if (artifacts.direct_path != null and artifacts.receipt == null) {
+        try artifacts.bindDirectoryScope(std.fs.path.dirname(artifacts.physical_direct.?) orelse return error.MissingCheckpoint);
+    }
+    const kind = try tokenizerKindWithArtifacts(man.*, artifacts, tokenizerGemmaCompat(man.*, model_path));
+    return loadSelected(a, model_path, man, kind, .{ .artifacts = artifacts });
+}
+
 pub fn loadSelected(allocator: std.mem.Allocator, model_dir: []const u8, manifest: *const manifest_mod.ModelManifest, kind: manifest_mod.TokenizerType, options: Options) !Loaded {
     const man = manifest.*;
     var result = Loaded{};
@@ -1026,7 +1035,7 @@ pub fn tokenizerGemmaCompat(man: manifest_mod.ModelManifest, model_dir: []const 
     // Reopening it here duplicates parsing before tokenizer admission and can
     // select metadata from an unrelated export at the installation root.
     return std.mem.indexOf(u8, model_dir, "gemma") != null or
-        std.mem.startsWith(u8, man.config_model_arch, "gemma") or man.gguf_generator_gemma4;
+        std.mem.startsWith(u8, man.config_model_arch, "gemma") or man.gguf_generator_gemma4 or man.isDiffusionGemmaGguf();
 }
 
 pub fn tokenizerKindWithArtifacts(man: manifest_mod.ModelManifest, artifacts: *const PublishedArtifacts, gemma_compat: bool) !manifest_mod.TokenizerType {
@@ -1036,6 +1045,7 @@ pub fn tokenizerKindWithArtifacts(man: manifest_mod.ModelManifest, artifacts: *c
             return .sentencepiece;
         }
     }
+    if (man.isDiffusionGemmaGguf() and (man.tokenizer_json_path != null or man.vocab_txt_path != null)) return .huggingface;
     return man.tokenizer_type orelse error.NoTokenizerFound;
 }
 
