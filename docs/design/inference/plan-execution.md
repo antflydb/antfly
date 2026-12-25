@@ -7186,10 +7186,8 @@ GB10's 1899x ports are in use by other jobs.
   at 136 tokens (32.0 against 27.7). CUDA prefill under 8,192 tokens and
   Metal prefill are fixed (see Inkling 2 Mini prefill and decode against its
   references).
-- Decider attention past 8,192 keys (cuDNN graph and per-group planner
-  limits) and inputs past 40,000 tokens.
-- DiffusionGemma's server on the resident BF16 path, its scratch estimate
-  past a few thousand prompt tokens, and `generate`'s prefill against vLLM.
+- Decider attention past 8,192 keys and DiffusionGemma's server and depth:
+  see Decider and DiffusionGemma at depth on the GB10, and its Not done.
 - Inkling 2 at 1,048,576 tokens,
   DiffusionGemma at 262,144 and Decider past 131,072 were not run on any
   engine; llama.cpp at 132k on the 36 GB Mac failed under that host's
@@ -7427,6 +7425,197 @@ were back-pressured, not timed).
 - Metal token ids against llama.cpp were not re-run: the GGUF was deleted
   from wolfspider for disk, and its 17 GB would leave about 16 GB free there.
   Metal was scored against vLLM instead.
+
+## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
+
+Follow-up to the references above, on the same GB10 (glowworm) with
+ReleaseFast `-Dstrip=true` CUDA builds, under the shared GPU lock. All
+times are medians; "measured" rows ran in this session, "earlier" rows are
+copied from the section above and say so.
+
+### DiffusionGemma's server takes the resident BF16 path
+
+What failed: a served request ran the slow reference path (122 prompt
+tokens in 122 s against 3.8 s for `generate`). Verified cause: only
+`native_generate`'s `runDiffusionText` called
+`arithmetic.setResidentText(true)`, and the switch is thread-local, so the
+serving session (`diffusion_gemma_session.zig`) loaded and ran every
+request without it.
+
+Fix: one qualification rule, `arithmetic.residentTextQualified` (SM 12.1,
+30 layers, top 8, canonical BF16 weights), now picks the path for both the
+CLI and the session. The load plan (`load_plan.diffusionGemmaLoadPlan`)
+asks the driver for the compute capability and funds the device expert
+banks as optional CUDA mirrors, so an admission that cannot fund them loads
+the ordinary plan and the session sees `allow_automatic_plan == false`. The
+session records its choice and sets the thread-local switch around load,
+every request and close.
+
+Then the defaults refused 3,480 prompt tokens: 5.9 GB of scratch against
+the 2 GiB discrete-device cap. The scratch cap of an integrated CUDA device
+now follows the unified pool as Metal's does (a quarter of the combined
+limit, `memory.unifiedPoolLimits`, which also carries the KV rule), in the
+serving limits and in `generate`'s admission. And 31,770 tokens asked for
+270 GB of scratch: prompt prefill materialized every query row's scores at
+once (`rows x context x heads`, about 65 GB at 31,770 tokens, times four in
+the estimate). Prefill now runs a text prompt through the layers in
+8,192-row chunks (`TextModel.prompt_chunk_rows`), and attention runs in query
+blocks whose score planes stay under 4 GiB (`attentionBlockRows`); each
+block takes exactly the keys its rows see, so a row's scores, mask,
+softmax and rounding are those of the unblocked computation (a test checks
+blocked against unblocked bit for bit). The request estimate follows both.
+Media prompts keep one chunk.
+
+Last, a profile at 3,480 tokens (nsys, `generate`) showed the GPU idle half
+the request: 7.1 s of a 13.8 s request in `cuMemAlloc` and 2.0 s in
+`cuMemFree`. The attention planes and expert groups exceeded the 1 GiB
+CUDA temporary cache, so each went back to the driver after use. The
+resident path now keeps an 8 GiB cache when
+`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is unset (as the GLiDE 27B path keeps
+4 GiB); 8 and 24 GiB measured the same, and prefill at 3,480 tokens fell
+from 11.4 to 6.0 s in `generate`.
+
+Served requests, 512 tokens with EOS ignored, warm servers, medians of
+three (one past 3,480 tokens), ms:
+
+| Prompt tokens | Before (earlier) | Resident path | + temporary cache | vLLM (measured) |
+| ---: | ---: | ---: | ---: | ---: |
+| 122 | 122,386 | 4,472 | 4,432 | **3,409** |
+| 3,480 | refused (221,930 with raised caps) | 17,729 | 11,451 | **3,265** |
+| 31,770 | refused | 177,034 | 148,949 (14% other GPU load) | **24,103** |
+| 119,630 | refused | 1,735,206 | not run | **92,926** |
+
+Every row wrote the expected summary ("The history of Paris spans over two
+thousand years..."); both engines sample with the checkpoint's schedule,
+so ids are not compared. vLLM in this session ran with `--max-model-len
+140000` (the earlier 2,567 ms at 122 tokens used 40,000).
+
+Device memory, MiB. Ours is the process peak nvidia-smi attributes to the
+server (measured). vLLM preallocates its pool, so its nvidia-smi figure
+(66,317 to 77,793) is not comparable; its column is derived from its own
+startup log: weights and non-torch memory 49.16 GiB, CUDA graphs 0.63 GiB
+and the 1.6 GiB it keeps for transient activations, plus KV for prompt and
+output at its pool's rate (17.36 GiB for 528,948 tokens, 0.0336 MiB a
+token). That rate averages sliding and global layers, so it is an estimate
+(inferred, not measured).
+
+| Prompt tokens | Ours, resident path | Ours, + temporary cache | vLLM derived | Ours against vLLM |
+| ---: | ---: | ---: | ---: | --- |
+| 122 | 50,126 | 50,132 | 52,644 | -5% |
+| 3,480 | 54,643 | 58,831 | 52,757 | +4% / +12% |
+| 31,770 | 60,961 | 78,306 | 53,708 | +14% / +46% |
+| 119,630 | 66,101 | – | 56,661 | +17% |
+
+Tried and dropped: DiffusionGemma's text attention on the backend's dense
+GQA attention (`gqaPagedAttention` without a cache, Q scaled by sqrt(d)
+since that kernel divides by it). A unit test agreed with the materialized
+scores to one BF16 step at both head widths, but a served 122-token
+request took 121 s against 4.4 s, so the switch was removed. Why it is that
+slow (a host fallback for these head widths would explain it) was not
+checked.
+
+The chunked prefill test compares the encoder cache of a 1,500-token
+prompt in one chunk and in 512-row chunks: layer 0 is identical, layer 1
+differs by 1.7e-4 relative RMS (the GEMMs' row extent changes, their
+reductions do not), and the difference grows to 0.6 by layer 29. On random
+tokens that growth is what near-tied expert routing would give (inferred;
+the routes were not compared). The served outputs above at 31,770 and
+119,630 tokens are the only check of chunked prefill on real text.
+
+### Decider past 8,192 keys and 40,000 tokens
+
+What failed: ours was 2.2x the publisher's PyTorch graph at 16,384 tokens
+and 4.5x at 38,912, and inputs past 40,000 tokens were refused.
+
+Verified causes, three of them:
+
+- The forward split a long segment into one attention call per KV head
+  (`glide_decoder.segmentAttention`), mirroring Metal's GEMM planner: at
+  16,384 tokens the grouped call outgrows its 256 MiB workspace. A split
+  call has one KV head, which the cuDNN flash graph (`denseGroupedF16`:
+  four KV heads) never takes. The split is now Metal-only
+  (`attendsPerKvHead`).
+- `denseGroupedF16` stopped at 8,192 keys and the flash graph's F16 copies
+  of Q, K, V and its output had to fit the 256 MiB dense-tile budget. The
+  bound is now 262,144 and the copies are admitted by segment length (half
+  the F32 tensors the call already holds).
+- There is no cuDNN on glowworm (`libcudnn.so.9` is not on the loader
+  path), so the flash graph never ran there, at any length; the earlier
+  rows were all the dense tiles. With cuDNN named explicitly
+  (`ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY`, the PyTorch wheel's copy, which
+  PyTorch itself loads) it runs.
+
+The 40,000-token limit stays. Raising it to the backbone's 262,144 (the
+publisher's default; the joint protocol says `max_length: null`) was
+implemented and then reverted: our CUDA forward fails at 65,536 and 131,072
+tokens with `InvalidTensorShape` after admission, so a request past 40,000
+would be accepted and then fail. Which check rejects it was not found (the
+stripped release test binary gives no trace).
+
+Median ms, 0 flips against the eager oracle in every row (the test checks
+each case before timing):
+
+| Tokens | Before | Now, no cuDNN | Now, cuDNN | PyTorch graph (measured) |
+| ---: | ---: | ---: | ---: | ---: |
+| 152 | 46.2 | – | **46.6** | 48.7 (earlier) |
+| 164 | 46.8 | – | **47.2** | 67.4 (earlier) |
+| 363 | 59.9 | – | **60.5** | 66.7 (earlier) |
+| 152 + 164 + 363, one batch | 96.6 | – | **96.1** | 108.8 (earlier) |
+| 8,192 | 1,416.7 | 1,416.7 | **1,221.9** | 1,234.4 |
+| 16,384 | 5,880.8 | 5,299.6 (three samples) | 3,722.1 | **2,588.9** |
+| 32,768 | 24,990.7 | – | 17,121.4 | **5,871.2** (earlier) |
+| 38,912 | 33,301.5 (earlier) | – | 20,983.0 (one sample) | **7,345.2** |
+| 65,536 | refused | refused | refused | **14,770.0** |
+| 131,072 | refused | refused | refused | **41,283.4** |
+
+"Before" at 8,192 and 16,384 is this session's run of the first build
+(same code there as the earlier section's binary). The cuDNN rows at 32,768
+and 38,912 kept the dense tiles' largest probability differences (0.0147
+and 0.0048), so the flash graph declined there and their gain is the
+removed split alone.
+
+Device MiB (peak nvidia-smi for the process, both engines measured the
+same way; PyTorch's caching allocator holds what it used): 8,192 tokens
+10,535 against 10,780; 16,384 11,677 against 12,118; 32,768 13,735 against
+15,833 (earlier); 38,912 14,033 against 16,415; PyTorch 21,104 at 65,536
+and 32,179 at 131,072. llama.cpp's were 17,051 to 51,533 (earlier), far
+above both.
+
+Where 16,384 tokens go with cuDNN (nsys, one request, about 3.2 s of
+kernels): the eight attention calls 0.97 s on cuDNN's
+`sm80_flash_fprop_wmma_f16` kernel (121 ms a call, about 37 TFLOPS), the
+projection GEMMs 1.3 s, the gated delta recurrence 0.2 s and its
+convolution 0.14 s. cuDNN picks an SM80 WMMA kernel on SM 12.1. At 32,768
+tokens the run kept the reference path's probabilities exactly (the same
+largest difference as before, 0.0147), so the flash graph declined there;
+why was not established.
+
+Reproducing: the commands of the section above, with
+`ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY=<dir>/libcudnn.so.9
+LD_LIBRARY_PATH=<dir>` for the cuDNN rows (`<dir>` the `nvidia/cudnn/lib`
+of the reference PyTorch environment) and the vLLM server at
+`CTX=140000`. The 8 GiB cache is skipped when
+`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is set.
+
+### Not done
+
+- DiffusionGemma is 1.3x vLLM at 122 tokens, 3.5x at 3,480, 6.2x at
+  31,770 and 19x at 119,630. Prefill attention is materialized, so its cost
+  grows with the square of the prompt: a flash kernel for DiffusionGemma's
+  head widths (256 with eight KV heads, 512 with two) is the missing piece,
+  and the backend's dense GQA attention was not usable for it. The short
+  rows are bound by the refinement passes (about 300 to 400 ms each, about
+  twice the time to read the 46 GB of BF16 expert banks once).
+- DiffusionGemma's device memory past 3,480 tokens: +14% at 31,770 and
+  +17% at 119,630 over vLLM's derived use, and the 8 GiB temporary cache
+  adds up to 17 GB more at 31,770. 262,144 tokens were not run.
+- Decider past 8,192 tokens: 1.4x PyTorch at 16,384 with cuDNN (2.0x
+  without), 2.9x at 32,768 and 38,912. cuDNN's SM80 kernel is slower than
+  what PyTorch's graph uses, the flash graph declined at 32,768 tokens for
+  a reason not found, and without cuDNN the dense tiles are the only path.
+  A flash attention family in `zig/lib/tile` for SM 12.1 would serve both
+  models.
+- Decider past 40,000 tokens (`InvalidTensorShape` at 65,536 and 131,072).
 
 ## Not done
 
