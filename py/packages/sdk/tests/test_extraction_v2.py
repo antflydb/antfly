@@ -398,6 +398,7 @@ def test_reviewed_transcript_configuration():
         "content_aware": True,
         "prompt": "grounding",
         "preserve_from": "units_v1",
+        "compare_with": ["units_v2", "units_trial"],
         "recovery_render": {"dpi": 240, "max_dimension": 2880, "max_pixels": 6000000},
     }
     assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire

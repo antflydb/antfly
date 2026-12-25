@@ -200,7 +200,7 @@ func runMigration(args []string, output io.Writer) error {
 	revision := f.String("caption-revision", "", "External deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
 	contentAware := f.Bool("content-aware", false, "Use native content-aware OCR routing for a new PDF stage")
-	preserve := f.String("preserve-from", "", "Frozen literal pipeline suffix to protect during grounded migration, e.g. v1")
+	preserve := f.String("preserve-from", "", "Explicitly retain v1 as a fallback during grounded migration")
 	grounding := f.Bool("grounding", false, "Request grounded literal text and separate descriptions")
 	detector := f.String("detector-model", "", "Pinned Antfly detector for a new PDF stage")
 	reader := f.String("reader-config", "", "Primary reader configuration")
@@ -356,16 +356,22 @@ func runMigration(args []string, output io.Writer) error {
 		var reference corpusPipeline
 		if *preserve != "" {
 			reference, err = selectPipeline(*preserve)
-			if err != nil || reference.visual() || reference == p || !*grounding {
-				return fmt.Errorf("--preserve-from requires --grounding and a different literal pipeline")
+			if err != nil || reference != originalPipeline || reference == p || !*grounding {
+				return fmt.Errorf("--preserve-from only supports v1 as a separate fallback with --grounding")
 			}
 		}
-		detail := false
-		if p.units == correctedUnits {
-			if reference != originalPipeline {
-				return fmt.Errorf("v3_preserved requires --grounding --preserve-from v1")
+		var comparisons []string
+		detail := p.units == correctedUnits
+		if detail {
+			if !*grounding {
+				return fmt.Errorf("v3_preserved requires --grounding")
 			}
-			detail = true
+			// Neither frozen transcript is ground truth. Automatic retention
+			// is opt-in, and only the serving generation is eligible.
+			if reference.units == "" {
+				comparisons = append(comparisons, corpusUnits)
+			}
+			comparisons = append(comparisons, secondaryUnits)
 		}
 		primary, alternate := *reader, *recovery
 		if p.visual() {
@@ -374,7 +380,7 @@ func runMigration(args []string, output io.Writer) error {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, RecoveryDetail: detail})
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CompareWith: comparisons, RecoveryDetail: detail})
 		if e != nil {
 			return e
 		}
@@ -392,8 +398,10 @@ func runMigration(args []string, output io.Writer) error {
 		if e != nil {
 			return e
 		}
-		if p.units == correctedUnits && catalog[secondaryUnits].Kind != "asset" {
-			return fmt.Errorf("missing frozen comparison producer %s", secondaryUnits)
+		for _, name := range comparisons {
+			if catalog[name].Kind != "asset" {
+				return fmt.Errorf("missing frozen comparison producer %s", name)
+			}
 		}
 		if reference.units != "" && catalog[reference.units].Kind != "asset" {
 			return fmt.Errorf("missing frozen literal producer %s", reference.units)

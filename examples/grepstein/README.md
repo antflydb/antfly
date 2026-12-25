@@ -1442,19 +1442,24 @@ detection each enable content-aware routing. They require the pinned
 reader and recovery configuration. Omit those flags to retain the
 existing recipe.
 
-When staging a **new** grounded candidate against a frozen v1, add
-`--grounding --preserve-from v1`. This binds the physical
-`document_units_v1` producer. Keep that producer present and the source
-window fixed throughout extraction and comparison. Existing stages retain
-their original recipe. A separate staging suffix lets you keep their
-artifacts for comparison. Use the reserved suffix `v3_preserved` if v3 already
-exists. The serving alias stays on v1.
+For a new grounded stage, freeze both physical producers
+`document_units_v1` and `document_units_v2` and the source window.
+Use `--pipeline v3_preserved --grounding` with pinned readers on a
+runtime supporting PDF comparison protocol 28. This isolates the stage
+from v3 and leaves the serving alias on v1. By default the candidate
+uses its own text and checks both frozen transcripts. V2 has not passed
+corpus qualification. Neither reference is a verified transcript.
 
-For `v3_preserved`, freeze both `document_units_v1` and
-`document_units_v2` before staging with `--grounding --preserve-from v1`.
-This suffix requires both producers, the pinned alternate reader and a
-runtime supporting the PDF preservation protocol. Other suffixes retain
-their existing behavior. The primary uses 150 dpi within 1,600 pixels on
+Only add `--preserve-from v1` if v1 is authorized to supply fallback
+text to the candidate. V2 can never supply fallback text. Existing
+stages keep their recipes. During qualification, additions as well as
+losses require review. Inspect both readings against the original PDF.
+The private preview highlights changed terms, identifiers and cells
+and flags partial comparisons. Locations are approximate when OCR
+changes tokenization. A suggestion cannot verify a page. Correct errors,
+then verify the published generation before cutover.
+
+The primary uses 150 dpi within 1,600 pixels on
 the longest edge and two megapixels. Eligible review reads use 240 dpi
 within 2,880 pixels and six megapixels. Both share the existing per-page
 call budget. A crop, barcode or generated description is only evidence

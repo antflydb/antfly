@@ -273,7 +273,22 @@ function reviewControls(side, original, page, version, pipeline) {
           value.style.whiteSpace = "pre-wrap";
           value.textContent = data.comparison[generation];
           witness.open = !!receipt.change;
-          witness.append(summary, value);
+          witness.append(summary);
+          const diff = data.differences?.[generation];
+          if (diff) {
+            const details = document.createElement("pre");
+            details.style.whiteSpace = "pre-wrap";
+            const lines = ["Frozen reading → current transcript. Check both against the original."];
+            const render = v => v == null ? "(absent)" : JSON.stringify(v);
+            for (const c of diff.changes || []) {
+              lines.push(c.location + "   " + render(c.before) + " → " + render(c.after));
+            }
+            if (diff.unsupported || diff.truncated) lines.push("Partial comparison. Inspect the complete readings below.");
+            else if (!diff.changes?.length) lines.push("Identical transcripts. Both may contain OCR errors.");
+            details.textContent = lines.join("\n");
+            witness.append(details);
+          }
+          witness.append(value);
           verification.append(witness);
         }
         if (data.correction_displaced) {

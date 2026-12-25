@@ -692,13 +692,15 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 			t.Error("unconditional producer write")
 		}
 		n := writes.Add(1)
-		if n == 1 {
+		if n == 1 || n == 3 {
 			var b struct {
 				Raw      string `json:"producer_json"`
 				Producer struct {
 					Config struct {
 						OCR struct {
-							Detail struct {
+							Preserve string   `json:"preserve_from"`
+							Compare  []string `json:"compare_with"`
+							Detail   struct {
 								DPI    int
 								Pixels int `json:"max_pixels"`
 							} `json:"recovery_render"`
@@ -713,6 +715,12 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 				t.Error(err)
 			}
 			o := b.Producer.Config.OCR
+			if n == 1 && (o.Preserve != corpusUnits || strings.Join(o.Compare, ",") != secondaryUnits) {
+				t.Errorf("unexpected retention %+v", o)
+			}
+			if n == 3 && (o.Preserve != "" || strings.Join(o.Compare, ",") != corpusUnits+","+secondaryUnits) {
+				t.Errorf("expected comparison only, got %+v", o)
+			}
 			if o.Detail.DPI != 240 || o.Detail.Pixels != 6000000 {
 				t.Error("missing review recipe")
 			}
@@ -726,6 +734,13 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 	}
 	ready.Store(true)
 	if err := migrateCmd(args); err != nil || writes.Load() != 2 {
+		t.Fatal(err, writes.Load())
+	}
+	args[len(args)-1] = "v2"
+	if migrateCmd(args) == nil || writes.Load() != 2 {
+		t.Fatal("unqualified v2 used for retention")
+	}
+	if err := migrateCmd(args[:len(args)-2]); err != nil || writes.Load() != 4 {
 		t.Fatal(err, writes.Load())
 	}
 }

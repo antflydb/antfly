@@ -166,11 +166,15 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		return "", "", s.primary.compare(n, text)
 	}
 	var hashes [4]string
+	var changed bool
 	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
 		if n < 1 || n > len(ref.pages) {
 			return "", "", fmt.Errorf("unbound baseline page %d", n)
 		}
 		hashes[2*i], hashes[2*i+1] = ref.manifestHash, reviewHash([]byte(ref.pages[n-1]))
+		// Ordered coverage catches losses but can also pass an invented
+		// identifier, a new negation or text added to a redaction.
+		changed = changed || !sameFrozenLiteral(ref.pages[n-1], text)
 		if err := ref.compare(n, text); err != nil {
 			if i == 0 {
 				reason = "literal_regression"
@@ -180,6 +184,9 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 				reason = "secondary_literal_regression"
 			}
 		}
+	}
+	if changed && reason == "" {
+		reason = "literal_disagreement"
 	}
 	raw, _ := json.Marshal(hashes)
 	return reason, reviewHash(raw), nil
