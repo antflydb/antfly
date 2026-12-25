@@ -307,6 +307,69 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
         server.stop()
 
 
+def _maintenance_batch(client, api, headers):
+    # A scanned transaction can lose its compare-and-set. Only a definite
+    # conflict permits replay when checking the exact number of retired links.
+    deadline = time.monotonic() + 15
+    for attempt in range(6):
+        budget = deadline - time.monotonic()
+        assert budget > 0, "identity maintenance conflict deadline exceeded"
+        response = client.post(
+            api + "/maintenance", headers=headers, json={}, timeout=budget
+        )
+        if response.status_code == 200:
+            result = response.json()
+            assert set(result) == {"processed", "more"}, response.text
+            return result
+        if (
+            response.status_code != 409
+            or response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+            or response.json() != {"code": "conflict"}
+            or attempt == 5
+        ):
+            raise AssertionError((response.status_code, response.text))
+        time.sleep(0.01 * 2**attempt)
+
+
+def test_maintenance_retries_only_confirmed_conflicts(monkeypatch):
+    from unittest.mock import Mock
+
+    from test_catalog_mutations import response
+
+    client = Mock()
+    delays = []
+    monkeypatch.setattr(time, "sleep", delays.append)
+    conflict = response(409, {"code": "conflict"})
+    done = {"processed": 64, "more": True}
+    client.post.side_effect = [conflict, response(200, done)]
+    assert _maintenance_batch(client, "http://cluster", {}) == done
+    assert len(delays) == 1 and delays[0] > 0
+    for terminal in (
+        response(503, {"code": "unavailable"}),
+        response(
+            409,
+            {"code": "conflict"},
+            {"X-Antfly-Raft-Mutation-Outcome": "unknown-v1"},
+        ),
+    ):
+        client.post.reset_mock()
+        client.post.side_effect = [terminal, response(200, done)]
+        with pytest.raises(AssertionError, match=str(terminal.status_code)):
+            _maintenance_batch(client, "http://cluster", {})
+        assert client.post.call_count == 1
+    client.post.reset_mock()
+    client.post.side_effect = [requests.Timeout, response(200, done)]
+    with pytest.raises(requests.Timeout):
+        _maintenance_batch(client, "http://cluster", {})
+    assert client.post.call_count == 1
+    client.post.reset_mock()
+    client.post.return_value = conflict
+    client.post.side_effect = None
+    with pytest.raises(AssertionError, match="409"):
+        _maintenance_batch(client, "http://cluster", {})
+    assert client.post.call_count == 6
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_replicated_identity_failover(tmp_path, monkeypatch):
     config, service = _config()
@@ -518,26 +581,29 @@ def test_replicated_identity_failover(tmp_path, monkeypatch):
         assert bulk_revision(new, len(members) - 1, True) == retained
         assert membership(new, 0) == enrolled
         assert membership(new, 1) == removed
-        for expected in [8, 1, 0]:
-            page = requests.get(
-                new + "/resources/groups",
-                params={"id": group},
-                headers=headers,
-                timeout=15,
-            ).json()
-            assert page["revision"] == revision
-            assert page["items"][0]["members"] == []
-            assert requests.post(
-                new + "/maintenance", headers=headers, json={}, timeout=15
-            ).json() == {"processed": expected + 64, "more": True}
-        remaining = 2 * len(members) - 3 * 64
-        while remaining > 0:
-            batch = requests.post(
-                new + "/maintenance", headers=headers, json={}, timeout=15
-            ).json()
-            assert 0 < batch["processed"] <= 64
-            remaining -= batch["processed"]
-            assert batch["more"] == (remaining > 0)
+
+        with requests.Session() as client:
+            for expected in [8, 1, 0]:
+                page = client.get(
+                    new + "/resources/groups",
+                    params={"id": group},
+                    headers=headers,
+                    timeout=15,
+                )
+                assert page.status_code == 200, (page.status_code, page.text)
+                page = page.json()
+                assert page["revision"] == revision
+                assert page["items"][0]["members"] == []
+                assert _maintenance_batch(client, new, headers) == {
+                    "processed": expected + 64,
+                    "more": True,
+                }
+            remaining = 2 * len(members) - 3 * 64
+            while remaining > 0:
+                batch = _maintenance_batch(client, new, headers)
+                assert 0 < batch["processed"] <= 64
+                remaining -= batch["processed"]
+                assert batch["more"] == (remaining > 0)
         assert remaining == 0
         assert membership(new, 0) == enrolled
         assert membership(new, 1) == removed
