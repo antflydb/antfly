@@ -513,9 +513,12 @@ pub fn singleImageHd72Shape(batch: usize, sequence: usize, heads: usize, dim: us
 
 /// Non-causal, unpadded BSHD input with one KV head per group.
 /// Qualified with cuDNN 9.20. Other layouts use the existing tiled path.
+/// Longest dense grouped text segment: the Qwen3.5 backbone's position limit.
+pub const dense_grouped_max_sequence: usize = 262_144;
+
 pub fn denseGroupedF16(key: Key) bool {
     return key.dtype == .f16 and key.batch == 1 and key.dim == 256 and key.scale == 0.0625 and
-        key.sequence >= 2048 and key.sequence <= 8192 and key.kv_heads == 4 and
+        key.sequence >= 2048 and key.sequence <= dense_grouped_max_sequence and key.kv_heads == 4 and
         (key.q_heads == 16 or key.q_heads == 24) and key.local_window_radius == 0 and
         !key.padding_mask and !key.ocr_vision and !key.single_image_hd72 and !key.florence_vision and !key.dense_seq2seq;
 }
@@ -527,6 +530,13 @@ test "cuDNN dense grouped text attention requires qualified layout and version" 
     key.q_heads = 24;
     key.sequence = 8192;
     try std.testing.expect(eligible(key, 92000));
+    // Decider past 8,192 keys fell to the tiled kernel (4.5x the publisher's
+    // graph at 38,912 tokens); the flash graph needs no N^2 workspace.
+    key.sequence = dense_grouped_max_sequence;
+    try std.testing.expect(eligible(key, 92000));
+    key.sequence = dense_grouped_max_sequence + 1;
+    try std.testing.expect(!eligible(key, 92000));
+    key.sequence = dense_grouped_max_sequence;
     inline for (.{ "padding_mask", "ocr_vision", "single_image_hd72", "florence_vision", "dense_seq2seq" }) |name| {
         var other = key;
         @field(other, name) = true;

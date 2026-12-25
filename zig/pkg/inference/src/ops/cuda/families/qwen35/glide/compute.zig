@@ -375,8 +375,12 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         if (ranges[0] == ranges[1] or ranges[2] != ranges[3] or ranges[4] != ranges[5]) return false;
         var end = row + 1;
         while (end < a.queries and std.mem.eql(u32, ranges, a.ranges[end * 6 ..][0..6])) : (end += 1) {}
-        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, ranges[1] - ranges[0], end - row, request.workspace_limit_bytes, allow_group)) orelse return false;
-        if (layout.per_group) try self.lighton.activation.init(&self.ctx);
+        const keys = ranges[1] - ranges[0];
+        // Square segments past the dense tiles' budget can still take the
+        // flash graph below; a decline there falls back to the tiled kernel.
+        if (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)) |layout| {
+            if (layout.per_group) try self.lighton.activation.init(&self.ctx);
+        } else if (end - row != keys or keys < 2048) return false;
         row = end;
     }
     row = 0;
@@ -391,6 +395,11 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         if (end - row == keys and keys >= 2048) {
             const q_stride = a.num_heads * 256 * 4;
             const kv_stride = request.num_kv_heads * 256 * 4;
+            // The flash graph's F16 copies of Q, K, V and its output grow with
+            // the segment, never with its square: they are half the F32
+            // tensors this call already holds. Admit them past the fixed
+            // dense-tile budget; the run budget still bounds the allocation.
+            const staging_limit = @max(request.workspace_limit_bytes, try checkedMul(keys, 2 * q_stride + 2 * kv_stride));
             if (try cuda_compute.tryDenseGroupedSdpa(self, .{
                 .batch = 1,
                 .sequence = keys,
@@ -403,12 +412,13 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
                 try tensorFromCt(q).buffer.borrowRange(row * q_stride, keys * q_stride),
                 try tensorFromCt(k).buffer.borrowRange(ranges[0] * kv_stride, keys * kv_stride),
                 try tensorFromCt(v).buffer.borrowRange(ranges[0] * kv_stride, keys * kv_stride),
-            }, try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride), request.workspace_limit_bytes)) {
+            }, try tensorFromCt(output).buffer.borrowRange(row * q_stride, keys * q_stride), staging_limit)) {
                 row = end;
                 continue;
             }
         }
-        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)).?;
+        // The tiled kernel rewrites every row, including any already written.
+        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes, allow_group)) orelse return false;
         var arena = try allocOperationScratch(self, layout.total);
         defer releaseDeviceBuffer(self, &arena);
         var buffers: [6]buffer_mod.DeviceBuffer = undefined;
