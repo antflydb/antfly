@@ -1063,6 +1063,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         fields: {
           directory: { type: "string", required: true, index: true },
           payload: { type: "string", required: true },
+          leaseId: { type: "string", required: false },
           attempts: { type: "number", required: true, defaultValue: 0 },
           nextAttempt: { type: "string", required: true, index: true },
         },

@@ -604,6 +604,7 @@ async function sessionFixture(
     onCreate: undefined as ((token: string) => void) | undefined,
     onAfter: undefined as ((token: string) => void | Promise<void>) | undefined,
     onDelete: undefined as ((key: string) => void) | undefined,
+    onSet: undefined as ((key: string) => Promise<void>) | undefined,
   };
   let generation = 1;
   const revoked: string[] = [];
@@ -738,6 +739,7 @@ async function sessionFixture(
               return value;
             },
             set: async (key: string, value: string) => {
+              await state.onSet?.(key);
               if (state.indexUnavailable && key.startsWith("active-sessions-"))
                 throw new Error("secondary storage down");
               cache.set(key, value);
@@ -2525,6 +2527,12 @@ it("backfills pending projections when upgrading an existing database", async ()
   const database = new DatabaseSync(":memory:");
   try {
     database.exec(`
+      CREATE TABLE antflySessionCleanup (
+        id text PRIMARY KEY, directory text NOT NULL, payload text NOT NULL,
+        attempts integer NOT NULL, nextAttempt text NOT NULL
+      );
+      INSERT INTO antflySessionCleanup VALUES
+        ('existing-job', 'directory', 'encrypted', 3, '2026-04-10T00:00:00.000Z');
       CREATE TABLE antflyIdentityProjection (
         id text PRIMARY KEY, key text UNIQUE NOT NULL, directory text NOT NULL, userId text NOT NULL,
         source text NOT NULL, roleIds text NOT NULL, active integer NOT NULL, expiresAt text NOT NULL,
@@ -2551,6 +2559,13 @@ it("backfills pending projections when upgrading an existing database", async ()
       plugins: [bridge.plugin],
     });
     await migration.runMigrations();
+    expect(database.prepare("SELECT * FROM antflySessionCleanup").get()).toMatchObject({
+      id: "existing-job",
+      payload: "encrypted",
+      attempts: 3,
+      nextAttempt: "2026-04-10T00:00:00.000Z",
+      leaseId: null,
+    });
     expect(database.prepare("SELECT * FROM antflyIdentityProjection").get()).toMatchObject({
       key: "existing-key",
       pending: 1,
@@ -3542,6 +3557,96 @@ it("reconciles original and committed keys for direct adapter session writes", a
   ]);
   expect((await api.findSession(replacement))?.user.id).toBe(other);
   expect(revoked).toEqual([]);
+});
+
+it.each([
+  "response",
+  "retry",
+  "expired",
+])("keeps an in-flight %s eviction recoverable across workers", async (stage) => {
+  const { api, first, database, cache, state, options, makeBridge, ctx, bridge } =
+    await sessionFixture({ secondary: true, preserve: true }, false, "bridge-first");
+  const worker = makeBridge();
+  const replica = await betterAuth({ ...options, plugins: [worker.plugin] }).$context;
+  const { token } = await api.createSession(first);
+  const where = [{ field: "token", value: token }];
+  const expire = () =>
+    ctx.adapter.update({ model: "session", where, update: { expiresAt: new Date(0) } });
+  const pending = () => database.prepare("select count(*) n from antflySessionCleanup").get()?.n;
+  if (stage === "retry") {
+    state.onDelete = () => {
+      throw new Error("outage");
+    };
+    await expire();
+    expect(pending()).toBe(1);
+  }
+  let overlapped = false;
+  state.onDelete = async (key) => {
+    if (key !== token) return;
+    state.onDelete = undefined;
+    // Maintenance must not retire a job while another worker can still
+    // overwrite the cache. A live replacement may need a later repair.
+    if (stage === "expired")
+      database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+    await worker.maintain();
+    expect(pending()).toBe(stage === "expired" ? 0 : 1);
+    await replica.adapter.update({
+      model: "session",
+      where,
+      update: { expiresAt: new Date(Date.now() + 60000), userAgent: "restored" },
+    });
+    overlapped = true;
+    state.onSet = async (key) => {
+      if (key === token) throw new Error("publication failed");
+    };
+  };
+  if (stage === "retry") await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
+  else await expire();
+  expect(overlapped).toBe(true);
+  expect(cache.has(token)).toBe(false);
+  expect(pending()).toBe(1);
+  state.onSet = undefined;
+  database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+  await worker.maintain();
+  expect(JSON.parse(cache.get(token) ?? "{}").session?.userAgent).toBe("restored");
+  expect(pending()).toBe(0);
+});
+
+it.each([
+  false,
+  true,
+])("repairs a delayed publication after a cache failure (expired=%s)", async (expired) => {
+  const { api, first, database, cache, state, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const worker = makeBridge();
+  const replica = await betterAuth({ ...options, plugins: [worker.plugin] }).$context;
+  const { token } = await api.createSession(first);
+  const pending = () => database.prepare("select count(*) n from antflySessionCleanup").get()?.n;
+  let overlapped = false;
+  state.onSet = async (key) => {
+    if (key !== token) return;
+    state.onSet = undefined;
+    if (expired)
+      database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+    await worker.maintain();
+    expect(pending()).toBe(expired ? 0 : 1);
+    await replica.internalAdapter.updateSession(token, { userAgent: "later" });
+    overlapped = true;
+    state.onSet = async (k) => {
+      if (k === token) throw new Error("repair unavailable");
+    };
+  };
+  await api.updateSession(token, { userAgent: "early" });
+  expect(overlapped).toBe(true);
+  expect(JSON.parse(cache.get(token) ?? "{}").session?.userAgent).toBe("early");
+  expect(pending()).toBe(1);
+  state.onSet = undefined;
+  await worker.maintain();
+  expect(JSON.parse(cache.get(token) ?? "{}").session?.userAgent).toBe("later");
+  expect(pending()).toBe(0);
 });
 
 it("reconciles delayed evictions with a newer committed session across replicas", async () => {

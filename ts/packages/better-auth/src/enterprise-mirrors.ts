@@ -25,6 +25,7 @@ import {
   type Job,
   pooled,
   readEntries,
+  releaseJobs,
   saveProgress,
   stageCacheJobs,
 } from "./enterprise-evictions.js";
@@ -239,7 +240,7 @@ async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;
   const pass = indexPass(jobs, retry);
-  const done: string[] = [];
+  const done: Job[] = [];
   let pending = false;
   for (const job of jobs) {
     try {
@@ -257,7 +258,7 @@ async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
         for (const [, token] of batch) failed.add(token);
       }
       if (!failed.size) {
-        done.push(job.id);
+        done.push(job);
         continue;
       }
       pending = true;
@@ -265,11 +266,11 @@ async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
         ctx,
         job,
         entries.filter(([, token]) => failed.has(token)),
-        retry
+        retry ? "backoff" : "release"
       );
     } catch {
       pending = true;
-      if (retry) await saveProgress(ctx, job, undefined, true);
+      await saveProgress(ctx, job, undefined, retry ? "backoff" : "release");
     }
   }
   await completeJobs(ctx, done);
@@ -280,6 +281,7 @@ export async function finishPublications(ctx: AuthContext, jobs: Job[]) {
   try {
     await drain(ctx, jobs, false);
   } catch {
+    await releaseJobs(ctx, jobs);
     ctx.logger.error("Better Auth session publication pending, retry via maintain()");
   }
 }

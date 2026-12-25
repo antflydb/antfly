@@ -71,7 +71,21 @@ type Evictions = Map<string, Set<string>>;
 // Existing encrypted [owner, token] entries remain readable. An absent owner
 // needs a cache lookup. The optional marker means only the index needs repair.
 export type Entry = [owner: string | null, token: string, indexOnly?: 1];
-export type Job = { id: string; attempts: number; payload: string; entries?: Entry[] };
+export type Job = {
+  id: string;
+  directory: string;
+  attempts: number;
+  payload: string;
+  entries?: Entry[];
+  leaseId: string;
+  nextAttempt: string;
+};
+
+// Each dispatch owns its rows until this deadline. The nextAttempt index
+// skips active work and recovers abandoned batches without a separate sweep.
+function claim() {
+  return { leaseId: randomUUID(), nextAttempt: new Date(Date.now() + 120_000).toISOString() };
+}
 export const cleanupModel = "antflySessionCleanup";
 const jobSize = 256;
 
@@ -95,14 +109,15 @@ export async function stageCacheJobs(
   missing?: Set<string>
 ) {
   const jobs: Job[] = [];
+  const lease = claim();
   let batch: Entry[] = [];
   async function write() {
     const payload = await encrypt(ctx, batch);
     const job = await tx.create({
       model: cleanupModel,
-      data: { directory, payload, attempts: 0, nextAttempt: new Date().toISOString() },
+      data: { directory, payload, attempts: 0, ...lease },
     });
-    jobs.push({ id: job.id, attempts: 0, payload, entries: batch });
+    jobs.push({ id: job.id, directory, attempts: 0, payload, entries: batch, ...lease });
     batch = [];
   }
   for (const [owner, keys] of removed) {
@@ -276,41 +291,44 @@ export async function editIndexes(
   return failed;
 }
 
-// A maintenance worker and the committing request can overlap. A stale
-// attempt must never replace a newer, smaller set of outstanding keys.
+// A checkpoint keeps the lease while an unknown owner is resolved. A
+// failed attempt instead releases the remaining keys for the next worker.
 export async function saveProgress(
   ctx: AuthContext,
   job: Job,
   remaining: Entry[] | undefined,
-  retry: boolean
+  mode: "checkpoint" | "release" | "backoff"
 ) {
-  const attempts = job.attempts + Number(retry);
-  // Keep unchanged entries by reference. A complete cache outage should
-  // only advance the retry schedule, without rewriting encrypted batches.
   const changed =
     remaining &&
     (remaining.length !== job.entries?.length ||
       remaining.some((entry, i) => entry !== job.entries?.[i]));
-  if (!changed && !retry) return true;
+  if (!changed && mode === "checkpoint") return true;
   const payload = changed ? await encrypt(ctx, remaining) : undefined;
+  const attempts = job.attempts + Number(mode === "backoff");
+  const delay = mode === "backoff" ? 1000 * Math.min(3600, 2 ** attempts) : 0;
+  const schedule = { attempts, nextAttempt: new Date(Date.now() + delay).toISOString() };
   const saved = await ctx.adapter.updateMany({
     model: cleanupModel,
     where: [
       { field: "id", value: job.id },
-      { field: "attempts", value: job.attempts },
-      { field: "payload", value: job.payload },
+      { field: "leaseId", value: job.leaseId },
     ],
     update: {
       ...(payload ? { payload } : {}),
-      ...(retry
-        ? {
-            attempts,
-            nextAttempt: new Date(Date.now() + 1000 * Math.min(3600, 2 ** attempts)).toISOString(),
-          }
-        : {}),
+      ...(mode === "checkpoint" ? {} : { leaseId: null, ...schedule }),
     },
   });
   if (saved && payload) job.payload = payload;
+  if (!saved && mode !== "checkpoint" && job.entries) {
+    // Cache operations cannot be fenced. A write may have finished late,
+    // after a new owner completed the job. Repair just the unresolved keys
+    // independently, without replacing that owner's progress.
+    await ctx.adapter.create({
+      model: cleanupModel,
+      data: { directory: job.directory, payload: payload ?? job.payload, ...schedule },
+    });
+  }
   return !!saved;
 }
 
@@ -347,7 +365,7 @@ async function resolveOwners(
       }
       // Persist ownership before removing the only cached copy of it. A
       // crash between token and index deletion can then resume either step.
-      if (!(await saveProgress(ctx, job, resolved, false))) {
+      if (!(await saveProgress(ctx, job, resolved, "checkpoint"))) {
         job.entries = undefined;
         continue;
       }
@@ -412,7 +430,7 @@ async function drain(
       } catch {
         // Leave unreadable jobs independent during secret rotation.
         pending = true;
-        await saveProgress(ctx, job, undefined, true);
+        await saveProgress(ctx, job, undefined, "backoff");
         continue;
       }
     }
@@ -424,7 +442,7 @@ async function drain(
   // Keep the encrypted job until both the token and index have converged.
   for (const token of await restore(ctx, cache, tokens)) failed.add(token);
 
-  const done: string[] = [];
+  const done: Job[] = [];
   for (const job of jobs) {
     if (!job.entries) continue;
     const remaining: Entry[] = [];
@@ -433,21 +451,45 @@ async function drain(
       if (owner === null || failed.has(token)) remaining.push(entry);
       else if (indexes.has(owner)) remaining.push(indexOnly ? entry : [owner, token, 1]);
     }
-    if (remaining.length === 0) done.push(job.id);
+    if (remaining.length === 0) done.push(job);
     else {
       pending = true;
-      await saveProgress(ctx, job, remaining, retry);
+      await saveProgress(ctx, job, remaining, retry ? "backoff" : "release");
     }
   }
   await completeJobs(ctx, done);
   if (pending) throw new Error("Better Auth session cleanup pending");
 }
-export async function completeJobs(ctx: AuthContext, done: string[]) {
-  for (let i = 0; i < done.length; i += jobSize) {
-    await ctx.adapter.deleteMany({
+// Each stage or claim returns a batch with one lease ID. A worker that
+// outlives its lease cannot delete or reschedule a newer worker's progress.
+export async function completeJobs(ctx: AuthContext, jobs: Job[], release = false) {
+  const first = jobs[0];
+  if (!first) return;
+  for (let i = 0; i < jobs.length; i += jobSize) {
+    const batch = jobs.slice(i, i + jobSize);
+    const input = {
       model: cleanupModel,
-      where: [{ field: "id", operator: "in", value: done.slice(i, i + jobSize) }],
-    });
+      where: [
+        { field: "id", operator: "in" as const, value: batch.map((job) => job.id) },
+        { field: "leaseId", value: first.leaseId },
+      ],
+    };
+    if (release) {
+      await ctx.adapter.updateMany({
+        ...input,
+        update: { leaseId: null, nextAttempt: new Date().toISOString() },
+      });
+    } else await ctx.adapter.deleteMany(input);
+  }
+}
+
+// Release unfinished work immediately for the first retry. A failed
+// database call leaves the lease to expire after a process interruption.
+export async function releaseJobs(ctx: AuthContext, jobs: Job[]) {
+  try {
+    await completeJobs(ctx, jobs, true);
+  } catch {
+    ctx.logger.error("Better Auth session cleanup lease release failed");
   }
 }
 
@@ -456,24 +498,43 @@ export async function finishEvictions(ctx: AuthContext, jobs: Job[], restore: Re
   try {
     await drain(ctx, ctx.secondaryStorage, jobs, false, restore);
   } catch {
+    await releaseJobs(ctx, jobs);
     ctx.logger.error("Better Auth session cleanup pending, retry via maintain()");
   }
 }
-
 export async function retryEvictions(ctx: AuthContext, directory: string, restore: Restore) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;
   const jobs = await dueJobs(ctx, directory);
   if (jobs.length) await drain(ctx, cache, jobs, true, restore);
 }
-export function dueJobs(ctx: AuthContext, directory: string) {
-  return ctx.adapter.findMany<Job>({
+
+export async function dueJobs(ctx: AuthContext, directory: string): Promise<Job[]> {
+  const where = [
+    { field: "directory", value: directory },
+    { field: "nextAttempt", operator: "lte" as const, value: new Date().toISOString() },
+  ];
+  const due = await ctx.adapter.findMany<{ id: string }>({
     model: cleanupModel,
-    where: [
-      { field: "directory", value: directory },
-      { field: "nextAttempt", operator: "lte", value: new Date().toISOString() },
-    ],
+    where,
+    select: ["id", "nextAttempt"],
     sortBy: { field: "nextAttempt", direction: "asc" },
     limit: 32,
+  });
+  if (!due.length) return [];
+  const ids = { field: "id", operator: "in" as const, value: due.map((row) => row.id) };
+  const lease = claim();
+  const taken = await ctx.adapter.updateMany({
+    model: cleanupModel,
+    where: [...where, ids],
+    update: lease,
+  });
+  if (!taken) return [];
+  // Fetch encrypted payloads only after the conditional claim. Another
+  // replica may have claimed some candidates or shortened a pending job.
+  return ctx.adapter.findMany<Job>({
+    model: cleanupModel,
+    where: [ids, { field: "leaseId", value: lease.leaseId }],
+    limit: taken,
   });
 }
