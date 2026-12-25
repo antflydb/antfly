@@ -26,6 +26,7 @@ from recovery.rolling import (
     digest,
     require_continuation,
     require_restart_ready,
+    restart_inputs_digest,
     rotation_step,
     voter_rows,
 )
@@ -55,7 +56,9 @@ RECOVERY = {
 }
 
 
-def checkpoint(count, final=False):
+def checkpoint(count, final=False, *, key_index=None):
+    if key_index is None:
+        key_index = {}
     receipts = [digest(voter) for voter in ORDER[:count]]
     reads = digest("verified") if final else None
     report = digest([receipts, reads])
@@ -66,6 +69,7 @@ def checkpoint(count, final=False):
         receipts,
         reads,
         required_keys={("primary", voter): {"successor"} for voter in ORDER},
+        key_index_sha256=digest(key_index),
         processes={
             voter: ("new-" if i < count else "old-") + voter
             for i, voter in enumerate(ORDER)
@@ -78,7 +82,7 @@ def checkpoint(count, final=False):
         "rotation_sha256": digest(RECOVERY),
         "plan_sha256": digest([RECOVERY, report]),
         "report_sha256": report,
-        "voter_key_index": {},
+        "voter_key_index": key_index,
         "retained_dependency": False,
         "clusters": {"primary": step},
     }
@@ -97,6 +101,9 @@ def test_resume_reconstructs_all_keys_from_current_inventory(source):
             "successor": [dict(cluster="primary", voter="b")],
         }
     step = previous["clusters"]["primary"]
+    step["restart_inputs_sha256"] = restart_inputs_digest(
+        "primary", recovery["rolling"]["primary"], digest(previous["voter_key_index"])
+    )
     step["expected_available_keys"] = ["historical", "successor"]
     step["required_keys"] = ["historical", "successor"]
     require_continuation(previous, current, recovery)
@@ -1131,6 +1138,9 @@ def test_staging_change_preserves_previous_checkpoint(
         "peer_envelope",
         "missing_peer",
         "changed_inventory",
+        "changed_peer_key",
+        "changed_peer_plan",
+        "missing_commitment",
     ],
 )
 def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
@@ -1166,8 +1176,9 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         inventory=inventory.name,
         inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
     )
-    step = checkpoint(1)["clusters"]["primary"]
-    pin = RECOVERY["rolling"]["primary"]
+    key_index = {"successor": uses}
+    step = checkpoint(1, key_index=key_index)["clusters"]["primary"]
+    pin = deepcopy(RECOVERY["rolling"]["primary"])
     live = dict(
         voter="b",
         membership_sha256=pin["membership_sha256"],
@@ -1175,7 +1186,7 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         ready=ORDER.copy(),
         keyrings=deepcopy(pin["keyrings"]),
         cluster="primary",
-        key_index={"successor": uses},
+        key_index=key_index,
         restart_files=RestartFiles(tmp_path, [scope]),
     )
     require_restart_ready(step, pin, **live)
@@ -1201,6 +1212,15 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         uses.pop()
     elif fault == "changed_inventory":
         inventory.write_bytes(b"{}")
+    elif fault == "changed_peer_key":
+        # Keep every physical file and voter present, but change its key assignment.
+        key_index["other"] = [uses.pop()]
+    elif fault == "changed_peer_plan":
+        # Observations agree with a different plan, not the one that issued this step.
+        pin["keyrings"]["a"].append("other")
+        live["keyrings"]["a"].append("other")
+    elif fault == "missing_commitment":
+        del step["restart_inputs_sha256"]
     with pytest.raises(ValueError):
         require_restart_ready(step, pin, **live)
 

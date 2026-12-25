@@ -1090,9 +1090,17 @@ For a `before_restart` decision, call
 [`require_restart_ready`](../../scripts/recovery/rolling.py) with the verified
 cluster step, its approved rolling plan and fresh observations. Include
 the complete ready set and all available key IDs on each voter, including
-peers that have already restarted. The check rejects a missing keyring,
-an extra key or a changed voter. A `membership_transition` decision
-requires its own handoff checks before a restart.
+peers that have already restarted. Pass the entire `voter_key_index` from
+the same verified checkpoint, including dependencies on other clusters.
+The step's `restart_inputs_sha256` binds the cluster name, approved rolling
+plan for that cluster and canonical digest of the index. The verifier
+reconstructs this field on resume. A missing or changed binding requires
+fresh verification before stopping a voter. The digest checks consistency.
+Keep the checkpoint in trusted operator storage.
+
+The check rejects a missing keyring, an extra key or a changed voter.
+A `membership_transition` decision requires its own handoff checks before
+a restart.
 
 Read the complete voter-to-process map just before stopping the voter
 and again after it recovers. Hash each observed map with the

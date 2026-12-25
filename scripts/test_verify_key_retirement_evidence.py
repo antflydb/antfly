@@ -8028,6 +8028,15 @@ def test_rotation_progress_requires_a_contiguous_recovered_prefix(
         assert step["final_sha256"] is None
         assert step["required_ready"] == ["1", "2", "3"]
         if count < 3:
+            assert step["restart_inputs_sha256"] == canonical_json_sha256(
+                {
+                    "cluster": "cluster-1",
+                    "rolling": plan["voter_recovery"]["rolling"]["cluster-1"],
+                    "voter_key_index_sha256": canonical_json_sha256(
+                        progress["voter_key_index"]
+                    ),
+                }
+            )
             assert step["next_check"] == "before_restart"
             assert step["voter"] == str(count + 1)
             assert step["required_keys"] == ["new"]
@@ -8084,6 +8093,8 @@ def test_rotation_progress_withholds_next_check_on_bad_evidence(rolling_plan, fa
     [
         (0, "voter", "3"),
         (1, "scope_id", "other"),
+        (1, "restart_inputs_sha256", "ff" * 32),
+        (2, "restart_inputs_sha256", None),
         (1, "required_keys", ["previous"]),
         (1, "required_ready", ["1", "2"]),
         (1, "group_quorums", {"group-1": 1}),

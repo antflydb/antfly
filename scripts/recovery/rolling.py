@@ -392,6 +392,13 @@ def verify_handoff(
     return digest(proof), prior_views
 
 
+def restart_inputs_digest(cluster, pin, key_index_sha256):
+    """Bind a restart decision to the exact operator plan and audited dependencies."""
+    return digest(
+        {"cluster": cluster, "rolling": pin, "voter_key_index_sha256": key_index_sha256}
+    )
+
+
 def rotation_step(
     cluster,
     pin,
@@ -401,6 +408,7 @@ def rotation_step(
     *,
     processes,
     required_keys,
+    key_index_sha256,
     transitions=None,
 ):
     """Project one verified receipt prefix onto the pinned restart plan."""
@@ -432,6 +440,7 @@ def rotation_step(
         member = planned[cluster, voter]
         step.update(
             next_check="before_restart",
+            restart_inputs_sha256=restart_inputs_digest(cluster, pin, key_index_sha256),
             voter=voter,
             scope_id=member["scope_id"],
             required_keys=sorted(required_keys[cluster, voter]),
@@ -488,6 +497,8 @@ def require_restart_ready(
     """
     if (
         step["next_check"] != "before_restart"
+        or step.get("restart_inputs_sha256")
+        != restart_inputs_digest(cluster, pin, digest(key_index))
         or step["voter"] != voter
         or step["membership_sha256"] != membership_sha256
         or step["expected_processes"] != processes
@@ -524,6 +535,7 @@ def restart_keys(planned, key_index):
 
 def require_continuation(previous, current, recovery):
     """The operator supplies its trusted previous output, never a voter claim."""
+    key_index_sha256 = digest(current["voter_key_index"])
     if (
         not isinstance(previous, dict)
         or previous.keys() != current.keys()
@@ -531,7 +543,7 @@ def require_continuation(previous, current, recovery):
         or previous["version"] != current["version"]
         or previous["status"] != current["status"]
         or previous["rotation_sha256"] != current["rotation_sha256"]
-        or digest(previous["voter_key_index"]) != digest(current["voter_key_index"])
+        or digest(previous["voter_key_index"]) != key_index_sha256
         or digest(previous["retirement_blockers"])
         != digest(current["retirement_blockers"])
         or previous["retained_dependency"] is not current["retained_dependency"]
@@ -575,6 +587,7 @@ def require_continuation(previous, current, recovery):
             processes=processes,
             transitions={v: verified[v] for v in prefix if v in verified},
             required_keys=required,
+            key_index_sha256=key_index_sha256,
         )
         if digest(row) != digest(expected):
             raise ValueError("rolling checkpoint history changed")
@@ -688,6 +701,7 @@ def check_rolling_recovery(
     # fixed membership or a cluster whose restart sequence has not yet begun.
     scopes = {member["scope_id"] for member in planned.values()}
     required = restart_keys(planned, key_index)
+    key_index_sha256 = digest(key_index) if progress or record_steps else None
     scopes.update(use["scope_id"] for uses in key_index.values() for use in uses)
     if (
         not isinstance(audited_stores, dict)
@@ -870,6 +884,7 @@ def check_rolling_recovery(
                 processes=processes,
                 transitions=transitions,
                 required_keys=required,
+                key_index_sha256=key_index_sha256,
             )
             if cluster not in final:
                 continue
