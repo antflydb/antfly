@@ -168,6 +168,8 @@ test "DiffusionGemma CUDA serving session selects the resident BF16 text path on
     // the mapped GGUF and no request saw the resident switches.
     try std.testing.expect(resident.resident_text);
     try std.testing.expect(resident.memory.backend_weights > 40 * 1024 * 1024 * 1024);
+    if (@import("antfly_platform").env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB") == null)
+        try std.testing.expectEqual(arithmetic.resident_cuda_temp_cache_mb << 20, @import("../ops/cuda/cuda_compute.zig").cudaTempCacheBudgetBytes(&resident.device));
     try std.testing.expect(!arithmetic.cudaEnabled());
     const Sink = struct {
         emitted: usize = 0,
@@ -251,6 +253,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                     if (@import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&self.device.computeBackend())) {
                         self.resident_text = true;
                         self.device.pinned_bf16_file_upload = true;
+                        if (self.device.runtime_policy.temp_cache_mb == null) self.device.runtime_policy.temp_cache_mb = arithmetic.resident_cuda_temp_cache_mb;
                         std.log.info("diffusion CUDA session using resident BF16 text weights and device sampling", .{});
                     } else |err| {
                         std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
