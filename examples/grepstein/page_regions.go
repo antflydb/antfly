@@ -151,20 +151,15 @@ func (g pageGeometry) retainedReading() *retainedReading {
 }
 
 type pageGeometry struct {
-	Quality   string `json:"ocr_output_quality"`
-	Width     int    `json:"ocr_rendered_width"`
-	Height    int    `json:"ocr_rendered_height"`
-	Grounding string `json:"grounded_page_json"`
-	Recovery  struct {
-		Calls     int
-		Route     string
-		Outcome   string
-		ModelHash string `json:"configured_model_sha256"`
-	} `json:"ocr_recovery"`
-	Method  string          `json:"method"`
-	Page    int             `json:"page_number"`
-	Box     [4]float64      `json:"page_bbox"`
-	Regions pageRegionsList `json:"text_regions"`
+	Quality   string          `json:"ocr_output_quality"`
+	Width     int             `json:"ocr_rendered_width"`
+	Height    int             `json:"ocr_rendered_height"`
+	Grounding string          `json:"grounded_page_json"`
+	Recovery  recoveryReceipt `json:"ocr_recovery"`
+	Method    string          `json:"method"`
+	Page      int             `json:"page_number"`
+	Box       [4]float64      `json:"page_bbox"`
+	Regions   pageRegionsList `json:"text_regions"`
 }
 
 // Fetch coordinates only for the opened page. The first query skips preceding

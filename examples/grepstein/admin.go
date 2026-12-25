@@ -641,6 +641,27 @@ func publicationJob() error {
 	return nil
 }
 
+// Discovery decodes the same bounded fields as the qualification queue.
+func discoveredInterruption(prov map[string]any) string {
+	if object(prov["quality"])["status"] != "needs_review" || prov["method"] == "ocr_retained" || prov["ocr_attempted"] != true {
+		return ""
+	}
+	warning, _ := prov["extraction_warning"].(string)
+	var r recoveryReceipt
+	if v := prov["ocr_recovery"]; v != nil {
+		fields := object(v)
+		calls, _ := fields["calls"].(float64)
+		if calls < 1 || calls > 8 || calls != float64(int(calls)) {
+			return ""
+		}
+		r.Calls = int(calls)
+		r.Route, _ = fields["route"].(string)
+		r.Outcome, _ = fields["outcome"].(string)
+		r.ModelHash, _ = fields["configured_model_sha256"].(string)
+	}
+	return recoveryInterruption(warning, r)
+}
+
 // Only a review receipt and a marked crop may expose a reader suggestion.
 func reviewCrop(prov map[string]any) string {
 	r := object(prov["ocr_recovery"])
@@ -703,9 +724,9 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
+		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.method", "provenance.ocr_attempted", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
 		if p.units == correctedUnits {
-			children["fields"] = append(children["fields"].([]string), "provenance.method", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.native_text_diagnostics")
+			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
 		}
 		units, e := query(children)
 		if publicationFailed(e) {
@@ -773,7 +794,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
 		}
 	}
 	if len(docs) < 4 {

@@ -1919,7 +1919,7 @@ class PdfOcrE2EServer:
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
         self.truncate_reads = False
-        self.read_failures: list[tuple[int, dict]] = []
+        self.read_failures: list[tuple[int, dict] | None] = []
         self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}

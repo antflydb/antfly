@@ -394,6 +394,21 @@ test("admin reports native readiness and confirms the actual job scope", async (
   assert.equal(calls[0].selection,"incomplete");
 });
 
+test("admin explains preflight interruptions without a receipt", async () => {
+  const root = new Element();
+  const context = vm.createContext({
+    document: {querySelector: () => root, createElement: tag => new Element(tag)},
+    grepsteinExactKey: true, URLSearchParams, pageReview: () => {},
+    fetch: async () => reply({records:1,counts:{needs_review:1},items:[{
+      id:"doc:1",page:1,status:"needs_review",reasons:["footer_only"],recovery_interruption:"InferenceCapacityUnavailable"
+    }]})
+  });
+  vm.runInContext(readFileSync(new URL("./admin.js",import.meta.url),"utf8"),context);
+  await descendants(root).find(el => el.textContent==="Find flagged pages").onclick();
+  assert.match(text(root), /Recovery interrupted · InferenceCapacityUnavailable/);
+  assert.match(text(root), /footer_only/);
+});
+
 test("admin hides selective retry on older servers", () => {
   const root = new Element();
   const context = vm.createContext({

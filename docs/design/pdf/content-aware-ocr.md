@@ -290,9 +290,17 @@ its PDF filename matches the SHA-256 of the bytes just read. In this case
 check the manifest, parent, URL, producer and page count without consulting
 any prior page bodies. Qualification still compares the two transcripts.
 Incomplete-only backfills apply the same checks to newly generated pages.
-Already completed pages and digest repairs use their existing generation. This is a snapshot
-copy with no background dependency or automatic refresh on baseline changes.
-Use it for sealed migrations, not an open-ended ingest stream.
+A `needs_review` continuation reuses the saved primary and the same
+reference checks for completed crop attempts. Retain the older reading
+only if it covers every existing literal term. Otherwise keep the
+published reading and the alternate evidence for review. Count untouched
+pages in ordinal order without loading their reference bodies.
+An interrupted invocation or preflight leaves the primary available for
+another explicit pass. A warning with prior calls but no receipt cannot
+prove completion. Digest repairs never consult the reference.
+
+Use this snapshot for sealed migrations. Changes to the baseline do not
+trigger a background refresh.
 
 On evidence loss, only a completed plain OCR transcript with usable quality
 can be retained. Never combine table cells across readers. Generated figures,
@@ -311,8 +319,9 @@ native text or candidate markup. Decline retention if offsets would be
 invalid or any other image markup remains. A projected reading always
 requires review.
 
-If the prior text cannot account for the full new reading, mark the page
-partial with `literal_disagreement`. Retain outstanding detector omissions.
+During initial migration, if the selected prior text cannot account for
+the full new reading, mark the page partial with `literal_disagreement`.
+Retain outstanding detector omissions.
 The private reviewer can inspect the two readings against the source.
 A migration must still check all pages, including accepted ones, against
 the serving version immediately before promotion. Replay the optional

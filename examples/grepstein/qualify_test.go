@@ -445,6 +445,31 @@ func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
 	}
 }
 
+func TestInterruptedRecoveryRequiresConsistentEvidence(t *testing.T) {
+	failed := recoveryReceipt{Calls: 2, Outcome: "failed", Route: "detected", ModelHash: strings.Repeat("a", 64)}
+	terminal := failed
+	terminal.Outcome = "rejected"
+	for _, tc := range []struct {
+		warning string
+		receipt recoveryReceipt
+		want    string
+	}{
+		{"evidence; region_recovery=Timeout; region_calls=2", failed, "Timeout"},
+		{"; region_recovery=ReadModelLoadTimeout; region_preflight=true; region_calls=2", failed, "ReadModelLoadTimeout"},
+		{"; region_recovery=InferenceCapacityUnavailable; region_calls=0", recoveryReceipt{}, "InferenceCapacityUnavailable"},
+		{"; region_recovery=Timeout; region_calls=0", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", recoveryReceipt{}, ""},
+		{"; region_recovery=Timeout; region_calls=1", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", terminal, ""},
+		{"; region_recovery=Timeout; region_calls=2; region_recovery=output_limit; region_calls=2", failed, ""},
+		{"; region_recovery=arbitrary; region_calls=2", failed, ""},
+	} {
+		if got := recoveryInterruption(tc.warning, tc.receipt); got != tc.want {
+			t.Errorf("%q got %q, want %q", tc.warning, got, tc.want)
+		}
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
 	state := t.TempDir()

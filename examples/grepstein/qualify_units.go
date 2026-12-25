@@ -30,6 +30,38 @@ import (
 	"unicode/utf8"
 )
 
+type recoveryReceipt struct {
+	Calls     int
+	Route     string
+	Outcome   string
+	ModelHash string `json:"configured_model_sha256"`
+}
+
+// Report a known interruption only from the final machine-written suffix.
+// This hint cannot authorize a retry. Antfly checks the current selection,
+// model pin, page binding and cursor before making another call.
+var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=([0-8])$`)
+
+func recoveryInterruption(warning string, receipt recoveryReceipt) string {
+	if warning == "" {
+		return ""
+	}
+	m := interruptedRecovery.FindStringSubmatch(warning)
+	if m == nil {
+		return ""
+	}
+	calls := int(m[2][0] - '0')
+	if calls == 0 {
+		if receipt != (recoveryReceipt{}) {
+			return ""
+		}
+	} else if calls != receipt.Calls || receipt.Outcome != "failed" ||
+		(receipt.Route != "detected" && receipt.Route != "quality_retry") || !reviewDigest.MatchString(receipt.ModelHash) {
+		return ""
+	}
+	return m[1]
+}
+
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
 
 // Standalone returns a coded conflict. Hosted deployments may wrap it in
@@ -99,6 +131,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
+			if review != nil {
+				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
+			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics")
 			}
@@ -137,10 +172,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
-								Native  *nativeLayer `json:"native_text_diagnostics"`
-								Receipt string       `json:"ocr_output_quality"`
-								Digest  string       `json:"source_sha256"`
-								Tasks   struct {
+								Recovery recoveryReceipt `json:"ocr_recovery"`
+								Warning  string          `json:"extraction_warning"`
+								Native   *nativeLayer    `json:"native_text_diagnostics"`
+								Receipt  string          `json:"ocr_output_quality"`
+								Digest   string          `json:"source_sha256"`
+								Tasks    struct {
 									Native string `json:"native_text"`
 									OCR    string `json:"ocr"`
 								} `json:"tasks"`
@@ -356,6 +393,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					attemptedReview := p.Attempted != nil && canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text)
 					if review == nil || (!nativeReview && !attemptedReview) {
 						return 0, blocked
+					}
+					if attemptedReview && p.Quality.Status == "needs_review" && p.Method != "ocr_retained" {
+						proof.Interruption = recoveryInterruption(p.Warning, p.Recovery)
 					}
 					if err := review(units+1, text, reason, proof); err != nil {
 						return 0, fmt.Errorf("%w: %w", blocked, err)

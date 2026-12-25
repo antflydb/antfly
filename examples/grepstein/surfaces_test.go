@@ -622,6 +622,25 @@ func TestDiscoveryIncludesPreviouslyAcceptedInvisibleText(t *testing.T) {
 	}
 }
 
+func TestDiscoveryReportsInterruptedRecovery(t *testing.T) {
+	prov := map[string]any{"method": "pdf_text", "ocr_attempted": true, "quality": map[string]any{"status": "needs_review"}, "extraction_warning": "; region_recovery=ReadRequestTimeout; region_calls=0"}
+	if discoveredInterruption(prov) != "ReadRequestTimeout" {
+		t.Fatal("missed preflight")
+	}
+	prov["extraction_warning"] = "; region_recovery=InferenceCapacityUnavailable; region_calls=1"
+	if discoveredInterruption(prov) != "" {
+		t.Fatal("inferred a missing receipt")
+	}
+	prov["ocr_recovery"] = map[string]any{"route": "quality_retry", "outcome": "failed", "calls": float64(1), "configured_model_sha256": strings.Repeat("a", 64)}
+	if discoveredInterruption(prov) != "InferenceCapacityUnavailable" {
+		t.Fatal("missed interrupted call")
+	}
+	prov["method"] = "ocr_retained"
+	if discoveredInterruption(prov) != "" {
+		t.Fatal("offered a retry for retained text")
+	}
+}
+
 func TestPrivateReviewCrop(t *testing.T) {
 	receipt := map[string]any{"route": "photo", "outcome": "review"}
 	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}
