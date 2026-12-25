@@ -383,7 +383,7 @@ async function evict(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean
     if (removed.size) edits.set(owner, { remove: removed });
   }
   const indexes = await editIndexes(ctx, cache, edits, retry);
-  return { failed, indexes };
+  return { failed, indexes, tokens };
 }
 
 export async function readEntries(ctx: AuthContext, job: Job): Promise<Entry[]> {
@@ -394,7 +394,15 @@ export async function readEntries(ctx: AuthContext, job: Job): Promise<Entry[]> 
   return job.entries;
 }
 
-async function drain(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean) {
+type Restore = (ctx: AuthContext, cache: Cache, tokens: Set<string>) => Promise<Set<string>>;
+
+async function drain(
+  ctx: AuthContext,
+  cache: Cache,
+  jobs: Job[],
+  retry: boolean,
+  restore: Restore
+) {
   const unknown = new Map<string, string | null | undefined>();
   let pending = false;
   for (const job of jobs) {
@@ -411,7 +419,10 @@ async function drain(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean
     for (const [owner, token] of job.entries) if (owner === null) unknown.set(token, undefined);
   }
   if (unknown.size) await resolveOwners(ctx, cache, jobs, unknown);
-  const { failed, indexes } = await evict(ctx, cache, jobs, retry);
+  const { failed, indexes, tokens } = await evict(ctx, cache, jobs, retry);
+  // A newer publication can finish before our delete reaches the cache.
+  // Keep the encrypted job until both the token and index have converged.
+  for (const token of await restore(ctx, cache, tokens)) failed.add(token);
 
   const done: string[] = [];
   for (const job of jobs) {
@@ -440,20 +451,20 @@ export async function completeJobs(ctx: AuthContext, done: string[]) {
   }
 }
 
-export async function finishEvictions(ctx: AuthContext, jobs: Job[]) {
+export async function finishEvictions(ctx: AuthContext, jobs: Job[], restore: Restore) {
   if (!ctx.secondaryStorage || !jobs.length) return;
   try {
-    await drain(ctx, ctx.secondaryStorage, jobs, false);
+    await drain(ctx, ctx.secondaryStorage, jobs, false, restore);
   } catch {
     ctx.logger.error("Better Auth session cleanup pending, retry via maintain()");
   }
 }
 
-export async function retryEvictions(ctx: AuthContext, directory: string) {
+export async function retryEvictions(ctx: AuthContext, directory: string, restore: Restore) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;
   const jobs = await dueJobs(ctx, directory);
-  if (jobs.length) await drain(ctx, cache, jobs, true);
+  if (jobs.length) await drain(ctx, cache, jobs, true, restore);
 }
 export function dueJobs(ctx: AuthContext, directory: string) {
   return ctx.adapter.findMany<Job>({

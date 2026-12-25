@@ -205,6 +205,36 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], pass: I
   return { failed, changed };
 }
 
+// An eviction can overlap a later renewal, move to another owner, or
+// replacement of the same key. Check the committed rows after the delete,
+// normally just one indexed probe per job. Use the regular publication
+// checks for any live keys, retaining unresolved work for maintenance.
+export async function restoreLive(ctx: AuthContext, cache: Cache, tokens: Set<string>) {
+  const failed = new Set<string>();
+  const pass = indexPass([], true);
+  const keys: string[] = [];
+  async function check() {
+    try {
+      const rows = await live(ctx, keys, true);
+      for (let i = 0; i < rows.length; i += pageSize) {
+        const entries: Entry[] = rows.slice(i, i + pageSize).map((row) => [row.userId, row.token]);
+        const result = await publish(ctx, cache, entries, pass);
+        for (const key of result.failed) failed.add(key);
+        for (const key of result.changed) failed.add(key);
+      }
+    } catch {
+      for (const key of keys) failed.add(key);
+    }
+    keys.length = 0;
+  }
+  for (const key of tokens) {
+    keys.push(key);
+    if (keys.length === 256) await check();
+  }
+  if (keys.length) await check();
+  return failed;
+}
+
 async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;

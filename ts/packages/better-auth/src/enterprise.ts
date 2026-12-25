@@ -33,7 +33,12 @@ import {
   retryEvictions,
   stageCacheJobs,
 } from "./enterprise-evictions.js";
-import { finishPublications, retryPublications, stagePublications } from "./enterprise-mirrors.js";
+import {
+  finishPublications,
+  restoreLive,
+  retryPublications,
+  stagePublications,
+} from "./enterprise-mirrors.js";
 import { revokeGrants } from "./enterprise-oauth.js";
 import { childPages, liveIndexes } from "./enterprise-pages.js";
 import {
@@ -42,7 +47,9 @@ import {
   collectLogout,
   installSessionLogout,
   otherSessionLogout,
+  type Selection,
   selectedLogout,
+  sessionGuards,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -183,8 +190,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
     });
-    if (response.status === 409) throw conflict;
-    if (response.status !== 200) throw denied();
+    if (response.status !== 200) {
+      // Release the transport before retrying. Preserve the original
+      // status even when the peer has already closed its response.
+      await response.body?.cancel().catch(() => undefined);
+      throw response.status === 409 ? conflict : denied();
+    }
     return (await response.json()) as T;
   }
   function identity(subject: string) {
@@ -717,7 +728,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       // The underlying commit succeeded. Better Auth drains its hook queue
       // when this wrapper returns, so even the first logout callback sees
       // the committed cache state. Failed evictions remain in the outbox.
-      if (jobs.length) await finishEvictions(ctx, jobs);
+      if (jobs.length) await finishEvictions(ctx, jobs, restoreLive);
       if (publications.length) await finishPublications(ctx, publications);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
@@ -748,7 +759,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     }
 
     function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
-      type Session = Key & { expiresAt: Date };
+      type Counter = Parameters<DBAdapter["incrementOne"]>[0];
       type Update = Parameters<DBAdapter["update"]>[0];
 
       // Renewals don't trigger a native logout or a credential generation change.
@@ -767,11 +778,22 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         );
       }
 
+      function writeOne<T>(
+        tx: DBTransactionAdapter,
+        input: Update,
+        increment?: Counter["increment"]
+      ) {
+        if (!increment) return tx.update<T>(input);
+        const { model, where, update: set } = input;
+        return tx.incrementOne<T>({ model, where, increment, set });
+      }
+
       function mutate<T>(
         input: Bulk,
         single: boolean,
         update?: Update["update"],
-        mode: "end" | "rekey" = "end"
+        mode: "end" | "rekey" = "end",
+        increment?: Counter["increment"]
       ) {
         return run(async (tx, attempt) => {
           const { model, where } = input;
@@ -796,7 +818,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           }
 
           const now = new Date();
-          const limit = single ? 1 : 256;
+          // Session guards include ID, owner, token and version sets.
+          const limit = single ? 1 : model === "session" ? 200 : 256;
           let after: string | undefined;
           async function apply(ids: string[], guard: Bulk["where"] = []) {
             if (!ids.length) return;
@@ -806,7 +829,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             };
             if (single) {
               outcome.row = update
-                ? await tx.update<T>({ ...target, update })
+                ? await writeOne<T>(tx, { ...target, update }, increment)
                 : await tx.consumeOne<T>(target);
               if (outcome.row == null) throw conflict;
             } else {
@@ -841,24 +864,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               continue;
             }
 
-            const rows = await tx.findMany<Session>({
+            const rows = await tx.findMany<Selection>({
               ...page,
-              select: ["id", "userId", "token", "expiresAt"],
+              select: ["id", "userId", "token", "expiresAt", "antflySessionVersion"],
             });
             if (mode === "rekey" && update) {
-              // Guard the original keys, then reconcile both sides of a
-              // rotation or owner change from the committed database rows.
-              await apply(
-                rows.map((r) => r.id),
-                [
-                  { field: "token", operator: "in", value: rows.map((r) => r.token) },
-                  {
-                    field: "userId",
-                    operator: "in",
-                    value: [...new Set(rows.map((r) => r.userId))],
-                  },
-                ]
-              );
+              for (const { ids, guard } of sessionGuards(rows)) await apply(ids, guard);
               for (const row of rows) {
                 mirror(attempt, row.token, row.userId);
                 if (typeof update.token === "string" && update.token !== row.token)
@@ -871,18 +882,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             // Classify the actual old values once, independently of caller
             // predicates. Retry via rollback if a row crossed the boundary
             // during selection. Housekeeping never revokes a newer login.
-            const live: Session[] = [];
-            const expired: string[] = [];
-            for (const row of rows) {
-              if (row.expiresAt > now) live.push(row);
-              else expired.push(row.id);
-            }
+            const live: Selection[] = [];
+            const expired: Selection[] = [];
+            for (const row of rows) (row.expiresAt > now ? live : expired).push(row);
             if (live.length && ctx.hasPlugin("oauth-provider")) await revokeGrants(tx, live, now);
-            await apply(
-              live.map((r) => r.id),
-              [{ field: "expiresAt", operator: "gt", value: now }]
-            );
-            await apply(expired, [{ field: "expiresAt", operator: "lte", value: now }]);
+            for (const { ids, guard } of sessionGuards(live))
+              await apply(ids, [...guard, { field: "expiresAt", operator: "gt", value: now }]);
+            for (const { ids, guard } of sessionGuards(expired))
+              await apply(ids, [...guard, { field: "expiresAt", operator: "lte", value: now }]);
             for (const row of live) attempt.users.add(row.userId);
             if (cache) for (const row of rows) evict(attempt, row.userId, row.token);
             if (single || rows.length < limit) return outcome;
@@ -929,6 +936,21 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         return count;
       }
 
+      async function updateOne<T>(input: Update, increment?: Counter["increment"]) {
+        input = versioned(input);
+        if (!input.where.length) return writeOne<T>(base, input, increment);
+        const end = ending(input);
+        if (end || rekeys(input))
+          return (await mutate<T>(input, true, input.update, end ? "end" : "rekey", increment)).row;
+        if (!cache || (input.model !== "session" && input.model !== "user"))
+          return writeOne<T>(base, input, increment);
+        return run(async (tx, attempt) => {
+          const row = await writeOne<T & WrittenKey>(tx, input, increment);
+          if (row) recordWrite(attempt, input.model, row);
+          return row;
+        });
+      }
+
       const wrapped: DBTransactionAdapter = {
         ...base,
         async create<T extends Record<string, unknown>, R = T>(
@@ -956,18 +978,16 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           if (input.model !== "session" && input.model !== "user") return base.deleteMany(input);
           return (await mutate(input, false)).count;
         },
-        async update<T>(input: Update) {
-          input = versioned(input);
-          if (!input.where.length) return base.update<T>(input);
-          if (ending(input)) return (await mutate<T>(input, true, input.update)).row;
-          if (rekeys(input)) return (await mutate<T>(input, true, input.update, "rekey")).row;
-          if (!cache || (input.model !== "session" && input.model !== "user"))
-            return base.update<T>(input);
-          return run(async (tx, attempt) => {
-            const row = await tx.update<T & WrittenKey>(input);
-            if (row) recordWrite(attempt, input.model, row);
-            return row;
-          });
+        update: updateOne,
+        incrementOne<T>(input: Counter) {
+          const { model, where, increment, set } = input;
+          // Preserve adapter validation of empty counter operations.
+          if (
+            (model !== "session" && model !== "user") ||
+            (!Object.keys(increment).length && !Object.keys(set ?? {}).length)
+          )
+            return base.incrementOne<T>(input);
+          return updateOne<T>({ model, where, update: set ?? {} }, increment);
         },
         async updateMany(input) {
           input = versioned(input);
@@ -1081,7 +1101,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       ];
       retryCleanup = async () => {
         try {
-          await retryEvictions(ctx, o.directory);
+          await retryEvictions(ctx, o.directory, restoreLive);
         } finally {
           await retryPublications(ctx, o.directory);
         }

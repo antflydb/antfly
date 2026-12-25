@@ -30,7 +30,7 @@ import {
 } from "./enterprise-oauth.js";
 import { livePages } from "./enterprise-pages.js";
 
-type Selection = {
+export type Selection = {
   antflySessionVersion?: string | null;
   id: string;
   token: string;
@@ -150,6 +150,31 @@ function installSessionStorage(ctx: AuthContext) {
 // Only the exact predicate constructed for an already enumerated logout
 // owns its eviction. Sharing a transaction or endpoint does not transfer it.
 type Predicate = Parameters<DBTransactionAdapter["deleteMany"]>[0]["where"];
+// Every session write changes the association version. Keep legacy NULLs
+// in a separate predicate until their first edit. Direct adapter mutations
+// and hook-driven logouts must guard the same selected rows.
+export function* sessionGuards(rows: Selection[]) {
+  const versioned: Selection[] = [];
+  const legacy: Selection[] = [];
+  for (const row of rows) (row.antflySessionVersion ? versioned : legacy).push(row);
+  for (const batch of [versioned, legacy]) {
+    if (!batch.length) continue;
+    const owners = [...new Set(batch.map((row) => row.userId))];
+    const guard: Predicate = [
+      batch === versioned
+        ? {
+            field: "antflySessionVersion",
+            operator: "in",
+            value: [...new Set(batch.map((row) => row.antflySessionVersion as string))],
+          }
+        : { field: "antflySessionVersion", value: null },
+      { field: "userId", operator: "in", value: owners },
+      { field: "token", operator: "in", value: batch.map((row) => row.token) },
+    ];
+    yield { owners, ids: batch.map((row) => row.id), guard };
+  }
+}
+
 const selections = new WeakMap<Predicate, { liveOwners?: readonly string[] }>();
 export function selectedLogout(where: Predicate) {
   return selections.get(where);
@@ -348,39 +373,21 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
       // between the comparison and the guarded write. Legacy rows share an
       // IS NULL guard until their first reassignment.
       async function end(selected: Selection[], active: boolean) {
-        if (!selected.length) return;
-        const versions = selected.flatMap((row) =>
-          row.antflySessionVersion ? [row.antflySessionVersion] : []
-        );
-        if (versions.length && versions.length !== selected.length) {
-          await end(
-            selected.filter((row) => !!row.antflySessionVersion),
-            active
+        for (const { owners, ids, guard } of sessionGuards(selected)) {
+          const where = selectedWhere(
+            [
+              active ? live : { field: "expiresAt", operator: "lte", value: now },
+              ...guard,
+              { field: "id", operator: "in", value: ids },
+            ],
+            active ? owners : undefined
           );
-          await end(
-            selected.filter((row) => !row.antflySessionVersion),
-            active
-          );
-          return;
+          const count =
+            active && preserve
+              ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
+              : await tx.deleteMany({ model: "session", where });
+          if (count !== ids.length) throw new Error("Session selection changed during logout");
         }
-        const owners = [...new Set(selected.map((s) => s.userId))];
-        const where = selectedWhere(
-          [
-            active ? live : { field: "expiresAt", operator: "lte", value: now },
-            versions.length
-              ? { field: "antflySessionVersion", operator: "in", value: versions }
-              : { field: "antflySessionVersion", value: null },
-            { field: "userId", operator: "in", value: owners },
-            { field: "id", operator: "in", value: selected.map((s) => s.id) },
-            { field: "token", operator: "in", value: selected.map((s) => s.token) },
-          ],
-          active ? owners : undefined
-        );
-        const count =
-          active && preserve
-            ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
-            : await tx.deleteMany({ model: "session", where });
-        if (count !== selected.length) throw new Error("Session selection changed during logout");
       }
       await end(expired, false);
       if (oauth && approved.length) await revokeGrants(tx, approved, now);

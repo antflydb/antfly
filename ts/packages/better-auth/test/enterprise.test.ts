@@ -95,6 +95,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
   let active = false;
   const changes: string[] = [];
   let conflicts = 0;
+  const rejected: Response[] = [];
   let lostResponse = false;
   let blockedReads = 0;
   const transport: typeof fetch = async (input, init) => {
@@ -109,7 +110,9 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
         "revoke_credentials";
     if (revoking && conflicts > 0) {
       conflicts--;
-      return Response.json({}, { status: 409 });
+      const response = Response.json({}, { status: 409 });
+      rejected.push(response);
+      return response;
     }
     const response = await dispatch(input, init);
     if (revoking && response.ok && lostResponse) {
@@ -428,6 +431,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     lostResponse = true;
     await expect(enterprise.revoke(account)).rejects.toThrow("delivery pending");
     expect(conflicts).toBe(0);
+    expect(rejected.map((response) => response.bodyUsed)).toEqual([true]);
     expect(lostResponse).toBe(false);
     expect(await ctx.internalAdapter.findSession(revokedSession.token)).toBeNull();
     const committed = changes.filter((op) => op === "revoke_credentials").length;
@@ -1639,6 +1643,7 @@ it.each([
 it.each([
   "update",
   "updateMany",
+  "incrementOne",
   "updateSession",
 ] as const)("captures live expiry through %s without relying on a filter", async (operation) => {
   const { ctx, api, first, cache, database, revoked } = await sessionFixture(
@@ -1659,7 +1664,15 @@ it.each([
       const input = { model: "session", where: [{ field: "id", value: session.id }], update };
       if (operation === "updateSession") await api.updateSession(session.token, update);
       else if (operation === "updateMany") expect(await tx.updateMany(input)).toBe(1);
-      else expect((await tx.update<{ id: string }>(input))?.id).toBe(session.id);
+      else if (operation === "incrementOne") {
+        const changed = await tx.incrementOne<{ id: string }>({
+          model: input.model,
+          where: input.where,
+          increment: {},
+          set: update,
+        });
+        expect(changed?.id).toBe(session.id);
+      } else expect((await tx.update<{ id: string }>(input))?.id).toBe(session.id);
       if (cancel) throw new Error("rollback");
     });
   const grant = () => database.prepare("SELECT revoked FROM oauthAccessToken").get()?.revoked;
@@ -3528,5 +3541,114 @@ it("reconciles original and committed keys for direct adapter session writes", a
     { token: replacement, expiresAt: expiresAt.getTime() },
   ]);
   expect((await api.findSession(replacement))?.user.id).toBe(other);
+  expect(revoked).toEqual([]);
+});
+
+it("reconciles delayed evictions with a newer committed session across replicas", async () => {
+  const { api, first, database, cache, state, options, makeBridge, provision, ctx } =
+    await sessionFixture({ secondary: true, preserve: true }, false, "bridge-first");
+  const other = await provision("other");
+  const replica = await betterAuth({ ...options, plugins: [makeBridge().plugin] }).$context;
+  const { token } = await api.createSession(first);
+  const where = [{ field: "token", value: token }];
+  const expiresAt = new Date(Date.now() + 60000);
+  // The deletion has committed but its cache request returns after the
+  // replacement is already visible to a different replica.
+  state.onDelete = async (key) => {
+    if (key !== token) return;
+    state.onDelete = undefined;
+    await replica.adapter.update({
+      model: "session",
+      where,
+      update: { expiresAt, userId: other, userAgent: "active" },
+    });
+    expect(cache.has(token)).toBe(true);
+  };
+  await ctx.adapter.update({ model: "session", where, update: { expiresAt: new Date(0) } });
+  expect(JSON.parse(cache.get(token) ?? "{}").session?.userAgent).toBe("active");
+  expect(cache.has(`active-sessions-${first}`)).toBe(false);
+  expect(JSON.parse(cache.get(`active-sessions-${other}`) ?? "[]")).toEqual([
+    { token, expiresAt: expiresAt.getTime() },
+  ]);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("reconciles a preserved session restored after expiration in the same transaction", async () => {
+  const { ctx, api, cache, first, bridge, database } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const { token } = await api.createSession(first);
+  const where = [{ field: "token", value: token }];
+  const expiresAt = new Date(Date.now() + 60000);
+  await ctx.adapter.transaction(async (tx) => {
+    await tx.update({ model: "session", where, update: { expiresAt: new Date(0) } });
+    await tx.update({ model: "session", where, update: { expiresAt, userAgent: "current" } });
+  });
+  expect(JSON.parse(cache.get(token) ?? "{}").session?.userAgent).toBe("current");
+  expect(JSON.parse(cache.get(`active-sessions-${first}`) ?? "[]")).toEqual([
+    { token, expiresAt: expiresAt.getTime() },
+  ]);
+  await bridge.maintain();
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("publishes guarded incrementOne profile and token changes without revoking a renewal", async () => {
+  const { ctx, api, cache, first, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const { id, token } = await api.createSession(first);
+  const replacement = secret();
+  await ctx.adapter.transaction(async (tx) => {
+    await tx.incrementOne({
+      model: "user",
+      where: [{ field: "id", value: first }],
+      increment: {},
+      set: { name: "changed" },
+    });
+    await tx.incrementOne({
+      model: "session",
+      where: [{ field: "id", value: id }],
+      increment: {},
+      set: { token: replacement },
+    });
+  });
+  expect(cache.has(token)).toBe(false);
+  expect(JSON.parse(cache.get(replacement) ?? "{}").user?.name).toBe("changed");
+  expect(revoked).toEqual([]);
+});
+
+it.each([
+  "deleteMany",
+  "updateMany",
+] as const)("rejects a concurrent session reassignment during direct %s", async (method) => {
+  const { api, ctx, first, provision, database, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const other = await provision("other");
+  const { id } = await api.createSession(first);
+  const prepare = database.prepare.bind(database);
+  let changed = false;
+  database.prepare = (sql) => {
+    if (!changed && /^(update|delete from) "session"/i.test(sql)) {
+      changed = true;
+      prepare("UPDATE session SET userId=?,antflySessionVersion=? WHERE id=?").run(
+        other,
+        secret(),
+        id
+      );
+    }
+    return prepare(sql);
+  };
+  const target = { model: "session", where: [{ field: "id", value: id }] };
+  await expect(
+    method === "deleteMany"
+      ? ctx.adapter.deleteMany(target)
+      : ctx.adapter.updateMany({ ...target, update: { expiresAt: new Date(0) } })
+  ).rejects.toThrow("Antfly directory changed");
+  expect(changed).toBe(true);
+  expect(prepare("SELECT userId FROM session WHERE id=?").get(id)?.userId).toBe(first);
   expect(revoked).toEqual([]);
 });
