@@ -16,9 +16,16 @@
 //! Read-path defaults with independent qualification overrides. No format change.
 const std = @import("std");
 /// Both the collector and the builder have to use the same policy.
-/// One complete record is a unit of placement, independent of source lag.
 pub fn stableHbcReplay() bool {
     return enabled("ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY");
+}
+
+/// Keep single-record replay as the control. With grouping, sequence
+/// fences apply even when intervening records belong to another index.
+/// A short tail can always publish before the next fence.
+pub fn stableReplaySpan() u64 {
+    if (!stableHbcReplay()) return 0;
+    return if (enabled("ANTFLY_EXPERIMENT_HBC_REPLAY_GROUPS")) 32 else 1;
 }
 
 pub fn enabled(name: [*:0]const u8) bool {
