@@ -138,6 +138,13 @@ def results(path, names, *, volume=False):
             cold = local.TENANT_COLD.copy()
             if route := local.TENANT_STORAGE_CASES.get(name):
                 cold["remounts"] = 0
+                if name in local.TENANT_VOLUME_CASES:
+                    cold.update(
+                        remounts=1,
+                        source_detached=1,
+                        archive_remounts=2,
+                        rewrapped_primary_stores=21,
+                    )
                 cold["migrated_base_rows"] = 9 if route[0] != route[1] else 0
                 for stage, backend in zip(("source", "target"), route, strict=True):
                     cold[f"{stage}_{backend}_stores"] = 42
@@ -511,6 +518,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
+        ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
@@ -572,6 +580,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.PEER_DISK_FOCUS,
                     local.TENANT_FOCUS,
                     local.TENANT_STORAGE_FOCUS,
+                    local.TENANT_VOLUME_FOCUS,
                     local.GO_TLS_FOCUS,
                 )
                 else name
@@ -591,6 +600,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.CONTINUITY_FOCUS,
             local.NATIVE_FOCUS,
             local.TENANT_FOCUS,
+            local.TENANT_VOLUME_FOCUS,
             local.OWNER_FOCUS,
         )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
@@ -606,6 +616,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.OWNER_FOCUS,
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
+                local.TENANT_VOLUME_FOCUS,
             )
             else None
         )
@@ -640,12 +651,20 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             )
             assert valid["response_bytes"] == 124
             assert sessions["retired-issuer"][channel]["upstream"] == {"rejected": True}
-    if focus == local.TENANT_STORAGE_FOCUS:
-        assert "volume_recovery" not in report
+    if focus in (local.TENANT_STORAGE_FOCUS, local.TENANT_VOLUME_FOCUS):
+        mounted = focus == local.TENANT_VOLUME_FOCUS
         for source, target in local.TENANT_STORAGE_ROUTES.values():
             assert report[f"{source}_to_{target}_tenant_recovery"] == {
                 **local.TENANT_COLD,
-                "remounts": 0,
+                **(
+                    dict(
+                        source_detached=1,
+                        archive_remounts=2,
+                        rewrapped_primary_stores=21,
+                    )
+                    if mounted
+                    else {"remounts": 0}
+                ),
                 "migrated_base_rows": 9 if source != target else 0,
                 f"source_{source}_stores": 42,
                 f"target_{target}_stores": 42,
@@ -709,7 +728,13 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "architecture": local.platform.machine(),
             "verified_cases": count,
             **(
-                {"verified_remounts": count}
+                dict(
+                    verified_remounts=3 * count,
+                    verified_destination_remounts=count,
+                    verified_archive_remounts=2 * count,
+                )
+                if focus == local.TENANT_VOLUME_FOCUS
+                else {"verified_remounts": count}
                 if focus
                 in (local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.PEER_DISK_FOCUS)
                 else {}
@@ -789,6 +814,7 @@ def volume_evidence(case):
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
         local.STANDBY_FOCUS,
+        local.TENANT_VOLUME_FOCUS,
     ],
 )
 def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
@@ -958,6 +984,7 @@ def test_tenant_phase_evidence(tmp_path, bad):
     [
         (local.TENANT_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_STORAGE_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_VOLUME_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
     ],
 )
@@ -1242,6 +1269,30 @@ def test_protected_tenant_requires_authenticated_stores(tmp_path, route, fault):
             "migration": "migrated_base_rows",
         }[fault]
         case.find(f".//property[@name='tenant_cold_{field}']").set("value", "1")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("route", local.TENANT_STORAGE_ROUTES)
+@pytest.mark.parametrize(
+    "field",
+    ["remounts", "archive_remounts", "source_detached", "rewrapped_primary_stores"],
+)
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong"])
+def test_mounted_tenant_requires_detach_evidence(tmp_path, route, field, fault):
+    path = tmp_path / "mounted.xml"
+    matrix = local.FOCUSED[local.TENANT_VOLUME_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(c for c in suite if c.get("name").endswith(f"[{route}]"))
+    properties = case.find("properties")
+    marker = properties.find(f"property[@name='tenant_cold_{field}']")
+    if fault == "missing":
+        properties.remove(marker)
+    elif fault == "duplicate":
+        properties.append(marker)
+    else:
+        marker.set("value", "1" if field == "archive_remounts" else "0")
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="tenant measurement"):
         local.verify_results(path, matrix)

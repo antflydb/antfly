@@ -5162,7 +5162,16 @@ def test_restored_grant_waits_for_readiness(monkeypatch):
         assert admin.get.call_count == 1
 
 
-def _tenant_replica_envelopes(cluster, groups, markers, work, *, expected_groups):
+def _tenant_replica_envelopes(
+    cluster,
+    groups,
+    markers,
+    work,
+    *,
+    expected_groups,
+    primary_id="PRIMARY",
+    verified_paths=None,
+):
     """Authenticate stopped stores before backup, then audit the restored image."""
     from test_backup_restore import (
         QuePaxaShard,
@@ -5186,6 +5195,8 @@ def _tenant_replica_envelopes(cluster, groups, markers, work, *, expected_groups
             )
             for path, owner, receipt in members
         }
+        if verified_paths is not None:
+            verified_paths.update(Path(name) for name in rows)
         path = work / f"approved-{name}.json"
         with path.open("x") as output:
             json.dump(dict(version=1, envelopes=rows), output)
@@ -5253,7 +5264,11 @@ def _tenant_replica_envelopes(cluster, groups, markers, work, *, expected_groups
                     ring = Path(cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"])
                     for path, owner in directories:
                         receipt = _verify_directory_key(
-                            cluster.cli_binary, path, owner, ring, role
+                            cluster.cli_binary,
+                            path,
+                            owner,
+                            ring,
+                            primary_id if role == "PRIMARY" else role,
                         )
                         members.append((path, owner, receipt))
                         assert (
@@ -6029,7 +6044,7 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
-def _tenant_catalog_stores(cluster, markers):
+def _tenant_catalog_stores(cluster, markers, verified_paths):
     from recovery_files import assert_no_cleartext
     from test_backup_restore import _verify_directory_key
 
@@ -6056,15 +6071,12 @@ def _tenant_catalog_stores(cluster, markers):
                 cluster.cli_binary, root / target.path, target.owner, ring, role
             )
             stores.add(receipt["store_id"])
+            verified_paths.add(root / target.path / "directory.key")
     assert len(stores) == 6
     return stores
 
 
-@pytest.mark.skipif(
-    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
-)
-@e2e_resource("antfly_process")
-@pytest.mark.parametrize(
+_tenant_storage_routes = pytest.mark.parametrize(
     "route",
     [
         "raft-protected",
@@ -6073,7 +6085,90 @@ def _tenant_catalog_stores(cluster, markers):
         _quepaxa_case("quepaxa-to-raft"),
     ],
 )
+_requires_tenant_probe = pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+
+
+@_requires_tenant_probe
+@e2e_resource("antfly_process")
+@_tenant_storage_routes
 def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatch):
+    _protected_tenant_stream(route, request, monkeypatch, tmp_path)
+
+
+@_requires_tenant_probe
+@e2e_resource("antfly_process")
+@_tenant_storage_routes
+def test_mounted_tenant_streamed_snapshot(route, request, monkeypatch):
+    from encrypted_volumes import encrypted_disk
+
+    with ExitStack() as stack:
+        volumes = {
+            role: stack.enter_context(encrypted_disk(f"tenant-{role}"))
+            for role in ("source", "archive", "target")
+        }
+        assert all(root.is_mount() for root, _ in volumes.values())
+        assert len({root.stat().st_dev for root, _ in volumes.values()}) == 3
+        remounts = dict.fromkeys(volumes, 0)
+
+        def tracked(role, root, offline):
+            @contextmanager
+            def detach():
+                assert root.is_mount()
+                with offline():
+                    assert not root.is_mount()
+                    yield
+                assert root.is_mount()
+                remounts[role] += 1
+
+            return root, detach
+
+        disks = {role: tracked(role, *volume) for role, volume in volumes.items()}
+        _protected_tenant_stream(
+            route, request, monkeypatch, disks["archive"][0], volumes=disks, stack=stack
+        )
+        # The source must still be offline when the last audit completes.
+        assert remounts == {"source": 0, "archive": 2, "target": 1}
+        request.node.user_properties.extend(
+            [
+                ("tenant_cold_archive_remounts", remounts["archive"]),
+                ("tenant_cold_source_detached", int(not disks["source"][0].is_mount())),
+            ]
+        )
+    record_volume_evidence(request)
+
+
+def _rotate_mounted_tenant_primary(cluster, groups):
+    """Recover interrupted rewraps on every stopped destination data voter."""
+    from test_backup_restore import _rewrap_stopped_groups
+    from test_encrypted_volume_recovery import keyring
+
+    assert len(groups) == 3 and not cluster.voter_primary_keyrings
+    assert all(
+        p.poll() is not None for p in (*cluster.data_procs, *cluster.metadata_procs)
+    )
+    setting = f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+    previous = Path(cluster.process_env[setting])
+    assert previous == cluster.root.parent / "PRIMARY.json"
+    successor = keyring(previous.with_name("primary-recovery.json"), "PRIMARY-next")
+    identities = set()
+    for node in cluster.data_node_ids:
+        root = cluster._data_volume(node) / f"data-{node}-replicas"
+        completed, _ = _rewrap_stopped_groups(
+            cluster, root, sorted(groups), previous, successor
+        )
+        identities.update(row["store_id"] for row in completed.values())
+    assert len(identities) == 21
+    # Withhold this fixture-only predecessor from every restarted voter.
+    previous.unlink()
+    cluster.process_env[setting] = str(successor)
+    return identities
+
+
+def _protected_tenant_stream(
+    route, request, monkeypatch, tmp_path, *, volumes=None, stack=None
+):
     from test_backup_restore import _placed_raft_groups
     from recovery_files import assert_no_cleartext, embedded_markers
 
@@ -6086,6 +6181,7 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
         _native_key("t0", "a8").encode(),
     ]
     stores = {}
+    rotated = set()
     source, _, target = route.removesuffix("-protected").partition("-to-")
     stages = iter((("source", source), ("target", target or source)))
 
@@ -6094,7 +6190,7 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
         # Open the destination with fresh local keys. Only the portable
         # stream and its separately supplied key cross between deployments.
         stage, backend = next(stages)
-        work = tmp_path / stage
+        work = (volumes[stage][0] if volumes else tmp_path) / stage
         work.mkdir(mode=0o700)
         with (
             monkeypatch.context() as env,
@@ -6103,6 +6199,10 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
             ) as cluster,
         ):
             assert cluster.backend == backend
+            if volumes:
+                assert cluster.root.stat().st_dev == volumes[stage][0].stat().st_dev
+                if stage == "target":
+                    assert not volumes["source"][0].is_mount()
             yield cluster
             cluster.assert_processes_alive()
             groups = _placed_raft_groups(cluster)
@@ -6111,12 +6211,23 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
                 assert all(p.returncode in (0, -15) for p in group)
             # Authenticate the two shared stores and all four stores
             # for each of grants, source documents and restored documents.
+            verified_paths = set()
             verify = _tenant_replica_envelopes(
-                cluster, groups, markers, work, expected_groups=3
+                cluster,
+                groups,
+                markers,
+                work,
+                expected_groups=3,
+                verified_paths=verified_paths,
+                primary_id="PRIMARY-next" if rotated else "PRIMARY",
             )
             data = verify()
-            catalog = _tenant_catalog_stores(cluster, markers)
+            if volumes and stage == "target":
+                assert len(rotated) == 21 and rotated <= data
+            catalog = _tenant_catalog_stores(cluster, markers, verified_paths)
             assert data.isdisjoint(catalog)
+            assert len(verified_paths) == len(data) + len(catalog)
+            assert verified_paths == set(cluster.root.rglob("directory.key"))
             stores[stage] = data | catalog
             request.node.user_properties.extend(
                 [
@@ -6128,15 +6239,32 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
                 ]
             )
             assert_no_cleartext(archive, markers)
-        if stage == "source":
+        if stage == "source" and volumes:
+            # Keep the original deployment and all of its rings detached
+            # throughout restore, cold reopen and the stopped-store audit.
+            stack.enter_context(volumes["source"][1]())
+            assert not work.exists()
+            with volumes["archive"][1]():
+                assert not archive.exists()
+            assert archive.is_dir()
+        elif stage == "source":
             # A retained path in the restore configuration must not be
             # able to open a source ring after the source has shut down.
             work.rename(tmp_path / "source-offline")
 
     migrate = bool(target)
     cold = _check_tenant_streamed_snapshot(
-        protected_cluster, archive, prefix=prefix, migrate=migrate
+        protected_cluster,
+        archive,
+        prefix=prefix,
+        migrate=migrate,
+        offline=volumes["target"][1] if volumes else None,
+        archive_offline=volumes["archive"][1] if volumes else None,
+        rotated=rotated if volumes else None,
     )
+    if volumes:
+        assert not volumes["source"][0].is_mount()
+        cold["rewrapped_primary_stores"] = len(rotated)
     cold.setdefault("migrated_base_rows", 0)
     assert stores["source"].isdisjoint(stores["target"])
     request.node.user_properties.extend(
@@ -6536,7 +6664,14 @@ def _check_retained_tenant_backups(root, reports):
 
 
 def _check_tenant_streamed_snapshot(
-    recovery_cluster, tmp_path, *, offline=None, prefix="", migrate=False
+    recovery_cluster,
+    tmp_path,
+    *,
+    offline=None,
+    prefix="",
+    migrate=False,
+    archive_offline=None,
+    rotated=None,
 ):
     def fresh_key():
         return base64.b64encode(secrets.token_bytes(32)).decode()
@@ -6663,6 +6798,10 @@ def _check_tenant_streamed_snapshot(
         topology = wait_until(ready, timeout_s=90)
         assert topology and topology[0] == target.table_ids["tenant_restore"]
         before = tenant_restore.observe_rows(voters, verify_rows)
+        if rotated is not None:
+            from test_backup_restore import _placed_raft_groups
+
+            groups = _placed_raft_groups(target)
         # Drop every running owner and catalog at the same cut. No source
         # process, restore request or grant reissue can repair the readback.
         processes = [*target.data_procs, *target.metadata_procs]
@@ -6670,26 +6809,35 @@ def _check_tenant_streamed_snapshot(
             process.kill()
         for process in processes:
             process.wait(timeout=10)
-        if offline is not None:
-            target.remount_stopped_volume(offline)
-        target.restart_crashed_nodes(metadata=True, indices=range(3))
-        if target.backend == "quepaxa":
-            # Check the recovered catalog through each ingress. QuePaxa
-            # does not expose the stable Raft leader used below.
-            def recovered(index):
-                snapshot = _recovery_snapshot(target, index)
-                return snapshot and any(
-                    int(table["table_id"]) == int(topology[0])
-                    for table in snapshot["tables"]
-                )
+        with ExitStack() as detached:
+            if archive_offline is not None:
+                detached.enter_context(archive_offline())
+                assert not tmp_path.exists()
+            if rotated is not None:
+                rotated.update(_rotate_mounted_tenant_primary(target, groups))
+            if offline is not None:
+                target.remount_stopped_volume(offline)
+            target.restart_crashed_nodes(metadata=True, indices=range(3))
+            if target.backend == "quepaxa":
+                # Check the recovered catalog through each ingress. QuePaxa
+                # does not expose the stable Raft leader used below.
+                def recovered(index):
+                    snapshot = _recovery_snapshot(target, index)
+                    return snapshot and any(
+                        int(table["table_id"]) == int(topology[0])
+                        for table in snapshot["tables"]
+                    )
 
-            for index in range(3):
-                assert wait_until(lambda: recovered(index), timeout_s=45)
-        else:
-            assert target.metadata_stable_leader_id(timeout_s=45)
-        target.restart_crashed_nodes(metadata=False, indices=range(3))
-        assert wait_until(target.all_data_nodes_registered, timeout_s=60)
-        assert wait_until(ready, timeout_s=90) == topology
+                for index in range(3):
+                    assert wait_until(lambda: recovered(index), timeout_s=45)
+            else:
+                assert target.metadata_stable_leader_id(timeout_s=45)
+            target.restart_crashed_nodes(metadata=False, indices=range(3))
+            assert wait_until(target.all_data_nodes_registered, timeout_s=60)
+            assert wait_until(ready, timeout_s=90) == topology
+            after = tenant_restore.observe_rows(voters, verify_rows)
+            if archive_offline is not None:
+                assert not tmp_path.exists()
         # Verify all retained generations after the destination remount,
         # using report digests saved outside the volume before the crash.
         members, chain, base_rows = _check_retained_tenant_backups(tmp_path, reports)
@@ -6699,7 +6847,6 @@ def _check_tenant_streamed_snapshot(
             ("base", "fixture", "3", merged_digest),
             ("base", "fixture", "4", rotated_digest),
         ]
-        after = tenant_restore.observe_rows(voters, verify_rows)
         summary = tenant_restore.verify_restore(
             dict(
                 members={"base": rotated_digest},

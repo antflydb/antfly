@@ -363,6 +363,28 @@ records the cold read count, process restarts, source access denial and
 verified store counts for each route.
 It records zero filesystem remounts.
 
+For real filesystem recovery, use the same probe with the mounted
+runner on macOS with `hdiutil` or on a Linux host with permission to
+create disposable LUKS2 mappings and mount ext4.
+
+```bash
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-sdk-probe" \
+PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus mounted-tenant-recovery --binary zig/zig-out/bin/antfly
+```
+
+Each route uses three separate encrypted filesystems. The source
+stays detached from export completion through destination verification.
+The archive remounts before the merge and again after the destination
+has restarted and served the ordered read with the archive detached.
+The destination remounts after all six processes stop. The test resumes
+an interrupted primary-key rewrap on each stopped data voter, checks
+that the previous key cannot open any of the 21 affected envelopes,
+and restarts with only the successor primary key. WAL, projection and
+catalog key rotation have separate drills. The mounted runner counts
+two archive remounts and one destination remount per route. It excludes
+the source reattachment during cleanup.
+
 The operator cases reopen an older image with the same node identities and
 require current grants before serving tenant rows. Both use the original
 replication backend. The rolling case verifies a cursor issued before the
