@@ -407,7 +407,7 @@ def raw_proof_operations(source):
     }
     if not any(name in source for name in methods | {"/mldsa87/"}):
         return
-    ts = tokens(source)
+    ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     skip = -1
     for i, token in enumerate(ts):
@@ -914,6 +914,44 @@ class HybridProofPolicy(unittest.TestCase):
                 decode.index("progress_proof.authenticate("),
                 decode.index("std.json.parseFromSlice("),
             )
+
+    def test_shared_libraries_keep_proof_operations_in_the_server_codecs(self):
+        # A consensus or storage adapter can move into zig/lib or another
+        # package. Keep its proof operations subject to the same review.
+        observed = []
+        zig = ROOT.parent
+        for tree in (ROOT, zig / "lib"):
+            for path in tree.glob("*/src/**/*.zig"):
+                if tree == ROOT and path.relative_to(tree).parts[0] in {
+                    "antfly",
+                    "antfly-embedded",
+                }:
+                    continue
+                name = path.relative_to(zig).as_posix()
+                source = path.read_text()
+                observed.extend((name, None, op) for op in raw_proof_operations(source))
+                observed.extend(
+                    (name, owner, kind)
+                    for owner, kind in primitive_proof_operations(source)
+                )
+                # The existing primitive signer inventory covers all of pkg.
+                if tree != ROOT:
+                    observed.extend(
+                        (name, owner, "sign:" + kind)
+                        for owner, kind in primitive_proof_operations(
+                            source, signing=True
+                        )
+                    )
+        # TLS authenticates transport certificates independently of durable
+        # proofs. Restrict its exceptions to the existing verification methods.
+        tls = "lib/httpx/src/tls/certificate_compat.zig"
+        self.assertCountEqual(
+            observed,
+            [
+                (tls, "verifyMldsa87", "mldsa87"),
+                (tls, "verifyEd25519", "ed25519"),
+            ],
+        )
 
     def test_new_server_proofs_use_shared_codecs(self):
         root = ROOT / "antfly/src"
@@ -1614,6 +1652,21 @@ class HybridProofPolicy(unittest.TestCase):
                     "decodeSignature",
                 ),
             ],
+        )
+
+    def test_literal_fields_use_the_same_proof_policy_as_direct_calls(self):
+        source = """
+            fn accept() !void {
+                try @field(receipt, "verifyPq")(key, signature);
+                try @field(keys, "verifyPq")(key, digest(a, b), ctx, signature);
+                const sign = @field(root, "signWithPublic",);
+                try @field(pair, "signWithContext")(msg, null, ctx);
+                try @field(keys, "verifyPinnedPq")(pin, key, msg, ctx, sig);
+            }
+        """
+        self.assertEqual(
+            list(raw_proof_operations(source)),
+            ["verifyPq", "signWithPublic", "signWithContext", "verifyPinnedPq"],
         )
 
     def test_proof_guard_handles_nested_transcripts_aliases_and_fixtures(self):

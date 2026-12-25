@@ -17893,12 +17893,14 @@ pin all 18 family mappings and the 15 historical policy and group version
 thresholds. Other signature protocols and historical key archives
 still require independent qualification.
 
-CI inventories direct signature verifiers in the server and embedded
-packages, including relative imports of the root signer. It also flags
-direct Ed25519 and ML-DSA signing key declarations under each Zig
-package's `src` tree for review, including qualified imports and type
-aliases. Proof and search inventories normalize literal Zig `@field`
-selectors before tracing aliases. The ML-DSA-87 inventory counts direct key references per file.
+CI inventories direct signature verifiers and signing key declarations
+under the package and library source trees (`zig/pkg/*/src` and
+`zig/lib/*/src`). Shared libraries have two reviewed certificate
+verification methods in HTTPX. Neither exception permits signing.
+The inventories recognize relative root signer imports, qualified type
+aliases and literal Zig `@field` selectors, including calls to raw proof
+methods. The server and embedded ML-DSA-87 signing inventory counts
+direct key references per file.
 It cannot establish which permission checks a caller performed. A
 separate authorization inventory covers new search request construction
 throughout the server, including C ABI and serverless adapters.
