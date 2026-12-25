@@ -27,14 +27,6 @@ threadlocal var resident_text: bool = false;
 /// The resident BF16 text path (device expert banks, compact projections,
 /// device sampling and the grouped expert kernels) was qualified on SM 12.1
 /// for the 30-layer, top-8 checkpoint with canonical BF16 weights.
-/// The resident path's CUDA temporary cache. A request's attention planes,
-/// expert groups and projections are larger than the 1 GiB default, which
-/// returned each of them to the driver and allocated it again: at 3,480
-/// prompt tokens 7.1 s of a 13.8 s request went to cuMemAlloc and 2.0 s to
-/// cuMemFree. 8 GiB halved the prefill; 24 GiB measured the same. Applied
-/// only when `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is unset.
-pub const resident_cuda_temp_cache_mb: usize = 8192;
-
 pub fn residentTextQualified(store: @import("../models/tensor_store.zig").TensorStore, layers: usize, experts_per_token: usize, compute_major: i32, compute_minor: i32) bool {
     return compute_major == 12 and compute_minor == 1 and layers == 30 and experts_per_token == 8 and canSelectResidentText(store);
 }

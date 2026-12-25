@@ -7469,11 +7469,13 @@ Media prompts keep one chunk.
 Last, a profile at 3,480 tokens (nsys, `generate`) showed the GPU idle half
 the request: 7.1 s of a 13.8 s request in `cuMemAlloc` and 2.0 s in
 `cuMemFree`. The attention planes and expert groups exceeded the 1 GiB
-CUDA temporary cache, so each went back to the driver after use. The
-resident path now keeps an 8 GiB cache when
-`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is unset (as the GLiDE 27B path keeps
-4 GiB); 8 and 24 GiB measured the same, and prefill at 3,480 tokens fell
-from 11.4 to 6.0 s in `generate`.
+CUDA temporary cache, so each went back to the driver after use. An
+8 GiB cache (`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=8192`) took prefill at
+3,480 tokens from 11.4 to 6.0 s in `generate`; 8 and 24 GiB measured the
+same. It is opt-in, not the default: it costs up to 17 GB of device memory
+at 31,770 tokens (+46% over vLLM's derived use), and memory-hungry paths
+stay behind an explicit switch. The "+ temporary cache" columns below were
+measured with it set.
 
 Served requests, 512 tokens with EOS ignored, warm servers, medians of
 three (one past 3,480 tokens), ms:
@@ -7594,8 +7596,8 @@ Reproducing: the commands of the section above, with
 `ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY=<dir>/libcudnn.so.9
 LD_LIBRARY_PATH=<dir>` for the cuDNN rows (`<dir>` the `nvidia/cudnn/lib`
 of the reference PyTorch environment) and the vLLM server at
-`CTX=140000`. The 8 GiB cache is skipped when
-`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` is set.
+`CTX=140000`. The "+ temporary cache" rows set
+`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=8192`.
 
 ### Not done
 
@@ -7607,8 +7609,10 @@ of the reference PyTorch environment) and the vLLM server at
   rows are bound by the refinement passes (about 300 to 400 ms each, about
   twice the time to read the 46 GB of BF16 expert banks once).
 - DiffusionGemma's device memory past 3,480 tokens: +14% at 31,770 and
-  +17% at 119,630 over vLLM's derived use, and the 8 GiB temporary cache
-  adds up to 17 GB more at 31,770. 262,144 tokens were not run.
+  +17% at 119,630 over vLLM's derived use. The opt-in 8 GiB temporary
+  cache halves prefill at 3,480 tokens but adds up to 17 GB at 31,770; a
+  default that removes the cuMemAlloc/cuMemFree churn without that memory
+  (size-bucketed reuse, or planned workspaces) is still to do. 262,144 tokens were not run.
 - Decider past 8,192 tokens: 1.4x PyTorch at 16,384 with cuDNN (2.0x
   without), 2.9x at 32,768 and 38,912. cuDNN's SM80 kernel is slower than
   what PyTorch's graph uses, the flash graph declined at 32,768 tokens for
