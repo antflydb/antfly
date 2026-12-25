@@ -29,7 +29,7 @@ pub const Options = struct {
 };
 
 pub fn poolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config, options: Options) pool.KvPoolConfig {
-    return .{
+    var plan = pool.KvPoolConfig{
         .backend = backend,
         .dtype = dtype,
         .page_size_tokens = 16,
@@ -42,7 +42,20 @@ pub fn poolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const C
         .sliding_window_size = config.kvPoolSlidingWindowSize(options.force_sliding_trim),
         .store_cpu_bytes = options.host_mirrors,
     };
+    // The device write hook owns a CUDA page's numbers. Its host mirror is
+    // read only by fallbacks, so it is mapped and left untouched: cleared
+    // allocations were 69 KB a token on Gemma 4 E2B and 165 on E4B, 9 and
+    // 21 GB of resident memory at their 131072-token context.
+    if (backend == .cuda) {
+        plan.demand_paged_host_blocks = true;
+        plan.demand_paged_min_key_bytes = cuda_demand_paged_min_key_bytes;
+    }
+    return plan;
 }
+
+/// Smallest key block of a CUDA pool that is mapped instead of cleared: every
+/// Gemma 4 page (245 KB of keys on E2B) and anything over a few host pages.
+const cuda_demand_paged_min_key_bytes: usize = 64 * 1024;
 
 /// A CUDA request manager owns logical positions; the numerical owner supplies
 /// device KV hooks. Shared prompt-cache pools retain their existing storage.
@@ -92,6 +105,7 @@ test "decoder storage preserves physical geometry and metadata-only CUDA owners"
         const logical = requestMetadataPool(plan);
         try std.testing.expectEqual(backend != .cuda, logical.store_cpu_bytes);
         try std.testing.expect(plan.store_cpu_bytes);
+        try std.testing.expectEqual(backend == .cuda, plan.demand_paged_host_blocks);
     }
     const checkpoint = checkpointPool(.f16, model);
     try std.testing.expect(!checkpoint.store_cpu_bytes);
@@ -982,4 +996,30 @@ test "decoder Native populated cache disabled request makes no allocator request
     try std.testing.expect(!failing.has_induced_failure);
     try std.testing.expectEqual(@as(u64, 0), cache.stats().hits);
     try std.testing.expectEqual(@as(usize, 1), cache.stats().live_entries);
+}
+
+test "a CUDA request's host KV mirror is mapped, not cleared, for every Gemma 4 page" {
+    if (@import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // E2B's pool: 15 stored layers, one KV head of width 512, 16-token pages.
+    const e2b = Config{
+        .num_hidden_layers = 15,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 512,
+        .position_encoding = .rope,
+    };
+    const plan = poolPlan(.cuda, .f16, &e2b, .{});
+    var mapped = pool.KvPool.init(plan);
+    defer mapped.deinit(allocator);
+    try std.testing.expect(mapped.bytesPerKeyBlock() < 1024 * 1024);
+    const id = try mapped.acquire(allocator);
+    try std.testing.expect(mapped.storage(id).?.mapping != null);
+    const row = try mapped.readEncodedToken(id, 14, 15);
+    try std.testing.expect(std.mem.allEqual(u8, row.k_bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, row.v_bytes, 0));
+    // The host backends keep their cleared allocations.
+    var host = pool.KvPool.init(poolPlan(.native, .f16, &e2b, .{}));
+    defer host.deinit(allocator);
+    try std.testing.expect(host.storage(try host.acquire(allocator)).?.mapping == null);
 }
