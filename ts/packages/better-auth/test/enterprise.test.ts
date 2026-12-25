@@ -788,7 +788,11 @@ it.each(
   await auth.api.setPassword({ headers, body: { newPassword: password } });
   for (let i = 0; i < 130; i++) await api.createSession(first);
   const rows = database
-    .prepare("SELECT token FROM session ORDER BY id")
+    .prepare(
+      mode.preserve
+        ? "SELECT token FROM session ORDER BY expiresAt,id"
+        : "SELECT token FROM session ORDER BY id"
+    )
     .all()
     .map((row) => String(row.token));
   expect(rows).toHaveLength(131);
@@ -2359,8 +2363,12 @@ it.each(
   const prepare = database.prepare.bind(database);
   let writes = 0;
   let reads = 0;
+  let checks = 0;
   database.prepare = (sql) => {
-    if (/\bfrom "session"/i.test(sql) && /select/i.test(sql)) reads++;
+    if (/\bfrom "session"/i.test(sql) && /select/i.test(sql)) {
+      if (/"id" in \(/i.test(sql)) checks++;
+      else reads++;
+    }
     if (/^(delete from|update) "session"/i.test(sql)) writes++;
     return prepare(sql);
   };
@@ -2368,6 +2376,7 @@ it.each(
   expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
   expect(state.cacheGets).toBeLessThanOrEqual(5);
   expect(writes).toBe(2);
+  expect(checks).toBe(2);
   expect(reads).toBeLessThanOrEqual(5);
   expect(state.before.sort()).toEqual([...selected, state.pluginVeto, state.userVeto].sort());
   expect(state.ended.sort()).toEqual(selected.sort());
@@ -2700,4 +2709,170 @@ it("leaves a delayed first creation inactive after a newer SCIM disable complete
     release();
     database.close();
   }
+});
+
+it.each([
+  { preserve: false, defer: false },
+  { preserve: false, defer: true },
+  { preserve: true, defer: false },
+  { preserve: true, defer: true },
+])("publishes only final committed sessions with preserve=$preserve defer=$defer", async ({
+  preserve,
+  defer,
+}) => {
+  const { ctx, api, first, cache, database, state } = await sessionFixture({
+    secondary: true,
+    preserve,
+  });
+  const create = () =>
+    api.createSession(first, undefined, undefined, undefined, {
+      deferSecondaryStorageWrites: defer,
+    });
+  const index = `active-sessions-${first}`;
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      const row = await create();
+      await api.deleteSession(row.token);
+      expect(cache.size).toBe(0);
+      throw Error("intentional rollback");
+    })
+  ).rejects.toThrow("intentional rollback");
+  expect(cache.size).toBe(0);
+  expect(database.prepare("SELECT id FROM session").all()).toEqual([]);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+  expect(state.ended).toEqual([]);
+  const session = await runWithTransaction(ctx.adapter, async () => {
+    const ended = await create();
+    const row = await create();
+    await api.updateSession(row.token, { userAgent: "profile-v2" });
+    await api.deleteSession(ended.token);
+    expect(cache.size).toBe(0);
+    return row;
+  });
+  expect(cache.size).toBe(2);
+  expect(JSON.parse(cache.get(index) ?? "[]")).toEqual([
+    expect.objectContaining({ token: session.token }),
+  ]);
+  expect(JSON.parse(cache.get(session.token) ?? "{}").session.userAgent).toBe("profile-v2");
+  expect(
+    database.prepare("SELECT userAgent FROM session WHERE token=?").get(session.token)?.userAgent
+  ).toBe("profile-v2");
+  const prior = new Map(cache);
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      await api.updateSession(session.token, { userAgent: "profile-v3" });
+      expect(cache).toEqual(prior);
+      throw Error("abort");
+    })
+  ).rejects.toThrow("abort");
+  expect(cache).toEqual(prior);
+});
+
+it.each([
+  "move",
+  "restore",
+  "legacy",
+])("rolls back logout if hooks change a selected association (%s)", async (mode) => {
+  const { ctx, api, first, provision, state, revoked, database } = await sessionFixture({
+    secondary: false,
+    preserve: false,
+  });
+  const second = await provision("second");
+  const one = await api.createSession(first);
+  const two = await api.createSession(second);
+  if (mode === "legacy") database.exec("UPDATE session SET antflySessionVersion=NULL");
+  state.onBefore = async () => {
+    state.onBefore = undefined;
+    if (mode === "legacy") {
+      database.prepare("UPDATE session SET userId=? WHERE id=?").run(second, one.id);
+      return;
+    }
+    const tx = await getCurrentAdapter(ctx.adapter);
+    const move = (userId: string) =>
+      tx.update({ model: "session", where: [{ field: "id", value: one.id }], update: { userId } });
+    await move(second);
+    if (mode === "restore") await move(first);
+  };
+  await expect(api.deleteSessions([one.token, two.token])).rejects.toThrow(
+    "Session selection changed"
+  );
+  expect(database.prepare("SELECT userId FROM session WHERE id=?").get(one.id)?.userId).toBe(first);
+  expect(database.prepare("SELECT userId FROM session WHERE id=?").get(two.id)?.userId).toBe(
+    second
+  );
+  expect(state.ended).toEqual([]);
+  expect(revoked).toEqual([]);
+});
+
+it("seeks past preserved history and visits tied expiry pages exactly once", async () => {
+  const { first, api, database, state } = await sessionFixture({ secondary: true, preserve: true });
+  database.exec(await readFile("migrations/enterprise-session-indexes.sql", "utf8"));
+  const original = database.prepare.bind(database);
+  original(
+    "WITH RECURSIVE x(n) AS (select 1 UNION ALL SELECT n+1 from x WHERE n<100000) insert into session(id,token,expiresAt,createdAt,updatedAt,userId) select 'test'||n,'test'||n,'2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z',? from x"
+  ).run(first);
+  let select = "";
+  database.prepare = (sql) => {
+    if (/^select .*from "session"/i.test(sql)) select = sql;
+    return original(sql);
+  };
+  await api.deleteUserSessions(first);
+  const plan = original(`EXPLAIN QUERY PLAN ${select}`)
+    .all(...Array(select.split("?").length - 1).fill("value"))
+    .map((r) => String(r.detail));
+  expect(plan.join(" ")).toMatch(
+    /SEARCH session USING .*antfly_session_live_page .*userId=\? AND expiresAt>\?/
+  );
+  expect(plan.join(" ")).not.toMatch(/TEMP B-TREE/);
+  expect(state.before).toEqual([]);
+  for (let i = 0; i < 205; i++) await api.createSession(first);
+  const expiry = new Date(Date.now() + 3600000).toISOString();
+  original("UPDATE session SET expiresAt=? WHERE expiresAt>?").run(
+    expiry,
+    new Date().toISOString()
+  );
+  const tokens = original("SELECT token FROM session WHERE expiresAt=? ORDER BY id")
+    .all(expiry)
+    .map((r) => String(r.token));
+  expect(tokens).toHaveLength(205);
+  state.userVeto = tokens[99] ?? "";
+  await api.deleteUserSessions(first);
+  expect(state.before).toEqual(tokens);
+  expect(state.ended).toEqual(tokens.filter((t) => t !== state.userVeto));
+  expect(original("SELECT COUNT(*) n FROM session").get()?.n).toBe(100205);
+}, 30000);
+
+it("leaves secondary storage unchanged if a standalone database update fails", async () => {
+  const { api, first, database, cache } = await sessionFixture({ secondary: true, preserve: true });
+  const row = await api.createSession(first);
+  const before = new Map(cache);
+  database.exec(`CREATE TRIGGER reject_update BEFORE UPDATE ON session BEGIN
+   SELECT RAISE(ABORT, 'reject update');
+ END`);
+  await expect(api.updateSession(row.token, { userAgent: "rejected" })).rejects.toThrow();
+  expect(cache).toEqual(before);
+  database.exec("DROP TRIGGER reject_update");
+  await api.updateSession(row.token, { userAgent: "accepted" });
+  expect(JSON.parse(cache.get(row.token) ?? "{}").session.userAgent).toBe("accepted");
+});
+
+it("handles a mixed batch of legacy and versioned sessions", async () => {
+  const { api, first, database, cache, state, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const a = await api.createSession(first);
+  const b = await api.createSession(first);
+  const c = await api.createSession(first);
+  database.prepare("UPDATE session SET antflySessionVersion=NULL WHERE id=?").run(a.id);
+  expect(
+    database.prepare("SELECT antflySessionVersion FROM session WHERE id=?").get(b.id)
+      ?.antflySessionVersion
+  ).toBeTruthy();
+  state.pluginVeto = c.token;
+  await api.deleteUserSessions(first);
+  expect(state.ended.sort()).toEqual([a.token, b.token].sort());
+  expect(revoked).toHaveLength(1);
+  expect(cache.size).toBe(2);
+  expect(cache.has(c.token)).toBe(true);
 });

@@ -41,8 +41,9 @@ import {
   collectLogout,
   installSessionLogout,
   otherSessionLogout,
+  publishSessions,
   selectedLogout,
-  sessionRemoved,
+  stageMirror,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -611,6 +612,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       users: Set<string>;
       covered: Set<string>;
       hooks?: Array<() => Promise<void>>;
+      mirrors?: Set<string>;
       evictions?: Map<string, Set<string>>;
       missing?: Set<string>;
     };
@@ -696,6 +698,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       // when this wrapper returns, so even the first logout callback sees
       // the committed cache state. Failed evictions remain in the outbox.
       if (jobs.length) await finishEvictions(ctx, jobs);
+      if (attempt.mirrors?.size) await publishSessions(ctx, attempt.mirrors);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -815,6 +818,19 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         });
       }
 
+      function versioned<T extends { model: string; update: Record<string, unknown> }>(
+        input: T
+      ): T {
+        if (
+          input.model !== "session" ||
+          !["id", "userId", "token", "antflySessionVersion"].some((key) =>
+            Object.hasOwn(input.update, key)
+          )
+        )
+          return input;
+        return { ...input, update: { ...input.update, antflySessionVersion: nonce() } };
+      }
+
       const wrapped: DBTransactionAdapter = {
         ...base,
         async delete(input) {
@@ -830,10 +846,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           return (await mutate(input, false)).count;
         },
         async update<T>(input: Update) {
+          input = versioned(input);
           if (!ending(input) || !input.where.length) return base.update<T>(input);
           return (await mutate<T>(input, true, input.update)).row;
         },
         async updateMany(input) {
+          input = versioned(input);
           if (!ending(input)) return base.updateMany(input);
           return (await mutate(input, false, input.update)).count;
         },
@@ -860,10 +878,11 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               for (const token of missing) attempt.missing.add(token);
             }
           };
-          const removed = (owner: string, token: string) =>
-            attempt.evictions?.get(owner)?.has(token) === true ||
-            attempt.missing?.has(token) === true;
-          return fn(Object.assign(scoped, { [collectLogout]: collect, [sessionRemoved]: removed }));
+          const stage = (token: string) => {
+            attempt.mirrors ??= new Set();
+            attempt.mirrors.add(token);
+          };
+          return fn(Object.assign(scoped, { [collectLogout]: collect, [stageMirror]: stage }));
         }),
     };
     return wrapped;
@@ -872,6 +891,19 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   const plugin = {
     id: "antfly-enterprise",
     schema: {
+      session: {
+        fields: {
+          // Nullable for sessions created before the migration. Association
+          // changes always move the row to a fresh version, including bulk writes.
+          antflySessionVersion: {
+            type: "string",
+            required: false,
+            input: false,
+            returned: false,
+            defaultValue: nonce,
+          },
+        },
+      },
       [cleanupModel]: {
         fields: {
           directory: { type: "string", required: true, index: true },

@@ -67,8 +67,12 @@ export function installProviderPlanning(ctx: AuthContext) {
   };
 }
 
-export function deferProviderPlanning(session: object) {
-  plans.set(session, {});
+export function deferProviderPlanning(selected: object, inspected: object) {
+  // The provider sees the hook copy. Grant revocation consumes the original
+  // selection so later hooks cannot change which grant IDs are processed.
+  const plan: Plan = {};
+  plans.set(inspected, plan);
+  plans.set(selected, plan);
 }
 
 const grantPageSize = 256;

@@ -22,14 +22,20 @@ import {
   runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "better-auth";
-import { addEviction, references } from "./enterprise-evictions.js";
+import { addEviction, pooled, references } from "./enterprise-evictions.js";
 import {
   deferProviderPlanning,
   installProviderPlanning,
   revokeGrants,
 } from "./enterprise-oauth.js";
 
-type Selection = { id: string; token: string; userId: string; expiresAt: Date };
+type Selection = {
+  antflySessionVersion?: string | null;
+  id: string;
+  token: string;
+  userId: string;
+  expiresAt: Date;
+};
 const sessionBatch = 100;
 
 type Internal = AuthContext["internalAdapter"];
@@ -39,6 +45,7 @@ type Internal = AuthContext["internalAdapter"];
 // the keys and stage them in the same transaction. Suppress just that first
 // read, leaving application hooks and concurrent requests on the real cache.
 type Cache = NonNullable<AuthContext["secondaryStorage"]>;
+const sessionWrite = new AsyncLocalStorage<{ cache: Cache; index?: string; token?: string }>();
 const accountRead = new AsyncLocalStorage<{ cache?: Cache; index: string }>();
 // After our eviction, Better Auth re-reads the index and unconditionally
 // deletes it on a miss. Avoid a duplicate delete (and losing a new login
@@ -46,12 +53,31 @@ const accountRead = new AsyncLocalStorage<{ cache?: Cache; index: string }>();
 const accountCleanup = new AsyncLocalStorage<{ cache: Cache; index: string; absent: boolean }>();
 const installed = new WeakSet<Cache>();
 
-function installAccountCleanup(ctx: AuthContext) {
+function installSessionStorage(ctx: AuthContext) {
   const cache = ctx.secondaryStorage;
   if (!cache || installed.has(cache)) return;
   const get = cache.get.bind(cache);
+  const set = cache.set.bind(cache);
+  const scopedSet: Cache["set"] = (key, value, ttl) => {
+    const pending = sessionWrite.getStore();
+    if (pending?.cache === cache) {
+      if (key === pending.index) {
+        // The scoped read below supplied an empty list. The upstream
+        // index therefore contains exactly the newly generated key.
+        const refs = JSON.parse(value);
+        if (refs.length !== 1 || typeof refs[0]?.token !== "string")
+          throw new Error("Unsupported Better Auth session index");
+        pending.token = refs[0].token;
+        return;
+      }
+      if (key === pending.token) return;
+    }
+    return set(key, value, ttl);
+  };
   const remove = cache.delete.bind(cache);
   const scopedGet: Cache["get"] = (key) => {
+    const pending = sessionWrite.getStore();
+    if (pending?.cache === cache && (key === pending.index || key === pending.token)) return null;
     if (!key.startsWith("active-sessions-")) return get(key);
     const current = accountRead.getStore();
     if (current?.cache === cache && current.index === key) {
@@ -83,7 +109,7 @@ function installAccountCleanup(ctx: AuthContext) {
     // Keep the supplied storage (including frozen class instances) untouched.
     ctx.options.secondaryStorage = {
       get: scopedGet,
-      set: (...args) => cache.set(...args),
+      set: scopedSet,
       delete: scopedDelete,
       increment: (key, ttl) => cache.increment(key, ttl),
       getAndDelete: (key) => cache.getAndDelete(key),
@@ -92,7 +118,7 @@ function installAccountCleanup(ctx: AuthContext) {
   }
   // Earlier initializers may have copied the options with the original
   // storage reference already captured. Decorate it once across instances.
-  if (!Reflect.set(cache, "get", scopedGet)) {
+  if (!Reflect.set(cache, "set", scopedSet) || !Reflect.set(cache, "get", scopedGet)) {
     throw new Error("Register bridge.plugin first when using read-only secondary storage");
   }
   // A read-only delete method still works, but may repeat an index delete.
@@ -115,7 +141,7 @@ function selectedWhere(where: Predicate, liveOwners?: readonly string[]) {
 // The adapter belongs to a single transaction attempt. Copies made for
 // plugin hooks inherit this symbol without sharing state across retries.
 export const collectLogout = Symbol("antfly.collectLogout");
-export const sessionRemoved = Symbol("antfly.sessionRemoved");
+export const stageMirror = Symbol("antfly.stageMirror");
 export type CollectLogout = (removed: Map<string, Set<string>>, missing?: Set<string>) => void;
 
 export async function cacheCandidates(ctx: AuthContext, userId: string) {
@@ -204,6 +230,97 @@ async function logoutEvictions(ctx: AuthContext, target: Logout) {
   return { record, collect };
 }
 
+// The adapter has no compound cursor. Seek by expiration for the common
+// case, and use an ID cursor only within a timestamp that straddles a
+// boundary. This avoids walking preserved history or skipping tied rows.
+async function* livePages<T extends { id: string; expiresAt: Date }>(
+  tx: DBTransactionAdapter,
+  userId: string,
+  now: Date,
+  size: number,
+  select?: string[]
+): AsyncGenerator<T[]> {
+  const owner = { field: "userId", value: userId };
+  let after = now;
+  for (;;) {
+    const rows = await tx.findMany<T>({
+      model: "session",
+      where: [owner, { field: "expiresAt", operator: "gt", value: after }],
+      sortBy: { field: "expiresAt", direction: "asc" },
+      limit: size + 1,
+      select,
+    });
+    rows.sort(
+      (a, b) =>
+        a.expiresAt.getTime() - b.expiresAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
+    if (rows.length <= size) {
+      if (rows.length) yield rows;
+      return;
+    }
+    const last = rows[size - 1];
+    const extra = rows[size];
+    if (!last || !extra) throw new Error("Invalid session page");
+    after = last.expiresAt;
+    if (extra.expiresAt.getTime() !== after.getTime()) {
+      yield rows.slice(0, size);
+      continue;
+    }
+    const before = rows.filter((r) => r.expiresAt < after);
+    if (before.length) yield before;
+    let cursor: string | undefined;
+    for (;;) {
+      const tied: T[] = await tx.findMany<T>({
+        model: "session",
+        where: [
+          owner,
+          { field: "expiresAt", value: after },
+          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+        ],
+        sortBy: { field: "id", direction: "asc" },
+        limit: size,
+        select,
+      });
+      if (tied.length) yield tied;
+      if (tied.length < size) break;
+      cursor = tied[tied.length - 1]?.id;
+    }
+  }
+}
+
+async function* sessionPages(
+  tx: DBTransactionAdapter,
+  target: Logout,
+  now: Date,
+  activeOnly: boolean
+): AsyncGenerator<Selection[]> {
+  const { userId, tokens } = target;
+  if (activeOnly && !tokens && userId) {
+    yield* livePages<Selection>(tx, userId, now, sessionBatch);
+    return;
+  }
+  let cursor: string | undefined;
+  for (let offset = 0; !tokens || offset < tokens.length; offset += sessionBatch) {
+    const batch = tokens?.slice(offset, offset + sessionBatch);
+    const rows: Selection[] = await tx.findMany<Selection>({
+      model: "session",
+      where: [
+        ...(activeOnly ? [{ field: "expiresAt", operator: "gt" as const, value: now }] : []),
+        ...(userId !== undefined ? [{ field: "userId", value: userId }] : []),
+        ...(batch ? [{ field: "token", operator: "in" as const, value: batch }] : []),
+        ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+      ],
+      ...(!batch ? { sortBy: { field: "id", direction: "asc" as const } } : {}),
+      limit: sessionBatch,
+    });
+    if (rows.length) yield rows;
+    if (!batch) {
+      if (rows.length < sessionBatch) return;
+      cursor = rows[rows.length - 1]?.id;
+    }
+  }
+}
+
 async function logout(ctx: AuthContext, original: Internal, target: Logout) {
   const { adapter, secondaryStorage: cache, options } = ctx;
   const { userId, tokens, deletingUser } = target;
@@ -216,20 +333,7 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
     const evictions = await logoutEvictions(ctx, target);
     const pendingHooks: Array<() => Promise<void>> = [];
     const live = { field: "expiresAt", operator: "gt" as const, value: now };
-    let cursor: string | undefined;
-    for (let offset = 0; !tokens || offset < tokens.length; offset += sessionBatch) {
-      const batch = tokens?.slice(offset, offset + sessionBatch);
-      const rows: Selection[] = await tx.findMany<Selection>({
-        model: "session",
-        where: [
-          ...(preserve || deletingUser ? [live] : []),
-          ...(userId !== undefined ? [{ field: "userId", value: userId }] : []),
-          ...(batch ? [{ field: "token", operator: "in" as const, value: batch }] : []),
-          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
-        ],
-        ...(!batch ? { sortBy: { field: "id", direction: "asc" as const } } : {}),
-        limit: sessionBatch,
-      });
+    for await (const rows of sessionPages(tx, target, now, !!(preserve || deletingUser))) {
       const expired: Selection[] = [];
       const approved: Selection[] = [];
       for (const row of rows) {
@@ -238,8 +342,18 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
           evictions?.record(row, true);
           continue;
         }
-        if (oauth) deferProviderPlanning(row);
-        const allowed = await sessionDecision(original, row, pendingHooks);
+        // Hooks may keep references across decisions. Keep the selected
+        // association and page cursor independent from the hook object.
+        const inspected = { ...row, expiresAt: new Date(row.expiresAt) };
+        if (oauth) deferProviderPlanning(row, inspected);
+        const allowed = await sessionDecision(original, inspected, pendingHooks);
+        if (
+          inspected.id !== row.id ||
+          inspected.token !== row.token ||
+          inspected.userId !== row.userId ||
+          inspected.antflySessionVersion !== row.antflySessionVersion
+        )
+          throw new Error("Session selection changed during logout");
         evictions?.record(row, allowed);
         if (!allowed) {
           if (deletingUser) throw new Error("Account deletion blocked by session policy");
@@ -247,15 +361,53 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
         }
         approved.push(row);
       }
-      // One guarded mutation per lifetime class, even when every token
-      // belongs to a different owner. Check the result for expired rows
-      // too: renewal during a hook must roll back the entire selection.
+      // Check the exact association after hooks, even when a hook used
+      // the underlying database directly. Independent IN predicates alone
+      // would allow a row to move between two selected owners.
+      const decided = [...approved, ...expired];
+      if (decided.length > 1) {
+        const expected = new Map(decided.map((row) => [row.id, row]));
+        const current = await tx.findMany<Selection>({
+          model: "session",
+          where: [{ field: "id", operator: "in", value: [...expected.keys()] }],
+          select: ["id", "token", "userId"],
+          limit: decided.length,
+        });
+        if (
+          current.length !== decided.length ||
+          current.some((row) => {
+            const before = expected.get(row.id);
+            return before?.token !== row.token || before.userId !== row.userId;
+          })
+        )
+          throw new Error("Session selection changed during logout");
+      }
+      // A concurrent reassignment through the adapter rotates the version
+      // between the comparison and the guarded write. Legacy rows share an
+      // IS NULL guard until their first reassignment.
       async function end(selected: Selection[], active: boolean) {
         if (!selected.length) return;
+        const versions = selected.flatMap((row) =>
+          row.antflySessionVersion ? [row.antflySessionVersion] : []
+        );
+        if (versions.length && versions.length !== selected.length) {
+          await end(
+            selected.filter((row) => !!row.antflySessionVersion),
+            active
+          );
+          await end(
+            selected.filter((row) => !row.antflySessionVersion),
+            active
+          );
+          return;
+        }
         const owners = [...new Set(selected.map((s) => s.userId))];
         const where = selectedWhere(
           [
             active ? live : { field: "expiresAt", operator: "lte", value: now },
+            versions.length
+              ? { field: "antflySessionVersion", operator: "in", value: versions }
+              : { field: "antflySessionVersion", value: null },
             { field: "userId", operator: "in", value: owners },
             { field: "id", operator: "in", value: selected.map((s) => s.id) },
             { field: "token", operator: "in", value: selected.map((s) => s.token) },
@@ -271,10 +423,6 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
       await end(expired, false);
       if (oauth && approved.length) await revokeGrants(tx, approved, now);
       await end(approved, true);
-      if (!batch) {
-        if (rows.length < sessionBatch) break;
-        cursor = rows[rows.length - 1]?.id;
-      }
     }
     if (deletingUser) {
       // Preserved audit rows already ran their logout hooks. Remove them
@@ -318,50 +466,115 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
   });
 }
 
-// Better Auth 1.7 queues its deferred mirror immediately after inserting
-// the session and before create.after. Capture that boundary per invocation
-// so a before hook can queue work (including another creation) independently.
-// Keep the mirror in its original slot, but never publish an ended session
-// after the same transaction has committed and drained its eviction job.
-function guardedCreate(ctx: AuthContext, original: Internal): Internal["createSession"] {
-  if (!ctx.secondaryStorage || ctx.options.session?.preserveSessionInDatabase)
-    return original.createSession;
-  return async (...args) => {
-    if (!args[4]?.deferSecondaryStorageWrites) return original.createSession(...args);
+// Better Auth 1.7 can publish on insert, defer just the insert, or update
+// the cache before the database. Stage the token in the current attempt
+// instead. No assumptions about the position or number of application hooks.
+function guardedWrites(
+  ctx: AuthContext,
+  original: Internal
+): Pick<Internal, "createSession" | "updateSession"> {
+  const cache = ctx.secondaryStorage;
+  if (!cache)
+    return { createSession: original.createSession, updateSession: original.updateSession };
+  const write = async <T extends { token: string } | null>(
+    target: { index?: string; token?: string },
+    work: () => Promise<T>
+  ) => {
     const storage = await getCurrentDBAdapterAsyncLocalStorage();
     const scope = storage.getStore();
-    if (!scope?.isTransactionActive) return original.createSession(...args);
-    const tx: DBTransactionAdapter & {
-      [sessionRemoved]?: (owner: string, token: string) => boolean;
-    } = scope.adapter;
-    const removed = tx[sessionRemoved];
-    if (!removed) return original.createSession(...args);
-    const pendingHooks: typeof scope.pendingHooks = [];
-    let position = -1;
-    const adapter: DBTransactionAdapter = {
-      ...tx,
-      async create<T extends Record<string, unknown>, R = T>(
-        input: Parameters<typeof tx.create<T, R>>[0]
-      ) {
-        const result = await tx.create<T, R>(input);
-        if (input.model === "session") position = pendingHooks.length;
-        return result;
-      },
-    };
-    const session = await storage.run({ ...scope, adapter, pendingHooks }, () =>
-      original.createSession(...args)
-    );
-    if (session) {
-      const mirror = pendingHooks[position];
-      if (!mirror) throw new Error("Unsupported Better Auth deferred session protocol");
-      const { userId, token } = session;
-      pendingHooks[position] = async () => {
-        if (!removed(userId, token)) await mirror();
-      };
-    }
-    for (const hook of pendingHooks) scope.pendingHooks.push(hook);
+    if (!scope?.isTransactionActive) return work();
+    const tx: DBTransactionAdapter & { [stageMirror]?: (token: string) => void } = scope.adapter;
+    const stage = tx[stageMirror];
+    if (!stage) throw new Error("Session writes require the enterprise transaction adapter");
+    const session = await sessionWrite.run({ cache, ...target }, work);
+    if (session) stage(session.token);
     return session;
   };
+  return {
+    createSession: (...args) =>
+      write({ index: `active-sessions-${args[0]}` }, () => {
+        if (!sessionWrite.getStore()) return original.createSession(...args);
+        // Run the upstream mirror in our isolated scope, including when
+        // preserveSessionInDatabase disables Better Auth's own deferral.
+        return original.createSession(args[0], args[1], args[2], args[3], {
+          ...args[4],
+          deferSecondaryStorageWrites: false,
+        });
+      }),
+    // Upstream updates the cache before the SQL write even without an
+    // ambient transaction. A failed standalone UPDATE must leave it intact.
+    updateSession: async (token, data) =>
+      runWithTransaction(ctx.adapter, () =>
+        write({ token }, () => original.updateSession(token, data))
+      ),
+  };
+}
+
+// The final row is authoritative for both creates and updates. Read each
+// token once, including after raw adapter mutations or database cascades.
+// Missing/expired sessions never enter the cache. All writes for an owner
+// in a batch share one index read and one index update.
+export async function publishSessions(ctx: AuthContext, tokens: Set<string>) {
+  const cache = ctx.secondaryStorage;
+  if (!cache) return;
+  const keys = [...tokens];
+  for (let i = 0; i < keys.length; i += sessionBatch) {
+    const batch = keys.slice(i, i + sessionBatch);
+    try {
+      const rows = await ctx.adapter.findMany<Selection>({
+        model: "session",
+        where: [
+          { field: "token", operator: "in", value: batch },
+          { field: "expiresAt", operator: "gt", value: new Date() },
+        ],
+        limit: batch.length,
+      });
+      if (!rows.length) continue;
+      const grouped = new Map<string, Selection[]>();
+      for (const row of rows) {
+        const group = grouped.get(row.userId) ?? [];
+        group.push(row);
+        grouped.set(row.userId, group);
+      }
+      const users = await ctx.adapter.findMany<{ id: string }>({
+        model: "user",
+        where: [{ field: "id", operator: "in", value: [...grouped.keys()] }],
+        limit: grouped.size,
+      });
+      const owners = new Map<string, { id: string }>();
+      await pooled(users, users.length, async (user) => {
+        try {
+          const group = grouped.get(user.id);
+          if (!group) return;
+          const refs = await references(cache, user.id);
+          const now = Date.now();
+          const updated = new Map(refs.filter((r) => r.expiresAt > now).map((r) => [r.token, r]));
+          for (const { token, expiresAt } of group)
+            if (expiresAt.getTime() > now)
+              updated.set(token, { token, expiresAt: expiresAt.getTime() });
+          const sorted = [...updated.values()].sort((a, b) => a.expiresAt - b.expiresAt);
+          const ttl = Math.floor(((sorted.at(-1)?.expiresAt ?? now) - now) / 1000);
+          if (ttl > 0) await cache.set(`active-sessions-${user.id}`, JSON.stringify(sorted), ttl);
+          owners.set(user.id, user);
+        } catch {
+          ctx.logger.error("Failed to publish committed session index");
+        }
+      });
+      await pooled(rows, rows.length, async ({ antflySessionVersion: _, ...session }) => {
+        const user = owners.get(session.userId);
+        const ttl = Math.floor((session.expiresAt.getTime() - Date.now()) / 1000);
+        if (user && ttl > 0) {
+          try {
+            await cache.set(session.token, JSON.stringify({ session, user }), ttl);
+          } catch {
+            ctx.logger.error("Failed to publish committed session");
+          }
+        }
+      });
+    } catch {
+      ctx.logger.error("Failed to read committed sessions for secondary storage");
+    }
+  }
 }
 
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
@@ -369,7 +582,7 @@ function guardedCreate(ctx: AuthContext, original: Internal): Internal["createSe
 // including direct admin calls that never run endpoint middleware.
 export function installSessionLogout(ctx: AuthContext) {
   installProviderPlanning(ctx);
-  installAccountCleanup(ctx);
+  installSessionStorage(ctx);
   const initial = ctx.internalAdapter;
   Object.defineProperty(ctx, "internalAdapter", {
     configurable: true,
@@ -378,7 +591,7 @@ export function installSessionLogout(ctx: AuthContext) {
     set(original: Internal) {
       const internal: Internal = {
         ...original,
-        createSession: guardedCreate(ctx, original),
+        ...guardedWrites(ctx, original),
         deleteUser: (userId) => logout(ctx, original, { userId, deletingUser: true }),
         deleteUserSessions: (userId) => logout(ctx, original, { userId }),
         deleteSessions: (tokens, userId?: string) =>
@@ -413,24 +626,15 @@ export function otherSessionLogout(context: AuthContext) {
     const current = await getCurrentAdapter(adapter);
     const now = new Date();
     type Session = { id: string; token: string; expiresAt: Date };
-    let after: string | undefined;
-    for (;;) {
-      const page: Session[] = await current.findMany<Session>({
-        model: "session",
-        where: [
-          { field: "userId", value: userId },
-          { field: "expiresAt", operator: "gt", value: now },
-          ...(after ? [{ field: "id", operator: "gt" as const, value: after }] : []),
-        ],
-        select: ["id", "token", "expiresAt"],
-        limit: 256,
-        sortBy: { field: "id", direction: "asc" },
-      });
-      // Let live database records override stale cached expiry values.
+    for await (const page of livePages<Session>(current, userId, now, 256, [
+      "id",
+      "token",
+      "expiresAt",
+    ])) {
+      // Prefer the actual expiration over stale cached timestamps.
       for (const row of page) sessions.set(row.token, row);
-      if (page.length < 256) return [...sessions.values()];
-      after = page[page.length - 1]?.id;
     }
+    return [...sessions.values()];
   }
 
   // Better Auth dispatches the selected tokens via Promise.all. Coalesce
