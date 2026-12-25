@@ -98,13 +98,19 @@ response. The recorder samples completed events and cannot by itself
 explain a permanently blocked thread.
 
 For an offline OpenTelemetry file run
-`python3 scripts/export_execution_otlp.py < data.log > spans.jsonl` once
+`python3 scripts/export_execution_otlp.py --role data < data.log > spans.jsonl` once
 per server lifetime. Each line contains an OTLP JSON trace export request.
 The converter never contacts a collector. It estimates Unix timestamps
 from the event's clock offset and preserves monotonic durations. Clock
 corrections can move spans relative to each other. For older logs supply
 `--clock-offset-ns` only with a known capture-time clock calibration.
 Distributed IDs map to the same 32 hex digits in separate exports.
+The exporter uses decimal strings for unsigned group identifiers,
+including IDs above the largest signed OTLP integer. Pass the emitting
+role (`metadata`, `data`, `standalone` or `serverless`) on each invocation.
+Compare `retained_rpc_client` with `retained_rpc` on the owner. The
+former includes serialization and transport. A transport failure can
+leave only a client span. The server clock measures local execution.
 Local IDs receive a random per-invocation prefix. These are partial spans without inferred parentage.
 Incident windows can repeat slow events. Use metrics for counts.
 
@@ -118,7 +124,9 @@ list. Unrecognized bodies produce `unclassified_timeout` or
 outside the handler and failures embedded in successful HTTP envelopes.
 `antfly_aggregation_executions_total` counts ranked aggregation paths
 including fallback reasons. `antfly_statement_repins_total` distinguishes
-alignment and interval retries for requests reaching ranked execution.
+alignment and interval retries at admission, including failed attempts.
+The admission event records the phase breakdown directly. The same
+snapshot appears in the successful execution profile. Count it once.
 
 During a local reproduction run
 `python3 scripts/profile_execution.py PID --seconds 60 --period-ms 100`
@@ -204,6 +212,25 @@ physical replay lag was zero. This single run misses all four targets
 and does not establish the reason for incompatible logical windows.
 The comparison driver requires complete timings and checks the targets
 separately from the fixture's correctness checks.
+
+#### Diagnostic coverage on main
+
+- [x] At `9c9af56d4b`, both four- and sixteen-shard diagnostic runs
+  verified the trace identity from admission through all exact scans,
+  and 667 reads completed with 44 decisions retired. The ranked cohort
+  and snapshot suites passed 160 tests. Backend accounting passed 688
+  tests with 24 skipped. A separate linked descriptor test passed.
+- [x] Run 1759b on the same optimized revision recorded 5,251 correct
+  reads during 1,200 replacements. Of those reads, 3,915 needed
+  alignment. All 192,909 reacquisitions were disjoint windows. None
+  were attributed to missing windows, physical replay or a requested
+  floor. A competing compiler invalidated the timing comparison.
+- [ ] Verify query-to-scan identity across retries, failure-side admission
+  details, client and owner spans, metadata metrics and removal of the
+  extra scheduling floor between slices of one sweep.
+- [ ] Repeat release timings with no compiler overlap. Keep checks for
+  disjoint intervals, incomplete diagnostics and publication correctness
+  separate from throughput.
 
 ### Fresh distributed cutover
 

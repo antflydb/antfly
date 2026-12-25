@@ -49,6 +49,7 @@ pub const Operation = enum {
     temporal_materialized,
     ranked_execution,
     retained_rpc,
+    retained_rpc_client,
     shard_execution,
     merge,
 };
@@ -203,7 +204,7 @@ pub const Recorder = struct {
 };
 
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v3", Recorder, .{}, false).get();
+    return @import("operation_state.zig").shared("antfly_operation_flight_v4", Recorder, .{}, false).get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {

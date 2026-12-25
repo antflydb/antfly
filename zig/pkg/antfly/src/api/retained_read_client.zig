@@ -509,6 +509,19 @@ pub const Client = struct {
     const CallPhase = enum { ordinary, ranked_admission };
 
     fn callInPhase(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken, deadline: u64, dispatched: ?*bool, phase: CallPhase) !http.HttpResponse {
+        // Includes local encoding and acknowledgement validation. The
+        // owner reports its own CPU only if the request reaches it.
+        var span = @import("antfly_local_sources").api_query_contract.operation_trace.Span.begin(.retained_rpc_client);
+        span.statement_id = self.telemetry_statement_id;
+        span.shard = self.group_id;
+        defer span.finish(null);
+        return self.executeInPhase(a, request, token, deadline, dispatched, phase) catch |failure| {
+            span.failure = failure;
+            return failure;
+        };
+    }
+
+    fn executeInPhase(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken, deadline: u64, dispatched: ?*bool, phase: CallPhase) !http.HttpResponse {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned.load(.acquire) and !cleanup) return error.RetainedReadRestartRequired;

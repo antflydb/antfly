@@ -15,7 +15,8 @@
 
 """Stream one server's Antfly execution log into OTLP JSON file records.
 
-Use one invocation per server lifetime. Pass --clock-offset-ns for older
+Use one invocation per server lifetime. Use --role to label the process
+that emitted this log. Pass --clock-offset-ns for older
 logs only when the epoch minus monotonic offset at capture is known.
 No network I/O and no forwarding of arbitrary log text or attributes.
 """
@@ -25,6 +26,36 @@ import json
 import secrets
 import sys
 
+ROLES = ("data", "metadata", "serverless", "standalone")
+# OTLP intValue is signed. Use one string representation for each
+# unsigned identifier so low and high shard IDs have the same schema.
+ID_FIELDS = frozenset(
+    {
+        "shard",
+        "slowest_shard",
+        "longest_wave_last_shard",
+        "admission.last_alignment_shard",
+        "admission.slowest_wave_shard",
+        "recovery.slowest_group",
+        "incident",
+    }
+)
+ROUTES = frozenset(
+    {
+        "scan",
+        "materialized_temporal",
+        "scan_missing_temporal_index",
+        "scan_stale_temporal_index",
+        "scan_temporal_index_not_ready",
+        "scan_temporal_schema_changed",
+        "scan_temporal_materialization_declined",
+        "scan_temporal_budget",
+        "scan_temporal_owner_unavailable",
+        "scan_unproven_temporal_predicate",
+        "scan_unsupported_temporal_shape",
+        "other",
+    }
+)
 OPS = frozenset(
     [
         "query",
@@ -50,10 +81,14 @@ OPS = frozenset(
         "replay",
         "ranked_execution",
         "retained_rpc",
+        "retained_rpc_client",
     ]
 )
 FIELDS = (
     "worker_cpu_ns",
+    "inline_cpu_ns",
+    "max_submit_to_start_ns",
+    "slowest_cpu_ns",
     "merge_ns",
     "waves",
     "wave_wall_ns",
@@ -98,6 +133,8 @@ ADMISSION = (
     "alignment_backoff_ns",
     "capture_backoff_ns",
     "retry_sleep_ns",
+    "slowest_wave_ns",
+    "slowest_wave_shard",
 )
 
 
@@ -151,16 +188,22 @@ def spans(record, prefix, offset=None):
         attrs = []
 
         def attr(name, value, attrs=attrs):
-            if number(value):
-                attrs.append(
-                    {"key": "antfly." + name, "value": {"intValue": str(value)}}
-                )
+            if name in ID_FIELDS:
+                if type(value) is not int or not 0 <= value < 2**64:
+                    return
+                field = "stringValue"
+            elif number(value):
+                field = "intValue"
+            else:
+                return
+            attrs.append({"key": "antfly." + name, "value": {field: str(value)}})
 
         attr("shard", event.get("shard"))
         attr("thread_cpu_ns", event.get("cpu_ns" if flight else "thread_cpu_ns"))
         if not flight or op == "temporal_scan":
             attr("rows_scanned", event.get("rows" if flight else "rows_scanned"))
         attr("backend_lock_wait_ns", event.get("backend_lock_wait_ns"))
+        attr("inclusive_wall_ns", event.get("inclusive_wall_ns"))
         recovery = event.get("recovery")
         if isinstance(recovery, dict):
             for key in (
@@ -175,26 +218,33 @@ def spans(record, prefix, offset=None):
                 "slowest_ns",
             ):
                 attr("recovery." + key, recovery.get(key))
+        admission = event.get("admission")
         execution = event.get("execution")
         if isinstance(execution, dict):
             for key in FIELDS:
                 attr(key, execution.get(key))
-            admission = execution.get("admission")
-            if isinstance(admission, dict):
-                for key in ADMISSION:
-                    attr("admission." + key, admission.get(key))
+            route = execution.get("aggregation_route")
+            if type(route) is str and route in ROUTES:
+                attrs.append(
+                    {"key": "antfly.aggregation_route", "value": {"stringValue": route}}
+                )
+            if not isinstance(admission, dict):
+                admission = execution.get("admission")
+        if isinstance(admission, dict):
+            for key in ADMISSION:
+                attr("admission." + key, admission.get(key))
         if flight:
             attr("incident", record.get("incident"))
         failed = (
             event.get("outcome", "ok") != "ok"
             if flight
-            else event.get("cause") is not None
+            else kind == "operation_error" or event.get("cause") is not None
         )
         yield {
             "traceId": trace,
             "spanId": secrets.token_hex(8),
             "name": "antfly." + op,
-            "kind": 1,
+            "kind": {"retained_rpc": 2, "retained_rpc_client": 3}.get(op, 1),
             "startTimeUnixNano": str(start),
             "endTimeUnixNano": str(start + wall),
             "attributes": attrs,
@@ -202,7 +252,18 @@ def spans(record, prefix, offset=None):
         }
 
 
-def export(stream, output, offset=None):
+def export(stream, output, offset=None, *, role=None):
+    # Only operator-selected roles are allowed. Ignore role claims inside
+    # log records, including credentials or user-supplied server names.
+    resource = {
+        "attributes": [{"key": "service.name", "value": {"stringValue": "antfly"}}]
+    }
+    if role is not None:
+        if type(role) is not str or role not in ROLES:
+            raise ValueError("invalid Antfly process role")
+        resource["attributes"].append(
+            {"key": "antfly.process.role", "value": {"stringValue": role}}
+        )
     prefix = secrets.token_hex(8)
     count = 0
     while line := stream.readline(16384):
@@ -220,11 +281,6 @@ def export(stream, output, offset=None):
         batch = list(spans(record, prefix, offset))
         if batch:
             count += len(batch)
-            resource = {
-                "attributes": [
-                    {"key": "service.name", "value": {"stringValue": "antfly"}}
-                ]
-            }
             scope = {"scope": {"name": "antfly.execution"}, "spans": batch}
             print(
                 json.dumps(
@@ -238,6 +294,7 @@ def export(stream, output, offset=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clock-offset-ns", type=int)
+    parser.add_argument("--role", choices=ROLES)
     args = parser.parse_args()
-    if not export(sys.stdin.buffer, sys.stdout, args.clock_offset_ns):
+    if not export(sys.stdin.buffer, sys.stdout, args.clock_offset_ns, role=args.role):
         parser.error("No timestamped execution events found")

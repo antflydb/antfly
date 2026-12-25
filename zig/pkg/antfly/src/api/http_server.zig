@@ -18540,7 +18540,8 @@ pub const ApiHttpServer = struct {
     ) !query_api.QueryResponse {
         var telemetry = query_contract.operation_trace.Span.begin(.query);
         defer telemetry.finish(null);
-        return executePublicTableQueryDispatchWithReadinessRetryInner(self, alloc, source, table_name, body, row_filter_json, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver) catch |failure| {
+        telemetry.statement_id = query_contract.operation_trace.newStatementId(self.sharedApiIo(), telemetry.start_ns);
+        return executePublicTableQueryDispatchWithReadinessRetryInner(self, alloc, source, table_name, body, row_filter_json, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver, telemetry.statement_id) catch |failure| {
             telemetry.failure = failure;
             return failure;
         };
@@ -18558,11 +18559,17 @@ pub const ApiHttpServer = struct {
         response_label: ?[]const u8,
         bound_join: ?*const distributed_join.ParsedSupportedJoinRequest,
         catalog_resolver: ?*CatalogQueryResolver,
+        telemetry_statement_id: u128,
     ) !query_api.QueryResponse {
         var catalog_arena = std.heap.ArenaAllocator.init(alloc);
         defer catalog_arena.deinit();
         var local_catalog = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
         const resolver = catalog_resolver orelse &local_catalog;
+        // Scope the identity to this logical query, including readiness
+        // retries. Batch requests can reuse their resolver between queries.
+        const previous_statement_id = resolver.telemetry_statement_id;
+        resolver.telemetry_statement_id = telemetry_statement_id;
+        defer resolver.telemetry_statement_id = previous_statement_id;
         resolver.readiness = .{};
 
         const ReadInput = struct { read_requirements: ?@import("antfly_local_sources").sql_read_requirements.Requirements = null };
@@ -19715,6 +19722,7 @@ pub const ApiHttpServer = struct {
         // Preserve the read source's own elapsed time in that case.
         const borrowed_clock = if (self.cfg.backend_runtime) |runtime| runtime.usesBorrowedIo() else false;
         query_req.req.public_query_started_ns = if (borrowed_clock) null else query_started_ns;
+        query_req.req.telemetry_statement_id = resolver.telemetry_statement_id;
         if (query_req.req.usesInferenceBinding()) {
             if (self.cfg.node_config) |config| query_req.req.inference_binding = .{
                 .connections = &config.connections,
@@ -27600,6 +27608,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        telemetry_statement_id: u128 = 0,
         joined_statement: bool = false,
         prefer_retained_snapshot: bool = false,
         scope_tables: ?[]const []const u8 = null,

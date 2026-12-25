@@ -3812,25 +3812,23 @@ pub const ProvisionedTableReadSource = struct {
     // Never retry scoring, projection or delivery.
     fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         var span = query_contract.operation_trace.Span.begin(.statement_admission);
-        defer span.finish(null);
+        var observation: ?query_contract.operation_trace.Admission = null;
+        defer span.finishAdmission(observation);
         // Attribute local and routed acquisitions alike. The diagnostic
         // ID never participates in proof checks.
-        span.statement_id = span.start_ns;
-        if (self.io_impl) |io_impl| {
-            io_impl.io().random(std.mem.asBytes(&span.statement_id));
-            span.statement_id |= 1 << 127;
-        }
+        span.statement_id = if (req.telemetry_statement_id != 0) req.telemetry_statement_id else query_contract.operation_trace.newStatementId(if (self.io_impl) |io_impl| io_impl.io() else null, span.start_ns);
         prepared.telemetry_statement_id = span.statement_id;
-        var cohort = self.acquireStatementInner(local, ranges, a, table, prepared, req, minimum, logical_floor, consistency) catch |failure| {
+        var cohort = self.acquireStatementInner(local, ranges, a, table, prepared, req, minimum, logical_floor, consistency, &observation) catch |failure| {
             span.failure = failure;
             return failure;
         };
         const pins = if (local) &cohort.pins else &cohort;
         pins.telemetry_statement_id = span.statement_id;
+        pins.admission = observation;
         return cohort;
     }
 
-    fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency, observation: *?query_contract.operation_trace.Admission) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
@@ -3890,6 +3888,39 @@ pub const ProvisionedTableReadSource = struct {
             const ns = turn.phase_ns;
             std.debug.print("statement_acquire attempts={d} total_us={d} route={d} admit={d} fence={d} pin={d} validate={d} visibility={d} replay={d} capture_wait={d} alignment_wait={d}\n", .{ attempts, (platform_time.monotonicNs() -| start) / 1000, ns[0] / 1000, ns[1] / 1000, ns[2] / 1000, ns[3] / 1000, ns[4] / 1000, ns[5] / 1000, ns[6] / 1000, turn.capture_wait_ns / 1000, turn.alignment_wait_ns / 1000 });
         };
+        // Finalize once on the admitting thread, even when the owner
+        // fails before returning a reader. Never retain the turn or table.
+        defer {
+            turn.stopPhase();
+            const phases = turn.phase_ns;
+            observation.* = .{
+                .elapsed_ns = platform_time.monotonicNs() -| start,
+                .attempts = attempts,
+                .route_ns = phases[0],
+                .admit_ns = phases[1],
+                .fence_ns = phases[2],
+                .pin_ns = phases[3],
+                .validate_ns = phases[4],
+                .visibility_ns = phases[5],
+                .replay_ns = phases[6],
+                .capture_backoff_ns = turn.capture_wait_ns,
+                .alignment_backoff_ns = turn.alignment_wait_ns,
+                .alignment_repins = turn.alignment_repins,
+                .alignment_rounds = turn.alignment_rounds,
+                .alignment_empty = turn.alignment_empty,
+                .alignment_replay_lag = turn.alignment_replay_lag,
+                .alignment_floor = turn.alignment_floor,
+                .alignment_disjoint = turn.alignment_disjoint,
+                .interval_repins = turn.interval_repins,
+                .fence_misses = turn.fence_misses,
+                .prefix_misses = turn.prefix_misses,
+                .last_alignment_shard = if (turn.alignment_repins != 0) turn.waiting_group else null,
+                .last_alignment_lag = if (turn.alignment_repins != 0) turn.waiting_lag else null,
+                .retry_sleep_ns = retry_sleep_ns,
+                .slowest_wave_shard = turn.slowest_wave_shard,
+                .slowest_wave_ns = turn.slowest_wave_ns,
+            };
+        }
         var last_retry: ?anyerror = null;
         // Backpressure alone omits proof displacement and partial installation.
         // Count each failed acquisition once, before releasing its turn.
@@ -3995,35 +4026,6 @@ pub const ProvisionedTableReadSource = struct {
             // Coverage is an execution choice. A lagging accelerator must
             // never discard a valid statement and force new admission.
             // The reducer can use exact rows on these same pins.
-            const acquired = if (local) &candidate.pins else &candidate;
-            const phases = turn.phase_ns;
-            acquired.admission = .{
-                .elapsed_ns = platform_time.monotonicNs() -| start,
-                .attempts = attempts,
-                .route_ns = phases[0],
-                .admit_ns = phases[1],
-                .fence_ns = phases[2],
-                .pin_ns = phases[3],
-                .validate_ns = phases[4],
-                .visibility_ns = phases[5],
-                .replay_ns = phases[6],
-                .capture_backoff_ns = turn.capture_wait_ns,
-                .alignment_backoff_ns = turn.alignment_wait_ns,
-                .alignment_repins = turn.alignment_repins,
-                .alignment_rounds = turn.alignment_rounds,
-                .alignment_empty = turn.alignment_empty,
-                .alignment_replay_lag = turn.alignment_replay_lag,
-                .alignment_floor = turn.alignment_floor,
-                .alignment_disjoint = turn.alignment_disjoint,
-                .interval_repins = turn.interval_repins,
-                .fence_misses = turn.fence_misses,
-                .prefix_misses = turn.prefix_misses,
-                .last_alignment_shard = if (turn.alignment_repins != 0) turn.waiting_group else null,
-                .last_alignment_lag = if (turn.alignment_repins != 0) turn.waiting_lag else null,
-                .retry_sleep_ns = retry_sleep_ns,
-                .slowest_wave_shard = turn.slowest_wave_shard,
-                .slowest_wave_ns = turn.slowest_wave_ns,
-            };
             return candidate;
         }
     }

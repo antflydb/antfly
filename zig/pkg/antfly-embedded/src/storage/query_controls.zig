@@ -21,6 +21,7 @@ pub fn executionOptions(req: types.SearchRequest) abi.LocalQueryExecutionOptions
         .enabled = 1,
         .omit_resolved_indexes = @intFromBool(req.omit_resolved_indexes),
         .public_query_started_ns = req.public_query_started_ns orelse 0,
+        .telemetry_statement_id = @bitCast(req.telemetry_statement_id),
         .include_stored = @intFromBool(req.include_stored),
         .return_mode = switch (req.return_mode) {
             .parent => .parent,
@@ -38,6 +39,7 @@ pub fn executionOptions(req: types.SearchRequest) abi.LocalQueryExecutionOptions
 pub fn applyExecutionOptions(req: *types.SearchRequest, options: abi.LocalQueryExecutionOptions) void {
     if (options.enabled != 0) {
         req.omit_resolved_indexes = options.omit_resolved_indexes != 0;
+        req.telemetry_statement_id = @bitCast(options.telemetry_statement_id);
         req.public_query_started_ns = if (options.public_query_started_ns == 0) null else options.public_query_started_ns;
         req.include_stored = options.include_stored != 0;
         req.return_mode = switch (options.return_mode) {

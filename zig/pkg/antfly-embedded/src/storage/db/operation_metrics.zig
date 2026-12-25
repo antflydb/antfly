@@ -17,7 +17,7 @@ const std = @import("std");
 
 /// One observation per completed operation, including failed work. These
 /// are process totals. Identities and per-shard details belong in traces.
-pub const Operation = enum { query, ranked_execution, write, recovery, replay, flush, compaction, statement_admission, temporal_scan, scheduler_wait, shard_execution, retained_rpc };
+pub const Operation = enum { query, ranked_execution, write, recovery, replay, flush, compaction, statement_admission, temporal_scan, scheduler_wait, shard_execution, retained_rpc, retained_rpc_client };
 
 const names = @typeInfo(Operation).@"enum".field_names;
 const bounds_ms = [_]u64{ 1, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2500, 5000, 10000, 30000 };
@@ -49,7 +49,7 @@ const Histogram = struct {
 };
 
 const Collection = [names.len]Histogram;
-const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v2", Collection, @splat(.{}), false);
+const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v3", Collection, @splat(.{}), false);
 
 pub fn record(op: Operation, wall_ns: u64, failed: bool) void {
     Operations.get()[@backingInt(op)].observe(wall_ns, failed);
@@ -121,7 +121,7 @@ pub fn writePrometheus(writer: *std.Io.Writer) !void {
     for (RouteCounts.get(), routes) |*counter, route| {
         try writer.print("antfly_aggregation_executions_total{{route=\"{s}\"}} {d}\n", .{ route, counter.load(.monotonic) });
     }
-    try writer.writeAll("# HELP antfly_statement_repins_total Reader reacquisitions for statements reaching ranked execution.\n# TYPE antfly_statement_repins_total counter\n");
+    try writer.writeAll("# HELP antfly_statement_repins_total Reader reacquisitions during statement admission including failed attempts.\n# TYPE antfly_statement_repins_total counter\n");
     for (Repins.get(), [_][]const u8{ "alignment", "interval" }) |*counter, reason| {
         try writer.print("antfly_statement_repins_total{{reason=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
     }

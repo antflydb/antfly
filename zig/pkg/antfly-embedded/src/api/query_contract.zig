@@ -5161,15 +5161,17 @@ test "api query contract response timing includes coordinator planning" {
     const a = std.testing.allocator;
     const start = platform_time.monotonicNs() -| (1500 * std.time.ns_per_ms);
     const result: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
-    const req: db_mod.types.SearchRequest = .{ .public_query_started_ns = start };
+    const req: db_mod.types.SearchRequest = .{ .public_query_started_ns = start, .telemetry_statement_id = std.math.maxInt(u128) };
     const wire = try @import("query_execution_contract.zig").encodeStorageKernelQueryRequest(a, req);
     defer a.free(wire);
     var worker = try parseQueryRequest(a, null, "docs", wire);
     defer worker.deinit(a);
     try std.testing.expect(worker.req.public_query_started_ns == null);
+    try std.testing.expectEqual(0, worker.req.telemetry_statement_id);
     const controls = @import("../storage/query_controls.zig");
     controls.applyExecutionOptions(&worker.req, controls.executionOptions(req));
     try std.testing.expectEqual(@as(?u64, start), worker.req.public_query_started_ns);
+    try std.testing.expectEqual(req.telemetry_statement_id, worker.req.telemetry_statement_id);
 
     var encoded = try encodeQueryResponses(a, "docs", worker.req, .{ .took_ms = 1 }, result);
     defer encoded.deinit(a);

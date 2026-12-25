@@ -2913,6 +2913,8 @@ pub const SearchRequest = struct {
     execution_deadline_ns: ?u64 = null,
     /// Local coordinator clock, used to include query planning in response timing.
     public_query_started_ns: ?u64 = null,
+    /// Internal diagnostics only. Never parsed from public query JSON.
+    telemetry_statement_id: u128 = 0,
     /// Borrowed listener lifecycle signal. It is request-local and must never
     /// be retained by asynchronous work after query execution returns.
     cancellation: ?CancellationToken = null,
@@ -3000,6 +3002,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "identity_read_generation",
     "execution_deadline_ns",
     "public_query_started_ns",
+    "telemetry_statement_id",
     "cancellation",
     "graph_query_diagnostic_sink",
     "graph_execution_limits",

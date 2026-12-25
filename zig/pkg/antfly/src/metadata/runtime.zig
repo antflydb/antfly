@@ -317,6 +317,7 @@ pub const HealthSource = struct {
         const raft_storage = self.server.metadataRaftStorageDiagnostics();
         const backend_runtime = self.server.server.svc.ensureBackendRuntime() catch null;
 
+        try @import("antfly_local_sources").api_query_contract.operation_trace.writePrometheus(writer);
         const append = antfly.common.health_server.appendPromMetric;
 
         if (self.supervisor) |supervisor| {
@@ -3002,6 +3003,7 @@ test "metadata runtime metrics expose memory ownership buckets" {
     try health.metricsWriter().writeMetrics(&writer);
     const output = writer.buffered();
 
+    try expectMetricPresent(output, "antfly_operation_duration_seconds");
     try expectMetricPresent(output, "antfly_process_memory_available");
     try expectMetricPresent(output, "antfly_metadata_projected_core_snapshot_estimated_bytes");
     try expectMetricPresent(output, "antfly_metadata_projected_store_lsm_wal_retained_bytes");

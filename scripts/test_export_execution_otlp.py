@@ -16,6 +16,7 @@
 import io
 import json
 
+import pytest
 from export_execution_otlp import export
 
 
@@ -118,3 +119,96 @@ def test_statement_across_independent_servers():
         exported("statement_admission", 17, 500)["traceId"]
         != exported("retained_rpc", 17, 510)["traceId"]
     )
+
+
+def test_failed_admission_and_correlated_remote_roles():
+    trace = 2**127 + 93
+    high = 2**64 - 1
+
+    def emit(op, role):
+        data = {
+            "event": "operation_error",
+            "operation": op,
+            "statement_id": trace,
+            "start_ns": 3,
+            "wall_ns": 4,
+            "shard": high,
+            "role": "secret",
+            "cause": "secret",
+            "clock_offset_ns": 1000,
+            "admission": {
+                "attempts": 2,
+                "slowest_wave_shard": high,
+                "slowest_wave_ns": 7,
+                "last_alignment_shard": 6,
+                "untrusted": "secret",
+            },
+            "recovery": {"slowest_group": high},
+        }
+        out = io.StringIO()
+        assert export(io.BytesIO(json.dumps(data).encode()), out, role=role) == 1
+        assert "secret" not in out.getvalue()
+        resource = json.loads(out.getvalue())["resourceSpans"][0]
+        assert {
+            "key": "antfly.process.role",
+            "value": {"stringValue": role},
+        } in resource["resource"]["attributes"]
+        return resource["scopeSpans"][0]["spans"][0]
+
+    admission = emit("statement_admission", "metadata")
+    client = emit("retained_rpc_client", "metadata")
+    owner = emit("retained_rpc", "data")
+    assert (
+        admission["traceId"] == client["traceId"] == owner["traceId"] == f"{trace:032x}"
+    )
+    assert admission["status"]["code"] == 2
+    assert (admission["kind"], client["kind"], owner["kind"]) == (1, 3, 2)
+    attrs = {entry["key"]: entry["value"] for entry in admission["attributes"]}
+    for key in ("shard", "admission.slowest_wave_shard", "recovery.slowest_group"):
+        assert attrs["antfly." + key] == {"stringValue": str(high)}
+    assert attrs["antfly.admission.last_alignment_shard"] == {"stringValue": "6"}
+    assert attrs["antfly.admission.slowest_wave_ns"] == {"intValue": "7"}
+    assert attrs["antfly.admission.attempts"] == {"intValue": "2"}
+
+
+def test_export_worker_stats_and_reject_untrusted_fields():
+    event = {
+        "event": "slow_operation",
+        "operation": "ranked_execution",
+        "start_ns": 10,
+        "wall_ns": 7,
+        "inclusive_wall_ns": 11,
+        "clock_offset_ns": 100,
+        "shard": True,
+        "execution": {
+            "inline_cpu_ns": 3,
+            "slowest_cpu_ns": 4,
+            "max_submit_to_start_ns": 6,
+            "slowest_shard": 2**64,
+            "longest_wave_last_shard": -1,
+            "aggregation_route": "secret",
+            "admission": {"slowest_wave_shard": "secret"},
+        },
+    }
+
+    def attrs():
+        out = io.StringIO()
+        assert export(io.BytesIO(json.dumps(event).encode()), out) == 1
+        assert "secret" not in out.getvalue()
+        span = json.loads(out.getvalue())["resourceSpans"][0]["scopeSpans"][0]["spans"][
+            0
+        ]
+        return {entry["key"]: entry["value"] for entry in span["attributes"]}
+
+    assert attrs() == {
+        "antfly.inline_cpu_ns": {"intValue": "3"},
+        "antfly.slowest_cpu_ns": {"intValue": "4"},
+        "antfly.max_submit_to_start_ns": {"intValue": "6"},
+        "antfly.inclusive_wall_ns": {"intValue": "11"},
+    }
+    event["execution"]["aggregation_route"] = "scan_stale_temporal_index"
+    assert attrs()["antfly.aggregation_route"] == {
+        "stringValue": "scan_stale_temporal_index"
+    }
+    with pytest.raises(ValueError, match="invalid Antfly process role"):
+        export(io.BytesIO(), io.StringIO(), role="secret")

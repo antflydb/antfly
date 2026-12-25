@@ -51,6 +51,13 @@ pub const Context = struct {
     shard: u64 = 0,
 };
 
+pub fn newStatementId(io: ?std.Io, local: u64) u128 {
+    const source = io orelse return local;
+    var id: u128 = undefined;
+    source.random(std.mem.asBytes(&id));
+    return id | (@as(u128, 1) << 127);
+}
+
 pub const Admission = struct {
     elapsed_ns: u64 = 0,
     attempts: usize = 0,
@@ -247,6 +254,15 @@ pub const Span = struct {
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {
+        self.emit(execution, null);
+    }
+
+    pub fn finishAdmission(self: Span, admission: ?Admission) void {
+        if (admission) |stats| metrics.recordRetries(stats);
+        self.emit(null, admission);
+    }
+
+    fn emit(self: Span, execution: ?Execution, admission: ?Admission) void {
         const end = time.monotonicNs();
         const elapsed = end -| self.start_ns;
         const cpu: ?u64 = if (self.thread == std.Thread.getCurrentId() and self.cpu != null)
@@ -257,7 +273,6 @@ pub const Span = struct {
         if (self.rows) |n| metrics.scanned(n);
         if (execution) |stats| {
             if (stats.aggregation_route) |route| metrics.recordRoute(route);
-            if (stats.admission) |adm| metrics.recordRetries(adm);
         }
         const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed;
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
@@ -269,6 +284,7 @@ pub const Span = struct {
                 .temporal_scan => .temporal_scan,
                 .scheduler_wait => .scheduler_wait,
                 .retained_rpc => .retained_rpc,
+                .retained_rpc_client => .retained_rpc_client,
                 .shard_execution => .shard_execution,
                 .query => .query,
                 .ranked_execution => .ranked_execution,
@@ -305,6 +321,7 @@ pub const Span = struct {
             .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,
+            .admission = admission,
             .recovery = self.recovery,
         }, .{}, &out) catch return;
         std.log.scoped(.execution).warn("{s}", .{out.buffered()});
@@ -364,6 +381,7 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
             std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
     }
     if (std.mem.eql(u8, body, "group leader unavailable")) return "group_leader_unavailable";
+    if (std.mem.eql(u8, body, "retained read source unavailable")) return "retained_source_unavailable";
     if (std.mem.eql(u8, body, "retained read owner unavailable")) return "retained_owner_unavailable";
     if (std.mem.eql(u8, body, "request body capacity exhausted")) return "request_capacity_exhausted";
     if (std.mem.eql(u8, body, "request deadline exceeded")) return "deadline_exceeded";
@@ -381,4 +399,9 @@ test "execution separates queue diagnostics from redacted availability causes" {
     try std.testing.expectEqualStrings("query_timeout", availabilityCause(enum { index_rebuilding }, 504, "{\"code\":\"query_timeout\",\"retryable\":true}"));
     try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding_private\",\"query\":\"secret\"}"));
     try std.testing.expectEqualStrings("unclassified_timeout", availabilityCause(enum { index_rebuilding }, 504, "secret"));
+}
+
+pub fn writePrometheus(writer: *std.Io.Writer) !void {
+    flight.logReadyIncident();
+    try metrics.writePrometheus(writer);
 }

@@ -5841,20 +5841,38 @@ pub const AntflyApiHandler = struct {
         var request_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = 16 << 20 };
         var parsed = std.json.parseFromSlice(rpc.Request, request_budget.allocator(), body, .{ .parse_numbers = false }) catch return textResponse(ctx, 400, "invalid retained read request");
         defer parsed.deinit();
-        const request = try retainedReadContext(ctx);
-        var source = self.api_server.table_reads orelse return textResponse(ctx, 503, "retained read source unavailable");
-        source.bindCatalogRouteFenceJson(ctx.allocator, request.catalog_route_fence_json, params.group_id, request.deadline_ns, request.cancellation) catch return textResponse(ctx, 400, "invalid catalog route fence");
-        const route = self.nativeRelationOwnerFence(ctx, source.route_fence orelse return textResponse(ctx, 400, "catalog route fence required"), body, .read) catch |err| return textResponse(ctx, 403, @errorName(err));
-        source.route_fence = route;
-        var principal: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
-        const runtime = self.api_server.retainedReadRuntime() catch return textResponse(ctx, 503, "retained read owner unavailable");
         var rpc_span = query_contract.operation_trace.Span.begin(.retained_rpc);
-        rpc_span.shard = route.route.group_id;
+        rpc_span.shard = params.group_id;
         if (ctx.header("x-antfly-statement-id")) |raw| {
             if (raw.len <= 39) rpc_span.statement_id = std.fmt.parseInt(u128, raw, 10) catch 0;
         }
         defer rpc_span.finish(null);
+        const request = retainedReadContext(ctx) catch |failure| {
+            rpc_span.failure = failure;
+            return failure;
+        };
+        var source = self.api_server.table_reads orelse {
+            rpc_span.failure = error.RetainedReadSourceUnavailable;
+            return textResponse(ctx, 503, "retained read source unavailable");
+        };
+        source.bindCatalogRouteFenceJson(ctx.allocator, request.catalog_route_fence_json, params.group_id, request.deadline_ns, request.cancellation) catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 400, "invalid catalog route fence");
+        };
+        const route = self.nativeRelationOwnerFence(ctx, source.route_fence orelse {
+            rpc_span.failure = error.MissingCatalogRouteFence;
+            return textResponse(ctx, 400, "catalog route fence required");
+        }, body, .read) catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 403, @errorName(failure));
+        };
+        source.route_fence = route;
+        var principal: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
+        const runtime = self.api_server.retainedReadRuntime() catch |failure| {
+            rpc_span.failure = failure;
+            return textResponse(ctx, 503, "retained read owner unavailable");
+        };
         const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source, .telemetry_statement_id = rpc_span.statement_id }, .{
             .principal = principal,
             .authorization_revision = 1,

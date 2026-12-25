@@ -1136,6 +1136,7 @@ def slow_operation_summary(stream):
             "statement_admission",
             "write",
             "retained_rpc",
+            "retained_rpc_client",
             "recovery",
             "temporal_scan",
             "replay",
@@ -1155,7 +1156,12 @@ def slow_operation_summary(stream):
         if sample.get("wall_ns", -1) > worst.get(op, {}).get("wall_ns", -1):
             sample.update(
                 execution_timings(
-                    {"profile": {"execution_stats": event.get("execution")}}
+                    {
+                        "profile": {
+                            "execution_stats": event.get("execution")
+                            or {"admission": event.get("admission")}
+                        }
+                    }
                 )
             )
             worst[op] = sample
@@ -1177,7 +1183,8 @@ def check_operation_logs(path, table_name, shards):
     # This fixture uses threshold zero to make the checks independent of
     # host speed. Do not print raw logs when a redaction check fails.
     seen = Counter()
-    admitted = set()
+    admitted = {}
+    completed_queries = set()
     scans = defaultdict(set)
     with path.open(errors="replace") as stream:
         for line in stream:
@@ -1191,12 +1198,16 @@ def check_operation_logs(path, table_name, shards):
             kind = record["operation"]
             assert record["inclusive_wall_ns"] >= record["wall_ns"] >= 0
             assert record["thread_cpu_ns"] is None or record["thread_cpu_ns"] >= 0
+            if kind == "query":
+                completed_queries.add(record["statement_id"])
             if kind == "statement_admission":
-                admitted.add(record["statement_id"])
+                admitted[record["statement_id"]] = record["admission"]
             if kind == "ranked_execution":
                 execution = record["execution"]
                 assert execution["shards"] == shards
                 assert execution["statement_id"] == record["statement_id"] > 0
+                assert execution["admission"] == admitted[record["statement_id"]]
+                assert execution["admission"]["attempts"] > 0
                 assert record["statement_id"] in admitted
                 assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
@@ -1205,7 +1216,10 @@ def check_operation_logs(path, table_name, shards):
                 assert record["shard"] > 0
                 scans[record["statement_id"]].add(record["shard"])
             seen[kind] += 1
-    assert any(len(owners) == shards for owners in scans.values())
+    assert any(
+        len(owners) == shards and trace in completed_queries
+        for trace, owners in scans.items()
+    )
     assert {"query", "statement_admission", "ranked_execution", "temporal_scan"} <= set(
         seen
     )
