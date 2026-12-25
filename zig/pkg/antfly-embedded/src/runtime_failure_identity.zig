@@ -1747,12 +1747,12 @@ test "storage owner lease admission retains its independent stable identity" {
 test "encrypted restore cancellation survives the metadata owner boundary" {
     const err = error.RestoreJobFenced;
     const value = statusFromError(err);
-    try std.testing.expectEqual(@as(u32, 1170), @backingInt(value));
+    try std.testing.expectEqual(@as(u32, 1184), @backingInt(value));
     try std.testing.expectError(err, statusToError(value));
 }
 
 test "snapshot rejection identities survive the storage owner boundary" {
-    inline for (.{ error.InvalidSnapshot, error.SnapshotRangeMismatch }, 1182..) |err, code| {
+    inline for (.{ error.InvalidSnapshot, error.SnapshotRangeMismatch }, 1196..) |err, code| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@as(u32, code), @backingInt(value));
         try std.testing.expectError(err, statusToError(value));
