@@ -6106,25 +6106,208 @@ exiting 1 with no matching test and the quant kernel code generator's
 compile exceeding its declared memory bound (2.92 GB over 2.55),
 neither touched here. Audio codecs: 538 of 538.
 
+### Concurrent requests, the 10 s diarizer and two-speaker error, 2026-12-25
+
+Three gaps the section above left open. Same host, ReleaseFast with
+`-Dstrip=true`, warm servers, medians in ms; "before" is c5e37585b4
+(the binary measured above, the code of that commit), "after" 94e2b570ae, both in one session
+with PyTorch MPS right after them (load average about 2). The host was
+in its fast device state this session: the 10 s diarizer request that
+took 14.9 ms above took 9.6 here with the same binary.
+
+**Concurrent Parakeet requests.** Verified cause: three gates in a row
+each admitted one request (the transcription lane, the session gate,
+run admission), so concurrent requests were served in turn. Changed:
+
+- The model gates its two stages separately: the device (the encoder
+  forward, and a decode when it runs there) and the host decoders. A
+  caller never waits for a decoder while it holds the device, so the two
+  cannot deadlock. Prepared next-window forwards are kept per caller
+  (four slots) instead of in one.
+- The session gate is gone; Parakeet requests wait on a lane of their own
+  that admits three (Whisper keeps the serial lane).
+  `ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH` sets it.
+- A window takes an ordered device-start ticket for its run admission,
+  as a Whisper encoder does: each request is charged for the run it
+  holds, and one the device cannot hold beside the others waits instead
+  of being refused.
+- With two requests overlapping, the per-request timing log showed the
+  host decode under load at 83 ms against a 72 ms encoder forward (66 ms
+  decode alone): one host decoder set the pace, one request every 80 ms.
+  The model opens a second native decoder over the same mapped weights
+  (`ANTFLY_PARAKEET_HOST_DECODERS`, default 2), about 20 MB more.
+- The device log-mel front end computed framing and DFT as one strided
+  convolution of 513 taps: the per-kernel trace put its two convolutions
+  at 5.9 ms of the 9.2 ms front-end frame of a 30 s window. On Metal and
+  CUDA the padded recording is now cut into rows of one hop and the
+  spectrum is the sum of four products of row slices with hop-wide kernel
+  columns, and the filterbank one more product (`ANTFLY_LOG_MEL_BLOCK_DFT=0`
+  keeps the convolution). Against the host front end the block form
+  differs by 5.1e-5 at most, the convolution by 3.3e-5; the diarizer's
+  raw-audio plan test gives 0 of 2,400 thresholded disagreements with it.
+
+30 s requests sent together, ms for the last to finish (each request's
+own time in brackets), peak MB:
+
+| Requests | Before | After | PyTorch MPS, one batch |
+|----------|--------|-------|------------------------|
+| 4 | 588.2 (159, 303, 439, 579), 3,018 MB | 380.9 (195, 266, 332, 381), 3,027 MB | 387.4, 4,875 MB |
+| 8 | 1,185 (192 … 1,170), 3,071 MB | 706.6 (199, 273, 351, 420, 509, 583, 640, 694), 3,086 MB | 664.0, 6,476 MB |
+
+Every concurrent transcript is the single request's. Four are 1.7% ahead
+of the reference's batch, eight 6.4% behind it, at under half its memory.
+An intermediate tree with a depth of two and one decoder gave 425 and 780
+(PyTorch 395 and 662 that session). What sets eight now is the encoder:
+requests finish about 71 ms apart, its forward alone. The encoder's main
+command buffer is bound by the host encoding it, not by the device
+(`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`): the host encodes it for 55 ms,
+the device finishes 7 ms later, and its kernels sum to 37.6 ms of the
+61.5 ms it spans. Batching the forward across equal-length windows (one
+host encoding for several) or cutting the host cost per planned call
+(about 1,300 calls a forward, 40 µs each) is what would pass eight.
+
+Single requests, the standard rows (transcripts identical to before):
+
+| Recording | Before | After | PyTorch MPS |
+|-----------|--------|-------|-------------|
+| 4.8 s | 38.8 | 38.7 | 43.5 |
+| 29.4 s | 148.5 | 145.5 | 183.3 |
+| 164 s | 516.0 | 512.6 | 1,033 |
+
+Whisper was tried on the same lane (a measurement switch, removed): one
+of four concurrent 30 s requests was refused retryably in every round
+(SERVICE_UNAVAILABLE from the device provider's fail-fast path, and
+MODEL_RESOURCE_BUSY from run admission at a depth of four), for small
+and large-v3-turbo. It stays serial: four 30 s requests take 1,081 to
+1,094 ms for small and 1,530 to 1,539 for large-v3-turbo this session.
+
+**The diarizer at 10 s.** Attributed rather than fused. The inference
+above (a forward bound by its kernel sequence) does not hold:
+
+| Share of a 10 s request, this session | ms |
+|---------------------------------------|----|
+| whole request over HTTP | 9.5 |
+| step forward, 125 rows | 6.16 |
+| embed forward | 0.25 |
+| features and smoothing (`speaker_advance` minus the forwards) | 0.87 |
+| output resolution (model path, manifest, identity) | 0.79 |
+| durable speaker-plan checkpoint at close | 0.47 |
+| body parse, input, audio read | 0.25 |
+
+The step's device time per frame, from a served trace, is 5.8 to 6.1 ms;
+the CLI diarizes the same 10 s 40 times in a row at 7.0 ms a recording,
+features included. Per kernel (CLI, coalescing off) the F32 tile
+projections are 66% of it (residual epilogue 29%, plain 21%, GELU
+epilogue 15%), RoPE 6%, attention 6%, layer norms 5%; fusing the
+elementwise work left would move under a tenth. The 10.6 ms step of the
+earlier rounds is the device's slow state between short requests (a
+frame after an idle gap runs about 1.85 times slower; see the Nemotron
+steps under the idle clock-down notes), which PyTorch's in-process loop
+avoids by keeping the device busy. In this session's state, two rounds
+each, peak MB in brackets:
+
+| Recording | Before | After | PyTorch MPS |
+|-----------|--------|-------|-------------|
+| 10 s | 9.6 / 9.7 (603) | 9.6 / 9.6 (606) | 10.3 / 10.4 (960) |
+| 60 s | 61.8 / 61.9 (642) | 62.2 / 62.0 (642) | 66.0 / 66.1 (1,055) |
+| 180 s, 4 speakers | 180.3 / 182.6 (661) | 182.1 / 182.1 (662) | 195.2 / 196.3 (1,243) |
+
+Ours is 7% ahead at 10 s, 6% at 60 s and 7% at 180 s; the slow state was
+not reproduced this session, so the 14.9 ms row above was not measured
+again. The served path was not changed. Host time that could still go:
+the output resolution (0.8 ms, per request) and the durable checkpoint
+written at close (0.5 ms, its fsync on the request path).
+
+**Two-speaker error.** Our per-frame speaker probabilities are the
+reference's: on the 2-speaker mixes at 0, 10 and 30% overlap the largest
+difference is 0.0000, 0.017 and 0.008, with no frame on the other side
+of 0.5 (the 4- and 1-speaker mixes likewise). Thresholded at 0.5 as the
+reference does, ours gives the reference's error exactly (0.70, 0.26,
+2.74%). The difference is our offline post-processing (tuned on AMI and
+VoxConverse: 50/100 ms padding, runs under 400 ms dropped, gaps under
+750 ms merged). Replaying it on our probabilities, DER % / speakers
+reported:
+
+| Mix | Plain 0.5 (reference) | Shipped | No merge | Merge only |
+|-----|-----------------------|---------|----------|------------|
+| 1, 0% | 0.48 | 0.18 | 0.20 | 0.18 |
+| 2, 0% | 0.70 | 1.55 | 0.80 | 1.55 |
+| 2, 10% | 0.26 | 1.68 | 0.43 | 1.68 |
+| 2, 30% | 2.74 | 3.82 | 2.87 | 3.78 |
+| 4, 0% | 2.60 | 2.07 | 1.83 | 2.34 |
+| 4, 10% | 2.74 | 2.16 | 1.86 | 2.01 |
+| 4, 30% | 3.47 | 2.74 | 2.32 | 2.58 |
+| 8, 0% | 3.61 | 2.60 | 2.39 | 2.65 |
+| 8, 10% | 2.91 | 1.90 | 2.26 | 1.66 |
+| 8, 30% | 3.81 | 2.78 | 2.90 | 3.57 |
+| 9, 0% | 8.22 | 7.71 | 7.96 | 7.76 |
+| 9, 10% | 7.72 | 5.74 | 6.30 | 5.83 |
+| 9, 30% | 7.05 | 5.32 | 6.32 | 5.47 |
+
+The merge of gaps under 750 ms is the whole two-speaker difference
+(the padding alone adds 0.1 to 0.2 points): these mixes join one
+speaker's utterances with 0.3 to 0.7 s of silence that their truth marks
+as non-speech, and the merge reports it as speech. Without the merge we
+would be within 0.2 points of the reference at two speakers and better
+on the three 4-speaker mixes and the 8-speaker 0% one, and worse by 0.1 to 1.0 points
+on the other 8- and 9-speaker mixes. Left as tuned: the cause is the
+post-processing's trade-off, tuned on meeting recordings, and these
+read-speech mixes are the evaluation set, not a tuning set.
+
+**A ninth speaker.** On the 9-speaker mixes the voice without a slot is
+folded into an occupied slot at a low peak probability: 0.58 to 0.71 on
+average over its frames, where every separated speaker's averages 0.92 to
+1.00. After every slot has been used, runs with the highest visible
+probability in [0.25, 0.8), gaps of 100 ms bridged, are at longest 6.3
+to 11.7 s on the 9-speaker mixes and at most 0.86 s on the 8-speaker
+ones. The
+analyzer now marks such a run from its second second on, and also a slot
+past `max_speakers` active that long; the span carries the mark (bit 8
+of its stored word, so unmarked spans hash and store as before; the
+speaker algorithm version moves to v2, so cached analyses are
+recomputed). The API reports it as `speakers_dropped`: on chunk outputs
+(by the end of the window), read results, transcription responses and
+the diarize CLI. Served: true on all three 9-speaker mixes on the chunk
+route and on the read route with diarization, false on all three
+8-speaker mixes and every mix with fewer speakers. Spans, labels and
+error are unchanged.
+
+**Tests.** Debug, `-Dstrip=true`, on the M4 Max, on a tree matching
+94e2b570ae: `zig build test -Dstrip=true -- --test-filter arakeet
+--test-filter speaker --test-filter transcription --test-filter diariz
+--test-filter log-mel` with the Parakeet and diarizer model directories
+and the saved probabilities set: 947 of 951 selected tests passed and 4
+skipped; the failed steps are `finetune-tests` exiting 1 with no
+matching test and the quant kernel code generator's compile over its
+declared memory bound (2.75 GB over 2.55), neither touched here. New:
+"parakeet callers transcribing at once get the transcripts they get
+alone", "pipelined transcriptions run three at a time and a fourth waits
+its turn" (fails before: one at a time), the log-mel graph test over
+both forms, and four analyzer tests, among them "the folded ninth
+speaker of a recorded mix is heard and eight speakers are not" (no
+report existed before).
+
 ## Not done
 
 - **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
   the Nemotron 3 diarizer at depth on Metal):
-  - Concurrent Parakeet requests are served in turn: four 30 s
-    requests take 592 ms against a PyTorch batch of four in 394 ms.
-    Overlapping one request's host decode with the next one's device
-    encoder bounds four at about 350 ms; a batched encoder forward is
-    what passes the reference.
+  - Eight concurrent 30 s Parakeet requests take 707 ms against a
+    PyTorch batch of eight in 664 (four: 381 against 387, ahead). The
+    encoder forward paces them (one every 71 ms) and its main command
+    buffer is bound by host encoding (55 ms for 37.6 ms of kernels).
+    A forward batched across equal-length windows, or a lower host cost
+    per planned call, is what would pass eight.
   - Parakeet holds float32 weights and peaks 40 to 80% over
     whisper.cpp's float16 (2.6 to 4.0 GB against 1.4 to 2.9).
     `quantize --format f16` answers `UnsupportedQuantizationFormat`
     for this checkpoint, so a float16 export was not measured.
-  - The diarizer at 10 s is behind PyTorch outside the fast device
-    state (14.7 to 14.9 ms against 10.7 to 11.1; 9.7 against 10.3 in
-    it). Measured cause: the 120-row step forward takes 10.6 to 10.8 ms,
-    as long as the reference's whole call; HTTP adds 1.5 to 1.7 ms and
-    the host about 2.2 ms. Next: per-kernel attribution of that forward
-    and fusing the conformer block's small ops.
+  - The diarizer at 10 s is ahead of PyTorch in the fast device state
+    (9.6 against 10.3 to 10.4) and was behind in the slow one (14.9
+    against 10.7 to 11.1, not reproduced on 2026-12-25). The step
+    forward is 6.2 ms of device time hot; the slow state stretches it to
+    10.6. Not done: keeping the device in its fast state between short
+    requests, and the 0.8 ms output resolution and 0.5 ms close-time
+    checkpoint on the request path.
   - The chunk route decodes a compressed recording at about four times
     the read route's cost (an hour of FLAC diarized in 5.8 s against
     4.0 s for the reference on PCM; an hour of AAC 14.2 s). Keeping
@@ -6133,13 +6316,17 @@ neither touched here. Audio codecs: 538 of 538.
     the repeat. From the code a first request decodes twice (chunk
     emission and the speaker analysis fork); not instrumented.
   - AAC decodes at about 5 s per hour on one host thread.
-  - A ninth speaker is folded into the eight slots without a finding.
+  - A ninth speaker is still folded into an occupied slot (that is the
+    model); the response now says so (`speakers_dropped`). The detector's
+    thresholds come from six read-speech mixes, not from meetings.
   - The read route labels phrases, not words: a speaker change inside
     a phrase keeps one label (91.1% against 94.9% on `/ai/v1/dictate`
     and 97.4% for the reference's word labels at four speakers with
     10% overlap).
   - With two speakers the diarizer's error is 0.9 to 1.4 points over
-    the reference's; the cause was not traced.
+    the reference's on read-speech mixes. Traced: identical
+    probabilities; the shipped post-processing's 750 ms gap merge. Left
+    as tuned on meeting recordings.
   - `DictationSegment.words` in `specs/openapi/inference/api.yaml`
     still describes word spans as estimated; for Parakeet they are
     measured. The spec and generated clients were not regenerated.
@@ -6156,7 +6343,9 @@ neither touched here. Audio codecs: 538 of 538.
     477 to 501 words on that clip against the references' 611 to 627.
   - Concurrent transcriptions are served in turn on one lane, not as a
     batch: four 30 s requests take four times one (PyTorch's batch of
-    four takes 1.5 to 2 times one).
+    four takes 1.5 to 2 times one). Two at once on the Parakeet lane were
+    refused retryably by the device provider's fail-fast path and by run
+    admission; a batched decode step is what the reference does.
   - An hour of audio needs `--http-max-body-mb` raised and a compressed
     container (an encoded recording is capped at 100 MiB, 54 minutes of
     16 kHz WAV). AAC decodes on one host thread, 8 s for an hour. The
