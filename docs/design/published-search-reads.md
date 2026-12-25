@@ -392,13 +392,14 @@ Qualification must still include contention for storage and peer RPCs.
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Minimum-revision acquisition | Run 1698 passed 82 tests. Five owners had a valid earlier intersection. Only the three ending at the requested minimum reopened. Both explicit and default published warmups passed | Main component pass |
 | Independent resolution scheduling | Run 1695 verified that distinct transactions with colliding scheduler hashes can both progress, with exact duplicate suppression | Main component pass |
 | Canceled and late decision reads | Run 1696 passed 89 tests and 143 build steps. Cancellation removed the registered Raft waiter. A late receipt retained the original floor without deferring delivery | Main component pass |
 | Lost handoff response with healthy followers | Run 1697 dropped one successful receipt while background follower delivery was disabled. Raft returned 201, every frontend verified the new hour at the returned minimum and both decisions retired | Main cluster pass |
 | Pinned storage cancellation and cold sort admission | Run 1687 passed 192 tests | Main targeted pass |
 | Verified commit floor independent of worker acceptance | Run 1690 passed 102 build steps and 82 tests, including failed readback and recovered floor | Main targeted pass |
-| Raft proposal, per-write minimum and crash recovery | Run 1691 passed both fixtures, 21 live decisions retired, zero pending. The 20 rotations measured 154 ms proposal p99 and 147 ms minimum-read p99 | Small debug fixture |
-| QuePaxa disjoint voters | Run 1692 passed proposal and lost reply. One dispatch, independently verified floor, coordinator replacement and reads through all frontends | Main targeted pass |
+| Raft proposal, per-write minimum and crash recovery | Run 1700 verified pending handoff across frontend loss. Run 1691 passed both fixtures, 21 live decisions retired, zero pending. The 20 rotations measured 154 ms proposal p99 and 147 ms minimum-read p99 | Small debug fixture |
+| QuePaxa disjoint voters | Runs 1692 and 1699 passed proposal and lost reply. One dispatch, independently verified floor, coordinator replacement and reads through all frontends | Main targeted pass |
 | Concurrent correctness | Run 1693 passed 238 small and 511 medium reads without waits or failures | Main targeted pass |
 | Full #2164 workload | Run 1694 passed 27,801 reads over 1,200 replacements across 16 shards and 120,000 rows. Zero public failures or incorrect buckets. All 1,224 decisions retired. Up to 14 commits during one scan | Main debug correctness pass |
 | Idle optimized comparison | Competing compiler processes, high load and insufficient free space for three more fresh builds | Open |
@@ -414,6 +415,12 @@ a performance conclusion. Default activation and backport remain open.
 
 #### Local admission and measurement evidence on main
 
+- Include a requested logical minimum in the interval intersection.
+  Windows use an exclusive upper bound. Replace only the windows ending
+  at or below the required instant. When all windows end too early,
+  release the cohort before waiting. A joined statement that pinned
+  secondary readers under overlapping fences must reacquire both sides
+  together. The same rule applies when a compatible cut disappears.
 - Cold dynamic sort discovery can request a zero-work preflight to open a
   resident handle. Apply the same installed-timeline, local owner and
   completed-prefix requirements as statement admission. Keep remote

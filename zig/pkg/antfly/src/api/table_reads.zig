@@ -11747,7 +11747,7 @@ fn validateRequiredIdentityGenerations(
 // The control archive and the embedded coordinator share this plan.
 // Every participating owner supplies the full bounded domain once.
 // A reducer needing another data source cannot use this path.
-/// ReadIndex still admits each owner and determines its current target.
+/// Defer to completed owner prefixes only for installed native timelines.
 fn canDeferStatementBarrier(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !bool {
     return consistency == .read_index and ordinaryPublication(req, consistency) and
         source.local_read_source != null and source.local_read_source.?.remote_statement_fences_safe and
@@ -11756,7 +11756,7 @@ fn canDeferStatementBarrier(source: anytype, session: *const table_catalog.Routi
 }
 
 fn publishedWarmup(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) bool {
-    return max_work == 0 and req.prefer_published_statement and consistency == .read_index and ordinaryPublication(req, consistency);
+    return max_work == 0 and consistency == .read_index and ordinaryPublication(req, consistency);
 }
 
 fn preflightAdmission(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !raft_mod.ReadConsistency {
@@ -11777,6 +11777,9 @@ test "retained read client search cohort cold sort only defers ordinary publishe
     const expect = std.testing.expect;
     const probe = db_mod.types.SearchRequest{ .prefer_published_statement = true };
     try expect(publishedWarmup(probe, .read_index, 0));
+    try expect(publishedWarmup(.{ .read_mode = .published }, .read_index, 0));
+    try expect(!publishedWarmup(.{ .read_mode = .published, .minimum_revision = 3 }, .read_index, 0));
+    try expect(!publishedWarmup(.{ .read_mode = .published }, .read_index, 1));
     try expect(!publishedWarmup(.{}, .read_index, 0));
     try expect(!publishedWarmup(probe, .read_index, 1));
     try expect(!publishedWarmup(probe, .leader_lease, 0));

@@ -1137,7 +1137,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
     }
     // Validate every supplied component even during installation. A bad
     // lineage or close proof takes precedence over transient unavailability.
-    const selected = visibility_clock.select(components[0..present], visibility_clock.Time.tick(0), cursors[0..present]) catch return error.CatalogGenerationChanged;
+    const selected = visibility_clock.select(components[0..present], @fromBackingInt(opts.floor_time orelse 0), cursors[0..present]) catch return error.CatalogGenerationChanged;
     if (present != readers.len) {
         // A legacy route may overlap the initial installation. Never serve
         // a subset or fall back to a physical witness. Once the catalog
@@ -1328,7 +1328,9 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             if (readers[i].proof.read_revision < floor) return error.StatementFloorPending;
         }
         try opts.check();
-        if (selected == null and opts.required_lineage != null and opts.replay_budget != null)
+        // A companion was pinned under the original overlapping fences.
+        // Replacing only one relation would break that statement boundary.
+        if (selected == null and opts.required_lineage != null and opts.companion == null and opts.replay_budget != null)
             selected = try alignWindows(Pin, alloc, participants, readers, opts);
         try opts.check();
         if (opts.floor_time) |floor| {
@@ -1467,6 +1469,14 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     for (0..128) |_| {
         try opts.check();
         budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
+        // Keep windows covering the minimum. If none reaches it, let
+        // the outer admission loop release all pins before sleeping.
+        if (opts.floor_time) |minimum| {
+            for (readers) |entry| {
+                const window = entry.proof.visibility_window.?;
+                if (std.mem.readInt(u128, &window.upper, .big) > minimum) break;
+            } else return error.StatementFloorPending;
+        }
         var wait = delay;
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
@@ -1475,13 +1485,13 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         // commonInstant validated every window before this pass. Empty
         // windows are encoded as zeroes and always require a new proof.
-        var lower: u128 = 0;
+        var lower: u128 = opts.floor_time orelse 0;
         for (readers) |entry| {
             const proof = entry.proof;
             if (proof.target_revision - proof.read_revision <= Frontier.max_lag)
                 lower = @max(lower, std.mem.readInt(u128, &proof.visibility_window.?.since, .big));
         }
-        const parallel = if (opts.companion == null) opts.parallel else null;
+        const parallel = opts.parallel;
         var indexes: [4]usize = undefined;
         var count: usize = 0;
         for (participants, readers, 0..) |part, *entry, index| {
@@ -2032,7 +2042,7 @@ test "retained read client search cohort aligns sparse logical windows in bounde
     const a = std.testing.allocator;
     const pool = try ParallelCapture.create(a, std.testing.io, 2);
     defer pool.destroy();
-    for (0..3) |trial| {
+    for (0..4) |trial| {
         const groups = [_]u64{ 1, 2, 3, 4, 5 };
         var states: [groups.len]Fixture = undefined;
         var owners: [groups.len]Fixture.Owner = undefined;
@@ -2041,7 +2051,7 @@ test "retained read client search cohort aligns sparse logical windows in bounde
             const hot = i == 1 or i == 3;
             const domain: [16]u8 = @splat(@intCast(id));
             const first = visibility_clock.Window.init(@splat(1), domain, if (hot)
-                .{ .since = T.tick(8), .upper = T.tick(10) }
+                .{ .since = T.tick(if (trial == 3) 3 else 8), .upper = T.tick(10) }
             else
                 .{ .since = T.tick(3), .upper = T.tick(8) }, 5, 6);
             state.* = .{
@@ -2060,12 +2070,15 @@ test "retained read client search cohort aligns sparse logical windows in bounde
         var opts = Fixture.options;
         opts.required_lineage = @splat(1);
         opts.replay_budget = .init(null);
+        // All windows overlap at 7 in trial 3. Only the three with an
+        // exclusive upper of 8 need to reopen for a minimum of 8.
+        if (trial == 3) opts.floor_time = @backingInt(T.tick(8));
         opts.parallel = pool;
         var turn: CaptureQueue.Turn = .{ .phase_start = time.monotonicNs() };
         opts.capture_turn = &turn;
         const result = acquireRouted(Fixture.Pin, a, &parts, &groups, opts);
         turn.stopPhase();
-        if (trial == 0) {
+        if (trial == 0 or trial == 3) {
             var cohort = try result;
             defer cohort.deinit();
             try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));

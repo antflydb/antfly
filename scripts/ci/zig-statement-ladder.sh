@@ -101,6 +101,7 @@ for required in \
     "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline bounds resolution scans to one transaction" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
+    "data raft read safety barrier releases canceled decision readback" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \
     "restarts every completion phase from durable state" \
