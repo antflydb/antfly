@@ -28,6 +28,14 @@ def write(path, data):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def valid_restore(prepared):
+    return dict(
+        file_protection=valid_scan(),
+        file_key_required=True,
+        lite_probe_sha256=prepared.lite_probe_sha256,
+    )
+
+
 def valid_scan():
     return dict(
         file_id="ab" * 16,
@@ -87,7 +95,13 @@ def files(tmp_path):
 @pytest.mark.parametrize("scan", [None, {}, dict(valid_scan(), documents=0)])
 def test_missing_scan_never_publishes(files, scan, capsys, monkeypatch):
     *_, run = files
-    monkeypatch.setattr(local, "recover_copy", lambda *args: scan)
+    monkeypatch.setattr(
+        local,
+        "recover_copy",
+        lambda options, prepared, observed: dict(
+            valid_restore(prepared), file_protection=scan
+        ),
+    )
     assert run() == 2
     result = capsys.readouterr()
     assert not result.out and "unverified" in result.err
@@ -115,9 +129,9 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         )
     elif fault == "replaced":
 
-        def change(*args):
+        def change(options, prepared, observed):
             inventory.write_text("{}")
-            return valid_scan()
+            return valid_restore(prepared)
 
         monkeypatch.setattr(local, "recover_copy", change)
     elif fault == "native":
@@ -208,7 +222,7 @@ def test_native_recovery_requires_pinned_cold_observations(
 
     def recover_portable(options, prepared, observed):
         recovered.append(prepared.source.name)
-        return valid_scan()
+        return valid_restore(prepared)
 
     monkeypatch.setattr(local, "recover_copy", recover_portable)
     scope["inventory_sha256"] = pin
@@ -702,7 +716,11 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
 
     monkeypatch.setattr(local, "remaining_seconds", check_time)
     monkeypatch.setattr(local, "recovery_cli", lambda *_: None)
-    monkeypatch.setattr(local, "check_lite_document", lambda *_: None)
+    monkeypatch.setattr(
+        local,
+        "check_lite_document",
+        lambda *_: local.lite_probe_digest(args.document_key, args.document_sha256),
+    )
     monkeypatch.setattr(local, "inspect_destination", inspect)
     args.file_keyring, observed = local.archive_authority(mount)
     if fault == "stable":
@@ -715,7 +733,16 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
 
 @pytest.mark.parametrize("fmt", ["afe", "aflite"])
 @pytest.mark.parametrize(
-    "fault", ["missing", "source", "file_keyring", "antfly", "stable"]
+    "fault",
+    [
+        "missing",
+        "source",
+        "file_keyring",
+        "antfly",
+        "wrong_probe",
+        "missing_probe",
+        "stable",
+    ],
 )
 def test_all_scopes_pinned_before_first_restore(
     files, tmp_path, monkeypatch, fmt, fault
@@ -744,6 +771,19 @@ def test_all_scopes_pinned_before_first_restore(
         ring.unlink()
     calls = []
 
+    def evidence(args):
+        proof = {"file_protection": valid_scan(), "file_key_required": True}
+        if len(calls) == 1 or fault != "missing_probe":
+            key = (
+                "other"
+                if len(calls) == 2 and fault == "wrong_probe"
+                else args.document_key
+            )
+            proof["lite_probe_sha256"] = local.lite_probe_digest(
+                key, args.document_sha256
+            )
+        return {"lite_restore": proof}
+
     def restore(self, archive, confirm_provider, *, work):
         calls.append(archive.name)
         if len(calls) == 1 and fault in ("source", "file_keyring", "antfly"):
@@ -752,11 +792,11 @@ def test_all_scopes_pinned_before_first_restore(
             replacement.write_bytes(target.read_bytes())
             replacement.replace(target)
         confirm_provider()
-        return {"lite_restore": {"file_protection": valid_scan()}}
+        return evidence(self.args)
 
     def snapshot(args, path, work, authority):
         calls.append(path.name)
-        return valid_scan()
+        return evidence(args)
 
     monkeypatch.setattr(local.ArchiveRecovery, "restore", restore)
     monkeypatch.setattr(local, "restore_snapshot", snapshot)
@@ -770,6 +810,10 @@ def test_all_scopes_pinned_before_first_restore(
     if fault == "stable":
         result = local.verify(options)
         assert [r["scope_id"] for r in result["copies"]] == ["a", "b"]
+        assert calls == ["copy.afe", "later"]
+    elif fault in ("wrong_probe", "missing_probe"):
+        with pytest.raises(local.VerificationError, match="probe differs from plan"):
+            local.verify(options)
         assert calls == ["copy.afe", "later"]
     elif fault == "missing":
         with pytest.raises(FileNotFoundError):

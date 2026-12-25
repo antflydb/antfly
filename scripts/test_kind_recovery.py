@@ -22,6 +22,7 @@ from blake3 import blake3
 
 from test_kind_receipts import add_receipts
 
+from recovery.archives import lite_probe_digest
 from recovery.key_dependency import EnvelopeDependency
 from recovery.kind import replay, qualify_report, rotation_evidence, rotation_scripts
 
@@ -99,7 +100,7 @@ def lite_report():
         lite_restore=dict(
             file_key_required=True,
             file_protection=file.copy(),
-            document_sha256="e" * 64,
+            lite_probe_sha256=lite_probe_digest("record", "e" * 64),
         ),
     )
 
@@ -121,7 +122,8 @@ def lite_report():
         ("original_archive", "wrapping_key_id", "replacement"),
         ("lite_restore", "file_key_required", 1),
         ("lite_restore", "file_protection", {}),
-        ("lite_restore", "document_sha256", "2" * 64),
+        ("lite_restore", "lite_probe_sha256", "2" * 64),
+        ("lite_restore", "lite_probe_sha256", lite_probe_digest("other", "e" * 64)),
         ("archive", "size_bytes", True),
         ("original_archive", "size_bytes", 2**64),
         ("archive", "wrapping_key_id", "original"),

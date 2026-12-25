@@ -544,6 +544,7 @@ def test_no_evidence_if_recovery_changes_after_download(
     def restore(_cli, _archive, _keys, destination, *args):
         destination.write_bytes(b"closed-Lite")
         args[-1].append(drills.recovery_generation(destination))
+        return "c" * 64
 
     def inspect(_cli, destination, _keys):
         if fault == "bucket":
@@ -634,7 +635,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
     row = {"body": "café", "id": secrets.token_hex(16)}
     batch = tmp_path / "write.json"
     documents = {f"doc-{i}": {"sequence": i} for i in range(256)}
-    documents["canary"] = row
+    documents["canary"] = documents["alternate"] = row
     batch.write_text(json.dumps({"inserts": documents}))
     for command in (
         ("init", source),
@@ -703,7 +704,11 @@ def test_recover_pinned_generation_with_packaged_antfly(
     assert report["generation"] == GENERATION
     assert report["kms_key_name"] == KEY_VERSION
     lite = report["lite_restore"]
-    assert lite["document_sha256"] == digest
+    approved_probe = drills.document_digest(
+        {"document_key": "canary", "document_sha256": digest}
+    )
+    assert lite["lite_probe_sha256"] == approved_probe
+    assert digest not in str(report)
     assert lite["file_key_required"] is True
     protection = lite["file_protection"]
     assert protection["documents"] == len(documents)
@@ -769,7 +774,7 @@ def test_recover_pinned_generation_with_packaged_antfly(
                                     provider.payload
                                 ).hexdigest(),
                                 "archive_size": len(provider.payload),
-                                "document_sha256": digest,
+                                "lite_probe_sha256": approved_probe,
                                 "report": receipt.name,
                                 "report_sha256": hashlib.sha256(
                                     receipt.read_bytes()
@@ -795,6 +800,25 @@ def test_recover_pinned_generation_with_packaged_antfly(
             "state": "live",
         }
     ]
+
+    # A valid read of identical data under another key does not prove
+    # recovery of the approved document, even with a new receipt pin.
+    other = {**overrides, "document-key": "alternate"}
+    assert (
+        gcs.main(arguments(tmp_path, provider.payload, archive_key, file_key, **other))
+        == 0
+    )
+    alternate = capsys.readouterr().out
+    assert json.loads(alternate)["lite_restore"]["lite_probe_sha256"] != approved_probe
+    receipt.write_text(alternate)
+    changed = json.loads(plan.read_bytes())
+    changed["scopes"][0]["archive_recoveries"][0]["report_sha256"] = hashlib.sha256(
+        receipt.read_bytes()
+    ).hexdigest()
+    plan.write_text(json.dumps(changed))
+    denied = fleet.reconcile(plan, lambda: datetime.now(UTC), dependency_manifest=True)
+    assert denied["status"] == fleet.UNVERIFIED
+    assert "dependency_manifest" not in denied
 
     # Model damage occurring after the canary process returned but before
     # the inventory opened the encrypted destination.

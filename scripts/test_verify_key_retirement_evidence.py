@@ -7238,7 +7238,7 @@ def pin_gcs_recovery(
     receipt = tmp_path / "gcs-recovery.json"
     if managed is None:
         payload = dict(lite_restore=lite_restore)
-        checks = dict(document_sha256=lite_restore["document_sha256"])
+        checks = dict(lite_probe_sha256=lite_restore["lite_probe_sha256"])
     else:
         payload = dict(managed_restore=managed)
         checks = dict(
@@ -7319,7 +7319,7 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         ),
         lite_restore=dict(
             file_key_required=True,
-            document_sha256="cf" * 32,
+            lite_probe_sha256="cf" * 32,
             file_protection=dict(
                 documents=10,
                 file_id="cd" * 16,
@@ -7374,7 +7374,7 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
     assert repin() == evidence.UNVERIFIED
     if managed:
         pin = entry["archive_recoveries"][0]
-        del pin["document_sha256"]
+        del pin["lite_probe_sha256"]
         pin.update(
             managed_checks_sha256="ab" * 32,
             probe_count=2,
@@ -9714,7 +9714,7 @@ def pinned_s3_versions(inventories, tmp_path):
         pin = dict(
             object_key=copy["object_key"],
             version_id=copy["version_id"],
-            document_sha256=f"{i:064x}",
+            lite_probe_sha256=f"{i:064x}",
             report=f"drill-{i}.json",
         )
         entry["archive_recoveries"].append(pin)
@@ -9743,7 +9743,7 @@ def pinned_s3_versions(inventories, tmp_path):
                 principal + "restore",
                 lite_restore=dict(
                     file_key_required=True,
-                    document_sha256=pin["document_sha256"],
+                    lite_probe_sha256=pin["lite_probe_sha256"],
                     file_protection=lite,
                 ),
             )

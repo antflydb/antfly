@@ -2013,7 +2013,7 @@ successful JSON report intact and pin its digest in the corresponding
     {
       "object_key": "vault/lite.afe",
       "version_id": "version-one",
-      "document_sha256": "<expected canonical document digest>",
+      "lite_probe_sha256": "<SHA-256 of the approved Lite probe>",
       "report": "lite-restore.json",
       "report_sha256": "<SHA-256 of lite-restore.json>"
     },
@@ -2029,8 +2029,15 @@ successful JSON report intact and pin its digest in the corresponding
 }
 ```
 
-Use the independently approved canary digest or checks file and probe
-count. The S3 inventory supplies the size, ciphertext digest, KMS key and
+For Lite, compute `lite_probe_sha256` from the approved document key and
+value digest with `recovery.archives.lite_probe_digest`, as in the local
+drill above. The CLI still takes `--document-key` and `--document-sha256`.
+The worker returns `lite_restore.lite_probe_sha256` only after reading
+that exact row and verifying its contents. Regenerate old reports that
+recorded only the value digest. For managed archives, pin the checks
+file and probe count independently.
+
+The S3 inventory supplies the size, ciphertext digest, KMS key and
 table names. The audit and restore reports must include matching version 1
 key descriptors. Regenerate older reports that omit these fields or the
 restore timestamps. The verifier checks the recovery role, bucket owner,

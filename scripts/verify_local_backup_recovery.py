@@ -32,7 +32,7 @@ from recovery.authority import read_pinned
 from recovery.archives import (
     lite_probe_digest,
     managed_table_inventory,
-    valid_lite_recovery,
+    valid_lite_restore,
     validate_managed_restore,
 )
 from recovery.drills import (
@@ -41,6 +41,7 @@ from recovery.drills import (
     archive_authority,
     check_lite_document,
     inspect_destination,
+    lite_restore_evidence,
     pin_recovery_cli,
     private_download,
     recovery_cli,
@@ -100,7 +101,7 @@ def restore_snapshot(args, source, work, authority):
         raise VerificationError("snapshot keyring changed during acquisition")
     observed = (*authority, generation)
     cli = recovery_cli(args, work, observed)
-    check_lite_document(
+    canary = check_lite_document(
         cli,
         target,
         keyring,
@@ -111,7 +112,7 @@ def restore_snapshot(args, source, work, authority):
     proof = inspect_destination(cli, target, keyring)
     if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):
         raise VerificationError("snapshot changed during recovery")
-    return proof
+    return {"lite_restore": lite_restore_evidence(proof, canary)}
 
 
 def prepare_copy(options, copy, source, probe):
@@ -182,7 +183,7 @@ def recover_copy(options, prepared, observed):
         work_pin = scratch_identity(work, private=True)
         recovery = prepared.archive
         if recovery is None:
-            scan = restore_snapshot(args, source, work, (*prepared.pins, work_pin))
+            evidence = restore_snapshot(args, source, work, (*prepared.pins, work_pin))
         else:
 
             def confirm_source():
@@ -192,11 +193,6 @@ def recover_copy(options, prepared, observed):
             recovery.observed.append(work_pin)
             prior_count = len(recovery.observed)
             evidence = recovery.restore(source, confirm_source, work=work)
-            scan = (
-                evidence["lite_restore"]["file_protection"]
-                if recovery.checks is None
-                else evidence["managed_restore"]
-            )
             # The disposable destination was checked before cleanup. Preserve
             # the external input generations until the last copy completes.
             observed.extend(
@@ -207,7 +203,9 @@ def recover_copy(options, prepared, observed):
         if not current_generations([work_pin]):
             raise VerificationError("private recovery scratch directory changed")
     remaining_seconds(args.deadline)
-    return scan
+    if prepared.lite_probe_sha256 is None:
+        return evidence["managed_restore"]
+    return evidence["lite_restore"]
 
 
 def verify_primary_observation(
@@ -319,10 +317,12 @@ def verify(options):
             validate_managed_restore(scan, copy)
             row["managed_restore"] = scan
         else:
-            if not valid_lite_recovery(scan):
-                raise VerificationError("missing or invalid Lite recovery scan")
-            row["lite_probe_sha256"] = prepared.lite_probe_sha256
-            row["lite_scan"] = scan
+            if not valid_lite_restore(scan, prepared.lite_probe_sha256):
+                raise VerificationError(
+                    "invalid Lite recovery scan or probe differs from plan"
+                )
+            row["lite_probe_sha256"] = scan["lite_probe_sha256"]
+            row["lite_scan"] = scan["file_protection"]
         row["recovered_at"] = audit_timestamp()
     if not rows or not current_generations(observed):
         raise VerificationError("empty recovery or inputs changed during verification")

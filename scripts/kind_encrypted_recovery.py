@@ -319,7 +319,7 @@ def drill(kubeconfig, cluster, image):
         )
         denied("reader", "no_destination_key", "lite", "status", target)
         digest = document_digest({"value": marker})
-        verify_lite_document(
+        probe = verify_lite_document(
             run("reader", *dest, "lookup", target, "--key", "record", "--readonly"),
             "record",
             digest,
@@ -344,7 +344,8 @@ def drill(kubeconfig, cluster, image):
             "destination replaced",
         )
         return dict(
-            **lite_restore_evidence(lite_archive_evidence(after), protection, digest),
+            archive=lite_archive_evidence(after),
+            lite_restore=lite_restore_evidence(protection, probe),
             file_protection=protection,
             audit="kind-lite-recovery",
             original_archive=lite_archive_evidence(before),

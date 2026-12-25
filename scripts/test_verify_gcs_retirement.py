@@ -378,7 +378,7 @@ def archive_plan(provider, tmp_path, capsys):
             "generation": generation,
             "archive_sha256": f"{index + 1:02x}" * 32,
             "archive_size": 1024,
-            "document_sha256": "ef" * 32,
+            "lite_probe_sha256": "ef" * 32,
             "report": f"restore-{generation}.json",
         }
         pins.append(pin)
@@ -416,7 +416,7 @@ def archive_plan(provider, tmp_path, capsys):
                         "envelope_cipher": "aes256-gcm",
                         "documents": 257,
                     },
-                    "document_sha256": pin["document_sha256"],
+                    "lite_probe_sha256": pin["lite_probe_sha256"],
                 },
             }
         )
@@ -542,7 +542,9 @@ def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
         lambda r: r["lite_restore"]["file_protection"].pop("envelope_cipher"),
         lambda r: r["lite_restore"]["file_protection"].update(wrapping_key_id=" "),
         lambda r: r["lite_restore"].update(file_key_required=1),
-        lambda r: r["lite_restore"].update(document_sha256="ab" * 32),
+        lambda r: r["lite_restore"].update(lite_probe_sha256="ab" * 32),
+        lambda r: r["lite_restore"].pop("lite_probe_sha256"),
+        lambda r: r["lite_restore"].update(document_sha256="ef" * 32),
     ],
 )
 def test_gcs_restore_mismatch_preserves_other_dependencies(archive_plan, change):
@@ -712,7 +714,12 @@ def test_archive_key_only_inventory_is_not_provider_clearance(
         lambda p: p["scopes"][0]["archive_recoveries"][0].update(archive_size=True),
         lambda p: p["scopes"][0]["archive_recoveries"][0].update(archive_sha256="00"),
         lambda p: p["scopes"][0]["archive_recoveries"][0].update(report_sha256="00"),
-        lambda p: p["scopes"][0]["archive_recoveries"][0].update(document_sha256="00"),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(
+            lite_probe_sha256="00"
+        ),
+        lambda p: p["scopes"][0]["archive_recoveries"][0].update(
+            lite_probe_sha256="0" * 64
+        ),
         lambda p: p["scopes"][0]["archive_recoveries"][0].update(generation=1),
         lambda p: p.update(fleet_retiring_keys=[OLD]),
     ],

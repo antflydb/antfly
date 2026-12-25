@@ -131,6 +131,7 @@ from recovery.key_dependency import (
     native_archive_descriptors,
     require_descriptors,
     restore_spool_descriptors,
+    valid_source_pin,
     valid_transfer_scope,
 )
 from recovery.key_dependency import (
@@ -314,7 +315,9 @@ def read_archive_pins(entry, base):
                 minimum = len(managed_table_inventory(pin)[0])
             validate_managed_probe(pin, minimum=minimum)
         else:
-            digests.add("document_sha256")
+            digests.add("lite_probe_sha256")
+            if not valid_source_pin(pin.get("lite_probe_sha256")):
+                raise ValueError("invalid archive recovery pin")
         if (
             pin.keys() != fields | digests
             or not isinstance(pin["report"], str)

@@ -27,8 +27,10 @@ from pathlib import Path
 
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
+    lite_probe_digest,
     valid_archive_size,
     valid_lite_recovery,
+    valid_lite_restore,
 )
 from recovery.authority import PinnedInventory
 from recovery.envelope_rotation import rewrap_command, verification_command
@@ -372,12 +374,12 @@ def _verify_lite(report):
         or original["payload_format"] != archive["payload_format"]
         or binary_digest(archive["sha256"]) != report["archive_sha256"]
         or not valid_lite_recovery(file)
+        or not valid_lite_restore(
+            restore, lite_probe_digest("record", report["document_sha256"])
+        )
         or file["documents"] != 1
         or file["wrapping_key_id"] != "destination"
-        or restore["file_key_required"] is not True
-        or not valid_lite_recovery(restore["file_protection"])
         or restore["file_protection"] != file
-        or binary_digest(restore["document_sha256"]) != report["document_sha256"]
     ):
         raise ValueError("inconsistent kind Lite recovery")
 

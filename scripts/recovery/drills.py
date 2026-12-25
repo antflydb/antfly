@@ -48,6 +48,7 @@ from recovery.evidence import (
 )
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
+    lite_probe_digest,
     managed_table_inventory,
     managed_dependencies,
     valid_archive_size,
@@ -58,6 +59,7 @@ from recovery.key_dependency import (
     archive_ciphers,
     EnvelopeDependency,
     descriptor_fields,
+    valid_source_pin,
 )
 
 
@@ -170,7 +172,7 @@ def restore_lite_document(
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
         raise VerificationError("expected a private restored Lite file")
     observed.append((destination, file_generation(info)))
-    check_lite_document(
+    return check_lite_document(
         antfly, destination, file_keyring, document_key, document_sha256, observed
     )
 
@@ -216,8 +218,9 @@ def check_lite_document(
     )
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
-    verify_lite_document(found.stdout, document_key, document_sha256)
+    probe = verify_lite_document(found.stdout, document_key, document_sha256)
     confirm()
+    return probe
 
 
 def verify_lite_document(raw, document_key, document_sha256):
@@ -225,8 +228,10 @@ def verify_lite_document(raw, document_key, document_sha256):
     row = json.loads(raw, object_pairs_hook=unique_fields)
     if row.get("found") is not True or row.get("_id") != document_key:
         raise VerificationError("recovery document was not found")
-    if document_digest(row["_source"]) != document_sha256:
+    actual = document_digest(row["_source"])
+    if actual != document_sha256:
         raise VerificationError("restored document differs from the expected digest")
+    return lite_probe_digest(row["_id"], actual)
 
 
 def authenticate_download(args, antfly, archive, archive_keyring, observed):
@@ -246,7 +251,7 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
     protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
     archive_report = lite_archive_evidence(protection)
     destination = work / "recovered.aflite"
-    restore_lite_document(
+    probe = restore_lite_document(
         antfly,
         archive,
         archive_keyring,
@@ -257,22 +262,22 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
         args.archive_sha256,
         observed,
     )
-    return lite_restore_evidence(
-        archive_report,
-        inspect_destination(antfly, destination, file_keyring),
-        args.document_sha256,
-    )
-
-
-def lite_restore_evidence(archive_report, file_protection, document_sha256):
-    """Publish only after the unkeyed open failed and the cold document matched."""
     return {
         "archive": archive_report,
-        "lite_restore": {
-            "file_key_required": True,
-            "file_protection": file_protection,
-            "document_sha256": document_sha256,
-        },
+        "lite_restore": lite_restore_evidence(
+            inspect_destination(antfly, destination, file_keyring), probe
+        ),
+    }
+
+
+def lite_restore_evidence(file_protection, probe):
+    """Publish only after the unkeyed open failed and the cold document matched."""
+    if not valid_source_pin(probe):
+        raise VerificationError("missing verified Lite probe")
+    return {
+        "file_key_required": True,
+        "file_protection": file_protection,
+        "lite_probe_sha256": probe,
     }
 
 

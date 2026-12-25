@@ -67,6 +67,19 @@ def valid_lite_recovery(proof):
     )
 
 
+def valid_lite_restore(restore, expected_probe):
+    """Require the same read, key denial and full scan across recovery providers."""
+    return (
+        isinstance(restore, dict)
+        and restore.keys()
+        == {"file_protection", "file_key_required", "lite_probe_sha256"}
+        and restore["file_key_required"] is True
+        and valid_source_pin(expected_probe)
+        and restore["lite_probe_sha256"] == expected_probe
+        and valid_lite_recovery(restore["file_protection"])
+    )
+
+
 def managed_table_inventory(copy):
     tables = copy.get("tables")
     ordinary_tables = copy.get("ordinary_tables", [])
@@ -257,10 +270,7 @@ def match_archive_payload(pin, report, copy):
     if (
         "managed_restore" in report
         or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
-        or not isinstance(lite, dict)
-        or not valid_lite_recovery(lite.get("file_protection"))
-        or lite["file_key_required"] is not True
-        or lite["document_sha256"] != pin["document_sha256"]
+        or not valid_lite_restore(lite, pin.get("lite_probe_sha256"))
     ):
         raise ValueError(
             "archive recovery differs from inventory, audit or pinned data"
@@ -331,6 +341,8 @@ def validate_managed_probe(pin, *, minimum=1):
 
 def lite_probe_digest(document_key, document_sha256):
     """Commit to the canary key and expected value without publishing either."""
+    if not isinstance(document_key, str) or not document_key.strip():
+        raise ValueError("invalid Lite document key")
     if not valid_source_pin(document_sha256):
         raise ValueError("invalid Lite document digest")
     return canonical_json_sha256(

@@ -1775,7 +1775,12 @@ class AwsEncryptionTest(unittest.TestCase):
             backup = root / "retained.afe"
             replacement = root / "replacement.afe"
             write = root / "write.json"
-            write.write_text(json.dumps({"inserts": {"canary": document}}))
+            from recovery.archives import lite_probe_digest
+
+            approved_probe = lite_probe_digest("canary", document_hash)
+            write.write_text(
+                json.dumps({"inserts": {"canary": document, "alternate": document}})
+            )
             for command in (
                 ("init", source),
                 ("batch", source, "--file", write),
@@ -1820,6 +1825,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 *,
                 archive_hash=digest,
                 row_hash=document_hash,
+                row_key="canary",
                 version="v2",
                 after_verify=None,
                 change_recovery_session=False,
@@ -1858,7 +1864,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     "--archive-size",
                     str(len(retained)),
                     "--document-key",
-                    "canary",
+                    row_key,
                     "--document-sha256",
                     row_hash,
                 ]
@@ -1980,7 +1986,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 pin = dict(
                     report=receipt,
                     report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
-                    document_sha256=document_hash,
+                    lite_probe_sha256=approved_probe,
                     object_key="retained.afe",
                     version_id="v2",
                 )
@@ -2018,6 +2024,21 @@ class AwsEncryptionTest(unittest.TestCase):
                     fleet.timestamp(report["completed_at"]),
                 )
                 self.assertEqual(result, {"archive_recovery_count": 1})
+                status, alternate = run(retained, row_key="alternate")
+                self.assertEqual(status, 0, alternate)
+                receipt.write_text(alternate)
+                pin["report_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+                result = {}
+                fleet.match_s3_archives(
+                    dict(archive_recoveries=[pin]),
+                    audit,
+                    fleet.FleetEvidence(set()),
+                    [],
+                    result,
+                    fleet.timestamp(json.loads(alternate)["completed_at"]),
+                )
+                self.assertEqual(result["status"], fleet.UNVERIFIED)
+                self.assertEqual(result["archive_recovery_count"], 0)
             archive = report["archive"]
             if (
                 "key_dependency" in archive
@@ -2048,7 +2069,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 self.assertEqual(
                     proof["key_dependency"]["key_reference"], "destination"
                 )
-            self.assertEqual(proof["documents"], 1)
+            self.assertEqual(proof["documents"], 2)
             self.assertEqual(proof["wrapping_key_id"], "destination")
             self.assertRegex(proof["sha256"], "^[a-f0-9]{64}$")
             self.assertEqual(
@@ -2063,7 +2084,7 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual(
                 report["lite_restore"],
                 {
-                    "document_sha256": document_hash,
+                    "lite_probe_sha256": approved_probe,
                     "file_key_required": True,
                 },
             )

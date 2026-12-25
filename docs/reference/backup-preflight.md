@@ -2055,7 +2055,7 @@ relative to the plan. The example assumes one retained generation.
       "generation": "1746201600000000",
       "archive_size": 1048576,
       "archive_sha256": "<SHA-256 of the encrypted archive>",
-      "document_sha256": "<SHA-256 of the expected canonical document>",
+      "lite_probe_sha256": "<SHA-256 of the approved Lite probe>",
       "report": "gcs-restore.json",
       "report_sha256": "<SHA-256 of the exact report bytes>"
     }
@@ -2063,7 +2063,14 @@ relative to the plan. The example assumes one retained generation.
 }
 ```
 
-For a managed generation, replace `document_sha256` in the corresponding
+For Lite, compute `lite_probe_sha256` independently using
+`recovery.archives.lite_probe_digest(document_key, document_sha256)`.
+Use the same two inputs as the CLI. The pin covers both the expected
+record key and the digest of its canonical JSON value. The verifier
+requires this pin to match `lite_restore.lite_probe_sha256`. Regenerate
+older receipts that contain only the document digest.
+
+For a managed generation, replace `lite_probe_sha256` in the corresponding
 `archive_recoveries` entry with the following four fields. Pin the digest
 of the exact trusted checks file bytes. Set `probe_count` to the length
 of its `probes` array. Use an empty array for `ordinary_tables` when
@@ -2085,7 +2092,7 @@ A temporary directory key does not become a retained archive dependency.
 
 For Lite recoveries, the verifier matches the bucket creation time, bucket and object
 metagenerations, project, name, generation, Cloud KMS resource, size,
-ciphertext digest and restored document digest. The report must show
+ciphertext digest and verified Lite probe digest. The report must show
 that the recovery file required its own key. It checks the authenticated
 archive wrapping key against every fleet target and compares stream IDs,
 ciphers and wrapping keys across byte-identical archives. Inspect
