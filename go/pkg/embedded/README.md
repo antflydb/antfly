@@ -249,6 +249,18 @@ hex digits from the trusted `antfly backup verify` receipt. The digest covers
 the full encrypted archive and changes after rewrap or rekey. This binding
 requires a native library exporting `antfly_db_import_encrypted_file_pinned`.
 
+For a recovery drill, give the destination its own `OpenOptions.FileKeyring`.
+Close the restored file and reopen it read-only in a fresh process with only
+the destination keyring available. Check a known record with `LookupJSON`
+and require `CheckJSON` to report `valid: true`. Keep the archive key for as
+long as you retain that backup, even after this check succeeds.
+
+From the repository root, run
+`python3 scripts/recovery/embedded_go.py zig/zig-out` against an installed
+native build. The script installs a local candidate through an isolated Go
+module proxy, runs the recovery and access-control tests, and reports the
+module ZIP and native library SHA-256 digests.
+
 `Backup` returns the whole archive in memory. `BackupToFile` streams it
 to a private file and atomically replaces the destination. Use
 ``BackupToFileJSON(path, []byte(`{"tables":["orders"]}`))`` to select the default

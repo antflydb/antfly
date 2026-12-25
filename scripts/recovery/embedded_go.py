@@ -18,15 +18,20 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = "github.com/antflydb/antfly/go/pkg/embedded"
 VERSION = "v0.0.0-local"
 REQUIRED = {
+    "TestEncryptedLiteSQLConnection",
+    "TestManagedDirectoryKeyring",
+    "TestPortableArchiveBuffers",
     "TestProtectedDocumentGrantsAndVersions",
     "TestProtectedDocumentSiblingGrants",
     "TestProtectedSQLColumnGrants",
@@ -37,7 +42,21 @@ REQUIRED = {
 }
 
 
+def fingerprint(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def check(install: Path) -> dict:
+    library = (
+        install
+        / "lib"
+        / ("libantfly.dylib" if sys.platform == "darwin" else "libantfly.so")
+    )
+    native_digest = fingerprint(library)
     package = ROOT / "go/pkg/embedded"
     header = (install / "include/antfly.h").read_bytes()
     if not header or (package / "include/antfly.h").read_bytes() != header:
@@ -63,11 +82,11 @@ def check(install: Path) -> dict:
                 path = package / name
                 if path.is_symlink() or not path.is_file():
                     raise ValueError(f"unexpected Go package entry {name}")
-                z.writestr(
-                    zipfile.ZipInfo(f"{MODULE}@{VERSION}/{name}"),
-                    path.read_bytes(),
-                    compress_type=zipfile.ZIP_DEFLATED,
-                )
+                entry = zipfile.ZipInfo(f"{MODULE}@{VERSION}/{name}")
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                with path.open("rb") as source, z.open(entry, "w") as output:
+                    shutil.copyfileobj(source, output, length=256 * 1024)
+        archive_digest = fingerprint(archive)
         go = next(
             line for line in manifest.decode().splitlines() if line.startswith("go ")
         )
@@ -85,6 +104,8 @@ def check(install: Path) -> dict:
             GOMODCACHE=str(modules),
             GOTOOLCHAIN="local",
             CGO_ENABLED="1",
+            DYLD_LIBRARY_PATH=str(library.parent),
+            LD_LIBRARY_PATH=str(library.parent),
             PKG_CONFIG_PATH=str(install / "lib/pkgconfig"),
         )
 
@@ -103,7 +124,7 @@ def check(install: Path) -> dict:
                 "libantfly",
                 "-count=1",
                 "-run",
-                "^TestProtected",
+                "^TestProtected|^(" + "|".join(sorted(REQUIRED)) + ")$",
                 MODULE,
             )
         except subprocess.CalledProcessError as exc:
@@ -116,14 +137,18 @@ def check(install: Path) -> dict:
                 passed.add(event["Test"])
         if missing := REQUIRED - passed:
             raise ValueError(f"missing Go recovery tests: {sorted(missing)}")
+        if (
+            fingerprint(archive) != archive_digest
+            or fingerprint(library) != native_digest
+        ):
+            raise ValueError("Go package or native library changed during recovery")
         return {
             "module": MODULE,
-            "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "archive_sha256": archive_digest,
+            "native_library_sha256": native_digest,
             "passed": sorted(passed),
         }
 
 
 if __name__ == "__main__":
-    import sys
-
     print(json.dumps(check(Path(sys.argv[1]).resolve())))
