@@ -131,7 +131,11 @@ pub const BinaryCodec = struct {
         const peer_id = try readInt(u64, data, cursor);
         const group_count: usize = @intCast(try readInt(u32, data, cursor));
         const groups = try alloc.alloc(transport_iface.GroupMessageBatch, group_count);
-        errdefer freeOwnedGroups(alloc, groups);
+        errdefer alloc.free(groups);
+        // The in-progress group owns its partial messages until the entire
+        // group has decoded. A peer can disconnect at any byte boundary.
+        var completed: usize = 0;
+        errdefer freeGroupMessages(alloc, groups[0..completed]);
 
         for (groups) |*group| {
             group.group_id = try readInt(u64, data, cursor);
@@ -150,6 +154,7 @@ pub const BinaryCodec = struct {
                 initialized += 1;
             }
             group.messages = messages;
+            completed += 1;
         }
 
         return .{
@@ -439,17 +444,11 @@ pub const BinaryCodec = struct {
     }
 
     fn freePeerBatch(alloc: std.mem.Allocator, batch: transport_iface.PeerBatch) void {
-        for (batch.groups) |group| {
-            for (group.messages) |msg| {
-                var owned = msg;
-                owned.deinit(alloc);
-            }
-            alloc.free(group.messages);
-        }
+        freeGroupMessages(alloc, batch.groups);
         alloc.free(batch.groups);
     }
 
-    fn freeOwnedGroups(alloc: std.mem.Allocator, groups: []transport_iface.GroupMessageBatch) void {
+    fn freeGroupMessages(alloc: std.mem.Allocator, groups: []const transport_iface.GroupMessageBatch) void {
         for (groups) |group| {
             for (group.messages) |msg| {
                 var owned = msg;
@@ -457,7 +456,6 @@ pub const BinaryCodec = struct {
             }
             alloc.free(group.messages);
         }
-        alloc.free(groups);
     }
 };
 
@@ -509,6 +507,17 @@ test "binary codec round-trips peer batch with entries and snapshot" {
 
     const frame = try codec.encodePeerBatch(std.testing.allocator, batch);
     defer codec.freeFrame(std.testing.allocator, frame);
+    const multi = try codec.encodePeerBatch(std.testing.allocator, .{
+        .peer_id = batch.peer_id,
+        .groups = &.{ batch.groups[0], .{ .group_id = 8, .messages = batch.groups[0].messages } },
+    });
+    defer codec.freeFrame(std.testing.allocator, multi);
+    for (0..multi.bytes.len) |end| {
+        var partial = multi;
+        partial.bytes = multi.bytes[0..end];
+        try std.testing.expectError(error.InvalidCodecFrame, codec.decodeFrame(std.testing.allocator, partial));
+    }
+
     const decoded = try codec.decodeFrame(std.testing.allocator, frame);
     defer codec.freeDecoded(std.testing.allocator, decoded);
 
