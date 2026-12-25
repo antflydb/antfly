@@ -26,7 +26,7 @@ from typing import NamedTuple
 
 from recovery import tenant_restore
 from recovery.evidence import audit_timestamp, file_generation, unique_fields
-from recovery.generations import current_generations
+from recovery.generations import current_generations, path_absent
 from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT, valid_source_pin
 from recovery.retirement_targets import KMS_KEY, NUMBER
 
@@ -128,11 +128,12 @@ def coverage(roots, pins, sources, scan):
 
 
 def read_verified(path, expected, sources, *, inventory=False):
-    info = path.stat()
+    info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
         raise ValueError("expected a regular tenant backup file")
     generation = file_generation(info)
-    with path.open("rb") as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
         if file_generation(os.fstat(stream.fileno())) != generation:
             raise ValueError("tenant backup changed before inspection")
         raw = None
@@ -288,6 +289,7 @@ def drill(
     processes,
     read,
     restart,
+    archive_offline=None,
 ):
     """Issue a tenant receipt from trusted controller callbacks and staged files."""
     if not identifier(scope_id) or not valid_source_pin(inventory_sha256):
@@ -310,8 +312,30 @@ def drill(
     tenant_restore.check_read(before, expected)
     if not current_generations(sources):
         raise ValueError("tenant inputs changed before restart")
-    restart()
-    after = tenant_restore.observe_rows(processes, read)
+    if archive_offline is None:
+        restart()
+        after = tenant_restore.observe_rows(processes, read)
+    else:
+        # A remount may assign a new device number. Only accept a new
+        # generation after observing all archive members offline and
+        # rehashing the complete chain against the original trusted pin.
+        def require_offline():
+            if any(not path_absent(pin[k]) for k in ("base", "segment") if k in pin):
+                raise ValueError("tenant archive still accessible during cold recovery")
+
+        observed_offline = False
+        with archive_offline():
+            require_offline()
+            restart()
+            require_offline()
+            after = tenant_restore.observe_rows(processes, read)
+            require_offline()
+            observed_offline = True
+        if not observed_offline:
+            raise ValueError("tenant archive isolation incomplete")
+        sources = []
+        if _verify(pin, sources, {}) != (components, identity):
+            raise ValueError("tenant archive changed across remount")
     proof = dict(admission, before=before, after=after)
     tenant_restore.verify_restore(proof, chain, expected)
     if not current_generations(sources):

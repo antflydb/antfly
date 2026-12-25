@@ -14045,6 +14045,89 @@ def tenant_drill(root, pin):
     return {"local": {pin["ref"]: probe}}, proof
 
 
+@pytest.mark.parametrize(
+    "segment,fault",
+    [
+        (segment, fault)
+        for segment in (False, True)
+        for fault in (
+            None,
+            "online",
+            "early",
+            "read",
+            "suppressed",
+            "base",
+            "inventory",
+            "link",
+        )
+    ]
+    + [(True, "segment")],
+)
+def test_tenant_drill_offline_archive(tmp_path, segment, fault):
+    from contextlib import contextmanager
+
+    pin = add_tenant_backup({"scopes": [{"id": "local"}]}, tmp_path, segment=segment)
+    probes, proof = tenant_drill(tmp_path, pin)
+    expected = probes["local"]["tenant"]
+    root = tmp_path / "retained"
+    detached = tmp_path / "offline"
+    roster = {"data": "a", "meta": "b"}
+
+    @contextmanager
+    def offline():
+        if fault != "online":
+            root.rename(detached)
+        try:
+            yield
+        except ValueError:
+            if fault != "suppressed":
+                raise
+        finally:
+            if detached.exists():
+                detached.rename(root)
+        if fault in ("base", "inventory", "segment"):
+            (tmp_path / pin[fault]).write_bytes(b"changed")
+        elif fault == "link":
+            path = tmp_path / pin["base"]
+            path.rename(tmp_path / "copy")
+            path.symlink_to(tmp_path / "copy")
+        elif fault is None:
+            replace_identical(tmp_path / pin["base"])
+
+    def restart():
+        assert not root.exists()
+        roster.update(data="c", meta="d")
+        if fault == "early":
+            detached.rename(root)
+
+    def read():
+        if roster["data"] == "c":
+            assert not root.exists()
+            if fault in ("read", "suppressed"):
+                detached.rename(root)
+        return ([i] for i in range(expected["row_count"]))
+
+    def issue():
+        return evidence.tenant_backups.drill(
+            scope_id="local",
+            inventory_sha256="12" * 32,
+            base=tmp_path,
+            pin=pin,
+            expected=expected,
+            restore=lambda: {k: proof[k] for k in ("members", "end_after")},
+            processes=lambda: roster,
+            read=read,
+            restart=restart,
+            archive_offline=offline,
+        )
+
+    if fault:
+        with pytest.raises(ValueError):
+            issue()
+    else:
+        assert issue()["tenant_restore"] == proof
+
+
 @pytest.mark.parametrize("segment", [False, True])
 @pytest.mark.parametrize(
     "fault",

@@ -363,6 +363,14 @@ records the cold read count, process restarts, source access denial and
 verified store counts for each route.
 It records zero filesystem remounts.
 
+Run the same command with `--focus tenant-chain-recovery` to verify
+the retained base and increment together. A fresh Go process reopens
+the saved merge with all three ciphertext pins. The controller verifies
+the two source digests and terminal cursor from the SDK admission,
+then independently checks ordered rows before and after restart.
+The standalone cases require one admitted member. Both reports count
+the four retained members across the three backup generations.
+
 For real filesystem recovery, use the same probe with the mounted
 runner on macOS with `hdiutil` or on a Linux host with permission to
 create disposable LUKS2 mappings and mount ext4.

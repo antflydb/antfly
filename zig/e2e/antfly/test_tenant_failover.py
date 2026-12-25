@@ -4655,7 +4655,51 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
     ):
         pytest.fail(f"tenant SDK probe did not complete {name}")
+    if name == "TestTenantRotatingStream" and args[0] in (
+        "tenant-stream-restore",
+        "tenant-stream-chain",
+    ):
+        admissions = re.findall(
+            r"(?m)^[ \t]*tenant_backup_test\.go:[0-9]+: tenant_admission="
+            r'(\{"members":\{"base":"[0-9a-f]{64}"(?:,"segment":"[0-9a-f]{64}")?\},'
+            r'"end_after":[0-9]{1,20}\})$',
+            result.stdout,
+        )
+        if len(admissions) != 1:
+            pytest.fail("missing or repeated tenant restore admission")
+        return json.loads(admissions[0])
     return metrics
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_tenant_sdk_admission_requires_single_pinned_result(
+    monkeypatch, capsys, incremental
+):
+    monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
+    name = "TestTenantRotatingStream"
+    operation = "tenant-stream-chain" if incremental else "tenant-stream-restore"
+    members = {"base": "ab" * 32}
+    if incremental:
+        members["segment"] = "cd" * 32
+    expected = dict(members=members, end_after=2)
+    line = "    tenant_backup_test.go:101: tenant_admission=" + json.dumps(
+        expected, separators=(",", ":")
+    )
+
+    def run(lines):
+        def probe(command, **options):
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"{lines}\nprivate\n--- PASS: {name} (0.01s)"
+            )
+
+        monkeypatch.setattr(subprocess, "run", probe)
+        return _run_tenant_probe(name, operation, input="private", timeout=1)
+
+    assert run(line) == expected
+    for lines in ("", line + "\n" + line, line + " private", line.replace("ab", "XX")):
+        with pytest.raises(pytest.fail.Exception, match="tenant restore admission"):
+            run(lines)
+    assert capsys.readouterr().out == ""
 
 
 def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
@@ -6123,6 +6167,13 @@ def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatc
 @_requires_tenant_probe
 @e2e_resource("antfly_process")
 @_tenant_storage_routes
+def test_protected_tenant_chain_receipt(route, tmp_path, request, monkeypatch):
+    _protected_tenant_stream(route, request, monkeypatch, tmp_path, chain_restore=True)
+
+
+@_requires_tenant_probe
+@e2e_resource("antfly_process")
+@_tenant_storage_routes
 def test_mounted_tenant_streamed_snapshot(route, request, monkeypatch):
     from encrypted_volumes import encrypted_disk
 
@@ -6192,7 +6243,14 @@ def _rotate_mounted_tenant_primary(cluster, groups):
 
 
 def _protected_tenant_stream(
-    route, request, monkeypatch, tmp_path, *, volumes=None, stack=None
+    route,
+    request,
+    monkeypatch,
+    tmp_path,
+    *,
+    volumes=None,
+    stack=None,
+    chain_restore=False,
 ):
     from test_backup_restore import _placed_raft_groups
     from recovery_files import assert_no_cleartext, embedded_markers
@@ -6297,6 +6355,7 @@ def _protected_tenant_stream(
         archive,
         prefix=prefix,
         migrate=migrate,
+        chain_restore=chain_restore,
         offline=volumes["target"][1] if volumes else None,
         archive_offline=volumes["archive"][1] if volumes else None,
         rotated=rotated if volumes else None,
@@ -6697,7 +6756,7 @@ def _check_retained_tenant_backups(root, reports):
                 for row in scan.resources
                 for c in row["components"]
             ],
-            scan.tenant_chains["rotated"],
+            scan.tenant_chains,
             scan.tenant_chains["chain"]["base_rows"],
         )
 
@@ -6709,6 +6768,7 @@ def _check_tenant_streamed_snapshot(
     offline=None,
     prefix="",
     migrate=False,
+    chain_restore=False,
     archive_offline=None,
     rotated=None,
 ):
@@ -6720,7 +6780,7 @@ def _check_tenant_streamed_snapshot(
             return hashlib.file_digest(stream, "sha256").hexdigest()
 
     def run(op, url="offline", **payload):
-        _run_tenant_probe(
+        return _run_tenant_probe(
             "TestTenantRotatingStream",
             op,
             url,
@@ -6786,13 +6846,6 @@ def _check_tenant_streamed_snapshot(
         )
         reports["merged.json"] = digest("merged.json")
         rotated_digest = digest("rotated")
-        run(
-            "tenant-stream-restore",
-            base,
-            password=password,
-            key=replacement,
-            SourceSHA256=rotated_digest,
-        )
         reports["rotated.json"] = digest("rotated.json")
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(prefix + row_label("t0", i) for i in range(9))
@@ -6814,7 +6867,8 @@ def _check_tenant_streamed_snapshot(
 
         with pytest.MonkeyPatch.context() as env:
             env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-            from recovery import tenant_restore
+            from recovery import tenant_backups, tenant_restore
+            from recovery.evidence import canonical_json_sha256
 
         def voters():
             return {
@@ -6834,24 +6888,53 @@ def _check_tenant_streamed_snapshot(
         def ready():
             return target.fully_replicated_topology("tenant_restore", shard_count=1)
 
-        topology = wait_until(ready, timeout_s=90)
-        assert topology and topology[0] == target.table_ids["tenant_restore"]
-        before = tenant_restore.observe_rows(voters, verify_rows)
-        if rotated is not None:
-            from test_backup_restore import _placed_raft_groups
+        topology = None
 
-            groups = _placed_raft_groups(target)
-        # Drop every running owner and catalog at the same cut. No source
-        # process, restore request or grant reissue can repair the readback.
-        processes = [*target.data_procs, *target.metadata_procs]
-        for process in processes:
-            process.kill()
-        for process in processes:
-            process.wait(timeout=10)
-        with ExitStack() as detached:
-            if archive_offline is not None:
-                detached.enter_context(archive_offline())
-                assert not tmp_path.exists()
+        if chain_restore:
+            selected = dict(
+                ref="chain", base="base", segment="segment", inventory="inventory.json"
+            )
+        else:
+            selected = dict(ref="rotated", base="rotated", inventory="rotated.json")
+        selected["sha256"] = reports[selected["inventory"]]
+
+        def restore():
+            nonlocal topology
+            if chain_restore:
+                admission = run(
+                    "tenant-stream-chain",
+                    base,
+                    password=password,
+                    key=key,
+                    SegmentKey=segment_key,
+                    DestinationKey=merged_key,
+                    SourceSHA256=merged_digest,
+                    pins=pins,
+                )
+            else:
+                admission = run(
+                    "tenant-stream-restore",
+                    base,
+                    password=password,
+                    key=replacement,
+                    SourceSHA256=rotated_digest,
+                )
+            topology = wait_until(ready, timeout_s=90)
+            assert topology and topology[0] == target.table_ids["tenant_restore"]
+            return admission
+
+        def restart():
+            if rotated is not None:
+                from test_backup_restore import _placed_raft_groups
+
+                groups = _placed_raft_groups(target)
+            # Stop every owner and catalog at the same cut. No second
+            # restore or grant reissue can repair the ordered cold read.
+            processes = [*target.data_procs, *target.metadata_procs]
+            for process in processes:
+                process.kill()
+            for process in processes:
+                process.wait(timeout=10)
             if rotated is not None:
                 rotated.update(_rotate_mounted_tenant_primary(target, groups))
             if offline is not None:
@@ -6874,31 +6957,39 @@ def _check_tenant_streamed_snapshot(
             target.restart_crashed_nodes(metadata=False, indices=range(3))
             assert wait_until(target.all_data_nodes_registered, timeout_s=60)
             assert wait_until(ready, timeout_s=90) == topology
-            after = tenant_restore.observe_rows(voters, verify_rows)
-            if archive_offline is not None:
-                assert not tmp_path.exists()
+
+        receipt = tenant_backups.drill(
+            scope_id="local",
+            inventory_sha256=canonical_json_sha256(reports),
+            base=tmp_path,
+            pin=selected,
+            expected=probe,
+            restore=restore,
+            processes=voters,
+            read=verify_rows,
+            restart=restart,
+            archive_offline=archive_offline,
+        )
         # Verify all retained generations after the destination remount,
         # using report digests saved outside the volume before the crash.
-        members, chain, base_rows = _check_retained_tenant_backups(tmp_path, reports)
+        members, chains, base_rows = _check_retained_tenant_backups(tmp_path, reports)
         assert members == [
             ("base", "fixture", "1", pins["BaseSHA256"]),
             ("segment", "fixture", "2", pins["SegmentSHA256"]),
             ("base", "fixture", "3", merged_digest),
             ("base", "fixture", "4", rotated_digest),
         ]
+        assert receipt["sha256"] == selected["sha256"]
+        assert receipt["source"] == {"ref": selected["ref"]}
         summary = tenant_restore.verify_restore(
-            dict(
-                members={"base": rotated_digest},
-                end_after=2,
-                before=before,
-                after=after,
-            ),
-            chain,
-            probe,
+            receipt["tenant_restore"], chains[selected["ref"]], probe
         )
+        assert summary["member_count"] == (2 if chain_restore else 1)
         cold = dict(
             inventory_members=len(members),
-            restarted_processes=len(processes),
+            admitted_members=summary["member_count"],
+            admitted_end_after=receipt["tenant_restore"]["end_after"],
+            restarted_processes=summary["restarted_processes"],
             remounts=int(offline is not None),
             readback_rows=summary["row_count"],
             source_status=403,

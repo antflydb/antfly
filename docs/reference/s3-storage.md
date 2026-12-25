@@ -1528,6 +1528,31 @@ The operator must independently verify the destination identity and
 collect these observations from live processes. The fleet manifest
 publishes only counts from this evidence.
 
+For a standalone encrypted snapshot, call the Go SDK's
+`RestoreTenantSnapshotWithAdmission` with the approved ciphertext SHA-256.
+It returns a confirmed row count, a `*TenantRestoreAdmission` and an error.
+On success, pass the JSON encoding of the admission to the controller.
+The SDK takes the digest and source cursor from its final authenticated
+pass. A partial restore returns a nil admission. Retry with the identical
+file and pin. A rekeyed or merged file has its own digest and qualifies
+only that standalone copy. A retained base and increment still require
+their own recovery evidence.
+
+For an incremental drill, use `PrepareTenantSnapshotRestore` with the two
+approved ciphertext pins, independent input keys and a separate output
+key. Publish the encrypted output durably and record the merge handle's
+`OutputSHA256()` in the trusted plan before contacting the destination.
+Call the handle's `Restore` with the immutable merged file and its key.
+A successful admission identifies both original members and the terminal
+source cursor. After interruption, retry with the same ciphertext.
+
+If the controller process restarts, use `ReopenTenantSnapshotRestore`
+with all three keys and pins. It authenticates the saved output, replays
+the original chain through encrypted scratch, and compares the ordered
+rows and metadata before returning a new handle. Keep the inputs available
+until this step and the drill are complete. Regenerating a merge produces
+a different ciphertext digest and cannot resume the existing checkpoint.
+
 The trusted recovery controller can issue the complete row with
 `recovery.tenant_backups.drill`. Supply the original JSON pin, its plan
 directory and trusted callbacks. The restore callback must apply the
@@ -1552,6 +1577,15 @@ receipt = tenant_backups.drill(
 )
 report["copies"].append(receipt)
 ```
+
+For an offline archive drill, also pass `archive_offline`, a factory for
+a trusted context manager that detaches the archive volume on entry and
+remounts it on exit. The controller requires the base and any increment
+to be inaccessible before and after restart and after readback. It then
+rehashes the inventory and all members against the original pins before
+issuing a receipt. The adapter must check the actual mount identity and
+restore access on failure. Without this option the original files must
+remain unchanged throughout the drill.
 
 Include this report even when the local audit lists only directory keys. A verified empty tenant root,
 confirmed local destructions and empty cloud prefixes require no backup

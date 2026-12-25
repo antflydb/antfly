@@ -138,6 +138,8 @@ def results(path, names, *, volume=False):
             cold = local.TENANT_COLD.copy()
             if route := local.TENANT_STORAGE_CASES.get(name):
                 cold["remounts"] = 0
+                if name in local.TENANT_CHAIN_CASES:
+                    cold["admitted_members"] = 2
                 if name in local.TENANT_VOLUME_CASES:
                     cold.update(
                         remounts=1,
@@ -520,6 +522,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
@@ -581,6 +584,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.PEER_DISK_FOCUS,
                     local.TENANT_FOCUS,
                     local.TENANT_STORAGE_FOCUS,
+                    local.TENANT_CHAIN_FOCUS,
                     local.TENANT_VOLUME_FOCUS,
                     local.GO_TLS_FOCUS,
                 )
@@ -617,6 +621,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.OWNER_FOCUS,
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
+                local.TENANT_CHAIN_FOCUS,
                 local.TENANT_VOLUME_FOCUS,
             )
             else None
@@ -652,11 +657,16 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             )
             assert valid["response_bytes"] == 124
             assert sessions["retired-issuer"][channel]["upstream"] == {"rejected": True}
-    if focus in (local.TENANT_STORAGE_FOCUS, local.TENANT_VOLUME_FOCUS):
+    if focus in (
+        local.TENANT_STORAGE_FOCUS,
+        local.TENANT_CHAIN_FOCUS,
+        local.TENANT_VOLUME_FOCUS,
+    ):
         mounted = focus == local.TENANT_VOLUME_FOCUS
         for source, target in local.TENANT_STORAGE_ROUTES.values():
             assert report[f"{source}_to_{target}_tenant_recovery"] == {
                 **local.TENANT_COLD,
+                "admitted_members": 2 if focus == local.TENANT_CHAIN_FOCUS else 1,
                 **(
                     dict(
                         source_detached=1,
@@ -676,6 +686,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     if focus == local.TENANT_FOCUS:
         assert report["tenant_cold_recovery"] == dict(
             inventory_members=4,
+            admitted_members=1,
+            admitted_end_after=2,
             restarted_processes=6,
             remounts=1,
             readback_rows=138,
@@ -986,6 +998,7 @@ def test_tenant_phase_evidence(tmp_path, bad):
     [
         (local.TENANT_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_STORAGE_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_CHAIN_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_VOLUME_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
     ],
@@ -1301,6 +1314,25 @@ def test_mounted_tenant_requires_detach_evidence(tmp_path, route, field, fault):
         properties.append(marker)
     else:
         marker.set("value", "1" if field == "archive_remounts" else "0")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("field", ["admitted_members", "admitted_end_after"])
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "standalone"])
+def test_chain_receipt_requires_both_inputs_at_terminal_cursor(tmp_path, field, fault):
+    path = tmp_path / "chain.xml"
+    matrix = local.FOCUSED[local.TENANT_CHAIN_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    properties = suite[0].find("properties")
+    marker = properties.find(f"property[@name='tenant_cold_{field}']")
+    if fault == "missing":
+        properties.remove(marker)
+    elif fault == "duplicate":
+        properties.append(marker)
+    else:
+        marker.set("value", "1")
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="tenant measurement"):
         local.verify_results(path, matrix)
