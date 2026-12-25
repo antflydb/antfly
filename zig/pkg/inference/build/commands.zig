@@ -184,6 +184,21 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         }
     }
 
+    if (ctx.backend.enable_cuda or ctx.backend.enable_metal) {
+        const root = b.createModule(.{
+            .root_source_file = ctx.path("src/inkling2_logits.zig"),
+            .target = ctx.target,
+            .optimize = ctx.optimize,
+            .link_libc = ctx.backend.link_libc,
+        });
+        var imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const logits = b.addExecutable(.{ .name = "antfly-inference-inkling2-logits", .root_module = root });
+        ctx.step("inkling2-logits", "Build the Inkling 2 teacher-forced logits dump for KL divergence").dependOn(&b.addInstallArtifact(logits, .{}).step);
+        const tests = b.addTest(.{ .root_module = root, .filters = &.{"Inkling logits"} });
+        ctx.step("test-inkling2-logits", "Check the Inkling 2 logits dump format and chunking").dependOn(&ctx.addRunArtifact(tests).step);
+    }
+
     if (ctx.backend.enable_metal) {
         const root = b.createModule(.{
             .root_source_file = ctx.path("src/inkling2_train_metal.zig"),
