@@ -24,6 +24,69 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+### Matched release trials at `43e2621c17`
+
+On December 25, 2026 all 24 trials passed cold verification using the
+[comparison harness](hosted_failover_comparison.py) at `5e5ce98c99` on a
+shared macOS arm64 host. All roles ran one stripped ReleaseFast binary,
+SHA-256 `dea72b7751934034453ca1ede43af3bb622c182c9e8f0694bae0fd24b8c9184e`.
+The local report is `results/hosted-paired-43e2621c17.json`.
+
+```sh
+cd zig
+zig build antfly -Dstrip=true -Doptimize=ReleaseFast -j1 -Dantfly-bin-name=antfly-release-ddl-recovery
+mkdir -p zig-out/bin/release-ddl-recovery
+ln zig-out/bin/antfly-release-ddl-recovery zig-out/bin/release-ddl-recovery/antfly
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-ddl-recovery/antfly .zig-cache/paired-1191 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Each trial used 16 clients, a write admission limit of 32, the default
+full-text index, write acknowledgements and read-index lookups. Each row
+gives medians from two trials with reversed engine order, including medians
+of trial p99s. Rate counts mixed operations/s except for public voter loss,
+which counts acknowledged inserts/s. Resume measures time to the first
+acknowledgement of a new write or catalog commit dispatched after the fault.
+CPU seconds and peak RSS cover voters. Host busy includes other processes.
+
+| Profile | Engine | Rate | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | Write resume ms | Catalog resume ms | CPU s | RSS MiB | Host busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 483.5 | 52.0 | 1027.4 | 72.8 | 43.4 | — | — | 26.1 | 1344.9 | 74.2 |
+| steady | QuePaxa | 880.1 | 83.0 | 64.9 | 76.4 | 29.4 | — | — | 15.0 | 2082.8 | 76.9 |
+| contended | Raft | 528.0 | 54.7 | 1033.6 | 67.9 | 31.2 | — | — | 26.4 | 1535.0 | 80.8 |
+| contended | QuePaxa | 749.0 | 55.9 | 49.8 | 82.9 | 20.3 | — | — | 15.1 | 2448.8 | 77.7 |
+| catalog_concurrent | Raft | 392.2 | 481.1 | 1038.0 | 37.5 | 791.5 | — | — | 27.5 | 1614.6 | 72.7 |
+| catalog_concurrent | QuePaxa | 820.2 | 104.6 | 67.6 | 141.1 | 54.6 | — | — | 15.4 | 2754.8 | 75.2 |
+| metadata_crash | Raft | 199.4 | 358.7 | 3791.0 | 3.6 | 4371.8 | 4364.5 | 4380.8 | 25.5 | 1444.8 | 44.2 |
+| metadata_crash | QuePaxa | 844.2 | 49.3 | 57.9 | 61.1 | 36.7 | 32.2 | 21.4 | 13.3 | 2155.5 | 81.5 |
+| catalog_concurrent_crash | Raft | 277.8 | 118.9 | 2222.0 | 15.5 | 3816.6 | 3776.4 | 3784.7 | 24.3 | 1436.7 | 57.8 |
+| catalog_concurrent_crash | QuePaxa | 813.3 | 120.3 | 59.2 | 111.0 | 88.3 | 86.4 | 58.6 | 13.6 | 1970.0 | 77.7 |
+| public_voter_crash | Raft | 109.2 | 223.7 | 4083.8 | — | — | 4068.0 | — | 23.9 | 1447.2 | 52.7 |
+| public_voter_crash | QuePaxa | 412.2 | 43.1 | 30.6 | — | — | 20.6 | — | 11.6 | 1604.1 | 72.2 |
+
+QuePaxa achieved 1.82× Raft's steady mixed rate and 1.42× its contended
+rate. Steady write p99 was 83 ms versus 52 ms and peak RSS was 1.55×
+Raft's. The two Raft steady runs included 16 and 20 temporary storage read
+refusals per 1,200 reads. QuePaxa had none. The updated client honors the
+server's one-second `Retry-After` within the original read deadline. This
+wait contributes to p99 and limits comparison with earlier client versions.
+
+Across four data voter crashes, both survivors verified all 4,771
+acknowledged inserts and three more inserts observed after reply loss.
+The other 26 uncertain writes were absent on both live and cold reads.
+Every trial used 16 connections for 2,400 cold reads with zero port
+retries. Earlier attempts stopped on a client return type error, local
+port exhaustion, a plain-text election refusal and a cold read timeout
+with address errors in the server logs. The table excludes all interrupted
+runs. Host activity and short trial counts limit generalization.
+
+All four [rolling upgrade scenarios](../../e2e/antfly/test_replication_recovery.py)
+from `38c41e3c7d` to `43e2621c17` passed with stripped ReleaseFast
+executables. Raft and QuePaxa each preserved live writes and catalog
+receipts and replayed the index backlog. Both revisions are development
+builds within the first QuePaxa release series.
+
 ### SQL receipt and route recovery at `a312933ad3`
 
 The [catalog fixture](../../pkg/antfly/src/api/sql/testing/ordinary_catalog_test.zig)
