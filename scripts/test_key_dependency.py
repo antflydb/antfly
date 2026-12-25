@@ -1187,3 +1187,16 @@ def test_detached_raft_catalog_enrollment_requires_primary(role):
         EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
     with pytest.raises(ValueError, match="standalone replica"):
         EnvelopeDependency.check_replica_policy(row, "replicas/metadata-apply-store")
+
+
+def test_archive_vault_references_preserve_unknown_versions():
+    from recovery.retirement_targets import RetirementTargets
+
+    family = "https://archive.vault.azure.net/keys/storage"
+    old, new = (family + "/" + digit * 32 for digit in "ab")
+    keys = RetirementTargets([family, old, new])
+    assert keys.application([old.upper() + "/"]) == ({family, old}, set())
+    assert keys.application([family]) == ({family}, {old, new})
+    assert keys.application([family, old]) == ({family, old}, {new})
+    with pytest.raises(ValueError, match="unresolved"):
+        keys.required_keys([KeyDependency("afe", None, family)])

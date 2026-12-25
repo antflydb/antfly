@@ -17242,3 +17242,31 @@ def test_azure_retirement_packaged_archive_mirror(tmp_path):
         run(*recover)
     assert failed.value.returncode == 2
     assert not failed.value.stdout
+
+
+@pytest.mark.parametrize("role", ["base", "segment"])
+@pytest.mark.parametrize(
+    "target,reference,version,status",
+    [
+        (AZURE_VERSION, AZURE_KEY.upper() + "/", "A" * 32, evidence.DEPENDENCY),
+        (AZURE_KEY.upper(), AZURE_KEY, "b" * 32, evidence.DEPENDENCY),
+        (AZURE_VERSION, AZURE_KEY, "b" * 32, evidence.CLEAR),
+        (AZURE_VERSION, AZURE_KEY, "latest", evidence.UNVERIFIED),
+        (AZURE_VERSION, AZURE_VERSION, "b" * 32, evidence.UNVERIFIED),
+    ],
+)
+def test_tenant_vault_key_retirement(
+    inventories, tmp_path, role, target, reference, version, status
+):
+    plan, reports, write, now = inventories
+    plan["fleet_retiring_keys"].append(target)
+    next(s for s in plan["scopes"] if s["id"] == "s3")["retiring_keys"].append(target)
+    reports["s3"]["retiring_keys"].append(target)
+    add_tenant_backup(
+        plan,
+        tmp_path,
+        change=lambda r: r[role].update(key_reference=reference, key_version=version),
+    )
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == target)
+    assert key["status"] == status, result["scopes"]

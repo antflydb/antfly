@@ -34,6 +34,10 @@ COVERAGE = {"current", "versions", "snapshots", "deleted"}
 COPY = {"name", "kind", "revision", "current", "deleted", "sha256", "size_bytes"}
 
 
+def vault_id(key):
+    return VAULT.fullmatch(key.lower().rstrip("/"))
+
+
 def _text(value):
     return (
         isinstance(value, str)
