@@ -202,9 +202,18 @@ const BackendOwner = union(Backend) {
 /// Callers whose next encoder forward a model holds at once.
 const ahead_slots = 4;
 
+/// Host decoders a model opens at most (`ANTFLY_PARAKEET_HOST_DECODERS`,
+/// default 2).
+const max_host_decoders = 4;
+
+fn hostDecoderCount() usize {
+    const value = platform.env.getenv("ANTFLY_PARAKEET_HOST_DECODERS") orelse return 2;
+    return std.math.clamp(std.fmt.parseInt(usize, value, 10) catch 2, 1, max_host_decoders);
+}
+
 /// A loaded model and its backend. Callers may transcribe concurrently:
 /// their encoder forwards take the device in turn and their host decodes
-/// the host decoder in turn (`Model.device_gate`, `Model.decoder_gate`).
+/// a host decoder in turn (`Model.device_gate`, `Model.decoder_gates`).
 pub const Model = struct {
     allocator: std.mem.Allocator,
     config: parakeet.Config,
@@ -239,7 +248,12 @@ pub const Model = struct {
     /// decoder. A caller never waits for the decoder gate while it holds
     /// the device gate, so the two cannot deadlock.
     device_gate: std.atomic.Mutex = .unlocked,
-    decoder_gate: std.atomic.Mutex = .unlocked,
+    decoder_gates: [max_host_decoders]std.atomic.Mutex = @splat(.unlocked),
+    /// Host decoders past the first (`host_decoder`), each with its own
+    /// native backend over the same mapped weights, so two callers' decodes
+    /// run at once. Under load a 30 s window's decode (83 ms) outlasts its
+    /// encoder forward (72 ms); with one decoder the decodes set the pace.
+    extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null),
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
@@ -296,6 +310,13 @@ pub const Model = struct {
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
         errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
+        var extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null);
+        errdefer for (extra_decoders) |slot| if (slot) |host| host.owner.deinit(allocator, host.compute);
+        var extra_weight_bytes: usize = 0;
+        if (host_tdt) for (extra_decoders[0 .. hostDecoderCount() - 1]) |*slot| {
+            slot.* = try openNative(allocator, io, tensor_store, null, names, .tdt_decoder);
+            extra_weight_bytes += slot.*.?.weight_bytes;
+        };
         var model: Model = .{
             .allocator = allocator,
             .config = config,
@@ -303,7 +324,8 @@ pub const Model = struct {
             .backend_owner = opened.owner,
             .compute = opened.compute,
             .host_decoder = decoder,
-            .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
+            .extra_decoders = extra_decoders,
+            .weight_bytes = opened.weight_bytes + extra_weight_bytes + if (decoder) |host| host.weight_bytes else 0,
             .positions = .{
                 .allocator = allocator,
                 .max_bytes = backend.positionCacheLimit(),
@@ -462,6 +484,7 @@ pub const Model = struct {
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit(&self.compute);
         if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
+        for (self.extra_decoders) |slot| if (slot) |host| host.owner.deinit(self.allocator, host.compute);
         self.backend_owner.deinit(self.backend_allocator, self.compute);
         if (self.arena) |arena| arena.destroy();
         self.vocab.deinit();
@@ -512,12 +535,7 @@ pub const Model = struct {
             if (!f.pcm) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.input }, f.frames, positions, convolutions, f.control);
             // The front end's constants live on the wrapped backend.
             var local = model.frontend.?;
-            if (planned) {
-                local.dft = try model.session.view(local.dft);
-                local.dft_bias = try model.session.view(local.dft_bias);
-                local.mel = try model.session.view(local.mel);
-                local.guard = try model.session.view(local.guard);
-            }
+            if (planned) local = try local.viewed(&model.session, plan_mod.Session.view);
             const features = try local.features(cb, f.allocator, f.input);
             defer cb.free(features);
             return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .tensor = features }, f.frames, positions, convolutions, f.control);
@@ -702,6 +720,26 @@ pub const Model = struct {
         return count;
     }
 
+    /// A free host decoder and its gate, held; waits while all are busy.
+    const HeldDecoder = struct { gate: *std.atomic.Mutex, cb: *const ops.ComputeBackend };
+
+    fn acquireHostDecoder(self: *Model, control: ?parakeet_arch.ExecutionControl) !HeldDecoder {
+        const first = &(self.host_decoder.?);
+        var spins: usize = 0;
+        while (true) {
+            if (self.decoder_gates[0].tryLock()) return .{ .gate = &self.decoder_gates[0], .cb = &first.compute };
+            for (&self.extra_decoders, self.decoder_gates[1..]) |*slot, *gate| {
+                const host = if (slot.*) |*value| value else continue;
+                if (gate.tryLock()) return .{ .gate = gate, .cb = &host.compute };
+            }
+            if (control) |active| try active.check();
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else platform.time.sleepNs(100 * std.time.ns_per_us);
+        }
+    }
+
     fn lockGate(gate: *std.atomic.Mutex, control: ?parakeet_arch.ExecutionControl) !void {
         if (control) |active| return active.lockWithPoll(gate, 100 * std.time.ns_per_us);
         while (!gate.tryLock()) platform.time.yieldNow();
@@ -789,13 +827,14 @@ pub const Model = struct {
                     null;
                 // A decode on the device takes the device's turn; one on the
                 // host decoder lets other callers' encoders run meanwhile.
-                const decode_gate = if (decoder_cb != null) &self.decoder_gate else &self.device_gate;
-                try lockGate(decode_gate, options.control);
+                const host_decoder: ?HeldDecoder = if (decoder_cb != null) try self.acquireHostDecoder(options.control) else null;
+                const decode_gate = if (host_decoder) |held| held.gate else &self.device_gate;
+                if (host_decoder == null) try lockGate(decode_gate, options.control);
                 defer decode_gate.unlock();
-                var decode = Decode{ .cb = decoder_cb orelse cb, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = piece_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
+                var decode = Decode{ .cb = if (host_decoder) |held| held.cb else cb, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = piece_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
                 // `overlap` needs the host decoder, so the forward below
                 // never waits for the gate this call holds.
-                const thread: ?std.Thread = if (following != null and decode_gate == &self.decoder_gate) spawn: {
+                const thread: ?std.Thread = if (following != null and host_decoder != null) spawn: {
                     // The decode thread shares no allocator with this one.
                     decode.allocator = std.heap.smp_allocator;
                     break :spawn std.Thread.spawn(.{}, Decode.run, .{&decode}) catch {

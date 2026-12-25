@@ -4984,11 +4984,11 @@ pub const Node = struct {
     /// one beside it was refused by the provider or by run admission
     /// instead of waiting.
     transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
-    /// Parakeet transcriptions run two at a time, in arrival order: the
-    /// model gates its encoder (device) and its decoder (host) separately,
-    /// so one request's encoder runs while the other's decode does. Two is
-    /// the depth that keeps both stages busy; a third would hold its run
-    /// admission while it waited inside the model.
+    /// Parakeet transcriptions run three at a time, in arrival order: the
+    /// model gates its encoder (device) and its two host decoders
+    /// separately, so one request's encoder runs while two others decode.
+    /// Three keeps every stage busy; a fourth would hold its run admission
+    /// while it waited inside the model.
     pipelined_transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
     /// Live streaming transcription sessions (voice API).
     transcription_sessions: transcription_sessions.Registry,
@@ -13603,11 +13603,11 @@ pub const Node = struct {
         };
     }
 
-    /// How many requests of a pipelined transcriber run at once: two, or
+    /// How many requests of a pipelined transcriber run at once: three, or
     /// `ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH` (1 to 16, a measurement switch).
     fn pipelinedTranscriptionDepth() usize {
-        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return 2;
-        const depth = std.fmt.parseInt(usize, value, 10) catch return 2;
+        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return 3;
+        const depth = std.fmt.parseInt(usize, value, 10) catch return 3;
         return std.math.clamp(depth, 1, 16);
     }
 
@@ -39475,14 +39475,16 @@ test "transcriptions take turns and a waiting one is not refused" {
     try std.testing.expectEqual(@as(usize, 0), node.transcription_turns.snapshot().active);
 }
 
-test "pipelined transcriptions run two at a time and a third waits its turn" {
+test "pipelined transcriptions run three at a time and a fourth waits its turn" {
     const a = std.testing.allocator;
     var node = try Node.init(a, .{ .max_concurrent_requests = 4 });
     defer node.deinit();
     const first = try node.acquireTranscriptionTurn(.{}, .pipelined);
-    // The second runs beside the first: one encodes while the other decodes.
+    // The second and third run beside the first: one encodes while the
+    // others decode.
     const second = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
-    try std.testing.expectEqual(@as(usize, 2), node.pipelined_transcription_turns.snapshot().active);
+    const extra = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
+    try std.testing.expectEqual(@as(usize, 3), node.pipelined_transcription_turns.snapshot().active);
     // A serial transcriber's lane is its own.
     const serial = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .serial);
     serial.release();
@@ -39490,6 +39492,7 @@ test "pipelined transcriptions run two at a time and a third waits its turn" {
     second.release();
     const third = try node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 50 * std.time.ns_per_ms }, .pipelined);
     third.release();
+    extra.release();
     first.release();
     const stats = node.pipelined_transcription_turns.snapshot();
     try std.testing.expectEqual(@as(usize, 0), stats.active);
