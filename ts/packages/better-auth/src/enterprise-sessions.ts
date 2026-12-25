@@ -40,19 +40,41 @@ type Internal = AuthContext["internalAdapter"];
 // read, leaving application hooks and concurrent requests on the real cache.
 type Cache = NonNullable<AuthContext["secondaryStorage"]>;
 const accountRead = new AsyncLocalStorage<{ cache?: Cache; index: string }>();
+// After our eviction, Better Auth re-reads the index and unconditionally
+// deletes it on a miss. Avoid a duplicate delete (and losing a new login
+// between the miss and the delete) only within that account's callbacks.
+const accountCleanup = new AsyncLocalStorage<{ cache: Cache; index: string; absent: boolean }>();
 const installed = new WeakSet<Cache>();
 
 function installAccountCleanup(ctx: AuthContext) {
   const cache = ctx.secondaryStorage;
   if (!cache || installed.has(cache)) return;
   const get = cache.get.bind(cache);
+  const remove = cache.delete.bind(cache);
   const scopedGet: Cache["get"] = (key) => {
-    const current = key.startsWith("active-sessions-") ? accountRead.getStore() : undefined;
+    if (!key.startsWith("active-sessions-")) return get(key);
+    const current = accountRead.getStore();
     if (current?.cache === cache && current.index === key) {
       current.cache = undefined;
       return null;
     }
+    const cleanup = accountCleanup.getStore();
+    if (cleanup?.cache === cache && cleanup.index === key) {
+      cleanup.absent = false;
+      return Promise.resolve(get(key)).then((value) => {
+        cleanup.absent = value == null;
+        return value;
+      });
+    }
     return get(key);
+  };
+  const scopedDelete: Cache["delete"] = (key) => {
+    const cleanup = accountCleanup.getStore();
+    if (cleanup?.cache === cache && cleanup.index === key && cleanup.absent) {
+      cleanup.absent = false;
+      return;
+    }
+    return remove(key);
   };
   const plugins = ctx.options.plugins ?? [];
   const index = plugins.findIndex((p) => p.id === "antfly-enterprise");
@@ -62,7 +84,7 @@ function installAccountCleanup(ctx: AuthContext) {
     ctx.options.secondaryStorage = {
       get: scopedGet,
       set: (...args) => cache.set(...args),
-      delete: (key) => cache.delete(key),
+      delete: scopedDelete,
       increment: (key, ttl) => cache.increment(key, ttl),
       getAndDelete: (key) => cache.getAndDelete(key),
     };
@@ -73,6 +95,8 @@ function installAccountCleanup(ctx: AuthContext) {
   if (!Reflect.set(cache, "get", scopedGet)) {
     throw new Error("Register bridge.plugin first when using read-only secondary storage");
   }
+  // A read-only delete method still works, but may repeat an index delete.
+  Reflect.set(cache, "delete", scopedDelete);
   installed.add(cache);
 }
 
@@ -267,11 +291,17 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
       const storage = await getCurrentDBAdapterAsyncLocalStorage();
       const scope = storage.getStore();
       if (!scope?.isTransactionActive) throw new Error("User deletion requires a transaction");
-      await storage.run({ ...scope, pendingHooks }, () =>
-        accountRead.run({ cache, index: `active-sessions-${userId}` }, () =>
-          original.deleteUser(userId)
-        )
+      const accountHooks: Array<() => Promise<void>> = [];
+      const index = `active-sessions-${userId}`;
+      await storage.run({ ...scope, pendingHooks: accountHooks }, () =>
+        accountRead.run({ cache, index }, () => original.deleteUser(userId))
       );
+      // Never carry a cache miss across callbacks or into a session hook.
+      for (const hook of accountHooks) {
+        pendingHooks.push(
+          cache ? () => accountCleanup.run({ cache, index, absent: false }, hook) : hook
+        );
+      }
     }
     // Isolate each callback even when logout joins an ambient transaction.
     // A failing application callback must not skip another session's hooks,

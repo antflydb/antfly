@@ -29,10 +29,12 @@ import {
   addEviction,
   cleanupModel,
   finishEvictions,
+  pooled,
   retryEvictions,
   stageEvictions,
 } from "./enterprise-evictions.js";
 import { revokeGrants } from "./enterprise-oauth.js";
+import { childPages } from "./enterprise-pages.js";
 import {
   type CollectLogout,
   cacheCandidates,
@@ -237,11 +239,13 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     source: Source,
     active: boolean,
     roles: readonly string[],
-    expiresAt = ""
+    expiresAt = "",
+    existing?: Projection | null
   ) {
     const key = keyOf(userId, source);
     const where = [field("key", key)];
-    const prior = await tx.findOne<Projection>({ model, where });
+    const prior =
+      existing === undefined ? await tx.findOne<Projection>({ model, where }) : existing;
     // A repeated logout while delivery is pending must keep its observed
     // generation. A new grant always drains pending work before issuance.
     if (source === "revoke" && prior?.pending) return;
@@ -285,6 +289,26 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       change.user = userId;
     }
   }
+  // Better Auth exposes individual creates and version-guarded updates. Load
+  // prior versions in one indexed query per page, then write only changes.
+  async function stageInactive(tx: Database, users: string[], kinds: Source[]) {
+    for (let start = 0; start < users.length; start += 256) {
+      const page = users.slice(start, start + 256);
+      const keys = page.flatMap((user) => kinds.map((source) => keyOf(user, source)));
+      const prior = await tx.findMany<Projection>({
+        model,
+        where: [{ field: "key", operator: "in", value: keys }],
+        limit: keys.length,
+      });
+      const byKey = new Map(prior.map((row) => [row.key, row]));
+      for (const user of page) {
+        for (const source of kinds)
+          await stage(tx, user, source, false, [], "", byKey.get(keyOf(user, source)) ?? null);
+      }
+    }
+  }
+  const lifecycleSources: Source[] = o.scim ? (o.sso ? ["scim", "sso"] : ["scim"]) : ["sso"];
+
   function pendingVersion(row: Projection) {
     return [field("key", row.key), field("version", row.version), field("pending", true)];
   }
@@ -530,27 +554,29 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     const failures = results.filter((r) => r.status === "rejected").map((r) => r.reason);
     if (failures.length) throw new AggregateError(failures, "Antfly identity maintenance pending");
   }
-  async function clearSessions(tx: Database, userId: string) {
+  // Only the caller's exact predicate owns an already staged revocation
+  // or deactivation. Copies of the adapter may share this transaction.
+  const credentialDeletes = new WeakMap<
+    Parameters<DBAdapter["deleteMany"]>[0]["where"],
+    string[]
+  >();
+  async function clearSessions(tx: Database, owners: string[]) {
     for (const table of credentialModels) {
-      const where = [field("userId", userId)];
+      const where = [{ field: "userId", operator: "in" as const, value: owners }];
       // The caller has staged its own revocation or deactivation. Capture
       // the deleted sessions without also advancing the native generation.
-      if (table === "session") credentialDeletes.add(where);
+      if (table === "session") credentialDeletes.set(where, owners);
       await tx.deleteMany({ model: table, where });
     }
   }
   async function revoke(userId: string) {
     await database().transaction(async (tx) => {
       await stage(tx, userId, "revoke", false, []);
-      await clearSessions(tx, userId);
+      await clearSessions(tx, [userId]);
     });
     await flush(userId);
   }
 
-  // A session logout can be a delete or an expiry update. Capture the
-  // affected owners in the same transaction as the mutation. Better Auth's
-  // delete.after runs once per selected row, including preserved sessions.
-  const credentialDeletes = new WeakSet<Parameters<DBAdapter["deleteMany"]>[0]["where"]>();
   // Better Auth copies the endpoint context between middleware and handlers.
   // A shared Set survives those copies and is isolated from nested API calls.
   function deliveries(context?: object) {
@@ -582,6 +608,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
     type Attempt = {
       users: Set<string>;
+      covered: Set<string>;
       hooks?: Array<() => Promise<void>>;
       evictions?: Map<string, Set<string>>;
       missing?: Set<string>;
@@ -593,6 +620,50 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       addEviction(attempt.evictions, user, token);
     }
 
+    // Raw account deletes can span many users. Snapshot orphaned cache
+    // entries and capture physical keys before the user FK cascade. All
+    // predicates and writes use the same transaction as the guarded delete.
+    async function clearAccountSessions(
+      tx: DBTransactionAdapter,
+      attempt: Attempt,
+      owners: string[],
+      input: Bulk
+    ) {
+      if (!cache) return tx.deleteMany(input);
+      let deleted = 0;
+      await pooled(owners, owners.length, async (owner) => {
+        for (const ref of await cacheCandidates(ctx, owner)) evict(attempt, owner, ref.token);
+      });
+      type Key = { id: string; userId: string; token: string };
+      const pages = childPages<"userId", Key>(
+        tx,
+        "session",
+        "userId",
+        owners,
+        ["id", "userId", "token"],
+        256
+      );
+      for await (const page of pages) {
+        // Keep each guarded delete under SQLite's traditional parameter
+        // limit, including a full page of owner IDs and the token guards.
+        for (let i = 0; i < page.length; i += 256) {
+          const batch = page.slice(i, i + 256);
+          const count = await tx.deleteMany({
+            model: "session",
+            where: [
+              ...input.where,
+              { field: "id", operator: "in", value: batch.map((row) => row.id) },
+              { field: "token", operator: "in", value: batch.map((row) => row.token) },
+            ],
+          });
+          if (count !== batch.length) throw conflict;
+          deleted += count;
+          for (const row of batch) evict(attempt, row.userId, row.token);
+        }
+      }
+      return deleted;
+    }
+
     // Better Auth drains its callbacks *after* adapter.transaction returns.
     // Capture the active queue during a write, then append our callback only
     // once the successful attempt has finished registering application hooks.
@@ -600,8 +671,13 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>
     ) {
       const { result, attempt, jobs } = await adapter.transaction(async (tx) => {
-        const attempt: Attempt = { users: new Set() };
+        const attempt: Attempt = { users: new Set(), covered: new Set() };
         const result = await work(tx, attempt);
+        // A successful account deletion already advances the native
+        // credential generation. Wait for all user hooks and guarded writes
+        // before deciding which session logouts need a separate intent.
+        const revoke = [...attempt.users].filter((user) => !attempt.covered.has(user));
+        await stageInactive(tx, revoke.sort(), ["revoke"]);
         const jobs =
           attempt.evictions || attempt.missing
             ? await stageEvictions(
@@ -615,12 +691,10 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         return { result, attempt, jobs };
       });
       const { users, hooks } = attempt;
-      // Let Better Auth finish its account hooks (including its index
-      // maintenance) first. Drain all jobs together before native delivery.
-      if (jobs.length) {
-        if (hooks) hooks.push(() => finishEvictions(ctx, jobs));
-        else await finishEvictions(ctx, jobs);
-      }
+      // The underlying commit succeeded. Better Auth drains its hook queue
+      // when this wrapper returns, so even the first logout callback sees
+      // the committed cache state. Failed evictions remain in the outbox.
+      if (jobs.length) await finishEvictions(ctx, jobs);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -634,11 +708,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
       type Session = { id: string; userId: string; token: string; expiresAt: Date };
       type Update = Parameters<DBAdapter["update"]>[0];
-      async function revokeOwner(tx: DBTransactionAdapter, attempt: Attempt, owner: string) {
-        if (attempt.users.has(owner)) return;
-        await stage(tx, owner, "revoke", false, []);
-        attempt.users.add(owner);
-      }
 
       // Preserve the original update (including application fields). A future
       // expiry is a renewal and never needs a read or a projection write.
@@ -660,21 +729,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             outcome.count = update
               ? await tx.updateMany({ ...input, update })
               : await tx.deleteMany(input);
-            if (outcome.count && selection.liveOwner)
-              await revokeOwner(tx, attempt, selection.liveOwner);
+            if (outcome.count && selection.liveOwner) attempt.users.add(selection.liveOwner);
             return outcome;
           }
-          const clearing = credentialDeletes.has(where);
+          const clearing = credentialDeletes.get(where);
           if (clearing) {
-            if (!cache) {
-              outcome.count = await tx.deleteMany(input);
-              return outcome;
-            }
-            // Only clearSessions creates this predicate and has already
-            // staged the account-wide projection and credential cleanup.
-            const owner = where[0]?.value;
-            if (typeof owner !== "string") throw conflict;
-            for (const ref of await cacheCandidates(ctx, owner)) evict(attempt, owner, ref.token);
+            outcome.count = await clearAccountSessions(tx, attempt, clearing, input);
+            for (const owner of clearing) attempt.covered.add(owner);
+            return outcome;
           }
 
           const now = new Date();
@@ -711,15 +773,13 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             };
             if (model === "user") {
               const rows = await tx.findMany<{ id: string }>({ ...page, select: ["id"] });
-              // Use the same wrapped transaction for the credential sweep
-              // before the FK cascade can erase session keys. A lost user
-              // predicate rolls back the deactivation and cleanup together.
-              const scoped = wrap(tx, (work) => work(tx, attempt));
-              for (const { id } of rows) {
-                await stageDeactivation(scoped, id);
-                attempt.users.add(id);
+              const ids = rows.map((row) => row.id);
+              if (ids.length) {
+                const scoped = wrap(tx, (work) => work(tx, attempt));
+                await stageDeactivation(scoped, ids);
+                await apply(ids);
+                for (const owner of ids) attempt.users.add(owner);
               }
-              await apply(rows.map((r) => r.id));
               if (single || rows.length < limit) return outcome;
               after = rows[rows.length - 1]?.id;
               continue;
@@ -727,29 +787,24 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
             const rows = await tx.findMany<Session>({
               ...page,
-              select: clearing ? ["id", "userId", "token"] : ["id", "userId", "token", "expiresAt"],
+              select: ["id", "userId", "token", "expiresAt"],
             });
-            if (clearing) {
-              await apply(rows.map((r) => r.id));
-            } else {
-              // Classify the actual old values once, independently of caller
-              // predicates. Retry via rollback if a row crossed the boundary
-              // during selection. Housekeeping never revokes a newer login.
-              const live: Session[] = [];
-              const expired: string[] = [];
-              for (const row of rows) {
-                if (row.expiresAt > now) live.push(row);
-                else expired.push(row.id);
-              }
-              if (live.length && ctx.hasPlugin("oauth-provider")) await revokeGrants(tx, live, now);
-              await apply(
-                live.map((r) => r.id),
-                [{ field: "expiresAt", operator: "gt", value: now }]
-              );
-              await apply(expired, [{ field: "expiresAt", operator: "lte", value: now }]);
-              for (const owner of new Set(live.map((r) => r.userId)))
-                await revokeOwner(tx, attempt, owner);
+            // Classify the actual old values once, independently of caller
+            // predicates. Retry via rollback if a row crossed the boundary
+            // during selection. Housekeeping never revokes a newer login.
+            const live: Session[] = [];
+            const expired: string[] = [];
+            for (const row of rows) {
+              if (row.expiresAt > now) live.push(row);
+              else expired.push(row.id);
             }
+            if (live.length && ctx.hasPlugin("oauth-provider")) await revokeGrants(tx, live, now);
+            await apply(
+              live.map((r) => r.id),
+              [{ field: "expiresAt", operator: "gt", value: now }]
+            );
+            await apply(expired, [{ field: "expiresAt", operator: "lte", value: now }]);
+            for (const row of live) attempt.users.add(row.userId);
             if (cache) for (const row of rows) evict(attempt, row.userId, row.token);
             if (single || rows.length < limit) return outcome;
             after = rows[rows.length - 1]?.id;
@@ -903,15 +958,13 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     },
   } satisfies BetterAuthPlugin;
 
-  async function stageDeactivation(tx: Database, userId: string) {
-    const source = o.scim ? "scim" : "sso";
-    await stage(tx, userId, source, false, []);
-    if (o.sso && o.scim) await stage(tx, userId, "sso", false, []);
-    await clearSessions(tx, userId);
+  async function stageDeactivation(tx: Database, owners: string[]) {
+    await stageInactive(tx, owners, lifecycleSources);
+    await clearSessions(tx, owners);
   }
 
   async function deactivate(userId: string) {
-    await database().transaction((tx) => stageDeactivation(tx, userId));
+    await database().transaction((tx) => stageDeactivation(tx, [userId]));
     await flush(userId);
   }
 
@@ -957,17 +1010,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           input.sources.some((s) => s.connectionId !== o.scim?.connectionId)
         )
           throw denied();
+        if (!input.active) return stageDeactivation(tx.database, [input.userId]);
         await stage(
           tx.database,
           input.userId,
           "scim",
-          input.active,
+          true,
           input.grants.map((g) => g.role)
         );
-        if (!input.active) {
-          if (o.sso) await stage(tx.database, input.userId, "sso", false, []);
-          await clearSessions(tx.database, input.userId);
-        }
       },
     },
   };

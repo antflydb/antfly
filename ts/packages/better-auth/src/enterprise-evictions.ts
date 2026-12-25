@@ -87,7 +87,11 @@ export async function stageEvictions(
 
 // A single iterator shares the concurrency budget across all owners and all
 // pages. Don't allocate a promise for every key in a large account.
-async function pooled<T>(items: Iterable<T>, size: number, work: (item: T) => Promise<void>) {
+export async function pooled<T>(
+  items: Iterable<T>,
+  size: number,
+  work: (item: T) => Promise<void>
+) {
   const next = items[Symbol.iterator]();
   async function worker() {
     for (;;) {

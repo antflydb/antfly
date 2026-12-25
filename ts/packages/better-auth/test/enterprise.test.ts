@@ -469,7 +469,7 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     const operations = changes.length;
     await grant();
     expect(changes.slice(operations)).toContain("revoke_credentials");
-    // Ordinary session logout also records the intent before the delete.
+    // A failed session delete must roll back its logout intent.
     const logout = await ctx.internalAdapter.createSession(account);
     database.exec(`CREATE TRIGGER reject_logout BEFORE DELETE ON session
       BEGIN SELECT RAISE(ABORT,'logout rejected'); END`);
@@ -548,13 +548,15 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     // the original request lost access to Antfly after committing.
     await replay(true);
     await enterprise.flush(account);
+    await ctx.internalAdapter.createSession(account);
     unavailable = true;
     await ctx.internalAdapter.deleteUser(account);
     expect(await ctx.internalAdapter.findUserById(account)).toBeNull();
     unavailable = false;
     const afterDelete = changes.length;
     await replica.flush(account);
-    expect(changes.slice(afterDelete)).toContain("deactivate_user");
+    expect(changes.slice(afterDelete).filter((op) => op === "deactivate_user")).toHaveLength(1);
+    expect(changes.slice(afterDelete)).not.toContain("revoke_credentials");
   } finally {
     database.close();
   }
@@ -577,6 +579,10 @@ async function sessionFixture(
   const state = {
     unavailable: false,
     nativeReads: 0,
+    rejectRevoke: false,
+    revokeRequests: 0,
+    blockAccount: false,
+    onRead: undefined as ((key: string) => Promise<void>) | undefined,
     pauseResponse: undefined as (() => Promise<void>) | undefined,
     pluginVeto: "",
     userVeto: "",
@@ -586,7 +592,7 @@ async function sessionFixture(
     indexUnavailable: false,
     lookupUnavailable: false,
     onBefore: undefined as (() => Promise<void>) | undefined,
-    onAfter: undefined as (() => void) | undefined,
+    onAfter: undefined as ((token: string) => void | Promise<void>) | undefined,
     onDelete: undefined as ((key: string) => void) | undefined,
   };
   let generation = 1;
@@ -613,8 +619,11 @@ async function sessionFixture(
           : undefined;
       if (body?.change) {
         if (body.change.op === "deactivate_user") disabled.push(body.change.id);
-        else if (body.change.op === "revoke_credentials") revoked.push(body.change.id);
-        else expect(body.change.op).toBe("replace_roles");
+        else if (body.change.op === "revoke_credentials") {
+          state.revokeRequests++;
+          if (state.rejectRevoke) return Response.json({}, { status: 503 });
+          revoked.push(body.change.id);
+        } else expect(body.change.op).toBe("replace_roles");
         const revision = String(++generation);
         await state.pauseResponse?.();
         return Response.json({ revision, id: body.change.id });
@@ -677,6 +686,7 @@ async function sessionFixture(
       testUtils(),
     ],
     databaseHooks: {
+      user: { delete: { before: async () => (state.blockAccount ? (false as const) : undefined) } },
       session: {
         delete: {
           before: async ({ token }: { token: string }) => {
@@ -685,7 +695,7 @@ async function sessionFixture(
           },
           after: async ({ token }: { token: string }) => {
             state.ended.push(token);
-            state.onAfter?.();
+            await state.onAfter?.(token);
           },
         },
       },
@@ -695,6 +705,7 @@ async function sessionFixture(
           secondaryStorage: {
             get: async (key: string) => {
               state.cacheGets++;
+              await state.onRead?.(key);
               if (state.lookupUnavailable) throw new Error("cache lookup unavailable");
               if (state.indexUnavailable && key.startsWith("active-sessions-"))
                 throw new Error("secondary storage down");
@@ -842,6 +853,110 @@ it.each([
   }
   expect(revoked).toHaveLength(4);
 }, 30000);
+
+it.each([
+  false,
+  true,
+])("evicts committed sessions before logout callbacks with preserve=%s", async (preserve) => {
+  const { api, ctx, first, state, cache } = await sessionFixture({ secondary: true, preserve });
+  const observations: boolean[] = [];
+  const pending: string[] = [];
+  state.onAfter = async (token) => {
+    observations.push(cache.has(token) || !!(await api.findSession(token)));
+  };
+  for (let i = 0; i < 2; i++) pending.push((await api.createSession(first)).token);
+  await runWithTransaction(ctx.adapter, async () => {
+    for (const token of pending) await api.deleteSession(token);
+    expect(observations).toEqual([]);
+    expect(pending.every((token) => cache.has(token))).toBe(true);
+  });
+  expect(observations).toEqual([false, false]);
+  const final = await api.createSession(first);
+  await api.deleteUser(first);
+  expect(state.ended).toContain(final.token);
+  expect(observations).toEqual([false, false, false]);
+});
+
+it.each(
+  storageModes
+)("combines logout and account removal with secondary=$secondary preserve=$preserve", async (mode) => {
+  const { ctx, api, first, provision, owners, revoked, disabled, state, database, bridge } =
+    await sessionFixture(mode);
+  const other = await provision("ambient");
+  await api.createSession(first);
+  const session = await api.createSession(other);
+  state.rejectRevoke = true;
+  await api.deleteUser(first);
+  await runWithTransaction(ctx.adapter, async () => {
+    await api.deleteSession(session.token);
+    await api.deleteUser(other);
+  });
+  expect(state.revokeRequests).toBe(0);
+  expect(revoked).toEqual([]);
+  expect(disabled).toEqual([owners.get(first), owners.get(other)]);
+  expect(
+    database
+      .prepare("SELECT id FROM antflyIdentityProjection WHERE pending OR source='revoke'")
+      .all()
+  ).toEqual([]);
+  expect(await bridge.flush()).toBe(0);
+});
+
+it("uses the committed SCIM disable for a logout within the provisioning transaction", async () => {
+  const { ctx, first, api, bridge, disabled, owners, state } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const { token } = await api.createSession(first);
+  state.rejectRevoke = true;
+  await runWithTransaction(ctx.adapter, async () => {
+    const tx = await getCurrentAdapter(ctx.adapter);
+    await api.deleteSession(token);
+    await bridge.scim.projection.reconcileUser(
+      {
+        provisioningDomainId: "org",
+        userId: first,
+        active: false,
+        sources: [{ connectionId: "directory" }],
+        grants: [],
+      },
+      { database: tx }
+    );
+  });
+  expect(state.revokeRequests).toBe(0);
+  expect(disabled).toEqual([owners.get(first)]);
+  expect(await bridge.flush(first)).toBe(0);
+});
+
+it("retains logout when a user hook vetoes account deletion and preserves independent pending work", async () => {
+  const { api, first, owners, revoked, disabled, state, database, bridge } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const { token } = await api.createSession(first);
+  state.blockAccount = true;
+  state.rejectRevoke = true;
+  await api.deleteUser(first);
+  expect(await api.findUserById(first)).toBeTruthy();
+  expect(await api.findSession(token)).toBeNull();
+  expect(state.revokeRequests).toBe(1);
+  expect(disabled).toEqual([]);
+  const pending = () =>
+    database
+      .prepare(
+        "SELECT version,expectedGeneration FROM antflyIdentityProjection WHERE source='revoke' AND pending"
+      )
+      .get();
+  const earlier = pending();
+  expect(earlier?.expectedGeneration).toBe("1");
+  state.blockAccount = false;
+  await api.deleteUser(first);
+  expect(pending()).toEqual(earlier);
+  state.rejectRevoke = false;
+  expect(await bridge.flush(first)).toBe(2);
+  expect(revoked).toEqual([owners.get(first)]);
+  expect(disabled).toEqual([owners.get(first)]);
+});
 
 it("supports explicit credential cleanup and account deletion without OAuth tables", async () => {
   const { api, first, provision, bridge, revoked, disabled, state, owners } = await sessionFixture({
@@ -1498,6 +1613,110 @@ it("coalesces serial logout and raw deletes into one post-commit eviction batch"
   expect(revoked).toHaveLength(1);
   expect(state.ended).toHaveLength(tokens.length - 1);
 });
+
+it.each([
+  64, 257,
+])("batches cache snapshots, session selection and projection reads when deleting %i users", async (count) => {
+  const { cache, api, ctx, first, provision, state, disabled, revoked, database } =
+    await sessionFixture({ secondary: true, preserve: false });
+  const ids = [first];
+  for (let i = 1; i < count; i++) ids.push(await provision(`batch${i}`));
+  for (const id of ids) await api.createSession(id);
+  const other = await provision("excluded");
+  const kept = await api.createSession(other);
+  const prepare = database.prepare.bind(database);
+  let staging = true,
+    queries = 0,
+    reads = 0,
+    active = 0,
+    peak = 0;
+  database.prepare = (sql) => {
+    if (/^insert into "antflySessionCleanup"/i.test(sql)) staging = false;
+    if (staging) queries++;
+    return prepare(sql);
+  };
+  state.onRead = async (key) => {
+    if (!staging || !key.startsWith("active-sessions-")) return;
+    reads++;
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+  };
+  expect(
+    await ctx.adapter.deleteMany({
+      model: "user",
+      where: [{ field: "id", operator: "in", value: ids }],
+    })
+  ).toBe(ids.length);
+  expect(reads).toBe(ids.length);
+  expect(peak).toBe(64);
+  // One portable outbox insert per owner, plus page-wide selection and writes.
+  expect(queries).toBeLessThanOrEqual(ids.length + 7 * Math.ceil(ids.length / 256));
+  expect(disabled).toHaveLength(ids.length);
+  expect(revoked).toHaveLength(0);
+  expect([...cache.keys()].sort()).toEqual([kept.token, `active-sessions-${other}`].sort());
+  expect(await api.findSession(kept.token)).toBeTruthy();
+}, 30000);
+
+it("rolls back dense and sparse account pages together and seeks the session index on retry", async () => {
+  const { api, ctx, first, provision, disabled, database, cache } = await sessionFixture(
+    { secondary: true, preserve: true },
+    true
+  );
+  database.exec(
+    await readFile(new URL("../migrations/enterprise-session-indexes.sql", import.meta.url), "utf8")
+  );
+  const sparse = await provision("sparse");
+  const empty = await provision("empty");
+  const orphan = await api.createSession(sparse);
+  database.prepare("DELETE FROM session WHERE id=?").run(orphan.id);
+  await api.createSession(sparse);
+  const dense = await api.createSession(first);
+  database
+    .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024)
+    INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt)
+    SELECT printf('%08d',i),printf('key%08d',i),userId,expiresAt,createdAt,updatedAt FROM n,session WHERE id=?`)
+    .run(dense.id);
+  cache.set("key00001024", "database-only");
+  const remove = () =>
+    ctx.adapter.deleteMany({
+      model: "user",
+      where: [{ field: "id", operator: "in", value: [first, sparse, empty] }],
+    });
+  database.exec(
+    "CREATE TRIGGER cancel_delete BEFORE DELETE ON user BEGIN SELECT RAISE(ABORT,'cancelled'); END"
+  );
+  await expect(remove()).rejects.toThrow();
+  expect(database.prepare("SELECT count(*) n FROM session").get()?.n).toBe(1026);
+  expect(database.prepare("SELECT id FROM antflyIdentityProjection").all()).toEqual([]);
+  expect(cache.has(orphan.token)).toBe(true);
+  expect(disabled).toHaveLength(0);
+  database.exec("DROP TRIGGER cancel_delete");
+  const prepare = database.prepare.bind(database);
+  const plans: string[] = [];
+  database.prepare = (sql) => {
+    if (/select .*from "session" .*order by/i.test(sql)) {
+      const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+        ...Array(sql.match(/\?/g)?.length ?? 0).fill(1)
+      );
+      plans.push(rows.map((r) => String(r.detail)).join(" "));
+    }
+    return prepare(sql);
+  };
+  expect(await remove()).toBe(3);
+  expect(plans.length).toBeLessThanOrEqual(7);
+  expect(plans.filter((plan) => plan.includes("id>?"))).toHaveLength(4);
+  for (const plan of plans) {
+    // A multi-owner probe only orders by userId and can use either
+    // owner index. Dense ranges must seek directly to the ID cursor.
+    expect(plan).toMatch(/SEARCH session USING INDEX .* \(userId=\?/);
+    if (plan.includes("id>?")) expect(plan).toContain("antfly_session_owner_page");
+    expect(plan).not.toContain("TEMP B-TREE");
+  }
+  expect(disabled).toHaveLength(3);
+  expect(cache.size).toBe(0);
+  expect(prepare("SELECT id FROM session").all()).toHaveLength(0);
+}, 30000);
 
 it("seeks the owner and ID index across account cleanup pages", async () => {
   const { api, first, database, bridge } = await sessionFixture({

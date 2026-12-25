@@ -1,0 +1,80 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import type { DBTransactionAdapter } from "better-auth";
+
+// Better Auth can sort by only one field. Seek (parent, id) in two stages.
+// An IN query ordered by parent gives complete ranges except for its last
+// owner. Stream dense ranges by ID, never by a global cursor across ranges.
+export async function* childPages<
+  Parent extends string,
+  Row extends { id: string } & Record<Parent, string>,
+>(
+  tx: DBTransactionAdapter,
+  model: string,
+  parent: Parent,
+  ids: string[],
+  select: string[],
+  pageSize: number
+): AsyncGenerator<Row[]> {
+  const remaining = new Set(ids);
+  while (remaining.size) {
+    let owner = remaining.values().next().value;
+    if (!owner) throw new Error("Invalid parent ID");
+    if (remaining.size > 1) {
+      // One page of lookahead distinguishes a dense owner from a small
+      // tail. Each full probe consumes at least one page or identifies a
+      // whole owner to stream, regardless of the distribution.
+      const limit = 2 * pageSize;
+      const page = await tx.findMany<Row>({
+        model,
+        select,
+        where: [{ field: parent, operator: "in", value: [...remaining] }],
+        sortBy: { field: parent, direction: "asc" },
+        limit,
+      });
+      if (page.length < limit) {
+        yield page;
+        return;
+      }
+      const tail = page[page.length - 1];
+      if (!tail || !remaining.has(tail[parent])) throw new Error("Invalid child page");
+      owner = tail[parent];
+      const complete = page.filter((row) => row[parent] !== owner);
+      if (complete.length) {
+        for (const row of complete) remaining.delete(row[parent]);
+        yield complete;
+        if (complete.length > pageSize) continue;
+      }
+    }
+    remaining.delete(owner);
+    let cursor: string | undefined;
+    for (;;) {
+      const page: Row[] = await tx.findMany<Row>({
+        model,
+        select,
+        where: [
+          { field: parent, value: owner },
+          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+        ],
+        sortBy: { field: "id", direction: "asc" },
+        limit: pageSize,
+      });
+      yield page;
+      if (page.length < pageSize) break;
+      cursor = page[page.length - 1]?.id;
+    }
+  }
+}
