@@ -794,11 +794,12 @@ pub const FlashPrefillQueryLengthPolicy = enum {
     gemma4_q512_or_q3_v1,
     /// Two-KV-head paged F16 chunks through 128K; q1 stays on decode.
     paged_f16_q2_to_8192_128k_v2,
-    paged_f16_q2_to_2048_4k,
+    /// Sixteen-query-head paged F16 chunks through 256K on SM12.
+    paged_f16_q2_to_2048_256k,
 
     pub fn maxQueryRows(self: FlashPrefillQueryLengthPolicy) usize {
         return switch (self) {
-            .paged_f16_q2_to_2048_4k => 2048,
+            .paged_f16_q2_to_2048_256k => 2048,
             .paged_f16_q2_to_8192_128k_v2 => 8192,
             .gemma4_q512_or_q3_v1 => 512,
         };
@@ -806,7 +807,7 @@ pub const FlashPrefillQueryLengthPolicy = enum {
 
     pub fn maxContextTokens(self: FlashPrefillQueryLengthPolicy) usize {
         return switch (self) {
-            .paged_f16_q2_to_2048_4k => 4096,
+            .paged_f16_q2_to_2048_256k => 262144,
             .paged_f16_q2_to_8192_128k_v2 => 131072,
             .gemma4_q512_or_q3_v1 => 4096,
         };
@@ -814,7 +815,7 @@ pub const FlashPrefillQueryLengthPolicy = enum {
 
     pub fn accepts(self: FlashPrefillQueryLengthPolicy, q_len: usize, query_position_offset: usize) bool {
         return switch (self) {
-            .paged_f16_q2_to_2048_4k, .paged_f16_q2_to_8192_128k_v2 => q_len >= 2 and q_len <= self.maxQueryRows() and
+            .paged_f16_q2_to_2048_256k, .paged_f16_q2_to_8192_128k_v2 => q_len >= 2 and q_len <= self.maxQueryRows() and
                 query_position_offset <= self.maxContextTokens() - q_len,
             .gemma4_q512_or_q3_v1 => (q_len == 512 and
                 (query_position_offset == 0 or query_position_offset == 512 or
@@ -875,7 +876,7 @@ pub const FlashPrefillLowering = struct {
         if (self.kind != .prefill_flash or
             (self.head_dim != 256 and self.head_dim != 512) or
             (if (q16) self.kv_heads != @as(u8, if (self.head_dim == 256) 8 else 2) else self.query_heads != 8 or (self.kv_heads != 1 and self.kv_heads != 2)) or
-            self.query_length_policy != @as(FlashPrefillQueryLengthPolicy, if (q16) .paged_f16_q2_to_2048_4k else if (self.kv_heads == 2) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1) or
+            self.query_length_policy != @as(FlashPrefillQueryLengthPolicy, if (q16) .paged_f16_q2_to_2048_256k else if (self.kv_heads == 2) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1) or
             self.query_tile != (if (self.kv_heads != 1) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile) or
             self.key_tile != generated_flash_prefill_key_tile or
             self.page_size_tokens != generated_flash_prefill_page_size_tokens or
@@ -1819,7 +1820,7 @@ fn flashPrefillPlan(
             .key_tile = generated_flash_prefill_key_tile,
             .page_size_tokens = generated_flash_prefill_page_size_tokens,
             .sliding_window = sliding_window,
-            .query_length_policy = if (q16) .paged_f16_q2_to_2048_4k else if (wide) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1,
+            .query_length_policy = if (q16) .paged_f16_q2_to_2048_256k else if (wide) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1,
             .query_storage = .f32,
             .key_storage = .paged_f16,
             .value_storage = .paged_f16,

@@ -16,7 +16,7 @@
   "changed_instructions": [],
   "changed_resources": [],
   "original_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
-  "candidate_image_sha256": "ef2b7f6df587450398f192cb0ced7367451408f678de6f3d003d1a141f607dd3",
+  "candidate_image_sha256": "5f7edfbe6bbd092412efcdaf9025f33eda563d6d8b304fb78277afa36e7b86e0",
   "programs": [
     {
       "arch": "sm_100",

@@ -23368,6 +23368,36 @@ test "CUDA F16 GQA prefill identity-page contract is explicit and bounded" {
     );
 }
 
+test "SM121 Q16 Flash serves every chunk of a 262,144-token context" {
+    const Kind = cuda_kernel_renderer.FlashPrefillKernelKind;
+    for ([_]usize{ 4096, 7947, 31775, 262144 }) |total| {
+        const rows: usize = if (total % 2048 == 0) 2048 else total % 2048;
+        var request: GqaFlashPrefillRequest = .{
+            .base = .{ .batch = 1, .q_seq_len = rows, .kv_seq_len = total, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .mask_len = 0, .bias_mode = 0, .key_row_bytes = 4096, .base_key_row_bytes = 4096, .value_row_bytes = 4096, .block_count = 0, .page_size_tokens = 16, .format = 2, .value_format = 2, .physical_token_capacity = std.mem.alignForward(usize, total, 16), .block_table_present = false, .decode_scalars_present = false },
+            .compute_major = 12,
+            .compute_minor = 1,
+            .query_position_offset = total - rows,
+            .kv_position_offset = 0,
+            .sliding_window = 1024,
+            .total_sequence_len = total,
+        };
+        try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.both.select(request).?);
+        request.base.head_dim = 512;
+        request.base.num_kv_heads = 2;
+        request.base.key_row_bytes = 2048;
+        request.base.base_key_row_bytes = 2048;
+        request.base.value_row_bytes = 2048;
+        request.sliding_window = 0;
+        try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.both.select(request).?);
+        // One token past the window is not a chunk of this schedule.
+        request.total_sequence_len = 262144 + rows;
+        request.base.kv_seq_len = 262144 + rows;
+        request.query_position_offset = 262144;
+        request.base.physical_token_capacity = 262144 + 2048;
+        try std.testing.expect(Q16FlashPrefill.both.select(request) == null);
+    }
+}
+
 test "SM121 Q16 Flash requires explicit head scope and packed causal page geometry" {
     var request: GqaFlashPrefillRequest = .{
         .base = .{ .batch = 1, .q_seq_len = 2048, .kv_seq_len = 2048, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .mask_len = 0, .bias_mode = 0, .key_row_bytes = 4096, .base_key_row_bytes = 4096, .value_row_bytes = 4096, .block_count = 128, .page_size_tokens = 16, .format = 2, .value_format = 2, .physical_token_capacity = 4096, .block_table_present = true, .decode_scalars_present = false },
