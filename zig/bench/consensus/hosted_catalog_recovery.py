@@ -356,7 +356,7 @@ class ContendedCounter:
 
 def assert_mixed_document(reader, key, count, indexed, **options):
     _, retries = read_mixed_document(reader, key, count, indexed, **options)
-    return True, retries
+    return retries
 
 
 def read_mixed_document(

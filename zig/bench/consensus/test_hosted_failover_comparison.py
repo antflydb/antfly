@@ -18,6 +18,7 @@ from hosted_catalog_recovery import (
     ContendedCounter,
     CrashRead,
     UnconfirmedIncrement,
+    assert_mixed_document,
     catalog_sequence_identities,
     check_counter_history,
     check_unconfirmed_sequence,
@@ -379,6 +380,20 @@ class ComparisonTests(unittest.TestCase):
         receipts[2].check_recovery([True, True])
         with self.assertRaises(AssertionError):
             receipts[2].check_recovery([False, False])
+
+    def test_mixed_reads_return_only_retry_counts(self):
+        with patch(
+            "hosted_catalog_recovery.json_request",
+            side_effect=[
+                (504, b"request deadline exceeded"),
+                (200, b'{"count":1}'),
+                (404, b""),
+            ],
+        ):
+            self.assertEqual(
+                assert_mixed_document("peer", "row", 1, False), {"deadline": 1}
+            )
+            self.assertEqual(assert_mixed_document("peer", "deleted", None, False), {})
 
     def test_unconfirmed_crash_read_accepts_late_commit_but_checks_payload(self):
         with patch("hosted_catalog_recovery.json_request", return_value=(404, b"")):
