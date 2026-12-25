@@ -258,10 +258,10 @@ fn coordinator(driver: anytype, hint: Probe) !Probe {
     return current;
 }
 
-fn follower(driver: anytype, first: Probe, ordinal: usize) !Probe {
+fn follower(driver: anytype, first: Probe, ordinal: usize, action: Action) !Probe {
     const group = first.groups[ordinal];
     try driver.beginOperation();
-    const observed = try driver.read(group);
+    const observed = try driver.read(group, action);
     try observed.validate(group);
     if (observed.phase == .absent) return observed;
     if (observed.ordinal != ordinal or observed.count != first.count or
@@ -281,9 +281,12 @@ pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
     var first = try coordinator(driver, hint);
     const leader = first.groups[0];
     const others = first.groups[1..first.count];
-    if (first.certified == 0) {
+    // Trust only the live coordinator. A pre-existing seal can hide an
+    // interrupted retirement, even when the incoming hint predates it.
+    const already_sealed = first.certified != 0;
+    if (!already_sealed) {
         for (others, 1..) |group, i| {
-            const member = try follower(driver, first, i);
+            const member = try follower(driver, first, i, .resolve);
             if (member.retired != 0) return error.InvalidTimelineDecision;
             if (member.phase == first.phase) continue;
             if (first.phase == .committed and member.phase != .prepared) return error.IncompletePrepare;
@@ -295,9 +298,15 @@ pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
     }
     if (first.retired == 0) {
         for (others, 1..) |group, i| {
-            const member = try follower(driver, first, i);
-            if (member.phase != first.phase) return error.IncompleteDelivery;
-            if (member.retired == 0) try driver.send(group, .retire);
+            // The seal just verified the entire terminal roster. As in
+            // foreground delivery, each receiver rechecks the seal and
+            // handles a concurrent retirement through terminal replay.
+            if (already_sealed) {
+                const member = try follower(driver, first, i, .retire);
+                if (member.phase != first.phase) return error.IncompleteDelivery;
+                if (member.retired != 0) continue;
+            }
+            try driver.send(group, .retire);
         }
         try driver.send(leader, .retire);
         first = try coordinator(driver, hint);
@@ -305,7 +314,7 @@ pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
     }
     if (retry_cut == 0 or first.timestamp >= retry_cut) return;
     for (others, 1..) |group, i| {
-        const member = try follower(driver, first, i);
+        const member = try follower(driver, first, i, .purge);
         if (member.phase == .absent) continue;
         if (member.retired == 0) return error.IncompleteDelivery;
         try driver.send(group, .purge);
@@ -329,7 +338,8 @@ test "retained read client search cohort recovers through a delayed completed pr
             self.expires = operationDeadline(self.now);
         }
 
-        pub fn read(self: *@This(), group: u64) !Probe {
+        pub fn read(self: *@This(), group: u64, action: Action) !Probe {
+            try std.testing.expectEqual(Action.resolve, action);
             self.now += 350 * std.time.ns_per_ms;
             if (self.now >= self.expires) return error.Timeout;
             if (group == 16 and !self.resolved) return .{};
@@ -364,6 +374,8 @@ test "retained read client search cohort recovers through a delayed completed pr
     var driver = Fake{ .root = hint };
     try resumeDecision(&driver, hint, 0);
     try std.testing.expect(driver.root.retired == 1 and driver.now > operationDeadline(0));
+    // One probe per follower. The newly confirmed seal covers delivery.
+    try std.testing.expectEqual(15 * 350 * std.time.ns_per_ms, driver.now);
 }
 
 test "retained read client search cohort restarts every completion phase from durable state" {
@@ -373,14 +385,17 @@ test "retained read client search cohort restarts every completion phase from du
         sends: u32 = 0,
         drop: u32,
         interrupt_before_apply: bool = false,
+        reads: usize = 0,
 
         pub fn beginOperation(_: *@This()) !void {}
 
         pub fn coordinator(self: *@This()) !Probe {
             return self.root;
         }
-        pub fn read(self: *@This(), group: u64) !Probe {
+        pub fn read(self: *@This(), group: u64, action: Action) !Probe {
             try std.testing.expectEqual(2, group);
+            try std.testing.expectEqual(if (self.root.retired != 0) Action.purge else if (self.root.certified != 0) Action.retire else Action.resolve, action);
+            self.reads += 1;
             return self.other;
         }
         pub fn send(self: *@This(), group: u64, action: Action) !void {
@@ -450,6 +465,9 @@ test "retained read client search cohort restarts every completion phase from du
         try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&replacement, conflicting, 0));
         try std.testing.expectEqual(0, replacement.sends);
         try resumeDecision(&replacement, commit, 0);
+        // A lost seal or follower retirement reply requires a fresh
+        // observation. A fully retired coordinator requires no probes.
+        try std.testing.expectEqual(@as(usize, if (boundary == 4) 0 else 1), replacement.reads);
         try std.testing.expect(sameDecision(commit, replacement.root) and sameDecision(commit, replacement.other));
         try std.testing.expect(replacement.root.certified == 1 and replacement.root.retired == 1 and replacement.other.retired == 1);
         try std.testing.expectEqual(4, original.sends + replacement.sends);

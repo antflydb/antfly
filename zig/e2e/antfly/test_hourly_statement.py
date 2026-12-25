@@ -744,11 +744,21 @@ def test_recovery_trace_counts_only_known_stages():
         [
             "statement_recovery phase=aborted stage=driver_busy error=ReadUnavailable",
             "statement_recovery phase=committed stage=destination error=ReadUnavailable",
+            "statement_recovery phase=committed stage=read_resolve error=ReadUnavailable",
+            "statement_recovery phase=aborted stage=read_retire error=ReadUnavailable",
+            "statement_recovery phase=committed stage=read_purge error=ReadUnavailable",
+            "statement_recovery phase=aborted stage=read_private error=ReadUnavailable",
             "statement_recovery phase=aborted stage=driver_busy error=NotLeader",
             "statement_recovery phase=committed stage=private error=ReadUnavailable",
             "statement_recovery phase=committed stage=resolve error=ReadUnavailable extra",
         ]
-    ) == {"recovery_stage_driver_busy": 1, "recovery_stage_destination": 1}
+    ) == {
+        "recovery_stage_driver_busy": 1,
+        "recovery_stage_destination": 1,
+        "recovery_stage_read_resolve": 1,
+        "recovery_stage_read_retire": 1,
+        "recovery_stage_read_purge": 1,
+    }
 
 
 def admission_wait_counts(lines):
@@ -776,7 +786,8 @@ def admission_wait_counts(lines):
             stage = re.fullmatch(
                 r"statement_recovery phase=(?:begun|prepared|committed|aborted) "
                 r"stage=(hint|initial_proof|route|descriptor|binding|continuation|driver_busy|"
-                r"completed_prefix|leader_term|coordinator|participant|destination|resolve|"
+                r"completed_prefix|leader_term|coordinator|participant|read_resolve|read_retire|read_purge|"
+                r"destination|resolve|"
                 r"seal|retire|purge|abort) error=ReadUnavailable",
                 line.rstrip("\r\n"),
             )

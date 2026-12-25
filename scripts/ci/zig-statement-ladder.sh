@@ -106,6 +106,7 @@ for required in \
     "data raft read safety barrier releases canceled decision readback" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \
+    "recovers through a delayed completed prefix" \
     "restarts every completion phase from durable state" \
     "isolates transient owner admission from healthy windows" \
     "aligns sparse logical windows in bounded waves" \

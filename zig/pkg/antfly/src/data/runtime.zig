@@ -8702,7 +8702,7 @@ pub const DataServer = struct {
         // A failed observation may be retried by the next durable scan.
         // Keep the stage of the final failure without logging the table,
         // transaction, owner or request. This never controls retry policy.
-        const Stage = enum { hint, initial_proof, route, descriptor, binding, continuation, driver_busy, completed_prefix, leader_term, coordinator, participant, destination, resolve, seal, retire, purge, abort };
+        const Stage = enum { hint, initial_proof, route, descriptor, binding, continuation, driver_busy, completed_prefix, leader_term, coordinator, read_resolve, read_retire, read_purge, destination, resolve, seal, retire, purge, abort };
 
         fn mark(job: *@This(), stage: Stage) void {
             if (trace_statement_rounds or @import("builtin").is_test) job.stage = stage;
@@ -8759,7 +8759,7 @@ pub const DataServer = struct {
             var driver = TimelineRecoveryDriver{
                 .job = job,
                 .proof = proof,
-                .peers = .{ .server = server, .alloc = server.alloc, .table = job.table, .fence = fence, .deadline = deadline },
+                .peers = .{ .server = server, .alloc = server.alloc, .table = job.table, .fence = fence, .deadline = deadline, .cancellation = .fromAtomic(&server.background_jobs_shutdown) },
             };
             defer driver.peers.deinit();
             const recovery = @import("statement_recovery.zig");
@@ -8980,7 +8980,7 @@ pub const DataServer = struct {
             self.job.mark(.coordinator);
             var budget = ObservationBudget{ .deadline = self.peers.deadline };
             const result = while (true) {
-                break readStatementParticipant(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline) catch |err| {
+                break readStatementParticipantControlled(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline, self.peers.cancellation) catch |err| {
                     try self.job.server.waitForStatementObservation(&budget, err);
                     continue;
                 };
@@ -8989,8 +8989,13 @@ pub const DataServer = struct {
             return result;
         }
 
-        pub fn read(self: *@This(), group: u64) !@import("statement_entry.zig").ParticipantProbe {
-            self.job.mark(.participant);
+        pub fn read(self: *@This(), group: u64, action: @import("statement_recovery.zig").Action) !@import("statement_entry.zig").ParticipantProbe {
+            self.job.mark(switch (action) {
+                .resolve => .read_resolve,
+                .retire => .read_retire,
+                .purge => .read_purge,
+                .seal => return error.InvalidTimelineDecision,
+            });
             const result = try self.peers.read(group, self.job.id);
             try self.check();
             return result;
@@ -9088,6 +9093,7 @@ pub const DataServer = struct {
 
         fn select(self: *@This(), group: u64, budget: *ObservationBudget) !antfly.metadata_api.CatalogRouteFence {
             while (true) {
+                try self.cancellation.check();
                 return self.routeFor(group) catch |err| {
                     try self.cancellation.check();
                     try self.server.waitForStatementObservation(budget, err);
@@ -9160,7 +9166,6 @@ pub const DataServer = struct {
         peers: *StatementPeers,
         roster: *const Probe,
         id: [16]u8,
-        cancellation: antfly.db.types.CancellationToken,
         next: usize = 1,
         end: usize = 1,
         results: [width]anyerror!Probe = undefined,
@@ -9168,18 +9173,23 @@ pub const DataServer = struct {
         fn observe(peers: *const StatementPeers, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, result: *anyerror!Probe) void {
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
-            const local = StatementPeers{ .server = peers.server, .table = peers.table, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence };
+            // Worker tasks can poll the explicit thread-safe signal.
+            // Fallible checkpoints belong to the parent task.
+            const stop = peers.cancellation;
+            const local = StatementPeers{ .server = peers.server, .table = peers.table, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence, .cancellation = .{ .ptr = stop.ptr, .is_cancelled_fn = stop.is_cancelled_fn } };
             var budget = ObservationBudget{ .deadline = peers.deadline };
             result.* = local.readSelected(id, fence, &budget);
         }
 
         pub fn read(self: *@This(), group: u64, id: [16]u8) !Probe {
-            try self.cancellation.check();
+            try self.peers.cancellation.check();
             const held = self.roster;
             if (held.ordinal != 0 or held.count < 3) return self.peers.read(group, id);
             if (held.count > held.groups.len or self.next >= held.count or group != held.groups[self.next] or !std.meta.eql(id, self.id))
                 return error.InvalidTimelineDecision;
             if (self.next == self.end) {
+                const stop = self.peers.cancellation;
+                if (stop.check_fn != null and stop.is_cancelled_fn == null) return self.serial(group);
                 const runtime = self.peers.server.backend_runtime orelse return self.serial(group);
                 const io = runtime.apiIo() orelse return self.serial(group);
                 const end = @min(self.next + width, held.count);
@@ -9197,7 +9207,7 @@ pub const DataServer = struct {
                     } else observe(self.peers, fence, id, slot);
                 }
                 try work.await(io);
-                try self.cancellation.check();
+                try self.peers.cancellation.check();
                 self.end = end;
             }
             defer self.next += 1;
@@ -9299,13 +9309,13 @@ pub const DataServer = struct {
                 (held.phase == .committed or held.phase == .aborted) and
                 @import("statement_entry.zig").needsReplayConfirmation(alloc, table_name, group_id, req, held))
             {
-                const current = try readStatementParticipant(self, alloc, group_id, table_name, id, fence, probe_deadline);
+                const current = try readStatementParticipantControlled(self, alloc, group_id, table_name, id, fence, probe_deadline, route.visibility_cancellation);
                 if (try @import("statement_entry.zig").terminalReplay(alloc, table_name, group_id, req, current)) return null;
                 if (!std.meta.eql(current, held)) return error.ReadUnavailable;
             }
-            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline };
+            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation };
             defer peers.deinit();
-            var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id, .cancellation = route.visibility_cancellation };
+            var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id };
             if (txn == .resolve) {
                 const resolve = txn.resolve;
                 if (resolve.status == .pending) return error.InvalidTimelineDecision;
@@ -67456,7 +67466,16 @@ fn consumerTests() type {
                 // join before release, and an out-of-order consumer must fail.
                 var held = DataServer.DecisionReader.Probe{ .count = 3 };
                 @memcpy(held.groups[0..3], &[_]u64{ 11, 22, 33 });
-                var reader = DataServer.DecisionReader{ .peers = &peers, .roster = &held, .id = @splat(3), .cancellation = .none };
+                var reader = DataServer.DecisionReader{ .peers = &peers, .roster = &held, .id = @splat(3) };
+                var stop = std.atomic.Value(bool).init(true);
+                peers.cancellation = .fromAtomic(&stop);
+                try std.testing.expectError(error.Canceled, reader.read(22, reader.id));
+                try std.testing.expectError(error.Canceled, peers.read(22, reader.id));
+                var observation: anyerror!DataServer.DecisionReader.Probe = undefined;
+                DataServer.DecisionReader.observe(&peers, fence, reader.id, &observation);
+                try std.testing.expectError(error.Canceled, observation);
+                try std.testing.expectEqual(1, reader.next);
+                stop.store(false, .release);
                 try std.testing.expectError(error.InvalidTimelineDecision, reader.read(33, reader.id));
                 try std.testing.expectError(error.UnsupportedOperation, reader.read(22, reader.id));
                 try std.testing.expectError(error.UnsupportedOperation, reader.read(33, reader.id));
