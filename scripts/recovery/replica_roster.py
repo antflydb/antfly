@@ -127,6 +127,65 @@ def raft_bootstrap_placement(
     return first
 
 
+def voter_set_fingerprint(voters):
+    return hashlib.sha256(
+        b"antfly-raft-voter-set-v1\0"
+        + struct.pack(f">{len(voters) + 1}Q", len(voters), *sorted(voters))
+    ).digest()
+
+
+def raft_catalog_caught_up(statuses, voters, incarnation, cut):
+    """Require one stable term, the exact approved membership and local apply on every voter."""
+
+    def valid(value):
+        return type(value) is int and 0 < value < 2**64
+
+    if (
+        not valid(cut)
+        or not isinstance(incarnation, str)
+        or not re.fullmatch("[0-9a-f]{32}", incarnation)
+        or not isinstance(voters, (list, tuple))
+        or not voters
+        or not all(map(valid, voters))
+        or len(set(voters)) != len(voters)
+        or not isinstance(statuses, (list, tuple))
+        or len(statuses) != len(voters)
+    ):
+        return False
+    fingerprint = voter_set_fingerprint(voters).hex()
+    leadership = set()
+    for expected, status in zip(voters, statuses, strict=True):
+        if not isinstance(status, dict):
+            return False
+        node = status.get("metadata_raft_local_node_id")
+        term = status.get("metadata_raft_term")
+        leader = status.get("metadata_raft_leader_id")
+        applied = status.get("metadata_raft_applied_index")
+        committed = status.get("metadata_raft_commit_index")
+        count = status.get("metadata_raft_voter_count")
+        learners = status.get("metadata_raft_learner_count")
+        if (
+            not all(map(valid, (node, term, leader, applied, committed, count)))
+            or node != expected
+            or leader not in voters
+            or type(status.get("metadata_group_id")) is not int
+            or status.get("metadata_group_id") != RAFT_CATALOG_GROUP
+            or status.get("metadata_incarnation") != incarnation
+            or status.get("metadata_raft_role")
+            != ("leader" if node == leader else "follower")
+            or status.get("metadata_raft_local_voter") is not True
+            or count != len(voters)
+            or status.get("metadata_raft_voter_set_fingerprint") != fingerprint
+            or status.get("metadata_raft_joint_consensus") is not False
+            or type(learners) is not int
+            or learners != 0
+            or not cut <= applied <= committed
+        ):
+            return False
+        leadership.add((term, leader))
+    return len(leadership) == 1
+
+
 def stable_voter_reports(snapshot, expected, *, backend):
     return _stable_voter_reports(snapshot, expected, backend=backend) is True
 
@@ -182,10 +241,7 @@ def _stable_voter_reports(snapshot, expected, *, backend, incarnations=None):
             or len(set(voters)) != len(voters)
         ):
             return False
-        fingerprint = hashlib.sha256(
-            b"antfly-raft-voter-set-v1\0"
-            + struct.pack(f">{len(voters) + 1}Q", len(voters), *sorted(voters))
-        ).digest()
+        fingerprint = voter_set_fingerprint(voters)
         for voter in voters:
             report = reports.get((voter, group))
             if report is None:
@@ -663,6 +719,7 @@ class LiveReplicaOwners:
         self.replica_directories = set()
         self.backends = {}
         self.group_voters = {}
+        self.raft_catalogs = {}
         self._directories = {}
         self._wals = {}
         self._history = {}
@@ -844,6 +901,9 @@ class LiveReplicaOwners:
                 if metadata_roots.setdefault(RAFT_CATALOG_GROUP, root) != root:
                     raise ValueError("mixed Raft catalog roots")
                 metadata_roles.setdefault(RAFT_CATALOG_GROUP, set()).add(role)
+                self.raft_catalogs.setdefault(member["cluster"], set()).add(
+                    member["voter"]
+                )
                 expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
                 if directories.get(directory.absolute()) != expected:
                     raise ValueError("ambiguous Raft catalog directory")

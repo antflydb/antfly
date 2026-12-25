@@ -193,6 +193,7 @@ class RotatedMetadata:
     mount_sha256: str
     voter_generation: str | None = None
     backend: str = "quepaxa"
+    incarnation: str | None = None
 
     @property
     def refs(self):
@@ -248,6 +249,8 @@ def require_live_roster(rotations, members, *, rolling=None):
                 raise ValueError("consensus recovery differs from approved rotation")
             continue
         if isinstance(voter, RotatedMetadata):
+            if voter.backend == "raft" and member.get("cluster") != voter.incarnation:
+                raise ValueError("Raft catalog rotation differs from approved cluster")
             if member["stores"] != voter.successors:
                 raise ValueError("metadata recovery differs from approved rotation")
             continue
@@ -438,6 +441,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         plan["mount_sha256"],
         plan.get("voter_generation"),
         "raft" if raft else "quepaxa",
+        plan["incarnation"],
     )
 
 

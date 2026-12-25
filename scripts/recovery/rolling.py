@@ -31,6 +31,8 @@ from recovery.evidence import (
 from recovery.generations import current_generations
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
+    RAFT_CATALOG_GROUP,
+    raft_catalog_caught_up,
     check_committed_placements,
     placement_digest,
     planned_node,
@@ -669,6 +671,45 @@ def voter_rows(rows, *, observed, rolling=False):
     return members
 
 
+def _catalog_progress(previous, current):
+    # Both samples have already established a common term and leader.
+    term = current[0]["metadata_raft_term"]
+    old_term = previous[0]["metadata_raft_term"]
+    return (
+        term >= old_term
+        and (
+            term != old_term
+            or current[0]["metadata_raft_leader_id"]
+            == previous[0]["metadata_raft_leader_id"]
+        )
+        and all(
+            new[field] >= old[field]
+            for old, new in zip(previous, current, strict=True)
+            for field in ("metadata_raft_applied_index", "metadata_raft_commit_index")
+        )
+    )
+
+
+def require_raft_catalog_restart(
+    evidence, incarnation, nodes, previous_cut, previous_after=None
+):
+    """Replay the stable metadata membership and applied progress around a restart."""
+    if not isinstance(evidence, dict) or evidence.keys() != {"before", "cut", "after"}:
+        raise ValueError("missing Raft catalog restart observations")
+    before, cut, after = evidence["before"], evidence["cut"], evidence["after"]
+    if not raft_catalog_caught_up(before, nodes, incarnation, previous_cut) or (
+        previous_after is not None and not _catalog_progress(previous_after, before)
+    ):
+        raise ValueError("Raft catalog was not caught up before restart")
+    if (
+        not raft_catalog_caught_up(after, nodes, incarnation, cut)
+        or cut < max(row["metadata_raft_commit_index"] for row in before)
+        or not _catalog_progress(before, after)
+    ):
+        raise ValueError("Raft catalog did not apply the restart cut")
+    return cut
+
+
 def check_rolling_recovery(
     pins,
     final,
@@ -680,6 +721,7 @@ def check_rolling_recovery(
     *,
     audited_stores,
     key_index,
+    raft_catalogs=None,
     pending_transitions=None,
     progress=False,
     record_steps=False,
@@ -763,6 +805,28 @@ def check_rolling_recovery(
             if used or unknown or not required[cluster, voter] <= approved:
                 raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters, cluster=cluster)
+        catalog = (raft_catalogs or {}).get(cluster, set())
+        catalog_nodes = []
+        catalog_cut = 1
+        catalog_after = None
+        if catalog:
+            if (
+                pin.get("membership_format") != "catalog-groups-v1"
+                or not catalog <= voters
+            ):
+                raise ValueError("rolling Raft catalog requires its audited voter set")
+            for stage in (pin, *pin.get("membership_transitions", ())):
+                group = stage["groups"].get(str(RAFT_CATALOG_GROUP))
+                if (
+                    not group
+                    or "outgoing" in group
+                    or string_set(group["voters"]) != catalog
+                ):
+                    raise ValueError("rolling Raft catalog requires stable membership")
+            catalog_nodes = [planned_node(planned[cluster, v]) for v in catalog]
+            if None in catalog_nodes:
+                raise ValueError("Raft catalog requires numeric voter identities")
+            catalog_nodes.sort()
         live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0][0]
         group_count += len(pin["groups"])
@@ -787,6 +851,7 @@ def check_rolling_recovery(
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"transition"} if handoff else set())
+                | ({"raft_catalog"} if voter in catalog else set())
                 | {
                     "before_process",
                     "after_process",
@@ -802,6 +867,15 @@ def check_rolling_recovery(
                 or restart["membership_sha256"] != stage["membership_sha256"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
+            if voter in catalog:
+                catalog_cut = require_raft_catalog_restart(
+                    restart["raft_catalog"],
+                    cluster,
+                    catalog_nodes,
+                    catalog_cut,
+                    catalog_after,
+                )
+                catalog_after = restart["raft_catalog"]["after"]
             started = timestamp(restart["started_at"])
             if handoff:
                 transitions[voter], prior_views = verify_handoff(

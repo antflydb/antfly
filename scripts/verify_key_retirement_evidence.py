@@ -2319,6 +2319,7 @@ def match_voter_recovery(
             targets,
             now,
             audited_stores=audited_stores,
+            raft_catalogs=owners.raft_catalogs,
             key_index=key_index,
             pending_transitions=document.get("pending_transitions"),
             progress=progress,

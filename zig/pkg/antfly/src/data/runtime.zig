@@ -48525,6 +48525,7 @@ const RemoteMetadataSource = struct {
         var cut = snapshot;
         cut.status.metadata_epoch = 0;
         cut.status.metadata_raft_commit_index = 0;
+        cut.status.metadata_raft_applied_index = 0;
         cut.status.metrics = .{};
         try std.json.Stringify.value(cut, .{}, &writer.writer);
         var result: [32]u8 = undefined;
@@ -76011,10 +76012,12 @@ fn consumerTests() type {
             var append_progress = snapshot;
             append_progress.status.metadata_epoch = 900;
             append_progress.status.metadata_raft_commit_index = 901;
+            append_progress.status.metadata_raft_applied_index = 899;
             append_progress.status.metrics.read_index_requests = 902;
             _ = try source.acceptLinearizableSnapshot(try cloneAdminSnapshotOwned(alloc, append_progress), later);
             try std.testing.expectEqual(@as(u64, 900), source.cached_snapshot.?.status.metadata_epoch);
             try std.testing.expectEqual(@as(u64, 901), source.cached_snapshot.?.status.metadata_raft_commit_index);
+            try std.testing.expectEqual(@as(u64, 899), source.cached_snapshot.?.status.metadata_raft_applied_index);
             try std.testing.expectEqual(@as(usize, 902), source.cached_snapshot.?.status.metrics.read_index_requests);
             try std.testing.expectEqual(observed_fence, source.snapshot_fence_generation);
             try std.testing.expectEqual(head, source.cached_snapshot_head.?);

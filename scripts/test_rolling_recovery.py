@@ -2102,3 +2102,166 @@ def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
     assert not current_generations(prior)
     with pytest.raises(ValueError, match="unlisted Raft restart snapshot"):
         files.check("primary", ["1"], index)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("metadata_group_id", 1),
+        ("metadata_incarnation", "12" * 16),
+        ("metadata_raft_local_node_id", 3),
+        ("metadata_raft_term", 8),
+        ("metadata_raft_leader_id", 3),
+        ("metadata_raft_role", "candidate"),
+        ("metadata_raft_joint_consensus", True),
+        ("metadata_raft_voter_count", 4),
+        ("metadata_raft_voter_set_fingerprint", "fe" * 32),
+        ("metadata_raft_local_voter", False),
+        ("metadata_raft_learner_count", 1),
+        ("metadata_raft_applied_index", 49),
+        ("metadata_raft_applied_index", 55),
+        ("metadata_raft_applied_index", True),
+        ("metadata_raft_commit_index", 49),
+    ],
+)
+def test_raft_catalog_rotation_requires_all_voters_applied(field, value):
+    from recovery.replica_roster import raft_catalog_caught_up
+
+    voters, incarnation, statuses = catalog_sample()
+    assert raft_catalog_caught_up(statuses, voters, incarnation, 50)
+    assert not raft_catalog_caught_up(statuses[:-1], voters, incarnation, 50)
+    assert not raft_catalog_caught_up(statuses, voters, incarnation, 51)
+    statuses[1][field] = value
+    assert not raft_catalog_caught_up(statuses, voters, incarnation, 50)
+    del statuses[1][field]
+    assert not raft_catalog_caught_up(statuses, voters, incarnation, 50)
+
+
+def catalog_sample():
+    voters = [1, 2, 3]
+    incarnation = "ab" * 16
+    statuses = [
+        dict(
+            metadata_group_id=9223372036854775809,
+            metadata_incarnation=incarnation,
+            metadata_raft_local_node_id=node,
+            metadata_raft_term=7,
+            metadata_raft_leader_id=1,
+            metadata_raft_role="leader" if node == 1 else "follower",
+            metadata_raft_local_voter=True,
+            metadata_raft_voter_count=3,
+            metadata_raft_voter_set_fingerprint="dfdd4aa4929437c8f1374d06653ce611ad794fe76e47ec84be3bd85a0d5a3230",
+            metadata_raft_joint_consensus=False,
+            metadata_raft_learner_count=0,
+            metadata_raft_commit_index=54,
+            metadata_raft_applied_index=50,
+        )
+        for node in voters
+    ]
+    return voters, incarnation, statuses
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "cut", "behind", "term", "voters", "cluster", "opaque"]
+)
+def test_catalog_restart_evidence_gates_rolling_progress(fault):
+    from recovery.rolling import check_rolling_recovery, timestamp
+
+    nodes, cluster, before = catalog_sample()
+    after = deepcopy(before)
+    for row in after:
+        row["metadata_raft_commit_index"] = 61
+        row["metadata_raft_applied_index"] = 60
+    labels = ["1", "2", "3"]
+    groups = {"9223372036854775809": dict(voters=labels, quorum=2)}
+    pin = dict(
+        order=labels,
+        membership_format="catalog-groups-v1",
+        membership_sha256=digest([cluster, groups]),
+        groups=groups,
+        initial_processes={v: "old-" + v for v in labels},
+        keyrings={v: ["new"] for v in labels},
+    )
+    planned = {
+        (cluster, v): dict(
+            cluster=cluster, voter=v, rollout="upgrade", scope_id=v, stores={v: "new"}
+        )
+        for v in labels
+    }
+    restart = dict(
+        membership_sha256=pin["membership_sha256"],
+        ready_before=labels,
+        ready_after=labels,
+        before_process="old-1",
+        after_process="new-1",
+        processes_before_sha256=digest(pin["initial_processes"]),
+        processes_after_sha256=digest({**pin["initial_processes"], "1": "new-1"}),
+        ready_during=["2", "3"],
+        started_at="2026-01-01T00:01:00Z",
+        available_keys=["new"],
+        raft_catalog=dict(before=before, cut=60, after=after),
+    )
+    if fault == "missing":
+        del restart["raft_catalog"]
+    elif fault == "cut":
+        restart["raft_catalog"]["cut"] = 53
+    elif fault == "behind":
+        after[0]["metadata_raft_applied_index"] = 59
+    elif fault == "term":
+        for row in after:
+            row["metadata_raft_term"] = 6
+    elif fault == "voters":
+        after[0]["metadata_raft_local_node_id"] = nodes[1]
+    elif fault == "cluster":
+        before[2]["metadata_incarnation"] = "12" * 16
+    elif fault == "opaque":
+        del pin["membership_format"]
+
+    def check():
+        return check_rolling_recovery(
+            {cluster: pin},
+            {},
+            planned,
+            {
+                (cluster, "1"): dict(
+                    scope_id="1", restart=restart, recovered_at="2026-01-01T00:02:00Z"
+                )
+            },
+            {v: ({}, dict(completed_at="2026-01-01T00:00:00Z")) for v in labels},
+            ["old"],
+            timestamp("2026-01-01T00:03:00Z"),
+            key_index={},
+            audited_stores={key: row["stores"] for key, row in planned.items()},
+            raft_catalogs={cluster: set(labels)},
+            progress=True,
+        )
+
+    if fault:
+        with pytest.raises(ValueError, match="Raft catalog|missing restart evidence"):
+            check()
+    else:
+        assert check()["steps"][cluster]["voter"] == "2"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["metadata_raft_term", "metadata_raft_applied_index", "metadata_raft_commit_index"],
+)
+def test_catalog_restart_rejects_regression_between_receipts(field):
+    from recovery.rolling import require_raft_catalog_restart
+
+    nodes, cluster, before = catalog_sample()
+    previous = deepcopy(before)
+    for row in previous:
+        row[field] += 1
+    after = deepcopy(before)
+    for row in after:
+        row["metadata_raft_applied_index"] = 54
+    with pytest.raises(ValueError, match="before restart"):
+        require_raft_catalog_restart(
+            {"before": before, "cut": 54, "after": after},
+            cluster,
+            nodes,
+            50,
+            previous,
+        )

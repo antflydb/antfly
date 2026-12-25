@@ -69,6 +69,9 @@ SESSION_CASES = {
     f"test_encrypted_{backend}_session_expiry": (None,)
     for backend in ("raft", "quepaxa")
 }
+RAFT_CATALOG_CASE = (
+    "test_backup_restore.py::test_encrypted_raft_rolling_catalog_rotation"
+)
 DISCONNECT_CASES = {
     f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
     for backend in ("raft", "quepaxa")
@@ -323,6 +326,7 @@ FOCUSED = {
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
             **SESSION_CASES,
+            "test_encrypted_raft_rolling_catalog_rotation": (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
             "test_raft_encrypted_frozen_generation": (None,),
@@ -858,6 +862,31 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") == "commit_disconnect"
         ]
+        rotations = [
+            prop.get("value")
+            for prop in case.findall("./properties/property")
+            if prop.get("name") == "raft_catalog_rotation"
+        ]
+        if name == RAFT_CATALOG_CASE or rotations:
+            if name != RAFT_CATALOG_CASE or len(rotations) != 1 or not rotations[0]:
+                raise ValueError("missing or misplaced Raft catalog rotation evidence")
+            steps = json.loads(rotations[0])
+            if (
+                not isinstance(steps, list)
+                or len(steps) != 3
+                or any(
+                    not isinstance(step, list)
+                    or len(step) != 2
+                    or any(type(n) is not int or not 0 < n < 2**64 for n in step)
+                    for step in steps
+                )
+                or {node for node, _ in steps} != {1, 2, 3}
+                or not steps[0][1] < steps[1][1] < steps[2][1]
+            ):
+                raise ValueError("invalid Raft catalog rotation evidence")
+            timings["raft_catalog_rotation"] = [
+                {"voter": node, "applied_through": cut} for node, cut in steps
+            ]
         if name in DISCONNECT_CASES or receipts:
             backend = DISCONNECT_CASES.get(name)
             valid = {

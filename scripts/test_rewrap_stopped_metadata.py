@@ -695,6 +695,7 @@ def test_raft_catalog_fleet_reconciles_one_ring_and_two_owners(rotated_catalog, 
 
     root, copies, rows, member, pin, docs, final = rotated_catalog
     plan = json.loads(docs["plan"])
+    member["cluster"] = plan["incarnation"]
     if fault == "backend":
         plan["backend"] = "quepaxa"
     elif fault == "owner":
@@ -734,6 +735,9 @@ def test_raft_catalog_fleet_reconciles_one_ring_and_two_owners(rotated_catalog, 
             "other",
         }
         assert rotations["metadata", 2].predecessors == {"metadata-0"}
+        if fault is None:
+            with pytest.raises(ValueError, match="approved cluster"):
+                fleet.require_live_roster(rotations, [dict(member, cluster="ac" * 16)])
         fleet.require_live_roster(rotations, [member])
 
     if fault:

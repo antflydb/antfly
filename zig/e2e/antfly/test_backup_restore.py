@@ -2189,6 +2189,7 @@ def _metadata_status_observations(statuses: list[dict | None]) -> list[dict | No
         "metadata_raft_leader_id",
         "metadata_raft_term",
         "metadata_raft_commit_index",
+        "metadata_raft_applied_index",
         "metadata_raft_local_voter",
     )
     return [
@@ -11476,6 +11477,10 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
                 else:
                     db.execute(create)
                 issuer = cluster.pgwire_ports.index(db.info.port)
+                if backend == "raft":
+                    incarnation = _check_response(
+                        cluster.metadata_snapshot_response(issuer, request_timeout_s=5)
+                    )["status"]["metadata_incarnation"]
                 db.execute("BEGIN")
                 db.execute("TRUNCATE lost_commit")
                 with db.cursor().copy(
@@ -11551,7 +11556,7 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
                     check_reopened = _rotate_stopped_metadata(
                         binary,
                         cluster.root,
-                        secrets.token_hex(16),
+                        incarnation,
                         {
                             node: cluster.root / f"metadata-{node}-replicas"
                             for node in members
@@ -11646,6 +11651,182 @@ def _quepaxa_session_keys(monkeypatch, work):
     return rings
 
 
+@e2e_resource("antfly_process")
+def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
+    """Keep a writable majority while replacing the catalog wrapping key."""
+    from encrypted_volumes import encrypted_image
+    from test_encrypted_volume_recovery import keyring
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from recovery.replica_directories import raft_catalog_stores
+    from recovery.replica_roster import raft_catalog_caught_up
+    from recovery.rolling import require_raft_catalog_restart
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    with encrypted_image("raft-rolling-catalog") as work:
+        next_ring = keyring(work / "next.json", "METADATA-next")
+        cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            query = "SELECT amount, note FROM rolling_catalog ORDER BY id"
+            marker = secrets.token_hex(32)
+            with cluster.connect() as db:
+                db.execute(
+                    "CREATE TABLE rolling_catalog (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                )
+                db.execute(f"INSERT INTO rolling_catalog VALUES (1, 0, '{marker}')")
+                leader = cluster.pgwire_ports.index(db.info.port)
+            incarnation = _check_response(
+                cluster.metadata_snapshot_response(leader, request_timeout_s=5)
+            )["status"]["metadata_incarnation"]
+            assert re.fullmatch("[0-9a-f]{32}", incarnation)
+
+            def position():
+                statuses = cluster.metadata_statuses()
+                current = metadata_quorum_leader_id(statuses, cluster_size=3)
+                if current is None:
+                    return None
+                return int(statuses[current - 1]["metadata_raft_commit_index"])
+
+            def caught_up(cut):
+                statuses = cluster.metadata_statuses()
+                if raft_catalog_caught_up(statuses, [1, 2, 3], incarnation, cut):
+                    return statuses
+
+            cut = wait_until(position, timeout_s=30)
+            assert cut
+            order = [leader, *(i for i in range(3) if i != leader)]
+            identities = set()
+            steps = []
+            for amount, index in enumerate(order, 1):
+                before = wait_until(partial(caught_up, cut), timeout_s=30)
+                assert before, _metadata_status_observations(
+                    cluster.last_metadata_statuses
+                )
+                proc = cluster.metadata_procs[index]
+                proc.kill()
+                proc.wait(timeout=10)
+                node = index + 1
+                root = cluster.root / f"metadata-{node}-replicas"
+                _assert_markers_absent(root, [marker.encode()])
+                command, plan = _metadata_rotation_plan(
+                    binary,
+                    "raft",
+                    node,
+                    root,
+                    work / f"plan-{node}.json",
+                    incarnation,
+                    rings,
+                    {"METADATA": next_ring},
+                )
+
+                def step(*args):
+                    return json.loads(
+                        subprocess.check_output([*command, *args], timeout=30)
+                    )
+
+                partial_result = step("--advance")
+                assert partial_result["pending"] == ["apply"]
+                assert step() == partial_result
+                with cluster.connect_after_recovery() as db:
+                    assert db.info.port != cluster.pgwire_ports[index]
+                    assert (
+                        db.execute(
+                            "UPDATE rolling_catalog SET amount = amount + 1 WHERE id = 1"
+                        ).rowcount
+                        == 1
+                    )
+                    assert db.execute(query).fetchall() == [(amount, marker)]
+                previous = cut
+                cut = wait_until(position, timeout_s=30)
+                assert cut and cut > previous
+                completed = step("--advance")
+                assert completed["pending"] == [] and step("--advance") == completed
+                for label, target in raft_catalog_stores(node).items():
+                    path = root / target.path
+                    row = _verify_directory_key(
+                        binary, path, target.owner, next_ring, "METADATA-next"
+                    )
+                    assert row == completed["stores"][label]
+                    assert row["store_id"] == plan["stores"][label]["store_id"]
+                    identities.add(row["store_id"])
+                    _verify_directory_key(
+                        binary,
+                        path,
+                        target.owner,
+                        rings["METADATA"],
+                        None,
+                        require_unavailable=True,
+                    )
+                cluster.process_env["ANTFLY_RAFT_METADATA_KEYRING"] = str(next_ring)
+                cluster.restart_crashed_node(metadata=True, index=index)
+                after = wait_until(partial(caught_up, cut), timeout_s=45)
+                assert after, _metadata_status_observations(
+                    cluster.last_metadata_statuses
+                )
+                require_raft_catalog_restart(
+                    {"before": before, "cut": cut, "after": after},
+                    incarnation,
+                    [1, 2, 3],
+                    previous,
+                )
+                steps.append([node, cut])
+            assert len(identities) == 6
+            cluster.restart_cold_majority(metadata=True, voters=(order[0], order[2]))
+            with cluster.connect_after_recovery() as db:
+                assert wait_until(
+                    partial(_frozen_read, db, query, [(3, marker)]), timeout_s=45
+                )
+        finally:
+            cluster.stop()
+    request.node.user_properties.append(("raft_catalog_rotation", json.dumps(steps)))
+    record_volume_evidence(request)
+
+
+def _metadata_rotation_plan(
+    binary,
+    backend,
+    node,
+    root,
+    plan,
+    incarnation,
+    rings,
+    next_rings,
+    *,
+    agent_group=None,
+    voter_generation=None,
+):
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
+        "--backend",
+        backend,
+        "--antfly",
+        binary,
+        "--root",
+        root,
+        "--node",
+        str(node),
+        "--incarnation",
+        incarnation,
+    ]
+    if agent_group is not None:
+        command.extend(["--agent-group", str(agent_group)])
+    if voter_generation is not None:
+        command.extend(["--voter-generation", voter_generation])
+    for role in next_rings:
+        command.extend(["--" + role.lower(), rings[role], next_rings[role]])
+    raw = subprocess.check_output(command, timeout=30)
+    plan.write_bytes(raw)
+    command.extend(
+        ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
+    )
+    document = json.loads(raw)
+    return command, document
+
+
 def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     work = cluster.root
     return _rotate_stopped_metadata(
@@ -11733,33 +11914,18 @@ def _rotate_stopped_metadata(
         profiles[successor] = {"keyring": str(next_rings[role])}
 
     def plan_rotation(node, root, plan):
-        command = [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
-            "--backend",
-            backend,
-            "--antfly",
+        command, document = _metadata_rotation_plan(
             binary,
-            "--root",
+            backend,
+            node,
             root,
-            "--node",
-            str(node),
-            "--incarnation",
+            plan,
             incarnation,
-        ]
-        if agent_group is not None:
-            command.extend(["--agent-group", str(agent_group)])
-        if voter_generation is not None and root != prior_root:
-            command.extend(["--voter-generation", voter_generation])
-        for role in key_roles:
-            command.extend(["--" + role.lower(), rings[role], next_rings[role]])
-        raw = subprocess.check_output(command, timeout=30)
-        plan.write_bytes(raw)
-        command.extend(
-            ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
+            rings,
+            next_rings,
+            agent_group=agent_group,
+            voter_generation=voter_generation if root != prior_root else None,
         )
-        document = json.loads(raw)
         mounts[root] = document["mount_sha256"]
         return command, document["stores"]
 

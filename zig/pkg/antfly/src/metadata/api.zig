@@ -85,6 +85,7 @@ pub const MetadataStatus = struct {
     metadata_raft_leader_id: ?u64 = null,
     metadata_raft_term: u64 = 0,
     metadata_raft_commit_index: u64 = 0,
+    metadata_raft_applied_index: u64 = 0,
     metadata_raft_local_voter: bool = false,
     metadata_raft_voter_count: usize = 0,
     metadata_raft_voter_set_fingerprint: ?MetadataRaftVoterSetFingerprint = null,

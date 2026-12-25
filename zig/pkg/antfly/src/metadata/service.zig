@@ -20699,6 +20699,7 @@ fn applyMetadataRaftTopology(status: *MetadataStatus, observation: ServiceGroupR
     status.metadata_raft_leader_id = observation.leader_id;
     status.metadata_raft_term = observation.term;
     status.metadata_raft_commit_index = observation.commit_index;
+    status.metadata_raft_applied_index = observation.applied_index;
     status.metadata_raft_local_voter = observation.local_voter;
     status.metadata_raft_voter_count = observation.voter_count;
     status.metadata_raft_voter_set_fingerprint = observation.voter_set_fingerprint;
@@ -22716,6 +22717,7 @@ pub fn snapshotStatusWithOptions(
         .metadata_raft_leader_id = metadata_raft.leader_id,
         .metadata_raft_term = metadata_raft.term,
         .metadata_raft_commit_index = metadata_raft.commit_index,
+        .metadata_raft_applied_index = metadata_raft.applied_index,
         .metadata_raft_local_voter = metadata_raft.local_voter,
         .metadata_raft_voter_count = metadata_raft.voter_count,
         .metadata_raft_voter_set_fingerprint = metadata_raft.voter_set_fingerprint,
@@ -26961,6 +26963,7 @@ test "metadata http service catalog cache is independent from volatile projectio
     stale_status.metadata_raft_leader_id = 99;
     stale_status.metadata_raft_term += 100;
     stale_status.metadata_raft_commit_index += 100;
+    stale_status.metadata_raft_applied_index += 100;
     stale_status.metadata_raft_local_voter = false;
     stale_status.metadata_raft_voter_count = 99;
     stale_status.metadata_raft_voter_set_fingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".*;
@@ -26984,6 +26987,7 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectEqual(live_raft.leader_id, fallback_status.metadata_raft_leader_id);
     try std.testing.expectEqual(live_raft.term, fallback_status.metadata_raft_term);
     try std.testing.expectEqual(live_raft.commit_index, fallback_status.metadata_raft_commit_index);
+    try std.testing.expectEqual(live_raft.applied_index, fallback_status.metadata_raft_applied_index);
     try std.testing.expectEqual(live_raft.local_voter, fallback_status.metadata_raft_local_voter);
     try std.testing.expectEqual(live_raft.voter_count, fallback_status.metadata_raft_voter_count);
     try std.testing.expectEqual(live_raft.voter_set_fingerprint, fallback_status.metadata_raft_voter_set_fingerprint);

@@ -49,8 +49,8 @@ cannot establish recovery or the completeness of the supplied disk list.
 
 Stop the voter and exclude concurrent writers. Keep the plan, CLI and
 keyrings outside the replica root. Use the same 32-character lowercase hex
-`--incarnation` from the operator's inventory for every voter of this
-catalog. It groups the rotation records. The Raft envelopes themselves
+`--incarnation` from the catalog's `metadata_incarnation` for every voter.
+The fleet plan must use that value as the recovery member's `cluster`. The Raft envelopes themselves
 authenticate the group, node and store role.
 
 ```sh
@@ -84,6 +84,37 @@ are complete. The local encrypted APFS drill verified a three-voter
 offline rotation, an independently rewrapped retained disk and recovery of
 a transaction receipt with the original issuer offline. Rolling rotation
 under concurrent production traffic requires separate qualification.
+
+### Evidence for rolling catalog restarts
+
+Pin the stable catalog roster with `membership_format` set to
+`catalog-groups-v1` and group `9223372036854775809`. Each rolling restart
+receipt for a Raft catalog voter must include `restart.raft_catalog`.
+Record these fields using the authenticated status of each metadata voter.
+
+| Field | Required observation |
+|---|---|
+| `before` | Array of `/metadata/v1/status` responses ordered by ascending numeric node ID before stopping the voter. |
+| `cut` | Leader commit index sampled from the remaining quorum before rejoining. It must cover every pre-restart commit index. |
+| `after` | Same ordered status array after rejoining. Each local `metadata_raft_applied_index` must reach the cut. |
+
+The verifier recomputes the roster fingerprint and checks the cluster,
+node IDs, leader, term, voter count and local applied positions. It rejects
+learners, joint membership, an incomplete sample or a returning voter with
+only commit progress. Wait for membership changes to settle before using
+this stable-roster procedure. Preserve process identities, local reads and
+readiness observations in the existing rolling recovery receipt as well.
+A later sample must preserve or advance each node's commit and applied
+indexes. A leader change requires a newer term.
+
+The local `test_encrypted_raft_rolling_catalog_rotation` qualification on
+encrypted APFS stopped the leader first, then each remaining voter once.
+It committed one SQL update during each outage, checked catch-up on all
+three nodes and verified six distinct stores with the successor ring.
+The predecessor ring failed to unwrap every rotated envelope. A cold
+majority returned all three updates. This covers a stable three-voter
+catalog and a single writer. It does not qualify a concurrent membership
+change or a hosted KMS rollout.
 
 ## Encrypt paired backups
 
