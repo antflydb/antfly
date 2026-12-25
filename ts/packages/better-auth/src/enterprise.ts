@@ -42,6 +42,7 @@ import {
   installSessionLogout,
   otherSessionLogout,
   selectedLogout,
+  sessionRemoved,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -729,7 +730,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             outcome.count = update
               ? await tx.updateMany({ ...input, update })
               : await tx.deleteMany(input);
-            if (outcome.count && selection.liveOwner) attempt.users.add(selection.liveOwner);
+            if (outcome.count && selection.liveOwners) {
+              for (const owner of selection.liveOwners) attempt.users.add(owner);
+            }
             return outcome;
           }
           const clearing = credentialDeletes.get(where);
@@ -857,7 +860,10 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               for (const token of missing) attempt.missing.add(token);
             }
           };
-          return fn(Object.assign(scoped, { [collectLogout]: collect }));
+          const removed = (owner: string, token: string) =>
+            attempt.evictions?.get(owner)?.has(token) === true ||
+            attempt.missing?.has(token) === true;
+          return fn(Object.assign(scoped, { [collectLogout]: collect, [sessionRemoved]: removed }));
         }),
     };
     return wrapped;

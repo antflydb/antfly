@@ -103,18 +103,19 @@ function installAccountCleanup(ctx: AuthContext) {
 // Only the exact predicate constructed for an already enumerated logout
 // owns its eviction. Sharing a transaction or endpoint does not transfer it.
 type Predicate = Parameters<DBTransactionAdapter["deleteMany"]>[0]["where"];
-const selections = new WeakMap<Predicate, { liveOwner?: string }>();
+const selections = new WeakMap<Predicate, { liveOwners?: readonly string[] }>();
 export function selectedLogout(where: Predicate) {
   return selections.get(where);
 }
-function selectedWhere(where: Predicate, liveOwner?: string) {
-  selections.set(where, { liveOwner });
+function selectedWhere(where: Predicate, liveOwners?: readonly string[]) {
+  selections.set(where, { liveOwners });
   return where;
 }
 
 // The adapter belongs to a single transaction attempt. Copies made for
 // plugin hooks inherit this symbol without sharing state across retries.
 export const collectLogout = Symbol("antfly.collectLogout");
+export const sessionRemoved = Symbol("antfly.sessionRemoved");
 export type CollectLogout = (removed: Map<string, Set<string>>, missing?: Set<string>) => void;
 
 export async function cacheCandidates(ctx: AuthContext, userId: string) {
@@ -229,11 +230,11 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
         ...(!batch ? { sortBy: { field: "id", direction: "asc" as const } } : {}),
         limit: sessionBatch,
       });
-      const expired: string[] = [];
-      const approved = new Map<string, Selection[]>();
+      const expired: Selection[] = [];
+      const approved: Selection[] = [];
       for (const row of rows) {
         if (row.expiresAt <= now) {
-          expired.push(row.id);
+          expired.push(row);
           evictions?.record(row, true);
           continue;
         }
@@ -244,35 +245,32 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
           if (deletingUser) throw new Error("Account deletion blocked by session policy");
           continue;
         }
-        const selected = approved.get(row.userId) ?? [];
-        selected.push(row);
-        approved.set(row.userId, selected);
+        approved.push(row);
       }
-      if (expired.length) {
-        await tx.deleteMany({
-          model: "session",
-          where: selectedWhere([
-            { field: "id", operator: "in", value: expired },
-            { field: "expiresAt", operator: "lte", value: now },
-          ]),
-        });
-      }
-      if (oauth && approved.size) await revokeGrants(tx, [...approved.values()].flat(), now);
-      for (const [owner, selected] of approved) {
+      // One guarded mutation per lifetime class, even when every token
+      // belongs to a different owner. Check the result for expired rows
+      // too: renewal during a hook must roll back the entire selection.
+      async function end(selected: Selection[], active: boolean) {
+        if (!selected.length) return;
+        const owners = [...new Set(selected.map((s) => s.userId))];
         const where = selectedWhere(
           [
-            live,
-            { field: "userId", value: owner },
-            { field: "id", operator: "in" as const, value: selected.map((s) => s.id) },
-            { field: "token", operator: "in" as const, value: selected.map((s) => s.token) },
+            active ? live : { field: "expiresAt", operator: "lte", value: now },
+            { field: "userId", operator: "in", value: owners },
+            { field: "id", operator: "in", value: selected.map((s) => s.id) },
+            { field: "token", operator: "in", value: selected.map((s) => s.token) },
           ],
-          owner
+          active ? owners : undefined
         );
-        const count = preserve
-          ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
-          : await tx.deleteMany({ model: "session", where });
+        const count =
+          active && preserve
+            ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
+            : await tx.deleteMany({ model: "session", where });
         if (count !== selected.length) throw new Error("Session selection changed during logout");
       }
+      await end(expired, false);
+      if (oauth && approved.length) await revokeGrants(tx, approved, now);
+      await end(approved, true);
       if (!batch) {
         if (rows.length < sessionBatch) break;
         cursor = rows[rows.length - 1]?.id;
@@ -320,6 +318,52 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
   });
 }
 
+// Better Auth 1.7 queues its deferred mirror immediately after inserting
+// the session and before create.after. Capture that boundary per invocation
+// so a before hook can queue work (including another creation) independently.
+// Keep the mirror in its original slot, but never publish an ended session
+// after the same transaction has committed and drained its eviction job.
+function guardedCreate(ctx: AuthContext, original: Internal): Internal["createSession"] {
+  if (!ctx.secondaryStorage || ctx.options.session?.preserveSessionInDatabase)
+    return original.createSession;
+  return async (...args) => {
+    if (!args[4]?.deferSecondaryStorageWrites) return original.createSession(...args);
+    const storage = await getCurrentDBAdapterAsyncLocalStorage();
+    const scope = storage.getStore();
+    if (!scope?.isTransactionActive) return original.createSession(...args);
+    const tx: DBTransactionAdapter & {
+      [sessionRemoved]?: (owner: string, token: string) => boolean;
+    } = scope.adapter;
+    const removed = tx[sessionRemoved];
+    if (!removed) return original.createSession(...args);
+    const pendingHooks: typeof scope.pendingHooks = [];
+    let position = -1;
+    const adapter: DBTransactionAdapter = {
+      ...tx,
+      async create<T extends Record<string, unknown>, R = T>(
+        input: Parameters<typeof tx.create<T, R>>[0]
+      ) {
+        const result = await tx.create<T, R>(input);
+        if (input.model === "session") position = pendingHooks.length;
+        return result;
+      },
+    };
+    const session = await storage.run({ ...scope, adapter, pendingHooks }, () =>
+      original.createSession(...args)
+    );
+    if (session) {
+      const mirror = pendingHooks[position];
+      if (!mirror) throw new Error("Unsupported Better Auth deferred session protocol");
+      const { userId, token } = session;
+      pendingHooks[position] = async () => {
+        if (!removed(userId, token)) await mirror();
+      };
+    }
+    for (const hook of pendingHooks) scope.pendingHooks.push(hook);
+    return session;
+  };
+}
+
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
 // initializers have supplied their hooks. Decorate that final instance once,
 // including direct admin calls that never run endpoint middleware.
@@ -334,6 +378,7 @@ export function installSessionLogout(ctx: AuthContext) {
     set(original: Internal) {
       const internal: Internal = {
         ...original,
+        createSession: guardedCreate(ctx, original),
         deleteUser: (userId) => logout(ctx, original, { userId, deletingUser: true }),
         deleteUserSessions: (userId) => logout(ctx, original, { userId }),
         deleteSessions: (tokens, userId?: string) =>

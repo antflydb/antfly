@@ -16,7 +16,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { getCurrentAdapter, runWithTransaction } from "@better-auth/core/context";
+import {
+  getCurrentAdapter,
+  queueAfterTransactionHook,
+  runWithTransaction,
+} from "@better-auth/core/context";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
@@ -592,6 +596,8 @@ async function sessionFixture(
     indexUnavailable: false,
     lookupUnavailable: false,
     onBefore: undefined as (() => Promise<void>) | undefined,
+    beforeCreate: undefined as (() => Promise<void>) | undefined,
+    onCreate: undefined as ((token: string) => void) | undefined,
     onAfter: undefined as ((token: string) => void | Promise<void>) | undefined,
     onDelete: undefined as ((key: string) => void) | undefined,
   };
@@ -688,6 +694,10 @@ async function sessionFixture(
     databaseHooks: {
       user: { delete: { before: async () => (state.blockAccount ? (false as const) : undefined) } },
       session: {
+        create: {
+          before: async () => state.beforeCreate?.(),
+          after: async ({ token }: { token: string }) => state.onCreate?.(token),
+        },
         delete: {
           before: async ({ token }: { token: string }) => {
             await state.onBefore?.();
@@ -1085,6 +1095,146 @@ it("keeps unresolved token cleanup durable through lookup, delete and index fail
   expect(cache.size).toBe(0);
   expect(jobs()).toHaveLength(0);
   expect(revoked).toHaveLength(0);
+});
+
+it.each([false, true])("skips only cancelled deferred mirrors with raw delete=%s", async (raw) => {
+  const { ctx, api, first, cache, state, database, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const index = `active-sessions-${first}`;
+  const create = () =>
+    api.createSession(first, undefined, undefined, undefined, {
+      deferSecondaryStorageWrites: true,
+    });
+  const writes: string[] = [];
+  const set = cache.set.bind(cache);
+  cache.set = (key, value) => {
+    writes.push(key);
+    return set(key, value);
+  };
+  const callbacks: string[] = [];
+  state.beforeCreate = () =>
+    queueAfterTransactionHook(async () => {
+      callbacks.push("before");
+    });
+  state.onCreate = (token) => {
+    callbacks.push(token);
+  };
+  state.onAfter = (token) => {
+    callbacks.push(cache.has(token) ? "stale" : "ended");
+  };
+  const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      const session = await create();
+      await api.deleteSession(session.token);
+      throw new Error("abort");
+    })
+  ).rejects.toThrow("abort");
+  expect(callbacks).toEqual([]);
+  expect(writes).toEqual([]);
+  expect(jobs()).toEqual([]);
+  expect(revoked).toEqual([]);
+
+  const [removed, kept] = await runWithTransaction(ctx.adapter, async () => {
+    const ended = await create();
+    const survivor = await create();
+    if (raw) {
+      const tx = await getCurrentAdapter(ctx.adapter);
+      await tx.delete({ model: "session", where: [{ field: "id", value: ended.id }] });
+    } else {
+      state.pluginVeto = survivor.token;
+      await api.deleteSessions([ended.token, survivor.token]);
+    }
+    expect(cache.size).toBe(0);
+    return [ended.token, survivor.token] as const;
+  });
+  expect(writes).toEqual([index, kept]);
+  expect(cache.has(removed)).toBe(false);
+  expect(JSON.parse(cache.get(index) ?? "[]")).toEqual([expect.objectContaining({ token: kept })]);
+  expect(callbacks).toEqual(["before", removed, "before", kept, ...(raw ? [] : ["ended"])]);
+  expect(database.prepare("SELECT token FROM session").all()).toEqual([{ token: kept }]);
+  expect(jobs()).toEqual([]);
+  expect(revoked).toHaveLength(1);
+});
+
+it("does not republish a deferred session while its eviction awaits retry", async () => {
+  const { ctx, api, first, cache, state, database, bridge } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  state.onDelete = () => {
+    throw new Error("cache unavailable");
+  };
+  await runWithTransaction(ctx.adapter, async () => {
+    const session = await api.createSession(first, undefined, undefined, undefined, {
+      deferSecondaryStorageWrites: true,
+    });
+    await api.deleteSession(session.token);
+  });
+  const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
+  expect(cache.size).toBe(0);
+  expect(jobs()).toHaveLength(1);
+  state.onDelete = undefined;
+  await bridge.maintain();
+  expect(jobs()).toHaveLength(0);
+  expect(cache.size).toBe(0);
+});
+
+it.each([true, false])("batches logout writes across owners with preserve=%s", async (preserve) => {
+  const { database, api, provision, state, revoked, cache, owners } = await sessionFixture({
+    secondary: true,
+    preserve,
+  });
+  const tokens: string[] = [];
+  const expected: string[] = [];
+  for (let i = 0; i < 101; i++) {
+    const owner = await provision(`batch${i}`);
+    const { token } = await api.createSession(owner);
+    tokens.push(token);
+    if (!i) state.pluginVeto = token;
+    else expected.push(owners.get(owner) ?? "");
+  }
+  const prepare = database.prepare.bind(database);
+  let writes = 0;
+  database.prepare = (sql) => {
+    if (/^(update|delete from) "session"/i.test(sql)) writes++;
+    return prepare(sql);
+  };
+  await api.deleteSessions(tokens);
+  expect(writes).toBe(2);
+  expect(state.ended.sort()).toEqual(tokens.slice(1).sort());
+  expect(revoked.sort()).toEqual(expected.sort());
+  expect(cache.size).toBe(2);
+  expect(cache.has(state.pluginVeto)).toBe(true);
+}, 30000);
+
+it("rolls a mixed logout back if an expired row is renewed during selection", async () => {
+  const { api, first, provision, ctx, state, database, cache, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const old = await api.createSession(first);
+  const live = await api.createSession(await provision("renewal"));
+  database
+    .prepare("UPDATE session SET expiresAt=? WHERE id=?")
+    .run(new Date(Date.now() - 60000).toISOString(), old.id);
+  state.onBefore = async () => {
+    const tx = await getCurrentAdapter(ctx.adapter);
+    await tx.update({
+      model: "session",
+      where: [{ field: "id", value: old.id }],
+      update: { expiresAt: new Date(Date.now() + 600000) },
+    });
+  };
+  await expect(api.deleteSessions([old.token, live.token])).rejects.toThrow("selection changed");
+  expect(database.prepare("SELECT token FROM session").all()).toHaveLength(2);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(0);
+  expect(cache.has(old.token)).toBe(true);
+  expect(cache.has(live.token)).toBe(true);
+  expect(state.ended).toEqual([]);
+  expect(revoked).toEqual([]);
 });
 
 it("shares the cache concurrency budget across owners on logout and retry", async () => {
