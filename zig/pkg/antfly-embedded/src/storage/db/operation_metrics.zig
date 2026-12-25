@@ -29,6 +29,14 @@ const Histogram = struct {
     buckets: [bounds_ms.len + 1]Counter = @splat(.init(0)),
     wall_ns: Counter = .init(0),
     failures: Counter = .init(0),
+    cpu_ns: Counter = .init(0),
+    cpu_samples: Counter = .init(0),
+
+    fn observeCpu(self: *Histogram, cpu: ?u64) void {
+        const ns = cpu orelse return;
+        _ = self.cpu_ns.fetchAdd(ns, .monotonic);
+        _ = self.cpu_samples.fetchAdd(1, .monotonic);
+    }
 
     fn observe(self: *Histogram, ns: u64, failed: bool) void {
         const index = for (bounds_ms, 0..) |ms, i| {
@@ -41,10 +49,14 @@ const Histogram = struct {
 };
 
 const Collection = [names.len]Histogram;
-const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v1", Collection, @splat(.{}), false);
+const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v2", Collection, @splat(.{}), false);
 
 pub fn record(op: Operation, wall_ns: u64, failed: bool) void {
     Operations.get()[@backingInt(op)].observe(wall_ns, failed);
+}
+
+pub fn recordCpu(op: Operation, cpu: ?u64) void {
+    Operations.get()[@backingInt(op)].observeCpu(cpu);
 }
 
 const Scanned = @import("operation_state.zig").shared("antfly_operation_scanned_v1", Counter, .init(0), false);
@@ -76,6 +88,15 @@ fn writeCollection(writer: *std.Io.Writer, collection: *const Collection) !void 
         try writer.print("antfly_operation_duration_seconds_sum{{operation=\"{s}\"}} {d}.{d:0>9}\n", .{ name, ns / std.time.ns_per_s, ns % std.time.ns_per_s });
         try writer.print("antfly_operation_duration_seconds_count{{operation=\"{s}\"}} {d}\n", .{ name, count });
     }
+    try writer.writeAll("# HELP antfly_operation_thread_cpu_seconds_total Calling thread CPU time including nested operations. Do not sum across operation kinds.\n# TYPE antfly_operation_thread_cpu_seconds_total counter\n");
+    for (collection, names) |*hist, name| {
+        const ns = hist.cpu_ns.load(.monotonic);
+        try writer.print("antfly_operation_thread_cpu_seconds_total{{operation=\"{s}\"}} {d}.{d:0>9}\n", .{ name, ns / std.time.ns_per_s, ns % std.time.ns_per_s });
+    }
+    try writer.writeAll("# HELP antfly_operation_thread_cpu_samples_total Completed operations with a usable calling thread CPU clock.\n# TYPE antfly_operation_thread_cpu_samples_total counter\n");
+    for (collection, names) |*hist, name| {
+        try writer.print("antfly_operation_thread_cpu_samples_total{{operation=\"{s}\"}} {d}\n", .{ name, hist.cpu_samples.load(.monotonic) });
+    }
     try writer.writeAll(
         "# HELP antfly_operation_failures_total Operations ending in failure.\n" ++
             "# TYPE antfly_operation_failures_total counter\n",
@@ -91,12 +112,17 @@ test "operation metrics bound series and export cumulative durations including f
     query.observe(20 * std.time.ns_per_ms, false);
     query.observe(20 * std.time.ns_per_ms + 1, true);
     query.observe(31 * std.time.ns_per_s, false);
+    query.observeCpu(null);
+    query.observeCpu(0);
+    query.observeCpu(1500000000);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try writeCollection(&output.writer, &collection);
     const text = output.written();
     try std.testing.expectEqual(names.len * seconds.len, std.mem.count(u8, text, "antfly_operation_duration_seconds_bucket{"));
     for ([_][]const u8{
+        "antfly_operation_thread_cpu_seconds_total{operation=\"query\"} 1.500000000\n",
+        "antfly_operation_thread_cpu_samples_total{operation=\"query\"} 2\n",
         "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.01\"} 0\n",
         "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.02\"} 1\n",
         "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.05\"} 2\n",

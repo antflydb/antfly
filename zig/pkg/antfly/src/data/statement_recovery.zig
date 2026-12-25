@@ -251,15 +251,33 @@ fn sameDecision(a: Probe, b: Probe) bool {
         std.meta.eql(a.logical, b.logical) and std.mem.eql(u64, a.groups[0..a.count], b.groups[0..b.count]);
 }
 
-fn coordinator(driver: anytype, hint: Probe) !Probe {
+const Recovery = @import("antfly_local_sources").api_query_contract.operation_trace.Recovery;
+const nowNs = @import("antfly_platform").time.monotonicNs;
+
+fn deliver(driver: anytype, stats: *Recovery, group: u64, action: Action) !void {
+    const start = nowNs();
+    defer stats.observe(switch (action) {
+        .resolve => .resolve,
+        .seal => .seal,
+        .retire => .retire,
+        .purge => .purge,
+    }, group, nowNs() -| start);
+    return driver.send(group, action);
+}
+
+fn coordinator(driver: anytype, stats: *Recovery, hint: Probe) !Probe {
+    const start = nowNs();
+    defer stats.observe(.coordinator, hint.groups[0], nowNs() -| start);
     const current = try driver.coordinator();
     try current.validate(hint.groups[0]);
     if (current.ordinal != 0 or !sameDecision(hint, current)) return error.InvalidTimelineDecision;
     return current;
 }
 
-fn follower(driver: anytype, first: Probe, ordinal: usize, action: Action) !Probe {
+fn follower(driver: anytype, stats: *Recovery, first: Probe, ordinal: usize, action: Action) !Probe {
     const group = first.groups[ordinal];
+    const start = nowNs();
+    defer stats.observe(.participant, group, nowNs() -| start);
     try driver.beginOperation();
     const observed = try driver.read(group, action);
     try observed.validate(group);
@@ -277,17 +295,19 @@ fn follower(driver: anytype, first: Probe, ordinal: usize, action: Action) !Prob
 /// from storage, including when the receiver applied a lost message.
 pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
     var telemetry = @import("antfly_local_sources").api_query_contract.operation_trace.Span.begin(.recovery);
+    var phases: Recovery = .{};
+    telemetry.recovery = &phases;
     defer telemetry.finish(null);
-    return resumeDecisionInner(driver, hint, retry_cut) catch |failure| {
+    return resumeDecisionInner(driver, &phases, hint, retry_cut) catch |failure| {
         telemetry.failure = failure;
         return failure;
     };
 }
 
-fn resumeDecisionInner(driver: anytype, hint: Probe, retry_cut: u64) !void {
+fn resumeDecisionInner(driver: anytype, stats: *Recovery, hint: Probe, retry_cut: u64) !void {
     try hint.validate(hint.groups[0]);
     if (hint.ordinal != 0 or (hint.phase != .aborted and hint.phase != .committed)) return error.InvalidTimelineDecision;
-    var first = try coordinator(driver, hint);
+    var first = try coordinator(driver, stats, hint);
     const leader = first.groups[0];
     const others = first.groups[1..first.count];
     // Trust only the live coordinator. A pre-existing seal can hide an
@@ -295,14 +315,14 @@ fn resumeDecisionInner(driver: anytype, hint: Probe, retry_cut: u64) !void {
     const already_sealed = first.certified != 0;
     if (!already_sealed) {
         for (others, 1..) |group, i| {
-            const member = try follower(driver, first, i, .resolve);
+            const member = try follower(driver, stats, first, i, .resolve);
             if (member.retired != 0) return error.InvalidTimelineDecision;
             if (member.phase == first.phase) continue;
             if (first.phase == .committed and member.phase != .prepared) return error.IncompletePrepare;
-            try driver.send(group, .resolve);
+            try deliver(driver, stats, group, .resolve);
         }
-        try driver.send(leader, .seal);
-        first = try coordinator(driver, hint);
+        try deliver(driver, stats, leader, .seal);
+        first = try coordinator(driver, stats, hint);
         if (first.certified == 0) return error.IncompleteDelivery;
     }
     if (first.retired == 0) {
@@ -311,24 +331,24 @@ fn resumeDecisionInner(driver: anytype, hint: Probe, retry_cut: u64) !void {
             // foreground delivery, each receiver rechecks the seal and
             // handles a concurrent retirement through terminal replay.
             if (already_sealed) {
-                const member = try follower(driver, first, i, .retire);
+                const member = try follower(driver, stats, first, i, .retire);
                 if (member.phase != first.phase) return error.IncompleteDelivery;
                 if (member.retired != 0) continue;
             }
-            try driver.send(group, .retire);
+            try deliver(driver, stats, group, .retire);
         }
-        try driver.send(leader, .retire);
-        first = try coordinator(driver, hint);
+        try deliver(driver, stats, leader, .retire);
+        first = try coordinator(driver, stats, hint);
         if (first.retired == 0) return error.IncompleteDelivery;
     }
     if (retry_cut == 0 or first.timestamp >= retry_cut) return;
     for (others, 1..) |group, i| {
-        const member = try follower(driver, first, i, .purge);
+        const member = try follower(driver, stats, first, i, .purge);
         if (member.phase == .absent) continue;
         if (member.retired == 0) return error.IncompleteDelivery;
-        try driver.send(group, .purge);
+        try deliver(driver, stats, group, .purge);
     }
-    try driver.send(leader, .purge);
+    try deliver(driver, stats, leader, .purge);
 }
 
 test "retained read client search cohort recovers through a delayed completed prefix" {

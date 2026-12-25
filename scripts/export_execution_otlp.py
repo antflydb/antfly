@@ -1,0 +1,235 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stream one server's Antfly execution log into OTLP JSON file records.
+
+Use one invocation per server lifetime. Pass --clock-offset-ns for older
+logs only when the epoch minus monotonic offset at capture is known.
+No network I/O and no forwarding of arbitrary log text or attributes.
+"""
+
+import argparse
+import json
+import secrets
+import sys
+
+OPS = frozenset(
+    [
+        "query",
+        "write",
+        "statement_admission",
+        "lock_wait",
+        "lock_hold",
+        "scheduler_wait",
+        "storage_admission",
+        "storage_publish",
+        "wal_sync",
+        "flush",
+        "compaction",
+        "consensus_apply",
+        "transaction_resolution",
+        "index_replay",
+        "generation_retirement",
+        "temporal_scan",
+        "temporal_materialized",
+        "shard_execution",
+        "merge",
+        "recovery",
+        "replay",
+        "ranked_execution",
+        "retained_rpc",
+    ]
+)
+FIELDS = (
+    "worker_cpu_ns",
+    "merge_ns",
+    "waves",
+    "wave_wall_ns",
+    "wave_tail_worker_ns",
+    "wave_tail_cpu_ns",
+    "wave_tail_measured",
+    "wave_tail_lock_wait_ns",
+    "longest_wave_ns",
+    "longest_wave_last_shard",
+    "worker_calls",
+    "measured_calls",
+    "shards",
+    "slowest_shard",
+    "slowest_worker_ns",
+    "slowest_submit_to_start_ns",
+    "worker_backend_lock_wait_ns",
+    "slowest_backend_lock_wait_ns",
+    "before_execution_ns",
+    "execution_ns",
+)
+ADMISSION = (
+    "elapsed_ns",
+    "attempts",
+    "route_ns",
+    "admit_ns",
+    "fence_ns",
+    "pin_ns",
+    "validate_ns",
+    "visibility_ns",
+    "replay_ns",
+    "alignment_repins",
+    "interval_repins",
+    "fence_misses",
+    "prefix_misses",
+    "last_alignment_shard",
+    "last_alignment_lag",
+    "alignment_backoff_ns",
+    "capture_backoff_ns",
+    "retry_sleep_ns",
+)
+
+
+def number(value):
+    return type(value) is int and 0 <= value < 2**63
+
+
+def spans(record, prefix, offset=None):
+    if not isinstance(record, dict):
+        return
+    kind = record.get("event")
+    if kind == "flight_recorder":
+        events = record.get("events")
+        if not isinstance(events, list) or len(events) > 8:
+            return
+    elif kind in ("slow_operation", "operation_error"):
+        events = [record]
+    else:
+        return
+    offset = record.get("clock_offset_ns", offset)
+    if not number(offset) or not offset:
+        return
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        flight = kind == "flight_recorder"
+        op = event.get("op" if flight else "operation")
+        if not isinstance(op, str) or op not in OPS:
+            continue
+        wall = event.get("wall_ns")
+        stamp = event.get("end_ns" if flight else "start_ns")
+        if (
+            not number(wall)
+            or not number(stamp)
+            or not stamp
+            or (flight and stamp < wall)
+        ):
+            continue
+        start = offset + stamp - (wall if flight else 0)
+        if start <= 0 or start + wall >= 2**64:
+            continue
+        statement = event.get("trace_id" if flight else "statement_id")
+        trace = (
+            prefix + f"{statement:016x}"
+            if number(statement) and statement
+            else secrets.token_hex(16)
+        )
+        attrs = []
+
+        def attr(name, value, attrs=attrs):
+            if number(value):
+                attrs.append(
+                    {"key": "antfly." + name, "value": {"intValue": str(value)}}
+                )
+
+        attr("shard", event.get("shard"))
+        attr("thread_cpu_ns", event.get("cpu_ns" if flight else "thread_cpu_ns"))
+        if not flight or op == "temporal_scan":
+            attr("rows_scanned", event.get("rows" if flight else "rows_scanned"))
+        attr("backend_lock_wait_ns", event.get("backend_lock_wait_ns"))
+        recovery = event.get("recovery")
+        if isinstance(recovery, dict):
+            for key in (
+                "coordinator_ns",
+                "participant_ns",
+                "resolve_ns",
+                "seal_ns",
+                "retire_ns",
+                "purge_ns",
+                "calls",
+                "slowest_group",
+                "slowest_ns",
+            ):
+                attr("recovery." + key, recovery.get(key))
+        execution = event.get("execution")
+        if isinstance(execution, dict):
+            for key in FIELDS:
+                attr(key, execution.get(key))
+            admission = execution.get("admission")
+            if isinstance(admission, dict):
+                for key in ADMISSION:
+                    attr("admission." + key, admission.get(key))
+        if flight:
+            attr("incident", record.get("incident"))
+        failed = (
+            event.get("outcome", "ok") != "ok"
+            if flight
+            else event.get("cause") is not None
+        )
+        yield {
+            "traceId": trace,
+            "spanId": secrets.token_hex(8),
+            "name": "antfly." + op,
+            "kind": 1,
+            "startTimeUnixNano": str(start),
+            "endTimeUnixNano": str(start + wall),
+            "attributes": attrs,
+            "status": {"code": 2 if failed else 0},
+        }
+
+
+def export(stream, output, offset=None):
+    prefix = secrets.token_hex(8)
+    count = 0
+    while line := stream.readline(16384):
+        if not line.endswith(b"\n") and len(line) == 16384:
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(16384)
+            continue
+        line = line.removeprefix(b"warning(execution): ")
+        if not line.startswith(b'{"event":'):
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        batch = list(spans(record, prefix, offset))
+        if batch:
+            count += len(batch)
+            resource = {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "antfly"}}
+                ]
+            }
+            scope = {"scope": {"name": "antfly.execution"}, "spans": batch}
+            print(
+                json.dumps(
+                    {"resourceSpans": [{"resource": resource, "scopeSpans": [scope]}]}
+                ),
+                file=output,
+            )
+    return count
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clock-offset-ns", type=int)
+    args = parser.parse_args()
+    if not export(sys.stdin.buffer, sys.stdout, args.clock_offset_ns):
+        parser.error("No timestamped execution events found")

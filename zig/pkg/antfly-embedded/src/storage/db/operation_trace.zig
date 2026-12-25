@@ -57,12 +57,43 @@ pub const Admission = struct {
     replay_ns: u64 = 0,
     capture_backoff_ns: u64 = 0,
     alignment_backoff_ns: u64 = 0,
+    alignment_repins: usize = 0,
+    interval_repins: usize = 0,
+    fence_misses: usize = 0,
+    prefix_misses: usize = 0,
+    last_alignment_shard: ?u64 = null,
+    last_alignment_lag: ?u64 = null,
     retry_sleep_ns: u64 = 0,
     slowest_wave_shard: ?u64 = null,
     slowest_wave_ns: u64 = 0,
 };
 
+pub const Route = enum {
+    scan,
+    materialized_temporal,
+    scan_missing_temporal_index,
+    scan_stale_temporal_index,
+    scan_temporal_index_not_ready,
+    scan_temporal_schema_changed,
+    scan_temporal_materialization_declined,
+    scan_temporal_budget,
+    scan_temporal_owner_unavailable,
+    scan_unproven_temporal_predicate,
+    scan_unsupported_temporal_shape,
+    other,
+};
+
 pub const Execution = struct {
+    aggregation_route: ?Route = null,
+    merge_ns: u64 = 0,
+    waves: usize = 0,
+    wave_wall_ns: u64 = 0,
+    wave_tail_worker_ns: u64 = 0,
+    wave_tail_cpu_ns: u64 = 0,
+    wave_tail_measured: usize = 0,
+    wave_tail_lock_wait_ns: u64 = 0,
+    longest_wave_ns: u64 = 0,
+    longest_wave_last_shard: ?u64 = null,
     statement_id: u64 = 0,
     admission: ?Admission = null,
     worker_backend_lock_wait_ns: u64 = 0,
@@ -79,6 +110,24 @@ pub const Execution = struct {
     slowest_worker_ns: u64 = 0,
     slowest_cpu_ns: ?u64 = null,
     slowest_submit_to_start_ns: u64 = 0,
+
+    // Each wave joins before the next wave can start. Attribute only the
+    // worker finishing last in each wave, not marginal maxima from different
+    // workers. Dispatch and join overhead are included in wave wall time.
+    pub fn observeWave(self: *Execution, wall: u64, shard: u64, worker_ns: u64, cpu: ?u64, lock_ns: u64) void {
+        self.waves +|= 1;
+        self.wave_wall_ns +|= wall;
+        self.wave_tail_worker_ns +|= worker_ns;
+        self.wave_tail_lock_wait_ns +|= lock_ns;
+        if (cpu) |sample| {
+            self.wave_tail_measured +|= 1;
+            self.wave_tail_cpu_ns +|= sample;
+        }
+        if (self.longest_wave_last_shard == null or wall > self.longest_wave_ns) {
+            self.longest_wave_ns = wall;
+            self.longest_wave_last_shard = shard;
+        }
+    }
 
     // Reduce after joining the workers. Remote calls include transport
     // in their wall time. Their CPU samples cover only local threads.
@@ -116,22 +165,77 @@ fn threshold() u64 {
 pub fn worker(statement: u64, shard: u64, start: u64, queued: u64, wall: u64, cpu: ?u64, failed: bool) void {
     metrics.record(.scheduler_wait, queued, false);
     metrics.record(.shard_execution, wall, failed);
+    metrics.recordCpu(.shard_execution, cpu);
     _ = flight.recorder().record(.{ .op = .scheduler_wait, .trace_id = statement, .shard = shard, .end_ns = start, .wall_ns = queued }, queued >= 5 * std.time.ns_per_s);
     _ = flight.recorder().record(.{ .op = .shard_execution, .trace_id = statement, .shard = shard, .end_ns = start +| wall, .wall_ns = wall, .cpu_ns = cpu, .outcome = if (failed) .failed else .ok }, wall >= 5 * std.time.ns_per_s);
 }
+
+// The recovery driver executes these operations serially. Measure the
+// original calls including admission, retries and failed completions.
+pub const Recovery = struct {
+    pub const Phase = enum { coordinator, participant, resolve, seal, retire, purge };
+    coordinator_ns: u64 = 0,
+    participant_ns: u64 = 0,
+    resolve_ns: u64 = 0,
+    seal_ns: u64 = 0,
+    retire_ns: u64 = 0,
+    purge_ns: u64 = 0,
+    calls: usize = 0,
+    slowest_ns: u64 = 0,
+    slowest_phase: ?Phase = null,
+    slowest_group: u64 = 0,
+
+    pub fn observe(self: *Recovery, phase: Phase, group: u64, ns: u64) void {
+        self.calls += 1;
+        switch (phase) {
+            inline else => |kind| @field(self, @tagName(kind) ++ "_ns") +|= ns,
+        }
+        if (self.slowest_phase == null or ns > self.slowest_ns) {
+            self.slowest_ns = ns;
+            self.slowest_phase = phase;
+            self.slowest_group = group;
+        }
+    }
+};
+
+// For synchronous pinned calls only. Inline CPU overlaps the caller.
+// These operations have no executor dispatch and must not contribute
+// synthetic zero samples to the scheduler histogram.
+pub const Inline = struct {
+    start: u64,
+    backend: u64,
+    cpu: ?u64,
+    thread: std.Thread.Id,
+
+    pub fn begin() Inline {
+        return .{ .start = time.monotonicNs(), .backend = lockWaitTotal(), .cpu = time.threadCpuNs(), .thread = std.Thread.getCurrentId() };
+    }
+    pub fn finish(self: Inline, stats: *Execution, shard: u64, failed: bool) void {
+        const end = time.monotonicNs();
+        const wall = end -| self.start;
+        const same = self.thread == std.Thread.getCurrentId();
+        const cpu = if (same and self.cpu != null) if (time.threadCpuNs()) |last| last -| self.cpu.? else null else null;
+        stats.observe(shard, 0, wall, cpu, true, if (same) lockWaitTotal() -% self.backend else 0);
+        metrics.record(.shard_execution, wall, failed);
+        metrics.recordCpu(.shard_execution, cpu);
+        _ = flight.recorder().record(.{ .op = .shard_execution, .trace_id = stats.statement_id, .shard = shard, .end_ns = end, .wall_ns = wall, .cpu_ns = cpu, .outcome = if (failed) .failed else .ok }, wall >= 5 * std.time.ns_per_s);
+    }
+};
 
 pub const Span = struct {
     op: metrics.Operation,
     start_ns: u64,
     thread: std.Thread.Id,
     cpu: ?u64,
+    backend_start: u64,
+    recovery: ?*const Recovery = null,
     failure: ?anyerror = null,
     rows: ?u64 = null,
     statement_id: u64 = 0,
     shard: u64 = 0,
 
     pub fn begin(op: metrics.Operation) Span {
-        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs() };
+        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs(), .backend_start = lockWaitTotal() };
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {
@@ -146,14 +250,16 @@ pub const Span = struct {
             if (time.threadCpuNs()) |last| last -| self.cpu.? else null
         else
             null;
+        metrics.recordCpu(self.op, cpu);
         _ = flight.recorder().record(.{
             .op = switch (self.op) {
                 .statement_admission => .statement_admission,
                 .temporal_scan => .temporal_scan,
                 .scheduler_wait => .scheduler_wait,
-                .shard_execution, .retained_rpc => .shard_execution,
+                .retained_rpc => .retained_rpc,
+                .shard_execution => .shard_execution,
                 .query => .query,
-                .ranked_execution => .shard_execution,
+                .ranked_execution => .ranked_execution,
                 .write => .write,
                 .recovery => .transaction_resolution,
                 .replay => .index_replay,
@@ -169,20 +275,25 @@ pub const Span = struct {
             .outcome = if (self.failure != null) .failed else .ok,
         }, inclusive >= 5 * std.time.ns_per_s);
         if (!slow and self.failure == null) return;
-        var buf: [2048]u8 = undefined;
+        var buf: [3072]u8 = undefined;
         var out = std.Io.Writer.fixed(&buf);
         std.json.Stringify.value(.{
             .event = if (slow) @as([]const u8, "slow_operation") else "operation_error",
             .operation = @tagName(self.op),
             .statement_id = statement,
             .shard = self.shard,
+            // Calibrate only when logging. Duration stays monotonic even
+            // if the system clock changed during the operation.
+            .clock_offset_ns = flight.clockOffset(),
             .start_ns = self.start_ns,
             .wall_ns = elapsed,
             .inclusive_wall_ns = inclusive,
             .rows_scanned = self.rows,
             .thread_cpu_ns = cpu,
+            .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,
+            .recovery = self.recovery,
         }, .{}, &out) catch return;
         std.log.scoped(.execution).warn("{s}", .{out.buffered()});
     }
@@ -204,4 +315,28 @@ test "execution separates queue and CPU and preserves missing clocks" {
 test {
     _ = @import("flight.zig");
     _ = @import("operation_metrics.zig");
+}
+
+test "execution separates queue and recovery phase totals from longest call" {
+    var stats: Recovery = .{};
+    stats.observe(.resolve, 1, 80);
+    stats.observe(.participant, 2, 100);
+    stats.observe(.resolve, 3, 80);
+    try std.testing.expectEqual(3, stats.calls);
+    try std.testing.expectEqual(160, stats.resolve_ns);
+    try std.testing.expectEqual(100, stats.slowest_ns);
+    try std.testing.expectEqual(2, stats.slowest_group);
+    try std.testing.expectEqual(Recovery.Phase.participant, stats.slowest_phase.?);
+}
+
+test "execution separates queue and serial waves including missing tail CPU" {
+    var stats = Execution{};
+    stats.observeWave(100, 2, 80, 40, 25);
+    stats.observeWave(150, 7, 60, null, 10);
+    try std.testing.expectEqual(250, stats.wave_wall_ns);
+    try std.testing.expectEqual(140, stats.wave_tail_worker_ns);
+    try std.testing.expectEqual(40, stats.wave_tail_cpu_ns);
+    try std.testing.expectEqual(35, stats.wave_tail_lock_wait_ns);
+    try std.testing.expectEqual(1, stats.wave_tail_measured);
+    try std.testing.expectEqual(7, stats.longest_wave_last_shard.?);
 }

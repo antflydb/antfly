@@ -25,6 +25,15 @@ results apply only to the tested revision. **Activation is disabled.**
   safe incident retrieval, rearming, redaction and disabled overhead.
   Cloud dashboard work is excluded.
 
+The ranked path measures synchronous per-owner text statistics, shard
+search, numeric folds and background domain acquisition. Those spans
+include local result handling and have no scheduler observation. For
+temporal fanout compare total wave wall time with the sum of wall time
+on the last worker to complete in each wave. Tail CPU and lock wait
+measurements refer to those same workers. Missing CPU samples reduce
+the measured count. The last worker can spend time waiting on siblings
+or an owner. These counters cannot attribute kernel sleep time.
+
 For temporal fanout, each worker samples its own thread clock and backend
 mutex waits. Combine results after joining the wave. Inline worker CPU
 overlaps the caller's CPU. Remote calls measure local CPU and include
@@ -58,7 +67,13 @@ Scrape the health listener's `/metrics` after its refresh interval. Check
 `antfly_operation_duration_seconds`, `antfly_operation_failures_total`,
 `antfly_temporal_rows_scanned_total` and `antfly_flight_dropped_total`.
 Physical rows include discarded candidates and failed scans. They stay
-out of user profiles. The native collector uses a shared accessor across
+out of user profiles. The
+`antfly_operation_thread_cpu_seconds_total` counter measures calling
+thread CPU. Its denominator is `antfly_operation_thread_cpu_samples_total`.
+Parent spans include inline child work. A slow recovery reports the
+sum per coordinator read, participant read and delivery phase along
+with the slowest individual call and group. The native collector uses
+a shared accessor across
 separately linked ELF and Mach-O modules. Other formats have module-local
 counters until linked collector support is qualified.
 
@@ -71,6 +86,43 @@ and first event offset. Concurrent reporters can drop samples. A restart
 loses undrained events. Raw incidents are never part of the metrics
 response. The recorder samples completed events and cannot by itself
 explain a permanently blocked thread.
+
+For an offline OpenTelemetry file run
+`python3 scripts/export_execution_otlp.py < data.log > spans.jsonl` once
+per server lifetime. Each line contains an OTLP JSON trace export request.
+The converter never contacts a collector. It estimates Unix timestamps
+from the event's clock offset and preserves monotonic durations. Clock
+corrections can move spans relative to each other. For older logs supply
+`--clock-offset-ns` only with a known capture-time clock calibration.
+Only records with a shared nonzero statement ID in the same invocation
+share a trace. These are partial spans without inferred parentage.
+Incident windows can repeat slow events. Use metrics for counts.
+
+#### Diagnosing the full workload
+
+Run 1743 used the stripped Debug server on a shared host. From `zig/`
+with the stateful fixture dependencies installed, reproduce it with
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_STATEFUL_RAFT=1 \
+ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
+ANTFLY_HOURLY_ACTIVATION_SCAN=fresh ANTFLY_COMPARISON_ARM=fresh \
+ANTFLY_HOURLY_BATCHES=1200 ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1 \
+ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_HOURLY_RESOURCES=1 \
+ANTFLY_HOURLY_DIAGNOSTICS=1 ANTFLY_HOURLY_CLI=1 \
+python -m pytest -qs e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions -k distributed-120000-16-20
+```
+
+The slowest materialized request took 2,299 ms, including 2,271 ms in
+admission, 1,697 ms of visibility alignment backoff and 8 ms executing
+the histogram. The slowest forced scan took 10,911 ms. Admission took
+406 ms, worker CPU summed to 3,081 ms and the slowest worker measured
+3,966 ms elapsed with 822 ms of thread CPU. No instrumented backend
+mutex waits were recorded for those workers. The two requests overlapped.
+The fixture's 12 prefixes produce uneven shard sizes. One initial scan
+visited 60,000 rows on a single owner. Distinguish that CPU cost from
+time off CPU during outliers. Neither these clocks nor host load identify
+the cause of blocking. Keep the original distribution in the regression.
 
 ### Fresh distributed cutover
 
@@ -489,6 +541,10 @@ Qualification must still include contention for storage and peer RPCs.
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Wave and recovery instrumentation after run 1743 | Run 1744 passed all 156 Zig tests. Run 1745 verified profile wave accounting, CLI plans, structured logs and Prometheus metrics at a zero threshold on four and sixteen shards. 515 reads and 44 retirements without public failures. Offline OTLP conversion checked against 20 real fixture spans. Larger sustained test predates these extra fields | Partial telemetry coverage |
+| Full #2164 on `86d8c8789f` | Run 1743 completed 26,283 correct reads during 1,200 replacements in 585.375 s. No public failures. 1,224 decisions retired and 13 commits during one exact scan. Eight internal recovery reads unavailable (six resolution and two coordinator) | Main functional pass, recovery open |
+| Load and resources in run 1743 | Peak combined RSS 2,126,944 KiB and allocated disk 898,908 KiB. Eight metadata WAL drops. After retirement data disk fell from 761,592 to 630,560 KiB over 60 s. P99 materialized 460 ms, forced exact 6,636 ms, batch 1,125 ms. Three additional stale-index fallbacks | Resource fixture pass, latency open |
+| Merge of `fffcdac7a2` into `86d8c8789f` | Regenerated SDK and tested its oapi package. Run 1742 passed all 124 stripped fresh build steps and 154 tests with no reported leaks | Main component pass |
 | Native execution telemetry before Azure merge | Run 1734 passed 154 Zig tests including the recorder, profile opt-in, metrics and retained reads. Run 1738 rebuilt the CLI for aggregation-only queries. Run 1740 verified CLI profiles, Prometheus worker and scan samples, positive physical row counts and JSON logs at threshold zero. Four and sixteen shards returned 253 and 512 correct reads across 40 replacements. All 44 decisions retired | Main functional checks only |
 | Intermittent recovery | Runs 1736 and 1739 still observed one and two unavailable internal recovery reads respectively. Run 1737 aborted and retired a QuePaxa orphan after 59 exact reads via separate fence and pin calls. This does not qualify the single-RPC path or explain the prior 504 | Open |
 | Cross-module telemetry | Runs 1729–1730 showed zero query counts despite completed execution. Run 1732 observed both query and ranked counters after sharing collectors. The four-shard and sixteen-shard fixtures verified 246 and 580 reads with 40 total replacements and 44 retirements. No public failures. One unavailable coordinator recovery read | Intermediate main build only |

@@ -1115,6 +1115,64 @@ def fold_records(lines, trace_duration_ms):
         yield match["id"], row
 
 
+def slow_operation_summary(stream):
+    # Keep the CPU, wall and wait measurements from the *same* event.
+    # Never aggregate across statements to infer critical path attribution.
+    worst = {}
+    for line in stream:
+        pos = line.find('{"event":')
+        if pos < 0:
+            continue
+        try:
+            event = json.loads(line[pos:])
+        except ValueError:
+            continue
+        if event.get("event") != "slow_operation":
+            continue
+        op = event.get("operation")
+        if op not in (
+            "query",
+            "ranked_execution",
+            "statement_admission",
+            "write",
+            "retained_rpc",
+            "recovery",
+            "temporal_scan",
+            "replay",
+        ):
+            continue
+        sample = {
+            key: event[key]
+            for key in (
+                "wall_ns",
+                "thread_cpu_ns",
+                "rows_scanned",
+                "inclusive_wall_ns",
+                "backend_lock_wait_ns",
+            )
+            if type(event.get(key)) is int and 0 <= event[key] < 2**64
+        }
+        if sample.get("wall_ns", -1) > worst.get(op, {}).get("wall_ns", -1):
+            sample.update(
+                execution_timings(
+                    {"profile": {"execution_stats": event.get("execution")}}
+                )
+            )
+            worst[op] = sample
+    return worst
+
+
+def test_slow_operation_summary_keeps_measurements_together():
+    base = {"event": "slow_operation", "operation": "write", "query": "secret"}
+    rows = [
+        "broken",
+        json.dumps(dict(base, wall_ns=1, thread_cpu_ns=1)),
+        json.dumps(dict(base, wall_ns=50, thread_cpu_ns=None)),
+        json.dumps(dict(base, wall_ns=25, thread_cpu_ns=24)),
+    ]
+    assert slow_operation_summary(rows) == {"write": {"wall_ns": 50}}
+
+
 def check_operation_logs(path, table_name, shards):
     # This fixture uses threshold zero to make the checks independent of
     # host speed. Do not print raw logs when a redaction check fails.
@@ -1154,6 +1212,15 @@ def execution_timings(result):
             "shards",
             "before_execution_ns",
             "execution_ns",
+            "merge_ns",
+            "waves",
+            "wave_wall_ns",
+            "wave_tail_worker_ns",
+            "wave_tail_cpu_ns",
+            "wave_tail_measured",
+            "wave_tail_lock_wait_ns",
+            "longest_wave_ns",
+            "longest_wave_last_shard",
             "worker_calls",
             "measured_calls",
             "worker_cpu_ns",
@@ -1182,6 +1249,12 @@ def execution_timings(result):
             "replay_ns",
             "capture_backoff_ns",
             "alignment_backoff_ns",
+            "alignment_repins",
+            "interval_repins",
+            "fence_misses",
+            "prefix_misses",
+            "last_alignment_shard",
+            "last_alignment_lag",
             "retry_sleep_ns",
             "slowest_wave_shard",
             "slowest_wave_ns",
@@ -2094,6 +2167,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 assert stats["slowest_shard"] > 0
                 assert stats["execution_ns"] >= stats["slowest_worker_ns"]
                 assert stats["worker_cpu_ns"] >= stats["inline_cpu_ns"]
+                assert 0 < stats["waves"] <= stats["worker_calls"]
+                assert 0 < stats["longest_wave_ns"] <= stats["wave_wall_ns"]
+                assert stats["longest_wave_last_shard"] > 0
+                assert stats["wave_wall_ns"] <= stats["execution_ns"]
+                assert stats["wave_tail_worker_ns"] <= stats["wave_wall_ns"]
+                assert stats["wave_tail_cpu_ns"] <= stats["worker_cpu_ns"]
+                assert stats["wave_tail_measured"] <= stats["waves"]
                 assert stats["admission_attempts"] >= 1
                 assert stats["admission_elapsed_ns"] > 0
             if os.getenv("ANTFLY_HOURLY_CLI") == "1":
@@ -2163,6 +2243,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     and int(scanned_rows[1]) > 0
                     and all(observed.get(k, 0) > 0 for k in required)
                 ):
+                    assert "antfly_operation_thread_cpu_samples_total{" in metrics.text
+                    assert "antfly_operation_thread_cpu_seconds_total{" in metrics.text
                     print("hourly operation counts", observed, flush=True)
                     break
                 assert time.monotonic() < deadline, observed
@@ -2380,6 +2462,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         results.update(counts)
         latency.update(times)
     # Read only the local fixture's diagnostic stream after timing ends.
+    if qualified and os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1":
+        with api._server.data_log_path.open(errors="replace") as stream:
+            for op, sample in slow_operation_summary(stream).items():
+                print(f"hourly slowest_operation={op} sample={sample}")
     if os.getenv("ANTFLY_STATEMENT_PHASES"):
         path = getattr(getattr(api, "_server", None), "data_log_path", None)
         if path and path.is_file():

@@ -3996,6 +3996,12 @@ pub const ProvisionedTableReadSource = struct {
                 .replay_ns = phases[6],
                 .capture_backoff_ns = turn.capture_wait_ns,
                 .alignment_backoff_ns = turn.alignment_wait_ns,
+                .alignment_repins = turn.alignment_repins,
+                .interval_repins = turn.interval_repins,
+                .fence_misses = turn.fence_misses,
+                .prefix_misses = turn.prefix_misses,
+                .last_alignment_shard = if (turn.alignment_repins != 0) turn.waiting_group else null,
+                .last_alignment_lag = if (turn.alignment_repins != 0) turn.waiting_lag else null,
                 .retry_sleep_ns = retry_sleep_ns,
                 .slowest_wave_shard = turn.slowest_wave_shard,
                 .slowest_wave_ns = turn.slowest_wave_ns,
@@ -6744,6 +6750,9 @@ pub const ProvisionedTableReadSource = struct {
             meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
         }
         stats.execution_ns = platform_time.monotonicNs() -| telemetry.start_ns;
+        if (meta.aggregation_execution) |route| {
+            stats.aggregation_route = std.meta.stringToEnum(query_contract.operation_trace.Route, route) orelse .other;
+        }
         meta.execution_stats = stats;
         var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
@@ -12556,6 +12565,16 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
         }
         if (plan.parallel) try group.await(io_impl.?.io());
         if (timed) {
+            if (statement_id.stats) |stats| {
+                const joined = platform_time.monotonicNs();
+                var last: usize = 0;
+                for (slots, 0..) |*slot, i| {
+                    const prev = &slots[last].trace;
+                    if (slot.trace.start +| slot.trace.elapsed > prev.start +| prev.elapsed) last = i;
+                }
+                const tail = &slots[last].trace;
+                stats.observeWave(joined -| dispatch, readers[start + last].proof.group_id, tail.elapsed, tail.cpu, tail.backend_ns);
+            }
             for (slots, readers[start..end]) |slot, entry| {
                 if (statement_id.stats) |stats| {
                     query_contract.operation_trace.worker(statement_id.id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
@@ -12978,6 +12997,10 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         defer if (selected) |name| alloc.free(name);
         for (readers, 0..) |*entry, i| {
             try checkQueryDeadline(req);
+            const work = if (statement_id.stats != null) query_contract.operation_trace.Inline.begin() else null;
+            var failed = false;
+            defer if (work) |sample| sample.finish(statement_id.stats.?, group_ids[i], failed);
+            errdefer failed = true;
             const pin = &entry.value;
             if (comptime routed_pins) {
                 fields[i] = try pin.collectComponent(alloc, component, i == 0, &selected);
@@ -13009,6 +13032,10 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     var total: usize = 0;
     for (readers, 0..) |*entry, i| {
         try checkQueryDeadline(req);
+        const work = if (statement_id.stats != null) query_contract.operation_trace.Inline.begin() else null;
+        var failed = false;
+        defer if (work) |sample| sample.finish(statement_id.stats.?, group_ids[i], failed);
+        errdefer failed = true;
         const pin = &entry.value;
         identities[i] = pin.identity();
         const page = try pin.searchShard(alloc, terms);
@@ -13036,12 +13063,14 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     // requests have already proved the exact domain on every owner.
     var domain_rows: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty;
     defer domain_rows.deinit(alloc);
+    const merge_start = if (statement_id.stats != null) platform_time.monotonicNs() else 0;
     var merged = if (fuse_lists)
         try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
     else if (numeric and (req.count_only or req.limit == 0))
         db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
     else
         try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
+    if (statement_id.stats) |stats| stats.merge_ns = platform_time.monotonicNs() -| merge_start;
     errdefer merged.deinit();
     if (routed_pins or (aggregate and (fuse_lists or relation != null))) {
         if (aggregate) {
@@ -13065,8 +13094,12 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
             if (merged.total_hits_relation != .exact or merged.total_hits != total) return error.QueryCandidateBudgetExceeded;
             var page = try db_mod.DB.RankedStatement.NumericPage.init(alloc, requests, merged.hits);
             defer page.deinit();
-            for (readers, results) |*entry, *shard| {
+            for (readers, results, 0..) |*entry, *shard, i| {
                 try checkQueryDeadline(req);
+                const work = if (statement_id.stats != null) query_contract.operation_trace.Inline.begin() else null;
+                var failed = false;
+                defer if (work) |sample| sample.finish(statement_id.stats.?, group_ids[i], failed);
+                errdefer failed = true;
                 try entry.value.foldNumericPage(req, requests, shard, &page);
             }
             try checkQueryDeadline(req);
@@ -13086,6 +13119,10 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
             defer alloc.free(domains);
             for (domains, 0..) |*domain, i| {
                 try checkQueryDeadline(req);
+                const work = if (statement_id.stats != null) query_contract.operation_trace.Inline.begin() else null;
+                var failed = false;
+                defer if (work) |sample| sample.finish(statement_id.stats.?, group_ids[i], failed);
+                errdefer failed = true;
                 domain.* = try readers[i].value.backgroundDomain();
             }
             meta.aggregation_results = try readers[0].value.reduceShardRows(alloc, requests, merged, .{

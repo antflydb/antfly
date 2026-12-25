@@ -47,6 +47,8 @@ pub const Operation = enum {
     generation_retirement,
     temporal_scan,
     temporal_materialized,
+    ranked_execution,
+    retained_rpc,
     shard_execution,
     merge,
 };
@@ -199,7 +201,7 @@ pub const Recorder = struct {
 };
 
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v1", Recorder, .{}, false).get();
+    return @import("operation_state.zig").shared("antfly_operation_flight_v2", Recorder, .{}, false).get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {
@@ -252,6 +254,14 @@ test "flight recorder drops contended writes and never waits for snapshots" {
     try std.testing.expect(r.releaseIncident(out.trigger_id));
 }
 
+pub fn clockOffset() ?u64 {
+    const clock = @import("antfly_platform").time;
+    const real = clock.realtimeNs();
+    const mono = clock.monotonicNs();
+    if (mono == 0 or real <= mono) return null;
+    return real - mono;
+}
+
 // Called by the metrics refresh task, never the storage worker. Keep
 // records out of the public metrics response. Chunk at event boundaries.
 pub fn logReadyIncident() void {
@@ -259,13 +269,16 @@ pub fn logReadyIncident() void {
     const enabled = std.c.getenv("ANTFLY_LOG_FLIGHT_RECORDER") orelse return;
     if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return;
     var copy: Snapshot = undefined;
-    if (!recorder().takeReady(@import("antfly_platform").time.monotonicNs(), &copy)) return;
+    const clock = @import("antfly_platform").time;
+    if (!recorder().takeReady(clock.monotonicNs(), &copy)) return;
+    const offset = clockOffset();
     var first: usize = 0;
     while (first < copy.count) : (first += 8) {
         var buf: [4096]u8 = undefined;
         var out = std.Io.Writer.fixed(&buf);
         std.json.Stringify.value(.{
             .event = "flight_recorder",
+            .clock_offset_ns = offset,
             .incident = copy.trigger_id,
             .trigger_index = copy.trigger_index,
             .first = first,
