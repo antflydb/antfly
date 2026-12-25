@@ -4979,6 +4979,11 @@ pub const Node = struct {
     speaker_analysis_model_runs: std.atomic.Value(u64) = .init(0),
     metrics: metrics_mod.Metrics,
     inference_admission: inference_admission_mod.InferenceAdmission,
+    /// Local transcriptions run one at a time, in arrival order. Each drives
+    /// the device provider for the length of its recording, and a second
+    /// one beside it was refused by the provider or by run admission
+    /// instead of waiting.
+    transcription_turns: runtime.scheduler.generation_admission.Lane = .{},
     /// Live streaming transcription sessions (voice API).
     transcription_sessions: transcription_sessions.Registry,
     /// Coalesce cold VAD construction independently of the warm cache lock.
@@ -13548,12 +13553,12 @@ pub const Node = struct {
     }
 
     fn transcribeDecodedPcmFromPathPinned(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: @import("../pipelines/audio.zig").PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8) !transcribing_api.Response {
-        var result = try self.recognizePcmFromPath(allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, .{});
+        var result = try self.recognizePcmFromPath(allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, .{}, null);
         defer result.deinit();
         return try transcriptionResponseAlloc(allocator, &result);
     }
 
-    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
+    fn recognizePcmFromPath(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options, initial_prompt: ?[]const u8) !long_transcription.Result {
         const Admission = struct {
             fn acquire(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 const node: *Node = @ptrCast(@alignCast(raw));
@@ -13571,13 +13576,26 @@ pub const Node = struct {
             .trim_on_free = true,
         };
         defer workspace.deinit();
-        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, attribution) catch |err| {
+        return self.recognizePcmInWorkspace(workspace.allocator(), allocator, model_path, request, pcm, control, max_working_bytes, expected_revision, attribution, initial_prompt) catch |err| {
             if (err == error.OutOfMemory) if (workspace.admission_error) |failure| return failure;
             return err;
         };
     }
 
-    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
+    /// Wait for this transcription's turn. A request waits behind those
+    /// ahead of it until its deadline or cancellation; only a queue already
+    /// as long as the request limit refuses it, retryably.
+    fn acquireTranscriptionTurn(self: *Node, control: InferenceExecutionControl) !runtime.scheduler.generation_admission.Lane.Lease {
+        const limits = runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null);
+        return self.transcription_turns.acquire(control, true, .{ .active = 1, .queued = limits.queued }) catch |err| switch (err) {
+            error.GenerationQueueFull => error.QueueFull,
+            else => err,
+        };
+    }
+
+    fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options, initial_prompt: ?[]const u8) !long_transcription.Result {
+        const turn = try self.acquireTranscriptionTurn(control);
+        defer turn.release();
         var host_timing = TranscriptionHostTiming.begin();
         var transcriber = TranscriberRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
         defer transcriber.deinit();
@@ -13606,7 +13624,7 @@ pub const Node = struct {
         // one Whisper window are cut at pauses and decoded window by window,
         // so an in-process enrichment gets the whole recording, not its first
         // 30 seconds.
-        var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control });
+        var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control, .initial_prompt = initial_prompt });
         defer result.deinit();
         host_timing.mark(.windows);
         if (request.diarization) |diarization| {
@@ -16122,6 +16140,26 @@ pub const Node = struct {
             self.updateAdmissionMetrics();
             return err;
         };
+        self.updateAdmissionMetrics();
+    }
+
+    /// `reserveAdmissionUnits` for a request that is served in its turn:
+    /// while the pool is held by requests ahead of it, wait for them to
+    /// release, up to the request's deadline or a minute. The pool is never
+    /// over-admitted; a request that is still refused then is rejected.
+    fn reserveAdmissionUnitsInTurn(self: *Node, units: usize, control: InferenceExecutionControl) !void {
+        const wait_limit = @min(control.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 60 * std.time.ns_per_s);
+        while (!self.inference_admission.tryReserveUnits(units)) {
+            try control.check();
+            if (platform.time.monotonicNs() >= wait_limit) {
+                self.inference_admission.noteRejection();
+                self.metrics.incError();
+                self.metrics.recordAdmissionRejection(self.inference_admission.requestedUnits(units));
+                self.updateAdmissionMetrics();
+                return error.QueueFull;
+            }
+            platform.time.sleepNs(std.time.ns_per_ms);
+        }
         self.updateAdmissionMetrics();
     }
 
@@ -25807,7 +25845,10 @@ pub const Node = struct {
         defer manifest.deinit();
         if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
-        if (manifest.model_type == .transcriber and (prompt != null or max_tokens != null)) return error.UnsupportedAudioReadCapability;
+        // A transcriber takes a prompt as the text that precedes the
+        // recording (names and terms to prefer); the decoder keeps the last
+        // half context of it. Parakeet has no text conditioning.
+        if (manifest.model_type == .transcriber and (max_tokens != null or (prompt != null and (manifest.native_arch_hint == .parakeet or prompt.?.len > max_read_transcript_prompt_bytes)))) return error.UnsupportedAudioReadCapability;
         if (manifest.native_arch_hint == .parakeet and options.language != null) return error.UnsupportedAudioReadCapability;
         if (options.diarization) |diarization| {
             if (diarization.max_speakers) |n| if (n < 1 or n > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
@@ -25837,25 +25878,37 @@ pub const Node = struct {
         var manifest = try self.loadListingManifest(a, model_path);
         defer manifest.deinit();
         const transcriber = manifest.model_type == .transcriber;
-        const audio_admission = audioDecodeAdmission(self, bytes.len);
-        if (control.request_slot_admitted) try self.reserveAdmissionUnits(audio_admission.units) else try self.acquireAdmissionUnits(audio_admission.units);
-        var reserved_units = audio_admission.units;
-        defer if (control.request_slot_admitted) self.releaseSlotUnits(reserved_units) else self.releaseAdmissionUnits(reserved_units);
-        self.metrics.incRequest("read.local");
-        defer self.metrics.decActive();
         const DecodeControl = struct {
             fn check(raw: ?*const anyopaque) !void {
                 const current: *const InferenceExecutionControl = @ptrCast(@alignCast(raw.?));
                 try current.check();
             }
         };
+        const decode_control: @import("inference_audio").work_control.Control = .{ .context = &control, .check_fn = DecodeControl.check };
+        // A recording to transcribe is held once, mono at the recognizer's
+        // rate, and charged for what it holds: its length is read from the
+        // container before any sample is decoded. A clip for a generator is
+        // at most thirty seconds and keeps the fixed decode working set.
+        const transcription_plan: ?@import("inference_audio").compact.Plan = if (transcriber) try @import("inference_audio").compact.plan(a, bytes, decode_control, transcription_sample_rate) else null;
+        const audio_admission = if (transcription_plan) |planned| try transcriptionAudioAdmissionForLimits(bytes.len, planned, self.inference_admission.capacity) else audioDecodeAdmission(self, bytes.len);
+        // Transcriptions are served in turn: one that does not fit beside
+        // those ahead of it waits for them instead of failing.
+        if (!control.request_slot_admitted) try self.acquireAdmissionUnits(audio_admission.units) else if (transcriber) try self.reserveAdmissionUnitsInTurn(audio_admission.units, control) else try self.reserveAdmissionUnits(audio_admission.units);
+        var reserved_units = audio_admission.units;
+        defer if (control.request_slot_admitted) self.releaseSlotUnits(reserved_units) else self.releaseAdmissionUnits(reserved_units);
+        self.metrics.incRequest("read.local");
+        defer self.metrics.decActive();
         const decode_started = if (serverGenerateTimingEnabled()) platform.time.monotonicNs() else 0;
-        var decoded = try audio_mod.decodeBounded(a, bytes, .{ .control = .{ .context = &control, .check_fn = DecodeControl.check } }, audio_admission.max_decode_working_bytes);
+        var decoded = if (transcription_plan) |planned|
+            try @import("inference_audio").compact.decode(a, bytes, decode_control, planned)
+        else
+            try audio_mod.decodeBounded(a, bytes, .{ .control = decode_control }, audio_admission.max_decode_working_bytes);
         defer decoded.deinit();
         if (serverGenerateTimingEnabled()) std.log.info("read audio decode model={s} bytes={d} decode_us={d}", .{ model_path, bytes.len, (platform.time.monotonicNs() -| decode_started) / std.time.ns_per_us });
         try control.check();
-        // The PCM path must preserve encoded-container integrity validation.
-        if (audio_mod.detectFormat(bytes) == .flac) {
+        // The PCM path must preserve encoded-container integrity validation
+        // (the compact decode checks the declared length itself).
+        if (!transcriber and audio_mod.detectFormat(bytes) == .flac) {
             const info = try @import("inference_audio").flac.parseStreamInfo(bytes);
             if (info.total_samples != 0 and info.total_samples != decoded.samples.len) return error.InvalidAudioInput;
         }
@@ -25866,7 +25919,7 @@ pub const Node = struct {
         if (transcriber) {
             const contract = try resolvedInferenceExecutorContract(self, "transcribe", &manifest);
             try validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .media_parts_per_item = 1, .has_audio = true, .encoded_media_bytes = bytes.len });
-            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = sttDiarization(options.diarization) }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_words = false });
+            var result = try self.recognizePcmFromPath(a, model_path, .{ .url = "", .language = options.language, .timestamps = options.timestamps, .diarization = sttDiarization(options.diarization) }, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, control, audio_admission.max_decode_working_bytes, null, .{ .split_words = false }, prompt);
             defer result.deinit();
             logTranscriptionTiming("read", model_path, &result);
             metadata.language = options.language orelse result.language;
@@ -27672,6 +27725,10 @@ pub const Node = struct {
     }
 
     pub const max_transcript_prompt_bytes: usize = 1024;
+    /// A read's prompt for a transcriber: room for the 223 tokens the
+    /// decoder conditions on, with the rest of a longer prompt dropped
+    /// from its start as the reference does.
+    pub const max_read_transcript_prompt_bytes: usize = 8192;
 
     /// Stable prefix-cache key for a cleanup rule set: same model and same
     /// rendered system prompt share cached prefill blocks.
@@ -39298,6 +39355,79 @@ test "audio admission accounts resident media plus bounded decode working set" {
     try std.testing.expectEqual(@as(usize, 9), unlimited_admission.units);
 }
 
+test "transcription admission charges the recording it holds, not a fixed decode working set" {
+    const Plan = @import("inference_audio").compact.Plan;
+    const mib = 1024 * 1024;
+    // Thirty seconds of 16 kHz WAV: under a megabyte encoded, 1.8 MiB of
+    // mono float32. One unit, where the fixed working set charged nine.
+    const short = Plan{ .source = .{ .samples = 480_000, .sample_rate = 16000 }, .target_rate = 16000, .frames = 480_000, .working_bytes = 0 };
+    try std.testing.expectEqual(@as(usize, 1), (try transcriptionAudioAdmissionForLimits(960_044, short, 32)).units);
+    try std.testing.expectEqual(@as(usize, 9), audioDecodeAdmissionForLimits(960_044, 32).units);
+    // An hour as FLAC: 61 MB encoded, 220 MiB of samples, the codec's
+    // working set. It fits the default pool, which the fixed 128 MiB
+    // working set could not hold it in, and not a pool of eight units.
+    const hour = Plan{ .source = .{ .samples = 57_600_000, .sample_rate = 16000 }, .target_rate = 16000, .frames = 57_600_000, .working_bytes = 32 * mib };
+    try std.testing.expectEqual(@as(usize, 20), (try transcriptionAudioAdmissionForLimits(61_000_000, hour, 32)).units);
+    try std.testing.expectError(error.AudioTooLarge, transcriptionAudioAdmissionForLimits(61_000_000, hour, 8));
+    try std.testing.expectEqual(@as(usize, 20), (try transcriptionAudioAdmissionForLimits(61_000_000, hour, 0)).units);
+    // Past the longest recording a request may hold, whatever the pool.
+    const day = Plan{ .source = .{ .samples = 16000 * 86_400, .sample_rate = 16000 }, .target_rate = 16000, .frames = 16000 * 86_400, .working_bytes = 0 };
+    try std.testing.expectError(error.AudioTooLarge, transcriptionAudioAdmissionForLimits(mib, day, 0));
+}
+
+test "a transcription reserves its units in turn instead of failing behind another" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 4, .max_work_units = 2 });
+    defer node.deinit();
+    try node.reserveAdmissionUnits(2);
+    // The fail-fast reservation other routes use is refused at once.
+    try std.testing.expectError(error.QueueFull, node.reserveAdmissionUnits(1));
+    const rejected = node.inference_admission.stats().rejected_requests_total;
+    const Holder = struct {
+        fn release(target: *Node) void {
+            platform.time.sleepNs(30 * std.time.ns_per_ms);
+            target.releaseSlotUnits(2);
+        }
+    };
+    const started = platform.time.monotonicNs();
+    const holder = try std.Thread.spawn(.{}, Holder.release, .{&node});
+    try node.reserveAdmissionUnitsInTurn(2, .{});
+    holder.join();
+    try std.testing.expect(platform.time.monotonicNs() - started >= 25 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(usize, 2), node.inference_admission.inFlightUnits());
+    // Waiting was not counted as a rejection.
+    try std.testing.expectEqual(rejected, node.inference_admission.stats().rejected_requests_total);
+    // A request whose deadline passes while it waits is refused then.
+    try std.testing.expectError(error.Timeout, node.reserveAdmissionUnitsInTurn(1, .{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }));
+    try std.testing.expectEqual(@as(usize, 2), node.inference_admission.inFlightUnits());
+    node.releaseSlotUnits(2);
+}
+
+test "transcriptions take turns and a waiting one is not refused" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 2 });
+    defer node.deinit();
+    const first = try node.acquireTranscriptionTurn(.{});
+    // A second transcription waits; its deadline, not the queue, ends the wait.
+    try std.testing.expectError(error.Timeout, node.acquireTranscriptionTurn(.{ .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_ms }));
+    const Holder = struct {
+        fn release(lease: runtime.scheduler.generation_admission.Lane.Lease) void {
+            platform.time.sleepNs(30 * std.time.ns_per_ms);
+            lease.release();
+        }
+    };
+    const started = platform.time.monotonicNs();
+    const holder = try std.Thread.spawn(.{}, Holder.release, .{first});
+    const second = try node.acquireTranscriptionTurn(.{});
+    holder.join();
+    try std.testing.expect(platform.time.monotonicNs() - started >= 25 * std.time.ns_per_ms);
+    const stats = node.transcription_turns.snapshot();
+    try std.testing.expectEqual(@as(usize, 1), stats.active);
+    try std.testing.expectEqual(@as(u64, 0), stats.rejected);
+    second.release();
+    try std.testing.expectEqual(@as(usize, 0), node.transcription_turns.snapshot().active);
+}
+
 test "read admission reserves default batch bytes and image pressure without overflow" {
     const batch = readRequestAdmissionForLimits(
         max_read_batch_images,
@@ -49994,6 +50124,26 @@ const AudioDecodeAdmission = struct {
     units: usize,
     max_decode_working_bytes: usize,
 };
+
+/// The rate recognizers read: a recording is resampled to it as it decodes.
+const transcription_sample_rate: u32 = 16000;
+/// Longest recording one transcription request holds: 1 GiB of mono
+/// float32 at 16 kHz, four hours and 39 minutes. The admission pool is the
+/// tighter bound unless it is unlimited or raised.
+const max_transcription_pcm_bytes: usize = 1024 * 1024 * 1024;
+
+/// A transcription is charged for what it holds while it runs: the
+/// encoded recording, the one mono copy at the recognizer's rate and the
+/// codec's bounded working set. A recording that cannot fit the whole pool
+/// is too large; one that fits is admitted in its turn.
+fn transcriptionAudioAdmissionForLimits(resident_bytes: usize, planned: @import("inference_audio").compact.Plan, max_concurrent_units: usize) !AudioDecodeAdmission {
+    const pcm_bytes = try planned.pcmBytes();
+    if (pcm_bytes > max_transcription_pcm_bytes) return error.AudioTooLarge;
+    const held = std.math.add(usize, std.math.add(usize, resident_bytes, pcm_bytes) catch return error.AudioTooLarge, planned.working_bytes) catch return error.AudioTooLarge;
+    const units = @max(@as(usize, 1), admissionUnitsFor(held, read_admission_bytes_per_unit));
+    if (max_concurrent_units != 0 and units > max_concurrent_units) return error.AudioTooLarge;
+    return .{ .units = units, .max_decode_working_bytes = default_max_audio_decode_working_bytes };
+}
 
 fn audioDecodeAdmissionForLimits(resident_bytes: usize, max_concurrent_units: usize) AudioDecodeAdmission {
     const admitted_resident, const max_decode_working_bytes = if (max_concurrent_units == 0)
