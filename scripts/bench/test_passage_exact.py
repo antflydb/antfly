@@ -16,7 +16,8 @@
 import hashlib
 import unittest
 
-from passage_exact import audit, build
+import numpy as np
+from passage_exact import audit, build, recall_at_cutoffs
 
 
 class ExactTests(unittest.TestCase):
@@ -57,6 +58,28 @@ class ExactTests(unittest.TestCase):
         self.assertEqual(self.score(1, 0)["inverted_lists"], 1)
         self.assertEqual(self.score(3, 0)["recall"]["1"], 0)
 
+    def test_cutoffs_share_a_tie_without_replacing_closer_pages(self):
+        # Three pages tie for the last two places at k=3. The returned
+        # pages miss the closest eligible page, so only two earn credit.
+        distances = np.array([0.6, 0.2, 0.6, 0.0, 0.6])
+        eligible = np.array([True, True, True, False, True])
+        ranked = distances[[0, 2, 4]]
+        self.assertEqual(
+            recall_at_cutoffs(distances, eligible, ranked, (3, 1, 2)),
+            {3: 2 / 3, 1: 0, 2: 0.5},
+        )
+
+    def test_partition_preserves_reference_and_returned_order(self):
+        distances = np.array([0.7, 0.5, 0.1, 0.2])
+        eligible = np.ones(4, dtype=bool)
+        ranked = distances[[1, 2, 3]]
+        self.assertEqual(
+            recall_at_cutoffs(distances, eligible, ranked, (1, 2, 3)),
+            {1: 0, 2: 0.5, 3: 1},
+        )
+        np.testing.assert_array_equal(distances, [0.7, 0.5, 0.1, 0.2])
+        np.testing.assert_array_equal(ranked, [0.5, 0.1, 0.2])
+
     def test_scope(self):
         for ids in ((0, 4), (1, 1)):
             with self.assertRaises(ValueError):
@@ -92,8 +115,6 @@ class FrozenBindingTests(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from unittest.mock import Mock
-
-        import numpy as np
 
         from passage_exact import bind_frozen, capture_control, frozen_queries
 
