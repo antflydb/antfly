@@ -303,7 +303,7 @@ jobs:
           GOWORK=off go test -race ./...
           uv run --no-project --with openapi-spec-validator==0.9.0 python ../../../scripts/ci/check_identity_contract.py
           cd ../../../zig
-          zig test pkg/antfly/src/api/oauth.zig
+          # The identity root includes the OAuth tests and their shared wire limits.
           zig test pkg/antfly/src/identity_test.zig
 
       - name: Check memory
