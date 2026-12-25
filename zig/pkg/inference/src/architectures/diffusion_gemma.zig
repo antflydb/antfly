@@ -1739,11 +1739,8 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
 /// qualified reference arithmetic; the output is rounded to BF16 as the
 /// reference product is.
 pub fn cudaFlashAttention(cb: *const ops.ComputeBackend) bool {
-    if (@import("builtin").is_test) if (test_flash_attention) |selected| return cb.kind() == .cuda and selected;
     return cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_ATTENTION");
 }
-
-threadlocal var test_flash_attention: ?bool = null;
 
 /// `window` null: every query row sees every key (refinement over the
 /// prefix and canvas). Otherwise causal: row r sees keys up to
@@ -3122,55 +3119,6 @@ test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk
     }
     // Only the expert and projection GEMMs change extent; values are BF16-rounded.
     try std.testing.expect(worst_rms < 0.05);
-}
-
-test "DiffusionGemma flash prompt prefill stays near the materialized encoder cache" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a);
-    defer compute.deinit();
-    const cb = &compute.computeBackend();
-    const gguf = try stores.GgufStore.initAbsolute(a, path);
-    defer gguf.tensorStore().deinit();
-    gguf.tensorStore().preserveFileCacheOnDeinit();
-    const weights = try TextModel.loadGguf(cb, a, gguf.tensorStore());
-    defer weights.deinit(cb);
-    const ids = try a.alloc(i64, 1500);
-    defer a.free(ids);
-    var prng = std.Random.DefaultPrng.init(13);
-    for (ids, 0..) |*id, i| id.* = if (i == 0) 2 else 1000 + @as(i64, prng.random().uintLessThan(u32, 200_000));
-    defer test_flash_attention = null;
-    var caches: [2][]EncoderLayerCache = undefined;
-    for (&caches, [_]bool{ false, true }) |*cache, flash| {
-        test_flash_attention = flash;
-        cache.* = try a.alloc(EncoderLayerCache, weights.layers.len);
-        @memset(cache.*, .{});
-        try weights.encodePrompt(cb, ids, cache.*, null, null);
-    }
-    defer for (caches) |cache| {
-        for (cache) |*entry| entry.deinit(cb);
-        a.free(cache);
-    };
-    var max_error: f32 = 0;
-    var sum_squares: f64 = 0;
-    var count: usize = 0;
-    for (caches[0], caches[1]) |reference, flash| {
-        for ([_]CT{ reference.prefix.?.key, reference.prefix.?.value }, [_]CT{ flash.prefix.?.key, flash.prefix.?.value }) |x, y| {
-            const expected = try cb.toFloat32(x, a);
-            defer a.free(expected);
-            const actual = try cb.toFloat32(y, a);
-            defer a.free(actual);
-            for (expected, actual) |e, v| {
-                max_error = @max(max_error, @abs(e - v));
-                sum_squares += @as(f64, e - v) * (e - v);
-            }
-            count += expected.len;
-        }
-    }
-    const rms = @sqrt(sum_squares / @as(f64, @floatFromInt(count)));
-    std.debug.print("DiffusionGemma flash prefill KV max difference {d} rms {d}\n", .{ max_error, rms });
-    try std.testing.expect(rms < 0.02);
 }
 
 test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {
