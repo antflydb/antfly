@@ -1088,32 +1088,17 @@ pub const JsonApiClient = struct {
         const token = opts.continuation_token orelse "v";
         if (token.len == 0 or (token[0] != 'v' and token[0] != 's')) return error.InvalidContinuationToken;
         const soft_deleted = token[0] == 's';
-        const base = try objectListUrlAlloc(alloc, self.cfg, bucket, .{ .prefix = opts.prefix, .recursive = true, .max_keys = opts.max_keys, .continuation_token = if (token.len > 1) token[1..] else null });
+        const base = try objectListUrlWithFieldsAlloc(alloc, self.cfg, bucket, .{ .prefix = opts.prefix, .recursive = true, .max_keys = opts.max_keys, .continuation_token = if (token.len > 1) token[1..] else null }, "items(name,generation,hardDeleteTime),nextPageToken");
         defer alloc.free(base);
         const url = try std.fmt.allocPrint(alloc, "{s}&{s}=true", .{ base, if (soft_deleted) "softDeleted" else "versions" });
         defer alloc.free(url);
         var response = try self.performWithResponseLimitAndCancellationAlloc(alloc, .GET, url, &.{}, null, null, 8 * 1024 * 1024, opts.cancellation);
         defer response.deinit(alloc);
         // Buckets without a soft-delete policy reject the parameter.
-        if (soft_deleted and token.len == 1 and response.status == 400) return .{ .entries = try alloc.alloc(types.StoredCopy, 0) };
+        if (soft_deleted and token.len == 1 and response.status == 400) return .{ .entries = try alloc.alloc(types.StoredCopy, 0), .soft_delete = .unavailable };
         if (response.status == 404) return error.FileNotFound;
         if (response.status != 200) return mapUnexpectedStatus(response.status);
-        var page = try parseVersionList(alloc, response.body);
-        defer page.deinit(alloc);
-        const next: ?[]u8 = if (page.next_continuation_token) |value|
-            try std.fmt.allocPrint(alloc, "{c}{s}", .{ token[0], value })
-        else if (!soft_deleted)
-            try alloc.dupe(u8, "s")
-        else
-            null;
-        errdefer if (next) |value| alloc.free(value);
-        const entries = try alloc.alloc(types.StoredCopy, page.entries.len);
-        for (entries, page.entries) |*copy, *entry| {
-            copy.* = .{ .key = entry.key, .id = entry.version_id, .kind = if (soft_deleted) .retained else .version };
-            entry.key = &.{};
-            entry.version_id = &.{};
-        }
-        return .{ .entries = entries, .next_continuation_token = next };
+        return parseStoredCopies(alloc, response.body, token[0]);
     }
     fn erasedListStoredCopies(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
         const self: *JsonApiClient = @ptrCast(@alignCast(ptr));
@@ -1776,6 +1761,13 @@ fn openFilePath(io: std.Io, path: []const u8) !std.Io.File {
 }
 
 fn objectListUrlAlloc(alloc: Allocator, cfg: JsonApiConfig, bucket: []const u8, opts: types.ListOptions) ![]u8 {
+    // Exclude arbitrary custom metadata and ACLs from each listed object.
+    // Include every field used by both listing decoders, including retention
+    // and generation, and preserve opaque continuation and prefix results.
+    return objectListUrlWithFieldsAlloc(alloc, cfg, bucket, opts, "items(name,etag,size,retentionExpirationTime,generation),prefixes,nextPageToken");
+}
+
+fn objectListUrlWithFieldsAlloc(alloc: Allocator, cfg: JsonApiConfig, bucket: []const u8, opts: types.ListOptions, fields: []const u8) ![]u8 {
     const escaped_bucket = try percentEncodeAlloc(alloc, bucket);
     defer alloc.free(escaped_bucket);
 
@@ -1804,10 +1796,7 @@ fn objectListUrlAlloc(alloc: Allocator, cfg: JsonApiConfig, bucket: []const u8, 
         try parts.append(alloc, try std.fmt.allocPrint(alloc, "pageToken={s}", .{escaped}));
     }
     try parts.append(alloc, try std.fmt.allocPrint(alloc, "maxResults={d}", .{opts.max_keys}));
-    // Exclude arbitrary custom metadata and ACLs from each listed object.
-    // Include every field used by both listing decoders, including retention
-    // and generation, and preserve opaque continuation and prefix results.
-    try parts.append(alloc, try alloc.dupe(u8, "fields=items(name,etag,size,retentionExpirationTime,generation),prefixes,nextPageToken"));
+    try parts.append(alloc, try std.fmt.allocPrint(alloc, "fields={s}", .{fields}));
 
     var query = std.ArrayListUnmanaged(u8).empty;
     defer query.deinit(alloc);
@@ -2858,6 +2847,42 @@ test "gcs exact reads reject contradictory response generations with and without
     for ([_]bool{ false, true }) |skip| try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "key", .{ .version_id = "123", .skip_metadata_probe = skip, .max_response_bytes = 1 }));
 }
 
+fn parseStoredCopies(alloc: Allocator, body: []const u8, phase: u8) !types.ListStoredCopiesResult {
+    const Wire = struct {
+        items: []const struct { name: []const u8, generation: []const u8, hardDeleteTime: ?[]const u8 = null } = &.{},
+        nextPageToken: ?[]const u8 = null,
+    };
+    var parsed = try std.json.parseFromSlice(Wire, alloc, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const soft_deleted = phase == 's';
+    const next: ?[]u8 = if (parsed.value.nextPageToken) |value|
+        (if (value.len == 0) return error.InvalidListVersionsResponse else try std.fmt.allocPrint(alloc, "{c}{s}", .{ phase, value }))
+    else if (!soft_deleted)
+        try alloc.dupe(u8, "s")
+    else
+        null;
+    errdefer if (next) |value| alloc.free(value);
+    const entries = try alloc.alloc(types.StoredCopy, parsed.value.items.len);
+    var count: usize = 0;
+    errdefer {
+        for (entries[0..count]) |*entry| entry.deinit(alloc);
+        alloc.free(entries);
+    }
+    for (entries, parsed.value.items) |*entry, item| {
+        if ((std.fmt.parseUnsigned(u64, item.generation, 10) catch 0) == 0) return error.InvalidListVersionsResponse;
+        const key = try alloc.dupe(u8, item.name);
+        errdefer alloc.free(key);
+        entry.* = .{
+            .key = key,
+            .id = try alloc.dupe(u8, item.generation),
+            .kind = if (soft_deleted) .retained else .version,
+            .retained_until_ms = if (item.hardDeleteTime) |value| @import("retention_time.zig").rfc3339(value) else null,
+        };
+        count += 1;
+    }
+    return .{ .entries = entries, .next_continuation_token = next, .soft_delete = if (soft_deleted) .listed else .not_reported };
+}
+
 fn parseVersionList(a: Allocator, body: []const u8) !types.ListObjectVersionsResult {
     const Wire = struct { items: []const struct { name: []const u8, generation: []const u8 } = &.{}, nextPageToken: ?[]const u8 = null };
     var parsed = try std.json.parseFromSlice(Wire, a, body, .{ .ignore_unknown_fields = true });
@@ -3317,7 +3342,7 @@ test "gcs purge deletes every generation and rejects objects held by soft delete
             if (has(url, "softDeleted=true")) {
                 try std.testing.expect(!has(url, "versions=true"));
                 if (!self.policy) return .{ .status = 400, .body = try alloc.dupe(u8, "{}") };
-                return .{ .status = 200, .body = try alloc.dupe(u8, if (self.deleted == 0) "{}" else "{\"items\":[{\"name\":\"p/a\",\"generation\":\"1\"}]}") };
+                return .{ .status = 200, .body = try alloc.dupe(u8, if (self.deleted == 0) "{}" else "{\"items\":[{\"name\":\"p/a\",\"generation\":\"1\",\"hardDeleteTime\":\"2999-01-02T03:04:05.678Z\"}]}") };
             }
             try std.testing.expect(has(url, "versions=true"));
             if (self.deleted != 0) return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
@@ -3334,4 +3359,25 @@ test "gcs purge deletes every generation and rejects objects held by soft delete
         if (policy) try std.testing.expectError(error.PrefixRetentionActive, result) else try result;
         try std.testing.expectEqual(@as(usize, 2), state.deleted);
     }
+}
+
+test "gcs stored copies report hard deletion times and whether soft delete is listed" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            const body = "{\"items\":[{\"name\":\"p/a\",\"generation\":\"1\",\"hardDeleteTime\":\"1970-01-01T00:00:01.5Z\"},{\"name\":\"p/b\",\"generation\":\"2\"}],\"nextPageToken\":\"t\"}";
+            var held = try parseStoredCopies(a, body, 's');
+            defer held.deinit(a);
+            try std.testing.expectEqual(types.StoredCopy.Kind.retained, held.entries[0].kind);
+            try std.testing.expectEqual(@as(?u64, 1500), held.entries[0].retained_until_ms);
+            try std.testing.expect(held.entries[1].retained_until_ms == null);
+            try std.testing.expectEqualStrings("st", held.next_continuation_token.?);
+            try std.testing.expect(held.soft_delete == .listed);
+            var live = try parseStoredCopies(a, "{}", 'v');
+            defer live.deinit(a);
+            try std.testing.expectEqualStrings("s", live.next_continuation_token.?);
+            try std.testing.expect(live.soft_delete == .not_reported);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try std.testing.expectError(error.InvalidListVersionsResponse, parseStoredCopies(std.testing.allocator, "{\"items\":[{\"name\":\"k\",\"generation\":\"0\"}]}", 'v'));
 }

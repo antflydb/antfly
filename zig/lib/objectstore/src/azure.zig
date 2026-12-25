@@ -456,6 +456,8 @@ pub const TransportResponse = struct {
     server_date: ?[]u8 = null,
     content_length: ?u64 = null,
     content_range: ?types.ContentRange = null,
+    /// Only account and Data Lake file system properties report this.
+    hierarchical_namespace: ?bool = null,
 
     pub fn deinit(self: *TransportResponse, alloc: Allocator) void {
         alloc.free(self.body);
@@ -551,6 +553,10 @@ const HttpxTransport = struct {
         };
         if (response.headers.get(if (partial) "x-ms-blob-content-md5" else "Content-MD5")) |value| result.content_md5 = try alloc.dupe(u8, value);
         if (response.headers.get("Content-Length")) |value| result.content_length = std.fmt.parseInt(u64, value, 10) catch null;
+        for ([_][]const u8{ "x-ms-namespace-enabled", "x-ms-is-hns-enabled" }) |name| if (response.headers.get(name)) |value| {
+            if (std.ascii.eqlIgnoreCase(value, "true")) result.hierarchical_namespace = true;
+            if (std.ascii.eqlIgnoreCase(value, "false")) result.hierarchical_namespace = false;
+        };
         if (partial) if (response.headers.get("Content-Range")) |value| {
             result.content_range = try types.ContentRange.parse(value);
         };
@@ -573,6 +579,8 @@ const Request = struct {
     content_type: ?[]const u8 = null,
     limit: ?usize = control_response_limit,
     cancellation: ?types.CancellationToken = null,
+    /// Another service of the same account, with the same base path.
+    endpoint: ?[]const u8 = null,
 };
 
 pub const Client = struct {
@@ -647,7 +655,7 @@ pub const Client = struct {
         else
             try std.fmt.allocPrint(arena, "/{s}", .{container});
         var url: std.ArrayList(u8) = .empty;
-        try url.print(arena, "{s}{s}", .{ self.cfg.endpoint, path });
+        try url.print(arena, "{s}{s}", .{ req.endpoint orelse self.cfg.endpoint, path });
         for (req.query, 0..) |pair, index| try url.print(arena, "{c}{s}={s}", .{ @as(u8, if (index == 0) '?' else '&'), pair[0], try percentEncodeAlloc(arena, pair[1], false) });
 
         var headers: std.ArrayList(HeaderPair) = .empty;
@@ -1067,6 +1075,7 @@ pub const Client = struct {
     /// The cursor's first byte is the listing phase: versions and snapshots,
     /// snapshots alone where versioning does not exist, then paths which a
     /// hierarchical namespace soft-deleted, which only `showonly` reports.
+    /// Azure keeps listing retained copies after soft delete is disabled.
     fn listStoredCopies(self: *Client, alloc: Allocator, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
         var phase: u8 = 'v';
         var marker: []const u8 = "";
@@ -1095,7 +1104,9 @@ pub const Client = struct {
             var response = try self.perform(alloc, .{ .method = .GET, .bucket = bucket, .query = query.items, .limit = listing_response_limit, .cancellation = opts.cancellation });
             defer response.deinit(alloc);
             if (response.status != 200) {
-                if (phase == 'v' and response.hasCode("FeatureNotYetSupportedForHierarchicalNamespaceAccounts")) {
+                if (phase == 'v' and marker.len == 0 and (response.status == 400 or response.status == 409) and
+                    (response.hasCode("FeatureNotYetSupportedForHierarchicalNamespaceAccounts") or try self.hierarchicalNamespace(alloc, bucket, opts.cancellation)))
+                {
                     phase = 'h';
                     marker = "";
                     continue;
@@ -1107,6 +1118,29 @@ pub const Client = struct {
             }
             return parseStoredCopiesAlloc(alloc, response.body, phase);
         }
+    }
+
+    /// The Data Lake endpoint answers with ordinary container read access.
+    /// Account properties need a permission that data roles lack, but also work
+    /// where only the Blob endpoint is reachable.
+    fn hierarchicalNamespace(self: *Client, alloc: Allocator, bucket: []const u8, cancellation: ?types.CancellationToken) !bool {
+        if (endpointAuthority(self.cfg.endpoint)) |authority| {
+            const endpoint = try std.fmt.allocPrint(alloc, "https://{s}.dfs.{s}", .{ authority.account, authority.cloud_suffix });
+            defer alloc.free(endpoint);
+            if (self.perform(alloc, .{ .method = .HEAD, .bucket = bucket, .query = &.{.{ "resource", "filesystem" }}, .endpoint = endpoint, .cancellation = cancellation })) |value| {
+                var response = value;
+                defer response.deinit(alloc);
+                if (response.status == 200) if (response.hierarchical_namespace) |enabled| return enabled;
+            } else |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                // A private network may expose the Blob endpoint only.
+                else => {},
+            }
+        }
+        var response = try self.perform(alloc, .{ .method = .HEAD, .bucket = bucket, .query = &.{ .{ "restype", "account" }, .{ "comp", "properties" } }, .cancellation = cancellation });
+        defer response.deinit(alloc);
+        if (response.status == 200) if (response.hierarchical_namespace) |enabled| return enabled;
+        return error.AzureNamespaceKindUnavailable;
     }
 
     fn deleteStoredCopy(self: *Client, bucket: []const u8, copy: types.StoredCopy, cancellation: ?types.CancellationToken) !void {
@@ -1525,6 +1559,7 @@ const FakeStep = struct {
     error_code: ?[]const u8 = null,
     content_length: ?u64 = null,
     content_range: ?types.ContentRange = null,
+    hierarchical_namespace: ?bool = null,
 };
 
 const FakeTransport = struct {
@@ -1548,7 +1583,7 @@ const FakeTransport = struct {
         }
         if (step.absent_header) |name| for (req.headers) |actual| try std.testing.expect(!std.ascii.eqlIgnoreCase(name, actual[0]));
         if (step.body) |body| try std.testing.expectEqualStrings(body, req.body.?);
-        var response = TransportResponse{ .status = step.status, .body = try alloc.dupe(u8, step.response_body), .content_length = step.content_length, .content_range = step.content_range };
+        var response = TransportResponse{ .status = step.status, .body = try alloc.dupe(u8, step.response_body), .content_length = step.content_length, .content_range = step.content_range, .hierarchical_namespace = step.hierarchical_namespace };
         errdefer response.deinit(alloc);
         inline for (.{ "etag", "version_id", "content_md5", "error_code" }) |name| {
             if (@field(step, name)) |value| @field(response, name) = try alloc.dupe(u8, value);
@@ -2058,11 +2093,11 @@ test "azure purge demotes current versions then deletes history and snapshots" {
         .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{ "<Name>p/a</Name><VersionId>" ++ v1 ++ "</VersionId>", "<Name>p/a</Name><VersionId>" ++ v2 ++ "</VersionId><IsCurrentVersion>true</IsCurrentVersion>" }, "m1") },
         .{ .method = .GET, .url = copies_url ++ "&marker=m1", .status = 200, .response_body = copyBody(&.{ "<Name>p/b</Name><Snapshot>" ++ v1 ++ "</Snapshot>", "<Name>p/b</Name>" }, "") },
         .{ .method = .GET, .url = soft_url, .status = 400, .error_code = "InvalidQueryParameterValue" },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a", .status = 202 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a?versionid=2026-01-01T" ++ escaped, .status = 202 },
         // Without the header Azure refuses to delete a blob that has snapshots.
         .{ .method = .DELETE, .url = box_url ++ "/p/b", .headers = &.{.{ "x-ms-delete-snapshots", "include" }}, .status = 202 },
         .{ .method = .DELETE, .url = box_url ++ "/p/b?snapshot=2026-01-01T" ++ escaped, .absent_header = "x-ms-delete-snapshots", .status = 404 },
-        .{ .method = .DELETE, .url = box_url ++ "/p/a", .status = 202 },
-        .{ .method = .DELETE, .url = box_url ++ "/p/a?versionid=2026-01-01T" ++ escaped, .status = 202 },
         .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{"<Name>p/a</Name><VersionId>" ++ v2 ++ "</VersionId>"}, "") },
         .{ .method = .GET, .url = soft_url, .status = 400 },
         .{ .method = .DELETE, .url = box_url ++ "/p/a?versionid=2026-01-02T" ++ escaped, .status = 202 },
@@ -2082,24 +2117,46 @@ test "azure purge never reports soft-deleted blobs as gone" {
     }));
 }
 
+const dfs_kind_url = "https://acct.dfs.core.windows.net/box?resource=filesystem";
+const account_kind_url = box_url ++ "?restype=account&comp=properties";
+const rejected_versions: FakeStep = .{ .method = .GET, .url = copies_url, .status = 400, .error_code = "UndocumentedCode" };
+
 test "azure purge empties hierarchical namespaces children first" {
     const flat = box_list ++ "&include=snapshots&prefix=p%2F";
-    const unsupported: FakeStep = .{ .method = .GET, .url = copies_url, .status = 409, .error_code = "FeatureNotYetSupportedForHierarchicalNamespaceAccounts" };
     const nothing = copyBody(&.{}, "");
+    const dfs: FakeStep = .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = true };
     try purgeWith(&.{
-        unsupported,
+        rejected_versions,
+        dfs,
         .{ .method = .GET, .url = flat, .status = 200, .response_body = copyBody(&.{ "<Name>p/d</Name>", "<Name>p/d/x</Name>" }, "") },
         .{ .method = .GET, .url = soft_url, .status = 200, .response_body = nothing },
         .{ .method = .DELETE, .url = box_url ++ "/p/d/x", .status = 202 },
         .{ .method = .DELETE, .url = box_url ++ "/p/d", .status = 202 },
-        unsupported,
+        // A self-explanatory code needs no lookup.
+        .{ .method = .GET, .url = copies_url, .status = 409, .error_code = "FeatureNotYetSupportedForHierarchicalNamespaceAccounts" },
         .{ .method = .GET, .url = flat, .status = 200, .response_body = nothing },
         .{ .method = .GET, .url = soft_url, .status = 200, .response_body = nothing },
     });
+    // The Data Lake endpoint can be closed while account properties work.
     try std.testing.expectError(error.PrefixRetentionActive, purgeWith(&.{
-        unsupported,
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 403 },
+        .{ .method = .HEAD, .url = account_kind_url, .status = 200, .hierarchical_namespace = true },
         .{ .method = .GET, .url = flat, .status = 200, .response_body = nothing },
         .{ .method = .GET, .url = soft_url, .status = 200, .response_body = copyBody(&.{"<Name>p/d/x</Name>"}, "") },
+    }));
+}
+
+test "azure purge never drops versions from the listing on a guess" {
+    // A flat account keeps its original error, and an unknown kind says so.
+    try std.testing.expectError(error.InvalidRequest, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = false },
+    }));
+    try std.testing.expectError(error.AzureNamespaceKindUnavailable, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 403 },
+        .{ .method = .HEAD, .url = account_kind_url, .status = 403 },
     }));
 }
 
@@ -2111,7 +2168,6 @@ test "azure purge fails closed on missing containers denied listings and escaped
     }));
     try std.testing.expectError(error.PrefixListingEscaped, purgeWith(&.{
         .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{ "<Name>p/a</Name>", "<Name>q/a</Name>" }, "") },
-        .{ .method = .GET, .url = soft_url, .status = 400 },
     }));
 }
 

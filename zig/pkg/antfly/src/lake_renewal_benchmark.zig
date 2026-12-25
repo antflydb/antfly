@@ -163,7 +163,7 @@ test "remote lake renewal benchmark" {
     const result = measure(io, &owners);
     // The prefix ends in a slash and includes a fresh random run ID. Remove
     // every physical copy so this also works on versioned buckets.
-    try purge.prefix(a, &opened.client, opened.bucket, prefix, .{}, null);
+    try purge.prefix(a, &opened.client, opened.bucket, prefix, .{ .io = io }, null);
     std.debug.print("remote_renewal cleanup=empty\n", .{});
     try result;
 }

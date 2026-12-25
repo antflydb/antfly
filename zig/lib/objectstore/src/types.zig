@@ -272,6 +272,8 @@ pub const StoredCopy = struct {
     /// Version or snapshot ID. Empty for a current object without one.
     id: []u8,
     kind: Kind,
+    /// When a `retained` copy disappears, if the provider reports it.
+    retained_until_ms: ?u64 = null,
 
     pub const Kind = enum {
         /// Deleted by name. Versioned providers may demote it to `version`.
@@ -303,6 +305,18 @@ pub const ListStoredCopiesOptions = struct {
 pub const ListStoredCopiesResult = struct {
     entries: []StoredCopy,
     next_continuation_token: ?[]u8 = null,
+    soft_delete: SoftDelete = .not_reported,
+
+    pub const SoftDelete = enum {
+        /// This page does not say. The provider has no such listing, or
+        /// answers it on another page, or always shows retained copies.
+        not_reported,
+        /// This page lists soft-deleted copies.
+        listed,
+        /// The provider will not list them because no policy is active. Copies
+        /// deleted under an earlier policy may still be held, unseen.
+        unavailable,
+    };
 
     pub fn deinit(self: *ListStoredCopiesResult, alloc: Allocator) void {
         for (self.entries) |*entry| entry.deinit(alloc);

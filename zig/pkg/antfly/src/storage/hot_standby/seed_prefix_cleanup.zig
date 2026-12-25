@@ -86,6 +86,8 @@ pub const Options = struct {
     /// and every soft-deleted copy are gone. Tests using an explicitly
     /// non-versioned backend may disable this requirement.
     require_version_purge: bool = true,
+    /// Runs deletions concurrently; the allocator and client must allow it.
+    io: ?std.Io = null,
     /// Deterministic clock seam for unit tests. Production callers leave null.
     completed_at_override: ?[]const u8 = null,
 };
@@ -160,12 +162,15 @@ pub fn deleteAll(alloc: Allocator, store: Store, request: Request, options: Opti
     var deleted_generations = std.StringHashMapUnmanaged(void).empty;
     defer deinitOwnedSet(alloc, &deleted_generations);
 
-    var progress = Progress{ .alloc = alloc, .prefix = store.prefix, .objects = &deleted_objects, .generations = &deleted_generations };
+    const lease = &acquisition.lease;
+    var progress = Progress{ .alloc = alloc, .store = store, .request = request, .lease = lease, .objects = &deleted_objects, .generations = &deleted_generations };
     object_storage.purge.prefix(alloc, store.client, store.bucket, store.prefix, .{
         .max_keys = options.max_keys,
         .max_rounds = options.max_quiescence_rounds,
         .names_only = !options.require_version_purge,
-    }, .{ .ptr = &progress, .on_copy = Progress.onCopy }) catch |err| return switch (err) {
+        .io = options.io,
+        .retained_until_ms = lease.retained_until_ms,
+    }, .{ .ptr = &progress, .on_copy = Progress.onCopy, .on_retention = Progress.onRetention }) catch |err| return switch (err) {
         error.PrefixNotQuiescent => error.SeedPrefixCleanupNotQuiescent,
         error.PrefixRetentionActive => error.SeedPrefixCleanupRetentionActive,
         error.PrefixPaginationStalled => error.SeedPrefixCleanupPaginationStalled,
@@ -333,7 +338,9 @@ fn validInstanceScopedPrefix(prefix: []const u8, instance_prefix: []const u8) bo
 /// older version keeps its ID, so both deletions count once.
 const Progress = struct {
     alloc: Allocator,
-    prefix: []const u8,
+    store: Store,
+    request: Request,
+    lease: *seed_namespace_control.Lease,
     objects: *std.StringHashMapUnmanaged(void),
     generations: *std.StringHashMapUnmanaged(void),
 
@@ -342,7 +349,19 @@ const Progress = struct {
         const identity = try versionIdentityAlloc(self.alloc, copy.key, copy.id);
         defer self.alloc.free(identity);
         try rememberOwned(self.alloc, self.objects, identity);
-        try rememberGeneration(self.alloc, self.generations, self.prefix, copy.key);
+        try rememberGeneration(self.alloc, self.generations, self.store.prefix, copy.key);
+    }
+
+    fn onRetention(raw: *anyopaque, until_ms: u64) !void {
+        const self: *Progress = @ptrCast(@alignCast(raw));
+        try seed_namespace_control.recordRetention(self.alloc, .{
+            .client = self.store.client,
+            .bucket = self.store.bucket,
+            .prefix = self.store.prefix,
+        }, .{
+            .topology_id = self.request.topology_id,
+            .topology_generation = self.request.topology_generation,
+        }, self.request.request_sha256, self.lease, until_ms);
     }
 };
 

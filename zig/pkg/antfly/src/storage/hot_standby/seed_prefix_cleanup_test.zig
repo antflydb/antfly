@@ -515,3 +515,52 @@ test "storage.hot_standby seed prefix cleanup writes no receipt while the provid
     var result = try cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false });
     result.deinit(alloc);
 }
+
+test "storage.hot_standby seed prefix cleanup remembers retention after the bucket policy is turned off" {
+    const alloc = std.testing.allocator;
+    const Bucket = struct {
+        var live = true;
+        var policy = true;
+        var until_ms: u64 = 0;
+
+        fn list(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: object_storage.ListStoredCopiesOptions) !object_storage.ListStoredCopiesResult {
+            const entries = try a.alloc(object_storage.StoredCopy, if (live or policy) 1 else 0);
+            for (entries) |*entry| entry.* = .{
+                .key = try a.dupe(u8, object_prefix ++ "generations/gen-a/COMPLETE.json"),
+                .id = try a.dupe(u8, "1"),
+                .kind = if (live) .version else .retained,
+                .retained_until_ms = until_ms,
+            };
+            return .{ .entries = entries, .soft_delete = if (policy) .listed else .unavailable };
+        }
+        fn delete(_: *anyopaque, _: []const u8, _: object_storage.StoredCopy, _: ?object_storage.CancellationToken) !void {
+            live = false;
+        }
+    };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("ha-bucket");
+    var vtable = client.vtable.*;
+    vtable.list_stored_copies = Bucket.list;
+    vtable.delete_stored_copy = Bucket.delete;
+    client.vtable = &vtable;
+    const request = try requestAtAlloc(alloc, "gs://ha-bucket/" ++ object_prefix, "");
+    defer freeRequest(alloc, request);
+    const store = cleanup.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    Bucket.until_ms = std.math.maxInt(i64);
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    Bucket.policy = false;
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    // Let the recorded hold expire.
+    Bucket.policy = true;
+    Bucket.until_ms = 1;
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    Bucket.policy = false;
+    var result = try cleanup.deleteAll(alloc, store, request, .{});
+    defer result.deinit(alloc);
+    // The finished control object stays readable by earlier releases.
+    var control = try client.getObject("ha-bucket", object_prefix[0 .. object_prefix.len - 1] ++ ".control.json", .{});
+    defer control.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, control.body, "retained_until_ms") == null);
+}

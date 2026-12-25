@@ -576,21 +576,30 @@ fn runArtifactArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u
             }
         },
         .delete_prefix => {
-            const request = try options.cleanup.finish(options.location);
-            // Validate every controller-bound field and digest before opening a
-            // remote client, so malformed cleanup authority has no side effect.
-            try ha.seed_prefix_cleanup.validateRequestAuthority(alloc, request);
-            var opened = try antfly.serverless.object_store_support.OpenedObjectStore.initExistingRemoteUri(alloc, request.location);
-            defer opened.deinit();
-            var result = try ha.seed_prefix_cleanup.deleteAll(alloc, .{
-                .client = &opened.client,
-                .bucket = opened.bucket,
-                .prefix = ha.seed_prefix_cleanup.exactObjectPrefix(request),
-            }, request, .{});
-            defer result.deinit(alloc);
-            try writeArtifactResult(io, result.receipt_json);
+            // The process error handler prints no error name, and the operator
+            // reports this line as the reason for a failed cleanup.
+            deleteArtifactPrefix(alloc, io, &options) catch |err| {
+                std.debug.print("seed prefix cleanup failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
         },
     }
+}
+
+fn deleteArtifactPrefix(alloc: std.mem.Allocator, io: std.Io, options: *const ArtifactOptions) !void {
+    const request = try options.cleanup.finish(options.location);
+    // Validate every controller-bound field and digest before opening a
+    // remote client, so malformed cleanup authority has no side effect.
+    try ha.seed_prefix_cleanup.validateRequestAuthority(alloc, request);
+    var opened = try antfly.serverless.object_store_support.OpenedObjectStore.initExistingRemoteUri(alloc, request.location);
+    defer opened.deinit();
+    var result = try ha.seed_prefix_cleanup.deleteAll(alloc, .{
+        .client = &opened.client,
+        .bucket = opened.bucket,
+        .prefix = ha.seed_prefix_cleanup.exactObjectPrefix(request),
+    }, request, .{ .io = io });
+    defer result.deinit(alloc);
+    try writeArtifactResult(io, result.receipt_json);
 }
 
 fn parseArtifactArgs(alloc: std.mem.Allocator, argv: []const []const u8) !ArtifactOptions {
