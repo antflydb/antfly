@@ -201,6 +201,55 @@ def measure_index_reads(
     }
 
 
+def fixture_payload(index, size):
+    # The scan returns decimal IDs in lexicographic order. Regenerate any
+    # single value independently of insertion order and the preceding rows.
+    return base64.b64encode(random.Random(1977 + index).randbytes(size)).decode()
+
+
+def fixture_page_size(size, maximum):
+    encoded = 4 * ((size + 2) // 3) + 128
+    return max(1, min(maximum, (4 * 1024 * 1024) // encoded))
+
+
+def verify_fixture_pages(fetch, rows, size, indexed):
+    # A strictly increasing stream of N canonical IDs in [0, N) proves
+    # coverage without keeping a second copy of the fixture in memory.
+    start = ""
+    count = 0
+    limit = fixture_page_size(size, 512)
+    digits = len(str(rows - 1))
+    while True:
+        page = fetch(start, limit)
+        if not isinstance(page, list) or len(page) > limit:
+            raise ValueError("invalid scan page")
+        for row in page:
+            key = row["_id"]
+            if (
+                not isinstance(key, str)
+                or key <= start
+                or not key.isascii()
+                or not key.isdecimal()
+                or len(key) > digits
+                or (len(key) > 1 and key.startswith("0"))
+            ):
+                raise ValueError("invalid or unordered fixture document ID")
+            index = int(key)
+            if index >= rows:
+                raise ValueError("fixture document ID out of range")
+            if row["_source"]["payload"] != fixture_payload(index, size):
+                raise ValueError(f"document {key} differs from the generated fixture")
+            if indexed and row["_source"].get("term") != index_term(index):
+                raise ValueError(f"document {key} has an unexpected search term")
+            start = key
+            count += 1
+        if len(page) < limit:
+            break
+        del page, row
+    if count != rows:
+        raise ValueError(f"restored database omitted {rows - count} documents")
+
+
 def benchmark(args, root):
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
@@ -256,10 +305,7 @@ def benchmark(args, root):
                 }
             }
 
-    rng = random.Random(1977)
     probes = {0, args.rows // 2, args.rows - 1}
-    expected = {}
-    expected_hashes = {}
     subprocess.run(
         [*lite, *source_credentials, "init", source, *file_cipher_flags],
         check=True,
@@ -304,23 +350,22 @@ def benchmark(args, root):
         source, source_credentials, expect_empty=args.build_text_index_after_load
     )
     batch = root / "batch.json"
-    for start in range(0, args.rows, 64):
+    batch_size = fixture_page_size(args.value_bytes, 64)
+    for start in range(0, args.rows, batch_size):
         rows = {}
-        for index in range(start, min(start + 64, args.rows)):
-            value = base64.b64encode(rng.randbytes(args.value_bytes)).decode()
-            rows[str(index)] = {"payload": value}
+        for index in range(start, min(start + batch_size, args.rows)):
+            rows[str(index)] = {"payload": fixture_payload(index, args.value_bytes)}
             if args.index_searches:
                 rows[str(index)]["term"] = index_term(index)
-            if index in probes:
-                expected[index] = value
-            if args.verify_all:
-                expected_hashes[str(index)] = hashlib.sha256(value.encode()).digest()
-        batch.write_text(json.dumps({"inserts": rows}))
+        with batch.open("w") as output:
+            json.dump({"inserts": rows}, output)
+        del rows
         subprocess.run(
             [*lite, *source_credentials, "batch", source, "--file", batch],
             check=True,
             stdout=subprocess.DEVNULL,
         )
+    batch.unlink()
     drain = [*lite, *source_credentials, "run-until-idle", source]
     subprocess.run(drain, check=True, stdout=subprocess.DEVNULL)
     source_index_cost = {}
@@ -373,14 +418,9 @@ def benchmark(args, root):
         )
 
     def verify_all_rows(database, file_credentials, *, cli=lite):
-        outstanding = expected_hashes.copy()
         scan_file = root / "verify-scan.json"
-        start = ""
-        # Each scan opens the file in a new process. Keep the decoded response
-        # bounded while amortizing that work over more small documents.
-        estimated_row_bytes = 4 * ((args.value_bytes + 2) // 3) + 128
-        page_size = max(1, min(512, (4 * 1024 * 1024) // estimated_row_bytes))
-        while True:
+
+        def fetch(start, page_size):
             scan_file.write_text(
                 json.dumps(
                     {
@@ -393,33 +433,20 @@ def benchmark(args, root):
                     }
                 )
             )
-            page = json.loads(
+            return json.loads(
                 subprocess.check_output(
                     [*cli, *file_credentials, "scan", database, "--file", scan_file]
                 )
             )["documents"]
-            for row in page:
-                key = row["_id"]
-                digest = hashlib.sha256(row["_source"]["payload"].encode()).digest()
-                if key <= start or outstanding.pop(key, None) != digest:
-                    raise ValueError(
-                        f"document {key} differs from the generated fixture"
-                    )
-                if args.index_searches and row["_source"].get("term") != index_term(
-                    int(key)
-                ):
-                    raise ValueError(f"document {key} has an unexpected search term")
-                start = key
-            if len(page) < page_size:
-                break
-        if outstanding:
-            raise ValueError(f"restored database omitted {len(outstanding)} documents")
+
+        verify_fixture_pages(fetch, args.rows, args.value_bytes, args.index_searches)
 
     def verify(database, file_credentials=()):
         if args.verify_all:
             verify_all_rows(database, file_credentials)
             return
-        for index, payload in expected.items():
+        for index in sorted(probes):
+            payload = fixture_payload(index, args.value_bytes)
             doc = lookup(database, index, file_credentials)
             if (
                 doc.get("found") is not True
@@ -879,6 +906,7 @@ def main():
         report = benchmark(args, Path(directory).resolve())
     if fingerprints() != before:
         raise RuntimeError("A benchmark executable or library changed during the run")
+    report["payload_generator"] = "base64-mt19937-per-row-1977-v1"
     report.update(before)
     print(json.dumps(report, indent=2))
 

@@ -101,3 +101,68 @@ def test_query_sampling_still_checks_every_result(monkeypatch):
         broken.invalid = index
         with pytest.raises(ValueError, match=f"for document {index}"):
             bench.measure_search_pass(broken, range(10))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "duplicate",
+        "missing",
+        "value",
+        "term",
+        "order",
+        "extra",
+        "alias",
+        "unicode",
+    ],
+)
+def test_full_verification_across_scan_boundaries(monkeypatch, fault):
+    monkeypatch.setattr(bench, "fixture_page_size", lambda *_: 3)
+    keys = sorted(map(str, range(12)))
+    if fault == "duplicate":
+        keys[3] = keys[2]
+    elif fault == "missing":
+        keys.pop()
+    elif fault == "order":
+        keys[2], keys[3] = keys[3], keys[2]
+    elif fault == "extra":
+        keys.insert(4, "12")
+    elif fault == "alias":
+        keys[0] = "00"
+    elif fault == "unicode":
+        keys[-1] = "９"
+    cursor = 0
+
+    def fetch(start, limit):
+        nonlocal cursor
+        assert start == (keys[cursor - 1] if cursor else "")
+        page = []
+        for key in keys[cursor : cursor + limit]:
+            index = int(key)
+            page.append(
+                dict(
+                    _id=key,
+                    _source=dict(
+                        payload=bench.fixture_payload(index, 15),
+                        term=bench.index_term(index),
+                    ),
+                )
+            )
+        if cursor == 3 and fault in ("value", "term"):
+            page[0]["_source"]["payload" if fault == "value" else "term"] = "changed"
+        cursor += len(page)
+        return page
+
+    if fault:
+        with pytest.raises(ValueError):
+            bench.verify_fixture_pages(fetch, 12, 15, True)
+    else:
+        bench.verify_fixture_pages(fetch, 12, 15, True)
+        assert cursor == 12
+
+
+def test_fixture_pages_limit_large_values_to_one_row():
+    assert bench.fixture_page_size(1024, 64) == 64
+    assert bench.fixture_page_size(1024 * 1024, 64) == 2
+    assert bench.fixture_page_size(8 * 1024 * 1024, 512) == 1
