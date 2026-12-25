@@ -291,3 +291,20 @@ func TestSCIMPatchAttributes(t *testing.T) {
 		}
 	}
 }
+
+func TestSCIMPathlessRemovalRollsBackEntirePatch(t *testing.T) {
+	d, request := scimFixture(t)
+	uid := request("POST", "Users", `{"externalId":"u","userName":"alice"}`, 201)["id"].(string)
+	gid := request("POST", "Groups", fmt.Sprintf(`{"externalId":"g","displayName":"Readers","members":[{"value":%q}]}`, uid), 201)["id"].(string)
+	_, rev, err := d.Read(t.Context(), Groups, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", `"path":"  ",`, `"path":null,`} {
+		w := patchGroup(t, d, gid, "", fmt.Sprintf(`{"op":"replace","path":"displayName","value":"Changed"},{"op":"remove",%s"value":{"members":[{"value":%q}]}}`, path, uid))
+		got, after, err := d.Read(t.Context(), Groups, gid)
+		if w.Code != 400 || err != nil || after != rev || got.Display != "Readers" || !slices.Equal(got.Members, []Member{{uid}}) {
+			t.Fatal(path, w.Code, got, after, err)
+		}
+	}
+}

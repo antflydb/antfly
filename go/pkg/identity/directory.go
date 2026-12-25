@@ -627,10 +627,15 @@ func sendList[T any](w http.ResponseWriter, list []T, start, count int) {
 	send(w, 200, map[string]any{"schemas": []string{message + "ListResponse"}, "Resources": page, "totalResults": len(list), "startIndex": start, "itemsPerPage": len(page)})
 }
 
-type operation struct {
-	Op, Path string
-	Value    json.RawMessage
+// SCIMPatchOperation retains the wire value until the resource-specific
+// parser knows its type. A removal without a value must still name a path.
+type SCIMPatchOperation struct {
+	Op    string          `json:"op"`
+	Path  string          `json:"path,omitempty"`
+	Value json.RawMessage `json:"value,omitempty"`
 }
+
+type operation = SCIMPatchOperation
 
 // SCIMAttribute is one field of a pathless PATCH value.
 type SCIMAttribute struct {
@@ -699,24 +704,54 @@ func decodePatch(r *http.Request) ([]operation, error) {
 	if err := decodeSCIMBody(r, &body); err != nil {
 		return nil, err
 	}
-	if len(body.Operations) == 0 {
-		return nil, ErrInvalid
-	}
 	var ops []operation
-	for _, op := range body.Operations {
-		if op.Path != "" {
-			ops = append(ops, op)
+	err := WalkSCIMPatch(body.Operations, func(op, path string, value json.RawMessage) error {
+		ops = append(ops, operation{op, path, value})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ops, nil
+}
+
+// WalkSCIMPatch validates operation envelopes before expanding pathless
+// attributes. Accumulate a plan in visit and write only after the walk succeeds.
+func WalkSCIMPatch(ops []SCIMPatchOperation, visit func(string, string, json.RawMessage) error) error {
+	if len(ops) == 0 {
+		return ErrInvalid
+	}
+	for _, op := range ops {
+		method, path := strings.ToLower(strings.TrimSpace(op.Op)), strings.TrimSpace(op.Path)
+		switch method {
+		case "add", "replace":
+			if len(op.Value) == 0 {
+				return ErrInvalid
+			}
+		case "remove":
+			if path == "" {
+				return ErrInvalid
+			}
+		default:
+			return ErrInvalid
+		}
+		if path != "" {
+			if err := visit(method, path, op.Value); err != nil {
+				return err
+			}
 			continue
 		}
 		fields, err := SCIMPatchAttributes(op.Value)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, field := range fields {
-			ops = append(ops, operation{op.Op, field.Name, field.Value})
+			if err := visit(method, field.Name, field.Value); err != nil {
+				return err
+			}
 		}
 	}
-	return ops, nil
+	return nil
 }
 
 // ParseSCIMMemberRemoval distinguishes a complete reset (no value) from a
