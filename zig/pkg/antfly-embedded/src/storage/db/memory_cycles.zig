@@ -536,6 +536,57 @@ const Search = struct {
     rows: [10]?usize = @splat(null),
 };
 
+// Compare a real allocator release with a placebo at exactly the same
+// point in a fixed sequence of reads. This is a benchmark-only operation.
+const Transition = struct {
+    reference: []Search,
+
+    fn pass(self: Transition, fixture: Fixture, db: anytype, cycle: usize, phase: enum { indexed, idle, intervention, reopened, warm }) !void {
+        if (self.reference.len == 0) return;
+        const start = platform.process_memory.snapshot();
+        const io = platform.process_memory.processDiskBytes();
+        const faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
+        var times: [512]u64 = undefined;
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        for (self.reference, 0..) |*ref, q| {
+            const result = try fixture.runQuery(db, cycle, fixture.rows + q, 0.50) orelse return error.NoDenseFixtureHits;
+            if (phase == .indexed) {
+                ref.* = result;
+            } else {
+                try std.testing.expectEqualDeep(ref.rows, result.rows);
+                try std.testing.expectEqualDeep(ref.scores, result.scores);
+            }
+            for (result.rows) |row| {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &buf, row orelse return error.IncompleteDenseFixtureHits, .little);
+                digest.update(&buf);
+            }
+            times[q] = result.us;
+        }
+        const n = self.reference.len;
+        const first = times[0];
+        const end_faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
+        const end_io = platform.process_memory.processDiskBytes();
+        const end = platform.process_memory.snapshot();
+        std.mem.sort(u64, times[0..n], {}, std.sort.asc(u64));
+        const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
+        std.debug.print("memory_transition {f}\n", .{std.json.fmt(.{
+            .phase = @tagName(phase),
+            .queries = n,
+            .ordered = @as([]const u8, &ordered),
+            .first_us = first,
+            .p50_us = times[(n - 1) / 2],
+            .p95_us = times[(95 * n - 1) / 100],
+            .p99_us = times[(99 * n - 1) / 100],
+            .anon_before = if (start.available and builtin.os.tag == .linux) start.anonymous_bytes else null,
+            .anon_after = if (end.available and builtin.os.tag == .linux) end.anonymous_bytes else null,
+            .read_bytes = if (io != null and end_io != null) end_io.?.read -| io.?.read else null,
+            .major_faults = if (builtin.os.tag == .linux) end_faults.majflt - faults.majflt else null,
+            .minor_faults = if (builtin.os.tag == .linux) end_faults.minflt - faults.minflt else null,
+        }, .{})});
+    }
+};
+
 const Fixture = struct {
     counter: *Counter,
     manager: *Manager,
@@ -923,7 +974,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (repeats > 100000) return error.InvalidFixture;
     const wait = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_IDLE_MS") orelse 0;
     const seed_offset = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_SEED_OFFSET") orelse 0;
-    if (rows < 10 or rows > 1_000_000 or cycles == 0 or cycles > 1000 or wait > 60_000 or
+    if (rows < 10 or rows > 1_000_000 or cycles == 0 or cycles > 1000 or wait > 300_000 or
         seed_offset > std.math.maxInt(u32) - (cycles - 1)) return error.InvalidFixture;
     // Keep allocation policy changes in this fixture. Count backing page
     // requests separately from the database's individual allocations.
@@ -984,6 +1035,13 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const dense = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_VECTOR");
     const text = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_TEXT");
     const effort_queries = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_EFFORT_QUERIES") orelse 0;
+    const transition_count = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES") orelse 0;
+    if (transition_count > 512 or (transition_count != 0 and (!dense or !text or
+        !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED") or cycles != 1 or
+        effort_queries != 0 or repeats != 0 or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"))))
+        return error.InvalidFixture;
+    const transition: Transition = .{ .reference = try std.heap.page_allocator.alloc(Search, transition_count) };
+    defer std.heap.page_allocator.free(transition.reference);
     if (effort_queries > 512 or (effort_queries != 0 and
         (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")))) return error.InvalidFixture;
     std.debug.print("memory_config rows={} cycles={} dims={} dense={} text={} wait_ms={}\n", .{ rows, cycles, dims, dense, text, wait });
@@ -1040,6 +1098,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 .ack_us = (acknowledged -| started) / std.time.ns_per_us,
                 .searchable_us = (searchable -| started) / std.time.ns_per_us,
             }, .{})});
+            try transition.pass(f, &db, cycle, .indexed);
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
             if (text) try db.forceCompactTextIndexes();
             try db.runUntilIdle();
@@ -1060,15 +1119,24 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 platform.time.sleepNs(@min(duration - elapsed, 100 * std.time.ns_per_ms));
             }
             try f.sample(&db, cycle, "idle", null);
+            try transition.pass(f, &db, cycle, .idle);
             if (counter.census) |ledger| {
                 if (cycle == 0 or cycle + 1 == cycles / 2 or cycle + 1 == cycles)
                     try ledger.report(cycle, &counter);
             }
             // Explicit experiment only. Keep the ordinary idle sample separate.
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PURGE")) {
-                _ = platform.allocator.reclaimUnusedProcessMemory();
+                const prior = slabs.committed.load(.monotonic);
+                if (recycle and transition_count != 0) slabs.releaseSpares();
+                const released_pages = platform.allocator.reclaimUnusedProcessMemory();
+                if (transition_count != 0) std.debug.print("memory_purge {f}\n", .{std.json.fmt(.{
+                    .spare_bytes_decrease = prior -| slabs.committed.load(.monotonic),
+                    .libc_supported = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu(),
+                    .libc_released = released_pages,
+                }, .{})});
                 try f.sample(&db, cycle, "purged", null);
             }
+            try transition.pass(f, &db, cycle, .intervention);
             try f.sample(&db, cycle, "resumed", try f.verify(&db, cycle));
             if (paired) try f.compareAdmission(&db, cycle);
         }
@@ -1100,6 +1168,26 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             .cache = cache.currentBytes(),
         };
         try released.emit(&counter);
+    }
+    if (transition_count != 0) {
+        // Drop every DB handle and the cache and manager, preserving the
+        // process allocator and kernel cache. This is an embedded reopen.
+        var manager = Manager.init(.{});
+        defer manager.deinit(a);
+        var cache = Cache.init(a, 16 * 1024 * 1024);
+        cache.attachResourceManager(&manager);
+        defer cache.deinit();
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text };
+        var db = try DB.open(a, path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer db.close();
+        try db.waitForCurrentSyncLevel(.full_index);
+        try transition.pass(f, &db, 0, .reopened);
+        try transition.pass(f, &db, 0, .warm);
     }
     slabs.deinit();
     heap_live = false;

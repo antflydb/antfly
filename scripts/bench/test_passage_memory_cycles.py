@@ -31,6 +31,7 @@ from passage_memory_cycles import (
     scratch_summary,
     site_totals,
     summarize,
+    transition_summary,
 )
 
 
@@ -71,6 +72,37 @@ class MemoryCycles(unittest.TestCase):
                 cycle_progress(bad, 1, 1)
         with self.assertRaises(ValueError):
             cycle_progress([line], 1, 0)
+
+    def test_transition_uses_same_queries_and_measures_after_idle_reads(self):
+        def row(phase, order="a"):
+            return "memory_transition " + json.dumps(
+                dict(
+                    phase=phase,
+                    queries=32,
+                    ordered=order * 64,
+                    anon_before=70,
+                    anon_after=90,
+                    p50_us=10,
+                    p95_us=15,
+                    p99_us=18,
+                )
+            )
+
+        lines = [
+            row(name)
+            for name in ("indexed", "idle", "intervention", "reopened", "warm")
+        ]
+        self.assertEqual(transition_summary(lines, 32, False)["anon_release_bytes"], 20)
+        event = 'memory_purge {"libc_supported":true,"libc_released":false}'
+        measured = transition_summary(lines[:2] + [event] + lines[2:], 32, True)
+        self.assertFalse(measured["intervention"]["libc_released"])
+        for bad in (lines[:-1], lines + [event], lines[:4] + [row("warm", "b")]):
+            with self.assertRaises(ValueError):
+                transition_summary(bad, 32, False)
+        with self.assertRaises(ValueError):
+            transition_summary(lines, 32, True)
+        with self.assertRaises(ValueError):
+            transition_summary(lines + [event], 32, True)
 
     def test_effort_sweep_requires_complete_pairs(self):
         def sample(q, hits=9, ids=range(10)):

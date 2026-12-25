@@ -49,6 +49,13 @@ CASES = {
     "buckets": {"BUCKETS": "1"},
     "small_collect": {"PAGE_CLASS": "1", "SYNC": "1", "COLLECT": "1"},
     "slabs": {"SYNC": "1", "COLLECT": "1", "PAGE_CLASS": "1", "RECYCLE": "1"},
+    "slabs_release": {
+        "SYNC": "1",
+        "COLLECT": "1",
+        "PAGE_CLASS": "1",
+        "RECYCLE": "1",
+        "PURGE": "1",
+    },
     "medium_collect": {"PAGE_CLASS": "2", "SYNC": "1", "COLLECT": "1"},
     "large_collect": {"PAGE_CLASS": "3", "SYNC": "1", "COLLECT": "1"},
     "buckets_collect": {"BUCKETS": "1", "SYNC": "1", "COLLECT": "1"},
@@ -96,7 +103,9 @@ def scratch_summary(samples):
     }
 
 
-def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
+def summarize(
+    samples, cycles, purge, read_repeats=0, isolate_lexical=False, transition=False
+):
     stages = ["ack", "indexed", "consolidated", "idle"]
     if purge:
         stages.append("purged")
@@ -204,7 +213,8 @@ def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
             )
         report["serving_checkpoint_advances"] = len(points)
         report["idle_after_checkpoint"] = points
-    if purge:
+    if purge and not transition:
+        # A transition measures after the idle queries, not before them.
         after = [s for s in samples if s["phase"] == "purged"]
         if any(s["anon"] is None or s["malloc_used"] is None for s in after):
             raise ValueError(
@@ -248,6 +258,50 @@ def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
         }
         report["fixed_reads"]["phases"] = phases
     return report
+
+
+def transition_summary(lines, count, release):
+    passes = []
+    event = None
+    for line in lines:
+        if "memory_transition {" in line:
+            passes.append(json.loads(line.split("memory_transition ", 1)[1]))
+        elif "memory_purge {" in line:
+            if not release or len(passes) != 2 or event is not None:
+                raise ValueError("misplaced memory release")
+            event = json.loads(line.split("memory_purge ", 1)[1])
+            if any(
+                type(event.get(k)) is not bool
+                for k in ("libc_supported", "libc_released")
+            ):
+                raise ValueError("invalid memory release")
+    if [p.get("phase") for p in passes] != [
+        "indexed",
+        "idle",
+        "intervention",
+        "reopened",
+        "warm",
+    ] or release != (event is not None):
+        raise ValueError("incomplete transition")
+    order = passes[0].get("ordered")
+    if (
+        not isinstance(order, str)
+        or len(order) != 64
+        or len(bytes.fromhex(order)) != 32
+    ):
+        raise ValueError("missing transition order")
+    for p in passes:
+        if p.get("queries") != count or p.get("ordered") != order:
+            raise ValueError("different transition queries or order")
+        times = [p.get(k) for k in ("p50_us", "p95_us", "p99_us")]
+        if any(type(t) is not int or t < 0 for t in times) or times != sorted(times):
+            raise ValueError("invalid transition latency")
+    before, after = passes[1]["anon_after"], passes[2]["anon_before"]
+    return dict(
+        passes=passes,
+        intervention=event,
+        anon_release_bytes=None if before is None or after is None else before - after,
+    )
 
 
 def check_order(samples, baseline):
@@ -555,6 +609,12 @@ def main():
     )
     parser.add_argument("--idle-ms", type=int, default=3000)
     parser.add_argument(
+        "--transition-queries",
+        type=int,
+        default=0,
+        help="Repeat held-out filtered queries across idle, release, DB reopen and warming",
+    )
+    parser.add_argument(
         "--check-order",
         action="store_true",
         help="require identical ordered hits before and after trim and across dense cases",
@@ -602,6 +662,24 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 0 <= args.idle_ms <= 300000:
+        parser.error("expected 0 to 300000 idle milliseconds")
+    if "slabs_release" in args.cases and not args.transition_queries:
+        parser.error("slabs_release requires --transition-queries")
+    if not 0 <= args.transition_queries <= 512 or (
+        args.transition_queries
+        and (
+            args.cycles != 1
+            or not args.filtered
+            or args.effort_queries
+            or args.read_repeats
+            or args.paired_admission
+            or args.compare_geometry
+        )
+    ):
+        parser.error(
+            "use up to 512 transition queries with --filtered --cycles 1 and no other query sweep"
+        )
     if not 1 <= args.cycles <= 1000 or not 0 <= args.seed_offset <= 2**32 - args.cycles:
         parser.error("expected 1-1000 cycles with unsigned 32-bit seeds")
     if not 0 <= args.effort_queries <= 512 or (
@@ -641,6 +719,7 @@ def main():
             "--compare-geometry needs only pressure arms and cannot relax --check-order"
         )
     orders = {}
+    transition_order = None
     cases = (
         (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
     )
@@ -652,6 +731,7 @@ def main():
             SEED_OFFSET=str(args.seed_offset),
             READ_REPEATS=str(args.read_repeats),
             EFFORT_QUERIES=str(args.effort_queries),
+            TRANSITION_QUERIES=str(args.transition_queries),
             IDLE_MS=str(args.idle_ms),
         )
         if args.history:
@@ -709,10 +789,23 @@ def main():
         summary = summarize(
             samples,
             args.cycles,
-            name == "purge",
+            "PURGE" in config,
             args.read_repeats,
             args.isolate_lexical,
+            transition=bool(args.transition_queries),
         )
+        if args.transition_queries:
+            transition = transition_summary(
+                result.stdout.splitlines(), args.transition_queries, "PURGE" in config
+            )
+            event = transition["intervention"]
+            if name == "purge" and not event["libc_supported"]:
+                raise ValueError("process allocator purge requires GNU/Linux")
+            order = transition["passes"][0]["ordered"]
+            if args.check_order and transition_order not in (None, order):
+                raise ValueError("transition order changed between builds")
+            transition_order = order
+            summary["transition"] = transition
         if (
             args.seed_offset
             or args.effort_queries
