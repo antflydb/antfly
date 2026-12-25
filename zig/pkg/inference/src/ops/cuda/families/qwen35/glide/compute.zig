@@ -61,6 +61,7 @@ pub const State = struct {
     /// cuDNN). `ANTFLY_GLIDE_CUDA_FLASH_ATTENTION=0` leaves them to the flash
     /// graph and the dense tiles.
     flash: @import("../../../unmasked_gqa_flash.zig").Module = .{},
+    square_flash: bool = true,
     delta: @import("delta.zig").Module = .{},
     activation: @import("activation.zig").Module = .{},
     request_shape: ?[3]usize = null,
@@ -374,7 +375,7 @@ fn glideDenseLayout(heads: usize, kv_heads: usize, keys: usize, queries: usize, 
 fn squareSegmentFlashAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped, row: usize, key_start: usize, keys: usize) !bool {
     const flash = @import("../../../unmasked_gqa_flash.zig");
     const a = request.visibility;
-    if (!platform.env.getenvBoolDefault("ANTFLY_GLIDE_CUDA_FLASH_ATTENTION", true) or
+    if (!self.glide.square_flash or !platform.env.getenvBoolDefault("ANTFLY_GLIDE_CUDA_FLASH_ATTENTION", true) or
         !flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, a.num_heads, request.num_kv_heads, a.head_dim)) return false;
     const q_stride = a.num_heads * 256 * 4;
     const kv_width = request.num_kv_heads * 256;
@@ -870,6 +871,9 @@ test "GLiDE CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
     defer compute.deinit();
     compute.glide.cuda = true;
     if (compute.cublaslt == null or compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
+    // The unmasked flash kernel takes square segments first; this checks the
+    // vendor graph behind it.
+    compute.glide.square_flash = false;
     const cb = compute.computeBackend();
     // Decider fell to the tiled kernel here: 4.5x the publisher's graph at 38,912 tokens.
     const n = 16384;
