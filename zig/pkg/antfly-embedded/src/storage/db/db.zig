@@ -5446,9 +5446,6 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("close", .{self}) catch unreachable;
         if (self.closed) return;
         self.closed = true;
-        self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
-        self.rewrite_program_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
-        self.rewrite_tail_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
         self.deinitWrapperState(true);
     }
 
@@ -6551,9 +6548,7 @@ pub const DB = struct {
         self.embedding_activity.clear(self.alloc);
     }
 
-    fn traceClose(id: u64, comptime phase: []const u8) void {
-        if (id != 0) std.log.info("antfly_close phase={s} at_ns={d} close_id={d}", .{ phase, monotonicTimeNs(), id });
-    }
+    const traceClose = types.write_stall_trace.closePhase;
 
     fn deinitWrapperState(self: *DB, executor_ready: bool) void {
         // IDs belong to individual attempts. A failed fallible close may
@@ -6561,8 +6556,6 @@ pub const DB = struct {
         const close_id = if (openProfileEnabled() or (builtin.is_test and types.write_stall_trace.enabled())) types.write_stall_trace.nextId() else 0;
         traceClose(close_id, "begin");
         defer traceClose(close_id, "end");
-        if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
-        self.last_run_until_idle_no_progress = null;
         // Stop background workers before tearing down stores, runtimes, and
         // index state they may inspect.
         self.async_context.background_closing.store(true, .release);
@@ -6581,12 +6574,12 @@ pub const DB = struct {
         traceClose(close_id, "repair_stop");
         self.stopArtifactRepairMetadataWorker();
         traceClose(close_id, "repair_stopped");
-        self.clearGraphReplacementManager();
-        self.artifact_producer_scheduler.deinit(self.alloc);
         self.stopPortableActivationRetryWorker();
         self.stopQuarantineRetryWorker();
         self.group_source_owner.stop(self.backend_runtime.io());
         self.stopGraphEndpointCleanupWorker();
+        self.clearGraphReplacementManager();
+        self.artifact_producer_scheduler.deinit(self.alloc);
         traceClose(close_id, "transaction_stop");
         self.transaction_owner.deinitRuntime(self.runtime_alloc);
         self.transaction_runtime = null;
@@ -6604,7 +6597,6 @@ pub const DB = struct {
         traceClose(close_id, "projection_stop");
         stopNativeProjectionMaintenance(self.async_context);
         traceClose(close_id, "projection_stopped");
-        self.document_authority_repairs.deinit(self.alloc);
         self.async_context.enrichment_desired_running.store(false, .release);
         if (self.algebraic_hll_owner_id != 0) {
             self.backend_runtime.durable_jobs.closeOwner(self.algebraic_hll_owner_id);
@@ -6617,13 +6609,6 @@ pub const DB = struct {
         if (self.core.primary_store_owner.lsmBackend()) |primary| primary.stopOptionalMerges();
         self.backend_runtime.durable_jobs.closeOwner(self.backend_owner_id);
         traceClose(close_id, "primary_drained");
-        self.clearLiveDocSetCache();
-        self.clearNonVisibleDocSetCache();
-        self.clearEmbeddingActivityCache();
-        self.embedding_activity.deinit(self.alloc);
-        if (self.graph_restore_parse_cache) |*cache| cache.deinit(self.alloc);
-        self.graph_restore_parse_cache = null;
-        self.bulk_identity.deinit(self.alloc);
         self.clearActiveIndexRepairsLocked();
         self.active_index_repairs.deinit(self.alloc);
         self.closeShadowIndexManagerLocked() catch {};
@@ -6656,6 +6641,23 @@ pub const DB = struct {
         traceClose(close_id, "executor_deinit");
         if (executor_ready) self.executor.deinit(self.runtime_alloc);
         traceClose(close_id, "executor_stopped");
+        // Maintenance and replay can finish a mutation while close is
+        // draining their owners. Retire the DB's shared state only once
+        // those callbacks have returned, with the backend still alive.
+        traceClose(close_id, "mutation_cleanup");
+        self.clearLiveDocSetCache();
+        self.clearNonVisibleDocSetCache();
+        self.clearEmbeddingActivityCache();
+        self.embedding_activity.deinit(self.alloc);
+        if (self.graph_restore_parse_cache) |*cache| cache.deinit(self.alloc);
+        self.graph_restore_parse_cache = null;
+        self.bulk_identity.deinit(self.alloc);
+        self.document_authority_repairs.deinit(self.alloc);
+        if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
+        self.last_run_until_idle_no_progress = null;
+        self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
+        self.rewrite_program_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
+        self.rewrite_tail_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
         // No more truncateReplaySequenceAsync callbacks can borrow these
         // runtimes. The promoter borrows the resolution append context.
         self.resolution_owner.deinitRuntime(self.runtime_alloc);
@@ -6703,7 +6705,7 @@ pub const DB = struct {
         if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
         const core = self.core;
         traceClose(close_id, "core_deinit");
-        core.deinit();
+        core.deinitWithProgress(close_id);
         traceClose(close_id, "core_stopped");
         self.alloc.destroy(core);
         traceClose(close_id, "source_close");
@@ -135139,6 +135141,44 @@ test "db text merge shutdown cancels a worker blocked on descriptor admission" {
     pool.releaseDescriptorsForTest(io, 2);
     held_descriptors = false;
     try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+}
+
+test "db close retains mutation state through the last maintenance callback" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Gate = struct {
+        var entered: std.Io.Event = .unset;
+        var epoch: u64 = 0;
+        var retained = false;
+
+        fn run(raw: *anyopaque, _: independent_maintenance.Owner.Work) !bool {
+            const db: *DB = @ptrCast(@alignCast(raw));
+            entered.set(db.backend_runtime.io().?);
+            // The release/acquire pair makes changes made before stop visible
+            // here. Return before stop joins us, without touching freed data.
+            while (!db.independent_maintenance.stopping.load(.acquire)) platform.time.yieldNow();
+            retained = db.rewrite_program_cache.epoch == epoch and
+                db.lastRunUntilIdleNoProgressDiagnostic() != null;
+            return false;
+        }
+    };
+
+    var directory = try TestDirectory.init("close-maintenance-state");
+    defer directory.cleanup();
+    var db = try DB.open(std.testing.allocator, directory.path(), .{});
+    var open = true;
+    defer if (open) db.close();
+    try db.setLastRunUntilIdleNoProgressDiagnostic("pending", 1, 2, 3);
+    Gate.epoch = db.rewrite_program_cache.epoch;
+    Gate.entered = .unset;
+    Gate.retained = false;
+    var port = db.independentMaintenancePort();
+    port.run = Gate.run;
+    db.independent_maintenance.start(port);
+    try std.testing.expect(db.independent_maintenance.future != null);
+    try Gate.entered.waitTimeout(db.backend_runtime.io().?, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    db.close();
+    open = false;
+    try std.testing.expect(Gate.retained);
 }
 
 test "db close retains replay watermarks until the last journal cleanup returns" {

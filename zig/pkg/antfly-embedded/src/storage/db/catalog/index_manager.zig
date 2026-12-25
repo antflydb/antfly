@@ -7957,14 +7957,18 @@ pub const IndexManager = struct {
     }
 
     pub fn deinit(self: *IndexManager) void {
-        self.deinitWithBackendDisposition(false);
+        self.deinitWithProgress(false, 0);
     }
 
     /// Release an old embedded connection generation without publishing cached
     /// index state or reclaiming files borrowed by its immutable readers.
     pub fn deinitImmutableSnapshot(self: *IndexManager) void {
-        self.prepareForCrashRollback();
-        self.deinitWithBackendDisposition(true);
+        self.deinitWithProgress(true, 0);
+    }
+
+    pub fn deinitWithProgress(self: *IndexManager, immutable: bool, close_id: u64) void {
+        if (immutable) self.prepareForCrashRollback();
+        self.deinitWithBackendDisposition(immutable, close_id);
     }
 
     /// Releases a pre-crash generation without executing backend finalizers.
@@ -7972,7 +7976,7 @@ pub const IndexManager = struct {
     /// device has already rolled back volatile state. Call
     /// prepareForCrashRollback() before performing that rollback.
     pub fn abandonAfterCrash(self: *IndexManager) void {
-        self.deinitWithBackendDisposition(true);
+        self.deinitWithBackendDisposition(true, 0);
     }
 
     /// Quiesce delayed full-text file reclamation before a modeled storage
@@ -7984,22 +7988,26 @@ pub const IndexManager = struct {
         }
     }
 
-    fn deinitWithBackendDisposition(self: *IndexManager, abandon_after_crash: bool) void {
+    fn deinitWithBackendDisposition(self: *IndexManager, abandon_after_crash: bool, close_id: u64) void {
         self.waitForGraphMetricSchedulePins();
         self.leann_reembed_cache.deinit(self.alloc);
         if (self.write_plan_cache) |cached| {
             self.write_plan_cache = null;
             cached.release();
         }
+        types.write_stall_trace.closePhase(close_id, "vector_generation_close");
         self.clearVectorBlockGeneration();
+        types.write_stall_trace.closePhase(close_id, "text_close");
         self.releaseFullTextPendingBytes();
         self.text_merge_scheduler.deinit(self.alloc);
         for (self.text_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonTextIndexEntryAfterCrash(entry) else self.freeTextIndexEntry(entry);
         }
+        types.write_stall_trace.closePhase(close_id, "dense_close");
         for (self.dense_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonDenseIndexEntryAfterCrash(entry) else self.freeDenseIndexEntry(entry);
         }
+        types.write_stall_trace.closePhase(close_id, "other_indexes_close");
         for (self.retired_lsm_owner_stats.items) |*entry| entry.deinit(self.alloc);
         self.retired_lsm_owner_stats.deinit(self.alloc);
         for (self.sparse_indexes.items) |*entry| {
