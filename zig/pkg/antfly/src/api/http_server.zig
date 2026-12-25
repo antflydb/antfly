@@ -17878,7 +17878,10 @@ pub const ApiHttpServer = struct {
                 return outcome;
             } else |err| switch (err) {
                 error.IdentifiedGraphRequired => {},
-                error.TopologyChanged, error.IdentifiedBatchUnsupported => {
+                // A committed graph write whose key later moved in a split
+                // reports a wrong shard on retry. Its registry receipt still
+                // decides the outcome; without one the 409 stands.
+                error.TopologyChanged, error.IdentifiedBatchUnsupported, error.ShardWriteIdentityMismatch => {
                     if (err == error.IdentifiedBatchUnsupported and self.cfg.graph_request_claim == null) return err;
                     if (try graph.recoverIdentifiedGraphAfterRouteChange(self, alloc, user, request, tables, sync_level, identity)) |outcome| return outcome;
                     return err;

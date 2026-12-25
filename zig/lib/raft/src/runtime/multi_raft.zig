@@ -50,7 +50,7 @@ pub const RuntimeConfig = struct {
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
     /// Per-group ceiling on queued apply work while that group's head task is
     /// blocked (backing off on placement or admission), and on work queued
-    /// since the group's head was last attempted. Ready batches that would add
+    /// since the group last completed an apply. Ready batches that would add
     /// apply work past it stay in the Raft log instead of being cloned into
     /// the queue. The second bound keeps one drain from queueing a recovering
     /// group's whole committed backlog before its first apply attempt can
@@ -294,7 +294,7 @@ const ApplyGroupLoad = struct {
     /// The group's head task failed with a blocked error and has not since
     /// applied or made productive progress.
     blocked: bool = false,
-    /// Work queued since the group's head was last offered an apply attempt.
+    /// Work queued since the group last completed an apply.
     unattempted_tasks: usize = 0,
     unattempted_bytes: usize = 0,
 };
@@ -783,6 +783,10 @@ pub const MultiRaft = struct {
                 // apply/ReadState in this incarnation's ordinary retry queue.
                 // Repeated admission of a live group must not enqueue it twice.
                 try self.enqueueApply(desc.group.group_id, snapshot, &.{}, &.{}, snapshot.metadata.conf_state);
+                // The state machine is at its configured applied index, which
+                // may be zero for a fresh replica that crashed before its
+                // first install. Raft's log already counts the snapshot.
+                self.group(desc.group.group_id).?.completed_applied.store(desc.group.raft_config.applied, .release);
                 self.refreshQueueMetrics();
             }
         }
@@ -2179,12 +2183,11 @@ pub const MultiRaft = struct {
 
         for (self.pending_apply.items[0..completed]) |task| self.acknowledgeAppliedTask(task);
         const applied_snapshot = self.scheduleAppliedLogCompaction(self.pending_apply.items[0..completed]);
-        // Every queued head was offered this attempt.
-        var loads = self.apply_group_loads.valueIterator();
-        while (loads.next()) |load| {
+        // Groups that completed application get a fresh allowance.
+        for (self.pending_apply.items[0..completed]) |task| if (self.apply_group_loads.getPtr(task.group_id)) |load| {
             load.unattempted_tasks = 0;
             load.unattempted_bytes = 0;
-        }
+        };
         self.consumePendingApplyPrefix(completed);
         if (apply_failure) |err| return err;
 
@@ -2254,10 +2257,6 @@ pub const MultiRaft = struct {
             }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
-            if (self.apply_group_loads.getPtr(task.group_id)) |load| {
-                load.unattempted_tasks = 0;
-                load.unattempted_bytes = 0;
-            }
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
                     // A blocked task (waiting on placement or admission)
@@ -2281,7 +2280,15 @@ pub const MultiRaft = struct {
             self.acknowledgeAppliedTask(task.*);
             applied_snapshot = self.scheduleAppliedLogCompaction(tasks[index..][0..1]) or applied_snapshot;
             task.completed = true;
-            if (self.apply_group_loads.getPtr(task.group_id)) |load| load.blocked = false;
+            // Only completed application refreshes the group's allowance. A
+            // head that keeps failing, blocked or merely retryable (writer
+            // contention, storage pressure), still retries every round but
+            // cannot pull in more queued work.
+            if (self.apply_group_loads.getPtr(task.group_id)) |load| {
+                load.blocked = false;
+                load.unattempted_tasks = 0;
+                load.unattempted_bytes = 0;
+            }
             if (task.next_in_group) |next| {
                 self.apply_group_heads.putAssumeCapacity(task.group_id, next);
             } else {
@@ -4092,6 +4099,44 @@ test "multi raft recovered snapshot precedes log replay and read states under re
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
+}
+
+test "multi raft recovered snapshot of an empty state machine reports nothing applied before install" {
+    const Fixture = struct {
+        blocked: bool = true,
+        installed: u64 = 0,
+        fn apply(ptr: *anyopaque, _: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (snapshot) |value| {
+                if (self.blocked) return error.StorageBusy;
+                self.installed = value.metadata.index;
+            }
+        }
+        fn retryable(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.StorageBusy;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var storage = core.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    // A fresh replica persisted snapshot 10, then crashed before installing
+    // it: the state machine's recovered applied index is zero.
+    try storage.applySnapshot(.{ .metadata = .{ .index = 10, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{1}) } }, .data = @constCast("fresh-cut") });
+    storage.setHardState(.{ .current_term = 2, .commit_index = 10 });
+    var runtime = MultiRaft.init(alloc, .{}, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retryable } } });
+    defer runtime.deinit();
+    try std.testing.expect((try runtime.ensureReplica(.{
+        .group = .{ .group_id = 9, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 9, .peers = &.{1} }, .storage = storage.storage() },
+        .recover_persisted_snapshot = true,
+    })).created);
+    try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 0), fixture.installed);
+    try std.testing.expectEqual(@as(u64, 0), runtime.groupStatus(9).?.applied_index);
+    fixture.blocked = false;
+    for (0..4) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 10), fixture.installed);
+    try std.testing.expectEqual(@as(u64, 10), runtime.groupStatus(9).?.applied_index);
 }
 
 test "multi raft recovered snapshot admission failure leaves no live replica" {

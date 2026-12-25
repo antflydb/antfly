@@ -109,7 +109,13 @@ pub fn add(b: *std.Build, unit_baseline: *std.Build.Step, exemptions: []const Ex
                 continue;
             };
             for (entry.value_ptr.items) |run| {
-                if (covers(gate.*, run.selection)) continue;
+                if (covers(gate.*, run.selection)) {
+                    // Another run executes these tests, but the focused
+                    // filters must still match them: a renamed or deleted
+                    // test would otherwise break the focused step unseen.
+                    if (validationRun(b, run, entry.key_ptr.*)) |check| aggregate.dependOn(check);
+                    continue;
+                }
                 added += 1;
                 aggregate.dependOn(run.step);
                 // The aggregate now runs this selection, so a later step whose
@@ -179,6 +185,25 @@ fn covers(runs: std.ArrayListUnmanaged(Run), candidate: Selection) bool {
         } else return false;
     }
     return true;
+}
+
+/// A copy of a covered run that checks its selection with the same flags
+/// and exits without running tests. Only runs of the shared test runner
+/// understand `--validate-selection`.
+fn validationRun(b: *std.Build, run: Run, compile: *std.Build.Step.Compile) ?*std.Build.Step {
+    const original = run.step.cast(std.Build.Step.Run) orelse return null;
+    if (original.producer == null) return null;
+    const runner = compile.test_runner orelse return null;
+    if (!std.mem.endsWith(u8, runner.path.getDisplayName(), "antfly-embedded/src/test_runner.zig")) return null;
+    const check = std.Build.Step.Run.create(b, b.fmt("validate selection: {s}", .{original.step.name}));
+    check.argv = original.argv.clone(b.allocator) catch @panic("OOM");
+    check.addArg("--validate-selection");
+    check.producer = original.producer;
+    check.cwd = original.cwd;
+    check.environ_map = original.environ_map;
+    check.has_side_effects = true;
+    for (original.step.dependencies.items) |dependency| check.step.dependOn(dependency);
+    return &check.step;
 }
 
 fn exempt(exemptions: []const Exemption, name: []const u8) bool {

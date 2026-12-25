@@ -494,6 +494,11 @@ const RowDispatch = enum {
 
 const DataRaftBatchRoute = struct {
     row_dispatch: ?*RowDispatch = null,
+    /// Set wherever this request may leave the caller's control: a local
+    /// proposal, a forward, or a mounted owner. Until then every failure is a
+    /// definite pre-dispatch outcome.
+    dispatched: ?*bool = null,
+
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
     /// Captured before local background work reads or plans an effect.
@@ -528,6 +533,11 @@ const DataRaftBatchRoute = struct {
     publication_capture_context: ?antfly.public_api.operation.RequestContext = null,
     index_owner_work: ?IndexOwnerWork = null,
     index_owner_permission: ?IndexOwnerPermission = null,
+
+    fn markDispatched(self: DataRaftBatchRoute) void {
+        if (self.row_dispatch) |state| state.* = .submitted;
+        if (self.dispatched) |flag| flag.* = true;
+    }
 };
 
 const DataRaftBatchForwardState = struct {
@@ -21378,7 +21388,12 @@ pub const DataServer = struct {
         // Receiving peers do not campaign or relay identified batches.
         const forwarded_cancellation = if (cancellation.ptr != null) cancellation else fence.admission_cancellation;
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(forwarded_cancellation);
+        // The second admission inside the proposal path also precedes any
+        // dispatch; keep its failures definite until the request may leave.
+        var dispatched = false;
+        const second = PreProposalFailure{ .local = hop == null, .clock = clock, .caller_deadline = input_deadline };
         self.proposeRaftBatchGroup(alloc, group, table_name, rows, .{
+            .dispatched = &dispatched,
             .admission_deadline_ns = deadline,
             .discovery = if (hop == null) .catalog else .cached,
             .received_forwarded_request = hop != null,
@@ -21389,9 +21404,9 @@ pub const DataServer = struct {
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
             .write_identity = .{ .id = id, .canonical = canonical },
-        }) catch |err| switch (err) {
-            error.NotLeader => return error.LeaderUnavailable,
-            else => return err,
+        }) catch |err| {
+            const mapped = if (err == error.NotLeader) error.LeaderUnavailable else err;
+            return if (dispatched) mapped else second.map(mapped);
         };
     }
 
@@ -24130,7 +24145,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 // A concurrent mount is outside this Raft dispatch proof.
-                if (route.row_dispatch) |state| state.* = .submitted;
+                route.markDispatched();
                 if (route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
@@ -24787,13 +24802,22 @@ pub const DataServer = struct {
                             null;
                         const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
-                        if (route.row_dispatch) |state| state.* = .submitted;
-                        const receipt = if (route.write_identity) |identity| identified: {
+                        const identified_wire = if (route.write_identity) |identity| wire: {
                             const requests = @import("../replication/request_identity.zig");
-                            const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
-                            defer alloc.free(wire);
+                            const bytes = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
+                            errdefer alloc.free(bytes);
                             try route.visibility_cancellation.check();
                             try ensureDataRaftBatchRouteActive(route);
+                            // Encoding can be expensive. Recheck the absolute
+                            // deadline last, so an identified write never
+                            // reaches the log after its caller gave up.
+                            if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+                            break :wire bytes;
+                        } else null;
+                        defer if (identified_wire) |bytes| alloc.free(bytes);
+                        route.markDispatched();
+                        const receipt = if (route.write_identity) |identity| identified: {
+                            const wire = identified_wire.?;
                             const result = raft.host.http_host.host.proposeIdentified(group_id, .{
                                 .request_id = identity.id,
                                 .bytes = wire,
@@ -25079,7 +25103,7 @@ pub const DataServer = struct {
                                     .target_node_id = target_node_id,
                                     .table_name = table_name,
                                 });
-                                if (route.row_dispatch) |state| state.* = .submitted;
+                                route.markDispatched();
                                 var response = client.fetchGroupBatchForwarded(
                                     base_uri,
                                     group_id,
@@ -25507,7 +25531,7 @@ pub const DataServer = struct {
             .target_node_id = target_node_id,
             .table_name = table_name,
         });
-        if (route.row_dispatch) |state| state.* = .submitted;
+        route.markDispatched();
         var response = client.fetchGroupBatchWithIdentity(
             base_uri,
             group_id,

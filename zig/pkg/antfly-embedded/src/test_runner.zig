@@ -57,6 +57,10 @@ pub fn main(init: std.process.Init.Minimal) void {
     var allow_empty_test_filter = false;
     var allow_empty_owner = false;
     var list_tests = false;
+    // Check the selection exactly as a real run with these flags would, then
+    // exit without running it. The gated aggregate uses this to keep a focused
+    // step honest when another run already executes its tests.
+    var validate_selection = false;
     var require_no_skips = false;
     var timeout_ms: ?u64 = null;
 
@@ -89,6 +93,8 @@ pub fn main(init: std.process.Init.Minimal) void {
             allow_empty_owner = true;
         } else if (std.mem.eql(u8, arg, "--list-tests")) {
             list_tests = true;
+        } else if (std.mem.eql(u8, arg, "--validate-selection")) {
+            validate_selection = true;
         } else if (std.mem.eql(u8, arg, "--require-no-skips")) {
             require_no_skips = true;
         } else if (std.mem.startsWith(u8, arg, "--timeout-ms=")) {
@@ -145,6 +151,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         std.process.exit(1);
     }
 
+    if (validate_selection) return;
     if (list_tests) {
         for (test_fns) |test_fn| {
             if (matchesFilter(test_fn.name)) {

@@ -3875,3 +3875,102 @@ test "multi raft apply backpressure keeps heartbeat responses flowing" {
     try std.testing.expectEqual(@as(u64, 3), apply.last_blocked_index);
     try std.testing.expectEqual(@as(u64, 3), host.groupStatus(23).?.applied_index);
 }
+
+test "multi raft apply backpressure keeps one copy of a leader's probe to a lagging follower" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1 });
+    try store.append(&.{.{ .index = 1, .term = 1 }});
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    var apply = BlockedGroupApplyRecorder{ .blocked_group = 24 };
+    var transport = TransportRecorder{ .alloc = std.testing.allocator };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface(), .transport = transport.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 24, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 24, .peers = &.{ 1, 2, 3 }, .pre_vote = false }, .storage = store.storage() });
+    try host.campaignGroup(24);
+    _ = try drainGroup(&host, 24);
+    const term = host.group(24).?.status().hard.current_term;
+    try host.step(24, .{ .msg_type = .request_vote_response, .from = 2, .to = 1, .term = term });
+    try host.step(24, .{ .msg_type = .request_vote_response, .from = 3, .to = 1, .term = term });
+    _ = try drainGroup(&host, 24);
+    try std.testing.expect(host.group(24).?.raw_node.raft.soft_state.role == .leader);
+    // Follower 3 acknowledges the leader's entry; its apply blocks and holds
+    // the one-task apply ceiling. Follower 2 never answers its probe.
+    const leader_entry = host.group(24).?.status().last_index;
+    try host.step(24, .{ .msg_type = .append_entries_response, .from = 3, .to = 1, .term = term, .log_index = leader_entry });
+    _ = try drainGroup(&host, 24);
+    try std.testing.expect(host.apply_group_loads.get(24).?.blocked);
+    try host.propose(24, "more");
+    _ = try drainGroup(&host, 24);
+    try host.step(24, .{ .msg_type = .append_entries_response, .from = 3, .to = 1, .term = term, .log_index = leader_entry + 1 });
+    _ = try drainGroup(&host, 24);
+    // Each heartbeat response from the lagging follower re-sends its probe
+    // while the Ready stays deferred; only one copy may be retained.
+    for (0..16) |_| {
+        try host.step(24, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = term });
+        _ = try host.drainReady(8);
+        var probes: usize = 0;
+        for (host.group(24).?.raw_node.raft.messages.items) |msg| {
+            if (msg.msg_type == .append_entries and msg.to == 2) probes += 1;
+        }
+        try std.testing.expect(probes <= 1);
+    }
+    try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > 0);
+    apply.blocked = false;
+    for (0..16) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(leader_entry + 1, apply.last_blocked_index);
+}
+
+const ContendedApplyRecorder = struct {
+    contended: bool = true,
+    attempts: usize = 0,
+    last_index: u64 = 0,
+
+    fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+        return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = retryable, .is_apply_blocked = notBlocked } };
+    }
+    fn retryable(_: *anyopaque, _: u64, err: anyerror) bool {
+        return err == error.RaftApplyWriterUnavailable;
+    }
+    fn notBlocked(_: *anyopaque, _: u64, _: anyerror) bool {
+        return false;
+    }
+    fn apply(ptr: *anyopaque, _: u64, _: ?core.types.Snapshot, entries: []const core.Entry, _: []const core.ReadState) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.attempts += 1;
+        if (self.contended) return error.RaftApplyWriterUnavailable;
+        for (entries) |entry| {
+            try std.testing.expectEqual(self.last_index + 1, entry.index);
+            self.last_index = entry.index;
+        }
+    }
+};
+
+test "multi raft persistent writer contention keeps retrying without growing the apply queue" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = ContendedApplyRecorder{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 3,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 71, &store, false);
+    try host.group(71).?.campaign();
+    for (0..40) |_| {
+        try host.propose(71, "contended");
+        _ = try host.drainReady(8);
+        // Contention is retryable, not blocked: the head is retried every
+        // round, but the queue stays at the ceiling until something applies.
+        if (host.apply_group_loads.get(71)) |load| try std.testing.expect(load.tasks <= 3);
+    }
+    try std.testing.expect(apply.attempts >= 40);
+    try std.testing.expectEqual(@as(u64, 0), apply.last_index);
+    apply.contended = false;
+    for (0..64) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(host.group(71).?.status().hard.commit_index, apply.last_index);
+    try std.testing.expect(apply.last_index >= 41);
+}
