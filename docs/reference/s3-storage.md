@@ -866,8 +866,12 @@ For a group-only export use `catalog-groups-v1` and
 omit `placement`. This digest covers only `[cluster_incarnation, groups]`.
 It cannot identify a replacement that reuses the same voter ID.
 
-In both formats, use the cluster key from the rolling plan as
-`cluster_incarnation`. Sort object keys, preserve
+In both formats, pin the catalog's `status.metadata_incarnation` as the
+cluster key in the rolling plan. Use this key as `cluster_incarnation`.
+The live catalog adapter requires that exact identity from every metadata
+replica in each sample, even when the voter IDs and generations agree.
+A missing or different identity stops the check. Collect a fresh sample
+after a missing voter report. Sort object keys, preserve
 array order, escape non-ASCII characters and omit whitespace. The
 [canonical encoder](../../scripts/recovery/evidence.py) implements both
 formats. The verifier checks the initial group map and every planned
@@ -891,8 +895,9 @@ Each voter's report must match its placement generation and voter-set
 fingerprint. All catalogs must agree on each generation. The check also
 requires Raft apply progress or a QuePaxa public voter report without
 Raft state. Compute `placement_digest` from the observed placement and
-compare with the trusted plan at each boundary. Pass the pre-restart
-digest to `require_restart_ready`. If `VoterReportsPending` indicates
+compare with the trusted plan at each boundary. Return the pre-restart
+digest in the `observe` callback to `require_restart_ready`. If
+`VoterReportsPending` indicates
 a missing report, discard the sample and collect fresh snapshots from
 all endpoints within the operation deadline. Never combine partial
 samples. Other validation errors stop the rollout. The adapter rejects pending changes
@@ -1088,9 +1093,17 @@ successor in the cluster.
 
 For a `before_restart` decision, call
 [`require_restart_ready`](../../scripts/recovery/rolling.py) with the verified
-cluster step, its approved rolling plan and fresh observations. Include
-the complete ready set and all available key IDs on each voter, including
-peers that have already restarted. Pass the entire `voter_key_index` from
+cluster step, its approved rolling plan and an `observe` callback. The
+gate hashes the mounted restart files before invoking the callback.
+Read the current roster inside that call and return a dictionary with
+`membership_sha256`, `processes`, `ready` and `keyrings`. Include the complete
+ready set and all available key IDs on each voter, including peers that
+have already restarted. The gate rechecks file generations after the
+observation and returns the checked sample for the restart receipt.
+Stop the voter immediately after this check. A delayed restart needs a
+fresh check.
+
+Pass the entire `voter_key_index` from
 the same verified checkpoint, including dependencies on other clusters.
 The step's `restart_inputs_sha256` binds the cluster name, approved rolling
 plan for that cluster and canonical digest of the index. The verifier

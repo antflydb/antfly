@@ -2359,6 +2359,7 @@ class ThreeByThreeBackupCluster:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
                 AUTH_BOOTSTRAP_PASSWORD
             )
+        self.catalog_incarnation = None
         if backend == "quepaxa":
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
             self.catalog_incarnation = secrets.token_hex(16)
@@ -2885,7 +2886,13 @@ class ThreeByThreeBackupCluster:
             return _check_response(response)["status"]["metadata_incarnation"]
 
         incarnation = wait_until(read_incarnation, timeout_s=30, interval_s=0.25)
-        assert incarnation, self.debug_logs()
+        assert isinstance(incarnation, str) and incarnation.strip(), self.debug_logs()
+        # Pin the Raft catalog once, before signing any enrollment. QuePaxa
+        # already has its identity from the independently generated config.
+        if self.catalog_incarnation is None:
+            assert self.backend == "raft"
+            self.catalog_incarnation = incarnation
+        assert self.catalog_incarnation == incarnation, "catalog incarnation changed"
 
         def current_api_url(remaining):
             self.assert_processes_alive()
@@ -4760,6 +4767,33 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_store_root_enrollment_pins_catalog_before_signing(backend):
+    from unittest.mock import Mock
+
+    cluster = Mock(
+        backend=backend,
+        catalog_incarnation=None if backend == "raft" else "approved",
+        assert_processes_alive=Mock(),
+        data_node_ids=[4],
+        auth_enabled=False,
+        metadata_auth_enabled=False,
+    )
+    cluster.metadata_stable_leader_id.return_value = 1
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"status":{"metadata_incarnation":"approved"}}'
+    cluster.metadata_snapshot_response.return_value = response
+    ThreeByThreeBackupCluster._enroll_store_roots(cluster)
+    assert cluster.catalog_incarnation == "approved"
+    response._content = b'{"status":{"metadata_incarnation":"replacement"}}'
+    with pytest.raises(AssertionError, match="catalog incarnation changed"):
+        ThreeByThreeBackupCluster._enroll_store_roots(cluster, nodes=[5])
+    assert cluster.catalog_incarnation == "approved"
+    cluster._store_root_proof.assert_called_once_with(4, "approved")
+    cluster._enroll_root_internally.assert_called_once()
+
+
 @pytest.mark.parametrize("status", [200, 403])
 def test_store_root_enrollment_retries_only_snapshot_availability(monkeypatch, status):
     from unittest.mock import Mock
@@ -4773,6 +4807,7 @@ def test_store_root_enrollment_retries_only_snapshot_availability(monkeypatch, s
 
     cluster = Mock(
         backend="quepaxa",
+        catalog_incarnation="42",
         data_node_ids=[4],
         data_volumes=["owner"],
         cli_binary="antfly",
@@ -8775,7 +8810,7 @@ def _replace_vector_voter(
         (catalog_id,) = {
             s["status"]["metadata_incarnation"] for s in cluster.last_metadata_snapshots
         }
-        assert catalog_id
+        assert catalog_id == cluster.catalog_incarnation
         quepaxa = cluster.backend == "quepaxa"
         roots = cluster._replacement_roots(cluster.data_node_ids)
         current = original
@@ -8935,9 +8970,6 @@ def _replace_vector_voter(
                 return False
             catalog = {str(group): {"voters": sorted(map(str, current)), "quorum": 2}}
             try:
-                assert all(
-                    s["status"]["metadata_incarnation"] == catalog_id for s in snapshots
-                )
                 live = stable_catalog_placements(
                     catalog_id,
                     catalog,
@@ -9494,11 +9526,7 @@ def _verify_rotated_recovery(
     }
     by_node = {f"data-{node}-replicas": node for node in voters}
     roster, observations, expected, stores = [], [], {}, {}
-    cluster_id = (
-        cluster.catalog_incarnation
-        if cluster.backend == "quepaxa"
-        else cluster.root.name
-    )
+    cluster_id = cluster.catalog_incarnation
     for pin in scope["voter_rotations"]:
         root = Path(pin["root"])
         node = by_node.pop(root.name)
@@ -15445,9 +15473,7 @@ def _roll_audited_voters(
     for node in cluster.data_node_ids:
         disk = root / f"data-{node}-replicas"
         member = dict(
-            cluster=root.name
-            if cluster.backend == "raft"
-            else cluster.catalog_incarnation,
+            cluster=cluster.catalog_incarnation,
             voter=str(node),
             rollout=str(next(iter(topology[1]))),
             scope_id=scope["id"],
@@ -15637,7 +15663,7 @@ def _roll_recovered_voters(
     order = list(map(str, nodes))
     (group,) = topology[1]
     raft = cluster.backend == "raft"
-    name = cluster.root.name if raft else cluster.catalog_incarnation
+    name = cluster.catalog_incarnation
     groups = {str(group): {"voters": order, "quorum": 2}}
 
     def observe_placement():
@@ -15816,29 +15842,34 @@ def _roll_recovered_voters(
             assert (expected_snapshot_key in step["required_keys"]) == (
                 str(node) in snapshot_voters
             )
-        before = scan()
         proc = cluster.data_procs[index]
         assert step["expected_before_process"] == str(proc.pid)
-        # Refuse a changed keyring or peer before stopping the next voter.
         verify_stores(node, receipt)
-        observed_membership = wait_until(observe_membership, timeout_s=30)
-        assert observed_membership is not None
         started = later(previous)
-        keyrings = {str(n): available(n) for n in nodes}
-        keys = keyrings[str(node)]
-        before_processes = processes()
-        require_restart_ready(
+
+        def observe_restart():
+            ready = scan()
+            observed = wait_until(observe_membership, timeout_s=30)
+            return dict(
+                ready=ready,
+                membership_sha256=observed,
+                keyrings={str(n): available(n) for n in nodes},
+                processes=processes(),
+            )
+
+        sample = require_restart_ready(
             step,
             voter_plan["rolling"][name],
             voter=str(node),
-            membership_sha256=observed_membership,
-            processes=before_processes,
-            ready=before,
-            keyrings=keyrings,
+            observe=observe_restart,
             cluster=name,
             key_index=key_index,
             restart_files=restart_files,
         )
+        observed_membership = sample["membership_sha256"]
+        before = sample["ready"]
+        before_processes = sample["processes"]
+        keys = sample["keyrings"][str(node)]
         expected_processes = step["expected_processes"].copy()
         proc.kill()
         proc.wait(timeout=10)

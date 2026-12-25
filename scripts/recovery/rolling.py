@@ -28,6 +28,7 @@ from recovery.evidence import (
     timestamp,
     verify_checkpoint_publication,
 )
+from recovery.generations import current_generations
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     check_committed_placements,
@@ -482,29 +483,35 @@ def require_restart_ready(
     pin,
     *,
     voter,
-    membership_sha256,
-    processes,
-    ready,
-    keyrings,
+    observe,
     cluster,
     key_index,
     restart_files,
 ):
-    """Check fresh observations against a verified step and its approved plan.
+    """Collect a live restart sample between the file audit and its final recheck.
 
-    Call immediately before stopping a voter. A membership handoff needs
-    separate transition evidence and cannot use this ordinary restart gate.
+    The first scan can hash large snapshots. Ask for process, readiness,
+    membership and keyring observations only after that work finishes.
     """
     if (
         step["next_check"] != "before_restart"
         or step.get("restart_inputs_sha256")
         != restart_inputs_digest(cluster, pin, digest(key_index))
         or step["voter"] != voter
-        or step["membership_sha256"] != membership_sha256
-        or step["expected_processes"] != processes
-        or string_set(ready) != string_set(step["required_ready"])
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    files = restart_files.check(cluster, step["expected_processes"], key_index)
+    sample = observe()
+    if (
+        not isinstance(sample, dict)
+        or sample.keys() != {"membership_sha256", "processes", "ready", "keyrings"}
+        or step["membership_sha256"] != sample["membership_sha256"]
+        or step["expected_processes"] != sample["processes"]
+        or string_set(sample["ready"]) != string_set(step["required_ready"])
+    ):
+        raise ValueError("restart decision no longer matches the live roster")
+    processes = sample["processes"]
+    keyrings = sample["keyrings"]
     if (
         not isinstance(keyrings, dict)
         or keyrings.keys() != processes.keys()
@@ -516,7 +523,9 @@ def require_restart_ready(
         or sorted(keyrings[voter]) != step["expected_available_keys"]
     ):
         raise ValueError("live voter keyrings differ from restart plan")
-    restart_files.check(cluster, processes, key_index)
+    if not current_generations(files):
+        raise ValueError("restart files changed during live observation")
+    return sample
 
 
 def restart_keys(planned, key_index):

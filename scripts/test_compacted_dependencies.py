@@ -22,7 +22,9 @@ from copy import deepcopy
 import pytest
 from blake3 import blake3
 from recovery.evidence import voter_key_index
+from recovery.generations import current_generations
 from recovery.key_dependency import quepaxa_transfer
+from recovery.restart_files import RestartFiles
 from recovery.quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME
 from recovery.retained_bindings import retention_conflict
 from recovery.retained_dependencies import retained_dependencies
@@ -96,6 +98,55 @@ def compacted(tmp_path):
 
 def load(item):
     return inventory(json.dumps({"version": 1, "copies": [item]}))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "node-1-learner.partial",
+        "node-1-learner-" + "ab" * 32 + ".snapshot",
+        "node-2-learner-" + "cd" * 32 + ".snapshot",
+    ],
+)
+@pytest.mark.parametrize("compacted_wal", [False, True])
+def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compacted_wal):
+    item, _, selector, _ = compacted
+    base = tmp_path.resolve()
+    if not compacted_wal:
+        item.pop("quepaxa_generation")
+        item.pop("quepaxa_package_sha256")
+        item["path"] = "group-42/node-1/wal/directory.key"
+        item["owner"] = item["owner"].replace("/42/7/", "/42/1/")
+        wal = base / item["path"]
+        wal.parent.mkdir(parents=True)
+        wal.write_bytes(b"wal envelope")
+    raw = json.dumps(dict(version=1, copies=[item])).encode()
+    (base / "inventory.json").write_bytes(raw)
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory="inventory.json",
+        inventory_sha256=digest(raw),
+    )
+    files = RestartFiles(base, [scope])
+    index = {
+        "wal": [
+            dict(
+                cluster="cluster",
+                voter="1",
+                scope_id="local",
+                ref=item["ref"],
+                envelope_sha256=item["sha256"],
+            )
+        ]
+    }
+    pins = files.check("cluster", ["1"], index)
+    (base / item["path"]).with_name("active.log").write_bytes(b"new records")
+    assert current_generations(pins)
+    (selector.parent.parent / name).write_bytes(b"transfer")
+    assert not current_generations(pins)
+    with pytest.raises(ValueError, match="unlisted QuePaxa restart transfer"):
+        files.check("cluster", ["1"], index)
 
 
 @pytest.mark.parametrize("retained", [False, True])

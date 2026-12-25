@@ -23,7 +23,13 @@ from .authority import pin_file, read_bytes
 from .evidence import file_generation, pin_inventory_file
 from .generations import current_generations, path_absent
 from .key_dependency import validate_wal_owner
-from .quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME, TRANSFER_NAMES
+from .quepaxa_journals import (
+    SELECTOR_NAME,
+    SNAPSHOT_NAME,
+    TRANSFER_NAMES,
+    transfer_member,
+)
+from .replica_directories import replica_wal_path
 from .retained_inventory import inventory
 
 
@@ -42,6 +48,18 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
             _check_raft_directory(path, files, observed, retained=True)
         elif path not in files:
             raise ValueError("unlisted Raft restart snapshot")
+
+
+def _check_quepaxa_group(directory, observed):
+    """Successor control spools learner images beside the genesis replica."""
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("invalid QuePaxa restart group directory")
+    # Include the listing generation even when the group has no spool yet.
+    # Ordinary voter writes below the WAL do not change this directory.
+    observed.add((directory, file_generation(info)))
+    if any(transfer_member(item.name) for item in directory.iterdir()):
+        raise ValueError("unlisted QuePaxa restart transfer")
 
 
 class RestartFiles:
@@ -88,6 +106,7 @@ class RestartFiles:
         files = {}
         raft_directories = set()
         quepaxa_directories = set()
+        quepaxa_groups = set()
         observed = set()
         covered = set()
 
@@ -139,7 +158,12 @@ class RestartFiles:
                     and path.parent.name == "wal"
                 ):
                     # A newly installed selector can redirect an unchanged WAL.
-                    quepaxa_directories.add(path.parents[1])
+                    root = path.parents[1]
+                    quepaxa_directories.add(root)
+                else:
+                    continue
+                if replica_wal_path(path.parent):
+                    quepaxa_groups.add(root.parent)
 
         expected_voters = {
             (cluster, voter) for cluster, voters in roster.items() for voter in voters
@@ -149,6 +173,9 @@ class RestartFiles:
 
         for directory in raft_directories:
             _check_raft_directory(directory, files, observed)
+
+        for directory in quepaxa_groups:
+            _check_quepaxa_group(directory, observed)
 
         # Check reserved names without observing changing journal segments.
         # Partial images can carry their own recoverable transfer keys.

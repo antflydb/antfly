@@ -1141,6 +1141,9 @@ def test_staging_change_preserves_previous_checkpoint(
         "changed_peer_key",
         "changed_peer_plan",
         "missing_commitment",
+        "changed_during_observation",
+        "changed_during_hash",
+        "incomplete_sample",
     ],
 )
 def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
@@ -1180,16 +1183,19 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     step = checkpoint(1, key_index=key_index)["clusters"]["primary"]
     pin = deepcopy(RECOVERY["rolling"]["primary"])
     live = dict(
-        voter="b",
         membership_sha256=pin["membership_sha256"],
         processes=step["expected_processes"].copy(),
         ready=ORDER.copy(),
         keyrings=deepcopy(pin["keyrings"]),
+    )
+    gate = dict(
+        voter="b",
         cluster="primary",
         key_index=key_index,
         restart_files=RestartFiles(tmp_path, [scope]),
+        observe=lambda: deepcopy(live),
     )
-    require_restart_ready(step, pin, **live)
+    assert require_restart_ready(step, pin, **gate) == live
     if fault == "peer":
         live["processes"]["a"] = "unexpected"
     elif fault == "ready":
@@ -1197,7 +1203,7 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     elif fault == "membership":
         live["membership_sha256"] = digest(ORDER[:2])
     elif fault == "voter":
-        live["voter"] = "c"
+        gate["voter"] = "c"
     elif fault == "handoff":
         step["next_check"] = "membership_transition"
     elif fault == "extra_key":
@@ -1221,8 +1227,29 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         live["keyrings"]["a"].append("other")
     elif fault == "missing_commitment":
         del step["restart_inputs_sha256"]
+    elif fault == "changed_during_observation":
+
+        def replace_file():
+            path = tmp_path / "c" / "directory.key"
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            return live
+
+        gate["observe"] = replace_file
+    elif fault == "changed_during_hash":
+        check = gate["restart_files"].check
+
+        def changed(*args):
+            pins = check(*args)
+            live["processes"]["a"] = "new-process"
+            return pins
+
+        gate["restart_files"].check = changed
+    elif fault == "incomplete_sample":
+        del live["keyrings"]
     with pytest.raises(ValueError):
-        require_restart_ready(step, pin, **live)
+        require_restart_ready(step, pin, **gate)
 
 
 @pytest.mark.parametrize(
@@ -1237,6 +1264,11 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         "boolean_peer",
         "missing_generation",
         "missing_report_generation",
+        "missing_status",
+        "missing_incarnation",
+        "different_incarnation",
+        "other_cluster",
+        "different_incarnation_pending",
         "previous_generation",
         "catalog_disagreement",
         "oversized_generation",
@@ -1298,6 +1330,7 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
             local_leader=False,
         )
     snapshot = dict(
+        status={"metadata_incarnation": "prod"},
         stores=[
             dict(store_id=v, group_statuses=[dict(report, relocation_generation=i)])
             for i, v in enumerate(voters)
@@ -1343,6 +1376,17 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
         intent["peer_node_ids"][0] = True
     elif fault == "missing_generation":
         del intent["relocation_generation"]
+    elif fault == "missing_status":
+        del snapshot["status"]
+    elif fault == "missing_incarnation":
+        del snapshot["status"]["metadata_incarnation"]
+    elif fault in {"different_incarnation", "different_incarnation_pending"}:
+        snapshot["status"]["metadata_incarnation"] = "other"
+        if fault == "different_incarnation_pending":
+            snapshots[0]["stores"][0]["group_statuses"].clear()
+    elif fault == "other_cluster":
+        for view in snapshots:
+            view["status"]["metadata_incarnation"] = "other"
     elif fault == "missing_report_generation":
         del status["relocation_generation"]
     elif fault in {"previous_generation", "stale_and_pending"}:

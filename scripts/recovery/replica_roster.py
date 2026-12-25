@@ -496,6 +496,12 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     for snapshot in snapshots:
         if not isinstance(snapshot, dict):
             raise ValueError("missing consensus snapshot")
+        status = snapshot.get("status")
+        if (
+            not isinstance(status, dict)
+            or status.get("metadata_incarnation") != cluster
+        ):
+            raise ValueError("catalog incarnation differs from approved cluster")
         incarnations = {}
         intents = snapshot.get("placement_intents")
         if not isinstance(intents, list):

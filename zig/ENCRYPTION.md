@@ -182,12 +182,18 @@ each voter reference from the pinned inventory. It compares live and
 retained envelopes, Raft snapshot files and QuePaxa selectors and images
 against the audit. It also checks empty Raft snapshot sets and rejects
 unlisted QuePaxa transfer files, including partial images beside the
-selected WAL. Changes during checkpoint publication invalidate the
-decision. Keep this setting fixed through resume and final verification.
+selected WAL. A QuePaxa learner also stages images in the group
+directory beside the voter. Both partial transfers and completed learner
+snapshots there block restart. A change in that directory during
+verification or checkpoint publication invalidates the decision. Keep
+this setting fixed through resume and final verification.
 
 Use `require_restart_ready` immediately before stopping each voter with
 the verified checkpoint's key index and the same plan's mounted inventories.
 It rechecks all peers, including voters awaiting their first restart.
+Collect the membership, processes, ready voters and available key IDs
+inside the `observe` callback. The gate hashes files before collecting
+these observations and rechecks their generations before returning.
 This targeted check allows ordinary writes on serving replicas. Keep
 `verify_mounted_files` for the broader checks of quiescent copies,
 including backups and unrelated retained files. An evidence-only verifier
@@ -19414,9 +19420,19 @@ For rolling rotation, include `voter_recovery.rolling` in the
 Pin membership, quorum per consensus group and restart order. Stable
 Raft and QuePaxa rotations use `catalog-placements-v1` to bind the
 backend and each voter's relocation generation to the approved groups.
+Pin the catalog incarnation when enrolling the store roots. The live
+adapter checks `status.metadata_incarnation` on every metadata replica
+against that pin. A new catalog can reuse the same placements and voter
+IDs, so a matching roster alone cannot authorize a restart.
 Recheck all metadata replicas before and after every restart and after
 final local reads. A change to one generation invalidates the prior
 checkpoint even when the peer list stays the same.
+
+Stripped Debug CLI `3e2e17eb4188` passed three local encrypted APFS
+drills with the catalog incarnation and live file checks enabled. Raft
+and QuePaxa each reopened an encrypted graph index during rolling
+rotation. The QuePaxa compaction drill also verified the selected
+snapshot during key retirement. These drills used stable rosters.
 
 The stripped Debug package `8e15385819ce` passed the local Raft frozen
 generation case and QuePaxa replacement by replay and checkpoint.
