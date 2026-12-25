@@ -72,13 +72,17 @@ def stage(args):
     raw = read_pinned(args.inventory, observed, MAX_REPOSITORY_MANIFEST_BYTES)
     if hashlib.sha256(raw).hexdigest() != args.inventory_sha256:
         raise ValueError("inventory changed")
+    selected = set(args.ref)
     copies = {
         item["ref"]: item
         for item in inventory(raw)
-        if item["format"] == "native_repository" and "disposition" not in item
+        if item["ref"] in selected
+        and item["format"] == "native_repository"
+        and "disposition" not in item
     }
+    del raw
     refs = args.ref
-    if len(set(refs)) != len(refs) or (len(refs) > 1 and args.reference_file):
+    if len(selected) != len(refs) or (len(refs) > 1 and args.reference_file):
         raise ValueError("duplicate or ambiguous generation selection")
     # The engine's active and retained verifier policies share one repository
     # identity. A common filesystem root alone cannot establish that identity.
@@ -179,9 +183,13 @@ def copy_generation(args, copy, workspace, observed, copied):
     signature = read_pinned(
         args.inventory.parent / copy["signature_set"], observed, 65536
     )
-    unpublished = workspace.metadata(workspace.refs / manifest["backup_id"], ref)
+    backup_id = manifest["backup_id"]
+    manifest_size = len(encoded)
+    del manifest
+    unpublished = workspace.metadata(workspace.refs / backup_id, ref)
     observed.append(recovery_generation(unpublished))
     workspace.metadata(Path("manifests") / digest, encoded)
+    del encoded
     staged_seal = workspace.metadata(Path("seals") / digest, seal)
     observed.append(recovery_generation(staged_seal))
     signature_path = workspace.metadata(
@@ -208,7 +216,7 @@ def copy_generation(args, copy, workspace, observed, copied):
     # Keep only the commitment and identity between passes. Release the
     # decoded manifest and member map before processing another generation.
     publication_files = {
-        "refs/" + manifest["backup_id"]: ref,
+        "refs/" + backup_id: ref,
         "seals/" + digest: seal,
         str(signature_path.relative_to(workspace.root)): signature,
     }
@@ -216,14 +224,9 @@ def copy_generation(args, copy, workspace, observed, copied):
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         for name, raw in publication_files.items()
     }
-    members["manifests/" + digest] = {"size_bytes": len(encoded), "sha256": digest}
-    for obj in objects:
-        content = obj["content_sha256"]
-        members["blobs/sha256/" + content] = {
-            "size_bytes": obj["logical_size_bytes"],
-            "sha256": content,
-        }
-    return manifest["backup_id"], signature_path, generation_digest(members), revision
+    members["manifests/" + digest] = {"size_bytes": manifest_size, "sha256": digest}
+    commitment = generation_digest(members, blobs=objects)
+    return backup_id, signature_path, commitment, revision
 
 
 def verify_generation(args, copy, destination, verified_pins, blob_reports, prepared):

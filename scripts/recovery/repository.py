@@ -148,15 +148,20 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             sources.append(args.native_profiles_generation)
         with open_pinned([(manifest_path, initial_sources[manifest_path])]) as (
             reader,
-            _,
+            size,
         ):
-            encoded = reader.read(MAX_REPOSITORY_MANIFEST_BYTES + 1)
-        if len(encoded) > MAX_REPOSITORY_MANIFEST_BYTES:
-            return {"status": "unverified", "reason": "input_limit_exceeded"}
+            if size > MAX_REPOSITORY_MANIFEST_BYTES:
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            encoded = reader.read(size)
+            if len(encoded) != size:
+                return {"status": "unverified", "reason": "digest_mismatch"}
         if hashlib.sha256(encoded).hexdigest() != expected:
             return {"status": "unverified", "reason": "digest_mismatch"}
         manifest = json.loads(encoded, object_pairs_hook=unique_fields)
+        del encoded
         objects = native_objects(manifest)
+        backup_id = manifest["backup_id"]
+        del manifest
         trust = trust_pin(copy)
         verified = native_report(
             [
@@ -179,7 +184,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
         )
         if (
             verified["manifest_sha256"] != expected
-            or verified["backup_id"] != manifest["backup_id"]
+            or verified["backup_id"] != backup_id
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
         policy_generation = verified["policy_generation"]

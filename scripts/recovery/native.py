@@ -16,6 +16,7 @@
 """Cold recovery evidence for a signed native table on an isolated cluster."""
 
 import hashlib
+import heapq
 import json
 import re
 import subprocess
@@ -121,14 +122,34 @@ def publication_seal(manifest_sha256, blob_count):
     ).encode()
 
 
-def generation_digest(members):
-    """Commit to the exact published paths, lengths and bytes for one generation."""
+def generation_digest(members, *, blobs=()):
+    """Commit to control files and native objects in canonical path order.
+
+    Staging already holds the decoded object list. Sort references to it
+    instead of allocating another path and metadata dictionary per blob.
+    Provider inventories can pass their complete member map directly.
+    """
+    controls = (
+        (name, members[name]["size_bytes"], members[name]["sha256"])
+        for name in sorted(members)
+    )
+    objects = (
+        (
+            "blobs/sha256/" + obj["content_sha256"],
+            obj["logical_size_bytes"],
+            obj["content_sha256"],
+        )
+        for obj in sorted(blobs, key=lambda item: item["content_sha256"])
+    )
     digest = hashlib.sha256(b"antfly/native-repository/generation/v1\x00")
-    for name in sorted(members):
-        item = members[name]
+    previous = None
+    for name, size, content in heapq.merge(controls, objects):
+        if name == previous:
+            raise ValueError("duplicate native publication member")
+        previous = name
         digest.update(
             json.dumps(
-                [name, item["size_bytes"], item["sha256"]],
+                [name, size, content],
                 ensure_ascii=True,
                 separators=(",", ":"),
                 allow_nan=False,

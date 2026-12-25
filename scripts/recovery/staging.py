@@ -24,6 +24,8 @@ from pathlib import Path
 
 from .authority import open_pinned
 
+TRANSFER_BYTES = 1024 * 1024
+
 
 def sync_directory(path):
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -44,6 +46,12 @@ class NativeStage:
         self.resume = resume
         self.directories = {}
         self.files = set()
+        self._buffer = None
+
+    def transfer_buffer(self):
+        if self._buffer is None:
+            self._buffer = bytearray(TRANSFER_BYTES)
+        return memoryview(self._buffer)
 
     def check(self, path, kind):
         info = path.lstat()
@@ -129,11 +137,22 @@ class NativeStage:
 
     def metadata(self, relative, data):
         with self.output(relative, len(data)) as stream:
-            prefix = stream.read(len(data) + 1)
-            if not data.startswith(prefix):
-                raise ValueError("staged metadata differs")
-            if len(prefix) < len(data):
-                stream.write(data[len(prefix) :])
+            # Validate a resumed prefix in bounded chunks. A full manifest
+            # can already occupy the metadata limit in the caller.
+            prefix = os.fstat(stream.fileno()).st_size
+            if prefix > len(data):
+                raise ValueError("oversized staged metadata")
+            view = memoryview(data)
+            if prefix:
+                buffer = self.transfer_buffer()
+                offset = 0
+                while offset < prefix:
+                    count = stream.readinto(buffer[: prefix - offset])
+                    if not count or buffer[:count] != view[offset : offset + count]:
+                        raise ValueError("staged metadata differs")
+                    offset += count
+            if prefix < len(view):
+                stream.write(view[prefix:])
         return self.root / relative
 
     def blob(self, relative, pins, size):
@@ -147,13 +166,14 @@ class NativeStage:
             if offset < end:
                 with open_pinned(pins) as (reader, _):
                     reader.seek(offset)
+                    buffer = self.transfer_buffer()
                     while offset < end:
-                        chunk = reader.read(min(end - offset, 1024 * 1024))
-                        if not chunk:
+                        count = reader.readinto(buffer[: end - offset])
+                        if not count:
                             raise ValueError("short object")
-                        stream.write(chunk)
-                        offset += len(chunk)
-                        self.copied += len(chunk)
+                        stream.write(buffer[:count])
+                        offset += count
+                        self.copied += count
         return offset == size
 
     def sync(self):

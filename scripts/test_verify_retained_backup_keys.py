@@ -207,6 +207,29 @@ def native_audit_args(inventory, retiring):
     return args if retiring is None else [*args, "--retiring-key", retiring]
 
 
+def test_native_audit_checks_pinned_manifest_limit_before_read(
+    native_inventory, monkeypatch, capsys
+):
+    from contextlib import contextmanager
+
+    inventory, _, calls, _ = native_inventory
+    opened = repository.open_pinned
+
+    @contextmanager
+    def oversized(pins):
+        with opened(pins) as (_, size):
+            assert size > 1
+            # No read is permitted on an oversized pinned file.
+            yield None, size
+
+    monkeypatch.setattr(repository, "MAX_REPOSITORY_MANIFEST_BYTES", 1)
+    monkeypatch.setattr(repository, "open_pinned", oversized)
+    assert retention.main(native_audit_args(inventory, "retiring")) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["copies"][0]["reason"] == "input_limit_exceeded"
+    assert not calls
+
+
 def test_native_audit_rejects_remounted_verifier_library(
     native_inventory, monkeypatch, capsys
 ):
@@ -6000,6 +6023,65 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert (dest / "preserve").read_text() == "keep"
         else:
             assert not dest.exists()
+
+
+def test_native_staging_reuses_bounded_buffer_across_resume(tmp_path, monkeypatch):
+    from recovery import staging
+    from recovery.authority import pin_file
+
+    monkeypatch.setattr(staging, "TRANSFER_BYTES", 17)
+    data = bytes(range(256)) * 5
+    source = tmp_path / "source"
+    source.write_bytes(data)
+    pins = pin_file(source)
+    root = tmp_path / "stage"
+    first = staging.NativeStage(root, "plan", False, 35)
+    with first.locked():
+        first.metadata("manifest", data[:51])
+        assert not first.blob("archive", pins, len(data))
+        assert first.copied == 35
+    resumed = staging.NativeStage(root, "plan", True, len(data) - 35)
+    with resumed.locked():
+        resumed.metadata("manifest", data)
+        scratch = resumed.transfer_buffer()
+        assert len(scratch) == 17
+        assert resumed.blob("archive", pins, len(data))
+        assert resumed.transfer_buffer().obj is scratch.obj
+        assert resumed.copied == len(data) - 35
+    assert (root / "manifest").read_bytes() == data
+    assert (root / "archive").read_bytes() == data
+    # A mismatch in the final short chunk must leave the ref unpublished.
+    retry = staging.NativeStage(root, "plan", True, None)
+    with retry.locked(), pytest.raises(ValueError, match="metadata differs"):
+        retry.metadata("manifest", data[:-1] + b"x")
+    assert not (root / "refs").exists()
+
+
+def test_native_generation_digest_merges_sorted_controls_and_blobs():
+    from recovery.native import generation_digest
+
+    controls = {
+        "refs/example": dict(size_bytes=12, sha256="aa" * 32),
+        "attestations/v1/2a/example": dict(size_bytes=16, sha256="bb" * 32),
+    }
+    objects = [
+        dict(content_sha256=f"{i:064x}", logical_size_bytes=i) for i in (8, 1, 512, 17)
+    ]
+    members = dict(controls)
+    for obj in objects:
+        digest = obj["content_sha256"]
+        members["blobs/sha256/" + digest] = dict(
+            size_bytes=obj["logical_size_bytes"], sha256=digest
+        )
+    expected = hashlib.sha256(b"antfly/native-repository/generation/v1\x00")
+    for name, row in sorted(members.items()):
+        expected.update(f'["{name}",{row["size_bytes"]},"{row["sha256"]}"]\n'.encode())
+    assert generation_digest(controls, blobs=objects) == expected.hexdigest()
+    assert generation_digest(members) == expected.hexdigest()
+    with pytest.raises(ValueError, match="duplicate"):
+        generation_digest(controls, blobs=objects + objects[:1])
+    with pytest.raises(ValueError, match="duplicate"):
+        generation_digest(members, blobs=objects)
 
 
 @pytest.mark.parametrize(

@@ -890,6 +890,12 @@ members separately. Compare with the staging output before approving
 the pin. Runtime files created by an opener are outside that publication.
 The command leaves keyrings and verifier policy outside the repository.
 
+Staging reuses one 1 MiB buffer for comparing existing metadata and
+copying blob bytes. It reads each inventory and manifest into memory
+with a 64 MiB limit per encoded file. Allow additional memory for decoded
+JSON, sorted object references, file identities and verification reports.
+Memory use grows with the number of files, even for a small copy budget.
+
 For bounded transfers, add `--max-copy-bytes N` with a positive byte
 count. Each invocation copies at most N new blob bytes. Metadata and
 verification reads are outside this budget. Exit 3 with `status: pending`
