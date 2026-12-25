@@ -3104,8 +3104,8 @@ def test_recovery_is_independently_pinned_and_rechecked(voter_plan, monkeypatch)
     assert evidence.reconcile(plan_path, lambda: now)["status"] == evidence.UNVERIFIED
     original = evidence.match_voter_recovery
 
-    def mutate(*args):
-        result = original(*args)
+    def mutate(*args, **kwargs):
+        result = original(*args, **kwargs)
         path.write_text("{}")
         return result
 
@@ -8451,8 +8451,8 @@ def test_resume_rechecks_checkpoint_file_at_completion(
     checkpoint.write_text(json.dumps(reconcile(rotation_progress=True)))
     original = evidence.match_voter_recovery
 
-    def replace(*args):
-        result = original(*args)
+    def replace(*args, **kwargs):
+        result = original(*args, **kwargs)
         checkpoint.write_text("{}")
         return result
 
@@ -11938,6 +11938,7 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_retirement_across_mounted_handoff(
     backend,
+    monkeypatch,
     mounted_artifact_standby,
     artifact_plan,
     backup_plan,
@@ -12003,6 +12004,19 @@ def test_retirement_across_mounted_handoff(
         keys = ["new", "primary", "frozen", "payload", "witness", "historical"]
         native = "primary"
         sidecars = [selector, snapshot]
+        plan["voter_recovery"]["verify_restart_files"] = True
+        cursors = {"4": snapshot.parent / "quepaxa-applied.v1"}
+        for voter in ("1", "2", "3"):
+            peer = next(c for c in items["copies"] if c["ref"] == "live-" + voter)
+            root = tmp_path / f"replica/{voter}/group-17/node-{voter}"
+            key = root / "wal/directory.key"
+            key.parent.mkdir(parents=True)
+            (tmp_path / peer["path"]).rename(key)
+            peer["path"] = str(key.relative_to(tmp_path))
+            cursors[voter] = root / "quepaxa-applied.v1"
+        # Only the first three voters are serving before the joint handoff.
+        for voter in ("1", "2", "3"):
+            cursors[voter].write_bytes(bytes.fromhex(_checkpoint(74)))
     # An older frozen table image remains on the same disk after WAL rotation.
     frozen = (
         tmp_path
@@ -12087,7 +12101,34 @@ def test_retirement_across_mounted_handoff(
         selector.write_bytes(body + blake3(body).digest())
         assert blocked()
         selector.write_bytes(original)
+        # The mounted verifier checks the actual application cut, including
+        # an unselected peer that has no selector or transfer dependencies.
+        peer_cursor = cursors["2"]
+        original_cursor = peer_cursor.read_bytes()
+        for invalid in (
+            _checkpoint(32),
+            _checkpoint(33, prefix=b"x"),
+            _checkpoint(74, prefix=b"x"),
+        ):
+            peer_cursor.write_bytes(bytes.fromhex(invalid))
+            assert "voter_recovery" in blocked()
+        peer_cursor.write_bytes(original_cursor)
     checkpoint = tmp_path / "progress-0.json"
+    if backend == "quepaxa":
+        publish_checkpoint = evidence.publish_checkpoint
+
+        def advance_peer(*args, **kwargs):
+            peer_cursor.write_bytes(bytes.fromhex(_checkpoint(75)))
+            return publish_checkpoint(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evidence, "publish_checkpoint", advance_peer)
+            with pytest.raises(
+                ValueError, match="mounted snapshot changed during verification"
+            ):
+                reconcile(**options, checkpoint_out=checkpoint)
+        assert not checkpoint.exists()
+        peer_cursor.write_bytes(original_cursor)
     initial = reconcile(**options, checkpoint_out=checkpoint)
     assert initial["status"] == evidence.PROGRESS, initial
     assert initial["clusters"]["cluster-1"]["voter"] == "1"
@@ -12142,6 +12183,16 @@ def test_retirement_across_mounted_handoff(
                 "cluster-1": voter["restart"]["transition"]
             }
             approved = tmp_path / f"handoff-{count}.json"
+            if backend == "quepaxa" and count == 2:
+                # The incoming voter now needs the prior committed prefix.
+                assert "voter_recovery" in blocked()
+                cursors["4"].write_bytes(bytes.fromhex(_checkpoint(34)))
+                assert "voter_recovery" in blocked()
+                cursors["4"].write_bytes(bytes.fromhex(_checkpoint(74)))
+            if backend == "quepaxa" and count == 3:
+                # The departing voter's envelope stays pinned, but the old
+                # replica no longer needs to advance its application cursor.
+                cursors["1"].unlink()
             step = reconcile(**options, checkpoint_out=approved)
             assert step["status"] == evidence.PROGRESS, step
             assert step["clusters"]["cluster-1"]["voter"] == voter["voter"]
@@ -12183,6 +12234,13 @@ def test_retirement_across_mounted_handoff(
             assert blocked()
         finally:
             away.rename(path)
+    if backend == "quepaxa":
+        # A cursor below the final reported cut blocks retirement even
+        # when its selector, package and envelope are still byte-identical.
+        for bad in (_checkpoint(73), _checkpoint(74, prefix=b"x")):
+            cursors["4"].write_bytes(bytes.fromhex(bad))
+            assert "voter_recovery" in blocked()
+        cursors["4"].write_bytes(bytes.fromhex(_checkpoint(75)))
     result = reconcile(**options)
     assert result["status"] == evidence.CLEAR, result
     manifest = result["dependency_manifest"]
@@ -16123,6 +16181,8 @@ def test_rolling_gate_replays_approved_placement_floor(
             voters[count]["restart"]["data_checkpoints"]["before"]
         )
 
+    mounted = deepcopy(live.get("data_checkpoints"))
+
     def check(prior, data_receipt=voters[count - 1]):
         return require_restart_ready(
             step,
@@ -16130,7 +16190,10 @@ def test_rolling_gate_replays_approved_placement_floor(
             voter=next_voter,
             cluster="cluster-1",
             key_index=result["voter_key_index"],
-            restart_files=SimpleNamespace(check=lambda *_: []),
+            restart_files=SimpleNamespace(
+                check=lambda *_: [],
+                data_checkpoints=lambda *_, sources: deepcopy(mounted),
+            ),
             observe=lambda: live,
             prior_evidence=prior,
             prior_data_receipt=data_receipt
@@ -16140,6 +16203,19 @@ def test_rolling_gate_replays_approved_placement_floor(
 
     assert check(prior) == live
     if backend == "quepaxa":
+        original = mounted["2"]["17"]
+        mounted["2"]["17"] = _checkpoint(10 * (count + 1), prefix=b"x")
+        with pytest.raises(ValueError, match="prefix"):
+            check(prior)
+        mounted["2"]["17"] = _checkpoint(1)
+        with pytest.raises(ValueError, match="progress"):
+            check(prior)
+        mounted["2"]["17"] = _checkpoint(10 * (count + 1) + 1)
+        assert check(prior)["data_checkpoints"] == mounted
+        supplied = live.pop("data_checkpoints")
+        assert check(prior)["data_checkpoints"] == mounted
+        live["data_checkpoints"] = supplied
+        mounted["2"]["17"] = original
         if not after_handoff:
             with pytest.raises(ValueError, match="prior data receipt"):
                 check(prior, None)

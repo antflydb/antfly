@@ -664,6 +664,16 @@ serving voter must reach it before the next restart, and a voter exactly
 at that index must report the same prefix. A detached disk contributes
 evidence without becoming a serving voter.
 
+Set `voter_recovery.verify_restart_files` to `true` when the verifier
+can read every voter mount. For QuePaxa `catalog-placements-v1` plans
+the verifier reads the serving replicas' `quepaxa-applied.v1` files from
+the selected WAL generations. It checks the last verified membership
+until the handoff proof is accepted, then checks the incoming roster.
+The final mounted sample must reach the positions in the final read
+report. A changed cursor during checkpoint publication invalidates that
+observation. Collect a fresh sample before retrying the decision.
+See the [rolling restart procedure](s3-storage.md) for pre-stop checks.
+
 For an installed snapshot (`QWG2`), the collector records the package’s
 32-byte authentication tag as lowercase hex in `quepaxa_generation.install_tag`.
 Keep this field through rotation and restore. Each settled checkpoint must

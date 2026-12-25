@@ -44,7 +44,8 @@ Pin voter_recovery.rolling for a version 2 voter report with per-group
 quorum checks, successor-only restarts and a final cluster-wide check.
 Pin keyrings in each cluster for an exact available-key set per voter.
 On a verifier with the live voter mounts, set voter_recovery.verify_restart_files
-to true to recheck indexed envelopes and transfer files at every rolling step.
+to true to recheck indexed envelopes, transfer files and serving QuePaxa
+application checkpoints for catalog-placements-v1 at every rolling step.
 Use verify_mounted_files for the complete walk of quiescent local inventories.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
@@ -69,6 +70,7 @@ import re
 import sys
 from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
+from functools import partial
 from itertools import chain
 from pathlib import Path
 
@@ -2075,7 +2077,15 @@ def audited_directory_stores(entry, report, scan):
 
 
 def match_voter_recovery(
-    recovery, raw, reports, targets, now, progress=False, record_steps=False
+    recovery,
+    raw,
+    reports,
+    targets,
+    now,
+    progress=False,
+    record_steps=False,
+    *,
+    mounted_checkpoints=None,
 ):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
@@ -2358,6 +2368,7 @@ def match_voter_recovery(
             pending_transitions=document.get("pending_transitions"),
             progress=progress,
             record_steps=record_steps,
+            mounted_checkpoints=mounted_checkpoints,
         )
         owners.check_catalog_membership(recovery["rolling"])
         if (
@@ -3527,6 +3538,9 @@ def reconcile(
                 else:
                     if "rolling" in recovery:
                         require_rolling_drills(reports, recoveries)
+                    files = None
+                    if recovery.get("verify_restart_files"):
+                        files = RestartFiles(plan_path.parent, entries)
                     outcome = match_voter_recovery(
                         recovery,
                         evidence,
@@ -3535,11 +3549,15 @@ def reconcile(
                         verification_time(),
                         rotation_progress,
                         resume_from is not None,
+                        mounted_checkpoints=partial(
+                            files.data_checkpoints, sources=recovery_sources
+                        )
+                        if files
+                        else None,
                     )
-                    if recovery.get("verify_restart_files"):
+                    if files:
                         # Keep generations pinned through checkpoint fsync and
                         # final clearance, including voters not yet restarted.
-                        files = RestartFiles(plan_path.parent, entries)
                         index = outcome["rolling"]["voter_key_index"]
                         orders = {
                             cluster: pin["order"]

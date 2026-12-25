@@ -198,7 +198,9 @@ class RestartFiles:
             self.loaded[scope] = path.parent, copies, observations
         return self.loaded[scope]
 
-    def data_checkpoints(self, cluster, key_index, members, *, offline=None):
+    def data_checkpoints(
+        self, cluster, key_index, members, *, offline=None, sources=None
+    ):
         """Sample only the approved QuePaxa WAL generations on available voters."""
         if offline is not None and not any(
             use["cluster"] == cluster and use["voter"] == offline
@@ -265,6 +267,7 @@ class RestartFiles:
                 cursor_pins = pin_file(path)
                 if len(cursor_pins) != 1:
                     raise ValueError("expected physical QuePaxa checkpoint")
+                observed.update(cursor_pins)
                 cursor = read_bytes(cursor_pins, limit=132)
                 if applied_checkpoint(cursor, group)[0] != app:
                     raise ValueError("wrong QuePaxa checkpoint application")
@@ -277,6 +280,8 @@ class RestartFiles:
                 reports.setdefault(voter, {})[name] = cursor.hex()
         if expected or not current_generations(observed):
             raise ValueError("incomplete or changed QuePaxa checkpoint inventory")
+        if sources is not None:
+            sources.extend(observed)
         return reports
 
     def check(self, cluster, voters, key_index):

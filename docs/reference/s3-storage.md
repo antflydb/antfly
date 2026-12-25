@@ -980,8 +980,12 @@ pass the decimal voter **string** as `offline`. The result maps voter IDs
 to group IDs to lowercase hex of the complete checkpoint. The collector
 uses the WAL generation selected by the audited inventory.
 
-Return `data_checkpoints` in the live observation. Save the three samples
-under `restart.data_checkpoints.before`, `.during` and `.after` and collect
+The pre-stop gate reads the mounted checkpoints after the live roster
+observation. If the callback includes `data_checkpoints`, the gate also
+checks that the mounted positions have reached those observations and
+agree at matching indexes. Save the gate's returned `data_checkpoints`
+under `restart.data_checkpoints.before`. Collect `.during` and `.after`
+with `RestartFiles.data_checkpoints` and collect
 `final[cluster].data_checkpoints` after the final reads. At a handoff,
 also pass the previous voter receipt as `prior_data_receipt` to
 `require_restart_ready` alongside the approved transition in `prior_evidence`.

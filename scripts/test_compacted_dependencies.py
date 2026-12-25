@@ -580,7 +580,17 @@ def test_restart_data_checkpoints_follow_selected_generation(
         (root / "quepaxa-applied.v1").write_bytes(
             cursor if root == active else b"stale"
         )
-    reports = files.data_checkpoints("cluster", index, members)
+    from recovery.generations import current_generations
+
+    sources = []
+    reports = files.data_checkpoints("cluster", index, members, sources=sources)
+    assert current_generations(sources)
+    # Live restart verification must pin the selected cursor even when the
+    # verifier has no mounted snapshot inventory covering this voter.
+    replacement = active / "replacement"
+    replacement.write_bytes(cursor)
+    replacement.replace(active / "quepaxa-applied.v1")
+    assert not current_generations(sources)
     assert reports == {"1": {"42": cursor.hex()}}
     _data_progress(pin, "cluster", index).sample(reports, members)
     for invalid in (checkpoint(cut - 1, prefix), checkpoint(cut, b"x")):

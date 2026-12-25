@@ -634,14 +634,14 @@ def require_restart_ready(
             prior["restart"]["data_checkpoints"]["after"],
             previous["placement"]["generations"],
         )
-    files = restart_files.check(cluster, step["expected_processes"], key_index)
+    files = list(restart_files.check(cluster, step["expected_processes"], key_index))
     sample = observe()
     if (
         not isinstance(sample, dict)
         or sample.keys()
         != {"membership_sha256", "processes", "ready", "keyrings"}
         | ({"placement_reports"} if placement else set())
-        | ({"data_checkpoints"} if data else set())
+        | ({"data_checkpoints"} if data and "data_checkpoints" in sample else set())
         or step["membership_sha256"] != sample["membership_sha256"]
         or step["expected_processes"] != sample["processes"]
         or string_set(sample["ready"]) != string_set(step["required_ready"])
@@ -650,7 +650,16 @@ def require_restart_ready(
     if placement:
         check_placement_sample(sample["placement_reports"], stage, floor)
     if data:
-        data.sample(sample["data_checkpoints"], stage["placement"]["generations"])
+        members = stage["placement"]["generations"]
+        if "data_checkpoints" in sample:
+            data.sample(sample["data_checkpoints"], members)
+        # Capture the actual pre-stop boundary after the roster observation.
+        # A controller's earlier sample may advance but cannot replace this read.
+        mounted = restart_files.data_checkpoints(
+            cluster, key_index, members, sources=files
+        )
+        data.sample(mounted, members)
+        sample = dict(sample, data_checkpoints=mounted)
     processes = sample["processes"]
     keyrings = sample["keyrings"]
     if (
@@ -920,6 +929,7 @@ def check_rolling_recovery(
     pending_transitions=None,
     progress=False,
     record_steps=False,
+    mounted_checkpoints=None,
 ):
     """Verify serial restarts against every pinned consensus group in each cluster."""
     if pending_transitions is None:
@@ -1198,6 +1208,7 @@ def check_rolling_recovery(
             ):
                 raise ValueError("incomplete readiness or lost group quorum")
 
+        mounted_stage = stage
         if progress or record_steps:
             order = pin["order"]
             if any((cluster, v) in observed for v in order[completed_count:]):
@@ -1218,6 +1229,8 @@ def check_rolling_recovery(
                     positions=positions,
                     prior_groups=stage["groups"],
                 )
+                # The incoming roster serves only after a verified handoff.
+                mounted_stage = stages[completed_count][-1][0]
             steps[cluster] = rotation_step(
                 cluster,
                 pin,
@@ -1230,6 +1243,11 @@ def check_rolling_recovery(
                 key_index_sha256=key_index_sha256,
             )
             if cluster not in final:
+                if data and mounted_checkpoints is not None:
+                    members = mounted_stage["placement"]["generations"]
+                    data.sample(
+                        mounted_checkpoints(cluster, key_index, members), members
+                    )
                 continue
 
         result = final[cluster]
@@ -1258,7 +1276,10 @@ def check_rolling_recovery(
         if placement:
             check_placement_sample(result["placement_reports"], stage, positions)
         if data:
-            data.sample(result["data_checkpoints"], stage["placement"]["generations"])
+            members = stage["placement"]["generations"]
+            data.sample(result["data_checkpoints"], members)
+            if mounted_checkpoints is not None:
+                data.sample(mounted_checkpoints(cluster, key_index, members), members)
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:
