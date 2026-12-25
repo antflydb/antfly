@@ -108,8 +108,14 @@ def verify(rows, engine, profile, pairs=25):
     if profile == "public_voter_crash":
         cold = phase("public_voter_crash_cold_verification")
         acknowledged = measured["acknowledged_write_latency"]["count"]
+        visible = measured["unacknowledged_visible"]
+        missing = measured["unacknowledged_missing"]
         if not (
-            measured["writes_per_client"] == pairs
+            measured["write_admission_limit_override"] == 32
+            and measured["writes_per_client"] == pairs
+            and 0 <= visible <= cold["unacknowledged_present"]
+            and 0 <= cold["unacknowledged_absent"] <= missing
+            and acknowledged + visible + missing == expected_operations
             and measured["strong_read_latency"]["count"] == expected_operations
             and measured["write_attempts_in_flight_at_crash"] > 0
             and measured["pre_crash_acknowledged"] > 0
@@ -222,15 +228,34 @@ def retained_storage(root):
 
 def trial_metrics(profile, measured, storage):
     """Keep mixed operations and acknowledged writes in distinct units."""
-    resources = measured["voter_resources"]["cluster"]
+    samples = measured["voter_resources"]
+    resources = samples["cluster"]
     metrics = {
         "sampled_cpu_s": resources["sampled_cpu_s"],
         "sampled_peak_rss_bytes": resources["sampled_peak_rss_bytes"],
         "retained_logical_bytes": sum(role["total_bytes"] for role in storage.values()),
     }
+    # Host busy includes clients, voters and other activity on a shared
+    # machine. Keep it distinct from the per-process CPU time deltas.
+    if "host_busy_percent" in samples:
+        metrics["host_busy_percent"] = samples["host_busy_percent"]
+    for role in ("metadata", "data"):
+        if role in samples:
+            for field in (
+                "sampled_cpu_s",
+                "sampled_peak_rss_bytes",
+                "sampled_peak_threads",
+            ):
+                if field in samples[role]:
+                    metrics[f"{role}_{field}"] = samples[role][field]
     # Thread and RSS peaks need not coincide. Use simultaneous cluster
     # samples rather than summing independent data and metadata maxima.
-    for key in ("sampled_peak_threads", "threads_at_peak_rss"):
+    for key in (
+        "sampled_peak_threads",
+        "threads_at_peak_rss",
+        "sampled_disk_read_bytes",
+        "sampled_disk_write_bytes",
+    ):
         if key in resources:
             metrics[key] = resources[key]
     if all("allocated_total_bytes" in role for role in storage.values()):
@@ -243,6 +268,8 @@ def trial_metrics(profile, measured, storage):
             acknowledged_write_p99_ms=measured["acknowledged_write_latency"]["p99_ms"],
             strong_read_p99_ms=measured["strong_read_latency"]["p99_ms"],
             ms_to_first_new_write_ack=measured["ms_to_first_new_write_ack"],
+            unacknowledged_visible=measured["unacknowledged_visible"],
+            unacknowledged_missing=measured["unacknowledged_missing"],
         )
     else:
         metrics.update(

@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from hosted_catalog_recovery import (
     CatalogFaultCut,
     ContendedCounter,
+    CrashRead,
     UnconfirmedIncrement,
     catalog_sequence_identities,
     check_counter_history,
@@ -27,6 +28,7 @@ from hosted_catalog_recovery import (
     measure_public_voter_crash,
     placement_intents_complete,
     read_cold_receipt,
+    read_mixed_document,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
@@ -135,12 +137,16 @@ class ComparisonTests(unittest.TestCase):
             "data": {"total_bytes": 40, "allocated_total_bytes": 32},
         }
         resources = {
+            "host_busy_percent": 71,
+            "data": {"sampled_cpu_s": 1.5, "sampled_peak_rss_bytes": 48},
+            "metadata": {"sampled_cpu_s": 0.5, "sampled_peak_rss_bytes": 20},
             "cluster": {
+                "sampled_disk_write_bytes": 1024,
                 "sampled_cpu_s": 2,
                 "sampled_peak_rss_bytes": 50,
                 "sampled_peak_threads": 20,
                 "threads_at_peak_rss": 15,
-            }
+            },
         }
         row = {
             "voter_resources": resources,
@@ -155,6 +161,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(first["retained_allocated_bytes"], 48)
         self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
         self.assertEqual(first["data_operations_per_s"], 123)
+        self.assertEqual(first["sampled_disk_write_bytes"], 1024)
+        del resources["cluster"]["sampled_disk_write_bytes"]
         del storage["data"]["allocated_total_bytes"]
         resources["cluster"]["sampled_peak_threads"] = 24
         resources["cluster"]["threads_at_peak_rss"] = 17
@@ -162,6 +170,11 @@ class ComparisonTests(unittest.TestCase):
         second = trial_metrics("metadata_crash", row, storage)
         summary = trial_medians([first, second])
         self.assertNotIn("retained_allocated_bytes", summary)
+        self.assertNotIn("sampled_disk_write_bytes", summary)
+        self.assertEqual(summary["host_busy_percent"], 71)
+        self.assertEqual(summary["metadata_sampled_cpu_s"], 0.5)
+        self.assertEqual(summary["data_sampled_peak_rss_bytes"], 48)
+        self.assertEqual(summary["sampled_peak_rss_bytes"], 50)
         self.assertEqual(summary["retained_logical_bytes"], 60)
         self.assertEqual(summary["update_p99_ms"], 20)
         self.assertEqual(summary["sampled_peak_threads"], 22)
@@ -171,6 +184,8 @@ class ComparisonTests(unittest.TestCase):
             {
                 "voter_resources": resources,
                 "acknowledged_writes_per_s": 45,
+                "unacknowledged_visible": 3,
+                "unacknowledged_missing": 2,
                 "acknowledged_write_latency": {"p99_ms": 17},
                 "strong_read_latency": {"p99_ms": 8},
                 "ms_to_first_new_write_ack": 150,
@@ -341,7 +356,10 @@ class ComparisonTests(unittest.TestCase):
 
         with (
             patch("hosted_catalog_recovery.json_response", side_effect=send),
-            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[(200, json.dumps({"count": i})) for i in range(1, 5)],
+            ) as read,
         ):
             receipts, timing = measure_public_voter_crash(
                 "writer", ["survivor"], process, 1, 4, indexed=False
@@ -351,7 +369,35 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
         self.assertEqual(timing["pre_crash_acknowledged"], 2)
         self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
-        self.assertEqual([ack for _, _, ack in receipts], [True, True, False, True])
+        self.assertEqual([r.acknowledged for r in receipts], [True, True, False, True])
+        self.assertIn(
+            "/voter-crash-0000-00003?consistency=read_index",
+            read.call_args_list[2].args[0],
+        )
+        self.assertEqual(timing["unacknowledged_visible"], 1)
+        self.assertEqual(timing["unacknowledged_missing"], 0)
+        receipts[2].check_recovery([True, True])
+        with self.assertRaises(AssertionError):
+            receipts[2].check_recovery([False, False])
+
+    def test_unconfirmed_crash_read_accepts_late_commit_but_checks_payload(self):
+        with patch("hosted_catalog_recovery.json_request", return_value=(404, b"")):
+            visible, _ = read_mixed_document("peer", "row", 1, True, allow_absent=True)
+            self.assertFalse(visible)
+            with self.assertRaises(AssertionError):
+                read_mixed_document("peer", "row", 1, True)
+        row = CrashRead("row", 1, False, visible)
+        row.check_recovery([False, False])
+        row.check_recovery([True, True])
+        with self.assertRaises(AssertionError):
+            row.check_recovery([False, True])
+        for invalid in ({"count": 2}, {"count": 1, "label": "wrong"}):
+            with patch(
+                "hosted_catalog_recovery.json_request",
+                return_value=(200, json.dumps(invalid)),
+            ):
+                with self.assertRaises(AssertionError):
+                    read_mixed_document("peer", "row", 1, True, allow_absent=True)
 
     def test_partial_placement_waits_only_for_missing_intents(self):
         ids = [100, 101, 102]
@@ -720,6 +766,9 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "writes_per_client": 25,
+            "write_admission_limit_override": 32,
+            "unacknowledged_visible": 1,
+            "unacknowledged_missing": 1,
             "voter_resources": {"samples": 2},
             "strong_read_latency": {"count": 400},
             "acknowledged_write_latency": {"count": 398},
@@ -737,6 +786,7 @@ class ComparisonTests(unittest.TestCase):
         verify([measured, cold], "raft", measured["phase"])
         for change in (
             {"acknowledged_recovered": 397, "unacknowledged_present": 2},
+            {"unacknowledged_present": 0, "unacknowledged_absent": 2},
             {"unacknowledged_absent": 0},
             {"cold_voters": 1},
             {"metadata_backend": "quepaxa"},

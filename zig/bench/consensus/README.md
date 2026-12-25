@@ -2096,10 +2096,14 @@ surviving voter. After half the writes are acknowledged, the fixture kills the
 initial Raft leader or QuePaxa writer and redirects new requests across both
 surviving gateways. It measures the time from the kill to the first acknowledgement
 for a write dispatched after the kill. The acknowledgement gap starts at the last
-acknowledgement before the kill. It leaves writes with ambiguous outcomes
-unreplayed. After a cold restart, strong reads through both surviving gateways
-must agree on which documents exist and return the expected contents for every
-acknowledged insert.
+acknowledgement before the kill. The client never replays an ambiguous
+write. For each such write the current harness reads the affected key and
+counts it as `unacknowledged_visible` or `unacknowledged_missing`. An
+initially missing key can commit later. After a cold restart, strong reads
+through both surviving gateways must agree on presence and payload. Every
+acknowledged insert and every insert visible to the earlier strong read
+must still be present. Earlier trials used a setup row for the live read
+after an ambiguous write and checked that write only after cold restart.
 
 Four interleaved pairs on December 12, 2026 used the same stripped arm64 macOS
 Debug executables on a shared workstation. Each trial issued 256 inserts and

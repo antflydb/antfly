@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Condition, Event, Lock, Thread
+from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster, server_command
@@ -353,12 +354,18 @@ class ContendedCounter:
         self.previous = current
 
 
-def assert_mixed_document(
+def assert_mixed_document(reader, key, count, indexed, **options):
+    _, retries = read_mixed_document(reader, key, count, indexed, **options)
+    return True, retries
+
+
+def read_mixed_document(
     reader,
     key,
     count,
     indexed,
     *,
+    allow_absent=False,
     cold=False,
     admission=None,
     label=None,
@@ -387,21 +394,21 @@ def assert_mixed_document(
             time.sleep(0.01)
             continue
         if status != 503:
-            if count is None:
+            if count is None or (allow_absent and status == 404):
                 assert status == 404, (key, status, body)
-                return retries
+                return False, retries
             assert status == 200, (status, body)
             document = json.loads(body)
             if counter is not None:
                 counter.check(document, count, indexed)
-                return retries
+                return True, retries
             assert document["count"] == count, (key, document)
             if indexed:
                 assert document["label"] == (label or mixed_index_label(count)), (
                     key,
                     document,
                 )
-            return retries
+            return True, retries
         if body == REQUEST_DISPATCH_UNAVAILABLE:
             retries["dispatch"] += 1
         elif cold:
@@ -1048,6 +1055,20 @@ def summarize_latency_ns(samples):
     }
 
 
+class CrashRead(NamedTuple):
+    key: str
+    count: int
+    acknowledged: bool
+    visible: bool
+
+    def check_recovery(self, present):
+        # A lost reply can precede a later commit. Once a quorum read saw
+        # this unique key, no subsequent read can legitimately lose it.
+        assert len(set(present)) == 1 and (
+            not (self.acknowledged or self.visible) or all(present)
+        ), (self, present)
+
+
 def measure_public_voter_crash(
     writer, survivor_urls, writer_process, clients, iterations, *, indexed, voters=None
 ):
@@ -1142,16 +1163,12 @@ def measure_public_voter_crash(
             key = f"voter-crash-{index:04d}-{count:05d}"
             acknowledged, attempts = write(key, count, alternate)
             write_retries += attempts
-            receipts.append((key, count, acknowledged))
             started = time.monotonic_ns()
-            read_retries.update(
-                assert_mixed_document(
-                    reader,
-                    key if acknowledged else "first",
-                    count if acknowledged else 1,
-                    indexed if acknowledged else False,
-                )
+            visible, retries = read_mixed_document(
+                reader, key, count, indexed, allow_absent=not acknowledged
             )
+            read_retries.update(retries)
+            receipts.append(CrashRead(key, count, acknowledged, visible))
             reads.append(time.monotonic_ns() - started)
         return receipts, reads, write_retries, read_retries
 
@@ -1190,6 +1207,10 @@ def measure_public_voter_crash(
         "clients": clients,
         "writes_per_client": iterations,
         "default_full_text": indexed,
+        "unacknowledged_visible": sum(
+            not row.acknowledged and row.visible for row in receipts
+        ),
+        "unacknowledged_missing": sum(not row.visible for row in receipts),
         "write_attempts_in_flight_at_crash": inflight_at_crash,
         "pre_crash_acknowledged": len(pre_crash),
         "post_crash_dispatched_and_acknowledged": len(post_crash),
@@ -6223,6 +6244,7 @@ def assert_initial_placement(
                     "data_backend": "quepaxa" if quepaxa_data else "raft",
                     "metadata_backend": metadata_backend,
                     "stopped_node": writer_id,
+                    "write_admission_limit_override": write_admission_limit,
                     "shard": group,
                     **timings,
                     "default_full_text": mixed_profile == "default_full_text",
@@ -6239,7 +6261,7 @@ def assert_initial_placement(
         )
 
         def verify(receipt):
-            key, count, acknowledged = receipt
+            key, count = receipt.key, receipt.count
             port_retries = 0
             present = []
             for voter in survivor_ids:
@@ -6261,12 +6283,8 @@ def assert_initial_placement(
                             row,
                         )
                 present.append(status == 200)
-            assert len(set(present)) == 1 and (not acknowledged or all(present)), (
-                key,
-                acknowledged,
-                present,
-            )
-            return acknowledged, present[0], port_retries
+            receipt.check_recovery(present)
+            return receipt.acknowledged, present[0], port_retries
 
         with ThreadPoolExecutor(max_workers=min(8, mixed_rows[0])) as pool:
             recovered = list(pool.map(verify, receipts))
