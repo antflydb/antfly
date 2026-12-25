@@ -53,15 +53,18 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             drained: std.Io.Condition = .init,
             queue: std.DoublyLinkedList = .{},
             active: std.DoublyLinkedList = .{},
+            remote_limit: usize = 1,
             per_remote: usize = 1,
 
             pub fn start(self: *Scheduler, worker_count: usize) !void {
                 std.debug.assert(worker_count != 0);
-                // Leave capacity for a healthy source even when the same
-                // failed minority appears in every mounted shard. A single
-                // worker can only rely on the per-request timeout.
+                // Different shards can each lose a different minority.
+                // Keep one worker available for local apply even when every
+                // remote slot is waiting on a different node. Small pools
+                // need both slots to make progress against one slow peer.
+                self.remote_limit = if (worker_count > 2) worker_count - 1 else worker_count;
                 const faults = @max(1, (voter_count - 1) / 2);
-                self.per_remote = @max(1, (worker_count - 1) / faults);
+                self.per_remote = @max(1, (self.remote_limit - 1) / faults);
                 errdefer self.stop();
                 for (0..worker_count) |_| try self.workers.concurrent(self.io, run, .{self});
             }
@@ -102,11 +105,15 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             // The active list is bounded by the worker count. No allocation
             // or per-node state survives completion or unmount.
             fn saturated(self: *Scheduler, remote: u64) bool {
+                var total: usize = 0;
                 var count: usize = 0;
                 var next = self.active.first;
                 while (next) |node| : (next = node.next) {
                     const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
-                    if (poll.remote == remote) {
+                    const node_id = poll.remote orelse continue;
+                    total += 1;
+                    if (total >= self.remote_limit) return true;
+                    if (node_id == remote) {
                         count += 1;
                         if (count >= self.per_remote) return true;
                     }
@@ -298,17 +305,20 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
 }
 
 test "QuePaxa scheduled followers share bounded executor capacity across shards even with a stalled voter" {
-    try exerciseStalledVoters(3);
-    try exerciseStalledVoters(5);
+    inline for (.{ 3, 5 }) |n| {
+        try exerciseStalledVoters(n, false);
+        try exerciseStalledVoters(n, true);
+    }
 }
 
-fn exerciseStalledVoters(comptime n: usize) !void {
+fn exerciseStalledVoters(comptime n: usize, comptime mixed: bool) !void {
     const faults = (n - 1) / 2;
     const Probe = struct {
         stalled: [faults]std.Io.Event = @splat(.unset),
         resumed: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
         healthy: std.Io.Event = .unset,
+        local: std.Io.Event = .unset,
     };
     const Peer = struct {
         pub const Config = struct { endpoints: [n][]const u8 };
@@ -320,10 +330,11 @@ fn exerciseStalledVoters(comptime n: usize) !void {
 
         fn followUntil(self: *@This(), voter: usize, probe: *Probe, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
             switch (self.log.config.members[voter]) {
-                2, 4 => |node| {
-                    probe.stalled[node / 2 - 1].set(self.io);
+                1 => if (self.log.config.group == 5) probe.local.set(self.io),
+                2, 4, 6, 8, 10 => |node| {
+                    if (self.log.config.group == 1) probe.stalled[node / 2 - 1].set(self.io);
                     try probe.release.wait(self.io);
-                    if (self.log.config.group == 5 and node == 2) probe.resumed.set(self.io);
+                    if (self.log.config.group == 5 and node == (if (mixed) 10 else 2)) probe.resumed.set(self.io);
                 },
                 3 => if (self.log.config.group == 5) probe.healthy.set(self.io),
                 else => {},
@@ -347,12 +358,20 @@ fn exerciseStalledVoters(comptime n: usize) !void {
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
     for (&followers, &peers, 1..) |*follower, *peer, group| {
         peer.log.config.group = group;
+        // Each shard retains a healthy majority. Across the host there are
+        // enough different stalled nodes to occupy the entire worker pool.
+        if (mixed) peer.log.config.members = if (n == 3)
+            .{ 2 * group, 1, 3 }
+        else
+            .{ 2 * group, 1, 3, 5, 7 };
         follower.* = .{ .peer = peer, .sink = &probe, .idle_ms = 25, .entry_budget = 1 };
         try follower.startScheduled(&scheduler);
         initialized += 1;
-        if (group == 1) for (&probe.stalled) |*event| try event.waitTimeout(io, timeout);
+        if (group == 1) for (probe.stalled[0..if (mixed) 1 else faults]) |*event| try event.waitTimeout(io, timeout);
     }
-    try probe.healthy.waitTimeout(io, timeout);
+    try probe.local.waitTimeout(io, timeout);
+    if (!mixed) try probe.healthy.waitTimeout(io, timeout);
     probe.release.set(io);
+    try probe.healthy.waitTimeout(io, timeout);
     try probe.resumed.waitTimeout(io, timeout);
 }
