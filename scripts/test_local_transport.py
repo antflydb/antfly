@@ -144,6 +144,7 @@ def results(path, names, *, volume=False):
                         source_detached=1,
                         archive_remounts=2,
                         rewrapped_primary_stores=21,
+                        verified_successor_envelopes=21,
                     )
                 cold["migrated_base_rows"] = 9 if route[0] != route[1] else 0
                 for stage, backend in zip(("source", "target"), route, strict=True):
@@ -661,6 +662,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                         source_detached=1,
                         archive_remounts=2,
                         rewrapped_primary_stores=21,
+                        verified_successor_envelopes=21,
                     )
                     if mounted
                     else {"remounts": 0}
@@ -1277,7 +1279,13 @@ def test_protected_tenant_requires_authenticated_stores(tmp_path, route, fault):
 @pytest.mark.parametrize("route", local.TENANT_STORAGE_ROUTES)
 @pytest.mark.parametrize(
     "field",
-    ["remounts", "archive_remounts", "source_detached", "rewrapped_primary_stores"],
+    [
+        "remounts",
+        "archive_remounts",
+        "source_detached",
+        "rewrapped_primary_stores",
+        "verified_successor_envelopes",
+    ],
 )
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong"])
 def test_mounted_tenant_requires_detach_evidence(tmp_path, route, field, fault):

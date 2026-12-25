@@ -815,6 +815,27 @@ def table_sibling_snapshot(table):
     return commitment, generations
 
 
+def verify_reopened_envelopes(root, authenticated, rotated):
+    """Reconcile stopped live stores with the exact successor receipts.
+
+    Both maps pin physical envelope paths to (store ID, SHA-256). The
+    caller authenticates each live receipt with its expected owner and
+    ring and supplies the approved subset from the rewrap completions.
+    """
+    if not rotated.items() <= authenticated.items():
+        raise ValueError("reopened store differs from rotation completion")
+    physical, required, generations, _ = directory_envelope_members(root)
+    if not required <= physical or physical != authenticated.keys():
+        raise ValueError("incomplete reopened envelope inventory")
+    cache = {}
+    for path, (_, digest) in authenticated.items():
+        if pin_inventory_file(path, generations[path], cache)[1] != digest:
+            raise ValueError("reopened envelope differs from authenticated receipt")
+    if directory_envelope_members(root)[2] != generations:
+        raise ValueError("reopened envelope inventory changed during verification")
+    return len(rotated)
+
+
 def directory_envelope_members(
     root, *, track_payloads=False, table_group=False, siblings_only=False
 ):

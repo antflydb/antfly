@@ -762,6 +762,7 @@ def recovery_timings(case, name):
                 source_detached=1,
                 archive_remounts=2,
                 rewrapped_primary_stores=21,
+                verified_successor_envelopes=21,
             )
     measurements = {}
     for prop in case.findall("./properties/property"):

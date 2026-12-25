@@ -4640,8 +4640,17 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
     # The Go runner also exits successfully for a missing or skipped test.
     metrics = _tenant_probe_metrics(result.stdout)
     if result.returncode:
-        # Avoid including raw server or Go runtime output in exception reports.
-        raise subprocess.CalledProcessError(result.returncode, result.args)
+        # Pinpoint the failed SDK assertion without including server output,
+        # credentials, document data or Go runtime diagnostics in reports.
+        failure = subprocess.CalledProcessError(result.returncode, result.args)
+        location = re.search(
+            r"(?m)^[ \t]*tenant_backup_test\.go:([1-9][0-9]{0,5}): ", result.stdout
+        )
+        if location:
+            failure.add_note(
+                f"SDK assertion in tenant_backup_test.go line {location[1]}"
+            )
+        raise failure
     if not any(
         line.startswith(f"--- PASS: {name} (") for line in result.stdout.splitlines()
     ):
@@ -4671,6 +4680,20 @@ def test_tenant_sdk_probe_requires_named_pass(monkeypatch, capsys):
     metric = "tenant_large_restore_test.go:50: phase=large-verify peak_rss_bytes=2345"
     run(f"{metric}\ntenant_large_restore_test.go:51: private\n--- PASS: {name} (0.02s)")
     assert capsys.readouterr().out.strip() == metric
+
+    def failed(command, **options):
+        return subprocess.CompletedProcess(
+            command, 1, stdout="    tenant_backup_test.go:564: private data"
+        )
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    with pytest.raises(subprocess.CalledProcessError) as failed_probe:
+        _run_tenant_probe(name, input="secret", timeout=1)
+    assert failed_probe.value.__notes__ == [
+        "SDK assertion in tenant_backup_test.go line 564"
+    ]
+    assert failed_probe.value.output is None
+    assert capsys.readouterr().out == ""
 
     def expire(command, **options):
         raise subprocess.TimeoutExpired(
@@ -5170,7 +5193,7 @@ def _tenant_replica_envelopes(
     *,
     expected_groups,
     primary_id="PRIMARY",
-    verified_paths=None,
+    verified_envelopes=None,
 ):
     """Authenticate stopped stores before backup, then audit the restored image."""
     from test_backup_restore import (
@@ -5187,16 +5210,13 @@ def _tenant_replica_envelopes(
     from recovery_files import assert_voter_no_cleartext
 
     def register(name, members):
-        rows = {
-            str(path / "directory.key"): dict(
-                owner=owner,
-                use="live",
-                sha256=receipt["sha256"],
-            )
-            for path, owner, receipt in members
-        }
-        if verified_paths is not None:
-            verified_paths.update(Path(name) for name in rows)
+        rows = {}
+        for path, owner, receipt in members:
+            key = path / "directory.key"
+            rows[str(key)] = dict(owner=owner, use="live", sha256=receipt["sha256"])
+            if verified_envelopes is not None:
+                pin = (receipt["store_id"], receipt["sha256"])
+                assert verified_envelopes.setdefault(key, pin) == pin
         path = work / f"approved-{name}.json"
         with path.open("x") as output:
             json.dump(dict(version=1, envelopes=rows), output)
@@ -6044,7 +6064,7 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
-def _tenant_catalog_stores(cluster, markers, verified_paths):
+def _tenant_catalog_stores(cluster, markers, verified_envelopes):
     from recovery_files import assert_no_cleartext
     from test_backup_restore import _verify_directory_key
 
@@ -6071,7 +6091,10 @@ def _tenant_catalog_stores(cluster, markers, verified_paths):
                 cluster.cli_binary, root / target.path, target.owner, ring, role
             )
             stores.add(receipt["store_id"])
-            verified_paths.add(root / target.path / "directory.key")
+            verified_envelopes[root / target.path / "directory.key"] = (
+                receipt["store_id"],
+                receipt["sha256"],
+            )
     assert len(stores) == 6
     return stores
 
@@ -6152,14 +6175,16 @@ def _rotate_mounted_tenant_primary(cluster, groups):
     previous = Path(cluster.process_env[setting])
     assert previous == cluster.root.parent / "PRIMARY.json"
     successor = keyring(previous.with_name("primary-recovery.json"), "PRIMARY-next")
-    identities = set()
+    identities = {}
     for node in cluster.data_node_ids:
         root = cluster._data_volume(node) / f"data-{node}-replicas"
         completed, _ = _rewrap_stopped_groups(
             cluster, root, sorted(groups), previous, successor
         )
-        identities.update(row["store_id"] for row in completed.values())
-    assert len(identities) == 21
+        assert len(completed) == 7
+        for name, row in completed.items():
+            identities[root / name / "directory.key"] = (row["store_id"], row["sha256"])
+    assert len(identities) == len({store for store, _ in identities.values()}) == 21
     # Withhold this fixture-only predecessor from every restarted voter.
     previous.unlink()
     cluster.process_env[setting] = str(successor)
@@ -6181,7 +6206,7 @@ def _protected_tenant_stream(
         _native_key("t0", "a8").encode(),
     ]
     stores = {}
-    rotated = set()
+    rotated = {}
     source, _, target = route.removesuffix("-protected").partition("-to-")
     stages = iter((("source", source), ("target", target or source)))
 
@@ -6211,23 +6236,37 @@ def _protected_tenant_stream(
                 assert all(p.returncode in (0, -15) for p in group)
             # Authenticate the two shared stores and all four stores
             # for each of grants, source documents and restored documents.
-            verified_paths = set()
+            verified_envelopes = {}
             verify = _tenant_replica_envelopes(
                 cluster,
                 groups,
                 markers,
                 work,
                 expected_groups=3,
-                verified_paths=verified_paths,
+                verified_envelopes=verified_envelopes,
                 primary_id="PRIMARY-next" if rotated else "PRIMARY",
             )
             data = verify()
             if volumes and stage == "target":
-                assert len(rotated) == 21 and rotated <= data
-            catalog = _tenant_catalog_stores(cluster, markers, verified_paths)
+                # A store ID survives rewrap. Also bind the exact successor
+                # envelope to its approved voter and directory after remount.
+                assert len(rotated) == 21
+            catalog = _tenant_catalog_stores(cluster, markers, verified_envelopes)
             assert data.isdisjoint(catalog)
-            assert len(verified_paths) == len(data) + len(catalog)
-            assert verified_paths == set(cluster.root.rglob("directory.key"))
+            assert len(verified_envelopes) == len(data) + len(catalog)
+            with monkeypatch.context() as env:
+                env.syspath_prepend(
+                    str(Path(__file__).resolve().parents[3] / "scripts")
+                )
+                from recovery.retained_inventory import verify_reopened_envelopes
+
+            reopened = verify_reopened_envelopes(
+                cluster.root, verified_envelopes, rotated
+            )
+            if volumes and stage == "target":
+                request.node.user_properties.append(
+                    ("tenant_cold_verified_successor_envelopes", reopened)
+                )
             stores[stage] = data | catalog
             request.node.user_properties.extend(
                 [

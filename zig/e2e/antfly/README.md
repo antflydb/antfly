@@ -380,7 +380,12 @@ has restarted and served the ordered read with the archive detached.
 The destination remounts after all six processes stop. The test resumes
 an interrupted primary-key rewrap on each stopped data voter, checks
 that the previous key cannot open any of the 21 affected envelopes,
-and restarts with only the successor primary key. WAL, projection and
+and restarts with only the successor primary key. After shutdown, the
+audit matches each successor's path, store ID and envelope digest to
+its completion receipt. It also checks every physical envelope against
+the authenticated inventory and rejects missing enrollment dependencies,
+unexpected files named `directory.key` and symlinked directories.
+WAL, projection and
 catalog key rotation have separate drills. The mounted runner counts
 two archive remounts and one destination remount per route. It excludes
 the source reattachment during cleanup.

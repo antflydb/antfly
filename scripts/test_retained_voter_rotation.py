@@ -353,3 +353,36 @@ def test_invalid_group_cannot_derive_live_or_retained_stores(backend, group):
 def test_repeated_group_cannot_collapse_rotation_roster(backend):
     with pytest.raises(ValueError, match="duplicate active voter group"):
         voter_rotation.store_owners(backend, "ab" * 16, [17, 17])
+
+
+def test_reopened_envelopes_bind_rotation_and_physical_inventory(tmp_path):
+    from recovery.retained_inventory import verify_reopened_envelopes
+
+    root = tmp_path.resolve()
+    table = root / "table-db"
+    journal = table / "change_journal"
+    journal.mkdir(parents=True)
+    (root / "table-directory-key.enrolled").touch()
+    pins = {}
+    for store in (table, journal):
+        key = store / "directory.key"
+        key.write_bytes(store.name.encode())
+        pins[key] = (store.name, hashlib.sha256(key.read_bytes()).hexdigest())
+    primary, change = pins
+    rotated = {primary: pins[primary]}
+    verify_reopened_envelopes(root, pins, rotated)
+    for wrong in ({change: pins[primary]}, {primary: ("other", pins[primary][1])}):
+        with pytest.raises(ValueError, match="rotation completion"):
+            verify_reopened_envelopes(root, pins, wrong)
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_reopened_envelopes(root, rotated, rotated)
+    change.unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_reopened_envelopes(root, rotated, rotated)
+    change.symlink_to(primary)
+    with pytest.raises(ValueError, match="physical"):
+        verify_reopened_envelopes(root, pins, rotated)
+    change.unlink()
+    change.write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="authenticated receipt"):
+        verify_reopened_envelopes(root, pins, rotated)
