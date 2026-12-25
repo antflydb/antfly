@@ -26,6 +26,8 @@ import json
 import secrets
 import sys
 
+from execution_log import LINE_LIMIT, decode
+
 ROLES = ("data", "metadata", "serverless", "standalone")
 # OTLP intValue is signed. Use one string representation for each
 # unsigned identifier so low and high shard IDs have the same schema.
@@ -73,6 +75,7 @@ OPS = frozenset(
         "consensus_apply",
         "consensus_projection",
         "transaction_resolution",
+        "transaction_commit",
         "index_replay",
         "generation_retirement",
         "temporal_scan",
@@ -219,6 +222,20 @@ def spans(record, prefix, offset=None):
             attr("rows_scanned", event.get("rows" if flight else "rows_scanned"))
         attr("backend_lock_wait_ns", event.get("backend_lock_wait_ns"))
         attr("inclusive_wall_ns", event.get("inclusive_wall_ns"))
+        commit = event.get("commit")
+        if op == "transaction_commit" and isinstance(commit, dict):
+            for key in (
+                "participants",
+                "route_ns",
+                "begin_coordinator_ns",
+                "begin_followers_ns",
+                "prepare_ns",
+                "revalidate_ns",
+                "decision_ns",
+                "delivery_ns",
+                "tail_ns",
+            ):
+                attr("commit." + key, commit.get(key))
         recovery = event.get("recovery")
         if isinstance(recovery, dict):
             for key in (
@@ -281,18 +298,12 @@ def export(stream, output, offset=None, *, role=None):
         )
     prefix = secrets.token_hex(8)
     count = 0
-    while line := stream.readline(16384):
-        if not line.endswith(b"\n") and len(line) == 16384:
+    while line := stream.readline(LINE_LIMIT):
+        if not line.endswith(b"\n") and len(line) == LINE_LIMIT:
             while line and not line.endswith(b"\n"):
-                line = stream.readline(16384)
+                line = stream.readline(LINE_LIMIT)
             continue
-        line = line.removeprefix(b"warning(execution): ")
-        if not line.startswith(b'{"event":'):
-            continue
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
+        record = decode(line)
         batch = list(spans(record, prefix, offset))
         if batch:
             count += len(batch)

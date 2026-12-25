@@ -165,6 +165,8 @@ pub const RequestContext = struct {
     pub fn markSQLSubmission(self: RequestContext) void {
         if (self.sql_completion_submission) |observed| observed.* = true;
     }
+    /// Local correlation only. No request pointers or client-supplied IDs.
+    write_trace_id: u128 = 0,
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,

@@ -248,7 +248,23 @@ pub const Inline = struct {
     }
 };
 
+/// Durations are exclusive laps on one coordinator. A missing lap means
+/// its boundary was never reached. The tail includes early returns and
+/// cleanup, even after a decision has been made durable.
+pub const Commit = struct {
+    participants: usize = 0,
+    route_ns: ?u64 = null,
+    begin_coordinator_ns: ?u64 = null,
+    begin_followers_ns: ?u64 = null,
+    prepare_ns: ?u64 = null,
+    revalidate_ns: ?u64 = null,
+    decision_ns: ?u64 = null,
+    delivery_ns: ?u64 = null,
+    tail_ns: u64 = 0,
+};
+
 pub const Span = struct {
+    commit: ?*const Commit = null,
     op: metrics.Operation,
     start_ns: u64,
     thread: std.Thread.Id,
@@ -313,6 +329,7 @@ pub const Span = struct {
                 .query => .query,
                 .ranked_execution => .ranked_execution,
                 .write => .write,
+                .transaction_commit => .transaction_commit,
                 .recovery => .transaction_resolution,
                 .replay => .index_replay,
                 .flush => .flush,
@@ -350,8 +367,9 @@ pub const Span = struct {
             .execution = execution,
             .admission = admission,
             .recovery = self.recovery,
+            .commit = self.commit,
         });
-        std.log.scoped(.execution).warn("{s}", .{line});
+        flight.logEvent("{s}", .{line});
     }
 };
 
@@ -468,7 +486,7 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
 pub fn observeResponse(comptime UnavailableReason: type, surface: enum { direct, linked, hosted, host_auth }, status: u16, body: []const u8) void {
     if (status != 503 and status != 504) return;
     metrics.httpFailure(status);
-    std.log.scoped(.execution).warn("{{\"event\":\"availability_failure\",\"surface\":\"{s}\",\"status\":{d},\"cause\":\"{s}\"}}", .{ @tagName(surface), status, availabilityCause(UnavailableReason, status, body) });
+    flight.logEvent("{{\"event\":\"availability_failure\",\"surface\":\"{s}\",\"status\":{d},\"cause\":\"{s}\"}}", .{ @tagName(surface), status, availabilityCause(UnavailableReason, status, body) });
 }
 
 test "execution separates queue diagnostics from redacted availability causes" {

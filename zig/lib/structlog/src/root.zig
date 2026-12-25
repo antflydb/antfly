@@ -55,7 +55,9 @@ pub fn logFn(
     const scope_name = @tagName(scope);
 
     // Use stderr via std.debug
-    var buffer: [64]u8 = undefined;
+    // Include JSON escaping of the bounded execution payload. Separately
+    // linked modules can write to the same stderr through different locks.
+    var buffer: [if (scope == .execution) 8192 + 128 else 64]u8 = undefined;
     const locked = std.debug.lockStderr(&buffer);
     defer std.debug.unlockStderr();
 

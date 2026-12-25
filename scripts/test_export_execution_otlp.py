@@ -222,17 +222,17 @@ def test_export_worker_stats_and_reject_untrusted_fields():
 
 @pytest.mark.parametrize("op", ["consensus_apply", "consensus_projection"])
 def test_worker_queue_and_unsigned_position(op):
-    data = dict(
-        event="slow_operation",
-        operation=op,
-        start_ns=100,
-        wall_ns=5,
-        queued_ns=20,
-        apply_index=2**64 - 1,
-        clock_offset_ns=1000,
-        thread_cpu_ns=0,
-        query="secret",
-    )
+    data = {
+        "event": "slow_operation",
+        "operation": op,
+        "start_ns": 100,
+        "wall_ns": 5,
+        "queued_ns": 20,
+        "apply_index": 2**64 - 1,
+        "clock_offset_ns": 1000,
+        "thread_cpu_ns": 0,
+        "query": "secret",
+    }
     out = io.StringIO()
     assert export(io.BytesIO(json.dumps(data).encode()), out) == 1
     assert "secret" not in out.getvalue()
@@ -243,3 +243,52 @@ def test_worker_queue_and_unsigned_position(op):
     assert attrs["antfly.apply_index"] == {"stringValue": str(2**64 - 1)}
     assert attrs["antfly.queued_ns"] == {"intValue": "20"}
     assert attrs["antfly.thread_cpu_ns"] == {"intValue": "0"}
+
+
+def test_commit_profile_omits_unreached_laps_and_untrusted_fields():
+    event = {
+        "event": "operation_error",
+        "operation": "transaction_commit",
+        "clock_offset_ns": 500,
+        "wall_ns": 40,
+        "start_ns": 1,
+        "commit": {
+            "participants": 16,
+            "route_ns": 30,
+            "tail_ns": 10,
+            "prepare_ns": None,
+            "delivery_ns": -1,
+            "secret": 8,
+        },
+    }
+    out = io.StringIO()
+    assert export(io.BytesIO(json.dumps(event).encode()), out) == 1
+    for key in ("participants", "route_ns", "tail_ns"):
+        assert "antfly.commit." + key in out.getvalue()
+    for key in ("prepare_ns", "delivery_ns", "secret"):
+        assert key not in out.getvalue()
+
+
+def test_scoped_structlog_text_and_json_execution_records():
+    event = '{"event":"slow_operation","operation":"transaction_commit","start_ns":2,"wall_ns":55,"clock_offset_ns":30}'
+    prefix = b"2026-12-25T00:00:00Z warn  [execution] "
+    outer = {
+        "ts": "2026-12-25T00:00:00Z",
+        "scope": "execution",
+        "level": "warn",
+        "msg": event,
+    }
+    stream = io.BytesIO(
+        b"\n".join(
+            [
+                prefix + event.encode(),
+                json.dumps(outer).encode(),
+                json.dumps(dict(outer, scope="private")).encode(),
+                json.dumps(dict(outer, msg=123)).encode(),
+                prefix + event.encode() + event.encode(),
+            ]
+        )
+    )
+    output = io.StringIO()
+    assert export(stream, output) == 2
+    assert "private" not in output.getvalue()

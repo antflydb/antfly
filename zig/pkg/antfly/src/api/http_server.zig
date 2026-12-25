@@ -18090,7 +18090,11 @@ pub const ApiHttpServer = struct {
     ) public_table_http.TableApi.ExecuteBatchError!void {
         var telemetry = query_contract.operation_trace.Span.begin(.write);
         defer telemetry.finish(null);
-        return executePublicTableBatchInner(ptr, alloc, table_name, req, request) catch |failure| {
+        const server: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        telemetry.statement_id = query_contract.operation_trace.newStatementId(server.sharedApiIo(), telemetry.start_ns);
+        var traced = request;
+        traced.write_trace_id = telemetry.statement_id;
+        return executePublicTableBatchInner(ptr, alloc, table_name, req, traced) catch |failure| {
             telemetry.failure = failure;
             return failure;
         };

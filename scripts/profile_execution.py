@@ -25,6 +25,8 @@ import time
 from collections import Counter, deque
 from pathlib import Path
 
+from execution_log import LINE_LIMIT, decode
+
 LIMIT = 1024
 
 
@@ -139,11 +141,11 @@ class IncidentTrigger:
         # Limit bytes examined per observation even if writers outpace us.
         for _ in range(32):
             offset = self.stream.tell()
-            line = self.stream.readline(8192)
+            line = self.stream.readline(LINE_LIMIT)
             if not line:
                 return False
             if not line.endswith(b"\n"):
-                if len(line) == 8192:
+                if len(line) == LINE_LIMIT:
                     self.skipping = True
                     continue
                 self.stream.seek(offset)
@@ -151,12 +153,8 @@ class IncidentTrigger:
             if self.skipping:
                 self.skipping = False
                 continue
-            pos = line.find(b'{"event":"slow_operation"')
-            if pos < 0:
-                continue
-            try:
-                record = json.loads(line[pos:])
-            except (ValueError, RecursionError):
+            record = decode(line)
+            if record is None or record.get("event") != "slow_operation":
                 continue
             duration = record.get("inclusive_wall_ns", record.get("wall_ns"))
             if type(duration) is int and self.threshold_ns <= duration < 2**64:

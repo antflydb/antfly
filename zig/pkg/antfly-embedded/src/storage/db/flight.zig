@@ -53,6 +53,7 @@ pub const Operation = enum {
     shard_execution,
     merge,
     consensus_projection,
+    transaction_commit,
 };
 
 pub const Outcome = enum { ok, cancelled, timeout, unavailable, failed };
@@ -222,7 +223,7 @@ pub const Recorder = struct {
 };
 
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v5", Recorder, .{}, false).get();
+    return @import("operation_state.zig").shared("antfly_operation_flight_v6", Recorder, .{}, false).get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {
@@ -283,6 +284,24 @@ pub fn clockOffset() ?u64 {
     return real - mono;
 }
 
+/// Independently linked Zig modules can have distinct stderr locks.
+/// Buffer the prefix, payload and newline together. With the default
+/// 64-byte buffer the newline could follow another module's entire log.
+pub fn logEvent(comptime format: []const u8, args: anytype) void {
+    if (comptime !std.log.logEnabled(.warn, .execution)) return;
+    if (comptime std.options.logFn != std.log.defaultLog) {
+        std.log.scoped(.execution).warn(format, args);
+        return;
+    }
+    const io = std.Options.debug_io;
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+    var buf: [4096 + 128]u8 = undefined;
+    const terminal = std.debug.lockStderr(&buf).terminal();
+    defer std.debug.unlockStderr();
+    std.log.defaultLogFileTerminal(.warn, .execution, format, args, terminal) catch {};
+}
+
 // Called by the metrics refresh task, never the storage worker. Keep
 // records out of the public metrics response. Chunk at event boundaries.
 pub fn logReadyIncident() void {
@@ -307,7 +326,7 @@ pub fn logReadyIncident() void {
             .dropped_total = copy.dropped,
             .events = copy.items()[first..@min(first + 8, copy.count)],
         }, .{}, &out) catch return;
-        std.log.scoped(.execution).warn("{s}", .{out.buffered()});
+        logEvent("{s}", .{out.buffered()});
     }
 }
 

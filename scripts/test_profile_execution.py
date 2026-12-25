@@ -99,7 +99,7 @@ def test_incident_sampler_freezes_first_stall_with_bounded_tail(tmp_path):
             self.n += 1
             with path.open("ab") as out:
                 if self.n == 1:
-                    out.write(b"x" * 9000 + slow)
+                    out.write(b"x" * 18000 + slow)
                 if self.n == 4:
                     out.write(slow[:-2])
                 if self.n == 5:

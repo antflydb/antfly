@@ -1118,6 +1118,19 @@ def fold_records(lines, trace_duration_ms):
         yield match["id"], row
 
 
+COMMIT_FIELDS = (
+    "participants",
+    "route_ns",
+    "begin_coordinator_ns",
+    "begin_followers_ns",
+    "prepare_ns",
+    "revalidate_ns",
+    "decision_ns",
+    "delivery_ns",
+    "tail_ns",
+)
+
+
 def slow_operation_summary(stream):
     # Keep the CPU, wall and wait measurements from the *same* event.
     # Never aggregate across statements to infer critical path attribution.
@@ -1142,6 +1155,7 @@ def slow_operation_summary(stream):
             "retained_rpc_client",
             "consensus_apply",
             "consensus_projection",
+            "transaction_commit",
             "recovery",
             "temporal_scan",
             "replay",
@@ -1179,6 +1193,15 @@ def slow_operation_summary(stream):
                     }
                 )
             )
+            commit = event.get("commit")
+            if op == "transaction_commit" and isinstance(commit, dict):
+                sample.update(
+                    {
+                        "commit_" + key: commit[key]
+                        for key in COMMIT_FIELDS
+                        if type(commit.get(key)) is int and 0 <= commit[key] < 2**64
+                    }
+                )
             worst[op] = sample
     return worst
 
@@ -1215,6 +1238,8 @@ def check_operation_logs(path, table_name, shards):
     seen = Counter()
     admitted = {}
     completed_queries = set()
+    writes = set()
+    commits = set()
     scans = defaultdict(set)
     with path.open(errors="replace") as stream:
         for line in stream:
@@ -1228,6 +1253,22 @@ def check_operation_logs(path, table_name, shards):
             kind = record["operation"]
             assert record["inclusive_wall_ns"] >= record["wall_ns"] >= 0
             assert record["thread_cpu_ns"] is None or record["thread_cpu_ns"] >= 0
+            if kind == "write":
+                writes.add(record["statement_id"])
+            if kind == "transaction_commit":
+                stats = record["commit"]
+                duration = sum(
+                    (stats[key] or 0) for key in COMMIT_FIELDS if key.endswith("_ns")
+                )
+                assert 0 <= duration <= record["wall_ns"]
+                # Seed batches touch a subset of the shards scanned by the query.
+                if stats["decision_ns"] is not None and stats["participants"] > 1:
+                    assert stats["participants"] <= shards
+                    assert (
+                        stats["route_ns"] is not None
+                        and stats["prepare_ns"] is not None
+                    )
+                    commits.add(record["statement_id"])
             if kind == "query":
                 completed_queries.add(record["statement_id"])
             if kind == "statement_admission":
@@ -1262,6 +1303,7 @@ def check_operation_logs(path, table_name, shards):
                 assert record["shard"] > 0
                 scans[record["statement_id"]].add(record["shard"])
             seen[kind] += 1
+    assert any(2**127 <= trace < 2**128 for trace in writes & commits)
     assert any(
         len(owners) == shards and trace in completed_queries
         for trace, owners in scans.items()

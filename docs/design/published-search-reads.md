@@ -64,6 +64,18 @@ when reading JSON. Local paths without I/O can emit process-local clock
 IDs. IDs carry no authorization or visibility information. Values from
 different monotonic clocks cannot be ordered across machines.
 
+For public batch writes, match `write` and `transaction_commit` by
+`statement_id`. The coordinator span is nested in the write. Its
+`commit` measurements are successive, non-overlapping intervals for
+routing, coordinator and follower BEGIN, prepare, revalidation, decision
+and follower delivery. The tail includes cleanup or the unfinished
+phase on early return. A null lap means the boundary was never reached.
+Participant count can be smaller than the number of query shards.
+Time in decision and delivery includes lower-level waits. The coordinator
+thread CPU cannot account for work performed on sibling threads.
+The diagnostic tools accept raw JSON and the scoped text and JSON
+log formats. Keep `scripts/execution_log.py` beside both tools.
+
 When admission dominates, compare `alignment_rounds` with the number
 of repins. The counter `antfly_statement_alignment_repins_total` breaks
 attempts down by limiting condition. `empty` means there is no closed
@@ -249,6 +261,25 @@ The comparison driver requires complete timings and checks the targets
 separately from the fixture's correctness checks.
 
 #### Diagnostic coverage on main
+
+- [x] Runs 1790–1792 repeated both stalled-worker profiles and both
+  deadline checks after the log framing change. Run 1793 returned
+  754 correct reads and retired 44 decisions with empty failure and
+  wait counters. All 15 exporter and profiler tests passed.
+- [ ] Confirm phase attribution on an optimized build and measure
+  default logging overhead with terminal tracing disabled. Investigate
+  the fixed-rate commit regression before activation.
+
+- [x] Run 1788 passed all 195 tests across 144 steps. Run 1789 checked
+  public write and coordinator IDs, phase sums, query and scan identity,
+  metrics and CLI with a zero log threshold. 658 correct reads and 44
+  retired decisions. Run 1786 had assumed every seed write touched every
+  shard. Its 16-shard table had four participants per seed transaction.
+  One 3.81 s Debug coordinator span spent 2.08 s deciding and 1.41 s
+  delivering. Run 1787 exposed two concatenated JSON records. The new
+  buffers keep the prefix, bounded record and newline together for
+  ordinary stderr output. This does not guarantee atomic writes across
+  arbitrary pipes, short writes or external log multiplexers.
 
 - [x] Run 1773 passed 161 Zig tests across 124 build steps, including
   the bounded profile overflow check. Slow records exceeding 4 KiB

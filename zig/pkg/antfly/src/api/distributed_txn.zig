@@ -3320,7 +3320,21 @@ pub fn executeMultiTableCommitWithOptions(
     // Root-local source receipts cannot be silently discarded by routing.
     // The source-head anchor and participant receipts must be compiled first.
     for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
-    return executeMultiTableCommitOnce(alloc, catalog, worker, txn_id, begin_timestamp, commit_version, tables, sync_level, trace_writer, options);
+    var span = CommitTelemetry.Span.begin(.transaction_commit);
+    span.statement_id = options.completion_context.write_trace_id;
+    var stats: CommitTelemetry.Commit = .{};
+    span.commit = &stats;
+    var timing = StatementWriteTimer.start();
+    timing.commit = &stats;
+    timing.boundary_ns = span.start_ns;
+    defer {
+        stats.tail_ns = platform_time.monotonicNs() -| timing.boundary_ns;
+        span.finish(null);
+    }
+    return executeMultiTableCommitOnce(alloc, catalog, worker, txn_id, begin_timestamp, commit_version, tables, sync_level, trace_writer, options, &timing) catch |err| {
+        span.failure = err;
+        return err;
+    };
 }
 
 // Ordinary legacy callers retain their admin provider; external admission
@@ -3808,11 +3822,14 @@ pub fn prepareRetainedCommit(
     return result;
 }
 
-// Optional local qualification. Record phase durations without request
-// contents, transaction IDs or participant identifiers. Keep all clock
-// and environment reads out of production builds.
+const CommitTelemetry = @import("antfly_local_sources").api_query_contract.operation_trace;
+
+// Only the outer coordinator owns the profile. Nested routing and
+// retirement clocks remain opt-in terminal diagnostics.
 const StatementWriteTimer = struct {
     const trace = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    commit: ?*CommitTelemetry.Commit = null,
+    boundary_ns: u64 = 0,
     last: ?u64 = null,
     fn start() @This() {
         if (comptime trace) {
@@ -3820,7 +3837,15 @@ const StatementWriteTimer = struct {
         }
         return .{};
     }
-    fn lap(self: *@This(), phase: []const u8, participants: usize) void {
+    fn lap(self: *@This(), comptime phase: []const u8, participants: usize) void {
+        if (comptime @hasField(CommitTelemetry.Commit, phase ++ "_ns")) {
+            if (self.commit) |stats| {
+                const now = platform_time.monotonicNs();
+                stats.participants = participants;
+                @field(stats, phase ++ "_ns") = now -| self.boundary_ns;
+                self.boundary_ns = now;
+            }
+        }
         if (comptime trace) {
             const last = self.last orelse return;
             const now = platform_time.monotonicNs();
@@ -3841,8 +3866,8 @@ fn executeMultiTableCommitOnce(
     sync_level: db_mod.types.SyncLevel,
     trace_writer: ?tracing.AntflyTraceWriter,
     options: ExecuteOptions,
+    timing: *StatementWriteTimer,
 ) !CommitOutcome {
-    var timing = StatementWriteTimer.start();
     if (options.dag_vote_planner != null and options.completion != null) return error.InvalidTxnRequest;
     for (tables) |table| if (table.document_revision_handoffs.len != 0) return error.ExternalTransactionDecisionRequired;
     var participants: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
@@ -3865,7 +3890,7 @@ fn executeMultiTableCommitOnce(
             return preDispatchRoutingError(err, options);
         };
     };
-    var setup = timing;
+    var setup = timing.*;
     setup.lap("placement", participants.items.len);
     defer if (admitted) |stamp| alloc.free(stamp.enlisted);
 
