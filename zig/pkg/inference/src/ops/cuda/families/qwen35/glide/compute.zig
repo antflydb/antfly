@@ -786,7 +786,9 @@ test "GLiDE CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
     const before = compute.stats.launch_attention;
     const result = (try glideSegmentAttentionGrouped(&compute, q, k, v, &req)).?;
     defer cb.free(result);
-    if (compute.embedding_gemma2.cudnn) |*module| std.debug.print("GLiDE long dense GQA cuDNN stats {any}\n", .{module.stats_});
+    // Without a cuDNN 9 library the tiled kernels serve every length.
+    if (compute.embedding_gemma2.cudnn == null) return error.SkipZigTest;
+    std.debug.print("GLiDE long dense GQA cuDNN stats {any}\n", .{compute.embedding_gemma2.cudnn.?.stats_});
     try std.testing.expectEqual(before + 1, compute.stats.launch_attention);
     const actual = try cb.toFloat32(result, a);
     defer a.free(actual);
