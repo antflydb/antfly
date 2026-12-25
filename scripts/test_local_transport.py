@@ -529,7 +529,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
-        ("tenant-fleet-recovery", 1, {"antfly", "tenant_sdk"}),
+        ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),
         ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
@@ -593,6 +593,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.TENANT_FOCUS,
                     local.TENANT_STORAGE_FOCUS,
                     local.TENANT_CHAIN_FOCUS,
+                    local.TENANT_FLEET_FOCUS,
                     local.TENANT_VOLUME_FOCUS,
                     local.GO_TLS_FOCUS,
                 )
@@ -693,6 +694,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 f"target_{target}_catalog_stores": 6,
             }
     if focus == local.TENANT_FLEET_FOCUS:
+        assert set(report["passed"]) == {
+            local.TENANT_FLEET_CASE,
+            "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[raft-protected]",
+            "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[quepaxa-protected]",
+        }
         assert report["tenant_fleet_recovery"] == {
             ref: dict(local.TENANT_COLD, remounts=0, admitted_members=count)
             for ref, count in (("chain", 2), ("merged", 1), ("rotated", 1))

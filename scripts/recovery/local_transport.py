@@ -306,7 +306,13 @@ FOCUSED = {
         },
     },
     TENANT_FLEET_FOCUS: {
-        "test_tenant_failover": {"test_retained_tenant_fleet_recovery": (None,)},
+        "test_tenant_failover": {
+            "test_retained_tenant_fleet_recovery": (None,),
+            "test_protected_tenant_source_lost_commit_reply": (
+                "raft-protected",
+                "quepaxa-protected",
+            ),
+        },
     },
     TENANT_CHAIN_FOCUS: {
         "test_tenant_failover": {
@@ -538,7 +544,7 @@ TENANT_COLD = {
     "readback_rows": 138,
     "source_status": 403,
 }
-(TENANT_FLEET_CASE,) = expected_cases(FOCUSED[TENANT_FLEET_FOCUS])
+TENANT_FLEET_CASE = "test_tenant_failover.py::test_retained_tenant_fleet_recovery"
 TENANT_GENERATIONS = ("chain", "merged", "rotated")
 TENANT_FLEET_COLD = {
     f"{ref}_{key}": value

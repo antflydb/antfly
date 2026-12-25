@@ -415,6 +415,17 @@ same process observations as the ordered destination reads. The receipt
 records only `source_status` for this check. Regenerate receipts missing
 either observation before using them for retirement.
 
+The fleet runner also discards a successful source commit reply on each
+protected backend. It requires one begin, one stage and one commit,
+followed by a durable status read for that transaction and a matching
+document read through all three data endpoints.
+
+The large encrypted-volume drill stages each 32-row source batch in its
+own transaction session. If the commit reply is lost, it checks the
+original transaction ID. Only an active session permits resubmitting the
+same commit. Pending decisions stay under observation. An abort,
+mismatched ID or unavailable durable receipt stops setup.
+
 The large encrypted-volume drill records the same denial after the
 interruption, each of three voter restarts, resume and final readback.
 The local qualification runner requires all six measurements. A failed

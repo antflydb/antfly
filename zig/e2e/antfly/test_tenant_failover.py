@@ -6545,6 +6545,197 @@ def test_restore_diagnostics():
     }
 
 
+def _seed_tenant_restore_page(admin, endpoint, docs):
+    """Stage once and reconcile any lost commit reply by the original session."""
+    root = endpoint + "/transactions"
+    opened = admin.post(root + "/begin", json={"sync_level": "write"}, timeout=30)
+    assert opened.status_code == 201, opened.status_code
+    tx = opened.json()["transaction_id"]
+    assert re.fullmatch("[0-9a-f]{32}", tx)
+    session = f"{root}/{tx}"
+    staged = admin.post(
+        session + "/stage",
+        json={"read_set": [], "tables": {"tenant_docs": {"inserts": docs}}},
+        timeout=30,
+    )
+    assert staged.status_code == 200, staged.status_code
+    result = staged.json()
+    assert result["transaction_id"] == tx and result["status"] == "staged"
+    deadline = time.monotonic() + 120
+    observe = False
+    while time.monotonic() < deadline:
+        remaining = min(30, max(0.001, deadline - time.monotonic()))
+        try:
+            if observe:
+                reply = admin.get(
+                    session + "/status", timeout=remaining, allow_redirects=False
+                )
+            else:
+                reply = admin.post(
+                    session + "/commit",
+                    json={},
+                    timeout=remaining,
+                    allow_redirects=False,
+                )
+        except (requests.ConnectionError, requests.Timeout):
+            observe = True
+        else:
+            if reply.status_code in (503, 504):
+                observe = True
+            else:
+                assert reply.status_code in ((200,) if observe else (200, 202)), (
+                    reply.status_code
+                )
+                result = reply.json()
+                assert result["transaction_id"] == tx
+                if observe:
+                    assert result["durable"] is True
+                    state = result["disposition"]
+                    if state == "committed":
+                        return
+                    assert state in (
+                        "active",
+                        "prepared",
+                        "outcome_unknown",
+                        "committed_pending",
+                    ), state
+                    # Only a still-active session may need its original commit.
+                    observe = state != "active"
+                else:
+                    if reply.status_code == 200:
+                        assert result["status"] == "committed"
+                        return
+                    assert result["status"] in (
+                        "committed_visibility_pending",
+                        "committed_recovery_pending",
+                    )
+                    observe = True
+        time.sleep(0.5)
+    pytest.fail("tenant source page has no confirmed commit")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["lost", "active", "pending", "denied", "aborted", "foreign", "volatile", "repair"],
+)
+def test_tenant_restore_page_reconciles_original_session(monkeypatch, case):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    tx = "a" * 32
+    root = "http://fixture/transactions"
+    session = f"{root}/{tx}"
+    admin = Mock()
+
+    def response(code, **fields):
+        reply = Mock(status_code=code)
+        reply.json.return_value = {"transaction_id": tx, **fields}
+        return reply
+
+    admin.post.side_effect = [
+        response(201),
+        response(200, status="staged"),
+        {
+            "pending": response(202, status="committed_visibility_pending"),
+            "denied": response(403),
+            "repair": response(202, status="committed_repair_required"),
+        }.get(case, requests.Timeout()),
+        response(200, status="committed"),
+    ]
+    admin.get.side_effect = [
+        response(503),
+        response(
+            200,
+            durable=case != "volatile",
+            transaction_id="b" * 32 if case == "foreign" else tx,
+            disposition={"active": "active", "aborted": "aborted"}.get(
+                case, "committed_pending"
+            ),
+        ),
+        response(200, durable=True, disposition="committed"),
+    ]
+    docs = {"a": {"account": "t0"}}
+    if case in ("lost", "active", "pending"):
+        _seed_tenant_restore_page(admin, "http://fixture", docs)
+    else:
+        with pytest.raises(AssertionError):
+            _seed_tenant_restore_page(admin, "http://fixture", docs)
+    calls = admin.post.call_args_list
+    assert [call.args[0] for call in calls] == [
+        root + "/begin",
+        session + "/stage",
+        *([session + "/commit"] * (2 if case == "active" else 1)),
+    ]
+    assert calls[1].kwargs["json"]["tables"] == {"tenant_docs": {"inserts": docs}}
+    assert all(call.kwargs["json"] == {} for call in calls[2:])
+    assert all(call.args[0] == session + "/status" for call in admin.get.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_tenant_source_lost_commit_reply(tenant_cluster, monkeypatch):
+    cluster = tenant_cluster
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            cluster, admin, "tenant_docs", {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology("tenant_docs", shard_count=1),
+            timeout_s=90,
+        )
+        docs = {
+            _native_key("t0", "sample"): {
+                "account": "t0",
+                "label": secrets.token_hex(16),
+            }
+        }
+        post = admin.post
+        get = admin.get
+        writes = []
+        reads = []
+
+        def lose_reply(url, **kwargs):
+            writes.append(url)
+            assert len(writes) <= 3
+            response = post(url, **kwargs)
+            if url.endswith("/commit"):
+                assert response.status_code in (200, 202), response.status_code
+                raise requests.Timeout("lost acknowledgement")
+            return response
+
+        def inspect(url, **kwargs):
+            reads.append(url)
+            return get(url, **kwargs)
+
+        base = cluster.data_api_urls[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(admin, "post", lose_reply)
+            patch.setattr(admin, "get", inspect)
+            _seed_tenant_restore_page(admin, base, docs)
+        session = writes[1].removesuffix("/stage")
+        assert writes == [
+            base + "/transactions/begin",
+            session + "/stage",
+            session + "/commit",
+        ]
+        assert reads and set(reads) == {session + "/status"}
+        key, expected = next(iter(docs.items()))
+        for endpoint in cluster.data_api_urls:
+            assert wait_until(
+                lambda url=endpoint: (
+                    _lookup_doc_from_url(
+                        admin, url, "tenant_docs", key, consistency="read_index"
+                    )
+                    == expected
+                ),
+                timeout_s=30,
+            )
+
+
 def _check_large_tenant_restore(cluster, archive, properties):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
@@ -6557,7 +6748,7 @@ def _check_large_tenant_restore(cluster, archive, properties):
         (group,) = topology[1]
         # Keep source Raft proposals near 128 KiB. Archive frames and
         # restore transactions still contain up to 64 rows. Refresh the
-        # reported leader before each batch and never replay an uncertain write.
+        # reported leader before staging each independent source session.
         batch_size = 32
         for start in range(0, 8192, batch_size):
             if start and start % 1024 == 0:
@@ -6593,14 +6784,7 @@ def _check_large_tenant_restore(cluster, archive, properties):
                 }
                 for i in range(start, start + batch_size)
             }
-            _seed_cluster_docs_when_writable(
-                c,
-                admin,
-                "tenant_docs",
-                docs,
-                timeout_s=90,
-                api_url=endpoint,
-            )
+            _seed_tenant_restore_page(admin, endpoint, docs)
 
             # Confirm each batch is visible before scheduling another.
             # Only the read is repeated, including after a leadership change.
