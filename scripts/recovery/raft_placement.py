@@ -23,6 +23,8 @@ import time
 from .evidence import unique_fields
 from .replica_roster import (
     validate_raft_stage,
+    validate_raft_outage,
+    raft_outage_placements,
     validate_raft_exit,
     raft_committed_placements,
     raft_handoff_placements,
@@ -55,6 +57,17 @@ def collect(stage, request, *, timeout=30.0, clock=time.monotonic, sleep=time.sl
     return _collect(stage, request, timeout, clock, sleep, after_exit=False)
 
 
+def collect_during_restart(
+    stage, request, *, offline, timeout=30.0, clock=time.monotonic, sleep=time.sleep
+):
+    """Read every survivor while a single joint voter is stopped."""
+    if type(offline) is not int:
+        raise ValueError("expected a numeric restarting voter")
+    return _collect(
+        stage, request, timeout, clock, sleep, after_exit=False, offline=offline
+    )
+
+
 def collect_after_exit(
     stages, request, *, timeout=30.0, clock=time.monotonic, sleep=time.sleep
 ):
@@ -67,7 +80,7 @@ def collect_after_exit(
     return _collect(stages, request, timeout, clock, sleep, after_exit=True)
 
 
-def _collect(stage, request, timeout, clock, sleep, *, after_exit):
+def _collect(stage, request, timeout, clock, sleep, *, after_exit, offline=None):
     if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
         raise ValueError("expected a finite positive Raft collection timeout")
     start = clock()
@@ -82,6 +95,8 @@ def _collect(stage, request, timeout, clock, sleep, *, after_exit):
     approved = deepcopy(stage)
     if after_exit:
         changed = validate_raft_exit(approved)
+    elif offline is not None:
+        validate_raft_outage(approved, offline)
     else:
         validate_raft_stage(approved)
 
@@ -90,7 +105,7 @@ def _collect(stage, request, timeout, clock, sleep, *, after_exit):
     while True:
         try:
             if not after_exit:
-                return _collect_round(approved, request, remaining)
+                return _collect_round(approved, request, remaining, offline=offline)
             return _collect_pair(approved, request, remaining, changed)
         except PlacementBusy:
             left = remaining()
@@ -116,7 +131,9 @@ def _collect_pair(approved, request, remaining, changed):
     return captures
 
 
-def _collect_round(approved, request, remaining, *, changed=None, current=None):
+def _collect_round(
+    approved, request, remaining, *, changed=None, current=None, offline=None
+):
     rows = []
     budget = MAX_CAPTURE_BYTES - 2  # JSON array brackets
     prior_to_exit = None
@@ -137,6 +154,8 @@ def _collect_round(approved, request, remaining, *, changed=None, current=None):
         membership = None
         # Validated generation keys are the complete incoming/outgoing union.
         for node in sorted(map(int, generations[str(group)])):
+            if node == offline:
+                continue
             target = {"group_id": group, "node_id": node}
             if prior_to_exit is not None:
                 target["prior_to_exit"] = prior_to_exit
@@ -195,6 +214,9 @@ def _collect_round(approved, request, remaining, *, changed=None, current=None):
             rows.append(row)
     if current is not None:
         rows.sort(key=lambda row: (row["group_id"], row["node_id"]))
-    raft_committed_placements(rows, approved)
+    if offline is None:
+        raft_committed_placements(rows, approved)
+    else:
+        raft_outage_placements(rows, approved, offline=offline)
     remaining()
     return rows

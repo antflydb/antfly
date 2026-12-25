@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify direct Raft voter reports against a pinned stage or joint and stable stage pair."""
+"""Verify direct Raft voter reports for a pinned stage, joint restart or joint exit."""
 
 import argparse
 import hashlib
@@ -21,7 +21,11 @@ import json
 
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import unique_fields
-from recovery.replica_roster import raft_committed_placements, raft_handoff_placements
+from recovery.replica_roster import (
+    raft_committed_placements,
+    raft_handoff_placements,
+    raft_restart_placements,
+)
 
 
 def _read_pinned(path, digest):
@@ -42,6 +46,11 @@ def main(argv=None):
         help="Pinned joint capture from a previous collection. Supply stable observations in --reports.",
     )
     parser.add_argument("--joint-reports-sha256")
+    parser.add_argument(
+        "--restarting-voter",
+        type=int,
+        help="Verify before, during and after captures for this joint voter.",
+    )
     args = parser.parse_args(argv)
     if (args.joint_reports is None) != (args.joint_reports_sha256 is None):
         parser.error(
@@ -57,7 +66,13 @@ def main(argv=None):
                 _read_pinned(args.joint_reports, args.joint_reports_sha256),
                 reports,
             ]
-        if isinstance(stage, list):
+        if args.restarting_voter is not None:
+            if isinstance(stage, list) or args.joint_reports is not None:
+                parser.error("a restart requires one approved joint stage")
+            result = raft_restart_placements(
+                reports, stage, offline=args.restarting_voter
+            )
+        elif isinstance(stage, list):
             result = [
                 {"committed_placements": observed}
                 for observed in raft_handoff_placements(reports, stage)

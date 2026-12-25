@@ -944,6 +944,7 @@ reports from the same observation in the following fields.
 | Boundary | Evidence |
 |---|---|
 | Before stopping a voter | Return `membership_sha256` and `placement_reports` with the process, readiness and keyring sample from the `observe` callback to `require_restart_ready`. Copy the approved reports to `restart.placement_before`. |
+| While a joint Raft voter is stopped | Collect direct reports from exactly the voters in `required_placement_survivors` for each group. Save them in `restart.placement_during`. See [Raft handoff verification](backup-preflight.md#verify-a-raft-handoff). |
 | After recovery | Collect a fresh sample and save its reports in `restart.placement_after`. |
 | After final local reads | Save a fresh sample in `final[cluster].placement_reports`. |
 
@@ -955,7 +956,10 @@ verified applied positions. Keep the previous receipt intact until the
 next checkpoint is durable. Reports are required even if membership and
 keyring digests have stayed constant. During a joint stage, use the direct
 `committed_placements` report format below for all groups, including the
-outgoing voters, at each restart boundary.
+outgoing voters, at each restart boundary. During a joint Raft restart,
+omit only the stopped voter’s response. Keep both voter lists intact.
+The gate recomputes the survivor roster from the approved plan before
+admitting a restart. Omit `placement_during` for all other restarts.
 
 If `VoterReportsPending` indicates a missing report, discard the sample
 and collect fresh snapshots from all endpoints within the operation deadline. Never combine partial

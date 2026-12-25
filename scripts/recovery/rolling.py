@@ -37,6 +37,8 @@ from recovery.replica_roster import (
     quepaxa_catalog_cut,
     check_committed_placements,
     check_placement_sample,
+    check_raft_restart_cut,
+    raft_joint_voter,
     committed_positions,
     handoff_positions,
     placement_digest,
@@ -479,6 +481,8 @@ def rotation_step(
         }
         if joint:
             step["joint_groups"] = joint
+            if "placement" in stage and raft_joint_voter(stage, voter):
+                step["required_placement_survivors"] = _survivors(stage, voter)
         step["expected_before_process"] = pin["initial_processes"][voter]
         step["expected_available_keys"] = sorted(pin["keyrings"][voter])
     elif final_sha256 is None:
@@ -488,6 +492,13 @@ def rotation_step(
     if step["next_check"] in {"membership_transition", "final_local_reads"}:
         step["required_live_inputs"] = sorted(order)
     return step
+
+
+def _survivors(stage, voter):
+    return {
+        group: sorted(set(members) - {voter}, key=int)
+        for group, members in stage["placement"]["generations"].items()
+    }
 
 
 def _restart_placement_floor(step, pin, voter, cluster, evidence):
@@ -501,6 +512,11 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
         or len(step["receipt_sha256"]) != index
     ):
         raise ValueError("wrong restart placement stage")
+    if raft_joint_voter(stage, voter):
+        if step.get("required_placement_survivors") != _survivors(stage, voter):
+            raise ValueError("wrong restart placement survivors")
+    elif "required_placement_survivors" in step:
+        raise ValueError("unexpected restart placement survivors")
     if not index:
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
@@ -541,9 +557,13 @@ def require_restart_ready(
         or step["voter"] != voter
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    placement = pin.get("membership_format") == PLACEMENT_FORMAT
+    if placement:
+        stage, floor = _restart_placement_floor(
+            step, pin, voter, cluster, prior_evidence
+        )
     files = restart_files.check(cluster, step["expected_processes"], key_index)
     sample = observe()
-    placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if (
         not isinstance(sample, dict)
         or sample.keys()
@@ -555,9 +575,6 @@ def require_restart_ready(
     ):
         raise ValueError("restart decision no longer matches the live roster")
     if placement:
-        stage, floor = _restart_placement_floor(
-            step, pin, voter, cluster, prior_evidence
-        )
         check_placement_sample(sample["placement_reports"], stage, floor)
     processes = sample["processes"]
     keyrings = sample["keyrings"]
@@ -974,11 +991,13 @@ def check_rolling_recovery(
             completed_count += 1
             row = observed[cluster, voter]
             restart = row["restart"]
+            joint_outage = placement and raft_joint_voter(stage, voter)
             if (
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"transition"} if handoff else set())
                 | ({"placement_before", "placement_after"} if placement else set())
+                | ({"placement_during"} if joint_outage else set())
                 | ({catalog_kind} if voter in catalog else set())
                 | {
                     "before_process",
@@ -1031,12 +1050,20 @@ def check_rolling_recovery(
                     started=started,
                 )
             if placement:
-                positions = check_placement_sample(
+                restart_floor = check_placement_sample(
                     restart["placement_before"], stage, positions
                 )
                 positions = check_placement_sample(
-                    restart["placement_after"], stage, positions
+                    restart["placement_after"], stage, restart_floor
                 )
+                if joint_outage:
+                    check_raft_restart_cut(
+                        restart_floor,
+                        restart["placement_during"],
+                        positions,
+                        stage,
+                        voter,
+                    )
             successor = restart["after_process"]
             if (
                 restart["before_process"] != initial[voter]

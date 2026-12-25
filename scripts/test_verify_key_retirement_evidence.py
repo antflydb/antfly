@@ -14217,6 +14217,17 @@ def _add_placement_reports(pin, document):
             sample = _placement_heartbeats(stage, 5 if stage is pin else 25)
         restart["placement_before"] = deepcopy(sample)
         restart["placement_after"] = deepcopy(sample)
+        if (
+            "outgoing" in stage["groups"]["17"]
+            and stage["placement"]["backend"] == "raft"
+        ):
+            during = deepcopy(sample)
+            del during["17"][row["voter"]]
+            for record in during["17"].values():
+                record["applied_index"] = 15
+            restart["placement_during"] = during
+            for record in restart["placement_after"]["17"].values():
+                record["applied_index"] = 15
     document["final"]["cluster-1"]["placement_reports"] = deepcopy(sample)
 
 
@@ -16084,6 +16095,14 @@ def test_rolling_gate_replays_approved_placement_floor(
         )
 
     assert check(prior) == live
+    if backend == "raft" and not between and not after_handoff:
+        survivors = step.pop("required_placement_survivors")
+        with pytest.raises(ValueError, match="placement survivors"):
+            check(prior)
+        step["required_placement_survivors"] = {"17": [next_voter]}
+        with pytest.raises(ValueError, match="placement survivors"):
+            check(prior)
+        step["required_placement_survivors"] = survivors
     with pytest.raises(ValueError, match="prior placement"):
         check(voters[0])
     with pytest.raises(ValueError, match="prior placement"):
@@ -16140,3 +16159,62 @@ def test_joint_restart_cannot_substitute_earlier_configuration_entry(
     assert result["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in result
     assert "entry changed" in result["fleet"]["voter_recovery"]["reason"]
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "omitted",
+        "extra",
+        "entry",
+        "generation",
+        "behind",
+        "shrunk",
+        "lost_progress",
+        "prior_cut",
+    ],
+)
+def test_joint_raft_outage_gates_restart_and_retirement(
+    voter_plan, rolling_plan, fault
+):
+    _, _, document, reconcile = rolling_plan
+    _configure_handoff(voter_plan, rolling_plan, "raft", True, False)
+    voters = document["voters"]
+    restart = voters[1]["restart"]
+    during = restart["placement_during"]["17"]
+    assert set(during) == {"1", "3", "4"}
+    if fault == "missing":
+        del restart["placement_during"]
+    elif fault == "omitted":
+        del during["1"]
+    elif fault == "extra":
+        during["2"] = deepcopy(during["1"])
+    elif fault == "entry":
+        for row in during.values():
+            row["membership_index"] = 11
+    elif fault == "generation":
+        during["4"]["generation"] += 1
+    elif fault == "behind":
+        restart["placement_after"]["17"]["2"]["applied_index"] = 14
+    elif fault == "shrunk":
+        during["1"]["outgoing"] = ["1", "3"]
+    elif fault == "lost_progress":
+        during["4"]["applied_index"] = 13
+    elif fault == "prior_cut":
+        restart["placement_before"]["17"]["2"]["applied_index"] = 16
+        restart["placement_after"]["17"]["2"]["applied_index"] = 16
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == (evidence.UNVERIFIED if fault else evidence.CLEAR)
+    assert ("dependency_manifest" in result) == (fault is None)
+    document.update(voters=voters[:2], final={})
+    progress = reconcile(rotation_progress=True)
+    assert ("clusters" in progress) == (fault is None)
+    if fault is None:
+        document.update(
+            voters=voters[:1], pending_transitions={"cluster-1": restart["transition"]}
+        )
+        decision = reconcile(rotation_progress=True)["clusters"]["cluster-1"]
+        assert decision["required_placement_survivors"] == {"17": ["1", "3", "4"]}

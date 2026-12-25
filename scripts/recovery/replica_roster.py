@@ -505,6 +505,10 @@ def check_committed_placements(observed, stage, prior_views=None):
     Catalog intent alone cannot prove the outgoing side of a joint cut.
     Require reports from the entire union, including outgoing-only voters.
     """
+    _check_committed_reports(observed, stage, prior_views, offline=None)
+
+
+def _check_committed_reports(observed, stage, prior_views, *, offline):
     placement = stage["placement"]
     groups = stage["groups"]
     if not isinstance(observed, dict) or observed.keys() != groups.keys():
@@ -517,7 +521,13 @@ def check_committed_placements(observed, stage, prior_views=None):
         incoming = set(config["voters"])
         outgoing = set(config.get("outgoing", {}).get("voters", ()))
         reports = observed[name]
-        if not isinstance(reports, dict) or reports.keys() != incoming | outgoing:
+        required = incoming | outgoing
+        if offline is not None:
+            required.discard(offline)
+            for side in (incoming, outgoing):
+                if side and len(side & required) <= len(side) // 2:
+                    raise ValueError("Raft outage loses a placement majority")
+        if not isinstance(reports, dict) or reports.keys() != required:
             raise ValueError("incomplete committed voter inventory")
         for voter, report in reports.items():
             if (
@@ -642,6 +652,34 @@ def raft_committed_placements(reports, stage):
     entry for its group. A heartbeat or catalog intent cannot establish this.
     """
     validate_raft_stage(stage)
+    return _raft_reports(reports, stage, offline=None)
+
+
+def raft_joint_voter(stage, voter):
+    return stage["placement"]["backend"] == "raft" and any(
+        "outgoing" in group
+        and (voter in group["voters"] or voter in group["outgoing"]["voters"])
+        for group in stage["groups"].values()
+    )
+
+
+def validate_raft_outage(stage, node):
+    validate_raft_stage(stage)
+    if not _catalog_id(node) or not raft_joint_voter(stage, str(node)):
+        raise ValueError("expected a restarting joint Raft voter")
+    for config in stage["groups"].values():
+        for side in (config, config.get("outgoing")):
+            if side and len(set(side["voters"]) - {str(node)}) < side["quorum"]:
+                raise ValueError("Raft outage loses a placement majority")
+
+
+def raft_outage_placements(reports, stage, *, offline):
+    """Require the exact surviving roster without changing either voter set."""
+    validate_raft_outage(stage, offline)
+    return _raft_reports(reports, stage, offline=str(offline))
+
+
+def _raft_reports(reports, stage, *, offline):
     if not isinstance(reports, list):
         raise ValueError("expected direct Raft membership reports")
 
@@ -652,8 +690,30 @@ def raft_committed_placements(reports, stage):
         if node in members:
             raise ValueError("duplicate Raft membership report")
         members[node] = report
-    check_committed_placements(observed, stage)
+    _check_committed_reports(observed, stage, None, offline=offline)
     return observed
+
+
+def raft_restart_placements(captures, stage, *, offline):
+    """Produce the three placement fields for a joint Raft restart receipt."""
+    if not isinstance(captures, dict) or captures.keys() != {
+        "before",
+        "during",
+        "after",
+    }:
+        raise ValueError("expected before, during and after Raft captures")
+    validate_raft_outage(stage, offline)
+    before = _raft_reports(captures["before"], stage, offline=None)
+    during = _raft_reports(captures["during"], stage, offline=str(offline))
+    after = _raft_reports(captures["after"], stage, offline=None)
+    check_raft_restart_cut(
+        committed_positions(before),
+        during,
+        committed_positions(after),
+        stage,
+        str(offline),
+    )
+    return dict(placement_before=before, placement_during=during, placement_after=after)
 
 
 def raft_handoff_placements(captures, stages):
@@ -823,6 +883,33 @@ def _advance_positions(previous, current):
     ):
         raise ValueError("Raft placement applied progress regressed")
     return current
+
+
+def check_raft_restart_cut(before, during, after, stage, voter):
+    """Check survivor apply during one joint restart and catch-up after rejoin.
+
+    The caller has validated the full before and after observations.
+    """
+    if not raft_joint_voter(stage, voter):
+        raise ValueError("unexpected joint Raft placement outage")
+    _check_committed_reports(during, stage, None, offline=voter)
+    survivors = committed_positions(during)
+    if before.entries != survivors.entries or after.entries != survivors.entries:
+        raise ValueError("Raft placement entry changed during voter outage")
+    _advance_positions(before, after)
+    _advance_positions(before, survivors)
+    _advance_positions(survivors, after)
+    cuts = {}
+    for (group, node), index in survivors.applied.items():
+        if (group, voter) in before.applied:
+            cuts[group] = max(cuts.get(group, 0), index)
+    for key, index in before.applied.items():
+        if key[0] in cuts and index > cuts[key[0]]:
+            raise ValueError("Raft survivors missed the pre-restart placement cut")
+    for group, index in cuts.items():
+        if after.applied[group, voter] < index:
+            raise ValueError("returning Raft voter missed the outage placement cut")
+    return cuts
 
 
 def check_placement_sample(reports, stage, previous=None):

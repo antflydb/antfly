@@ -96,6 +96,14 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         PlacementBusy,
         collect,
         collect_after_exit,
+        collect_during_restart,
+    )
+
+    from recovery.replica_roster import (
+        check_placement_sample,
+        check_raft_restart_cut,
+        raft_committed_placements,
+        raft_outage_placements,
     )
 
     # Use a throwaway service identity for this loopback fixture only.
@@ -116,10 +124,14 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             )
         )
 
-    def read_stage(urls, stage):
+    def read_stage(urls, stage, *, offline=None, boundary=False):
         assert len(urls) == len(set(urls)) == 4
         ports = []
-        for url in urls:
+        for node, url in enumerate(urls, 1):
+            if node == offline:
+                assert url == ""
+                ports.append(None)
+                continue
             match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]+)", url)
             assert match, url
             ports.append(int(match[1]))
@@ -127,6 +139,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         def request(
             node, method, path, body, *, timeout, max_bytes, expected=200, auth=True
         ):
+            assert node != offline
             headers = {"Content-Type": "application/json"}
             if auth:
                 headers.update(internal_service_headers())
@@ -151,6 +164,10 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             finally:
                 connection.close()
 
+        if offline is not None:
+            return collect_during_restart(stage, request, offline=offline, timeout=15)
+        if boundary:
+            return collect(stage, request, timeout=15)
         if late:
             reports = collect_after_exit(stages, request, timeout=15)
             wrong_exit = reports[1][0]["membership_index"] + 1
@@ -201,6 +218,34 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             )
         return reports
 
+    def wait_for_endpoints(label):
+        deadline = time.monotonic() + 45
+        while process.poll() is None and time.monotonic() < deadline:
+            try:
+                return json.loads((tmp_path / label).read_bytes())
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.02)
+        pytest.fail((tmp_path / "driver.log").read_text())
+
+    boundaries = {}
+
+    def restart_boundary(label, offline=None):
+        captured = read_stage(
+            wait_for_endpoints(label), stages[0], offline=offline, boundary=True
+        )
+        if offline is None:
+            reports = raft_committed_placements(captured, stages[0])
+        else:
+            reports = raft_outage_placements(captured, stages[0], offline=offline)
+        boundaries[label] = captured, reports
+        (tmp_path / (label + ".done")).touch()
+        return reports
+
+    live_rotation = rolling and not late
+    if live_rotation:
+        monkeypatch.setenv("ANTFLY_TEST_RAFT_ROLLING_DIR", str(tmp_path))
+    else:
+        monkeypatch.delenv("ANTFLY_TEST_RAFT_ROLLING_DIR", raising=False)
     rows = []
     if late:
         # Let the driver complete the transition without an operator read
@@ -223,31 +268,45 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             env={**os.environ, "ANTFLY_TEST_RAFT_PLACEMENT_DIR": str(tmp_path)},
         )
         try:
+            previous = None
+            if live_rotation:
+                for role, node in (("departing", 3), ("continuing", 2)):
+                    before = check_placement_sample(
+                        restart_boundary(role + "-before"), stages[0], previous
+                    )
+                    during = restart_boundary(role + "-during", node)
+                    after = check_placement_sample(
+                        restart_boundary(role + "-after"), stages[0], before
+                    )
+                    cuts = check_raft_restart_cut(
+                        before, during, after, stages[0], str(node)
+                    )
+                    # Each outage commits a distinct write on both majorities.
+                    assert min(
+                        row["applied_index"] for row in during["3021"].values()
+                    ) > max(before.applied.values())
+                    assert min(after.applied.values()) >= cuts["3021"]
+                    previous = after
             for label, stage in zip(("joint", "stable"), stages, strict=True):
                 if late and label == "joint":
                     continue
-                deadline = time.monotonic() + 45
-                while process.poll() is None and time.monotonic() < deadline:
-                    try:
-                        urls = json.loads((tmp_path / label).read_bytes())
-                    except (FileNotFoundError, json.JSONDecodeError):
-                        time.sleep(0.02)
-                        continue
-                    if label == "stable":
-                        assert urls == json.loads((tmp_path / "joint").read_bytes())
-                    if late:
-                        rows = read_stage(urls, stage)
-                    else:
-                        rows.append(read_stage(urls, stage))
-                    if label == "joint" or late:
-                        joint_path = tmp_path / "joint-reports"
-                        data = json.dumps(rows[0]).encode()
-                        joint_path.write_bytes(data)
-                        joint_pin = hashlib.sha256(data).hexdigest()
-                    (tmp_path / (label + ".done")).touch()
-                    break
+                urls = wait_for_endpoints(label)
+                if label == "stable":
+                    assert urls == json.loads((tmp_path / "joint").read_bytes())
+                if late:
+                    rows = read_stage(urls, stage)
                 else:
-                    pytest.fail((tmp_path / "driver.log").read_text())
+                    rows.append(read_stage(urls, stage))
+                if label == "joint" or late:
+                    if live_rotation:
+                        check_placement_sample(
+                            raft_committed_placements(rows[0], stage), stage, previous
+                        )
+                    joint_path = tmp_path / "joint-reports"
+                    data = json.dumps(rows[0]).encode()
+                    joint_path.write_bytes(data)
+                    joint_pin = hashlib.sha256(data).hexdigest()
+                (tmp_path / (label + ".done")).touch()
             assert (tmp_path / "stable.busy").exists()
             assert process.wait(timeout=45) == 0, (tmp_path / "driver.log").read_text()
         finally:
@@ -261,12 +320,12 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         assert [name for name, _ in captured] == ["joint", "stable"]
         assert rows == [json.loads(raw) for _, raw in captured]
 
-    def verify(reports, *extra):
+    def verify(reports, *extra, approved=stages):
         args = [
             sys.executable,
             str(ZIG_ROOT.parent / "scripts/verify_raft_placement.py"),
         ]
-        for field, raw in (("stage", json.dumps(stages)), ("reports", reports)):
+        for field, raw in (("stage", json.dumps(approved)), ("reports", reports)):
             path = tmp_path / field
             data = raw.encode()
             path.write_bytes(data)
@@ -281,6 +340,23 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         return subprocess.run(
             [*args, *extra], capture_output=True, text=True, timeout=30
         )
+
+    if live_rotation:
+        for role, node in (("departing", 3), ("continuing", 2)):
+            phases = ("before", "during", "after")
+            raw = {part: boundaries[f"{role}-{part}"][0] for part in phases}
+            receipt = verify(
+                json.dumps(raw), "--restarting-voter", str(node), approved=stages[0]
+            )
+            assert receipt.returncode == 0, receipt.stderr
+            assert json.loads(receipt.stdout) == {
+                f"placement_{part}": boundaries[f"{role}-{part}"][1] for part in phases
+            }
+            raw["after"] = raw["before"]
+            stale = verify(
+                json.dumps(raw), "--restarting-voter", str(node), approved=stages[0]
+            )
+            assert stale.returncode != 0 and not stale.stdout
 
     result = verify(json.dumps(rows))
     assert result.returncode == 0, result.stderr

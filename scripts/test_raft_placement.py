@@ -207,7 +207,8 @@ def test_callback_cannot_rebase_approved_generation(stage):
         raft_placement.collect(stage, request)
 
 
-def test_busy_discards_every_earlier_group_and_keeps_approved_stage(stage):
+@pytest.mark.parametrize("offline", [None, 2])
+def test_busy_discards_every_earlier_group_and_keeps_approved_stage(stage, offline):
     calls = []
     waits = []
 
@@ -223,10 +224,15 @@ def test_busy_discards_every_earlier_group_and_keeps_approved_stage(stage):
             row["applied_index"] += 20
         return json.dumps(row).encode()
 
-    rows = raft_placement.collect(
-        stage, request, timeout=5, clock=lambda: sum(waits), sleep=waits.append
-    )
+    options = dict(timeout=5, clock=lambda: sum(waits), sleep=waits.append)
+    if offline is None:
+        rows = raft_placement.collect(stage, request, **options)
+    else:
+        rows = raft_placement.collect_during_restart(
+            stage, request, offline=offline, **options
+        )
     expected = [(9, 1), (9, 2), (9, 3), (17, 1), (17, 2), (17, 3), (17, 4)]
+    expected = [pair for pair in expected if pair[1] != offline]
     assert calls == expected * 2
     assert waits == [0.05]
     assert [(r["group_id"], r["node_id"]) for r in rows] == expected
@@ -460,3 +466,121 @@ def test_exit_size_bound_includes_both_captures_and_shared_groups(stages, monkey
     monkeypatch.setattr(raft_placement, "MAX_CAPTURE_BYTES", required - 1)
     with pytest.raises(ValueError, match="oversized"):
         raft_placement.collect_after_exit(stages, request)
+
+
+@pytest.mark.parametrize("offline", [1, 2, 4])
+def test_collect_outage_preserves_both_sets_and_all_other_groups(stage, offline):
+    from recovery.replica_roster import raft_outage_placements
+
+    calls = []
+
+    def request(node, method, path, body, **kwargs):
+        assert node != offline
+        group = json.loads(body)["group_id"]
+        calls.append((group, node))
+        return json.dumps(reply(group, node)).encode()
+
+    rows = raft_placement.collect_during_restart(stage, request, offline=offline)
+    assert calls == [
+        (g, n)
+        for g in (9, 17)
+        for n in (1, 2, 3, 4)
+        if n != offline and (g != 9 or n != 4)
+    ]
+    sample = raft_outage_placements(rows, stage, offline=offline)
+    for row in sample["17"].values():
+        assert row["voters"] == ["2", "3", "4"]
+        assert row["outgoing"] == ["1", "2", "3"]
+    with pytest.raises(ValueError):
+        raft_committed_placements(rows, stage)
+    for incomplete in (rows[:-1], rows + [reply(17, offline)], rows + rows[:1]):
+        with pytest.raises(ValueError):
+            raft_outage_placements(incomplete, stage, offline=offline)
+
+
+@pytest.mark.parametrize("offline", [False, 0, None, "1", 5, 2**64])
+def test_invalid_outage_voter_stops_before_collection(stage, offline):
+    request = Mock()
+    with pytest.raises(ValueError):
+        raft_placement.collect_during_restart(stage, request, offline=offline)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("side", ["incoming", "outgoing", "other_group"])
+def test_outage_requires_every_majority_before_first_request(stage, side):
+    if side == "other_group":
+        stage["groups"]["9"]["voters"].remove("3")
+        del stage["placement"]["generations"]["9"]["3"]
+    elif side == "incoming":
+        stage["groups"]["17"]["voters"].remove("3")
+    else:
+        stage["groups"]["17"]["outgoing"] = dict(voters=["1", "2"], quorum=2)
+    request = Mock()
+    with pytest.raises(ValueError, match="majority"):
+        raft_placement.collect_during_restart(stage, request, offline=2)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "wrong_node",
+        "missed_write",
+        "other_entry",
+        "commit_regression",
+        "invalid_pin",
+    ],
+)
+def test_verify_joint_restart_from_independent_pins(stage, fault, tmp_path, capsys):
+    import hashlib
+    from verify_raft_placement import main
+
+    def rows(delta, offline=None):
+        return [
+            dict(reply(group, node), applied_index=group + delta)
+            for group, nodes in ((9, [1, 2, 3]), (17, [1, 2, 3, 4]))
+            for node in nodes
+            if node != offline
+        ]
+
+    captures = dict(before=rows(5), during=rows(6, 2), after=rows(7))
+    if fault == "missing":
+        del captures["during"]
+    elif fault == "missed_write":
+        captures["after"][1]["applied_index"] = 14
+    elif fault == "other_entry":
+        for row in captures["during"]:
+            row["membership_index"] += 1
+    elif fault == "commit_regression":
+        captures["during"][-1]["applied_index"] = 17
+    args = ["--restarting-voter", "1" if fault == "wrong_node" else "2"]
+    for name, data in (("stage", stage), ("reports", captures)):
+        raw = json.dumps(data).encode()
+        path = tmp_path / name
+        path.write_bytes(raw)
+        args.extend(
+            [
+                f"--{name}",
+                str(path),
+                f"--{name}-sha256",
+                hashlib.sha256(raw).hexdigest(),
+            ]
+        )
+    if fault == "invalid_pin":
+        args[-1] = "ff" * 32
+    if fault:
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        assert exc.value.code == 2 and not capsys.readouterr().out
+    else:
+        main(args)
+        receipt = json.loads(capsys.readouterr().out)
+        assert set(receipt) == {
+            "placement_before",
+            "placement_during",
+            "placement_after",
+        }
+        assert set(receipt["placement_during"]["17"]) == {"1", "3", "4"}
+        assert receipt["placement_after"]["9"]["2"]["applied_index"] == 16

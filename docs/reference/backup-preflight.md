@@ -462,6 +462,29 @@ original deadline. Authentication failures, conflicting reports and 409
 responses must stop collection. Prefer collecting the joint stage before
 exit and retaining its pin independently.
 
+When restarting a voter during joint consensus, save three raw captures
+under the same approved joint stage. Run `collect` before stopping the
+voter and after it rejoins. While voter 3 is offline, for example, call
+`collect_during_restart(jointStage, request, offline=3, timeout=30)`.
+Keep the original incoming and outgoing voter sets. Only the stopped
+voter is omitted from the responses. Each group must retain a majority
+on each side.
+
+Store the three arrays in a JSON object with keys `before`, `during` and
+`after`. Verify the file against its independently retained digest.
+
+```sh
+python3 scripts/verify_raft_placement.py \
+  --stage joint.json --stage-sha256 "$JOINT_SHA256" \
+  --reports restart.json --reports-sha256 "$RESTART_SHA256" \
+  --restarting-voter 3
+```
+
+Copy the resulting three placement fields into the restart receipt. The
+returning voter must reach the highest applied index observed during
+its outage in each affected group. Retain the captures before leaving
+joint consensus. A later handoff observation cannot reconstruct them.
+
 If the reconciler already exited, call
 `collect_after_exit([jointStage, stableStage], request, timeout=30)`.
 The collector checks the stable voters first. For the changed group it

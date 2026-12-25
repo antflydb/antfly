@@ -3777,6 +3777,8 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
             const id = offline + 1;
             const leader = &peers[leader_index].sim.?;
             const value = marker ++ "-" ++ key;
+            const collector = if (phase == .swapping) std.c.getenv("ANTFLY_TEST_RAFT_ROLLING_DIR") else null;
+            if (collector) |dir| try servePlacement(peers, alloc, std.mem.span(dir), .{ .label = key ++ "-before" });
             node.close();
             try node.rotateDisk(alloc, id);
             // Require a new committed and applied write with the disk offline.
@@ -3793,6 +3795,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
                 if (ready) break;
                 try sleepForNanos(std.time.ns_per_ms);
             } else return error.EncryptedOfflineQuorumDidNotConverge;
+            if (collector) |dir| try servePlacement(peers, alloc, std.mem.span(dir), .{ .label = key ++ "-during", .offline = offline });
             try node.reopen(alloc, id);
             try std.testing.expect(matches(node.sim.?.raftStatus(group).?.conf_state, phase));
             try std.testing.expect(try node.hasRow());
@@ -3804,6 +3807,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
                 _ = try other.sim.?.upsertPeerRoute(group, id, &.{.{ .protocol = .http, .address = address, .metadata = "" }});
             }
             try waitForLeaderCut(peers, phase, key, value, leader_index);
+            if (collector) |dir| try servePlacement(peers, alloc, std.mem.span(dir), .{ .label = key ++ "-after" });
         }
 
         fn resumeJoint(peers: []@This(), alloc: std.mem.Allocator, membership_index: u64) !void {
@@ -3851,8 +3855,13 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
             return intent;
         }
 
+        const Boundary = struct {
+            label: []const u8,
+            offline: ?usize = null,
+        };
+
         // Keep the operator endpoints live across the reconciliation round.
-        fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, directory: []const u8) !void {
+        fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, directory: []const u8, boundary: ?Boundary) !void {
             const Api = @import("../api/http_server.zig").ApiHttpServer;
             const Runtime = @import("../api/http_test_runtime.zig").Runtime;
             const Owner = struct {
@@ -3873,22 +3882,33 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
                 api.deinit();
             };
             for (peers, 0..) |*peer, i| {
+                if (boundary != null and boundary.?.offline == i) {
+                    try std.testing.expect(peer.sim == null);
+                    urls[i] = "";
+                    continue;
+                }
+                const slot = count;
                 owners[i] = .{ .last_data_raft_local_intents = .{targetIntent(i + 1)}, .data_raft = &peer.sim.?.runtime.svc };
-                servers[i] = Api.init(a, .{
+                servers[slot] = Api.init(a, .{
                     .internal_service_secret = secret,
                     .internal_service_issuer = issuer,
                     .internal_service_accept_legacy_unauthenticated = true,
                     .raft_placement = @import("../internal/raft_placement.zig").Reader.bind(&owners[i]),
                 }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
-                listeners[i] = Runtime.startOwned(a, &servers[i]) catch |err| {
-                    servers[i].deinit();
+                listeners[slot] = Runtime.startOwned(a, &servers[slot]) catch |err| {
+                    servers[slot].deinit();
                     return err;
                 };
                 count += 1;
-                urls[i] = try listeners[i].baseUri(alloc);
+                urls[i] = try listeners[slot].baseUri(alloc);
             }
             const endpoints = try std.json.Stringify.valueAlloc(alloc, &urls, .{});
             const cwd = std.Io.Dir.cwd();
+            if (boundary) |cut_point| {
+                try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(alloc, &.{ directory, cut_point.label }), .data = endpoints });
+                try waitForCollector(alloc, directory, try std.fmt.allocPrint(alloc, "{s}.done", .{cut_point.label}));
+                return;
+            }
             try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(alloc, &.{ directory, "joint" }), .data = endpoints });
             try waitForCollector(alloc, directory, "joint.done");
             {
@@ -3997,7 +4017,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_mode: Encrypt
             if (mode != .none) try reportPlacement(peers, alloc, .swapping, membership_index);
             const collector = if (mode != .none) std.c.getenv("ANTFLY_TEST_RAFT_PLACEMENT_DIR") else null;
             if (collector) |dir| {
-                try servePlacement(peers, alloc, std.mem.span(dir));
+                try servePlacement(peers, alloc, std.mem.span(dir), null);
             } else {
                 try settleSwap(peers, alloc, mode != .none);
             }
