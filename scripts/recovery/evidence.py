@@ -500,7 +500,9 @@ def _quepaxa_snapshot_uses(copy):
     )
 
 
-def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None):
+def voter_key_index(
+    pins, planned, audited, *, history=None, raft_packages=None, snapshot_pins=None
+):
     """Link live and retained on-disk wrapping keys to each restart.
 
     Call after reconciling all voter stores with audited envelopes. Check the
@@ -536,7 +538,12 @@ def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None)
                 }
                 if retained:
                     use["retained"] = True
-                uses.setdefault(copy["wrapping_key_id"], []).append(use)
+                # Attach rotation authority once to the WAL use. Nested key
+                # uses already identify that WAL by scope and reference.
+                pin = (snapshot_pins or {}).get((scope, ref))
+                uses.setdefault(copy["wrapping_key_id"], []).append(
+                    dict(use, raft_snapshot_rotation=pin) if pin else use
+                )
                 for key, detail in (raft_packages or {}).get((scope, ref), ()):
                     uses.setdefault(key, []).append(dict(use, **detail))
                 # The selected snapshot survives WAL rewrap and is opened by
@@ -624,6 +631,7 @@ class RecoveryReceiptIndex:
         *,
         node_id=None,
         rotation_plan_sha256=None,
+        snapshot_pin=None,
         transition_sha256=None,
     ):
         store = receipt["stores"][ref]
@@ -641,6 +649,8 @@ class RecoveryReceiptIndex:
             proof["node_id"] = node_id
         if rotation_plan_sha256 is not None:
             proof["rotation_plan_sha256"] = rotation_plan_sha256
+        if snapshot_pin is not None:
+            proof["raft_snapshot_rotation"] = snapshot_pin
         if transition_sha256 is not None:
             proof["transition_sha256"] = transition_sha256
         if final is not None:

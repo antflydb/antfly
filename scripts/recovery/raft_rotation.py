@@ -157,6 +157,10 @@ def reconcile(entry, copies, report, document, fingerprints):
             dict(
                 plan_sha256=pin["plan_sha256"],
                 completion_sha256=pin["completion_sha256"],
+                root=str(root),
+                device=plan["device"],
+                inode=plan["inode"],
+                store_id=source["store_id"],
                 wal=wal["ref"],
                 owner=wal["owner"],
                 successor=rings["successor"]["id"],
@@ -169,14 +173,35 @@ def reconcile(entry, copies, report, document, fingerprints):
 
 
 def require_live_roster(rotations, members, rolling):
+    by_wal = {}
+    for member in members:
+        for ref in member["stores"]:
+            require(ref not in by_wal, "duplicate live voter store")
+            by_wal[ref] = member
     for rotation in rotations:
         owner = validate_wal_owner(rotation["owner"])
-        matches = [member for member in members if rotation["wal"] in member["stores"]]
+        member = by_wal.get(rotation["wal"])
         require(
             rolling
-            and len(matches) == 1
-            and matches[0].get("data_root_id") == owner[1]
-            and planned_node(matches[0]) == int(owner[3])
-            and matches[0]["stores"][rotation["wal"]] == rotation["successor"],
+            and member is not None
+            and member.get("data_root_id") == owner[1]
+            and planned_node(member) == int(owner[3])
+            and member["stores"][rotation["wal"]] == rotation["successor"],
             "snapshot rotation requires rolling recovery of the same voter",
         )
+
+
+def check_mounts(rotations, observed):
+    """Only the approved node directory can supply a mounted recovery proof."""
+    for rotation in rotations:
+        root = Path(rotation["root"])
+        if observed.get(root, ())[:2] != (rotation["device"], rotation["inode"]):
+            raise ValueError("mounted Raft voter differs from snapshot rotation")
+
+
+def restart_pin(rotation):
+    """Keep one compact pin per WAL even when it has many retained names."""
+    return {
+        key: rotation[key]
+        for key in ("plan_sha256", "completion_sha256", "device", "inode")
+    }

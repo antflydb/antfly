@@ -271,6 +271,7 @@ class RotationBindings:
     stores: set = field(default_factory=set)
     catalog_generations: dict = field(default_factory=dict)
     data_voters: set = field(default_factory=set)
+    raft_wals: set = field(default_factory=set)
     placements: dict = field(default_factory=dict)
 
 
@@ -285,6 +286,7 @@ def conflicting_scopes(scopes):
             ("root", bindings.roots),
             ("store", bindings.stores),
             ("data_voter", bindings.data_voters),
+            ("raft_wal", bindings.raft_wals),
         ):
             for identity in ids:
                 previous = owners.setdefault((kind, identity), scope)

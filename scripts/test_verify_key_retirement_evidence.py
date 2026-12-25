@@ -15603,3 +15603,79 @@ def test_registered_replica_cannot_double_count_live_mount(
         } == {"local", "offline"}
     else:
         assert result["status"] == evidence.CLEAR, result
+
+
+def test_rotated_snapshot_checkpoint_matches_final_cold_receipt(
+    voter_plan, rolling_plan, tmp_path
+):
+    """Replay the same audited snapshot through an empty and a complete rollout."""
+    plan, reports, document, _ = rolling_plan
+    now = voter_plan[-1]
+    recovery = plan["voter_recovery"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    scope["inventory"] = inventory
+    items = json.loads(inventory.read_bytes())
+    root = "af" * 16
+    recovery["roster"][0]["data_root_id"] = root
+    owner = f"antfly/data-raft/wal/v1/{root}/17/1"
+    node = "replica/1/group-17/node-1"
+    wal = next(row for row in items["copies"] if row["ref"] == "live-1")
+    wal.update(path=f"{node}/raft-log/state-wal/directory.key", owner=owner)
+    local = reports["local"]
+    identity = _add_transfer(items, local, node, "state-27-2.snap", owner, "bb" * 32)
+    local["copies"][-1]["wrapping_key_id"] = "new"
+    scope["raft_snapshot_transfer_scopes"] = [identity["transfer_scope"]]
+    inventory.write_text(json.dumps(items))
+    _bind_live_owners(voter_plan, {})
+    keys = ["new", "payload", "native", "witness"]
+    recovery["rolling"]["cluster-1"]["keyrings"]["1"] = keys
+    document["voters"][0]["restart"]["available_keys"] = keys
+    document["final"]["cluster-1"]["live_inputs"]["1"]["available_keys"] = keys
+
+    scan = evidence.FleetEvidence(["old"], manifest=True)
+    scan.envelope_bindings = evidence.match_local_inventory(
+        inventory.read_bytes(),
+        local,
+        scan.directory_paths,
+        inventory_dir=tmp_path,
+        directory_owners=scan.directory_owners,
+        raft_packages=scan.raft_packages,
+    )
+    resources = {}
+    for copy in local["copies"]:
+        row = dict(
+            resource=dict(ref=copy["ref"], format=copy["format"]),
+            sha256=copy["expected_sha256"],
+        )
+        resources[copy["ref"]] = row
+        scan.receipts.register(row)
+    pin = dict(plan_sha256="ca" * 32, completion_sha256="cb" * 32, device=11, inode=45)
+    scan.snapshot_rotations = [
+        dict(pin, owner=owner, wal="live-1", successor="new", snapshots=["cut"])
+    ]
+
+    def verify(progress):
+        state = dict(version=2, voters=[], final={}) if progress else document
+        raw = json.dumps(state).encode()
+        return evidence.match_voter_recovery(
+            dict(recovery, sha256=hashlib.sha256(raw).hexdigest()),
+            raw,
+            {"local": (scope, local, scan)},
+            ["old"],
+            now,
+            progress=progress,
+        )["rolling"]["voter_key_index"]
+
+    checkpoint = verify(True)
+    assert "voter_recovery" not in resources["live-1"]
+    assert checkpoint == verify(False)
+    assert [
+        use["ref"]
+        for use in checkpoint["new"]
+        if use.get("raft_snapshot_rotation") == pin
+    ] == ["live-1"]
+    assert resources["live-1"]["voter_recovery"]["raft_snapshot_rotation"] == pin
+    assert "raft_snapshot_rotation" not in resources["live-2"]["voter_recovery"]
+    assert "voter_recovery" not in resources["cut"]
+    scan.receipts.require_complete("voter_recovery")

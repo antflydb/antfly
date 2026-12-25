@@ -12100,6 +12100,15 @@ can still show a transfer key in use. Retiring a predecessor requires
 rolling recovery of the same voter, including its WAL and snapshot keys.
 A replacement disk or unrelated voter cannot supply that evidence.
 
+The rolling key index and the WAL's cold recovery receipt carry the same
+`raft_snapshot_rotation` record. It contains the approved plan and
+completion hashes and the original node directory's device and inode.
+With `verify_restart_files` or `verify_mounted_files`, a different
+directory at the same path fails verification even if all bytes match.
+Use a new approval for a replacement mount. A retained snapshot appears
+as a dependency of the WAL. The voter receipt alone does not establish
+that each retained snapshot was independently restored.
+
 Rewrap `raft-log/state-wal` with `storage rewrap-directory-primary`
 separately. Replacing one name leaves other hard links on their original
 key. If interrupted, check every name and finish the rotation before

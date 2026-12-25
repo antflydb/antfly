@@ -222,6 +222,18 @@ class RestartFiles:
                     "directory.key",
                 ) and validate_wal_owner(item["owner"]):
                     raft_directories.add(path.parents[2] / "snapshots")
+                if "raft_snapshot_rotation" in use:
+                    pin = use["raft_snapshot_rotation"]
+                    root = path.parents[2]
+                    info = root.lstat()
+                    if (
+                        path.parts[-3:] != ("raft-log", "state-wal", "directory.key")
+                        or not stat.S_ISDIR(info.st_mode)
+                        or root.resolve(strict=True) != root
+                        or (info.st_dev, info.st_ino) != (pin["device"], pin["inode"])
+                    ):
+                        raise ValueError("restart voter differs from snapshot rotation")
+                    observed.add((root, file_generation(info)))
                 if "snapshot_ref" in use:
                     image = copies.get(use["snapshot_ref"])
                     if (

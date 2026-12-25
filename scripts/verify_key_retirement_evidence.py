@@ -1120,7 +1120,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         {
             name: scan.rotation_bindings
             for name, (_, _, scan) in reports.items()
-            if scan.rotated_voters
+            if scan.rotated_voters or scan.snapshot_rotations
         }
     ):
         results[scope_id].update(
@@ -2118,6 +2118,7 @@ def match_voter_recovery(
     owners = LiveReplicaOwners()
     planned_by_scope = {}
     snapshot_locations = {}
+    snapshot_pins = {}
     for member in planned.values():
         planned_by_scope.setdefault(member["scope_id"], []).append(member)
     for scope, (entry, report, scan) in reports.items():
@@ -2129,6 +2130,10 @@ def match_voter_recovery(
                 planned_by_scope.get(scope, ()),
                 recovery.get("rolling"),
             )
+            for rotation in scan.snapshot_rotations:
+                snapshot_pins[scope, rotation["wal"]] = raft_rotation.restart_pin(
+                    rotation
+                )
         if scan.rotated_voters:
             voter_rotation.require_live_roster(
                 scan.rotated_voters,
@@ -2273,6 +2278,7 @@ def match_voter_recovery(
             indexes,
             history=history,
             raft_packages=raft_packages,
+            snapshot_pins=snapshot_pins,
         )
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
@@ -2328,6 +2334,7 @@ def match_voter_recovery(
                         rotation_plan_sha256=rotation.plan_sha256
                         if rotation and ref in rotation.refs
                         else None,
+                        snapshot_pin=snapshot_pins.get((receipt["scope_id"], ref)),
                         transition_sha256=transition_sha256,
                     )
     return result
@@ -2790,6 +2797,7 @@ def check_local_mounts(reports, restored, result, generations, verify):
     )
     for entry, _, scan in reports.values():
         if entry["audit"] == LOCAL:
+            raft_rotation.check_mounts(scan.snapshot_rotations, generations.observed)
             voter_rotation.check_rotation_mounts(
                 scan.rotated_voters, generations.observed
             )
@@ -3296,6 +3304,16 @@ def reconcile(
                             ),
                             fleet.rotation_bindings.keyrings,
                         )
+                        for rotation in fleet.snapshot_rotations:
+                            store = rotation["store_id"]
+                            owner = rotation["owner"]
+                            if (
+                                store in fleet.rotation_bindings.stores
+                                or owner in fleet.rotation_bindings.raft_wals
+                            ):
+                                raise ValueError("duplicate rotated Raft WAL store")
+                            fleet.rotation_bindings.stores.add(store)
+                            fleet.rotation_bindings.raft_wals.add(owner)
                         result["raft_snapshot_rotations"] = fleet.snapshot_rotations
                     if replica_members is not None:
                         replica_members.clear()

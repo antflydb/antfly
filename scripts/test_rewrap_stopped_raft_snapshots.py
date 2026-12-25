@@ -343,3 +343,98 @@ def test_retirement_replays_approved_snapshot_cut(stopped, tmp_path, fault):
         (observed,) = check()
         assert observed["predecessors"] == ["old"]
         assert observed["snapshots"] == sorted(plan["snapshots"])
+
+
+def test_rotated_voter_mount_and_restart_evidence(stopped, tmp_path):
+    import shutil
+    from recovery import raft_rotation
+    from recovery.evidence import (
+        RecoveryReceiptIndex,
+        file_generation,
+        raft_snapshot_uses,
+        voter_key_index,
+    )
+    from recovery.generations import current_generations
+    from recovery.restart_files import RestartFiles
+
+    root, args, _ = stopped
+    plan = json.loads((tmp_path / "plan").read_bytes())
+    completed = rotation.run([*args, "--advance", "--batch-size", "2"])
+    wal = root / "raft-log/state-wal/directory.key"
+    wal.write_bytes(b"successor envelope")
+    inventory = rotation.collect([(root, plan["owner"], plan["transfer_scope"])])
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(inventory))
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=path.name,
+        inventory_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    item = next(row for row in inventory["copies"] if row["format"] == "directory_key")
+    ref = item["ref"]
+    digest = item["sha256"]
+    audit = dict(
+        ref=ref,
+        object_id=plan["wal_receipt"]["store_id"],
+        wrapping_key_id="new",
+        expected_sha256=digest,
+    )
+    cuts = [
+        dict(row, ref=name, expected_sha256=row["sha256"])
+        for name, row in completed["snapshots"].items()
+    ]
+    entry = dict(
+        inventory=path,
+        raft_snapshot_transfer_scopes=[plan["transfer_scope"]],
+        raft_snapshot_rotations=[
+            dict(root=str(root), plan_sha256=args[-1], completion_sha256="bc" * 32)
+        ],
+    )
+    (summary,) = raft_rotation.reconcile(
+        entry,
+        inventory["copies"],
+        dict(copies=[audit, *cuts]),
+        lambda pin, field: dict(plan if field == "plan" else completed),
+        {},
+    )
+    pin = raft_rotation.restart_pin(summary)
+    index = voter_key_index(
+        {"cluster": {"order": ["4"]}},
+        {("cluster", "4"): dict(scope_id="local", stores={ref: "new"})},
+        {"local": {ref: audit}},
+        raft_packages={("local", ref): list(raft_snapshot_uses(cuts))},
+        snapshot_pins={("local", ref): pin},
+    )
+    assert [
+        use["raft_snapshot_rotation"]
+        for uses in index.values()
+        for use in uses
+        if "raft_snapshot_rotation" in use
+    ] == [pin]
+    assert {use["snapshot_ref"] for use in index["transfer"]} == set(
+        completed["snapshots"]
+    )
+    recovery = RecoveryReceiptIndex()
+    row = dict(resource=dict(format="directory_key", ref=ref), sha256=digest)
+    recovery.register(row)
+    receipt = dict(
+        recovered_at="2026-12-24T00:00:00Z",
+        cluster="cluster",
+        voter="4",
+        rollout="one",
+        stores={ref: dict(store_id=audit["object_id"], envelope_sha256=digest)},
+    )
+    recovery.voter(ref, receipt, "fa" * 32, None, snapshot_pin=pin)
+    assert row["voter_recovery"]["raft_snapshot_rotation"] == pin
+    files = RestartFiles(tmp_path, [scope])
+    observed = files.check("cluster", ["4"], index)
+    raft_rotation.check_mounts([summary], dict(observed))
+    previous = tmp_path / "previous"
+    root.rename(previous)
+    shutil.copytree(previous, root)
+    assert not current_generations(observed)
+    with pytest.raises(ValueError, match="mounted Raft voter"):
+        raft_rotation.check_mounts([summary], {root: file_generation(root.stat())})
+    with pytest.raises(ValueError, match="restart voter"):
+        files.check("cluster", ["4"], index)

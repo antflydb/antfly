@@ -293,18 +293,27 @@ def test_retained_key_roster_bound_across_voters():
             keyring_ids(ring | change, pins, retained=True)
 
 
-@pytest.mark.parametrize("fault", [None, "root", "store", "roster", "active"])
-def test_cross_scope_rotation_claims(fault):
+@pytest.mark.parametrize(
+    "fault", [None, "root", "store", "roster", "active", "raft_wal"]
+)
+@pytest.mark.parametrize("snapshot_only", [False, True])
+def test_cross_scope_rotation_claims(fault, snapshot_only):
     import verify_key_retirement_evidence as evidence
 
     reports, results = {}, {}
     targets = ["prior"]
     for scope in ("alpha", "beta", "gamma", "other"):
         scan = evidence.FleetEvidence(targets)
-        scan.rotated_voters[scope] = object()
+        if snapshot_only:
+            scan.snapshot_rotations = [dict(wal="wal")]
+        else:
+            scan.rotated_voters[scope] = object()
         binding = scan.rotation_bindings
         binding.roots.add("alpha" if scope == "beta" and fault == "root" else scope)
         binding.stores.add("alpha" if scope == "beta" and fault == "store" else scope)
+        binding.raft_wals.add(
+            "alpha" if scope == "beta" and fault == "raft_wal" else scope
+        )
         digest = ("a" if scope != "other" else "b") * 64
         ring = dict(id="old", ids=["old", "prior"], sha256=digest)
         if scope == "beta":
