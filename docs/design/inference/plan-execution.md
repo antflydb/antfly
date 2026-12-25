@@ -6846,18 +6846,253 @@ GB10's 1899x ports are in use by other jobs.
 
 ### Not done
 
-- Inkling 2 CUDA prefill under 8,192 tokens (the wide-prefill threshold),
-  Inkling 2 decode at 510k, and Inkling 2 Metal prefill and short-context
-  decode against llama.cpp.
+- Inkling 2 decode behind its fastest reference: CUDA at 136 tokens (24.1
+  against llama.cpp's 22.0 ms), 3,859 (28.8 against 24.7), 132k (46.3
+  against 41.5) and 510k (117 against vLLM's 84, not re-measured), and Metal
+  at 136 tokens (32.0 against 27.7). CUDA prefill under 8,192 tokens and
+  Metal prefill are fixed (see Inkling 2 Mini prefill and decode against its
+  references).
 - Decider attention past 8,192 keys (cuDNN graph and per-group planner
   limits) and inputs past 40,000 tokens.
 - DiffusionGemma's server on the resident BF16 path, its scratch estimate
   past a few thousand prompt tokens, and `generate`'s prefill against vLLM.
-- No release binary carries the KV-cap change; its rows used the
-  equivalent `--kv-budget-mb`. Inkling 2 at 1,048,576 tokens,
+- Inkling 2 at 1,048,576 tokens,
   DiffusionGemma at 262,144 and Decider past 131,072 were not run on any
-  engine; Inkling 2 at 132k on the 36 GB Mac failed on both engines under
-  that host's memory pressure.
+  engine; llama.cpp at 132k on the 36 GB Mac failed under that host's
+  memory pressure and was not retried (ours served it later with the host
+  idle).
+
+
+## Inkling 2 Mini prefill and decode against its references, 2026-12-25
+
+The previous section left Inkling 2 Mini behind its fastest reference in
+CUDA prefill under 8,192 tokens, in Metal prefill at every depth and Metal
+decode at short depth, and in CUDA decode at depth. This round found and
+fixed the two prefill causes and part of the Metal decode gap. "Measured"
+below means timed or traced on the named host in this round; "inferred"
+means derived from those measurements without a direct test.
+
+In short: CUDA prefill is now ahead of vLLM and llama.cpp at 136 and
+3,859 tokens (it already was from 35k), Metal prefill is ahead of llama.cpp
+at 136, 3,859 and 35,224 tokens, and Metal decode is ahead from 3,859
+tokens. Metal decode at 136 tokens (32.0 against 27.7 ms) and CUDA decode
+were not closed.
+
+### CUDA prefill under 8,192 tokens
+
+Cause (measured). `preferredPrefillRows` chose 2,304-row chunks only for
+prompts of at least 8,192 tokens, and every prompt also took its first 64
+tokens in 16-row chunks. A 16-row chunk reads nearly every routed expert
+(16 rows × 8 routes over 128 experts), so the cost per chunk is close to a
+full weight pass. One ReleaseFast binary with the two thresholds read from
+temporary environment probes, `chat` on the GB10, warm second request,
+24 tokens (TTFT, ms):
+
+| Schedule | 132 tokens | 3,855 tokens |
+| --- | ---: | ---: |
+| before: 16-row chunks under 8,192 tokens, 16-row first 64 | 634 | 19,543 |
+| 2,304-row chunks from 17 tokens, 16-row first 64 | 407 | 1,297 |
+| 2,304-row chunks from 17 tokens, no 16-row prefix | **162** | **1,049** |
+| vLLM / llama.cpp (server prefill, previous section) | 204 / 330 | 1,390 / 3,173 |
+
+Agreement (measured). vLLM serving the same checkpoint scored each 64-token
+continuation teacher-forced (`prompt_logprobs`), so every position is judged
+on our own prefix: the count is how many of our tokens are vLLM's argmax
+there, and the gap is vLLM's best logprob minus ours where it is not.
+
+| Prompt | Schedule | vLLM argmax | Same prefix as vLLM's greedy | Positions that are not vLLM's argmax (gap, nats) |
+| --- | --- | ---: | ---: | --- |
+| 132 tokens | before | 60 / 61 | 19 | 35 (0.062) |
+| 132 tokens | wide, no prefix | 61 / 63 | 19 | 35 (0.062), 54 (0.110) |
+| 3,855 tokens | before | 58 / 60 | 0 | 0 (0.060), 31 (0.235) |
+| 3,855 tokens | wide, 16-row prefix | 58 / 64 | 0 | six, up to 1.113 |
+| 3,855 tokens | wide, no prefix | **64 / 64** | **48 (all compared)** | none |
+
+The narrow schedule parts from vLLM at the first generated token of the
+3,855-token prompt (a 0.06-nat near tie); the wide schedule without the
+prefix reproduces vLLM's greedy continuation. The 16-row prefix was a
+2026-11 mitigation for the 32- and 64-row schedules' logit gates against
+Transformers (CUDA.md); with 2,304-row chunks it makes agreement with the
+same-weights reference worse, so serving drops it.
+
+Fix: serving (the HTTP session and `inkling2_generate`) prefills every
+batched prompt in 2,304-row chunks from its first token, still falling back
+to 16 rows while another stream holds the GPU. Training's feature capture
+keeps its qualified schedule (`trainingPrefillRows`,
+`training_prefill_prefix`), since its qualification against PyTorch was not
+rerun.
+
+After (measured): the release binary of this commit on the GB10,
+`inkling2/reference.sh depth ours 2,75,690,2600 64 3` with no budget flags
+(the unified-pool KV cap from the previous section now carries the 132k
+row), medians of the warm requests; the references are the previous
+section's rows:
+
+| Prompt tokens | Prefill ms: before → after / vLLM / llama.cpp | Decode ms a token: after / vLLM / llama.cpp | Device MiB: before → after / llama.cpp |
+| ---: | --- | --- | --- |
+| 136 | 680 → **185** / 204 / 330 | 24.1 / 26.0 / **22.0** | 21,488 → 21,544 / 21,813 |
+| 3,859 | 19,928 → **1,075** / 1,390 / 3,173 | 28.8 / 27.2 / **24.7** | 21,740 → 23,169 / 21,823 |
+| 35,224 | 10,360 → **10,123** / 12,967 / 36,932 | **30.6** / 31.3 / 31.1 | 24,158 → 24,158 / 21,823 |
+| 132,634 | 48,797 (with `--kv-budget-mb`) → **48,666** / 61,713 / 206,462 | 46.3 / 43.9 / **41.5** | 27,202 → 27,208 / 21,823 |
+
+The 2,304-row workspace a short prompt now reserves raises its device
+memory: 23.2 GB at 3,859 tokens, 6% above llama.cpp's 21.8 GB (it was
+level). Decode is unchanged by this commit.
+
+### Metal prefill
+
+Attribution (measured): `ANTFLY_METAL_TRACE_ENCODER_TIMING=1` with
+encoder coalescing off on the M4 Max (wolfspider), 3,855 tokens through
+`chat` (44.1 s of traced GPU time):
+
+| Kernel | Share | Per call |
+| --- | ---: | ---: |
+| `antfly_routed_block_scaled_bf16_grouped_wide` (scalar grouped expert projection) | 72.6% | 22.9 ms |
+| `antfly_dense_bf16_projection_reuse4_full` | 9.7% | 1.9 ms |
+| `antfly_dense_bf16_projection_simd4` | 8.5% | 0.95 ms |
+| `antfly_paged_relative_gqa_d128_bf16_partial_reuse3` | 2.7% | 1.36 ms |
+
+Cause: only `Decoder.loadGguf` selected the packed-expert and matrix
+schedules (`tuned_packed`, `prefer_matrix`); the server loads the released
+safetensors checkpoint through `Decoder.load`, which kept the untuned
+"batch-invariant" schedule. With the two existing rollback switches forced
+on (`ANTFLY_METAL_ROUTED_EXPERT_MMA=1 ANTFLY_METAL_DENSE_BF16_MATRIX=1`)
+the same binary prefilled 3,855 tokens in 10.1 s instead of 45.7 s with the
+same 24-token text. Traced again, the MXFP8 layers' routed matrix tile was
+the slowest per call (16.9 ms against 5.4 ms for NVFP4): it decoded every
+weight through the generic per-element path.
+
+Fixes:
+
+- `Decoder.load` takes the same serving schedules as the GGUF load
+  (`useServingSchedules`); adapters still switch them off
+  (`useAdapterNumerics`).
+- `antfly_routed_block_scaled_bf16_mma16_mxfp8_vector` (lib/tile
+  `block_scaled.zig`): each lane decodes sixteen E4M3 values under one E8M0
+  scale; both factors and their product are exact, so the tile's inputs are
+  the generic path's. Measured 2.06 ms against 8.19 ms a call for a
+  132-token prompt.
+- `antfly_dense_bf16_projection_row_wide` (lib/tile
+  `dense_bf16_projection.zig`): one-row projections that opt into matrix
+  schedules load eight BF16 values a lane into four-wide FMA chains, two
+  columns a SIMD group; it carries the decode projections and the
+  vocabulary head. Measured decode 33.1 → 32.0 ms a token at 132 tokens.
+
+Batched prefill is no longer bit-identical to row-at-a-time decoding under
+these schedules (it was by construction before). The released-checkpoint
+test now bounds the difference: 0.49 between row-at-a-time and one 16-row
+chunk and 1.27 between 64- and 256-row chunks of 273 tokens, same winners
+(measured).
+
+Before and after (measured), the M4 Max on wolfspider, `inkling2/reference.sh
+depth ours` (64 greedy tokens, medians of the warm requests: two at 136
+tokens, three at 3,859, three at 35,224 across two server runs, one at
+132,634 including the model load). llama.cpp is the previous section's row
+(its GGUF is no longer on the host); "footprint + resident" is how that
+section counted llama.cpp's memory, whose weights are mapped:
+
+| Prompt tokens | Prefill ms: before → after / llama.cpp | Decode ms a token: before → after / llama.cpp | Device MiB after / llama.cpp footprint + resident |
+| ---: | --- | --- | --- |
+| 136 | 1,608 → **337** / 487 | 44.9 → 32.0 / **27.7** | 19,459 / 18,369 |
+| 3,859 | 44,120 → **8,447** / 9,915 | 47.2 → **34.6** / 43.5 | 19,459 / 21,720 |
+| 35,224 | 469,329 → **100,330** / 133,225 | 49.1 → **37.7** / 98.1 | 20,483 / 23,472 |
+| 132,634 | refused → **724,805** (with the load) / failed (Metal out of memory) | – → **47.8** / – | 23,555 / – |
+
+At 132,634 tokens the host had 92% of its memory free this time and ours
+served the request; llama.cpp's failure is the previous section's, under
+that run's memory pressure, and was not retried.
+
+Agreement (measured), both backends after these changes: vLLM on the
+GB10 scored the last 64-token server continuation at each depth of both
+backends teacher-forced, with the exact prompt each request answered (`depth_bench` prefixes "Run <n>. "): Metal against the
+same-weights reference, since llama.cpp's GGUF requantizes the dense weights
+and is no longer on the Mac. At 136 tokens the request forces 64 tokens past
+the end of the message, which the text loses, so only the 55 tokens before
+it are compared there.
+
+| Prompt tokens | Backend | vLLM argmax | Positions that are not (gap, nats) |
+| ---: | --- | ---: | --- |
+| 136 | CUDA | 53 / 55 | 30 (0.007), 39 (0.548) |
+| 136 | Metal | 54 / 55 | 30 (0.007) |
+| 3,859 | CUDA | 63 / 64 | 0 (0.104) |
+| 3,859 | Metal | 62 / 64 | 0 (0.104), 30 (0.149) |
+| 35,224 | CUDA | 62 / 64 | 0 (0.280), 5 (0.041) |
+| 35,224 | Metal | 60 / 64 | 30 (0.273), 41 (0.131), 52 (0.293), 58 (0.091) |
+| 132,634 | CUDA | 62 / 64 | 0 (0.322), 1 (0.070) |
+| 132,634 | Metal | 57 / 59 | 32 (0.400), 40 (0.383) |
+
+Every position that is not vLLM's argmax is within 0.55 nats of it.
+
+### Metal decode at short depth
+
+Not closed: 32.0 against llama.cpp's 27.7 ms a token at 136 tokens. With
+encoder coalescing on, each decode frame is three command encoders and
+31.4 ms of GPU time against 31.5 ms of wall time a token (measured), so
+decode is GPU-bound, not host-bound. The traced per-kernel split (coalescing
+off, which inflates small kernels by about half) puts the one-row
+projections at about 11 ms, the routed NVFP4 experts at 5.6 ms, the
+residual depth mix at 4.0 ms (117 one-threadgroup dispatches a token) and
+attention at 2.9 ms of a 50 ms traced frame, across about 1,400 dispatches.
+Bytes moved a token are about 5.1 GB (BF16 dense and vocabulary weights,
+NVFP4/MXFP8 experts) against about 3.5 GB for llama.cpp's Q8_0 dense
+weights (inferred from the tensor shapes), so at equal efficiency the BF16
+checkpoint is the slower one; ours runs at about 160 GB/s and llama.cpp at
+about 126 GB/s (inferred). Splitting one-row attention keys four times
+finer (32-key spans) was tried and measured no change; it was reverted.
+
+### CUDA decode
+
+Not closed; attributed. A temporary profiling build (graph replay off,
+`cuStreamSynchronize` after each launch, time summed per kernel) on the
+GB10, the difference of 72- and 8-token requests on the 132-token prompt
+(55 decode steps). Synchronizing adds a floor of about 40 µs a launch, so
+the column after it subtracts that floor (inferred):
+
+| Kernel (one decode token) | Calls | Synced µs | Less the floor, µs |
+| --- | ---: | ---: | ---: |
+| NVFP4 expert gate/up with SwiGLU (`..._input_stream_swiglu_m16n8k16`) | 45 | 7,778 | ≈5,980 |
+| BF16 attention projections (`dense_interleaved_stream_*`, three entries) | 98 | 14,075 | ≈10,155 |
+| NVFP4 expert down (`..._input_stream_m16n8k16`) | 45 | 5,020 | ≈3,220 |
+| MXFP8 experts (both projections) | 8 | 1,559 | ≈1,230 |
+| greedy head shortlist and refinement | 2 | 1,394 | ≈1,315 |
+| residual depth mixes (two entries) | 114 | 7,071 | ≈2,510 |
+| attention (`parallel_chunks` and the sink/gate reduce) | 98 | 5,225 | ≈1,305 |
+
+The BF16 projections read 2.5 GB a token (48 visits × 52 MB) and run near
+the GB10's bandwidth (about 250 GB/s, inferred); llama.cpp's Q8_0 copies of
+the same weights are 1.33 GB, about 4.3 ms less at 273 GB/s. That is the
+136-token gap (24.1 against 22.0 ms): against vLLM, which keeps BF16, ours is
+ahead (26.0). The experimental `--int8-attention` path (CUDA.md, 21.2 ms a
+token at 48 tokens) moves the same bytes as llama.cpp but changes greedy
+continuations; it has not been checked against vLLM.
+
+With depth the gap is the global decode attention
+(`page16_global_decode_chunks`, eight global visits a token). From the
+depth rows (inferred): going from 136 to 132,634 tokens adds 22.2 ms a token
+on ours for about 4.5 GB of KV read (about 200 GB/s), 17.9 ms on vLLM (about
+250 GB/s) and 19.5 ms on llama.cpp. The kernel walks each 48-key tile with
+one warp a key and keeps the value sum in ascending-key FMA order on three
+warps; its two-byte lane loads and serial value pass are the candidates. An
+unsynchronized profile of the 35k server could not attribute it (launches
+were back-pressured, not timed).
+
+### Not done
+
+- Metal decode at 136 tokens: 32.0 against llama.cpp's 27.7 ms, GPU-bound
+  across about 1,400 dispatches a token. Candidates: fewer, wider
+  dispatches for the one-threadgroup residual mixes and gated residuals,
+  and the BF16 bytes above.
+- CUDA decode behind llama.cpp at 136, 3,859 and 132,634 tokens (BF16
+  attention weights; global decode attention at about 200 GB/s) and behind
+  vLLM at 510k (not re-measured this round).
+- CUDA device memory: 23.2 GB at 3,859 tokens (6% over llama.cpp) and
+  27.2 GB at 132k (25% over, unchanged). After each request the device
+  returns to 21.4 GB, so the excess is the request's KV and its 2,304-row
+  workspace; about 1.5 GB of the gap to llama.cpp is BF16 against Q8_0 dense
+  weights (inferred from the shapes).
+- Metal token ids against llama.cpp were not re-run: the GGUF was deleted
+  from wolfspider for disk, and its 17 GB would leave about 16 GB free there.
+  Metal was scored against vLLM instead.
 
 ## Not done
 
