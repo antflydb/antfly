@@ -124,7 +124,8 @@ pub const WalOpenRequest = extern struct {
     no_sync: u8 = 0,
     read_only: u8 = 0,
     model_commit_backend_completions: u8 = 0,
-    _reserved0: [5]u8 = @splat(0),
+    disable_compression: u8 = 0,
+    _reserved0: [4]u8 = @splat(0),
 };
 
 pub const WalOpenResult = extern struct {

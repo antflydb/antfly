@@ -1784,6 +1784,7 @@ const TestWalOptions = struct {
     group_commit_max_requests: usize = 64,
     commit_backend: CommitBackend = .adaptive,
     no_sync: bool = false,
+    disable_compression: bool = false,
     read_only: bool = false,
     model_commit_backend_completions: bool = false,
 
@@ -1885,7 +1886,13 @@ test "opaque WAL preserves durable operations and exact failure identity" {
 
     const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
     defer std.testing.allocator.free(path_z);
-    var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{});
+    var rejected_open: abi.WalOpenResult = .{};
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_open(&.{
+        .path = .fromSlice(path),
+        .disable_compression = 2,
+    }, &rejected_open));
+    try std.testing.expect(rejected_open.handle == null);
+    var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{ .disable_compression = true });
     defer wal.close();
     try wal.admitAppendBytes(5);
     try std.testing.expectError(error.WalRecordTooLarge, wal.admitAppendBytes(std.math.maxInt(usize)));

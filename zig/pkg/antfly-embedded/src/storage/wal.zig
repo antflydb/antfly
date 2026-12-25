@@ -62,6 +62,7 @@ pub const StorageBackend = enum {
 pub const WalOptions = struct {
     map_size: usize = 64 * 1024 * 1024, // 64MB default
     no_sync: bool = false,
+    disable_compression: bool = false,
     artificial_sync_delay_ns: u64 = 0,
     group_commit_window_ns: u64 = 0,
     group_commit_max_requests: usize = 64,
@@ -1291,6 +1292,7 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
             }
 
             var lsm_options = opts.lsm_options;
+            if (opts.disable_compression) lsm_options.table_block_compression = .none;
             lsm_options.backend.read_only = opts.read_only;
             if (opts.read_only) lsm_options.backend.create_if_missing = false;
             lsm_options.backend.durability = if (opts.no_sync) .none else lsm_options.backend.durability;
