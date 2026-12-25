@@ -4276,6 +4276,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 {"name": "blocks"},
                 {"name": "notes"},
                 {"name": "through"},
+                {"name": "references"},
             ],
         },
     )
@@ -4304,9 +4305,19 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 "middle": {
                     "body": "public middle",
                     "source": "secret",
-                    "_edges": {"manual": {"through": [{"target": "leaf"}]}},
+                    "_edges": {
+                        "manual": {
+                            "through": [{"target": "leaf"}],
+                            # Same key, different table. A reverse read by
+                            # key alone would admit a second, incorrect row.
+                            "references": [{"target": "destination"}],
+                        }
+                    },
                 },
-                "leaf": {"body": "public leaf"},
+                "leaf": {
+                    "body": "public leaf",
+                    "_edges": {"manual": {"references": [qualified]}},
+                },
             },
             "sync_level": "enrichments",
         },
@@ -4368,40 +4379,51 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             assert marker not in result.text
             assert '"graph_results"' not in result.text
 
-    def junction(allowed):
-        # The two endpoints read public fields. Only the middle binding
-        # consumes a generated artifact, from a separate source table.
-        query = _manual_match(mode="compute", target_table=None)
+    def junction(allowed, *, remote=False):
+        # Only the middle binding consumes a generated artifact. The local
+        # chain and the shared remote target have independent source grants.
+        query = _manual_match(
+            mode="compute", target_table="targets" if remote else None
+        )
         matches = query["graph_queries"]["matches"]
         matches["match"]["nodes"]["a"]["filter"] = {"ids": ["origin"]}
         matches["match"]["nodes"]["c"] = {}
-        matches["match"]["edges"] = [
-            {"from": "a", "to": "b", "types": ["through"]},
-            {"from": "b", "to": "c", "types": ["through"]},
-        ]
+        if remote:
+            # origin -> targets.destination <- leaf. Both adjacency reads
+            # must use links.manual, even when starting from the target.
+            matches["match"]["edges"].append(
+                {"from": "c", "to": "b", "types": ["references"], "direction": "out"}
+            )
+            expected, protected = "public destination", marker
+        else:
+            matches["match"]["edges"] = [
+                {"from": "a", "to": "b", "types": ["through"]},
+                {"from": "b", "to": "c", "types": ["through"]},
+            ]
+            expected, protected = "public middle", bridge_marker
+            query["evaluate"]["compute"]["publication"] = {
+                "field": "b.document._artifacts.bridge.value"
+            }
         matches["return"]["bindings"].append("c")
         evaluate = query.pop("evaluate")
-        result = api.request_raw("POST", "/tables/links/query", json=query)
+        result = api.request_raw("POST", "/tables/links/query", json=query, timeout=30)
         assert result.status_code == 200, result.text
         (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
-        assert row["b"]["document"] == {"body": "public middle"}
+        assert row["b"]["document"] == {"body": expected}
+        assert row["c"]["key"] == "leaf"
         assert row["c"]["document"] == {"body": "public leaf"}
-        assert bridge_marker not in result.text
-        evaluate["compute"]["publication"] = {
-            "field": "b.document._artifacts.bridge.value"
-        }
+        assert marker not in result.text and bridge_marker not in result.text
         query["evaluate"] = evaluate
-        result = api.request_raw("POST", "/tables/links/query", json=query)
+        result = api.request_raw("POST", "/tables/links/query", json=query, timeout=30)
         if allowed:
             assert result.status_code == 200, result.text
             graph = result.json()["responses"][0]["graph_results"]["matches"]
-            assert bridge_marker in str(graph["computed"][0]["publication"])
+            (publication,) = graph["computed"]
+            assert protected in str(publication["publication"])
         else:
             assert result.status_code == 403, result.text
-            assert (
-                bridge_marker not in result.text
-                and '"graph_results"' not in result.text
-            )
+            assert marker not in result.text and bridge_marker not in result.text
+            assert '"graph_results"' not in result.text
 
     def check(allowed):
         _as(api, reader, reader)
@@ -4473,6 +4495,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             assert result.status_code == 403, result.text
             assert marker not in result.text
         optional_target(allowed)
+        junction(allowed, remote=True)
         for projection in ("_artifacts.brief", "_artifacts"):
             response = walk(["body", projection])
             if allowed:
@@ -4508,6 +4531,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 marker not in protected.text and '"graph_results"' not in protected.text
             )
         optional_target(allowed)
+        junction(allowed, remote=True)
 
     def public_ready():
         response = walk(["body"])

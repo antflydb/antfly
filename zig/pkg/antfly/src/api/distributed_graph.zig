@@ -2176,11 +2176,13 @@ fn requireArtifactPatternNodes(
         if (node.table == null) continue;
         const anchor = anchor_alias orelse return error.UnsupportedQueryRequest;
         if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
+        // Multiple local sources may point at the same qualified target.
+        // MATCH resolves a reverse probe from that binding against the
+        // declared source alias's index. Validate every incident edge,
+        // including those after the first admissible one.
         var terminal = false;
         for (group.edges) |edge| {
-            if (!try artifactTerminalStep(node.alias, edge)) continue;
-            if (terminal) return error.UnsupportedQueryRequest;
-            terminal = true;
+            if (try artifactTerminalStep(node.alias, edge)) terminal = true;
         }
         if (!terminal) return error.UnsupportedQueryRequest;
         try requireArtifactPredicates(node.alias, group.predicates);
@@ -15497,6 +15499,27 @@ test "artifact graph expansion scopes every named traversal before fanout" {
     try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
     pattern.edges = &.{.{ .from = "origin", .to = "target" }};
     try requireArtifactTraversal(alloc, request);
+    {
+        const original_nodes = pattern.nodes;
+        const original_edges = pattern.edges;
+        defer pattern.nodes = original_nodes;
+        defer pattern.edges = original_edges;
+        pattern.nodes = &.{ original_nodes[0], original_nodes[1], .{ .alias = "peer" } };
+        const shared = graph_pattern_mod.MatchEdge{ .from = "peer", .to = "target" };
+        pattern.edges = &.{ original_edges[0], shared };
+        try requireArtifactTraversal(alloc, request);
+        for ([_]graph_pattern_mod.MatchEdge{
+            .{ .from = "target", .to = "peer" },
+            .{ .from = "peer", .to = "target", .step = .{ .direction = .in } },
+            .{ .from = "peer", .to = "target", .step = .{ .direction = .both } },
+            .{ .from = "peer", .to = "target", .step = .{ .min_hops = 0 } },
+            .{ .from = "peer", .to = "target", .step = .{ .max_hops = 2 } },
+        }) |unsafe_edge| {
+            pattern.edges = &.{ original_edges[0], unsafe_edge };
+            try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+            try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+        }
+    }
     const distinct = graph_pattern_mod.MatchPredicate{ .not_equal = .{ .left = "origin", .right = "target" } };
     pattern.predicates = &.{ distinct, .{ .not_exists = pattern.edges } };
     try requireArtifactTraversal(alloc, request);
