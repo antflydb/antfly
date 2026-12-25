@@ -9,6 +9,15 @@ It has no Colony, Cloud account, PostgreSQL, or Antfly CLI dependency.
 `Runner` supplies a filesystem-backed, one-shot runtime; Colony supplies its own
 credential, staging, scheduling and durable job adapters around the same providers.
 
+## Proposed live source support
+
+The [federated search design](../../../docs/design/federated-source-search.md)
+describes how a live provider such as Slack could participate in ranked search
+alongside indexed sources. A live provider would answer a user request through
+a separate Go interface. It would never enter the acquisition runner or publish
+an exact-search binding. The Slack configuration below describes the existing
+indexed connector. Use it only where persistent ingestion is authorized.
+
 ## Self-hosted sync and search
 
 Build from this checkout:
