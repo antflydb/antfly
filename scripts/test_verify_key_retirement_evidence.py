@@ -4335,32 +4335,23 @@ def backup_plan(voter_plan, tmp_path):
     ).hexdigest()
     for voter in voters:
         voter["inventory_sha256"] = local["inventory_sha256"]
-    s3 = reports["s3"]
-    remote = s3["copies"][0]
+    s3_entry = next(e for e in plan["scopes"] if e["audit"] == evidence.S3)
+    pin, receipt, receipt_path = pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    receipt_path.write_text(json.dumps(receipt))
+    pin["report_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    s3_entry["archive_recoveries"] = [pin]
     copies = [
         {
-            "scope_id": name,
-            "inventory_sha256": reports[name]["inventory_sha256"],
-            "source": source,
-            "sha256": sha,
-            "recovered_at": reports[name]["completed_at"],
+            "scope_id": "local",
+            "inventory_sha256": local["inventory_sha256"],
+            "source": {"ref": ref},
+            "sha256": digest,
+            "recovered_at": local["completed_at"],
             "restored": True,
             "cold_reopen": True,
             "data_verified": True,
         }
-        for name, source, sha in (
-            ("local", {"ref": "daily"}, digest),
-            ("local", {"ref": "offline"}, digest),
-            (
-                "s3",
-                {
-                    "object_key": remote["object_key"],
-                    "version_id": remote["version_id"],
-                    "recovery_role_id": s3["recovery_role_id"],
-                },
-                remote["sha256"],
-            ),
-        )
+        for ref in ("daily", "offline")
     ]
     report = {"version": 1, "recovery_identity": "operator", "copies": copies}
     path = tmp_path / "backup-recovery.json"
@@ -4632,7 +4623,7 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
     plan, _, _, report, _, publish, now = backup_plan
     plan["backup_recovery"]["report_version"] = 2
     report["version"] = 2
-    first, second, _ = report["copies"]
+    first, second = report["copies"]
     for index, row in enumerate((first, second), start=1):
         row["lite_scan"] = dict(
             file_id=f"{index:032x}",
@@ -4784,7 +4775,7 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
     scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
     for voter in voters:
         voter["inventory_sha256"] = digest
-    first, second, _ = report["copies"]
+    first, second = report["copies"]
     for row in (first, second):
         row.update(
             inventory_sha256=digest,
@@ -4955,7 +4946,8 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["backup_recovery"] == {
         "status": "verified",
-        "copy_count": 3,
+        "copy_count": 2,
+        "s3_archive_count": 1,
         "sha256": plan["backup_recovery"]["sha256"],
     }
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
@@ -4984,10 +4976,7 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
         lambda r: r["copies"][0].update(scope_id="s3"),
         lambda r: r["copies"][1].update(inventory_sha256="ab" * 32),
         lambda r: r["copies"][1].update(sha256="ab" * 32),
-        lambda r: r["copies"][2]["source"].update(version_id="latest"),
-        lambda r: r["copies"][2]["source"].update(object_key="vault/other"),
-        lambda r: r["copies"][2]["source"].update(recovery_role_id="writer"),
-        lambda r: r["copies"][2].update(restored=1),
+        lambda r: r["copies"][0].update(restored=1),
         lambda r: r["copies"][1].update(cold_reopen=False),
         lambda r: r["copies"][0].pop("data_verified"),
         lambda r: r["copies"][0].update(recovered_at="2001-01-01T00:00:00Z"),
@@ -5050,10 +5039,57 @@ def test_backup_plan_requires_independent_pins(backup_plan, change):
         evidence.reconcile(path, lambda: now)
 
 
+@pytest.mark.parametrize(
+    "fault", ["missing", "summary", "duplicate", "role", "object", "version", "checks"]
+)
+def test_nonrolling_recovery_requires_exact_s3_drills(backup_plan, tmp_path, fault):
+    plan, reports, _, summary, _, publish, now = backup_plan
+    entry = next(scope for scope in plan["scopes"] if scope["id"] == "s3")
+    audit = reports["s3"]
+    copy = audit["copies"][0]
+    (pin,) = entry["archive_recoveries"]
+    if fault in ("missing", "summary"):
+        del entry["archive_recoveries"]
+    if fault in ("summary", "duplicate"):
+        summary["copies"].append(
+            dict(
+                scope_id="s3",
+                inventory_sha256=entry["inventory_sha256"],
+                source=dict(
+                    object_key=copy["object_key"],
+                    version_id=copy["version_id"],
+                    recovery_role_id=audit["recovery_role_id"],
+                ),
+                sha256=copy["sha256"],
+                recovered_at=audit["completed_at"],
+                restored=True,
+                cold_reopen=True,
+                data_verified=True,
+            )
+        )
+    if fault in ("role", "object", "version", "checks"):
+        path = tmp_path / pin["report"]
+        receipt = json.loads(path.read_bytes())
+        if fault == "role":
+            receipt["recovery_role_id"] = "writer"
+        elif fault == "object":
+            receipt["object_key"] = "vault/other"
+        elif fault == "version":
+            receipt["version"] = "latest"
+        else:
+            receipt["managed_restore"]["checks_sha256"] = "ec" * 32
+        path.write_text(json.dumps(receipt))
+        pin["report_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+
+
 def test_missing_s3_audit_cannot_reduce_required_recoveries(backup_plan):
-    _, reports, _, report, _, publish, now = backup_plan
+    _, reports, _, _, _, publish, now = backup_plan
     reports["s3"]["copies"].clear()
-    report["copies"].pop()
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
@@ -6423,7 +6459,8 @@ def test_lake_cache_nodes_share_path_but_have_independent_keys(lake_cache_plan):
     second.update(wrapping_key_id="previous", envelope_cipher="aes256-gcm")
     result = reconcile()
     assert result["status"] == evidence.DEPENDENCY, result
-    assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+    assert result["fleet"]["backup_recovery"]["copy_count"] == 2
+    assert result["fleet"]["backup_recovery"]["s3_archive_count"] == 1
     previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
     assert previous["dependencies"] == [
         {"scope_id": "second", "ref": "second", "format": "lake_cache_key"}
@@ -6996,7 +7033,6 @@ def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
 
 
 def local_rolling_summary(summary, version):
-    summary["copies"].pop()  # No cloud scopes in this rollout.
     summary["version"] = version
     if version == 2:
         for index, row in enumerate(summary["copies"], start=1):
@@ -9676,6 +9712,35 @@ def test_s3_version_profile_must_match_inventory(pinned_s3_versions, tmp_path, c
         assert "dependency_manifest" not in result
 
 
+def test_standalone_s3_lite_needs_each_version_drill(pinned_s3_versions, tmp_path):
+    plan, reports, receipts, verify = pinned_s3_versions
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
+    entry["report_sha256"] = hashlib.sha256(
+        json.dumps(reports["s3"]).encode()
+    ).hexdigest()
+    summary = tmp_path / "summary.json"
+    summary.write_text(
+        json.dumps(dict(version=1, recovery_identity="reader", copies=[]))
+    )
+    plan.update(
+        scopes=[entry],
+        fleet_retiring_keys=entry["retiring_keys"],
+        backup_recovery=dict(
+            path=summary.name,
+            sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
+            recovery_identity="reader",
+        ),
+    )
+    verified = verify()
+    assert verified["status"] == evidence.CLEAR, verified
+    assert verified["fleet"]["backup_recovery"]["s3_archive_count"] == 2
+    receipts.pop()
+    entry["archive_recoveries"].pop()
+    incomplete = verify()
+    assert incomplete["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in incomplete
+
+
 def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
     plan, _, receipts, verify = pinned_s3_versions
     entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
@@ -10311,7 +10376,8 @@ def test_fleet_replays_signed_native_recovery(
         )
     else:
         assert result["status"] == evidence.CLEAR, json.dumps(result)
-        assert result["fleet"]["backup_recovery"]["copy_count"] == 4
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+        assert result["fleet"]["backup_recovery"]["s3_archive_count"] == 1
         local_resources = manifest_scopes(result)["local"]["resources"]
         (link,) = [
             resource["backup_recovery"]["native_restore"]
@@ -10492,7 +10558,8 @@ def test_standalone_retained_archives_replay_pinned_audits(
         assert "dependency_manifest" not in result
     else:
         assert result["status"] == evidence.CLEAR, json.dumps(result)
-        assert result["fleet"]["backup_recovery"]["copy_count"] == 3
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 2
+        assert result["fleet"]["backup_recovery"]["s3_archive_count"] == 1
         assert "voter_recovery" not in result["fleet"]
         assert manifest_scopes(result).keys() == selected
 

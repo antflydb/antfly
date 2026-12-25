@@ -1612,8 +1612,8 @@ fields, including the voter recovery report.
 For a separate decision about retained archives alone, use **version 3**
 with `backup_recovery`. Pin the exact audit file digest as `report_sha256`
 on each scope alongside its inventory digest. Include only local backup
-formats, S3 versions or GCS generations. GCS requires per-generation
-`archive_recoveries`. Use an empty `directory_envelope_roots` list on
+formats, S3 versions or GCS generations. Supply `archive_recoveries`
+for every S3 version and GCS generation. Use an empty `directory_envelope_roots` list on
 local scopes. This plan checks the listed archives only. If a key also
 protects live voters or snapshots, include those scopes and their recovery
 reports in a version 5 or later plan before retiring the key.
@@ -1662,10 +1662,9 @@ drills can use an empty local summary with independent provider reports.
 }
 ```
 
-For an S3 scope without pinned drills in a non-rolling plan, replace
-`source` with an object containing the exact `object_key`,
-`version_id` and `recovery_role_id` from the audited scope and version.
-Use the digest of the downloaded archive. For local copies, supply the
+List only local copies in the summary. S3 requires a pinned restore
+report for each audited object version even outside a rolling rotation.
+For local copies, supply the
 inventory reference and digest for every retained `afe`, `managed_afe`,
 `native_primary_afe`, `aflite` and `native_repository` entry. One repository
 receipt covers a full restore from the named manifest and uses the
@@ -1965,10 +1964,11 @@ Where additional scopes require receipts, combine the verified observations
 under the same recovery identity and pin the digest of the complete report
 before fleet verification.
 
-The verifier reads operator evidence offline. For a rolling rotation
-with backup recovery (versions 5–9), pin a successful restore report for
-every audited S3 version and GCS generation. Version 3 and later plans
-can also opt in per scope. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+The verifier reads operator evidence offline. Every plan with
+`backup_recovery` requires a successful restore report for each audited
+S3 version. A generic success summary cannot establish recovery of
+the exact version with the approved role and probe. Rolling rotations
+also require pinned reports for every audited GCS generation. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
 covers GCS generations. Soft-deleted generations block that check.
 
 For S3, run `s3-retirement` first. Then run `s3-restore` for each Lite

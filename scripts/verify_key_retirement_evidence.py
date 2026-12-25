@@ -2941,17 +2941,14 @@ def cloud_archive_counts(entries, reports, results, *, rolling):
                 or result["status"] == UNVERIFIED
                 or count != len(reports[scope][1]["copies"])
             ):
+                if audit == S3:
+                    raise ValueError("incomplete S3 archive recovery")
                 if rolling:
-                    provider = "S3" if audit == S3 else "GCS"
-                    raise ValueError(
-                        f"incomplete {provider} archive recovery for rotation"
-                    )
-                # A non-rolling S3 plan can use generic receipts for an
-                # unpinned scope. GCS has no generic recovery representation.
-                if audit == GCS:
-                    total = 0
-                    break
-                continue
+                    raise ValueError("incomplete GCS archive recovery for rotation")
+                # A non-rolling GCS inventory may include native copies
+                # that use a separate verification path.
+                total = 0
+                break
             total += count
         if total:
             counts[field] = total
@@ -2980,52 +2977,37 @@ def match_backup_recovery(
     # A manifest represents the complete repository restore, not one blob.
     required = {}
     for scope_id, (entry, report, scan) in reports.items():
-        if entry["audit"] not in (LOCAL, S3) or "archive_recoveries" in entry:
+        if entry["audit"] != LOCAL:
             continue
         # A fresh drill must not claim a live or retained directory as
         # its destination. Use the same authenticated bindings as fleet
         # reconciliation, including envelopes referenced only by artifacts.
-        if primary and entry["audit"] == LOCAL and scan is not None:
+        if primary and scan is not None:
             reserved_envelopes.update(
                 digest
                 for digest, binding in scan.envelope_bindings
                 if isinstance(digest, str) and binding[0] == "directory_key"
             )
         completed = timestamp(report["completed_at"])
-        units = (
-            (
-                copy
-                for check, copy in local_recovery_units(entry, report)
-                if check == "backup_recovery"
-            )
-            if entry["audit"] == LOCAL
-            else report["copies"]
-        )
-        for copy in units:
-            if entry["audit"] == LOCAL:
-                if rolling and version != 2:
-                    if copy["format"] == tenant_backups.TENANT_SNAPSHOT:
-                        raise ValueError(
-                            "rolling tenant recovery requires version 2 receipts"
-                        )
+        for check, copy in local_recovery_units(entry, report):
+            if check != "backup_recovery":
+                continue
+            if rolling and version != 2:
+                if copy["format"] == tenant_backups.TENANT_SNAPSHOT:
                     raise ValueError(
-                        "rolling local backup recovery requires version 2 receipts"
+                        "rolling tenant recovery requires version 2 receipts"
                     )
-                # Index all sources before reading any restore observations.
-                # A destination cannot reuse another retained copy's envelope.
-                if version == 2 and copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
-                    reserved_envelopes.update(
-                        member["envelope_sha256"] for member in copy["native_primaries"]
-                    )
-                source = {"ref": copy["ref"]}
-                digest = copy["expected_sha256"]
-            else:
-                source = {
-                    "object_key": copy["object_key"],
-                    "version_id": copy["version_id"],
-                    "recovery_role_id": entry["scope"]["recovery_role_id"],
-                }
-                digest = copy["sha256"]
+                raise ValueError(
+                    "rolling local backup recovery requires version 2 receipts"
+                )
+            # Index all sources before reading any restore observations.
+            # A destination cannot reuse another retained copy's envelope.
+            if version == 2 and copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+                reserved_envelopes.update(
+                    member["envelope_sha256"] for member in copy["native_primaries"]
+                )
+            source = {"ref": copy["ref"]}
+            digest = copy["expected_sha256"]
             earliest = completed
             if entry.get("azure_retention") and copy["ref"] in scan.azure_downloads:
                 downloads = scan.azure_downloads[copy["ref"]]
@@ -3043,7 +3025,7 @@ def match_backup_recovery(
                 entry["inventory_sha256"],
                 digest,
                 earliest,
-                copy if entry["audit"] == LOCAL else None,
+                copy,
             )
     if (
         not required
@@ -3072,7 +3054,7 @@ def match_backup_recovery(
         if expected is None:
             raise ValueError("unexpected or duplicate recovered backup")
         inventory_digest, digest, completed, local = expected
-        fmt = local["format"] if local else None
+        fmt = local["format"]
         manifest = local if fmt == "native_repository" else None
         expected_fields = fields
         bindings = ()
