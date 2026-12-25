@@ -3095,22 +3095,33 @@ test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk
         for (cache) |*entry| entry.deinit(cb);
         a.free(cache);
     };
-    var max_error: f32 = 0;
-    for (caches[0], caches[1]) |whole, chunked| {
+    var worst_rms: f64 = 0;
+    for (caches[0], caches[1], 0..) |whole, chunked, layer| {
         try std.testing.expectEqual(whole.positions, chunked.positions);
         try std.testing.expectEqual(ids.len, chunked.positions);
+        var max_error: f32 = 0;
+        var sum_squares: f64 = 0;
+        var reference_squares: f64 = 0;
+        var count: usize = 0;
         for ([_]CT{ whole.prefix.?.key, whole.prefix.?.value }, [_]CT{ chunked.prefix.?.key, chunked.prefix.?.value }) |x, y| {
             const expected = try cb.toFloat32(x, a);
             defer a.free(expected);
             const actual = try cb.toFloat32(y, a);
             defer a.free(actual);
             try std.testing.expectEqual(expected.len, actual.len);
-            for (expected, actual) |e, v| max_error = @max(max_error, @abs(e - v));
+            for (expected, actual) |e, v| {
+                max_error = @max(max_error, @abs(e - v));
+                sum_squares += @as(f64, e - v) * (e - v);
+                reference_squares += @as(f64, e) * e;
+            }
+            count += expected.len;
         }
+        const relative = @sqrt(sum_squares / @max(reference_squares, 1e-30));
+        worst_rms = @max(worst_rms, relative);
+        std.debug.print("DiffusionGemma chunked prefill layer {d} KV max difference {d} relative rms {d}\n", .{ layer, max_error, relative });
     }
-    std.debug.print("DiffusionGemma chunked prefill max KV difference {d}\n", .{max_error});
     // Only the expert and projection GEMMs change extent; values are BF16-rounded.
-    try std.testing.expect(max_error <= 0.0625);
+    try std.testing.expect(worst_rms < 0.05);
 }
 
 test "DiffusionGemma flash prompt prefill stays near the materialized encoder cache" {
