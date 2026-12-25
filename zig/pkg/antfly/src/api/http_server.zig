@@ -18619,6 +18619,13 @@ pub const ApiHttpServer = struct {
                 error.Timeout,
                 error.DeadlineExceeded,
                 error.StorageReadTemporarilyUnavailable,
+                // A saturated forwarding lane rejects the read before
+                // dispatch. Retry after backoff, without marking a voter down.
+                error.ConcurrencyUnavailable,
+                error.StorageBusy,
+                error.WriterLocked,
+                error.LsmRootWriterAlreadyOpen,
+                error.ResidentDbRetryRequired,
                 error.StorageKernelOwnerStaleDescriptor,
                 error.CatalogRoutingUnavailable,
                 error.CatalogProjectionRefreshRequired,
@@ -18655,6 +18662,10 @@ pub const ApiHttpServer = struct {
                     // Each iteration resolves a fresh fenced route and obtains
                     // its own quorum/apply proof. No stale read fallback or
                     // mutation replay is admitted by this readiness retry.
+                    // A fresh route can still prefer the same failed voter.
+                    // Only the bounded strong point-read retry may walk the
+                    // other active placements under its new catalog fence.
+                    if (consistency == .read_index) scoped.retry_remote_read_index = true;
                     retrying = true;
                     last_readiness_error = terminal_error;
                     scoped.execution_deadline_ns = attempt_deadline_ns;
@@ -39597,12 +39608,13 @@ test "api http point lookup retries bounded local readiness races" {
             table_name: []const u8,
             key: []const u8,
             options: db_mod.types.LookupOptions,
-            _: raft_mod.ReadConsistency,
+            consistency: raft_mod.ReadConsistency,
         ) anyerror!?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
             try std.testing.expectEqualStrings("doc:1", key);
             self.attempts += 1;
+            try std.testing.expectEqual(self.fail_first and consistency == .read_index and self.attempts > 1, options.retry_remote_read_index);
             self.observed_deadline = options.execution_deadline_ns;
             try std.testing.expect(options.cancellation != null);
             if (self.fail_first and self.attempts == 1) {
@@ -39633,7 +39645,7 @@ test "api http point lookup retries bounded local readiness races" {
         }
     };
 
-    const transient_errors = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
+    const transient_errors = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.StorageBusy, error.WriterLocked, error.LsmRootWriterAlreadyOpen, error.ResidentDbRetryRequired, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
     for (transient_errors) |first_error| {
         var reads = FakeReads{ .first_error = first_error };
         var server = ApiHttpServer.init(

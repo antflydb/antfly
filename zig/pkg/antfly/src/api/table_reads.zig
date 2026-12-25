@@ -7843,11 +7843,11 @@ pub const HostedProvisionedTableReadSource = struct {
 
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
-            // A metadata ingress may still prefer the previous leader.
+            // The preferred replica can be local or remote during failover.
             // Only opt-in idempotent reads can try another active replica.
             // Keep the same catalog cut, proof, deadline and consistency.
-            error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                if (!opts.retry_remote_read_index or consistency != .read_index or route != .remote) return err;
+            error.Timeout, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
+                if (!opts.retry_remote_read_index or consistency != .read_index) return err;
                 try checkLookupOptionsActive(scoped_opts);
                 return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
             },
@@ -20498,7 +20498,21 @@ fn consumerTests() type {
             fixture.reads = 0;
             try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            // The ingress itself can be the preferred replica. Skip it
+            // after its barrier fails and require a fenced remote proof.
+            bounded_vtable.resolve_group_routes = Fixture.resolveRoutes;
+            fixture.route_unavailable = false;
             fixture.timeouts = 0;
+            fixture.failure = error.ReadIndexTimeout;
+            fixture.reads = 0;
+            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            fixture.absence = "";
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            fixture.failure = null;
+            fixture.absence = "1";
             hosted.router = router;
 
             // A raw client must not accept even valid headers for a stale

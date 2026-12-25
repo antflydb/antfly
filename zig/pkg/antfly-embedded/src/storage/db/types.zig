@@ -1742,7 +1742,7 @@ pub const LookupOptions = struct {
     /// Resolved credential filter; evaluated on the full visible document before field projection.
     credential_filter_json: []const u8 = "",
     /// Permit another active voter to serve the same ReadIndex lookup when
-    /// the preferred remote is unavailable. Local coordinator option only.
+    /// the preferred replica is unavailable. Local coordinator option only.
     /// Never set on mutation, lock or maintenance requests.
     retry_remote_read_index: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the

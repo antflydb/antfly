@@ -13751,6 +13751,7 @@ pub const AntflyApiHandler = struct {
                 error.RowPolicyCatalogChanged, error.RowPolicyReadersActive, error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported => return textResponse(ctx, 409, "row policy publication changed"),
                 error.RowPolicyAuthorityUnavailable => return textResponse(ctx, 503, "row policy authority unavailable"),
                 error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout => {
+                    if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=binding_unavailable err={s}", .{@errorName(err)});
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(ctx.allocator);
                     return respondOwnedApiResponse(ctx, &response);
                 },
@@ -13871,6 +13872,7 @@ pub const AntflyApiHandler = struct {
             error.RestoreStagingInProgress,
             error.GenerationTransitionActive,
             => {
+                if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=lookup_unavailable err={s}", .{@errorName(err)});
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             },
