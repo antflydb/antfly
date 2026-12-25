@@ -30,9 +30,17 @@ const Program = embedded.EmbeddedModule(struct {
 const head_dim = 128;
 const partial_width = head_dim + 2;
 const keys_per_split = 128;
-const shared_decode_min_position = 4096;
+/// One block per KV head shares each key with its three query heads; the
+/// per-head `parallel_chunks` reads it three times. Both give the same
+/// partial bits, and on a GB10 the shared program is level at 136 keys and
+/// about twice as fast from 512 (measured), so eager decode takes it from
+/// 256 keys.
+const shared_decode_min_position = 256;
 pub const shared_decode_window = 1024;
-pub const shared_decode_replay_min_position = 64 * keys_per_split;
+/// A rolling replay graph (captured at or past the window) records the
+/// shared program, which takes any key tile; `parallel_chunks` needs tiles
+/// of at most 128 keys.
+pub const shared_decode_replay_min_position = shared_decode_window;
 const shared_query_rows = 4;
 const shared_query_min_position = 8192;
 const page_rows_min_queries = 16;

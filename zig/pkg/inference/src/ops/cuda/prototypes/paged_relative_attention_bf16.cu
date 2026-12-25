@@ -900,10 +900,117 @@ __device__ __forceinline__ void page16_shared_decode(const PagedRelativeAttentio
     }
 }
 
+// Nine loader warps fill one K/V tile while the three head warps consume
+// the previous one, so the loads overlap the serial value pass. Scores,
+// prefix-maximum weights and the ascending-key value sums are the shared
+// decode's: the partials are bit-identical, and the tile size does not
+// enter the arithmetic.
+template<unsigned tile_keys, unsigned loaders>
+__device__ __forceinline__ void page16_pipelined_decode(const PagedRelativeAttentionParams& p) {
+    constexpr unsigned heads = 3;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned split = blockIdx.y;
+    const unsigned kv_head = blockIdx.x;
+    const unsigned first_head = kv_head * heads;
+    const Chunk chunk = chunk_range(p, split, 0);
+    const unsigned first_page = p.replay_position && p.window != 0 ?
+        (chunk.position - min(chunk.position, p.window)) / 16 : p.first_page;
+    __shared__ float scores[2][heads][tile_keys];
+    __shared__ __nv_bfloat16 values[2][tile_keys][head_dim];
+    __shared__ bool valid[2][tile_keys];
+    __shared__ float2 weights[heads][tile_keys];
+    float q[heads][4];
+    if (warp >= heads) {
+        #pragma unroll
+        for (unsigned h = 0; h < heads; ++h) {
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                q[h][i] = __bfloat162float(p.query[(first_head + h) * head_dim + i * 32 + lane]);
+        }
+    }
+    float maximum = -INFINITY, denom = 0.0f, value[4] = {};
+    const unsigned span = chunk.end > chunk.begin ? chunk.end - chunk.begin : 0;
+    const unsigned tiles = (span + tile_keys - 1) / tile_keys;
+    const auto* keys = reinterpret_cast<const uint16_t*>(p.keys);
+    const auto* vals = reinterpret_cast<const uint16_t*>(p.values);
+    for (unsigned t = 0; t <= tiles; ++t) {
+        if (warp >= heads && t < tiles) {
+            const unsigned buffer = t & 1;
+            const unsigned begin = chunk.begin + t * tile_keys;
+            const unsigned count = min(tile_keys, chunk.end - begin);
+            for (unsigned i = warp - heads; i < count; i += loaders) {
+                const unsigned key_pos = begin + i;
+                const uint32_t page = cache_page16(p, key_pos, first_page);
+                const bool present = page != UINT32_MAX;
+                if (lane == 0) valid[buffer][i] = present;
+                if (!present) continue;
+                const size_t row = (size_t(page) << 4) + (key_pos & 15u);
+                const size_t base = (row * p.kv_heads + kv_head) * head_dim;
+                float dot[heads] = {};
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const unsigned component = j * 32 + lane;
+                    const float key = __bfloat162float(__ushort_as_bfloat16(__ldcs(keys + base + component)));
+                    values[buffer][i][component] = __ushort_as_bfloat16(__ldcs(vals + base + component));
+                    #pragma unroll
+                    for (unsigned h = 0; h < heads; ++h) dot[h] = __fmaf_rn(q[h][j], key, dot[h]);
+                }
+                #pragma unroll
+                for (unsigned h = 0; h < heads; ++h) {
+                    const float sum = antfly_row_warp_sum(dot[h]);
+                    if (lane == 0) {
+                        const unsigned distance = chunk.position - key_pos;
+                        const float bias = distance < p.relative_extent ?
+                            __bfloat162float(p.relative[(first_head + h) * p.relative_extent + distance]) : 0.0f;
+                        scores[buffer][h][i] = sum * p.score_scale + bias;
+                    }
+                }
+            }
+        }
+        if (warp < heads && t > 0) {
+            const unsigned buffer = (t - 1) & 1;
+            const unsigned begin = chunk.begin + (t - 1) * tile_keys;
+            const unsigned count = min(tile_keys, chunk.end - begin);
+            constexpr unsigned full_warp = 0xffffffffu;
+            for (unsigned block = 0; block < count; block += 32u) {
+                const unsigned key = block + lane;
+                const bool present = key < count && valid[buffer][key];
+                const float score = present ? scores[buffer][warp][key] : -INFINITY;
+                float prefix = fmaxf(score, maximum);
+                #pragma unroll
+                for (unsigned distance = 1; distance < 32; distance *= 2) {
+                    const float prior = __shfl_up_sync(full_warp, prefix, distance);
+                    if (lane >= distance) prefix = fmaxf(prefix, prior);
+                }
+                const float prior = __shfl_up_sync(full_warp, prefix, 1);
+                const float before = lane == 0 ? maximum : prior;
+                if (present) weights[warp][key] = make_float2(expf(before - prefix), expf(score - prefix));
+                maximum = __shfl_sync(full_warp, prefix, 31);
+            }
+            __syncwarp();
+            #pragma unroll 4
+            for (unsigned i = 0; i < count; ++i) {
+                if (!valid[buffer][i]) continue;
+                const float2 w = weights[warp][i];
+                denom = __fmaf_rn(denom, w.x, w.y);
+                #pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    value[j] = __fmaf_rn(w.y, __bfloat162float(values[buffer][i][j * 32 + lane]), value[j] * w.x);
+            }
+        }
+        __syncthreads();
+    }
+    if (warp < heads) {
+        float* dst = p.partials + (size_t(first_head + warp) * p.splits + split) * partial_width;
+        store_partial(dst, lane, value, maximum, denom);
+    }
+}
+
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks(
     const __grid_constant__ PagedRelativeAttentionParams p
 ) {
-    page16_shared_decode<48, 12, true, true>(p);
+    page16_pipelined_decode<48, 9>(p);
 }
 
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks(
