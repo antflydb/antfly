@@ -973,7 +973,19 @@ class AwsEncryptionTest(unittest.TestCase):
                     status, report, _ = run(
                         [child_key], changes=changes, second_pass=second
                     )
-                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+                    if label == "changed child key":
+                        self.assertEqual((status, report["status"]), (2, "unverified"))
+                        self.assertEqual(
+                            report["incomplete_reasons"],
+                            ["backup_vault_confirmation_failed"],
+                        )
+                        observed = {v["vault_arn"]: v for v in report["vaults"]}
+                        self.assertEqual(observed[standard], by_vault[standard])
+                        self.assertEqual(observed[empty]["required_retiring_keys"], [])
+                    else:
+                        self.assertEqual(
+                            (status, report), (2, {"status": "unverified"})
+                        )
 
     def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
@@ -2158,6 +2170,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 copies=tuple(entries.values()),
                 initial=listing,
                 pending=(None, None),
+                replace_inventory=False,
                 final=listing,
                 old_bytes=retained,
                 final_identity=identity,
@@ -2214,6 +2227,10 @@ class AwsEncryptionTest(unittest.TestCase):
                             arguments[-3:], ("--prefix", "vault/", "--no-paginate")
                         )
                         row = dict(Bucket="backups", Prefix="vault/", IsTruncated=False)
+                        if replace_inventory and downloads:
+                            replacement = inventory.with_suffix(".next")
+                            replacement.write_bytes(inventory.read_bytes())
+                            replacement.replace(inventory)
                         row.update(next(scans) or {})
                         return row
                     if operation == "list-object-versions":
@@ -2350,13 +2367,28 @@ class AwsEncryptionTest(unittest.TestCase):
                     self.assertEqual(
                         (status, report, downloads), (2, {"status": "unverified"}, [])
                     )
-            status, report, downloads = retire(
-                "--retiring-key",
-                "unused",
-                pending=(None, dict(Uploads=[dict(Key=object_key, UploadId="late")])),
-            )
-            self.assertEqual((status, report), (2, {"status": "unverified"}))
-            self.assertEqual(downloads, ["v/1+", "v2"])
+            for replace in (False, True):
+                status, report, downloads = retire(
+                    "--retiring-key",
+                    historical_key,
+                    replace_inventory=replace,
+                    pending=(
+                        None,
+                        dict(Uploads=[dict(Key=object_key, UploadId="late")]),
+                    ),
+                )
+                self.assertEqual((status, report["status"]), (2, "unverified"))
+                self.assertEqual(downloads, ["v/1+", "v2"])
+                if replace:
+                    self.assertEqual(report, {"status": "unverified"})
+                else:
+                    self.assertEqual(
+                        report["incomplete_reasons"], ["s3_confirmation_failed"]
+                    )
+                    self.assertNotIn("pending_multipart_uploads", report)
+                    self.assertEqual(
+                        report["copies"][0]["required_retiring_keys"], [historical_key]
+                    )
 
             # Each retained version fits separately, but the pair exceeds the audit budget.
             status, report, downloads = retire(
@@ -2472,4 +2504,13 @@ class AwsEncryptionTest(unittest.TestCase):
                     status, report, _ = retire(
                         "--retiring-key", retiring_key, **options
                     )
-                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+                    if "changed_head" in options or "final" in options:
+                        self.assertEqual((status, report["status"]), (2, "unverified"))
+                        self.assertEqual(
+                            report["incomplete_reasons"], ["s3_confirmation_failed"]
+                        )
+                        self.assertEqual(len(report["copies"]), 2)
+                    else:
+                        self.assertEqual(
+                            (status, report), (2, {"status": "unverified"})
+                        )

@@ -471,7 +471,12 @@ reporting, but the verifier rejects results returned after the deadline.
 Keep approved inventories mounted throughout the audit. AWS retirement
 requests and Google metadata and media reads check their pinned inputs
 before and after provider calls, including failed calls. An inventory
-change invalidates partial EBS evidence. S3 retirement also checks the
+change invalidates partial evidence. When a second EBS, S3 or AWS Backup
+scan fails, an `unverified` report can preserve the first scan's key
+dependencies and inventory digest. Use these findings to investigate
+retained copies. Fleet reconciliation rejects reports with outstanding
+`incomplete_reasons` even if their status claims clearance.
+S3 retirement also checks the
 selected recovery profile and scratch directory around each HEAD and
 GET. If a mount changes, restart the audit with the approved inputs.
 

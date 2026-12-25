@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from copy import copy as copy_args
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from recovery.archives import (
 from recovery.authority import (
     PinnedInventory,
     guard_inventory_request,
+    inventory_call,
     load_recovery_profiles,
 )
 from recovery.aws import aws, bounded_request
@@ -271,6 +273,20 @@ def ebs_default_key(request, account, region):
     return configured, configured
 
 
+@contextmanager
+def confirm_inventory(report, partial, pins, reason):
+    """Expose a matched first pass only while confirming the provider listing."""
+    with inventory_call(
+        pins, invalidate=partial.clear if partial is not None else None
+    ):
+        if partial is not None:
+            partial.update(report, status="unverified", incomplete_reasons=[reason])
+        yield
+        # A later identity failure must not expose evidence from another session.
+        if partial is not None:
+            partial.clear()
+
+
 def verify_ebs_retirement(request, args, partial=None):
     if not re.fullmatch(r"[0-9]{12}", args.account_id) or any(
         not KMS_KEY_ARN.fullmatch(key) for key in args.retiring_key
@@ -368,17 +384,11 @@ def verify_ebs_retirement(request, args, partial=None):
         "audit_principal": identity["Arn"],
         "inventory_sha256": source.sha256,
     }
-    # A failed confirmation must never clear a key. Preserve known first-pass
-    # dependencies so operators can distinguish them from missing evidence.
-    # Only publish this partial view after matching the approved inventory.
-    if partial is not None:
-        partial.update(
-            report, status="unverified", incomplete_reasons=["ebs_confirmation_failed"]
-        )
-    if snapshot() != (volumes, snapshots, default):
-        raise VerificationError(
-            "EBS resources or the default key changed during verification"
-        )
+    with confirm_inventory(report, partial, source.pins, "ebs_confirmation_failed"):
+        if snapshot() != (volumes, snapshots, default):
+            raise VerificationError(
+                "EBS resources or the default key changed during verification"
+            )
     confirmed = request("sts", "get-caller-identity")
     if any(
         confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
@@ -474,7 +484,7 @@ def backup_recovery_points(request, name, vault_arn):
     return points
 
 
-def verify_backup_vault_retirement(request, args):
+def verify_backup_vault_retirement(request, args, partial=None):
     if not re.fullmatch(r"[0-9]{12}", args.account_id) or any(
         not KMS_KEY_ARN.fullmatch(key) for key in args.retiring_key
     ):
@@ -569,17 +579,6 @@ def verify_backup_vault_retirement(request, args):
         raise VerificationError(
             "backup vault or recovery point inventory differs from AWS"
         )
-    if capture() != vaults:
-        raise VerificationError(
-            "backup vaults or recovery points changed during verification"
-        )
-    confirmed = request("sts", "get-caller-identity")
-    if any(
-        confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
-    ) or not current_generations(source.pins):
-        raise VerificationError(
-            "backup vault inventory or audit identity changed during verification"
-        )
 
     targets = RetirementTargets(args.retiring_key)
 
@@ -613,7 +612,7 @@ def verify_backup_vault_retirement(request, args):
                 "required_retiring_keys": matched,
             }
         )
-    return {
+    report = {
         "status": "retirement_dependency" if in_use else "verified_clear",
         "account_id": args.account_id,
         "region": args.region,
@@ -622,6 +621,21 @@ def verify_backup_vault_retirement(request, args):
         "retiring_keys": sorted(targets.keys),
         "vaults": reports,
     }
+    with confirm_inventory(
+        report, partial, source.pins, "backup_vault_confirmation_failed"
+    ):
+        if capture() != vaults:
+            raise VerificationError(
+                "backup vaults or recovery points changed during verification"
+            )
+    confirmed = request("sts", "get-caller-identity")
+    if any(
+        confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
+    ) or not current_generations(source.pins):
+        raise VerificationError(
+            "backup vault inventory or audit identity changed during verification"
+        )
+    return report
 
 
 def verify_bucket_key(audit, scope, bucket_key):
@@ -940,7 +954,7 @@ def list_s3_retirement_versions(audit, scope, bucket, prefix):
     return versions, markers
 
 
-def verify_s3_retirement(audit, recover, args):
+def verify_s3_retirement(audit, recover, args, partial=None):
     args = copy_args(args)
     args.deadline = recovery_deadline(args)
     remaining_seconds(args.deadline)
@@ -1166,34 +1180,7 @@ def verify_s3_retirement(audit, recover, args):
                 }
             )
 
-    # The version listing does not include KMS keys or algorithms. Recheck
-    # every version after recovery of the entire set, including those hidden
-    # by delete markers. Keep the final listing after these calls so changes
-    # to the set during confirmation also block retirement.
-    for copy in results:
-        remaining_seconds(args.deadline)
-        key, version = copy["object_key"], copy["version_id"]
-        _, size, etag = versions[key, version]
-        confirm_s3_version(
-            recover,
-            scope,
-            key,
-            version,
-            size,
-            etag,
-            copy["kms_key_arn"],
-            copy["object_encryption"],
-        )
-
-    if snapshot() != (versions, markers):
-        raise VerificationError("S3 version listing changed during verification")
-    confirm_recovery_identity(recover, identity)
-    if not current_generations(observed):
-        raise VerificationError(
-            "S3 inventory or recovery credentials changed during verification"
-        )
-    remaining_seconds(args.deadline)
-    return {
+    report = {
         "status": "retirement_dependency" if in_use else "verified_clear",
         "bucket": args.bucket,
         "bucket_owner": args.bucket_owner,
@@ -1203,7 +1190,6 @@ def verify_s3_retirement(audit, recover, args):
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
         "delete_marker_count": len(markers),
-        "pending_multipart_uploads": 0,
         "latest_versions": [
             {"object_key": key, "version_id": version, "delete_marker": deleted}
             for entries, deleted in ((versions, False), (markers, True))
@@ -1216,6 +1202,36 @@ def verify_s3_retirement(audit, recover, args):
         "retiring_archive_ciphers": sorted(set(args.retiring_archive_cipher)),
         "copies": results,
     }
+    with confirm_inventory(report, partial, observed, "s3_confirmation_failed"):
+        # The version listing does not include KMS keys or algorithms. Recheck
+        # every version after recovery of the entire set, including those hidden
+        # by delete markers. Keep the final listing after these calls so changes
+        # to the set during confirmation also block retirement.
+        for copy in results:
+            remaining_seconds(args.deadline)
+            key, version = copy["object_key"], copy["version_id"]
+            _, size, etag = versions[key, version]
+            confirm_s3_version(
+                recover,
+                scope,
+                key,
+                version,
+                size,
+                etag,
+                copy["kms_key_arn"],
+                copy["object_encryption"],
+            )
+
+        if snapshot() != (versions, markers):
+            raise VerificationError("S3 version listing changed during verification")
+    report["pending_multipart_uploads"] = 0
+    confirm_recovery_identity(recover, identity)
+    if not current_generations(observed):
+        raise VerificationError(
+            "S3 inventory or recovery credentials changed during verification"
+        )
+    remaining_seconds(args.deadline)
+    return report
 
 
 def verify_cloudtrail_tls(event, label, tls_policy):
@@ -1712,15 +1728,15 @@ def main(argv=None):
         elif args.mode == "ebs-retirement":
             report = verify_ebs_retirement(audit, args, partial)
         elif args.mode == "backup-vault-retirement":
-            report = verify_backup_vault_retirement(audit, args)
+            report = verify_backup_vault_retirement(audit, args, partial)
         elif args.mode in ("s3-restore", "s3-managed-restore", "s3-retirement"):
             recover = bounded_request(aws, args.region, None, args.deadline)
-            verify = {
-                "s3-restore": verify_s3_lite_restore,
-                "s3-managed-restore": verify_s3_managed_restore,
-                "s3-retirement": verify_s3_retirement,
-            }[args.mode]
-            report = verify(audit, recover, args)
+            if args.mode == "s3-retirement":
+                report = verify_s3_retirement(audit, recover, args, partial)
+            elif args.mode == "s3-managed-restore":
+                report = verify_s3_managed_restore(audit, recover, args)
+            else:
+                report = verify_s3_lite_restore(audit, recover, args)
         elif args.mode == "kms-tls":
             report = verify_kms_tls(
                 audit,

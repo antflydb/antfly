@@ -17274,3 +17274,15 @@ def test_tenant_vault_key_retirement(
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
     key = next(k for k in result["fleet"]["keys"] if k["key"] == target)
     assert key["status"] == status, result["scopes"]
+
+
+@pytest.mark.parametrize("scope", ["ebs", "vaults", "s3"])
+def test_fleet_rejects_unconfirmed_aws_evidence_even_with_clear_status(
+    inventories, scope
+):
+    _, reports, write, now = inventories
+    assert reports[scope]["status"] == evidence.CLEAR
+    reports[scope]["incomplete_reasons"] = ["confirmation_failed"]
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert scope in result["fleet"]["unverified_scopes"]

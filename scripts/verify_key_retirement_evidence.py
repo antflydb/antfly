@@ -1411,7 +1411,11 @@ def cloud_status(mode, report, keys, ciphers, fleet):
 
 
 def match_report(entry, report, start, end, now, fleet):
-    if not isinstance(report, dict) or report.get("status") == UNVERIFIED:
+    if (
+        not isinstance(report, dict)
+        or report.get("status") == UNVERIFIED
+        or report.get("incomplete_reasons", []) != []
+    ):
         raise ValueError("audit did not verify its scope")
     mode, scope = entry["audit"], entry["scope"]
     if (
