@@ -38,6 +38,7 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             node: std.DoublyLinkedList.Node = .{},
             follower: *Self,
             voter: usize,
+            remote: ?u64,
             ready_at: i96 = 0,
             state: enum { queued, running, stopped } = .queued,
         };
@@ -51,9 +52,16 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             changed: std.Io.Condition = .init,
             drained: std.Io.Condition = .init,
             queue: std.DoublyLinkedList = .{},
+            active: std.DoublyLinkedList = .{},
+            per_remote: usize = 1,
 
             pub fn start(self: *Scheduler, worker_count: usize) !void {
                 std.debug.assert(worker_count != 0);
+                // Leave capacity for a healthy source even when the same
+                // failed minority appears in every mounted shard. A single
+                // worker can only rely on the per-request timeout.
+                const faults = @max(1, (voter_count - 1) / 2);
+                self.per_remote = @max(1, (worker_count - 1) / faults);
                 errdefer self.stop();
                 for (0..worker_count) |_| try self.workers.concurrent(self.io, run, .{self});
             }
@@ -67,8 +75,10 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 follower.scheduler = self;
+                const config = follower.peer.log.config;
                 for (&follower.polls, 0..) |*poll, voter| {
-                    poll.* = .{ .follower = follower, .voter = voter };
+                    const node = config.members[voter];
+                    poll.* = .{ .follower = follower, .voter = voter, .remote = if (node == config.node) null else node };
                     self.queue.append(&poll.node);
                 }
                 self.changed.broadcast(self.io);
@@ -89,6 +99,21 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                 }
             }
 
+            // The active list is bounded by the worker count. No allocation
+            // or per-node state survives completion or unmount.
+            fn saturated(self: *Scheduler, remote: u64) bool {
+                var count: usize = 0;
+                var next = self.active.first;
+                while (next) |node| : (next = node.next) {
+                    const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
+                    if (poll.remote == remote) {
+                        count += 1;
+                        if (count >= self.per_remote) return true;
+                    }
+                }
+                return false;
+            }
+
             fn take(self: *Scheduler) !*Poll {
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
@@ -99,7 +124,11 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                     while (next) |node| : (next = node.next) {
                         const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
                         if (poll.ready_at <= now) {
+                            if (poll.remote) |remote| {
+                                if (self.saturated(remote)) continue;
+                            }
                             self.queue.remove(node);
+                            self.active.append(node);
                             poll.state = .running;
                             return poll;
                         }
@@ -118,6 +147,9 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             fn finish(self: *Scheduler, poll: *Poll, result: ?Peer.FollowStatus) void {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                self.active.remove(&poll.node);
+                // A waiting poll can now run even if this one is retiring.
+                self.changed.signal(self.io);
                 const follower = poll.follower;
                 if (result) |status| {
                     if (status != .sealed and follower.scheduler != null) {
@@ -125,7 +157,6 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                         poll.ready_at = std.Io.Clock.now(.awake, self.io).nanoseconds + @as(i96, delay) * std.time.ns_per_ms;
                         poll.state = .queued;
                         self.queue.append(&poll.node);
-                        self.changed.signal(self.io);
                         return;
                     }
                 }
@@ -264,4 +295,64 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
         }
         try std.testing.expectEqual(2, calls.load(.acquire));
     };
+}
+
+test "QuePaxa scheduled followers share bounded executor capacity across shards even with a stalled voter" {
+    try exerciseStalledVoters(3);
+    try exerciseStalledVoters(5);
+}
+
+fn exerciseStalledVoters(comptime n: usize) !void {
+    const faults = (n - 1) / 2;
+    const Probe = struct {
+        stalled: [faults]std.Io.Event = @splat(.unset),
+        resumed: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        healthy: std.Io.Event = .unset,
+    };
+    const Peer = struct {
+        pub const Config = struct { endpoints: [n][]const u8 };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed, snapshot_required };
+        io: std.Io,
+        log: struct {
+            config: struct { group: u64 = 1, node: u64 = 1, members: [n]u64 = if (n == 3) .{ 2, 1, 3 } else .{ 2, 4, 1, 3, 5 } } = .{},
+        } = .{},
+
+        fn followUntil(self: *@This(), voter: usize, probe: *Probe, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
+            switch (self.log.config.members[voter]) {
+                2, 4 => |node| {
+                    probe.stalled[node / 2 - 1].set(self.io);
+                    try probe.release.wait(self.io);
+                    if (self.log.config.group == 5 and node == 2) probe.resumed.set(self.io);
+                },
+                3 => if (self.log.config.group == 5) probe.healthy.set(self.io),
+                else => {},
+            }
+            return .sealed;
+        }
+    };
+    const io = std.testing.io;
+    const TestFollower = Follower(Peer, Probe);
+    var scheduler: TestFollower.Scheduler = .{ .io = io };
+    try scheduler.start(4);
+    defer scheduler.stop();
+    var probe: Probe = .{};
+    var peers: [5]Peer = @splat(.{ .io = io });
+    // The slow node occupies different positions in the ordered voter sets.
+    peers[1].log.config.members = if (n == 3) .{ 1, 2, 3 } else .{ 1, 2, 4, 3, 5 };
+    var followers: [peers.len]TestFollower = undefined;
+    var initialized: usize = 0;
+    defer for (followers[0..initialized]) |*follower| follower.stop();
+    defer probe.release.set(io);
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+    for (&followers, &peers, 1..) |*follower, *peer, group| {
+        peer.log.config.group = group;
+        follower.* = .{ .peer = peer, .sink = &probe, .idle_ms = 25, .entry_budget = 1 };
+        try follower.startScheduled(&scheduler);
+        initialized += 1;
+        if (group == 1) for (&probe.stalled) |*event| try event.waitTimeout(io, timeout);
+    }
+    try probe.healthy.waitTimeout(io, timeout);
+    probe.release.set(io);
+    try probe.resumed.waitTimeout(io, timeout);
 }
