@@ -46,11 +46,11 @@ pub const LiveSpeakers = struct {
     received: u64 = 0,
     finished: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, config: model.Config, backend: analysis.Backend, profile: model.ProfileName, max_speakers: u8) !LiveSpeakers {
+    pub fn init(allocator: std.mem.Allocator, config: model.Config, backend: analysis.Backend, profile: model.ProfileName, max_speakers: u8, min_silence_ms: ?u32) !LiveSpeakers {
         return .{
             .allocator = allocator,
             .backend = backend,
-            .analyzer = try analysis.Analyzer.init(allocator, config, .{ .profile = profile, .max_speakers = max_speakers }, backend),
+            .analyzer = try analysis.Analyzer.init(allocator, config, .{ .profile = profile, .max_speakers = max_speakers, .min_silence_ms = min_silence_ms }, backend),
         };
     }
 

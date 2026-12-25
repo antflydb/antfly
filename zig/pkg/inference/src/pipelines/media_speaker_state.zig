@@ -556,3 +556,23 @@ test "model aware media shared speaker snapshots preserve checkpoint bytes and j
     try std.testing.expect(recovered.extends(advanced) and advanced.extends(recovered));
     try std.testing.expectEqual(@as(u32, 3), cursor.records);
 }
+
+test "strict and merged diarization settings do not share a speaker analysis" {
+    const a = std.testing.allocator;
+    const merged = try key(a, @splat(1), "v1", "speaker-r1", .{}, 16000);
+    const strict = try key(a, @splat(1), "v1", "speaker-r1", .{ .min_silence_ms = 0 }, 16000);
+    const longer = try key(a, @splat(1), "v1", "speaker-r1", .{ .min_silence_ms = 1500 }, 16000);
+    try std.testing.expect(!std.mem.eql(u8, &merged, &strict));
+    try std.testing.expect(!std.mem.eql(u8, &merged, &longer));
+    try std.testing.expect(!std.mem.eql(u8, &strict, &longer));
+    // The same setting finds the same analysis.
+    const again = try key(a, @splat(1), "v1", "speaker-r1", .{ .min_silence_ms = 0 }, 16000);
+    try std.testing.expectEqualSlices(u8, &strict, &again);
+    // A chunk output's recipe follows the setting too.
+    const outputs = @import("inference_chunker").outputs;
+    var target = outputs.Target{ .name = "voices", .kind = .diarize, .model = "speaker" };
+    const plain_recipe = try target.speakerRecipeIdentity(a, "base", "model-r1", "speaker-r1");
+    target.diarization = .{ .min_silence_ms = 0 };
+    const strict_recipe = try target.speakerRecipeIdentity(a, "base", "model-r1", "speaker-r1");
+    try std.testing.expect(!std.mem.eql(u8, &plain_recipe, &strict_recipe));
+}

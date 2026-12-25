@@ -474,8 +474,13 @@ pub const Model = struct {
     /// so memory does not grow with the recording; formats without one are
     /// decoded whole. `keep_probabilities` also keeps the activity rows.
     pub fn diarizeEncoded(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, profile: ProfileName, keep_probabilities: bool) !Streamed {
+        return self.diarizeEncodedWith(allocator, bytes, .{ .profile = profile }, keep_probabilities);
+    }
+
+    /// `diarizeEncoded` with every analysis option (`min_silence_ms`, ...).
+    pub fn diarizeEncodedWith(self: *Model, allocator: std.mem.Allocator, bytes: []const u8, options: analysis.Options, keep_probabilities: bool) !Streamed {
         const providers = @import("pipelines/media_chunking_audio.zig");
-        var analyzer = try analysis.Analyzer.init(allocator, self.config, .{ .profile = profile }, self.analysisBackend());
+        var analyzer = try analysis.Analyzer.init(allocator, self.config, options, self.analysisBackend());
         defer analyzer.deinit();
         var result: Streamed = .{};
         errdefer result.deinit(allocator);
@@ -629,6 +634,7 @@ const CliOptions = struct {
     profile: ProfileName = .offline,
     format: OutputFormat = .json,
     output: ?[]const u8 = null,
+    min_silence_ms: ?u32 = null,
 };
 
 pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -655,13 +661,19 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
             opts.format = std.meta.stringToEnum(OutputFormat, try value(args, &i)) orelse return error.InvalidFormat;
         } else if (std.mem.eql(u8, arg, "--output")) {
             opts.output = try value(args, &i);
+        } else if (std.mem.eql(u8, arg, "--min-silence-ms")) {
+            const ms = std.fmt.parseInt(u32, try value(args, &i), 10) catch return error.InvalidArguments;
+            if (ms > @import("inference_chunker").diarization.max_min_silence_ms) return error.InvalidArguments;
+            opts.min_silence_ms = ms;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Usage: antfly-inference diarize <audio>... --model <dir> [--backend native|metal|cuda]
                 \\         [--profile offline|low_latency|very_low_latency|ultra_low_latency] [--format rttm|json|probs] [--output <path>]
+                \\         [--min-silence-ms <ms>]
                 \\
                 \\Speaker diarization with Nemotron 3 Diarization. rttm and json print to stdout;
                 \\probs writes [frames, speakers] float32 probabilities (10 ms frames) as .npy to --output.
+                \\--min-silence-ms replaces the profile's merge of shorter pauses within a turn (0: none).
                 \\
             , .{});
             return;
@@ -686,7 +698,7 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
         var mapped = try c_file.MmapRegion.init(allocator, path);
         defer mapped.deinit();
         const start = platform.time.monotonicNs();
-        var result = try model.diarizeEncoded(allocator, mapped.data, opts.profile, opts.format == .probs);
+        var result = try model.diarizeEncodedWith(allocator, mapped.data, .{ .profile = opts.profile, .min_silence_ms = opts.min_silence_ms }, opts.format == .probs);
         defer result.deinit(allocator);
         const diarize_ms = msSince(start);
         const segments = try result.segmentsAlloc(allocator);

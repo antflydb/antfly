@@ -54,6 +54,16 @@ pub const Options = struct {
     max_speakers: u8 = model.max_speakers,
     /// The model's tuned post-processing for `profile` when null.
     post_processing: ?model.PostProcessing = null,
+    /// Replaces the post-processing's `min_silence_ms` (the merge of short
+    /// pauses within one speaker's speech); 0 disables the merge.
+    min_silence_ms: ?u32 = null,
+
+    /// The post-processing these options select for `config`.
+    pub fn postProcessing(self: Options, config: model.Config) model.PostProcessing {
+        var post = self.post_processing orelse config.postProcessing(self.profile);
+        if (self.min_silence_ms) |ms| post.min_silence_ms = ms;
+        return post;
+    }
 };
 
 pub const sample_rate = 16000;
@@ -180,7 +190,7 @@ pub const Analyzer = struct {
             .normalize = false,
         });
         errdefer plan.deinit();
-        const post = smoothing.Frames.fromMs(options.post_processing orelse config.postProcessing(options.profile), config.frameMs());
+        const post = smoothing.Frames.fromMs(options.postProcessing(config), config.frameMs());
         const stream = try diarization.Stream.init(allocator, backend.step, config, config.profile(options.profile), backend.silence);
         return .{
             .allocator = allocator,
@@ -926,7 +936,7 @@ test "live speakers advance on group-aligned packets before EOF" {
     defer a.free(pcm);
     var stub = try Stub.calibrated(a, pcm);
     try std.testing.expectError(error.InvalidDiarizationConfig, Analyzer.init(a, testConfig(), .{ .max_speakers = 9 }, stub.backend()));
-    var live = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2);
+    var live = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2, null);
     defer live.deinit();
     var packets = std.mem.window(f32, pcm, 320, 320);
     while (packets.next()) |packet| {
@@ -936,7 +946,7 @@ test "live speakers advance on group-aligned packets before EOF" {
     try std.testing.expect(live.coveredMs() > 0);
     try live.finish();
     try std.testing.expectEqual(2000, live.coveredMs());
-    var bulk = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2);
+    var bulk = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2, null);
     defer bulk.deinit();
     try bulk.feed(pcm);
     try std.testing.expect(bulk.pending.capacity < pcm.len);
@@ -1064,4 +1074,26 @@ test "the folded ninth speaker of a recorded mix is heard and eight speakers are
             return err;
         };
     }
+}
+
+test "strict post-processing leaves a half-second pause within a turn silent; the shipped profile fills it" {
+    const a = std.testing.allocator;
+    const config = model.Config{};
+    // One speaker: 2 s of speech, a 0.5 s pause, 2 s more (10 ms frames).
+    const frame_ms = config.frameMs();
+    const run = 2000 / frame_ms;
+    const pause = 500 / frame_ms;
+    inline for (.{ .{ Options{}, true }, .{ Options{ .min_silence_ms = 0 }, false } }) |case| {
+        var smoother = smoothing.Smoother{ .post = smoothing.Frames.fromMs(case[0].postProcessing(config), frame_ms) };
+        defer smoother.deinit(a);
+        for (0..2 * run + pause) |frame| try smoother.push(a, if (frame >= run and frame < run + pause) 0.02 else 0.97);
+        try smoother.finish(a);
+        try std.testing.expect(smoother.activeAt(run / 2));
+        // The middle of the pause, past either run's padding.
+        try std.testing.expectEqual(case[1], smoother.activeAt(run + pause / 2));
+        try std.testing.expect(smoother.activeAt(run + pause + run / 2));
+    }
+    // The shipped offline profile is the merging one.
+    try std.testing.expectEqual(@as(u32, 750), (Options{}).postProcessing(config).min_silence_ms);
+    try std.testing.expectEqual(@as(u32, 0), (Options{ .min_silence_ms = 0 }).postProcessing(config).min_silence_ms);
 }

@@ -45484,6 +45484,17 @@ components:
           maximum: 8
           description: Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of
             further voices is attributed to the existing speakers.
+        min_silence_ms:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          description: 'Post-processing merge of pauses within one speaker''s speech, in milliseconds:
+            a pause shorter than this between two stretches of the same speaker is reported as speech.
+            Defaults to the diarizer profile''s value (750 for a whole recording, 0 for streaming), which
+            keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate
+            it. 0 disables the merge (strict): every pause the model hears is reported as silence, which
+            matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns).
+            Applies to the local diarizer only.'
     ChunkOutputTarget:
       type: object
       required:
@@ -47105,6 +47116,17 @@ components:
           maximum: 8
           description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
             unlabelled.
+        min_silence_ms:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          description: 'Post-processing merge of pauses within one speaker''s speech, in milliseconds:
+            a pause shorter than this between two stretches of the same speaker is reported as speech.
+            Defaults to the diarizer profile''s value (750 for a whole recording, 0 for streaming), which
+            keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate
+            it. 0 disables the merge (strict): every pause the model hears is reported as silence, which
+            matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns).
+            Applies to the local diarizer only.'
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -76263,6 +76285,17 @@ components:
           maximum: 8
           description: Speakers reported, at most the model's limit (8). Voices beyond the limit are left
             unlabelled.
+        min_silence_ms:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          description: 'Post-processing merge of pauses within one speaker''s speech, in milliseconds:
+            a pause shorter than this between two stretches of the same speaker is reported as speech.
+            Defaults to the diarizer profile''s value (750 for a whole recording, 0 for streaming), which
+            keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate
+            it. 0 disables the merge (strict): every pause the model hears is reported as silence, which
+            matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns).
+            Applies to the local diarizer only.'
     AudioReadOptions:
       type: object
       additionalProperties: false

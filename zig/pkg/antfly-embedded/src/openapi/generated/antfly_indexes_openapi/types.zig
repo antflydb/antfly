@@ -12585,12 +12585,15 @@ pub const TranscriberDiarizationConfig = struct {
     model_identity: ?[]const u8 = null,
     /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
     max_speakers: ?i64 = null,
+    /// Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only.
+    min_silence_ms: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
         .{ "model_identity", "model_identity", true },
         .{ "max_speakers", "max_speakers", true },
+        .{ "min_silence_ms", "min_silence_ms", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -12613,6 +12616,10 @@ pub const TranscriberDiarizationConfig = struct {
         }
         if (self.max_speakers) |value| {
             try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        if (self.min_silence_ms) |value| {
+            try jw.objectField("min_silence_ms");
             try jw.write(value);
         }
         try jw.endObject();

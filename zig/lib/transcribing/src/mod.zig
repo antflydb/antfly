@@ -856,7 +856,7 @@ pub fn configDiarization(cfg: Config) ?Diarization {
 fn dupeDiarization(alloc: Allocator, d: Diarization) !Diarization {
     const model = try dupOpt(alloc, d.model);
     errdefer freeOpt(alloc, model);
-    return .{ .model = model, .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers };
+    return .{ .model = model, .model_identity = try dupOpt(alloc, d.model_identity), .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
 }
 
 fn freeDiarization(alloc: Allocator, value: ?Diarization) void {
@@ -870,7 +870,7 @@ pub const ReadDiarization = @typeInfo(@FieldType(inference_api.AudioReadOptions,
 
 pub fn readDiarization(value: ?Diarization) ?ReadDiarization {
     const d = value orelse return null;
-    return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+    return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
 }
 
 pub fn requestDefaults(cfg: Config) RequestDefaults {

@@ -13833,7 +13833,8 @@ pub const Node = struct {
         var runner = diarization_session.Runner{ .session = session, .control = control };
         const backend = try runner.backend();
         const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
-        var analyzer = try speaker_analysis_mod.Analyzer.init(allocator, diarization_session.config(session).?.*, .{ .max_speakers = max_speakers }, backend);
+        const min_silence_ms: ?u32 = if (options.min_silence_ms) |ms| (if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig else @intCast(ms)) else null;
+        var analyzer = try speaker_analysis_mod.Analyzer.init(allocator, diarization_session.config(session).?.*, .{ .max_speakers = max_speakers, .min_silence_ms = min_silence_ms }, backend);
         defer analyzer.deinit();
         const pcm = try audio_mod.copyOrResample(allocator, samples, sample_rate, speaker_analysis_mod.sample_rate);
         defer allocator.free(pcm);
@@ -25770,19 +25771,19 @@ pub const Node = struct {
     /// The request form of document diarization settings.
     fn sttDiarization(value: ?AudioDiarization) ?transcribing_api.Diarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     /// The read-option form of document diarization settings.
     fn readDiarizationOptions(value: ?AudioDiarization) ?transcribing_api.ReadDiarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     /// The document form of request diarization settings.
     fn documentDiarization(value: ?transcribing_api.Diarization) ?AudioDiarization {
         const d = value orelse return null;
-        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers };
+        return .{ .model = d.model, .model_identity = d.model_identity, .max_speakers = d.max_speakers, .min_silence_ms = d.min_silence_ms };
     }
 
     fn hostedAudioOptions(cfg: transcribing_api.Config, supplied: AudioOptions) AudioOptions {
@@ -25896,6 +25897,7 @@ pub const Node = struct {
         if (manifest.native_arch_hint == .parakeet and options.language != null) return error.UnsupportedAudioReadCapability;
         if (options.diarization) |diarization| {
             if (diarization.max_speakers) |n| if (n < 1 or n > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            if (diarization.min_silence_ms) |ms| if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig;
             const resolved = try self.resolveDiarizer(a, self.session_manager.io orelse std.Options.debug_io, diarization.model, .{});
             a.free(resolved.selected.path);
             if (diarization.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
@@ -27993,7 +27995,7 @@ pub const Node = struct {
         transcript.requireComplete() catch |err| return documentFailureResponse(ctx, err);
         if (body.diarization) |diarization| {
             // A single request has the whole recording: the offline profile.
-            self.assignTranscriptSpeakers(transcript.allocator, &transcript, decoded.samples, decoded.sample_rate, execution_control, .{ .model = diarization.model, .model_identity = diarization.model_identity, .max_speakers = diarization.max_speakers }, .{}) catch |err| return documentFailureResponse(ctx, err);
+            self.assignTranscriptSpeakers(transcript.allocator, &transcript, decoded.samples, decoded.sample_rate, execution_control, .{ .model = diarization.model, .model_identity = diarization.model_identity, .max_speakers = diarization.max_speakers, .min_silence_ms = diarization.min_silence_ms }, .{}) catch |err| return documentFailureResponse(ctx, err);
         }
         logTranscriptionTiming("dictate", model_name, &transcript);
 
@@ -28795,6 +28797,7 @@ pub const Node = struct {
             const a = node.allocator;
             const max_speakers: u8 = if (options.max_speakers) |n| std.math.cast(u8, n) orelse return error.InvalidDiarizationConfig else lib_chunker.diarization.max_speakers;
             if (max_speakers == 0 or max_speakers > lib_chunker.diarization.max_speakers) return error.InvalidDiarizationConfig;
+            const min_silence_ms: ?u32 = if (options.min_silence_ms) |ms| (if (ms < 0 or ms > lib_chunker.diarization.max_min_silence_ms) return error.InvalidDiarizationConfig else @intCast(ms)) else null;
             const resolved = try node.resolveDiarizer(a, io, options.model, control);
             defer a.free(resolved.selected.path);
             if (options.model_identity) |expected| if (!std.mem.eql(u8, expected, &resolved.revision)) return error.EmbeddingIdentityMismatch;
@@ -28804,7 +28807,7 @@ pub const Node = struct {
             errdefer a.destroy(self);
             self.* = .{ .allocator = a, .handle = handle, .runner = .{ .session = handle.get().session, .control = control }, .live = undefined };
             const config = diarization_session.config(self.runner.session) orelse return error.UnsupportedSpeakerModel;
-            self.live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, config.*, try self.runner.backend(), .low_latency, max_speakers);
+            self.live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, config.*, try self.runner.backend(), .low_latency, max_speakers, min_silence_ms);
             return self;
         }
 
@@ -58028,7 +58031,7 @@ const MediaOutputExecution = struct {
     fn ensureAnalyzer(self: *MediaOutputExecution, state: *SpeakerState, i: usize, work: ?VideoSpeakerWork) !void {
         if (state.analyzer != null) return;
         if (self.test_analysis) |fake| {
-            var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, fake.config, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, fake.backend);
+            var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, fake.config, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers, .min_silence_ms = self.config.targets[i].speakerConfig().min_silence_ms }, fake.backend);
             errdefer analyzer.deinit();
             if (state.analysis.len != 0) try analyzer.restore(state.analysis);
             state.analyzer = analyzer;
@@ -58047,7 +58050,7 @@ const MediaOutputExecution = struct {
         const session = state.diarizer.?.get().session;
         state.runner = .{ .session = session, .control = self.control };
         const config = Node.diarization_session.config(session) orelse return error.UnsupportedSpeakerModel;
-        var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, config.*, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers }, try state.runner.backend());
+        var analyzer = try Node.speaker_analysis_mod.Analyzer.init(self.allocator, config.*, .{ .max_speakers = self.config.targets[i].speakerConfig().max_speakers, .min_silence_ms = self.config.targets[i].speakerConfig().min_silence_ms }, try state.runner.backend());
         errdefer analyzer.deinit();
         if (state.analysis.len != 0) try analyzer.restore(state.analysis);
         state.analyzer = analyzer;
@@ -65488,7 +65491,7 @@ test "diarization session appends feed only new audio and release held finals" {
         .allocator = a,
         .handle = undefined,
         .runner = undefined,
-        .live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, fixture.config, fixture.backend, .low_latency, 8),
+        .live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, fixture.config, fixture.backend, .low_latency, 8, null),
     };
     defer live.live.deinit();
     defer live.hold.deinit(a);

@@ -162,6 +162,9 @@ pub const AudioDiarization = struct {
     model: ?[]const u8 = null,
     model_identity: ?[]const u8 = null,
     max_speakers: ?i64 = null,
+    /// Pauses within one speaker's speech shorter than this are speech;
+    /// null takes the diarizer profile's value, 0 disables the merge.
+    min_silence_ms: ?i64 = null,
 };
 pub const AudioReadOptions = struct {
     language: ?[]const u8 = null,

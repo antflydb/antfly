@@ -19129,6 +19129,8 @@ export interface components {
             model_identity?: string;
             /** @description Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         ChunkOutputTarget: {
             name: string;
@@ -20032,6 +20034,8 @@ export interface components {
             model_identity?: string;
             /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         /**
          * @description Speech-to-text provider for the `transcriber` enrichment shorthand.
@@ -33671,6 +33675,8 @@ export interface components {
             model_identity?: string;
             /** @description Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled. */
             max_speakers?: number;
+            /** @description Post-processing merge of pauses within one speaker's speech, in milliseconds: a pause shorter than this between two stretches of the same speaker is reported as speech. Defaults to the diarizer profile's value (750 for a whole recording, 0 for streaming), which keeps a turn from fragmenting at breaths and short hesitations, as meeting transcripts annotate it. 0 disables the merge (strict): every pause the model hears is reported as silence, which matches benchmarks that score in-turn pauses as non-speech (read speech mixed with known turns). Applies to the local diarizer only. */
+            min_silence_ms?: number;
         };
         /** @description Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option. */
         AudioReadOptions: {
