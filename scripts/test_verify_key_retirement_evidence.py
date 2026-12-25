@@ -173,6 +173,7 @@ def retirement(tmp_path):
                 )
             ],
             delete_marker_count=0,
+            pending_multipart_uploads=0,
         ),
     )
 
@@ -1385,6 +1386,9 @@ def test_overlapping_prefixes_bind_provider_versions(
             version_id="deleted", delete_marker=True
         ),
         lambda r: r.update(delete_marker_count=-1),
+        lambda r: r.pop("pending_multipart_uploads"),
+        lambda r: r.update(pending_multipart_uploads=False),
+        lambda r: r.update(pending_multipart_uploads=1),
     ],
 )
 def test_s3_retirement_requires_consistent_head_evidence(inventories, change):

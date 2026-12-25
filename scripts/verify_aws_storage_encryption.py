@@ -868,7 +868,26 @@ def verify_s3_restore(audit, recover, args, *, managed):
     return recovery.restore_download(prefix, fetch, confirm_provider)
 
 
-def list_s3_retirement_versions(audit, scope, prefix):
+def list_s3_retirement_versions(audit, scope, bucket, prefix):
+    # An unfinished upload can retain encrypted parts without a version ID.
+    # Request a raw first page so an empty result must explicitly prove it is
+    # complete. Any further page or upload already precludes clearance.
+    pending = audit(
+        "s3api", "list-multipart-uploads", *scope, "--prefix", prefix, "--no-paginate"
+    )
+    if (
+        not isinstance(pending, dict)
+        or pending.get("Bucket") != bucket
+        or pending.get("Prefix") != prefix
+        or pending.get("IsTruncated") is not False
+        or pending.get("Uploads", []) != []
+        or pending.get("CommonPrefixes", []) != []
+        or any(
+            pending.get(k) for k in ("NextToken", "NextKeyMarker", "NextUploadIdMarker")
+        )
+    ):
+        raise VerificationError("cannot confirm S3 prefix is free of multipart uploads")
+
     # Leave AWS CLI pagination enabled. A limiting --max-items or a delimiter
     # would make a historical copy disappear from the result.
     listing = audit("s3api", "list-object-versions", *scope, "--prefix", prefix)
@@ -993,7 +1012,7 @@ def verify_s3_retirement(audit, recover, args):
         versioning = audit("s3api", "get-bucket-versioning", *scope)
         if not isinstance(versioning, dict) or versioning.get("Status") != "Enabled":
             raise VerificationError("S3 bucket versioning must be enabled")
-        return list_s3_retirement_versions(audit, scope, args.prefix)
+        return list_s3_retirement_versions(audit, scope, args.bucket, args.prefix)
 
     versions, markers = snapshot()
     if versions.keys() != copies.keys():
@@ -1184,6 +1203,7 @@ def verify_s3_retirement(audit, recover, args):
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
         "delete_marker_count": len(markers),
+        "pending_multipart_uploads": 0,
         "latest_versions": [
             {"object_key": key, "version_id": version, "delete_marker": deleted}
             for entries, deleted in ((versions, False), (markers, True))

@@ -549,6 +549,16 @@ policy changes, and lifecycle actions that affect the prefix paused while
 collecting evidence and until the retirement decision takes effect.
 [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
 
+Give the audit identity [`s3:ListBucketMultipartUploads`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)
+on the bucket. Incomplete uploads can retain parts outside the version
+inventory. Before each version scan, the auditor checks the entire prefix
+for [multipart uploads](https://docs.aws.amazon.com/cli/latest/reference/s3api/list-multipart-uploads.html).
+A single upload, a truncated response or a denied request leaves retirement
+unverified. The auditor never changes uploads. Have the writer resolve
+outstanding uploads before freezing the prefix and refreshing the inventory.
+Fleet reconciliation requires `pending_multipart_uploads` to be the integer
+zero. Regenerate older reports that lack this field.
+
 For application wrapping keys, the local and S3 auditors use the same
 target matching as fleet reconciliation. A Cloud KMS reference ending
 in `/cryptoKeyVersions/7` blocks retirement of version 7 and its parent
@@ -556,6 +566,10 @@ key. It does not block version 8 of that key. If the archive only names
 the parent and you select a particular version, the result is
 `unverified`. A possible project ID and project number alias also
 prevents clearance. Resolve the reference and repeat the audit.
+Azure Key Vault URLs also match the parent key and the exact version,
+ignoring case and trailing slashes. An unversioned URL cannot clear a
+version-specific target. Tenant snapshots record the parent URL in
+`key_reference` and the 32 hexadecimal version digits in `key_version`.
 Other application IDs and AWS KMS key ARNs match exactly. S3
 `required_retiring_keys` lists the matching targets from your request.
 Regenerate earlier reports if they omitted a parent key match.

@@ -2157,6 +2157,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 *options,
                 copies=tuple(entries.values()),
                 initial=listing,
+                pending=(None, None),
                 final=listing,
                 old_bytes=retained,
                 final_identity=identity,
@@ -2177,6 +2178,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     )
                 )
                 lists = iter((initial, final))
+                scans = iter(pending)
                 identities = iter((identity, final_identity))
                 downloads = []
 
@@ -2206,6 +2208,14 @@ class AwsEncryptionTest(unittest.TestCase):
                     if operation == "get-bucket-versioning":
                         self.assertEqual(profile, "audit")
                         return {"Status": "Enabled"}
+                    if operation == "list-multipart-uploads":
+                        self.assertEqual(profile, "audit")
+                        self.assertEqual(
+                            arguments[-3:], ("--prefix", "vault/", "--no-paginate")
+                        )
+                        row = dict(Bucket="backups", Prefix="vault/", IsTruncated=False)
+                        row.update(next(scans) or {})
+                        return row
                     if operation == "list-object-versions":
                         self.assertEqual(profile, "audit")
                         self.assertEqual(arguments[-2:], ("--prefix", "vault/"))
@@ -2324,6 +2334,30 @@ class AwsEncryptionTest(unittest.TestCase):
                 self.assertEqual((status, report), (2, {"status": "unverified"}))
                 self.assertEqual(downloads, [])
 
+            for fault in (
+                dict(Uploads=[dict(Key=object_key, UploadId="partial")]),
+                dict(IsTruncated=True),
+                dict(NextUploadIdMarker="more"),
+                dict(Prefix="elsewhere/"),
+                dict(Bucket="other"),
+                dict(Uploads=None),
+                dict(CommonPrefixes=[dict(Prefix="vault/nested/")]),
+            ):
+                with self.subTest(multipart=fault):
+                    status, report, downloads = retire(
+                        "--retiring-key", "unused", pending=(fault, None)
+                    )
+                    self.assertEqual(
+                        (status, report, downloads), (2, {"status": "unverified"}, [])
+                    )
+            status, report, downloads = retire(
+                "--retiring-key",
+                "unused",
+                pending=(None, dict(Uploads=[dict(Key=object_key, UploadId="late")])),
+            )
+            self.assertEqual((status, report), (2, {"status": "unverified"}))
+            self.assertEqual(downloads, ["v/1+", "v2"])
+
             # Each retained version fits separately, but the pair exceeds the audit budget.
             status, report, downloads = retire(
                 "--retiring-key", historical_key, verification_seconds=500
@@ -2335,6 +2369,7 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
             self.assertEqual(downloads, ["v/1+", "v2"])
             self.assertEqual(report["delete_marker_count"], 1)
+            self.assertEqual(report["pending_multipart_uploads"], 0)
             self.assertEqual(
                 report["latest_versions"],
                 [

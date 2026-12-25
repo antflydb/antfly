@@ -185,6 +185,9 @@ def s3_version_ref(prefix, key, version):
 
 
 def validate_s3_heads(report, identities):
+    pending = report.get("pending_multipart_uploads")
+    if type(pending) is not int or pending != 0:
+        raise ValueError("missing or nonempty S3 multipart upload inventory")
     keys = {key for key, _ in identities}
     heads = set()
     deleted = 0
