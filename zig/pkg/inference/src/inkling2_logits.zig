@@ -161,14 +161,15 @@ fn runCuda(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.C
         .prepare_greedy = true,
     });
     defer model.deinit();
+    const start = loaded();
     for (0..header.chunks) |chunk| {
         var request: decoder.Request = undefined;
         try request.init(allocator, &model, header.context);
         defer request.deinit() catch @panic("unable to drain the Inkling CUDA stream");
-        request.use_dense = model.fast_matvec;
+        request.use_dense = fast_matvec;
         const window = tokens[chunk * header.context ..][0 .. header.context - 1];
         for (window) |id| try writeRow(io, out, try request.step(@intCast(id)), header.vocab);
-        std.debug.print("chunk {d}/{d}\n", .{ chunk + 1, header.chunks });
+        progress(chunk, header.chunks, start);
     }
 }
 
@@ -180,14 +181,26 @@ fn runMetal(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.
     // The serving session's load (`inkling2_session_metal.zig`).
     var model = try decoder.Decoder.loadServing(allocator, runtime, source, !@import("architectures/inkling2_attention_weights.zig").servingKeepsBf16Attention());
     defer model.deinit();
+    const start = loaded();
     for (0..header.chunks) |chunk| {
         var request: decoder.Request = undefined;
         try request.init(allocator, &model, header.context);
         defer request.deinit();
         const window = tokens[chunk * header.context ..][0 .. header.context - 1];
         for (window) |id| try writeRow(io, out, try request.step(@intCast(id)), header.vocab);
-        std.debug.print("chunk {d}/{d}\n", .{ chunk + 1, header.chunks });
+        progress(chunk, header.chunks, start);
     }
+}
+
+fn loaded() u64 {
+    const now = platform.time.monotonicNs();
+    std.debug.print("model loaded\n", .{});
+    return now;
+}
+
+fn progress(chunk: usize, chunks: u32, start: u64) void {
+    const seconds = @as(f64, @floatFromInt(platform.time.monotonicNs() - start)) / 1e9;
+    std.debug.print("chunk {d}/{d} steps_seconds={d:.1}\n", .{ chunk + 1, chunks, seconds });
 }
 
 fn usage() !void {
