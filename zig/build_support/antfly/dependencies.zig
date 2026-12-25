@@ -1136,7 +1136,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     aws_tests_mod.addImport("httpx", httpx_mod);
     aws_tests_mod.addImport("antfly_cancellation", cancellation_mod);
     aws_tests_mod.addImport("antfly_platform", platform_mod);
-    const aws_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = aws_tests_mod });
+    const aws_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = aws_tests_mod,
+        .filters = antfly_tests_build.selectTestFilters(b, &.{}),
+    });
     b.step("aws-credentials-test", "Test shared AWS discovery and credential cache ownership")
         .dependOn(&b.addRunArtifact(aws_tests).step);
     const cache_budget_mod = b.createModule(.{

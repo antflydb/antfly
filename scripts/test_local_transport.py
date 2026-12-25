@@ -356,29 +356,26 @@ def tools(tmp_path, monkeypatch):
 
 
 def test_isolated_projects_and_local_identities(tools, monkeypatch):
-    for key in (
+    ambient = {
         "AWS_PROFILE",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_CLIENT_SECRET",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "GCE_METADATA_HOST",
         "ANTFLY_PQ_OPENSSL_LIBRARY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "ANTFLY_KMS_TEST_TLS_CERT",
         "PYTEST_ADDOPTS",
         "ANTFLY_TOKEN",
-    ):
+    }
+    for key in ambient:
         monkeypatch.setenv(key, "ambient")
     calls = []
 
     def run(directory, matrix, env):
         assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
-        assert not {
-            "AWS_PROFILE",
-            "ANTFLY_PQ_OPENSSL_LIBRARY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "CLOUDSDK_AUTH_ACCESS_TOKEN",
-            "ANTFLY_KMS_TEST_TLS_CERT",
-            "PYTEST_ADDOPTS",
-            "ANTFLY_TOKEN",
-        }.intersection(env)
+        assert ambient.isdisjoint(env)
         assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
         assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
         assert (

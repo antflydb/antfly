@@ -986,6 +986,8 @@ def local_environment(tools, required):
             (
                 "ANTFLY_",
                 "AWS_",
+                "AZURE_",
+                "GCE_",
                 "MINIO_",
                 "OBJECTSTORE_",
                 "PYTEST_",
