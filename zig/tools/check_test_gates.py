@@ -70,8 +70,16 @@ def commands(script: str):
                 command = []
             else:
                 command.append(token)
-        for index, (words, operator) in enumerate(segments):
-            following = segments[index + 1][0] if index + 1 < len(segments) else []
+        # A `|| fallback` or trailing `&` applies to the whole pipeline, not
+        # just its last command: `zig build x | tee log || true` suppresses
+        # the build's failure too. Report each command with the operator that
+        # ends its pipeline and the command after that operator.
+        for index, (words, _) in enumerate(segments):
+            end = index
+            while segments[end][1] == "|" and end + 1 < len(segments):
+                end += 1
+            operator = segments[end][1]
+            following = segments[end + 1][0] if end + 1 < len(segments) else []
             yield words, operator, following
 
 

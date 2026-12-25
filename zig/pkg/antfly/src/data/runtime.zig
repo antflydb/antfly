@@ -18626,6 +18626,26 @@ pub const DataServer = struct {
         return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null);
     }
 
+    const PreProposalFailure = struct {
+        local: bool,
+        clock: antfly.public_api.table_catalog.RoutingBudget,
+        caller_deadline: ?u64,
+
+        fn map(self: PreProposalFailure, err: anyerror) anyerror {
+            if (!self.local) return err;
+            const expired = if (self.caller_deadline) |end| self.clock.nowNs() >= end else false;
+            return classifyIdentifiedPreProposal(err, expired);
+        }
+    };
+
+    pub fn classifyIdentifiedPreProposal(err: anyerror, caller_deadline_expired: bool) anyerror {
+        return switch (err) {
+            error.Canceled, error.Cancelled => error.PreDispatchCanceled,
+            error.LeaderUnavailable, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => if (caller_deadline_expired) error.PreDecisionDeadlineExceeded else err,
+            else => err,
+        };
+    }
+
     fn commitRoutedIdentifiedBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -18654,19 +18674,25 @@ pub const DataServer = struct {
         {
             const catalog_now = self.write_source.catalog.budget(null).nowNs();
             const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
-            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false);
+            // Everything up to the replay check precedes any proposal, so a
+            // locally submitted batch that stops here definitely applied
+            // nothing. Report cancellation and the caller's own deadline as
+            // such instead of as internal or leader unavailability. A
+            // forwarded hop keeps its existing errors for the origin.
+            const pre = PreProposalFailure{ .local = hop == null, .clock = clock, .caller_deadline = input_deadline };
+            var admission = self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false) catch |err| return pre.map(err);
             defer admission.deinit();
 
             while (!self.data_raft_mutex.tryLock()) {
-                try cancellation.check();
-                try fence.admission_cancellation.check();
-                if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
-                try clock.sleepNs(std.time.ns_per_ms);
+                cancellation.check() catch |err| return pre.map(err);
+                fence.admission_cancellation.check() catch |err| return pre.map(err);
+                if (clock.nowNs() >= deadline) return pre.map(error.LeaderUnavailable);
+                clock.sleepNs(std.time.ns_per_ms) catch |err| return pre.map(err);
             }
             defer self.data_raft_mutex.unlock();
-            try cancellation.check();
-            try fence.admission_cancellation.check();
-            if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
+            cancellation.check() catch |err| return pre.map(err);
+            fence.admission_cancellation.check() catch |err| return pre.map(err);
+            if (clock.nowNs() >= deadline) return pre.map(error.LeaderUnavailable);
             const local_raft = raft.host.http_host.host;
             if (local_raft.hasReplica(group)) {
                 const wal = provider orelse return error.IdentifiedBatchUnsupported;

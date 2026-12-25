@@ -265,6 +265,37 @@ pub const RawNode = struct {
         };
     }
 
+    /// Drops append responses superseded by a later append response of the
+    /// same term and outcome to the same peer. They are cumulative, and the
+    /// retained one leaves with the same Ready, so this changes no durability
+    /// promise. It bounds what a deferred Ready can accumulate while a leader
+    /// keeps probing. Heartbeat responses are left alone: each can carry a
+    /// distinct ReadIndex context.
+    pub fn coalesceRetainedResponses(self: *RawNode) void {
+        const msgs = self.raft.messages.items;
+        var retained: usize = 0;
+        for (msgs, 0..) |msg, index| {
+            const superseded = switch (msg.msg_type) {
+                .append_entries_response => blk: {
+                    for (msgs[index + 1 ..]) |later| {
+                        if (later.msg_type == msg.msg_type and later.to == msg.to and later.term == msg.term and later.reject == msg.reject)
+                            break :blk true;
+                    }
+                    break :blk false;
+                },
+                else => false,
+            };
+            if (superseded) {
+                var dropped = msg;
+                dropped.deinit(self.raft.alloc);
+                continue;
+            }
+            msgs[retained] = msg;
+            retained += 1;
+        }
+        self.raft.messages.shrinkRetainingCapacity(retained);
+    }
+
     pub fn takeDurabilityIndependentControl(self: *RawNode, alloc: std.mem.Allocator, durable_term: types.Term, durable_index: types.Index, allow_reads: bool, max_messages: usize, max_bytes: usize) ![]message.Message {
         var out = std.ArrayListUnmanaged(message.Message).empty;
         errdefer {

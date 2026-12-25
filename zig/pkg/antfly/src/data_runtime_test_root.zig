@@ -53,6 +53,18 @@ pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
 
+test "data runtime identified batch pre-proposal failures are definite not-applied outcomes" {
+    const classify = runtime.DataServer.classifyIdentifiedPreProposal;
+    try std.testing.expectEqual(error.PreDispatchCanceled, classify(error.Canceled, false));
+    try std.testing.expectEqual(error.PreDispatchCanceled, classify(error.Cancelled, true));
+    // Leader waits and catalog validation are the caller's timeout only once
+    // its deadline has passed; otherwise they keep their availability meaning.
+    try std.testing.expectEqual(error.LeaderUnavailable, classify(error.LeaderUnavailable, false));
+    try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, classify(error.LeaderUnavailable, true));
+    try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, classify(error.CatalogRoutingSnapshotTimeout, true));
+    try std.testing.expectEqual(error.TopologyChanged, classify(error.TopologyChanged, true));
+}
+
 test "data runtime commit requirements activate prepared effects before source admission" {
     const protocol = @import("common/data_raft_protocol.zig");
     const direct: @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest = .{ .commit_requires = .direct_enrichments };

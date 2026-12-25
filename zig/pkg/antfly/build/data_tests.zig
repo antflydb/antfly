@@ -55,6 +55,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "context maintenance catalog",
         "data.runtime.consumerTests.Suite.test.restore progress synchronization",
         "data runtime commit requirements",
+        "data runtime identified batch pre-proposal",
         "scalar window retirement ordered catalog requires the all-member protocol",
         "grouped source protocol dominates coexisting graph envelope features",
         "data runtime ordered artifact upload handoff",

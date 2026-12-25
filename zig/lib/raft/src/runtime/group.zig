@@ -131,6 +131,12 @@ pub const Group = struct {
     cfg: GroupConfig,
     raw_node: core.RawNode,
     tracked_proposal_receipts: std.AutoHashMapUnmanaged(ProposalReceiptKey, ProposalReceiptProof) = .empty,
+    /// Highest log position the state machine has completed. Initialized
+    /// from the replica's recovered applied index and advanced only after a
+    /// successful apply, so status readers never see a queued, blocked or
+    /// recovering task as applied. Atomic: store-status workers read it
+    /// without the Raft owner's lock.
+    completed_applied: std.atomic.Value(core.types.Index) = .init(0),
 
     pub fn validateConfig(cfg: GroupConfig) !void {
         if (cfg.group_id == 0) return error.InvalidGroupId;
@@ -149,11 +155,27 @@ pub const Group = struct {
         errdefer alloc.free(owned_peers);
         owned_cfg.raft_config.peers = owned_peers;
 
+        var raw_node = try core.RawNode.init(alloc, owned_cfg.raft_config, cfg.storage);
+        // The configured applied index is the state machine's recovered
+        // position; a recovered snapshot beyond it is not yet applied.
+        const recovered = if (owned_cfg.raft_config.applied != 0) owned_cfg.raft_config.applied else raw_node.raft.log.applied;
+        _ = &raw_node;
         return .{
             .alloc = alloc,
             .cfg = owned_cfg,
-            .raw_node = try core.RawNode.init(alloc, owned_cfg.raft_config, cfg.storage),
+            .raw_node = raw_node,
+            .completed_applied = .init(recovered),
         };
+    }
+
+    /// Records state-machine completion through `index`.
+    pub fn noteCompletedApplied(self: *Group, index: core.types.Index) void {
+        _ = self.completed_applied.fetchMax(index, .release);
+    }
+
+    /// Highest log position the state machine has completed.
+    pub fn completedApplied(self: *const Group) core.types.Index {
+        return self.completed_applied.load(.acquire);
     }
 
     pub fn deinit(self: *Group) void {

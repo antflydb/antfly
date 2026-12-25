@@ -54,6 +54,7 @@ jobs:
           zig build steps-test -l
           zig build enforced-test || exit 1
           zig build redirected-test 2>&1 | tee build.log
+          zig build piped-suppressed-test 2>&1 | tee build.log || true
           bash "$GITHUB_WORKSPACE/scripts/ci/zig_vopr_qualify.sh" audit
           bash scripts/ci/zig_vopr_qualify.sh runtime || true
       - run: >-

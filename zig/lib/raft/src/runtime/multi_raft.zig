@@ -1307,25 +1307,15 @@ pub const MultiRaft = struct {
 
     /// Raft status with `applied_index` capped at what the state machine has
     /// completed. Synchronous groups advance their log as soon as committed
-    /// entries are queued, so a retained (blocked or retrying) apply would
-    /// otherwise be reported as applied to store status and relocation
-    /// readiness.
+    /// entries are queued, and a recovered snapshot advances it before its
+    /// install, so retained work would otherwise be reported as applied to
+    /// store status and relocation readiness. The watermark is a per-group
+    /// atomic: this is constant time and never touches the apply queue.
     pub fn groupStatus(self: *const MultiRaft, group_id: core.types.GroupId) ?core.Status {
         const grp = self.groups.getPtr(group_id) orelse return null;
         var status = grp.status();
-        if (self.firstPendingApplyIndex(group_id)) |first| status.applied_index = @min(status.applied_index, first -| 1);
+        status.applied_index = @min(status.applied_index, grp.completedApplied());
         return status;
-    }
-
-    /// Lowest log index still owned by the apply queue for this group.
-    fn firstPendingApplyIndex(self: *const MultiRaft, group_id: core.types.GroupId) ?core.types.Index {
-        if (!self.apply_group_loads.contains(group_id)) return null;
-        for (self.pending_apply.items) |task| {
-            if (task.group_id != group_id) continue;
-            if (task.snapshot) |snapshot| return snapshot.metadata.index;
-            if (task.entries.len != 0) return task.entries[0].index;
-        }
-        return null;
     }
 
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
@@ -1806,6 +1796,9 @@ pub const MultiRaft = struct {
                 diag.denied_by_transport_capacity = true;
             }
             self.metrics.transport_queue_denials += 1;
+            // A deferred Ready keeps accumulating responses; collapse the
+            // superseded ones so it can fit once the outbox drains.
+            grp.raw_node.coalesceRetainedResponses();
             self.scheduler.deferReady(group_id);
             return false;
         }
@@ -2746,8 +2739,15 @@ pub const MultiRaft = struct {
             @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
         else
             self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
-        const control = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, grp.raw_node.prev_hard_state.current_term, 0, false, max_messages, max_bytes);
+        // Asynchronous groups record accepted hard state on the RawNode;
+        // synchronous groups on the Raft core.
+        const durable_term = if (grp.raw_node.async_storage_writes) grp.raw_node.prev_hard_state.current_term else grp.raw_node.raft.prev_hard_state.current_term;
+        const control = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, durable_term, 0, false, max_messages, max_bytes);
         defer core.message.freeMessages(self.alloc, control);
+        // Durability-bound responses stay queued. Later responses to the
+        // same peer supersede earlier ones, so repeated append probes cannot
+        // grow the retained set past the message ceiling.
+        grp.raw_node.coalesceRetainedResponses();
         try outbox.appendMessages(self.alloc, group_id, self.group_incarnations.get(group_id) orelse return error.UnknownGroup, control);
     }
 
@@ -3115,8 +3115,15 @@ pub const MultiRaft = struct {
     }
 
     fn acknowledgeAppliedTask(self: *MultiRaft, task: PendingApplyTask) void {
+        // A retired group's tasks have already been removed; only synchronous
+        // test tasks can name a group that was never added.
+        const grp = self.group(task.group_id) orelse {
+            std.debug.assert(!task.async_storage_apply);
+            return;
+        };
+        if (task.snapshot) |snapshot| grp.noteCompletedApplied(snapshot.metadata.index);
+        if (task.entries.len != 0) grp.noteCompletedApplied(task.entries[task.entries.len - 1].index);
         if (!task.async_storage_apply) return;
-        const grp = self.group(task.group_id) orelse unreachable;
         // RawNode creates this local response from the same committed entries.
         // Borrow their retained bytes rather than duplicating another payload.
         // Its handler only advances appliedTo and releases proposal accounting.
@@ -4073,10 +4080,14 @@ test "multi raft recovered snapshot precedes log replay and read states under re
     try runtime.flushPendingApply();
     try std.testing.expectEqual(@as(u64, 5), fixture.applied);
     try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    // Raft has adopted the recovered snapshot, but the state machine is still
+    // at its recovered position; status must not report the snapshot.
+    try std.testing.expectEqual(@as(u64, 5), runtime.groupStatus(7).?.applied_index);
     try std.testing.expectEqual(@as(usize, "native-cut-ten".len), runtime.pending_snapshot_bytes.load(.acquire));
     fixture.blocked = false;
     for (0..4) |_| _ = try runtime.processReady(7);
     try std.testing.expectEqual(@as(u64, 12), fixture.applied);
+    try std.testing.expectEqual(@as(u64, 12), runtime.groupStatus(7).?.applied_index);
     try std.testing.expectEqual(@as(usize, 1), fixture.snapshots);
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));

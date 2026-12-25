@@ -3837,29 +3837,41 @@ test "multi raft apply backpressure keeps heartbeat responses flowing" {
     var transport = TransportRecorder{ .alloc = std.testing.allocator };
     var host = runtime.MultiRaft.init(std.testing.allocator, .{
         .max_blocked_group_apply_tasks = 1,
+        .max_pending_outbound_messages = 8,
         .applied_log_retained_entries = 0,
     }, .{ .state_machine = apply.iface(), .transport = transport.iface() });
     defer host.deinit();
     try host.addGroup(.{ .group_id = 23, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 23, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
-    // The leader replicates and commits entry 2; its apply blocks and holds
-    // the follower's one-task apply ceiling.
-    try host.step(23, .{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_index = 1, .log_term = 1, .commit_index = 2, .entries = @constCast(&[_]core.Entry{.{ .index = 2, .term = 1 }}) });
+    // A new leader in term 2 replicates and commits entry 2. The follower
+    // persists the term change; its apply blocks and holds the one-task
+    // apply ceiling.
+    try host.step(23, .{ .msg_type = .append_entries, .from = 3, .to = 1, .term = 2, .log_index = 1, .log_term = 1, .commit_index = 2, .entries = @constCast(&[_]core.Entry{.{ .index = 2, .term = 2 }}) });
     _ = try drainGroup(&host, 23);
     try std.testing.expect(host.apply_group_loads.get(23).?.blocked);
+    try std.testing.expectEqual(@as(u64, 2), host.group(23).?.raw_node.raft.prev_hard_state.current_term);
     // Further committed entries now meet a saturated apply queue. Their
     // Ready is deferred, but every heartbeat still gets its response.
-    try host.step(23, .{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_index = 2, .log_term = 1, .commit_index = 3, .entries = @constCast(&[_]core.Entry{.{ .index = 3, .term = 1 }}) });
+    try host.step(23, .{ .msg_type = .append_entries, .from = 3, .to = 1, .term = 2, .log_index = 2, .log_term = 2, .commit_index = 3, .entries = @constCast(&[_]core.Entry{.{ .index = 3, .term = 2 }}) });
     _ = try drainGroup(&host, 23);
     const denials_before = host.metricsSnapshot().blocked_group_apply_denials;
     const heartbeats_before = transport.heartbeats;
     for (0..8) |_| {
-        try host.step(23, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 1, .commit_index = 3 });
+        try host.step(23, .{ .msg_type = .heartbeat, .from = 3, .to = 1, .term = 2, .commit_index = 3 });
         _ = try host.drainReady(8);
     }
     try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > denials_before);
     try std.testing.expect(transport.heartbeats >= heartbeats_before + 8);
+    // A leader that keeps probing gets one append response per probe. The
+    // deferred Ready keeps only the newest, so it still fits the outbound
+    // message ceiling once application frees up.
+    for (0..32) |_| {
+        try host.step(23, .{ .msg_type = .append_entries, .from = 3, .to = 1, .term = 2, .log_index = 3, .log_term = 2, .commit_index = 3 });
+        _ = try host.drainReady(8);
+        try std.testing.expect(host.group(23).?.raw_node.raft.messages.items.len <= 2);
+    }
     try std.testing.expectEqual(@as(u64, 0), apply.last_blocked_index);
     apply.blocked = false;
     for (0..16) |_| _ = try host.drainReady(8);
     try std.testing.expectEqual(@as(u64, 3), apply.last_blocked_index);
+    try std.testing.expectEqual(@as(u64, 3), host.groupStatus(23).?.applied_index);
 }

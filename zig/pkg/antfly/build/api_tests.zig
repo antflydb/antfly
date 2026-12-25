@@ -1304,6 +1304,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned single-group commit preserves transaction graph transform contract",
             "raft single-group fast path retains ordinary graph transforms and rejects protected effects",
             "single group write cancels inside catalog capture",
+            "identified batch routing cancellation is a distinct not-applied outcome",
             "resident writer repair state distinguishes clean and metadata-pending writers",
             "api http client preserves group doc identity conflicts",
             "api http client transports txn resolve cancellation and visibility reason",
@@ -2603,7 +2604,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Compile the expensive linked-control owner once; each gate selects its
     // own runtime campaign and independently requires no skips.
     // Former standalone campaign binaries of this root: one compile, one owner.
-    const sql_locking_tests_filters: []const []const u8 = &.{ "mounted SQL original advisory locks", "mounted SQL original table and row locks", "mounted SQL native sync controls", "mounted SQL original prepared transactions", "pgwire transaction preparation", "SQL statement read admission distinguishes availability from corruption and unknown outcomes", "SQL implicit lock cleanup" };
+    const sql_locking_tests_filters: []const []const u8 = &.{ "mounted SQL original advisory locks", "mounted SQL original table and row locks", "mounted SQL native sync controls", "mounted SQL original prepared transactions", "pgwire transaction preparation", "SQL statement read admission distinguishes availability from corruption and unknown outcomes", "lock observation reports the statement deadline over read availability", "SQL implicit lock cleanup" };
     const sql_sync_control_tests_filters: []const []const u8 = &.{ "mounted SQL native sync controls", "pgwire native sync controls" };
     const replication_catalog_filters: []const []const u8 = &.{ "mounted SQL disconnected subscription original", "mounted SQL publication originals" };
     const connected_subscription_filters: []const []const u8 = &.{"mounted SQL connected subscription originals"};
