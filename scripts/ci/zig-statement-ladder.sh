@@ -32,6 +32,7 @@ if [[ "$stage" == release ]]; then
     targets+=(antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission")
     release_checks+=(
+        "storage io reservations cancel queued search and return racing permits"
         "opaque read session ranked reader survives publication across the compiled boundary"
         "opaque read session document reader crosses native owner and retires bounded windows"
         "opaque read session relational snapshot pages retain exact values after close"
@@ -82,6 +83,9 @@ for required in \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
+    "retained read client search cohort bounds recovery fanout independently of hint hash" \
+    "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
+    "retained read client search cohort cold sort only defers ordinary published warmup" \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
@@ -193,6 +197,11 @@ run_profile restart_indexed-960-4-8
     ANTFLY_E2E_QUEPAXA=1 run_case test_mounted_hourly_activation mounted test_mounted_statement
 )
 [[ "$stage" != isolation ]] || exit 0
+# Require read-your-writes from a durable proposal through live rotations
+# and after losing the process before delivery. Never replay the mutation.
+for phase in live restart; do
+    ANTFLY_COMPARISON_ARM=fresh run_case "test_hourly_decision_floor[$phase]" "proposal-$phase" test_hourly_comparison
+done
 # Constrain crash injection to a disposable tagged fixture. Require proof
 # of the exact cut and recovery even if pytest selects a passing control.
 for cut in prepare commit seal; do
@@ -208,12 +217,13 @@ unset ANTFLY_HOURLY_CRASH_DECISION
     unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
         ANTFLY_E2E_STATEFUL_RAFT ANTFLY_E2E_QUEPAXA
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
-    for cut in commit prepare; do
+    for cut in commit prepare proposal lost_ack; do
         ANTFLY_E2E_QUEPAXA=1 run_case "test_disjoint_completion[$cut-three_by_three_backup_cluster0-transaction_resolve]" "disjoint-$cut" test_hourly_participant_loss
     done
     for action in owner_replacement restore_forks_timeline catalog_activation; do
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done
+    run_case 'test_hourly_remote_proposal[transaction_resolve]' remote-proposal test_hourly_participant_loss
     run_case 'test_hourly_committed_participant_loss[transaction_resolve]' participant-loss test_hourly_participant_loss
     for split in \
         'activated_raft_split[distributed]' 'activated_raft_split[individual]' \

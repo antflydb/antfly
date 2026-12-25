@@ -24,54 +24,71 @@ const Probe = @import("statement_entry.zig").ParticipantProbe;
 pub const HintAdmission = struct {
     const recovery_capacity = @import("antfly_runtime_fs").threaded_io_limits.backend_runtime_transaction_recovery;
 
+    // A bit identifies a reservation, never a hash of a transaction. The
+    // first slots are reserved for resolution so sealed work cannot claim
+    // them. Serialize only the bounded key scan and slot assignment. Worker
+    // teardown only clears a bit and never needs the admission gate.
+    pub const Key = struct { coordinator: u64, id: [16]u8 };
+    const recovery_mask: u64 = (1 << recovery_capacity) - 1;
+    gate: std.atomic.Mutex = .unlocked,
+    keys: [64]Key = undefined,
     active: std.atomic.Value(u64) = .init(0),
-    recovering: std.atomic.Value(u64) = .init(0),
 
-    fn reserve(slots: *std.atomic.Value(u64), slot: u64, capacity: u32) !void {
-        var used = slots.load(.acquire);
-        while (true) {
-            if (used & slot != 0 or @popCount(used) >= capacity) return error.ResourceBudgetExceeded;
-            used = slots.cmpxchgWeak(used, used | slot, .acq_rel, .acquire) orelse return;
+    fn reserve(self: *@This(), key: Key, lane: u64, capacity: u32) !u64 {
+        @import("antfly_platform").sync.lockYielding(&self.gate);
+        defer self.gate.unlock();
+        const used = self.active.load(.acquire);
+        const free = lane & ~used;
+        if (free == 0 or @popCount(used & lane) >= capacity) return error.ResourceBudgetExceeded;
+        var occupied = used;
+        while (occupied != 0) : (occupied &= occupied - 1) {
+            if (std.meta.eql(self.keys[@ctz(occupied)], key)) return error.ResourceBudgetExceeded;
         }
+        const slot = free & (0 -% free);
+        self.keys[@ctz(slot)] = key;
+        _ = self.active.fetchOr(slot, .release);
+        return slot;
     }
 
-    pub fn retirement(self: *@This(), slot: u64, workers: u32) !void {
-        try reserve(&self.active, slot, @min(workers / 2, @bitSizeOf(u64) - recovery_capacity));
+    pub fn retirement(self: *@This(), key: Key, workers: u32) !u64 {
+        return self.reserve(key, ~recovery_mask, workers / 2);
     }
 
-    pub fn recovery(self: *@This(), slot: u64) !void {
-        try reserve(&self.recovering, slot, recovery_capacity);
-        errdefer _ = self.recovering.fetchAnd(~slot, .release);
-        try reserve(&self.active, slot, 64);
+    pub fn recovery(self: *@This(), key: Key) !u64 {
+        return self.reserve(key, recovery_mask, recovery_capacity);
     }
 
-    pub fn releaseRetirement(self: *@This(), slot: u64) void {
-        _ = self.active.fetchAnd(~slot, .release);
-    }
-
-    pub fn releaseRecovery(self: *@This(), slot: u64) void {
-        self.releaseRetirement(slot);
-        _ = self.recovering.fetchAnd(~slot, .release);
+    pub fn release(self: *@This(), slot: u64) void {
+        const prior = self.active.fetchAnd(~slot, .release);
+        std.debug.assert(@popCount(slot) == 1 and prior & slot != 0);
     }
 };
 
 test "retained read client search cohort bounds recovery fanout independently of hint hash" {
     var slots: HintAdmission = .{};
-    try slots.retirement(1, 4);
-    try slots.retirement(2, 4);
-    try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(4, 4));
-    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(1));
-    try slots.recovery(4);
-    try slots.recovery(1 << 63);
-    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(8));
-    slots.releaseRecovery(4);
-    try slots.recovery(8);
-    slots.releaseRecovery(8);
-    slots.releaseRecovery(1 << 63);
-    slots.releaseRetirement(1);
-    slots.releaseRetirement(2);
+    const first: HintAdmission.Key = .{ .coordinator = 7, .id = @splat(0) };
+    const other: HintAdmission.Key = .{ .coordinator = 8, .id = first.id };
+    // Pick a distinct transaction mapping to the same legacy hash bit.
+    var collision = first;
+    for (1..65536) |n| {
+        std.mem.writeInt(u16, collision.id[0..2], @intCast(n), .little);
+        if (std.hash.Wyhash.hash(7, &first.id) & 63 == std.hash.Wyhash.hash(7, &collision.id) & 63) break;
+    } else return error.MissingCollision;
+    const retired = try slots.retirement(first, 2);
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(other, 2));
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(first));
+    const a = try slots.recovery(collision);
+    const b = try slots.recovery(other);
+    slots.release(retired);
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(first));
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(collision, 2));
+    const c = try slots.retirement(first, 2);
+    slots.release(a);
+    const replacement = try slots.recovery(collision);
+    slots.release(replacement);
+    slots.release(b);
+    slots.release(c);
     try std.testing.expectEqual(@as(u64, 0), slots.active.load(.acquire));
-    try std.testing.expectEqual(@as(u64, 0), slots.recovering.load(.acquire));
 }
 
 pub fn retryStatementObservation(err: anyerror) bool {

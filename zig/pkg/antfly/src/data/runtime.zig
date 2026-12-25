@@ -8650,9 +8650,8 @@ pub const DataServer = struct {
                 return error.ResourceBudgetExceeded;
             const recovery = server.write_source.storageOwnerTransactionRecoveryOptions();
             if (!recovery.enabled or !recovery.replicated_metadata) return error.UnsupportedOperation;
-            const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &decision.txn_id)));
-            try server.timeline_recovery_slots.retirement(slot, runtime.lane_limits.durable_background);
-            errdefer server.timeline_recovery_slots.releaseRetirement(slot);
+            const slot = try server.timeline_recovery_slots.retirement(.{ .coordinator = decision.groups[0], .id = decision.txn_id }, runtime.lane_limits.durable_background);
+            errdefer server.timeline_recovery_slots.release(slot);
             const job = try server.alloc.create(RetirementJob);
             errdefer server.alloc.destroy(job);
             job.* = .{ .server = server, .slot = slot, .decision = decision.*, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
@@ -8661,7 +8660,7 @@ pub const DataServer = struct {
 
         fn release(ptr: *anyopaque) void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
-            job.server.timeline_recovery_slots.releaseRetirement(job.slot);
+            job.server.timeline_recovery_slots.release(job.slot);
             job.server.alloc.destroy(job);
         }
 
@@ -8711,7 +8710,7 @@ pub const DataServer = struct {
         fn release(ptr: *anyopaque) void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
             const server = job.server;
-            server.timeline_recovery_slots.releaseRecovery(job.slot);
+            server.timeline_recovery_slots.release(job.slot);
             server.alloc.free(job.table);
             server.alloc.destroy(job);
         }
@@ -8894,9 +8893,8 @@ pub const DataServer = struct {
         if (pending and (decision.created_at == 0 or retry_cut != 0)) return error.InvalidTimelineDecision;
         if (table.len == 0 or table.len > 1024 or decision.ordinal != 0 or (!pending and decision.phase != .committed and decision.phase != .aborted))
             return error.InvalidTimelineDecision;
-        const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &id)));
-        try self.timeline_recovery_slots.recovery(slot);
-        errdefer self.timeline_recovery_slots.releaseRecovery(slot);
+        const slot = try self.timeline_recovery_slots.recovery(.{ .coordinator = decision.groups[0], .id = id });
+        errdefer self.timeline_recovery_slots.release(slot);
         const job = try self.alloc.create(TimelineRecoveryJob);
         errdefer self.alloc.destroy(job);
         job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
@@ -74233,9 +74231,9 @@ fn consumerTests() type {
             try std.testing.expect(!runtime.durable_jobs.executesInline());
             const job = try server.alloc.create(DataServer.RetirementJob);
             // An invalid roster would fail validation if shutdown were missed.
-            job.* = .{ .server = &server, .slot = 1, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .deadline_ns = std.math.maxInt(u64) };
+            job.* = .{ .server = &server, .slot = undefined, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .deadline_ns = std.math.maxInt(u64) };
             var gate = Gate{ .io = io, .job = job };
-            try server.timeline_recovery_slots.retirement(1, 2);
+            job.slot = try server.timeline_recovery_slots.retirement(.{ .coordinator = 1, .id = job.decision.txn_id }, 2);
             runtime.durable_jobs.submit(.{
                 .owner_id = owner_id,
                 .class = .maintenance,
