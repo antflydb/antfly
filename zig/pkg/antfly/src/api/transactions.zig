@@ -4737,6 +4737,7 @@ pub const SessionStoreScope = enum {
 pub const SessionLeaseStore = struct {
     alloc: std.mem.Allocator,
     backend: DurableSessionStore.Backend,
+    routing_access: ?DurableSessionStore.RoutingAccess = null,
     mutation_mutex: ?*std.atomic.Mutex = null,
 
     pub fn init(alloc: std.mem.Allocator, store: *docstore_mod.DocStore) SessionLeaseStore {
@@ -4751,12 +4752,24 @@ pub const SessionLeaseStore = struct {
     }
 
     pub fn initFromDurable(durable: *DurableSessionStore) SessionLeaseStore {
-        return .{ .alloc = durable.alloc, .backend = durable.backend, .mutation_mutex = durable.mutationMutex() };
+        return .{
+            .alloc = durable.alloc,
+            .backend = durable.backend,
+            .routing_access = durable.routing_access,
+            .mutation_mutex = durable.mutationMutex(),
+        };
     }
 
     pub fn load(self: *const SessionLeaseStore, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?lease_mod.LeaseRecord {
         const key = try makeSessionLeaseKey(self.alloc, txn_id);
         defer self.alloc.free(key);
+        // Only standalone lease observations may skip opening a cut.
+        // Conditional mutations still read the lease inside their transaction.
+        if (self.routing_access) |access| {
+            const raw = (try access.getOwned(alloc, .{}, key)) orelse return null;
+            defer alloc.free(raw);
+            return lease_mod.Lease.decodeRecord(alloc, raw);
+        }
         var lease = switch (self.backend) {
             .docstore => |store| try lease_mod.Lease.init(self.alloc, store, key),
             .runtime => |store| try lease_mod.Lease.init(self.alloc, store, key),

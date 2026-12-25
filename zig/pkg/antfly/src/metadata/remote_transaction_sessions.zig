@@ -507,6 +507,18 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectEqual(quorum_before_lookup + 1, fixture.quorum_gets);
     try std.testing.expectError(error.DeadlineExceeded, access.getOwned(a, .{ .deadline_ns = 0 }, "receipt"));
     try std.testing.expectEqual(before_lookup + 1, fixture.reads);
+    // A heartbeat between opening a cut and fetching a lease invalidates
+    // that cut even when the owner is unchanged. An independent lease check
+    // must use one quorum read, leaving the split-read fault unconsumed.
+    const before_validation = fixture.reads;
+    fixture.interrupt_gets = 1;
+    try registry.validateSqlLease(a, id, 7);
+    try std.testing.expectEqual(before_validation + 1, fixture.reads);
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    fixture.interrupt_gets = 0;
+    try std.testing.expectError(error.SessionLeaseLost, registry.validateSqlLease(a, id, 8));
+    try std.testing.expectError(error.SessionLeaseLost, registry.validateSqlLease(a, sessions.newSessionTxnId(7), 7));
+
     // Heartbeats can race a session compare before the owner changes.
     // A rejected compare is safe to rebuild. Losing a reply after apply
     // must never issue another proposal during the same heartbeat.
