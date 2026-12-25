@@ -2811,6 +2811,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "for(call.args)|arg|tryvisit(inputs,arg,false,depth-1);",
             visit[arity : visit.index("if(!allow_aggregate)", arity)],
         )
+        # Volatile encryption is an output boundary, never a row function.
+        # Both eligibility and grant collection must visit the same operands.
+        output = function_flow(scalar_inputs, "visitOutput")
+        self.assertIn(
+            "outputCipher(expr)orelsereturnvisitProjection(inputs,expr)", output
+        )
+        self.assertIn("for(call.args)|arg|tryvisit(inputs,arg,false,31);", output)
+        self.assertIn(
+            "ScalarInputs.visitOutput(null,expr)", function_flow(source, "directOutput")
+        )
+        self.assertIn(
+            "ScalarInputs.visitOutput(inputs,expr)", function_flow(source, "bind")
+        )
+        self.assertNotIn("outputCipher(", visit)
         materialize = function_flow(source, "materializeRow")
         decoded = materialize.index("decodeSubset(bytes,private_names,cells)")
         checked = materialize.index(

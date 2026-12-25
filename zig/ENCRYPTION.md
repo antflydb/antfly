@@ -9210,8 +9210,35 @@ planner checks dependencies in all arguments, including optional
 settings and expressions that produce the password. A missing outer
 join operand yields SQL NULL. The shared pgcrypto implementation
 enforces the same packet, integrity and work limits as ordinary SQL.
-Randomized OpenPGP encryption remains outside the managed row function
-list.
+
+A direct managed read or join can return a fresh OpenPGP packet as its
+final output. Use `pgp_sym_encrypt` for text or `pgp_sym_encrypt_bytea`
+for bytes. For example, this query returns a binary packet encrypted
+with a caller-supplied password.
+
+```sql
+SELECT pgp_sym_encrypt_bytea(notes, $1, 'cipher-algo=aes256') AS packet
+FROM range_records WHERE _id = $2
+```
+
+The reader needs the decrypt grant on `notes` and on every protected
+column supplying a password or option. All arguments follow the same
+grant checks on every prepared execution. A NULL argument produces
+SQL NULL. The server sees the plaintext and password during execution.
+This operation leaves the stored row and its encryption policy unchanged.
+
+Keep these randomized calls at the top level of the output list. Managed
+plans exclude them from nested expressions, predicates, join conditions,
+aggregates, grouping and DISTINCT. Order by an input column if needed.
+Positional ordering and sorting on the encrypted output alias are
+excluded for these projections.
+
+Prepared parameters may use explicit built-in text and bytea casts.
+The stripped Debug CLI (SHA-256 prefix `c7c0fbd7fb81`) passed the
+PostgreSQL 18.7 symmetric pgcrypto comparison and the encrypted APFS
+cluster range test. The cluster checked fresh packets and round trips
+on point reads, prepared left joins with protected passwords and
+options, NULL results, grant revocation and failover.
 
 The stripped Debug CLI (SHA-256 prefix `98249693a1ec`) passed the
 PostgreSQL 18.7 symmetric pgcrypto comparison and the encrypted APFS

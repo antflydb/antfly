@@ -195,6 +195,24 @@ const ScalarInputs = struct {
         }
     }
 
+    // Randomized value encryption belongs only at the outermost output
+    // boundary. Its operands still use the closed, replayable row grammar.
+    fn outputCipher(expr: *const local.sql_ast.Scalar) ?local.sql_scalar.Function {
+        if (expr.* != .call) return null;
+        if (std.mem.eql(u8, expr.call.name, "pgp_sym_encrypt")) return .pgp_sym_encrypt;
+        if (std.mem.eql(u8, expr.call.name, "pgp_sym_encrypt_bytea")) return .pgp_sym_encrypt_bytea;
+        return null;
+    }
+
+    fn visitOutput(inputs: ?ScalarInputs, expr: *const local.sql_ast.Scalar) error{Forbidden}!void {
+        const function = outputCipher(expr) orelse return visitProjection(inputs, expr);
+        const call = expr.call;
+        if (call.operator or call.aggregate != null or call.window != null or call.subquery != null or
+            call.within_group != null or call.star or call.distinct or call.filter != null) return error.Forbidden;
+        local.sql_scalar.validateFunctionArity(function, call.args.len) catch return error.Forbidden;
+        for (call.args) |arg| try visit(inputs, arg, false, 31);
+    }
+
     // A projected predicate discloses its operands through the result.
     // Apply the same bounded row walk even if a public branch is true.
     // Keep aggregate calls top-level for materialization and spill checks.
@@ -209,6 +227,14 @@ const ScalarInputs = struct {
     fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
         switch (node.*) {
+            // A bound parameter can carry an explicit built-in type in
+            // prepared SQL. Never admit casts through a named type or let
+            // a cast hide a second expression from the grant walk.
+            .cast => |cast| {
+                if (cast.named_type != null or cast.domain_view != null or cast.enum_view != null or
+                    (cast.type != .string and cast.type != .bytea) or
+                    cast.operand.* != .literal or cast.operand.literal != .parameter) return error.Forbidden;
+            },
             .literal => {},
             .column => |field| if (inputs) |binding| {
                 selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
@@ -297,7 +323,6 @@ const ScalarInputs = struct {
                 }
                 if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
             },
-            else => return error.Forbidden,
         }
     }
 };
@@ -339,6 +364,21 @@ fn directOrder(orders: []const local.sql_ast.Order) bool {
     return true;
 }
 
+fn directOutput(select: *const local.sql_ast.Select, column: local.sql_ast.Projection, expr: *const local.sql_ast.Scalar, aggregate: *?bool) bool {
+    if (ScalarInputs.outputCipher(expr) != null) {
+        if (select.distinct != null or select.count_all or select.group_by.len != 0 or select.having != null) return false;
+        if (aggregate.* == null) aggregate.* = hasAggregate(select.columns);
+        if (aggregate.*.?) return false;
+        // ORDER BY can reference a projection indirectly, including through
+        // a wildcard-expanded position or the function's default alias.
+        for (select.order_by) |order| {
+            if (order.position != null or std.mem.eql(u8, order.field, column.alias orelse expr.call.name)) return false;
+        }
+    }
+    ScalarInputs.visitOutput(null, expr) catch return false;
+    return true;
+}
+
 /// Projections, ordering and direct equijoin operands all participate in
 /// the same table-specific grant checks.
 pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) bool {
@@ -350,12 +390,13 @@ pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) b
         !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null or !directJoin(source, 32)) return false;
     if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
+    var aggregate: ?bool = null;
     for (select.columns) |column| {
         // The binder expands stars over public columns only, even when
         // the ON predicate or another output requires a private key.
         if (column.wildcard) continue;
         if (column.expression) |expr| {
-            ScalarInputs.visitProjection(null, expr) catch return false;
+            if (!directOutput(&select, column, expr, &aggregate)) return false;
             continue;
         }
         if (column.field.len == 0) return false;
@@ -534,10 +575,11 @@ fn directRead(statement: local.sql_ast.Statement) bool {
         (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
         select.locking != null) return false;
     if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
+    var aggregate: ?bool = null;
     for (select.columns) |column| {
         if (column.wildcard) return false;
         if (column.expression) |expr| {
-            ScalarInputs.visitProjection(null, expr) catch return false;
+            if (!directOutput(&select, column, expr, &aggregate)) return false;
         } else if (column.field.len == 0) return false;
     }
     return true;
@@ -867,7 +909,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (action == .read) for (root.managed_plaintext_projections) |projection| {
         if (projection.wildcard) continue;
         if (projection.expression) |expr| {
-            try ScalarInputs.visitProjection(inputs, expr);
+            try ScalarInputs.visitOutput(inputs, expr);
             continue;
         }
         selectInputKey(root.managed_join, target, protected_names, projection.field, &selected);
@@ -1985,6 +2027,53 @@ test "managed pgcrypto OpenPGP decryption binds passphrases and optional setting
     const encrypt: Scalar = .{ .call = .{ .name = "pgp_sym_encrypt_bytea", .args = args[0..2] } };
     const nested: Scalar = .{ .call = .{ .name = "pgp_sym_decrypt_bytea", .args = &.{ &encrypt, &password } } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
+}
+
+test "managed pgcrypto encryption binds every operand only in final projections" {
+    const Scalar = local.sql_ast.Scalar;
+    const value: Scalar = .{ .column = "value" };
+    const password: Scalar = .{ .column = "password" };
+    const options: Scalar = .{ .column = "options" };
+    const args = [_]*const Scalar{ &value, &password, &options, &value };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "value", "password", "options", "unused" },
+        .selected = &selected,
+    };
+    const parameter: Scalar = .{ .literal = .{ .parameter = 1 } };
+    inline for (.{ .string, .bytea }) |kind| {
+        const typed: Scalar = .{ .cast = .{ .operand = &parameter, .type = kind } };
+        const hidden: Scalar = .{ .cast = .{ .operand = &password, .type = kind } };
+        try ScalarInputs.visit(inputs, &typed, false, 32);
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visit(inputs, &hidden, false, 32));
+    }
+    for ([_][]const u8{ "pgp_sym_encrypt", "pgp_sym_encrypt_bytea" }) |name| {
+        for (1..5) |arity| {
+            selected = .empty;
+            const expr: Scalar = .{ .call = .{ .name = name, .args = args[0..arity] } };
+            try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &expr));
+            if (arity != 2 and arity != 3) {
+                try std.testing.expectError(error.Forbidden, ScalarInputs.visitOutput(inputs, &expr));
+                continue;
+            }
+            try ScalarInputs.visitOutput(inputs, &expr);
+            try std.testing.expectEqual(arity, selected.count());
+            try std.testing.expect(selected.isSet(0) and selected.isSet(1) and selected.isSet(2) == (arity == 3));
+            const column: local.sql_ast.Projection = .{ .alias = "packet", .expression = &expr };
+            var aggregate: ?bool = null;
+            var query: local.sql_ast.Select = .{ .columns = &.{column} };
+            try std.testing.expect(directOutput(&query, column, &expr, &aggregate));
+            query.order_by = &.{.{ .field = "packet" }};
+            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+            query.order_by = &.{.{ .position = 1 }};
+            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+            query.order_by = &.{};
+            query.distinct = &.{};
+            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+        }
+    }
 }
 
 test "managed pgcrypto armor binds optional header arrays and skips unrelated columns" {

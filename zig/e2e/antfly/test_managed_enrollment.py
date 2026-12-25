@@ -7251,6 +7251,49 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchall()
 
+        def encrypt_packet():
+            return reads.execute(
+                "SELECT pgp_sym_encrypt_bytea(notes, %s) FROM range_records WHERE _id = %s",
+                (binary_password, rows[0][0]),
+                binary=True,
+                prepare=True,
+            ).fetchone()[0]
+
+        def encrypt_join():
+            # The label supplies only the password. A missing label must
+            # make both strict functions return NULL, even for non-null data.
+            return reads.execute(
+                "SELECT pgp_sym_encrypt(%s::text, convert_from(CASE WHEN r.visits = 3 THEN l.notes END, 'UTF8')), "
+                "pgp_sym_encrypt_bytea(r.notes, convert_from(CASE WHEN r.visits = 3 THEN l.notes END, 'UTF8'), "
+                "'cipher-algo=aes256') "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (pgp_text,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def encrypt_options():
+            # A protected option is an input even when neither the password
+            # nor the encrypted result exposes the option itself.
+            return reads.execute(
+                "SELECT pgp_sym_encrypt_bytea(r.notes, %s, "
+                "CASE WHEN l.notes = %s THEN 'cipher-algo=aes256' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (binary_password, label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def open_packet(packet):
+            return reads.execute(
+                "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s::text)",
+                (packet, binary_password),
+                binary=True,
+                prepare=True,
+            ).fetchone()[0]
+
         def protected_pgp():
             # The first row provides a protected UTF-8 passphrase. The
             # last provides a protected packet with binary plaintext.
@@ -7903,6 +7946,27 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (None, None),
                 (rows[-1][2], rows[-1][2]),
             ]
+            first = read_mixed(encrypt_packet)
+            second = read_mixed(encrypt_packet)
+            assert first != second
+            assert open_packet(first) == open_packet(second) == rows[0][2]
+            sealed = read_mixed(encrypt_join)
+            assert sealed[1:] == [(None, None), (None, None)]
+            assert reads.execute(
+                "SELECT pgp_sym_decrypt(%s::bytea, %s::text), "
+                "pgp_sym_decrypt_bytea(%s::bytea, %s::text, 'cipher-algo=aes256')",
+                (
+                    sealed[0][0],
+                    label_marker.decode(),
+                    sealed[0][1],
+                    label_marker.decode(),
+                ),
+                binary=True,
+                prepare=True,
+            ).fetchone() == (pgp_text, rows[0][2])
+            configured = read_mixed(encrypt_options)
+            assert configured[1:] == [(None,), (None,)]
+            assert open_packet(configured[0][0]) == rows[0][2]
             assert read_mixed(packet_only) == [(pgp_bytes,)]
             assert read_mixed(protected_pgp) == [
                 (pgp_text, None),
@@ -8161,6 +8225,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_aes,
             protected_armor,
             protected_pgp,
+            encrypt_join,
+            encrypt_options,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8292,6 +8358,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             protected_aes,
             protected_armor,
             protected_pgp,
+            encrypt_join,
+            encrypt_options,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8356,6 +8424,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         assert rejected.value.sqlstate == "39000"
         assert wrong_password not in str(rejected.value)
         assert packet_only() == [(pgp_bytes,)]
+        assert open_packet(encrypt_packet()) == rows[0][2]
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -9104,11 +9173,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         for query in (
             payload_only,
             packet_only,
+            encrypt_packet,
             conditional_projection,
             derived_bytes,
             protected_aes,
             protected_armor,
             protected_pgp,
+            encrypt_join,
+            encrypt_options,
             protected_text,
             protected_escape,
             protected_text_part,
