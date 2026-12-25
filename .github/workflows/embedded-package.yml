@@ -133,7 +133,9 @@ jobs:
       - name: Qualify encrypted recovery from installed npm packages
         env:
           RELEASE_VERSION: ${{ inputs.version }}
-        run: node scripts/packaging/check_embedded_npm.mjs --packages dist/embedded-packages/npm "$RELEASE_VERSION"
+        run: |
+          node --test scripts/packaging/test_embedded_npm.mjs
+          node scripts/packaging/check_embedded_npm.mjs --packages dist/embedded-packages/npm "$RELEASE_VERSION"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
