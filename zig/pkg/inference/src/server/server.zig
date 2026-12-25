@@ -13595,7 +13595,7 @@ pub const Node = struct {
         const limits = runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null);
         const lease = switch (kind) {
             .serial => self.transcription_turns.acquire(control, true, .{ .active = 1, .queued = limits.queued }),
-            .pipelined => self.pipelined_transcription_turns.acquire(control, false, .{ .active = pipelined_transcription_depth, .queued = limits.queued }),
+            .pipelined => self.pipelined_transcription_turns.acquire(control, false, .{ .active = pipelinedTranscriptionDepth(), .queued = limits.queued }),
         };
         return lease catch |err| switch (err) {
             error.GenerationQueueFull => error.QueueFull,
@@ -13603,8 +13603,13 @@ pub const Node = struct {
         };
     }
 
-    /// How many requests of a pipelined transcriber run at once.
-    const pipelined_transcription_depth = 2;
+    /// How many requests of a pipelined transcriber run at once: two, or
+    /// `ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH` (1 to 16, a measurement switch).
+    fn pipelinedTranscriptionDepth() usize {
+        const value = platform.env.getenv("ANTFLY_TRANSCRIPTION_PIPELINED_DEPTH") orelse return 2;
+        const depth = std.fmt.parseInt(usize, value, 10) catch return 2;
+        return std.math.clamp(depth, 1, 16);
+    }
 
     /// Which lane a transcription waits on.
     const TranscriptionTurn = enum {
