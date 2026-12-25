@@ -364,6 +364,25 @@ def verify_checkpoint_publication(
     return generation
 
 
+def hash_generation(stream, size, *, prefix=b""):
+    """Hash a file of exactly the observed size, including any header already read."""
+    if len(prefix) > size:
+        raise ValueError("pinned recovery file grew")
+    digest = hashlib.sha256(prefix)
+    remaining = size - len(prefix)
+    buffer = memoryview(bytearray(min(remaining, 256 * 1024)))
+    while remaining:
+        window = buffer[:remaining]
+        count = stream.readinto1(window)
+        if not count or not 0 < count <= len(window):
+            raise ValueError("short pinned recovery file")
+        digest.update(window[:count])
+        remaining -= count
+    if stream.read(1) != b"":
+        raise ValueError("pinned recovery file grew")
+    return digest
+
+
 def pin_inventory_file(path, generation, cache):
     """Hash hard-linked artifacts once while keeping each pathname in the inventory."""
     info = path.lstat()
@@ -378,10 +397,8 @@ def pin_inventory_file(path, generation, cache):
                 or file_generation(current) != generation
             ):
                 raise ValueError("file changed before collection")
-            header = stream.read(48)
-            digest = hashlib.sha256(header)
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
+            header = stream.read(min(48, current.st_size))
+            digest = hash_generation(stream, current.st_size, prefix=header)
             if file_generation(os.fstat(stream.fileno())) != generation:
                 raise ValueError("file changed during collection")
             cache[generation] = header, digest.hexdigest()

@@ -59,6 +59,7 @@ from recovery.evidence import (
     canonical_json_sha256,
     enrollment_envelopes,
     file_generation,
+    hash_generation,
     inherited_journal_marker,
     string_set,
 )
@@ -911,7 +912,7 @@ def verify_mounted_files(
             cache_key = (scope, generation) if info.st_nlink > 1 else None
             digest = linked_digests.get(cache_key)
             if digest is None:
-                digest = hashlib.file_digest(stream, "sha256").digest()
+                digest = hash_generation(stream, info.st_size).digest()
                 if cache_key is not None:
                     if len(linked_digests) >= 4096:
                         linked_digests.popitem(last=False)

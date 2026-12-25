@@ -37,7 +37,13 @@ from recovery.archives import (
     managed_dependencies,
     repository_member_digest,
 )
-from recovery.authority import load_recovery_profiles, managed_inputs, pin_executable
+from recovery.authority import (
+    digest_pinned,
+    pin_file,
+    load_recovery_profiles,
+    managed_inputs,
+    pin_executable,
+)
 from recovery.evidence import (
     audit_timestamp,
     enrollment_envelopes,
@@ -122,7 +128,6 @@ from recovery.retained_bindings import (
     RAFT_DIRECTORY_SCANS,
     ROOT_EVIDENCE,
     load_destruction_records,
-    destruction_receipt_digest,
     directory_artifact_identity,
     RAFT_ARTIFACT_FIELDS,
     match_raft_snapshot,
@@ -189,15 +194,16 @@ def verify_destruction(copy, args, source_path, verified_sources):
             return {"status": "unverified", "reason": "copy_still_present"}
         registry = args.destruction_records_generation
         receipt = registry[0].parent / record["receipt"]
-        sources = [registry, (source_path, None), recovery_generation(receipt)]
-        if destruction_receipt_digest(receipt) != record["receipt_sha256"]:
+        pins = pin_file(receipt)
+        sources = [registry, (source_path, None), *pins]
+        if digest_pinned(pins) != record["receipt_sha256"]:
             return {
                 "status": "unverified",
                 "reason": "destruction_receipt_digest_mismatch",
             }
         if not current_generations(sources):
             return {"status": "unverified", "reason": "source_changed"}
-    except OSError:
+    except (OSError, ValueError):
         return {"status": "unverified", "reason": "verification_failed"}
     verified_sources[copy["ref"]] = sources
     return {
@@ -259,6 +265,8 @@ def verify_directory_checkpoint(
             if args.max_input_bytes is not None and total > args.max_input_bytes:
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             observed.append((path, file_generation(info)))
+            if path == envelope:
+                envelope_pin = observed[-1]
         command = [
             args.antfly,
             "storage",
@@ -281,8 +289,7 @@ def verify_directory_checkpoint(
         # Record that component separately while its file generation is pinned
         # so the fleet verifier can join it to independently audited copies.
         if not is_index:
-            with envelope.open("rb") as stream:
-                envelope_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            envelope_digest = digest_pinned([envelope_pin])
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:

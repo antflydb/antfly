@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .evidence import VerificationError, file_generation, unique_fields
+from .evidence import VerificationError, file_generation, hash_generation, unique_fields
 from .generations import current_generations, recovery_generation
 
 
@@ -60,6 +60,12 @@ def open_pinned(observations):
             raise ValueError("recovery file changed while reading")
     if not current_generations(observations):
         raise ValueError("recovery file changed while loading")
+
+
+def digest_pinned(observations):
+    """Hash exactly the admitted generation, even if a writer appends data."""
+    with open_pinned(observations) as (stream, size):
+        return hash_generation(stream, size).hexdigest()
 
 
 def read_bytes(observations, *, limit=None):

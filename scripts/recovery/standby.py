@@ -21,7 +21,9 @@ import re
 import subprocess
 from pathlib import Path
 
-from .evidence import file_generation, string_set, unique_fields
+from .authority import digest_pinned
+from .evidence import string_set, unique_fields
+from .generations import current_generations
 from .snapshots import snapshot_identities
 
 
@@ -64,12 +66,6 @@ def _snapshot_sources(pair, paths, reports, mounts):
         identities.update(physical)
         sources[role] = {"local_scope_id": local, **link}
     return sources
-
-
-def _check_digest(path, expected):
-    with path.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != expected:
-            raise ValueError("standby recovery file differs from pin")
 
 
 def _copies(pin, raw):
@@ -139,17 +135,18 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
     seen = set()
 
     def register(path):
-        generation = observe(path)
-        identity = generation[:2]
+        pins = observe(path)
+        identity = pins[-1][1][:2]
         if identity in seen:
             raise ValueError("reused physical standby recovery file")
         seen.add(identity)
-        return generation
+        return pins
 
     # Bind the entire roster before starting any recovery subprocess. A
     # second pair must not silently select a replacement during a long scan.
-    binary_generation = register(binary)
-    _check_digest(binary, pin["antfly_sha256"])
+    executable = register(binary)
+    if digest_pinned(executable) != pin["antfly_sha256"]:
+        raise ValueError("standby executable differs from pin")
     base = pin["path"].parent
     pending = []
     for ref in pin["refs"]:
@@ -166,28 +163,28 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
                 reports,
                 mounts,
             )
-        inputs = {
-            binary: binary_generation,
-            checkpoint: register(checkpoint),
-            archive: register(archive),
-        }
-        _check_digest(archive, row["archive_sha256"])
-        pending.append((row, checkpoint, archive, inputs, links))
+        checkpoint_pins = register(checkpoint)
+        archive_pins = register(archive)
+        if digest_pinned(archive_pins) != row["archive_sha256"]:
+            raise ValueError("standby recovery file differs from pin")
+        pending.append((row, checkpoint_pins, archive_pins, links))
 
     verified = []
-    for row, checkpoint, archive, inputs, links in pending:
+    for row, checkpoint_pins, archive_pins, links in pending:
         ref = row["ref"]
-        size = inputs[checkpoint][2]
-        if any(file_generation(path.stat()) != gen for path, gen in inputs.items()):
+        checkpoint, generation = checkpoint_pins[-1]
+        size = generation[2]
+        inputs = (*executable, *checkpoint_pins, *archive_pins)
+        if not current_generations(inputs):
             raise ValueError(f"standby inputs changed before verification for {ref}")
         try:
             result = subprocess.run(
                 [
-                    str(binary),
+                    str(executable[-1][0]),
                     "storage",
                     "verify-checkpoint-verifiers",
                     str(checkpoint),
-                    str(archive),
+                    str(archive_pins[-1][0]),
                     row["checkpoint_sha256"],
                 ],
                 capture_output=True,
@@ -195,6 +192,8 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None):
             )
         except subprocess.TimeoutExpired as exc:
             raise ValueError(f"standby verification timed out for {ref}") from exc
+        if not current_generations(inputs):
+            raise ValueError(f"standby inputs changed during verification for {ref}")
         if result.returncode:
             raise ValueError(f"standby verification failed for {ref}")
         report = json.loads(result.stdout, object_pairs_hook=unique_fields)

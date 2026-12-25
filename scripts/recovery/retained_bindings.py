@@ -23,7 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from .archives import retained_archive_bindings
-from .authority import open_pinned, pin_file, read_bytes
+from .authority import pin_file, read_bytes
 from .evidence import unique_fields
 from .generations import current_generations, recovery_generation
 from .index_controls import (
@@ -99,14 +99,6 @@ def load_destruction_records(path):
     if not current_generations([observed]):
         raise ValueError("destruction records changed while loading")
     return records, observed, hashlib.sha256(raw).hexdigest()
-
-
-def destruction_receipt_digest(path):
-    digest = hashlib.sha256()
-    with open_pinned(pin_file(path)) as (stream, _):
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def directory_artifact_identity(copy):

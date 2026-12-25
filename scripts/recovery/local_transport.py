@@ -16,7 +16,6 @@
 """Run the packaged loopback transport, key rotation and lake recovery matrix."""
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -29,6 +28,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .authority import digest_pinned, pin_file
 from .evidence import file_generation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1116,12 +1116,8 @@ def verify_results(path, matrix, *, require_volume=False):
 
 
 def fingerprint(path):
-    before = file_generation(path.stat())
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if file_generation(path.stat()) != before:
-        raise ValueError(f"executable changed while hashing: {path}")
-    return before, digest
+    pins = pin_file(path)
+    return pins[-1][1], digest_pinned(pins)
 
 
 def run_suite(directory, matrix, env):

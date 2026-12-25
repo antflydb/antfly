@@ -15,7 +15,6 @@
 
 """Shared graph recovery probes and physical checks for encrypted indexes."""
 
-import hashlib
 import json
 import stat
 import subprocess
@@ -23,6 +22,7 @@ from dataclasses import dataclass
 from functools import partial, wraps
 from pathlib import Path
 
+from .authority import digest_pinned, pin_file
 from .evidence import frozen_checkpoint
 from .generations import current_generations, recovery_generation, root_generation
 from .index_controls import (
@@ -91,12 +91,13 @@ class GraphEdge:
 
 
 def file_sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").digest()
+    return bytes.fromhex(digest_pinned(pin_file(path)))
 
 
 def _verify_index_file(binary, primary, owner, ring, name, command, path, *args):
     envelope = primary / "directory.key"
+    payload_pins = pin_file(path)
+    envelope_pins = pin_file(envelope)
     report = json.loads(
         subprocess.check_output(
             [
@@ -120,9 +121,9 @@ def _verify_index_file(binary, primary, owner, ring, name, command, path, *args)
     EnvelopeDependency.index_probe(report, owner=owner, expected_format=expected)
     if (
         type(report.get("size_bytes")) is not int
-        or report["size_bytes"] != path.stat().st_size
-        or report.get("sha256") != file_sha256(path).hex()
-        or report.get("envelope_sha256") != file_sha256(envelope).hex()
+        or report["size_bytes"] != payload_pins[-1][1][2]
+        or report.get("sha256") != digest_pinned(payload_pins)
+        or report.get("envelope_sha256") != digest_pinned(envelope_pins)
     ):
         raise ValueError(
             f"index receipt differs from physical file or envelope: {path}"
@@ -138,8 +139,8 @@ def _stable_index_scan(scan):
     @wraps(scan)
     def checked(binary, primary, owner, ring, *args, **kwargs):
         sources = [
-            recovery_generation(Path(binary)),
-            recovery_generation(Path(ring)),
+            *pin_file(binary),
+            *pin_file(ring),
             (primary, root_generation(primary, (1 << 63) - 1)),
         ]
         result = scan(binary, primary, owner, ring, *args, **kwargs)

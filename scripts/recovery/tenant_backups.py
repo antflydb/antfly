@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from recovery import tenant_restore
+from recovery.authority import digest_pinned, read_bytes
 from recovery.evidence import audit_timestamp, file_generation, unique_fields
 from recovery.generations import current_generations, path_absent
 from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT, valid_source_pin
@@ -131,27 +132,16 @@ def read_verified(path, expected, sources, *, inventory=False):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
         raise ValueError("expected a regular tenant backup file")
-    generation = file_generation(info)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        if file_generation(os.fstat(stream.fileno())) != generation:
-            raise ValueError("tenant backup changed before inspection")
+    pins = [(path, file_generation(info))]
+    if inventory:
+        raw = read_bytes(pins, limit=65536)
+        actual = hashlib.sha256(raw).hexdigest()
+    else:
         raw = None
-        if inventory:
-            raw = stream.read(65537)
-            if len(raw) > 65536:
-                raise ValueError("oversized tenant backup inventory")
-            digest = hashlib.sha256(raw)
-        else:
-            digest = hashlib.sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        if (
-            digest.hexdigest() != expected
-            or file_generation(os.fstat(stream.fileno())) != generation
-        ):
-            raise ValueError("changed tenant backup or inventory")
-    sources.append((path, generation))
+        actual = digest_pinned(pins)
+    if actual != expected:
+        raise ValueError("changed tenant backup or inventory")
+    sources.extend(pins)
     return raw
 
 

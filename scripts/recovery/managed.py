@@ -24,7 +24,7 @@ from pathlib import Path
 
 from recovery import lifecycle
 from recovery.archives import managed_table_inventory
-from recovery.authority import open_pinned, pin_file, read_bytes, read_document
+from recovery.authority import digest_pinned, pin_file, read_bytes, read_document
 from recovery.evidence import file_generation, unique_fields
 from recovery.generations import (
     current_generations,
@@ -465,9 +465,8 @@ def _verified_generation(directory, envelopes):
         expected = envelopes.get(key)
         if not expected:
             raise ValueError("missing managed root envelope audit")
-        with open_pinned([(key, file_generation(info))]) as (stream, _):
-            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                raise ValueError("changed managed root envelope")
+        if digest_pinned([(key, file_generation(info))]) != expected:
+            raise ValueError("changed managed root envelope")
 
     return _generation(directory, check)
 

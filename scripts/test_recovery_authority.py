@@ -764,3 +764,82 @@ def test_managed_restore_requires_both_directory_denials(tmp_path, control, faul
         with pytest.raises(ValueError, match="directory"):
             worker.check_directory_access(af, tmp_path, mount)
         assert calls[-1] == ("closed" if fault == "opened" else control)
+
+
+@pytest.mark.parametrize("fault", ["short", "grew", "empty", "stable"])
+def test_pinned_digest_is_bounded_by_the_admitted_generation(monkeypatch, fault):
+    import hashlib
+    import io
+    from contextlib import contextmanager
+    from recovery import authority
+
+    original = b"" if fault == "empty" else b"0123456789" * 60000
+    content = {"grew": original + b"x" * 8192, "short": original[:-1]}.get(
+        fault, original
+    )
+    buffers = []
+
+    class Reader(io.BytesIO):
+        def readinto1(self, window):
+            assert 0 < len(window) <= min(len(original) - self.tell(), 256 * 1024)
+            buffers.append(window.obj)
+            return super().readinto(window[:65535])
+
+        def read(self, size):
+            assert self.tell() == len(original) and size == 1
+            return super().read(size)
+
+    reader = Reader(content)
+
+    @contextmanager
+    def pinned(_):
+        yield reader, len(original)
+
+    monkeypatch.setattr(authority, "open_pinned", pinned)
+    if fault in ("grew", "short"):
+        with pytest.raises(ValueError, match=fault):
+            authority.digest_pinned([])
+    else:
+        assert authority.digest_pinned([]) == hashlib.sha256(original).hexdigest()
+    assert reader.tell() == min(len(original) + 1, len(content))
+    if original:
+        assert len(buffers) > 1 and all(item is buffers[0] for item in buffers)
+
+
+def test_pinned_digest_checks_identical_replacement_after_last_read(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+    from recovery import authority
+
+    path = tmp_path / "archive"
+    path.write_bytes(b"retained")
+    pins = authority.pin_file(path)
+    original = authority.open_pinned
+
+    @contextmanager
+    def replace_after_read(observed):
+        with original(observed) as opened:
+            yield opened
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+
+    monkeypatch.setattr(authority, "open_pinned", replace_after_read)
+    with pytest.raises(ValueError, match="changed"):
+        authority.digest_pinned(pins)
+
+
+@pytest.mark.parametrize("size", [0, 1, 47, 48, 49, 262144, 262194])
+def test_pinned_inventory_hash_includes_header_once(tmp_path, size):
+    import hashlib
+    from recovery.evidence import file_generation, pin_inventory_file
+
+    data = bytes(i % 251 for i in range(size))
+    path = tmp_path / "member"
+    path.write_bytes(data)
+    generation = file_generation(path.stat())
+    cache = {}
+    expected = (data[:48], hashlib.sha256(data).hexdigest())
+    assert pin_inventory_file(path, generation, cache) == expected
+    assert cache == {generation: expected}

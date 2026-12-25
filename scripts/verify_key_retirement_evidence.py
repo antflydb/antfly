@@ -94,7 +94,7 @@ from recovery.archives import (
     retained_archive_bindings,
     validate_managed_probe,
 )
-from recovery.authority import pin_file, read_bytes
+from recovery.authority import digest_pinned, pin_file, read_bytes
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     RecoveryReceiptIndex,
@@ -245,7 +245,6 @@ from recovery.retained_bindings import (
     RAFT_ARTIFACT_FIELDS,
     RETIREMENT_CIPHERS,
     ROOT_EVIDENCE,
-    destruction_receipt_digest,
     directory_artifact_identity,
     directory_bindings,
     history_bindings,
@@ -2034,8 +2033,7 @@ def match_destruction_records(entry, report, sources, result, roster):
         # destruction can legitimately reference one receipt for many copies.
         path = registry[0].parent / record["receipt"]
         if path not in receipts:
-            roster.observe_file(path, sources)
-            receipts[path] = destruction_receipt_digest(path)
+            receipts[path] = digest_pinned(roster.observe_file(path, sources))
         if receipts[path] != record["receipt_sha256"]:
             raise ValueError("destruction receipt digest differs from registry")
     result["destruction_records_sha256"] = digest
@@ -2521,7 +2519,7 @@ class EvidenceRoster:
         if not current_generations(pins):
             raise ValueError("retirement inputs changed before verification")
         sources.extend(pins)
-        return pins[-1][1]
+        return pins
 
     def observe_supplements(self, scope, sources):
         if "destruction_records" in scope and scope["id"] in self.receipt_errors:

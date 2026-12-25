@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import verify_key_retirement_evidence as evidence
 from recovery import retained_dependencies as retained_model
+from recovery import snapshots as snapshot_audit
 from recovery.evidence import canonical_json_sha256
 
 
@@ -2441,13 +2442,13 @@ def test_fleet_authenticates_each_batch_receipt_once(
 ):
     scope, _, write, _, receipt = destroyed_fleet_copies
     calls = []
-    digest = evidence.destruction_receipt_digest
+    digest = evidence.digest_pinned
 
-    def count(path):
-        calls.append(path)
-        return digest(path)
+    def count(pins):
+        calls.append(pins[0][0])
+        return digest(pins)
 
-    monkeypatch.setattr(evidence, "destruction_receipt_digest", count)
+    monkeypatch.setattr(evidence, "digest_pinned", count)
     report = evidence.reconcile(write(), lambda: datetime.now(UTC))
     assert report["status"] == evidence.CLEAR
     local = next(item for item in report["scopes"] if item["id"] == "local")
@@ -9656,15 +9657,15 @@ def test_snapshot_mount_rechecks_retained_payload(
     else:
         path.write_bytes(b"old frames" if fault == "changed" else b"wal frames")
     if fault == "replaced_after_hash":
-        read = hashlib.file_digest
+        read = snapshot_audit.hash_generation
 
-        def replace(stream, algorithm):
-            result = read(stream, algorithm)
+        def replace(stream, size):
+            result = read(stream, size)
             if result.hexdigest() == digest:
                 path.write_bytes(b"new frames")
             return result
 
-        monkeypatch.setattr(hashlib, "file_digest", replace)
+        monkeypatch.setattr(snapshot_audit, "hash_generation", replace)
     result = reconcile()
     outcome = result["fleet"]["snapshot_recovery"]
     if fault:
@@ -9721,15 +9722,15 @@ def test_mounted_snapshot_rechecks_generation_after_key_read(
     _, reconcile = mounted_plan
     key = tmp_path / relative / "directory.key"
     expected = hashlib.sha256(key.read_bytes()).digest()
-    read = hashlib.file_digest
+    read = snapshot_audit.hash_generation
 
-    def replace_after_read(stream, algorithm):
-        digest = read(stream, algorithm)
+    def replace_after_read(stream, size):
+        digest = read(stream, size)
         if digest.digest() == expected:
             key.write_bytes(b"changed after hash")
         return digest
 
-    monkeypatch.setattr(hashlib, "file_digest", replace_after_read)
+    monkeypatch.setattr(snapshot_audit, "hash_generation", replace_after_read)
     result = reconcile()
     assert result["status"] == evidence.UNVERIFIED
     assert (
@@ -9794,17 +9795,17 @@ def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch
         [active, link], hashlib.sha256(b"snapshot").hexdigest()
     )
     args = ({root: "restore"}, {"restore"}, {})
-    read = hashlib.file_digest
+    read = snapshot_audit.hash_generation
     calls = []
 
-    def count_reads(stream, algorithm):
-        calls.append(algorithm)
-        return read(stream, algorithm)
+    def count_reads(stream, size):
+        calls.append(size)
+        return read(stream, size)
 
-    monkeypatch.setattr(hashlib, "file_digest", count_reads)
+    monkeypatch.setattr(snapshot_audit, "hash_generation", count_reads)
     result = evidence.verify_mounted_files(*args, inventory=pins)
     assert result["verified_payloads"] == 2
-    assert calls == ["sha256"]
+    assert calls == [len(b"snapshot")]
     for path in (active, link):
         original = pins.payloads[path]
         pins.payloads[path] = "ff" * 32
@@ -11234,15 +11235,15 @@ def test_mounted_checkpoint_replays_native_commitment(
     proof["run_ids"] = list(runs)
     proof["run_cipher_counts"] = {"aes256-gcm": len(runs)}
     if fault == "replaced_after_hash":
-        original_digest = hashlib.file_digest
+        original_digest = snapshot_audit.hash_generation
 
-        def replace_after_hash(stream, algorithm):
-            result = original_digest(stream, algorithm)
+        def replace_after_hash(stream, size):
+            result = original_digest(stream, size)
             if result.digest() == hashlib.sha256(b"sealed-18").digest():
                 (cut / "runs" / "18.tbl").write_bytes(b"sealed-19")
             return result
 
-        monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
+        monkeypatch.setattr(snapshot_audit, "hash_generation", replace_after_hash)
     elif fault == "wrong_domain":
         if index:
             item["lsm_scope"] = proof["lsm_scope"] = "graph_forward"
@@ -12884,7 +12885,17 @@ def test_standby_recovery_rechecks_files_before_clearance(
         {"checkpoint": checkpoint, "archive": archive, "binary": binary}[
             target
         ].write_bytes(b"changed")
-        return result
+
+        # Even valid CLI output must be discarded before decoding when
+        # the verifier, archive or checkpoint changed during the command.
+        class Changed:
+            @property
+            def stdout(self):
+                pytest.fail("accepted output from changed standby inputs")
+
+            returncode = result.returncode
+
+        return Changed()
 
     monkeypatch.setattr(subprocess, "run", swap)
     with pytest.raises(ValueError, match="changed during fleet reconciliation"):

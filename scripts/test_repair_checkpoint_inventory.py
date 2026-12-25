@@ -32,7 +32,7 @@ from recovery.encrypted_indexes import verify_index_repair
 from recovery.snapshots import SnapshotPaths, verify_mounted_files
 
 
-def test_retained_repair_checkpoint_survives_rewrap(tmp_path, capsys):
+def test_retained_repair_checkpoint_survives_rewrap(tmp_path, capsys, monkeypatch):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
     import antfly_embedded as af
@@ -143,6 +143,27 @@ def test_retained_repair_checkpoint_survives_rewrap(tmp_path, capsys):
     manifest, after = verify(new, 0)
     assert after["object_id"] == before["object_id"]
     assert after["envelope_sha256"] != before["envelope_sha256"]
+
+    # A successful native probe cannot certify a replacement file even if
+    # the replacement has the same bytes. Exercise both sides of the binding.
+    probe = subprocess.check_output
+    for member in (checkpoint, primary / "directory.key"):
+
+        def swap_after_probe(*args, **kwargs):
+            result = probe(*args, **kwargs)
+            replacement = root / "same-bytes"
+            replacement.write_bytes(member.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(member)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "check_output", swap_after_probe)
+            with pytest.raises(
+                ValueError, match="recovery file changed before reading"
+            ):
+                verify_index_repair(binary, primary, owner, new)
+        verify_index_repair(binary, primary, owner, new)
 
     sealed = collector.collect_sealed_indexes(
         binary, archived, owner, old, "old", "cut/"
