@@ -98,8 +98,8 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   before attempting initial installation and revalidates owner identity.
   A pending table may be placed but must reject ordinary data access.
 - The fresh comparison arm rejects even one successful legacy query.
-  It reports initial placement unavailability separately and accepts
-  no failed requests after the first native response.
+  The first query after CREATE readiness must succeed. A pending
+  response is resolved by observing metadata, without resending CREATE.
 
 - Run 1624 passed all 102 build steps and 80 cohort tests with the
   remote decision handoff. Run 1625 verified that a Raft frontend
@@ -150,15 +150,120 @@ scope. Preserve existing Lite data and ordinary single-request reads.
 - At `c0d77fa82c` run 1648 passed four split cases covering rollback,
   copy overtaken with and without election, and a pending decision.
   Run 1650 stopped at the legacy zero-failure setup assertion before
-  ingestion. On a fresh trace build, opt in to
-  `ANTFLY_HOURLY_ACTIVATION_SCAN=fresh` for tagged and restart fixtures.
-  During initial empty-table enrollment only, each HTTP 503 must have
-  exactly the expected span and enclosing admission rejections in that
-  request's log interval. Reject legacy, execution and unclassified
-  responses. The dedicated activation gate still counts every failure.
+  ingestion. A temporary trace classifier accepted only initial
+  pre-activation span rejections in tagged and restart fixtures.
+  It was removed after the CREATE readiness repair.
   Run 1651 recorded 20 pre-activation rejections across three clusters,
   then passed 266 restart-fixture reads and 359 and 242 tagged reads
   on four and sixteen shards. No mixed batch was observed.
+
+- Run 1649 built the optimized fresh server at `700aa36937` with
+  `zig build antfly --release=fast -Dstatement-timeline=fresh -Dstrip=true -j1`.
+  Run 1653 used the isolated Raft comparison fixture with
+  `ANTFLY_COMPARISON_ARM=fresh ANTFLY_COMPARISON_SIZE=release`.
+  Across 120,000 documents on 16 shards and 1,200 full-index replacements,
+  4,804 materialized and 464 forced scans were exact. Both sentinels and
+  final checks passed. Two recovery reads reported unavailable internally.
+  No measured request failed. Before seeding, placement took 4,032 ms
+  after CREATE and returned 13 setup 503s. The comparison failed the
+  compiler-overlap guard at all 121 samples. Diagnostic p99 values were
+  224 ms materialized, 510 ms exact and 215 ms full-index writes, with
+  33.69 correct reads/s and 3,201,104 KiB peak combined RSS. Tracing was
+  disabled, so this gives no acquisition p99. Repeat on an isolated host.
+
+### Fresh CREATE and route acceptance
+
+- [ ] A marked table requires both placement and an activated timeline
+  before successful CREATE readiness. Preserve the committed-pending
+  response on timeout. Keep the exact table visible for administration,
+  recovery and DROP while it is pending. Require zero unavailable probes
+  after successful creation on both transports and both consensus engines.
+- [ ] Preserve the activation requirement, authoritative lineage and
+  native execution descriptor over metadata RPCs. A stale pending
+  projection gets one authoritative confirmation within the original
+  budget. Pending authoritative state cannot serve. Valid positive
+  projections retain their local fast path.
+- [ ] Production activation consumes the fresh queue only. Recovery
+  continues durable preparations. Only a named isolated qualification
+  build may discover fixture tables by prefix. Historical commands below
+  using `-Dstatement-timeline=migrate` or `-Dstatement-mounted-migration`
+  predate the cutover. Use `-Dstatement-timeline=fresh` for both engines.
+
+**Main evidence with fresh activation enabled**
+
+- Run 1655 passed 116 build steps and 99 tests. The first run exposed
+  an invalid fixture incarnation. Use lowercase hexadecimal for metadata
+  identities. Run 1661 passed both remote route tests. Run 1664 passed
+  three metadata tests, including both RPC conversions and placement
+  recovery after updating a stale reconciler test to use RestoreReadiness.
+- Run 1657 reproduced CREATE repair debt on all eight Raft fixtures.
+  Synchronous reconciliation attempted to discover serving groups before
+  activation, timing out with CatalogRoutingSnapshotTimeout. Hand marked
+  tables to the structural worker while pending. Retain the existing
+  deadline and report committed visibility pending if it elapses.
+- Run 1659 passed seven cases. On 64 shards a 202 was followed by
+  a successful GET of the table definition before activation. The client
+  wrongly treated catalog presence as readiness. TableStatus now exposes
+  `statement_ready` for marked tables. A false value means installation
+  is pending. GET skips runtime probes in that state. An absent field
+  preserves the original behavior for unmarked tables. This signal says
+  nothing about index freshness or the caller's authorization.
+- Run 1663 passed all eight strict Raft fixtures. Every first query
+  observed an active timeline on 4, 16, 32 and 64 shards. Restart and
+  tagged tests passed 532, 404 and 331 reads respectively. Runs 1665
+  and 1666 passed cross-coordinator floors and restart on fresh Raft
+  and QuePaxa clusters. Run 1668 passed three remote proposal and
+  crash repetitions. Run 1671 passed disjoint commit, proposal and lost
+  acknowledgement cases. Run 1672 passed 564 reads across 20 replacements
+  with no setup rejections, admission waits or scheduling failures.
+- Run 1670 passed 102 OpenAPI steps after regeneration. The joined spec
+  had an orphaned PDF description and stale generated receipt types.
+  Regeneration repaired both. The Go OpenAPI package tests and Python
+  generated-client checks passed. Go and Python round trips preserve
+  false readiness, opaque commit floors and per-shard freshness.
+
+**Integrated candidate `f14999f5c6` (upstream `38e1af4a47`)**
+
+Run 1673 passed 116 steps and 99 tests with
+`zig build antfly-api-ranked-cohort-test antfly-statement-frontier-worker-test antfly -Dstatement-terminal-trace=true -Dstatement-timeline=fresh -Dstrip=true -j1`.
+The API changes are in `bcb52c0aef`, the routing and activation changes
+in `9472903cba`, and the test-only restore readiness fix in `6e31258c26`.
+The TypeScript declaration matched pinned generation before formatting.
+Python lint reported the same 43 diagnostics as the base across the
+five touched fixtures. The helper suite passed 59 with three environment
+dependent skips.
+
+| Run | Main acceptance evidence |
+|---|---|
+| 1674 | Four split regressions passed, including rollback, copy overtaken across an election and a pending commit. |
+| 1675 | Small and medium passed 232 and 280 reads. All 44 decisions retired with no pending work. |
+| 1676–1677 | Blocking commit and projection individually left a sibling workload progressing. |
+| 1678 | 120k smoke passed 226 reads. All 44 decisions retired. |
+| 1679 | 120k sustained passed 19,954 reads across 1,200 replacements. All 1,224 decisions retired. No failed statements or internal apply or read-index timeouts. |
+
+Runs 1682–1683 rebuilt grepaf and passed all five local Sources
+checks with `GREPAF_TEST_BINARY` set, including ranked and distributed
+read evidence, per-operation consistency, Calendar visibility revocation
+and Microsoft consent revocation. These fixtures do not verify production
+connector health or a second employee's authorization.
+
+To reproduce 1679 from `zig` using the stripped debug binary above:
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_STATEFUL_RAFT=1 \
+ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_HOURLY_ACTIVATION_SCAN=fresh \
+ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation ANTFLY_HOURLY_BATCHES=1200 \
+ANTFLY_HOURLY_RETIREMENT=1 ANTFLY_HOURLY_FORCE_SCAN=1 \
+python -m pytest -qs e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions -k distributed-120000-16-20
+```
+
+The 16-shard workload overlapped up to 14 commits with one scan. Debug
+p99 was 383 ms for 19,797 materialized queries, 4,261 ms for 157 forced
+scans and 649 ms per full-index batch. Recovery recorded nine unavailable
+reads (seven participant-stage and two driver-busy observations). These
+diagnostics do not qualify release latency, sustained memory pressure or
+isolated-host performance. Repeat the optimized comparison after the
+cutover and use the dedicated proposal workload for acknowledgement cost.
 
 ### Published admission design
 
@@ -274,7 +379,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1530 passed 3,416 optimized reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
+| No mixed revisions | 1679 passed 19,954 reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
 | No avoidable search failures | 1521 had zero public failures. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
 | Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
