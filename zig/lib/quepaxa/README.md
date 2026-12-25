@@ -657,6 +657,17 @@ Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A singl
 
 `QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. On the first voting step, one verified WAL read supplies the payload for all remote voters. The sender keeps those bytes until every RPC task returns, including tasks canceled after a quorum replies. Later steps fetch missing content on demand. A canceled payload read can be retried on the live replica. Once a local durable mutation starts, the peer defers caller cancellation until it can finish the WAL or application checkpoint operation. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
 
+When the peer executor cannot start another task, the caller retains
+the unsent RPC arguments for this operation. It counts replies from
+started tasks first and issues outstanding calls itself only as needed.
+Votes retain their exact step and priority. Reads, repair and decoder
+checks use the same fallback and keep their original voter requirements.
+This requires a functioning transport. With no spare peer tasks, a slow
+endpoint can delay the next call until its RPC deadline. The
+[HTTP recovery tests](../../bench/consensus/http_replication_test.zig)
+exercise a cold reader with zero and one spare task, an offline proposer,
+and a subsequent loss of quorum.
+
 A managed host can pass `MetadataView.peerResolver()` to the peer's `config.peer_resolver` and to a handoff client's `peer_resolver`. Each remote RPC looks up the persisted group and destination node and uses the first advertised HTTP-capable address. Route replacement or withdrawal applies to subsequent calls. An in-flight RPC owns its resolved URI and still verifies the reply against the original recipient, epoch and frame. A handoff reads the predecessor's donor route, which must remain published while a receiver imports its history. Hosts with static membership addresses can supply full RPC URIs during bootstrap. The process recovery suite publishes voter addresses through the metadata view. The HTTP suite moves the only reachable remote voter to another listener, withdraws its route, and checks that a group on the same physical hosts keeps committing.
 
 A host can attach `QuePaxaFollower` after mounting a replica and configuring its routes. Remote polls pull decided entries in order. A local poll drains the durable application prefix even when peers are unavailable. The standalone driver starts a task for each voter, while the data host schedules polls across a shared worker pool. The host supplies an idle interval and an entry budget. Each turn checks the application cursor, and local storage or apply failures surface through `check`. Call `stop` before closing the peer, WAL or application. Construct a fresh follower for each host start. A failed source can be retried independently. The follower only imports authenticated decisions. Finishing an unannounced vote after the proposer disappears still requires the ordinary quorum protocol. Idle polling traffic grows with the number of groups and voting peers. [Follower implementation](../../pkg/antfly/src/quepaxa/follower.zig).

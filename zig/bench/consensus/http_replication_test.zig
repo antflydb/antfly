@@ -927,6 +927,15 @@ test "QuePaxa HTTP batches waiting reads without reusing an in-flight or complet
 }
 
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
+    try exerciseColdRead(null);
+}
+
+test "QuePaxa HTTP cold repair and voting survive peer worker exhaustion" {
+    try exerciseColdRead(.nothing);
+    try exerciseColdRead(.limited(1));
+}
+
+fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
     defer cluster.deinit();
@@ -948,6 +957,13 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     }
     cluster.stop(0);
     try cluster.recover(2);
+    // The mounted HTTP transport has its own finite worker budget. Limit
+    // only the cold reader's ability to fan out calls to that transport.
+    var workers = std.Io.Threaded.init(a, .{ .concurrent_limit = limit orelse .unlimited });
+    defer workers.deinit();
+    const original = reader.io;
+    if (limit != null) reader.io = workers.io();
+    defer reader.io = original;
     try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
     // The other survivor intersects the write quorum. Its vote must
     // invalidate the frozen proof without applying under a storage fence.
@@ -975,9 +991,25 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.SqlRelationOwnerChanged, reader.validateRetainedPrefix(&sink, wrong_prefix, rng.random(), 0, 0));
     // A later read always requires fresh evidence, including immediately
     // after a successful read with no local writes in between.
+    if (limit != null) {
+        try std.testing.expectEqual(3, try reader.submit(3, "put:r=three", rng.random(), 64));
+        try std.testing.expectEqual(3, try reader.readBarrier(&sink, rng.random(), 1, 64));
+    }
     const current = try reader.captureFrozenPrefix(&sink);
     _ = try reader.validateFrozenPrefix(&sink, current);
+    reader.config.decoder_version = 1;
+    reader.config.read_capabilities = 1;
+    const other = &cluster.peers[1];
+    other.mutex.lockUncancelable(other.io);
+    other.config.decoder_version = 1;
+    other.config.read_capabilities = 1;
+    other.mutex.unlock(other.io);
+    try reader.requireDecoderQuorum(1);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, reader.readBarrierWithCapabilities(&sink, rng.random(), 0, 0, 1));
+    try std.testing.expectEqual(current.index, try reader.readActivated(&sink, rng.random(), 0, 0, 1));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, reader.requireDecoderQuorumAmong(1, &.{ members[0], members[2] }));
     cluster.stop(1);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, reader.requireDecoderQuorum(1));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateFrozenPrefix(&sink, current));
     try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));

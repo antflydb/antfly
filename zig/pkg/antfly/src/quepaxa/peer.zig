@@ -777,23 +777,70 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
+        // Worker admission is independent of voter availability. Keep
+        // unstarted RPCs on the caller's stack and consume launched replies
+        // first. If they suffice, no slow fallback runs on the critical path.
+        // A queued vote retains its exact request, including its random draw.
+        fn RemoteCalls(comptime rpc: anytype) type {
+            return struct {
+                const Calls = @This();
+                const Args = std.meta.ArgsTuple(@TypeOf(rpc));
+                const Event = union(enum) { reply: @typeInfo(@TypeOf(rpc)).@"fn".return_type.? };
+
+                selected: std.Io.Select(Event),
+                running: usize = 0,
+                queued: [n - 1]Args = undefined,
+                count: usize = 0,
+                cursor: usize = 0,
+
+                fn init(io: std.Io, buffer: *[n]Event) Calls {
+                    return .{ .selected = .init(io, buffer) };
+                }
+
+                fn start(calls: *Calls, args: Args) void {
+                    if (n == 1) unreachable;
+                    calls.selected.concurrent(.reply, rpc, args) catch |err| switch (err) {
+                        error.ConcurrencyUnavailable => {
+                            calls.queued[calls.count] = args;
+                            calls.count += 1;
+                            return;
+                        },
+                    };
+                    calls.running += 1;
+                }
+
+                fn next(calls: *Calls) std.Io.Cancelable!Event {
+                    if (n == 1) unreachable;
+                    if (calls.running != 0) {
+                        calls.running -= 1;
+                        return calls.selected.await();
+                    }
+                    try calls.selected.io.checkCancel();
+                    std.debug.assert(calls.cursor < calls.count);
+                    const args = calls.queued[calls.cursor];
+                    calls.cursor += 1;
+                    return .{ .reply = @call(.auto, rpc, args) };
+                }
+            };
+        }
+
         /// A cold replica knows a quorum has touched a slot, but it may not
         /// know which voter still holds the bytes. Race authenticated replies
         /// so a silent voter cannot hold up repair from a responsive one.
         fn firstRemoteContent(self: *Self, slot: Log.SlotId, request: Wire.Message) !?Received {
             std.debug.assert(request == .fetch or request == .candidate or request == .candidate_range);
-            const Event = union(enum) { reply: anyerror!Received };
-            var events: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &events);
-            defer while (sel.cancel()) |event| {
+            const Calls = RemoteCalls(remoteContent);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer while (calls.selected.cancel()) |event| {
                 var unused = event.reply catch continue;
                 unused.response.deinit(self.alloc);
             };
             for (0..n) |voter| {
-                if (voter != self.log.local) try sel.concurrent(.reply, remoteContent, .{ self, voter, slot, request });
+                if (voter != self.log.local) calls.start(.{ self, voter, slot, request });
             }
             for (1..n) |_| {
-                var got = (try sel.await()).reply catch |err| switch (err) {
+                var got = (try calls.next()).reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => continue,
                 };
@@ -966,7 +1013,7 @@ pub fn Peer(comptime Log: type) type {
         /// with their original requests; pending RPCs are cancelled and joined
         /// when a quorum advances the step. Keep local WAL I/O on the caller.
         pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
-            const Event = union(enum) { vote: VoteResult };
+            const Calls = RemoteCalls(remoteVote);
             // All first-step requests carry the same value, including when
             // their recorder priorities differ. Join every RPC before freeing
             // the shared, verified WAL frame.
@@ -978,13 +1025,13 @@ pub fn Peer(comptime Log: type) type {
                 break :prepare .{ predecessor, if (p.step == 4) try self.loadInitialPayload(p.proposal.value) else null };
             };
             defer if (content) |c| c.deinit(self.alloc);
-            var buffer: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &buffer);
-            defer sel.cancelDiscard();
+            var buffer: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &buffer);
+            defer calls.selected.cancelDiscard();
             for (0..n) |peer| {
                 if (peer == self.log.local) continue;
                 const req = try p.request(peer, random);
-                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, predecessor });
+                calls.start(.{ self, peer, req, content, predecessor });
             }
             const local = self.log.local;
             // The local recorder already has custody of the verified frame.
@@ -1002,7 +1049,7 @@ pub fn Peer(comptime Log: type) type {
             const action = try self.accept(p, local, local_reply);
             if (action != .wait) return action;
             for (1..n) |_| {
-                const result = (try sel.await()).vote;
+                const result = (try calls.next()).reply;
                 const reply = result.reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => continue,
@@ -1588,21 +1635,21 @@ pub fn Peer(comptime Log: type) type {
 
         fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
             if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
-            const Event = union(enum) { ready: anyerror!bool };
-            var events: [n]Event = undefined;
-            var selected = std.Io.Select(Event).init(self.io, &events);
-            defer selected.cancelDiscard();
+            const Calls = RemoteCalls(decoderReady);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer calls.selected.cancelDiscard();
             var probes: usize = 0;
             for (self.log.config.members, 0..) |node, voter| {
                 if (voter == self.log.local or std.mem.indexOfScalar(u64, eligible, node) == null) continue;
-                try selected.concurrent(.ready, decoderReady, .{ self, voter, required, purpose });
+                calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
             if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
             for (0..probes) |_| {
                 if (ready > n / 2) return;
-                if (try (try selected.await()).ready) ready += 1;
+                if (try (try calls.next()).reply) ready += 1;
             }
             if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
         }
@@ -1688,18 +1735,18 @@ pub fn Peer(comptime Log: type) type {
             const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
-            const Event = union(enum) { bound: anyerror!u64 };
-            var events: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &events);
-            defer sel.cancelDiscard();
+            const Calls = RemoteCalls(probe);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer calls.selected.cancelDiscard();
             for (0..n) |voter| {
-                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce, required });
+                if (voter != self.log.local) calls.start(.{ self, voter, nonce, required });
             }
             var upper = local_bound orelse try self.probe(self.log.local, nonce, required);
             var replies: usize = 1;
             for (1..n) |_| {
                 if (replies >= needed) break;
-                const bound = (try sel.await()).bound catch |err| switch (err) {
+                const bound = (try calls.next()).reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => if (all) return error.ReadCapabilityUnavailable else continue,
                 };
