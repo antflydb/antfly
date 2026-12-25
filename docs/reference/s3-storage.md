@@ -1512,7 +1512,10 @@ unique sort order. Use `recovery.tenant_restore.row_summary(rows)` on
 both sides. It hashes each compact, sorted-key, ASCII JSON row with
 SHA-256, then hashes the concatenated binary digests in order. For an
 empty table use the SHA-256 of zero bytes. An increment can delete rows,
-so its final count must be measured independently.
+so its final count must be measured independently. Use one result row
+per document. The verifier rejects counts that differ from the base by
+more than 128 documents per log entry, including any difference when
+the segment ends at the base cursor.
 
 Add `tenant_restore` to each tenant receipt. Its `members` maps `base`
 and, when present, `segment` to their file SHA-256 digests. Set

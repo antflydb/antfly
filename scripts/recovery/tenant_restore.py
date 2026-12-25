@@ -62,8 +62,14 @@ def validate_probe(pin):
 
 def check_chain(chain, pin):
     validate_probe(pin)
-    if "segment" not in chain["members"] and pin["row_count"] != chain["base_rows"]:
-        raise ValueError("tenant recovery base count mismatch")
+    # Go SDK validateTenantLog requires consecutive sequence numbers and
+    # at most 128 inserts plus deletes per entry. A segment at the base
+    # cursor carries no changes, even when its file is nonempty.
+    entries = chain["end_after"] - chain["base_after"]
+    if entries < 0 or (entries and "segment" not in chain["members"]):
+        raise ValueError("tenant recovery cursor mismatch")
+    if abs(pin["row_count"] - chain["base_rows"]) > 128 * entries:
+        raise ValueError("tenant recovery row count outside log bounds")
 
 
 def check_admission(admission, chain):

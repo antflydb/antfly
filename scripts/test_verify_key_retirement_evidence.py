@@ -14130,10 +14130,40 @@ def test_controller_tenant_drill(backup_plan, tmp_path, monkeypatch, segment, fa
     assert "dependency_manifest" in result
 
 
+@pytest.mark.parametrize(
+    "entries,change,valid",
+    [
+        (0, 0, True),
+        (0, -1, False),
+        (0, 1, False),
+        (1, -128, True),
+        (1, 128, True),
+        (1, -129, False),
+        (1, 129, False),
+        (2, 129, True),
+        (2, 257, False),
+        (-1, 0, False),
+    ],
+)
+def test_tenant_recovery_count_matches_log_capacity(entries, change, valid):
+    chain = dict(
+        members={"base": "ab" * 32, "segment": "cd" * 32},
+        base_rows=300,
+        base_after=7,
+        end_after=7 + entries,
+    )
+    pin = dict(voters=["data"], row_count=300 + change, rows_sha256="11" * 32)
+    if valid:
+        evidence.tenant_restore.check_chain(chain, pin)
+    else:
+        with pytest.raises(ValueError):
+            evidence.tenant_restore.check_chain(chain, pin)
+
+
 def test_tenant_empty_recovery_requires_empty_commitment_and_matching_base():
     restore = evidence.tenant_restore
     members = {"base": "ab" * 32}
-    chain = dict(members=members, base_rows=0, end_after=0)
+    chain = dict(members=members, base_rows=0, base_after=0, end_after=0)
     pin = dict(voters=["data"], row_count=0, rows_sha256=hashlib.sha256().hexdigest())
     proof = dict(
         members=members,

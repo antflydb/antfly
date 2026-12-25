@@ -272,6 +272,7 @@ def restore_chain(components, identity):
     return dict(
         members={c.role: c.member for c in components},
         base_rows=identity.base_rows,
+        base_after=identity.base_after,
         end_after=identity.end_after,
     )
 
