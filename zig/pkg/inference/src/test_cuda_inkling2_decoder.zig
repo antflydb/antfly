@@ -853,6 +853,10 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
 
 const dense_matvec = @import("ops/cuda/dense_bf16_matvec.zig");
 
+test {
+    _ = @import("ops/cuda/paged_relative_attention.zig");
+}
+
 fn bf16Bits(value: f32) u16 {
     const bits: u32 = @bitCast(value);
     return @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
