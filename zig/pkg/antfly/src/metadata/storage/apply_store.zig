@@ -5987,8 +5987,7 @@ test "CDC initialization metadata requires enrolled ML-DSA from first use and re
     const legacy = try attest.Proof.sign(facts, identity, 4, root);
     const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
     const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = 7, .key_id = StoreRootSigning.pqKeyId(&public) };
-    var hybrid = legacy;
-    try hybrid.countersign(&pq);
+    const hybrid = try attest.Proof.signHybrid(facts, identity, 4, root, &pq);
 
     {
         var txn = try source.store.beginReadTxn();

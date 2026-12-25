@@ -737,22 +737,29 @@ test "subscription capture retains provider pages across bounded quanta" {
     const seed: [32]u8 = @splat(10);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: local.storage_db_root_signing_identity.State = .{ .root_incarnation = 1, .seed = seed, .public_key = pair.public_key.toBytes() };
+    const keys = local.storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(11);
+    var pq_pair = try keys.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: keys.PqIdentity = .{ .root_incarnation = 1, .seed = pq_seed, .key_id = keys.pqKeyId(&public) };
     const Sign = struct {
         root: local.storage_db_root_signing_identity.State,
+        signer: *const keys.PqIdentity,
 
         fn run(raw: *anyopaque, _: A, expected: Attestation.Expected, ctx: Context) !Attestation.Proof {
             try ctx.ensureActive();
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return Attestation.Proof.sign(expected, .{
+            return Attestation.Proof.signHybrid(expected, .{
                 .metadata_incarnation = expected.metadata_incarnation,
                 .node_id = 1,
                 .store_id = 1,
                 .root_incarnation = self.root.root_incarnation,
                 .public_key = self.root.public_key,
-            }, 1, self.root);
+            }, 1, self.root, self.signer);
         }
     };
-    var signing: Sign = .{ .root = root };
+    var signing: Sign = .{ .root = root, .signer = &pq };
     const lease: Lease = .{
         .item = .{
             .owner = held.owner,
@@ -791,6 +798,7 @@ test "subscription capture retains provider pages across bounded quanta" {
     const attested = bootstrap.initialization.?.snapshot;
     const ready = attested.ready;
     try attested.proof.verify(try Attestation.Snapshot.expected(held, ready, 1, @splat(11), attested.page_chain));
+    try attested.proof.verifyPq(&public);
     var truncated = ready;
     truncated.total_rows -= 1;
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, attested.proof.verify(try Attestation.Snapshot.expected(held, truncated, 1, @splat(11), attested.page_chain)));
@@ -857,11 +865,12 @@ test "subscription capture retains provider pages across bounded quanta" {
             .relation = snapshot.origin.relations[0],
             .page = item.page.value,
             .proof = item.proof,
-        }, &.{null}, .{ .identity = attested.proof.identity, .reporter = 1, .root = root }, .none);
+        }, &.{null}, .{ .identity = attested.proof.identity, .reporter = 1, .root = root, .pq = &pq }, .none);
         try std.testing.expectEqualDeep(item.proof, sealed.event.snapshot_page.?);
         try std.testing.expect(sealed.intents != null and sealed.permits.len == 1);
         const page_expected = try @import("../metadata/replication_initialization_attestation.zig").expectedPage(held.metadata_group, incarnation, sealed.input.identity.replication_source.?, sealed.input.identity.plan_digest);
         try sealed.page_proof.?.verify(page_expected);
+        try sealed.page_proof.?.verifyPq(&public);
         var substituted_plan = page_expected;
         substituted_plan.retained_digest[0] ^= 1;
         try std.testing.expectError(error.InvalidReplicationPayloadAdmission, sealed.page_proof.?.verify(substituted_plan));

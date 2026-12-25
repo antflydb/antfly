@@ -549,6 +549,13 @@ verification and canonical unpadded Base64. SQL also retains raw signatures
 in the catalog. Index proofs keep their combined verifier, signature and
 evidence framing.
 
+[Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig)
+issues the snapshot and page proofs through one hybrid signer. It checks
+the physical root incarnation before signing and binds the Ed25519
+signature into the ML-DSA-87 message. The classical signer is available
+only to tests. Receivers check both signatures against the enrolled root
+before admitting a new snapshot or page.
+
 For optional detached signatures, `Family.admit` pairs the verifier and
 signature only when both are present. It rejects a missing signature for an
 enrolled fresh proof and an unexpected signature without a verifier.

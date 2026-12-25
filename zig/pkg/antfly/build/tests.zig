@@ -899,6 +899,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "schema validation command fence",
             "schema validation publication binds the SQL command",
             "CDC initialization attestation",
+            "CDC initialization metadata",
             "initial child physical attestation",
             "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",

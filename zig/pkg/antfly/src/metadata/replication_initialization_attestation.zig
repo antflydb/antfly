@@ -163,13 +163,6 @@ pub const Proof = struct {
         return hash.finalResult();
     }
 
-    pub fn countersign(self: *@This(), root: *const signing.PqIdentity) !void {
-        if (root.root_incarnation != self.identity.root_incarnation)
-            return error.InvalidReplicationPayloadAdmission;
-        try signing.verify(self.identity.public_key, &(try self.message()), self.signature);
-        self.mldsa87 = try detached.Family.cdc.sign(root, &try self.pqMessage(root.key_id));
-    }
-
     /// Call after verify, with the public key from the exact root's enrollment.
     pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey) !void {
         const evidence = detached.Family.cdc.require(public, &self.mldsa87) catch return error.InvalidReplicationPayloadAdmission;
@@ -178,7 +171,19 @@ pub const Proof = struct {
 
     /// The caller must first verify actual bytes, ordered target headers, and
     /// closure custody. Only the private root owner may supply this key.
+    pub fn signHybrid(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State, pq: *const signing.PqIdentity) !@This() {
+        if (pq.root_incarnation != identity.root_incarnation) return error.InvalidReplicationPayloadAdmission;
+        var result = try signRoot(expected, identity, reporter_incarnation, root);
+        result.mldsa87 = try detached.Family.cdc.sign(pq, &try result.pqMessage(pq.key_id));
+        return result;
+    }
+
     pub fn sign(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State) !@This() {
+        if (!@import("builtin").is_test) @compileError("Classical initialization receipts are historical fixtures only");
+        return signRoot(expected, identity, reporter_incarnation, root);
+    }
+
+    fn signRoot(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State) !@This() {
         try expected.validate();
         if (!std.mem.eql(u8, &expected.metadata_incarnation, &identity.metadata_incarnation) or
             root.root_incarnation != identity.root_incarnation or
@@ -288,7 +293,9 @@ test "CDC initialization attestation ML-DSA proof binds the classical signature 
     const public = pq_pair.public_key.toBytes();
     const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, proof.verifyPq(&public));
-    try proof.countersign(&pq);
+    const historical = proof;
+    proof = try Proof.signHybrid(expected, identity, 9, root, &pq);
+    try std.testing.expectEqualSlices(u8, &historical.signature, &proof.signature);
     const hybrid = try std.json.Stringify.valueAlloc(a, proof, .{});
     defer a.free(hybrid);
     const parsed = try std.json.parseFromSlice(Proof, a, hybrid, .{});
@@ -304,7 +311,7 @@ test "CDC initialization attestation ML-DSA proof binds the classical signature 
     changed = proof;
     changed.mldsa87.?[0] = '!';
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.verifyPq(&public));
-    changed = proof;
-    changed.identity.root_incarnation += 1;
-    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.countersign(&pq));
+    var wrong_root = pq;
+    wrong_root.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, Proof.signHybrid(expected, identity, 9, root, &wrong_root));
 }

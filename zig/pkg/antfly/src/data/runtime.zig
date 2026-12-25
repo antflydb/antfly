@@ -37813,19 +37813,17 @@ pub const DataServer = struct {
         var root = try signing.load(a, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
         try context.ensureActive();
-        var proof = try ReplicationInitialization.Proof.sign(expected, .{
+        var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
+            return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        try context.ensureActive();
+        const proof = try ReplicationInitialization.Proof.signHybrid(expected, .{
             .metadata_incarnation = expected.metadata_incarnation,
             .node_id = registration.node_id,
             .store_id = registration.store_id,
             .root_incarnation = root.root_incarnation,
             .public_key = root.public_key,
-        }, reporter, root);
-        {
-            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
-                return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            try proof.countersign(&pq);
-        }
+        }, reporter, root, &pq);
         try context.ensureActive();
         return proof;
     }

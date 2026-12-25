@@ -689,11 +689,6 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/detached_proof.zig", "verify", "root"),
                 (
                     "metadata/replication_initialization_attestation.zig",
-                    "countersign",
-                    "root",
-                ),
-                (
-                    "metadata/replication_initialization_attestation.zig",
                     "verify",
                     "root",
                 ),
@@ -2244,10 +2239,36 @@ class HybridProofPolicy(unittest.TestCase):
     def test_fresh_replication_proofs_require_enrolled_countersignatures(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
-        for name in ("signReplicationSnapshot", "signedReplicationObservation"):
+        init = (
+            root / "metadata/replication_initialization_attestation.zig"
+        ).read_text()
+        self.assertNotIn("pub fn signRoot(", init)
+        self.assertNotIn("pub fn countersign(", init)
+        legacy = function_flow(init, "sign")
+        self.assertLess(
+            legacy.index(".is_test)@compileError("), legacy.index("returnsignRoot(")
+        )
+        issue = function_flow(init, "signHybrid")
+        ordered = [
+            "pq.root_incarnation!=",
+            "trysignRoot(",
+            "result.mldsa87=trydetached.Family.cdc.sign(",
+            "returnresult;",
+        ]
+        positions = [issue.index(fragment) for fragment in ordered]
+        self.assertEqual(positions, sorted(positions))
+        for name, action in (
+            ("signReplicationSnapshot", "ReplicationInitialization.Proof.signHybrid("),
+            ("signedReplicationObservation", ".countersign("),
+        ):
             flow = function_flow(runtime, name)
-            self.assertLess(flow.index("loadPqIdentity("), flow.index(".countersign("))
+            self.assertLess(flow.index("loadPqIdentity("), flow.index(action))
             self.assertIn("deferstd.crypto.secureZero(u8,&pq.seed)", flow)
+        admission = (root / "api/replication_subscription_admission.zig").read_text()
+        self.assertIn(
+            "attestation.Proof.signHybrid(",
+            function_flow(admission, "sealSnapshotPage"),
+        )
         store = (root / "metadata/storage/apply_store.zig").read_text()
         verifier = function_flow(store, "groupProofVerifierTxn")
         self.assertLess(
