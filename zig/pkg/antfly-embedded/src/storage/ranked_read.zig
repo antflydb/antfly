@@ -22,6 +22,7 @@ const callbacks = @import("../runtime_callback_abi.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Read = struct {
+    pub const TraceContext = @import("db/operation_trace.zig").Context;
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: Abi.Dispatch = Abi.local_dispatch,
@@ -77,7 +78,7 @@ pub const Read = struct {
         field: *const fn (*anyopaque, usize) anyerror!?[]const u8,
         stats: *const fn (*anyopaque, Allocator, usize) anyerror!Stats,
         search: *const fn (*anyopaque, Allocator, []const Stats) anyerror!types.SearchResult,
-        temporal: *const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8,
+        temporal: *const fn (*anyopaque, Allocator, ?[]const u8, TraceContext) anyerror![]u8,
         release: *const fn (*anyopaque) void,
         background: ?*const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8 = null,
         authorize_graph_keys: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror![]bool = null,
@@ -138,7 +139,10 @@ pub const Read = struct {
         return Abi.call("background", self.boundary_dispatch, fold, .{ self.ptr, a, candidates });
     }
     pub fn temporalReduce(self: Read, a: Allocator, shards: ?[]const u8) ![]u8 {
-        return Abi.call("temporal", self.boundary_dispatch, self.vtable.temporal, .{ self.ptr, a, shards });
+        return self.temporalReduceTraced(a, shards, .{});
+    }
+    pub fn temporalReduceTraced(self: Read, a: Allocator, shards: ?[]const u8, context: TraceContext) ![]u8 {
+        return Abi.call("temporal", self.boundary_dispatch, self.vtable.temporal, .{ self.ptr, a, shards, context });
     }
     pub fn search(self: Read, a: Allocator, lists: []const Stats) !types.SearchResult {
         var result = try Abi.call("search", self.boundary_dispatch, self.vtable.search, .{ self.ptr, a, lists });
@@ -218,8 +222,8 @@ pub const Read = struct {
             fn background(raw: *anyopaque, alloc: Allocator, candidates: ?[]const u8) ![]u8 {
                 return from(raw).pin.backgroundCounts(alloc, candidates);
             }
-            fn temporal(raw: *anyopaque, alloc: Allocator, shards: ?[]const u8) ![]u8 {
-                return from(raw).pin.temporalReduce(alloc, shards);
+            fn temporal(raw: *anyopaque, alloc: Allocator, shards: ?[]const u8, context: TraceContext) ![]u8 {
+                return from(raw).pin.temporalReduceTraced(alloc, shards, context);
             }
             fn release(raw: *anyopaque) void {
                 const self = from(raw);

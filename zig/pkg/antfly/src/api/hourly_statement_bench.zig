@@ -40,9 +40,9 @@ const Clock = struct {
 const Measured = struct {
     pin: *db_mod.DB.RankedStatement,
     cpu: u64 = 0,
-    pub fn temporalReduce(self: *@This(), alloc: std.mem.Allocator, body: ?[]const u8) ![]u8 {
+    pub fn temporalReduceTraced(self: *@This(), alloc: std.mem.Allocator, body: ?[]const u8, context: @import("antfly_local_sources").api_query_contract.operation_trace.Context) ![]u8 {
         const begin = time.threadCpuNs() orelse return error.NoThreadClock;
-        const data = try self.pin.temporalReduce(alloc, body);
+        const data = try self.pin.temporalReduceTraced(alloc, body, context);
         self.cpu = (time.threadCpuNs() orelse return error.NoThreadClock) - begin;
         return data;
     }

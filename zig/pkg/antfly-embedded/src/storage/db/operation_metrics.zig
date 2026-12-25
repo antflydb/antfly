@@ -88,7 +88,19 @@ pub fn recordRoute(route: Route) void {
     _ = RouteCounts.get()[@backingInt(route)].fetchAdd(1, .monotonic);
 }
 
-pub fn recordRetries(alignment: usize, interval: usize) void {
+const AlignmentReasons = enum { empty, replay_lag, floor, disjoint };
+const reasons = @typeInfo(AlignmentReasons).@"enum".field_names;
+const AlignmentRepins = @import("operation_state.zig").shared("antfly_alignment_repins_v1", [reasons.len]Counter, @splat(.init(0)), false);
+
+pub fn recordRetries(admission: anytype) void {
+    const alignment = admission.alignment_repins;
+    const interval = admission.interval_repins;
+    if (alignment != 0) {
+        inline for (reasons, 0..) |reason, i| {
+            const count = @field(admission, "alignment_" ++ reason);
+            if (count != 0) _ = AlignmentRepins.get()[i].fetchAdd(count, .monotonic);
+        }
+    }
     if (alignment != 0) _ = Repins.get()[0].fetchAdd(alignment, .monotonic);
     if (interval != 0) _ = Repins.get()[1].fetchAdd(interval, .monotonic);
 }
@@ -112,6 +124,10 @@ pub fn writePrometheus(writer: *std.Io.Writer) !void {
     try writer.writeAll("# HELP antfly_statement_repins_total Reader reacquisitions for statements reaching ranked execution.\n# TYPE antfly_statement_repins_total counter\n");
     for (Repins.get(), [_][]const u8{ "alignment", "interval" }) |*counter, reason| {
         try writer.print("antfly_statement_repins_total{{reason=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
+    }
+    try writer.writeAll("# HELP antfly_statement_alignment_repins_total Reader reacquisition attempts by limiting visibility condition.\n# TYPE antfly_statement_alignment_repins_total counter\n");
+    for (AlignmentRepins.get(), reasons) |*counter, reason| {
+        try writer.print("antfly_statement_alignment_repins_total{{reason=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
     }
     try writer.writeAll("# HELP antfly_http_availability_failures_total Completed API responses with status 503 or 504.\n# TYPE antfly_http_availability_failures_total counter\n");
     for (HttpFailures.get(), 503..) |*counter, status| {

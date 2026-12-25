@@ -2046,6 +2046,15 @@ fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerRe
 }
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
+    var span = @import("../operation_trace.zig").Span.begin(.replay);
+    defer span.finish(null);
+    return replayWorkerWindow(runtime, worker, window) catch |failure| {
+        span.failure = failure;
+        return failure;
+    };
+}
+
+fn replayWorkerWindow(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
     const policy = window.policy;
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);

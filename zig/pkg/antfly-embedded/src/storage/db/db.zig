@@ -64074,7 +64074,13 @@ pub const DB = struct {
             return changes;
         }
 
+        const ReductionTrace = @import("operation_trace.zig").Context;
+
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
+            return statement.temporalReduceTraced(a, shards, .{});
+        }
+
+        pub fn temporalReduceTraced(statement: *@This(), a: Allocator, shards: ?[]const u8, trace: ReductionTrace) ![]u8 {
             try statement.beginScopeUse();
             statement.discardReservations();
             try statement.validateCurrent();
@@ -64084,7 +64090,7 @@ pub const DB = struct {
                 if (body.len != 0 and body[0] == '{') {
                     const input = try std.json.parseFromSlice(struct { exact_histograms: []const u8 }, a, body, .{});
                     defer input.deinit();
-                    return statement.exactHistograms(a, input.value.exact_histograms) catch |err| {
+                    return statement.exactHistograms(a, input.value.exact_histograms, trace) catch |err| {
                         if (err != error.StatementScanRequired) return err;
                         try statement.validateCurrent();
                         return std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined, .{});
@@ -64653,17 +64659,17 @@ pub const DB = struct {
         /// Reduce only primary rows. Physical artifact tails are skipped,
         /// and the same transaction resolves identity, scope and afterimages.
         fn primaryRows(statement: *@This(), a: Allocator) !SearchWithCapturedRequestResult {
-            return statement.collectPrimaryRows(a, null);
+            return statement.collectPrimaryRows(a, null, .{});
         }
 
         /// Execute an additive exact scan inside this pin. The same scanner
         /// handles key ownership, policy, afterimages and predicate checks
         /// for materialized hits and for streamed histogram inputs.
-        pub fn exactHistograms(statement: *@This(), a: Allocator, aggregations_json: []const u8) ![]u8 {
-            return TextStatement.withAggregationBudget([]u8, statement.reader.db, a, foldPrimaryHistograms, .{ statement, aggregations_json });
+        fn exactHistograms(statement: *@This(), a: Allocator, aggregations_json: []const u8, trace: ReductionTrace) ![]u8 {
+            return TextStatement.withAggregationBudget([]u8, statement.reader.db, a, foldPrimaryHistograms, .{ statement, aggregations_json, trace });
         }
 
-        fn foldPrimaryHistograms(a: Allocator, statement: *@This(), aggregations_json: []const u8) ![]u8 {
+        fn foldPrimaryHistograms(a: Allocator, statement: *@This(), aggregations_json: []const u8, trace: ReductionTrace) ![]u8 {
             try statement.validateCurrent();
             const reader = &statement.reader;
             if (reader.source != null or reader.peers.len != 0 or statement.vector_only or statement.vectors.len != 0)
@@ -64674,7 +64680,7 @@ pub const DB = struct {
             const arena = work.allocator();
             const requests = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena, aggregations_json);
             var fold = try aggregations_mod.ExactDateHistograms.init(arena, requests, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
-            var page = try statement.collectPrimaryRows(a, &fold);
+            var page = try statement.collectPrimaryRows(a, &fold, trace);
             defer page.result.deinit();
             const encoded = try std.json.Stringify.valueAlloc(a, .{
                 .total = page.result.total_hits,
@@ -64688,7 +64694,7 @@ pub const DB = struct {
             return encoded;
         }
 
-        fn collectPrimaryRows(statement: *@This(), a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms) !SearchWithCapturedRequestResult {
+        fn collectPrimaryRows(statement: *@This(), a: Allocator, histograms: ?*aggregations_mod.ExactDateHistograms, trace: ReductionTrace) !SearchWithCapturedRequestResult {
             try statement.validateCurrent();
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
@@ -64893,6 +64899,8 @@ pub const DB = struct {
             // include rows excluded by the caller's document policy.
             var scan_span = if (histograms != null) @import("operation_trace.zig").Span.begin(.temporal_scan) else null;
             defer if (scan_span) |*span| {
+                span.statement_id = trace.statement_id;
+                span.shard = trace.shard;
                 span.rows = collector.visited;
                 span.finish(null);
             };

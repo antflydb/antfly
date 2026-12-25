@@ -396,6 +396,11 @@ pub const CaptureQueue = struct {
         // from failures while obtaining any one immutable reader.
         capture_failures: [@typeInfo(Phase).@"enum".field_names.len]usize = @splat(0),
         alignment_repins: usize = 0,
+        alignment_rounds: usize = 0,
+        alignment_empty: usize = 0,
+        alignment_replay_lag: usize = 0,
+        alignment_floor: usize = 0,
+        alignment_disjoint: usize = 0,
         fence_misses: usize = 0,
         prefix_misses: usize = 0,
         require_overlap: bool = false,
@@ -1471,6 +1476,70 @@ fn replaceWindows(comptime Pin: type, parts: []const Participant(Pin), readers: 
     releaseReaders(Pin, incoming[0..pinned]);
 }
 
+// Only inspect already validated windows. This summary determines which
+// owners to revisit and how long to wait. Only commonInstant can admit a cut.
+const Alignment = struct {
+    lower: u128,
+    upper: u128 = std.math.maxInt(u128),
+    max_upper: u128 = 0,
+    group: u64 = 0,
+    lag: u64 = 0,
+    empty: usize = 0,
+    replay: usize = 0,
+
+    fn inspect(readers: anytype, floor: u128) Alignment {
+        var result: Alignment = .{ .lower = floor };
+        for (readers) |entry| {
+            const proof = entry.proof;
+            const window = proof.visibility_window.?;
+            const lag = proof.target_revision - proof.read_revision;
+            const upper = std.mem.readInt(u128, &window.upper, .big);
+            result.max_upper = @max(result.max_upper, upper);
+            if (upper == 0) {
+                result.empty += 1;
+                if (result.empty > 1) continue;
+            } else if (lag > Frontier.max_lag) {
+                result.replay += 1;
+                if (result.empty != 0 or lag <= result.lag) continue;
+            } else {
+                result.lower = @max(result.lower, std.mem.readInt(u128, &window.since, .big));
+                if (result.empty != 0 or result.replay != 0 or upper >= result.upper) continue;
+            }
+            result.group = proof.group_id;
+            result.upper = upper;
+            result.lag = lag;
+        }
+        return result;
+    }
+
+    // Only a tighter bottleneck earns shorter waits. A moving primary
+    // target, unrelated apply callbacks and owner rotation do not count.
+    fn improved(now: Alignment, best: Alignment) bool {
+        if (now.empty != best.empty) return now.empty < best.empty;
+        if (now.empty != 0) return false;
+        if (now.replay != best.replay) return now.replay < best.replay;
+        if (now.replay != 0) return now.lag < best.lag;
+        return now.upper > best.upper and now.lower <= best.lower;
+    }
+};
+
+const AlignmentPace = struct {
+    best: ?Alignment = null,
+    delay: u64 = std.time.ns_per_ms,
+
+    fn next(self: *AlignmentPace, round: Alignment) u64 {
+        if (self.best) |best| {
+            if (!round.improved(best)) {
+                self.delay = @min(self.delay * 2, 25 * std.time.ns_per_ms);
+                return self.delay;
+            }
+            self.delay = @max(self.delay / 2, std.time.ns_per_ms);
+        }
+        self.best = round;
+        return self.delay;
+    }
+};
+
 /// A busy range can advance on every new acquisition while an idle
 /// range closes just behind it. Keep the busy reader. Only durable
 /// logical intervals permit this, never a physical fence or witness.
@@ -1478,49 +1547,49 @@ fn replaceWindows(comptime Pin: type, parts: []const Participant(Pin), readers: 
 /// addition to the retained readers, regardless of the number of shards.
 fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), readers: []Reader(Pin), opts: Options) !?visibility_clock.Time {
     const budget = opts.replay_budget.?;
-    var delay: u64 = std.time.ns_per_ms;
+    var pace: AlignmentPace = .{};
     for (0..128) |_| {
         try opts.check();
         budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
-        // Keep windows covering the minimum. If none reaches it, let
-        // the outer admission loop release all pins before sleeping.
-        if (opts.floor_time) |minimum| {
-            for (readers) |entry| {
-                const window = entry.proof.visibility_window.?;
-                if (std.mem.readInt(u128, &window.upper, .big) > minimum) break;
-            } else return error.StatementFloorPending;
+        const floor = opts.floor_time orelse 0;
+        const round = Alignment.inspect(readers, floor);
+        // No shard has reached the requested floor. Release all pins.
+        if (opts.floor_time != null and round.max_upper <= floor) return error.StatementFloorPending;
+        if (opts.capture_turn) |turn| {
+            turn.alignment_rounds +|= 1;
+            turn.waiting_group = round.group;
+            turn.waiting_lower = round.lower;
+            turn.waiting_upper = round.upper;
+            turn.waiting_lag = round.lag;
         }
-        var wait = delay;
+        var wait = pace.next(round);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
         if (wait != 0) try opts.sleep(budget, wait, .alignment);
         try opts.check();
-        delay = @min(delay * 2, 25 * std.time.ns_per_ms);
-        // commonInstant validated every window before this pass. Empty
-        // windows are encoded as zeroes and always require a new proof.
-        var lower: u128 = opts.floor_time orelse 0;
-        for (readers) |entry| {
-            const proof = entry.proof;
-            if (proof.target_revision - proof.read_revision <= Frontier.max_lag)
-                lower = @max(lower, std.mem.readInt(u128, &proof.visibility_window.?.since, .big));
-        }
         const parallel = opts.parallel;
         var indexes: [4]usize = undefined;
         var count: usize = 0;
         for (participants, readers, 0..) |part, *entry, index| {
             const prior = entry.proof;
-            if (prior.target_revision - prior.read_revision <= Frontier.max_lag and
-                std.mem.readInt(u128, &prior.visibility_window.?.upper, .big) > lower) continue;
+            const upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
+            const lag = prior.target_revision - prior.read_revision;
+            if (lag <= Frontier.max_lag and upper > round.lower) continue;
             try opts.check();
             try budget.checkpoint();
             if (opts.capture_turn) |turn| {
                 turn.enter(.replay, part.group_id);
                 turn.alignment_repins +|= 1;
                 turn.window_retries +|= 1;
-                turn.waiting_group = part.group_id;
-                turn.waiting_lower = lower;
-                turn.waiting_upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
-                turn.waiting_lag = prior.target_revision - prior.read_revision;
+                if (upper == 0) {
+                    turn.alignment_empty +|= 1;
+                } else if (lag > Frontier.max_lag) {
+                    turn.alignment_replay_lag +|= 1;
+                } else if (upper <= floor) {
+                    turn.alignment_floor +|= 1;
+                } else {
+                    turn.alignment_disjoint +|= 1;
+                }
             }
             if (parallel) |pool| {
                 indexes[count] = index;
@@ -1953,6 +2022,55 @@ test "retained read client search cohort reuses local admission only before pinn
     }
 }
 
+test "retained read client search cohort only rewards progress of limiting windows" {
+    const T = visibility_clock.Time;
+    const W = visibility_clock.Window;
+    const empty = W.init(@splat(1), @splat(2), .{ .since = T.tick(0), .upper = T.tick(0) }, 1, 1);
+    const early = W.init(@splat(1), @splat(2), .{ .since = T.tick(2), .upper = T.tick(4) }, 2, 2);
+    const later = W.init(@splat(1), @splat(2), .{ .since = T.tick(2), .upper = T.tick(5) }, 3, 3);
+    const stride = std.time.ns_per_ms;
+    var owners: [2]struct { proof: Proof } = undefined;
+    for (&owners, 0..) |*owner, i| {
+        owner.proof = .{
+            .table_id = 7,
+            .group_id = i + 1,
+            .topology_epoch = 8,
+            .read_revision = 1,
+            .target_revision = 1,
+            .identity_generation = 1,
+            .visibility_window = later,
+        };
+    }
+    var pace: AlignmentPace = .{};
+    const floor = @backingInt(T.tick(8));
+    owners[0].proof.visibility_window = empty;
+    try std.testing.expectEqual(stride, pace.next(Alignment.inspect(&owners, floor)));
+    owners[1].proof.target_revision = Frontier.max_lag + 3;
+    const stalled = Alignment.inspect(&owners, floor);
+    try std.testing.expectEqual(1, stalled.group);
+    try std.testing.expectEqual(2 * stride, pace.next(stalled));
+    owners[0].proof.visibility_window = early;
+    const replay = Alignment.inspect(&owners, floor);
+    try std.testing.expectEqual(2, replay.group);
+    try std.testing.expectEqual(stride, pace.next(replay));
+    try std.testing.expectEqual(2 * stride, pace.next(replay));
+    owners[1].proof.read_revision += 1;
+    try std.testing.expectEqual(stride, pace.next(Alignment.inspect(&owners, floor)));
+    owners[1].proof.read_revision += 1;
+    const limiting = Alignment.inspect(&owners, floor);
+    try std.testing.expectEqual(1, limiting.group);
+    try std.testing.expectEqual(stride, pace.next(limiting));
+    try std.testing.expectEqual(2 * stride, pace.next(limiting));
+    owners[0].proof.visibility_window = later;
+    try std.testing.expectEqual(4 * stride, pace.next(Alignment.inspect(&owners, @backingInt(T.tick(9)))));
+    try std.testing.expectEqual(2 * stride, pace.next(Alignment.inspect(&owners, floor)));
+    // Repeating the same gain cannot continually reset the backoff.
+    try std.testing.expectEqual(4 * stride, pace.next(limiting));
+    try std.testing.expectEqual(8 * stride, pace.next(Alignment.inspect(&owners, floor)));
+    for (0..20) |_| _ = pace.next(limiting);
+    try std.testing.expectEqual(25 * stride, pace.delay);
+}
+
 test "retained read client search cohort keeps a hot pin while an idle range closes" {
     const T = visibility_clock.Time;
     const a = std.testing.allocator;
@@ -2106,6 +2224,11 @@ test "retained read client search cohort aligns sparse logical windows in bounde
             defer cohort.deinit();
             try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
             try std.testing.expectEqual(3, turn.alignment_repins);
+            try std.testing.expectEqual(1, turn.alignment_rounds);
+            try std.testing.expectEqual(1, turn.waiting_group);
+            try std.testing.expectEqual(0, turn.alignment_empty + turn.alignment_replay_lag);
+            try std.testing.expectEqual(@as(usize, if (trial == 3) 3 else 0), turn.alignment_floor);
+            try std.testing.expectEqual(@as(usize, if (trial == 3) 0 else 3), turn.alignment_disjoint);
             try std.testing.expect(turn.alignment_wait_ns > 0);
             try std.testing.expectEqual(0, turn.capture_wait_ns);
             for (&states, 0..) |*state, i| {

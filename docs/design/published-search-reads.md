@@ -59,10 +59,19 @@ operation kind, elapsed time, thread CPU where available and error name.
 Ranked execution reports both span wall time and wall time including
 preparation. Coordinators with I/O generate a random statement ID
 with bit 127 set. Admission, ranked execution, temporal workers and
-post-prepare retained owner RPCs carry this ID. Preserve integer precision
+storage scans and retained owner RPCs including preparation carry this ID. Preserve integer precision
 when reading JSON. Local paths without I/O can emit process-local clock
 IDs. IDs carry no authorization or visibility information. Values from
 different monotonic clocks cannot be ordered across machines.
+
+When admission dominates, compare `alignment_rounds` with the number
+of repins. The counter `antfly_statement_alignment_repins_total` breaks
+attempts down by limiting condition. `empty` means there is no closed
+window, `replay_lag` exceeds the physical replay bound, `floor` falls
+short of the requested minimum and `disjoint` misses another reader's
+logical interval. A zero physical lag does not imply logical overlap.
+The counters describe attempts on paths reporting admission statistics.
+They do not measure elapsed time or establish an underlying storage cause.
 
 Scrape the health listener's `/metrics` after its refresh interval. Check
 `antfly_operation_duration_seconds`, `antfly_operation_failures_total`,
@@ -169,6 +178,32 @@ The fixture's 12 prefixes produce uneven shard sizes. One initial scan
 visited 60,000 rows on a single owner. Distinguish that CPU cost from
 time off CPU during outliers. Neither these clocks nor host load identify
 the cause of blocking. Keep the original distribution in the regression.
+
+#### Optimized main baseline before the alignment breakdown
+
+Run 1754 measured `d4181e75b7` on a local Raft fixture. Build with
+`zig build antfly --release=fast -Dstatement-terminal-trace=false -Dstatement-timeline=fresh -Dstrip=true -j1`.
+Use the stateful fixture flags above, `ANTFLY_COMPARISON_ARM=fresh`,
+`ANTFLY_COMPARISON_SIZE=release` and a writable JSON path in
+`ANTFLY_COMPARISON_REPORT`. Run
+`python -m pytest -qs e2e/antfly/test_hourly_comparison.py::test_hourly_comparison`
+without the diagnostic or retirement flags. No compiler overlap was detected.
+
+| Operation | Samples | p99 ms | Target ms |
+| --- | ---: | ---: | ---: |
+| Native admission | 5,289 | 216.9 | <20 |
+| Materialized histogram | 4,839 | 226.1 | <50 |
+| Forced scan | 450 | 519.0 | <200 |
+| Confirmed batch | 1,200 | 279.9 | <250 |
+
+All 5,289 reads had complete profiles and exact results (33.92/s).
+There was one internal recovery read unavailable event. 3,860 reads
+required alignment, with 181,976 reader reacquisitions. The slowest
+admission took 332 ms, including 299 ms of alignment backoff. Its final
+physical replay lag was zero. This single run misses all four targets
+and does not establish the reason for incompatible logical windows.
+The comparison driver requires complete timings and checks the targets
+separately from the fixture's correctness checks.
 
 ### Fresh distributed cutover
 

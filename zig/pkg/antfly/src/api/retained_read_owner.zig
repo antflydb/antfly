@@ -57,6 +57,7 @@ pub const Runtime = struct {
 };
 
 pub const Owner = struct {
+    telemetry_statement_id: u128 = 0,
     registry: *registry_mod.Registry,
     source: reads.TableReadSource,
 
@@ -327,7 +328,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
-        const encoded = try read.temporalReduce(a, shards);
+        const encoded = try read.temporalReduceTraced(a, shards, .{ .statement_id = self.telemetry_statement_id, .shard = scope.group_id });
         errdefer a.free(encoded);
         try lease.validate(time.monotonicNs());
         try read.validate();
@@ -744,7 +745,7 @@ fn consumerTests() type {
                     try std.testing.expect(self.ranked_token.ptr != self.capture_token.ptr);
                     return .{ .ptr = self, .vtable = &.{ .bind_scope = bindScope, .authorize_graph_keys = authorizeGraphKeys, .align_reserved = changePolicyDuringPoll, .validate = validateRankedFixture, .field = field, .stats = stats, .search = search, .temporal = temporal, .release = releaseRanked }, .read_revision = 6, .target_revision = 6, .identity_generation = 9, .range_digest = Read.rangeDigest("", ""), .schema_version = input.schema_version };
                 }
-                fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8) ![]u8 {
+                fn temporal(ptr: *anyopaque, a: std.mem.Allocator, _: ?[]const u8, _: Read.TraceContext) ![]u8 {
                     try validateRankedFixture(ptr);
                     return a.dupe(u8, "[]");
                 }
@@ -927,10 +928,16 @@ fn consumerTests() type {
                 const rpc = @import("retained_read_rpc.zig");
                 local: Owner,
                 bound: registry_mod.Scope,
+                last_statement: u128 = 0,
                 fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var packet = try std.json.parseFromSlice(rpc.Request, alloc, request.body, .{});
                     defer packet.deinit();
+                    self.last_statement = 0;
+                    for (request.headers) |header| {
+                        if (std.mem.eql(u8, header.name, "x-antfly-statement-id"))
+                            self.last_statement = try std.fmt.parseInt(u128, header.value, 10);
+                    }
                     const bytes = try rpc.execute(alloc, self.local, self.bound, "rows", packet.value);
                     errdefer alloc.free(bytes);
                     const headers = try alloc.alloc(http.Header, 1);
@@ -1031,8 +1038,10 @@ fn consumerTests() type {
                 try std.testing.expectEqual(0, fixture.published_captures);
                 try std.testing.expectError(error.InvalidRetainedReadQuery, peer.local.captureRankedMode(scope, 9, active_route, "rows", deadline, true, true));
                 peer.local.source.remote_published_prefix = true;
-                var negotiated = try Client.Ranked.prepare(a, transport, "http://peer", "rows", active_route, 5, payload, deadline, null, null);
+                const statement_id = std.math.maxInt(u128);
+                var negotiated = try Client.Ranked.prepareTraced(a, transport, "http://peer", "rows", active_route, 5, payload, deadline, null, null, false, statement_id);
                 defer negotiated.deinit();
+                try std.testing.expectEqual(statement_id, peer.last_statement);
                 try std.testing.expect(negotiated.published_supported);
                 const published = (try Client.capturePublished(a, transport, "http://peer", "rows", active_route, 5, null)).?;
                 defer published.deinit();
@@ -1060,6 +1069,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(released + 2, fixture.captures_closed);
                 try std.testing.expectEqual(3, fixture.published_captures);
                 try negotiated.validateCurrent();
+                try std.testing.expectEqual(statement_id, peer.last_statement);
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, negotiated.pinPublished());
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.captureSnapshot(scope, restricted, 8, deadline));
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));

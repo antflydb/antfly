@@ -3731,14 +3731,10 @@ pub const ProvisionedTableReadSource = struct {
                         prior.deinit();
                         self.prepared_remote = null;
                     }
-                    self.prepared_remote = if (self.graph_indexes.len == 0)
-                        try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation)
-                    else
-                        try Client.Ranked.prepareForScope(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation);
-                    self.prepared_remote.?.client.telemetry_statement_id = self.telemetry_statement_id;
+                    self.prepared_remote = try Client.Ranked.prepareTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, self.graph_indexes.len != 0, self.telemetry_statement_id);
                     // Preparation negotiates capabilities and holds no reader.
                     // Older owners still need quorum admission before capture.
-                    if (self.consistency != .stale and !self.publishedRemote()) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
+                    if (self.consistency != .stale and !self.publishedRemote()) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
                 },
             }
         }
@@ -3749,10 +3745,7 @@ pub const ProvisionedTableReadSource = struct {
             const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .published_statement = self.publishedLocal(), .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
-                .remote => |remote| if (self.publishedRemote())
-                    Client.capturePublished(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns)
-                else
-                    Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
+                .remote => |remote| Client.captureRankedTraced(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0, self.publishedRemote(), self.telemetry_statement_id),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
@@ -3818,6 +3811,26 @@ pub const ProvisionedTableReadSource = struct {
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
     fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+        var span = query_contract.operation_trace.Span.begin(.statement_admission);
+        defer span.finish(null);
+        // Attribute local and routed acquisitions alike. The diagnostic
+        // ID never participates in proof checks.
+        span.statement_id = span.start_ns;
+        if (self.io_impl) |io_impl| {
+            io_impl.io().random(std.mem.asBytes(&span.statement_id));
+            span.statement_id |= 1 << 127;
+        }
+        prepared.telemetry_statement_id = span.statement_id;
+        var cohort = self.acquireStatementInner(local, ranges, a, table, prepared, req, minimum, logical_floor, consistency) catch |failure| {
+            span.failure = failure;
+            return failure;
+        };
+        const pins = if (local) &cohort.pins else &cohort;
+        pins.telemetry_statement_id = span.statement_id;
+        return cohort;
+    }
+
+    fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
@@ -3997,6 +4010,11 @@ pub const ProvisionedTableReadSource = struct {
                 .capture_backoff_ns = turn.capture_wait_ns,
                 .alignment_backoff_ns = turn.alignment_wait_ns,
                 .alignment_repins = turn.alignment_repins,
+                .alignment_rounds = turn.alignment_rounds,
+                .alignment_empty = turn.alignment_empty,
+                .alignment_replay_lag = turn.alignment_replay_lag,
+                .alignment_floor = turn.alignment_floor,
+                .alignment_disjoint = turn.alignment_disjoint,
                 .interval_repins = turn.interval_repins,
                 .fence_misses = turn.fence_misses,
                 .prefix_misses = turn.prefix_misses,
@@ -6610,22 +6628,10 @@ pub const ProvisionedTableReadSource = struct {
         const prepared = if (comptime hosted) &borrowed else span;
         // Decide on the original request. The shard planner removes minimums
         // and rewrites at_least to published after assigning the floor to us.
-        // Clock readings are local to one process. Keep them for timing only.
-        // The high bit distinguishes distributed IDs from legacy local IDs.
-        var trace_id: u128 = start_ns;
-        if (coordinator.io_impl) |io_impl| {
-            io_impl.io().random(std.mem.asBytes(&trace_id));
-            trace_id |= 1 << 127;
-        }
-        prepared.telemetry_statement_id = trace_id;
         prepared.published_admission = !joining and ordinaryPublication(req, consistency);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
-        var admission_span = query_contract.operation_trace.Span.begin(.statement_admission);
-        admission_span.statement_id = trace_id;
         var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
-            admission_span.failure = err;
-            admission_span.finish(null);
             // The join owns the catalog outside the primary query. A retry
             // inside this session would reuse the rejected right-hand cut.
             if (joining and err == error.TopologyChanged) {
@@ -6634,8 +6640,6 @@ pub const ProvisionedTableReadSource = struct {
             }
             return err;
         };
-        admission_span.finish(null);
-        pins.telemetry_statement_id = trace_id;
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
@@ -12463,9 +12467,9 @@ const RoutedRankedPin = struct {
             .remote => |*read| read.backgroundCounts(a, candidates),
         };
     }
-    fn temporalReduce(self: *@This(), a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+    fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, shards: ?[]const u8, context: Native.TraceContext) ![]u8 {
         return switch (self.owner) {
-            .local => |read| read.temporalReduce(a, shards),
+            .local => |read| read.temporalReduceTraced(a, shards, context),
             .remote => |*read| read.temporalReduce(a, shards),
         };
     }
@@ -12531,6 +12535,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
         trace: TemporalWork = .{},
         data: []const u8 = "",
         failure: ?anyerror = null,
+        context: query_contract.operation_trace.Context = .{},
         fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
             const record = slot.trace.start != 0;
             const begin = if (record) platform_time.threadCpuNs() else null;
@@ -12540,7 +12545,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
                 slot.trace.same_thread = std.Thread.getCurrentId() == slot.trace.submitter;
             }
             defer if (record) slot.trace.finish(begin);
-            slot.data = pin.temporalReduce(slot.arena.allocator(), body) catch |err| {
+            slot.data = pin.temporalReduceTraced(slot.arena.allocator(), body, slot.context) catch |err| {
                 slot.failure = err;
                 return;
             };
@@ -12579,6 +12584,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             // async may run inline. Wave age alone conflates an earlier
             // synchronous call with the queue delay of a later slot.
             if (timed) {
+                if (statement_id.stats) |stats| slot.context = .{ .statement_id = stats.statement_id, .shard = entry.proof.group_id };
                 slot.trace.start = dispatch;
                 slot.trace.submitter = std.Thread.getCurrentId();
                 slot.trace.submitted = platform_time.monotonicNs();
@@ -12711,7 +12717,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const shard_payload = try std.json.Stringify.valueAlloc(a, shards, .{});
     try checkQueryDeadline(req);
     if (shard_payload.len > local_query_contract.temporal_max_bytes) return error.StatementTransferLimit;
-    const folded = try readers[0].value.temporalReduce(a, shard_payload);
+    const folded = try readers[0].value.temporalReduceTraced(a, shard_payload, .{ .statement_id = if (statement_id.stats) |stats| stats.statement_id else 0, .shard = ids[0] });
     try checkQueryDeadline(req);
     if (!transfer.acceptBytes(folded.len)) return error.StatementTransferLimit;
     try checkPinnedTemporalPayload(a, folded);
@@ -36744,7 +36750,7 @@ fn implementationTests() type {
                 scans: usize = 0,
                 key: []const u8,
 
-                pub fn temporalReduce(self: *@This(), a: std.mem.Allocator, body: ?[]const u8) ![]u8 {
+                pub fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
                     if (body == null) return error.UnexpectedAccelerator;
                     self.scans += 1;
                     return std.json.Stringify.valueAlloc(a, .{ .total = 1, .first_hex = self.key, .last_hex = self.key, .projection = null, .histograms = .{.{.{ .instant = 0, .count = 1 }}} }, .{});
@@ -36854,7 +36860,7 @@ fn implementationTests() type {
 
         test "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" {
             const Pin = struct {
-                pub fn temporalReduce(_: *@This(), a: std.mem.Allocator, body: ?[]const u8) ![]u8 {
+                pub fn temporalReduceTraced(_: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
                     if (body != null) return a.dupe(u8,
                         \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"0","count":1}]}]
                     );

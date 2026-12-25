@@ -1178,6 +1178,7 @@ def check_operation_logs(path, table_name, shards):
     # host speed. Do not print raw logs when a redaction check fails.
     seen = Counter()
     admitted = set()
+    scans = defaultdict(set)
     with path.open(errors="replace") as stream:
         for line in stream:
             pos = line.find('{"event":"slow_operation"')
@@ -1200,7 +1201,11 @@ def check_operation_logs(path, table_name, shards):
                 assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
                 assert record["rows_scanned"] >= 0
+                assert record["statement_id"] in admitted
+                assert record["shard"] > 0
+                scans[record["statement_id"]].add(record["shard"])
             seen[kind] += 1
+    assert any(len(owners) == shards for owners in scans.values())
     assert {"query", "statement_admission", "ranked_execution", "temporal_scan"} <= set(
         seen
     )
@@ -1255,6 +1260,11 @@ def execution_timings(result):
             "capture_backoff_ns",
             "alignment_backoff_ns",
             "alignment_repins",
+            "alignment_rounds",
+            "alignment_empty",
+            "alignment_replay_lag",
+            "alignment_floor",
+            "alignment_disjoint",
             "interval_repins",
             "fence_misses",
             "prefix_misses",
@@ -2254,6 +2264,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                         'antfly_statement_repins_total{reason="alignment"}'
                         in metrics.text
                     )
+                    for reason in ("empty", "replay_lag", "floor", "disjoint"):
+                        assert (
+                            f'antfly_statement_alignment_repins_total{{reason="{reason}"}}'
+                            in metrics.text
+                        )
                     assert re.search(
                         r'^antfly_aggregation_executions_total\{route="materialized_temporal"\} [1-9]',
                         metrics.text,

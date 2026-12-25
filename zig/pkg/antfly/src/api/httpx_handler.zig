@@ -5855,7 +5855,7 @@ pub const AntflyApiHandler = struct {
             if (raw.len <= 39) rpc_span.statement_id = std.fmt.parseInt(u128, raw, 10) catch 0;
         }
         defer rpc_span.finish(null);
-        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
+        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source, .telemetry_statement_id = rpc_span.statement_id }, .{
             .principal = principal,
             .authorization_revision = 1,
             .table_id = route.table_id,

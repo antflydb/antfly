@@ -13483,14 +13483,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.check();
             return result;
         }
-        fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
+        fn temporal(raw: *anyopaque, a: std.mem.Allocator, shards: ?[]const u8, context: Read.TraceContext) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             // Parallel reductions use slot-local scratch for both the
             // operation and its temporary catalog checks. Pin storage may
             // share an unsynchronized arena with the workspace budget.
             const opts = db_types.ScanOptions{ .execution_deadline_ns = self.deadline_ns, .cancellation = self.cancellation };
             try RoutedStatementSnapshot.checkPosition(self, a, opts, .prefix);
-            const result = try self.native.temporalReduce(a, shards);
+            const result = try self.native.temporalReduceTraced(a, shards, context);
             errdefer a.free(result);
             try RoutedStatementSnapshot.checkPosition(self, a, opts, .prefix);
             return result;

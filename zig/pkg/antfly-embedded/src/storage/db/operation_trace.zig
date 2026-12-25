@@ -45,6 +45,12 @@ pub fn maintenance(comptime op: metrics.Operation, elapsed_ns: u64) void {
     }, elapsed_ns >= 5 * std.time.ns_per_s);
 }
 
+/// Passed by value. Retained readers can outlive the request.
+pub const Context = struct {
+    statement_id: u128 = 0,
+    shard: u64 = 0,
+};
+
 pub const Admission = struct {
     elapsed_ns: u64 = 0,
     attempts: usize = 0,
@@ -58,6 +64,11 @@ pub const Admission = struct {
     capture_backoff_ns: u64 = 0,
     alignment_backoff_ns: u64 = 0,
     alignment_repins: usize = 0,
+    alignment_rounds: usize = 0,
+    alignment_empty: usize = 0,
+    alignment_replay_lag: usize = 0,
+    alignment_floor: usize = 0,
+    alignment_disjoint: usize = 0,
     interval_repins: usize = 0,
     fence_misses: usize = 0,
     prefix_misses: usize = 0,
@@ -137,7 +148,17 @@ pub const Execution = struct {
     }
 };
 
+// Cache this process setting without serializing concurrent first callers.
+var log_threshold: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
 fn threshold() u64 {
+    const known = log_threshold.load(.monotonic);
+    if (known != std.math.maxInt(u64)) return known;
+    const configured = configuredThreshold();
+    log_threshold.store(configured, .monotonic);
+    return configured;
+}
+
+fn configuredThreshold() u64 {
     if (comptime @import("builtin").link_libc) {
         if (std.c.getenv("ANTFLY_SLOW_OPERATION_MS")) |raw| {
             const ms = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return std.time.ns_per_s;
@@ -228,19 +249,19 @@ pub const Span = struct {
     pub fn finish(self: Span, execution: ?Execution) void {
         const end = time.monotonicNs();
         const elapsed = end -| self.start_ns;
-        metrics.record(self.op, elapsed, self.failure != null);
-        if (self.rows) |n| metrics.scanned(n);
-        if (execution) |stats| {
-            if (stats.aggregation_route) |route| metrics.recordRoute(route);
-            if (stats.admission) |adm| metrics.recordRetries(adm.alignment_repins, adm.interval_repins);
-        }
-        const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed;
-        const statement = if (execution) |stats| stats.statement_id else self.statement_id;
-        const slow = inclusive >= threshold();
         const cpu: ?u64 = if (self.thread == std.Thread.getCurrentId() and self.cpu != null)
             if (time.threadCpuNs()) |last| last -| self.cpu.? else null
         else
             null;
+        metrics.record(self.op, elapsed, self.failure != null);
+        if (self.rows) |n| metrics.scanned(n);
+        if (execution) |stats| {
+            if (stats.aggregation_route) |route| metrics.recordRoute(route);
+            if (stats.admission) |adm| metrics.recordRetries(adm);
+        }
+        const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed;
+        const statement = if (execution) |stats| stats.statement_id else self.statement_id;
+        const slow = inclusive >= threshold();
         metrics.recordCpu(self.op, cpu);
         _ = flight.recorder().record(.{
             .op = switch (self.op) {
@@ -334,7 +355,7 @@ test "execution separates queue and serial waves including missing tail CPU" {
 
 // Match the fixed wire format produced by the public error constructors.
 // Never serialize a path, a message, a header or an untrusted JSON field.
-fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []const u8) []const u8 {
+pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []const u8) []const u8 {
     inline for (@typeInfo(UnavailableReason).@"enum".field_names) |name| {
         if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",")) return name;
     }

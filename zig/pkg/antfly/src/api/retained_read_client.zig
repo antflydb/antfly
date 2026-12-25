@@ -113,8 +113,13 @@ pub const Client = struct {
     }
 
     pub fn admit(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !void {
+        return admitTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, 0);
+    }
+
+    pub fn admitTraced(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, statement_id: u128) !void {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         defer self.destroy();
+        self.telemetry_statement_id = statement_id;
         var response = try self.callAllocWithCancellation(self.alloc, .{ .operation = .admit, .schema_version = schema_version }, route.admission_cancellation);
         defer response.deinit(alloc);
     }
@@ -193,17 +198,18 @@ pub const Client = struct {
         }
 
         pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
-            return prepareInternal(a, executor, base_uri, table, route, schema, body, deadline, admission_deadline_ns, cancellation, false);
+            return prepareTraced(a, executor, base_uri, table, route, schema, body, deadline, admission_deadline_ns, cancellation, false, 0);
         }
 
         pub fn prepareForScope(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !@This() {
-            return prepareInternal(a, executor, base_uri, table, route, schema, body, deadline, admission_deadline_ns, cancellation, true);
+            return prepareTraced(a, executor, base_uri, table, route, schema, body, deadline, admission_deadline_ns, cancellation, true, 0);
         }
 
-        fn prepareInternal(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken, reserve_scope: bool) !@This() {
+        pub fn prepareTraced(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken, reserve_scope: bool, statement_id: u128) !@This() {
             const client = try Client.create(a, executor, base_uri, table, route, schema, deadline);
             errdefer client.destroy();
             errdefer client.cancelUnknown();
+            client.telemetry_statement_id = statement_id;
             client.ranked_admission_deadline_ns = admission_deadline_ns;
             var value = @This(){ .client = client, .cancelled = cancellation, .proof = .{ .table_id = route.table_id, .group_id = route.route.group_id, .topology_epoch = route.topology_epoch, .schema_version = schema, .read_revision = 0, .target_revision = 0, .identity_generation = 0 } };
             const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
@@ -431,22 +437,27 @@ pub const Client = struct {
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
-        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false, false, .ordinary);
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false, false, .ordinary, 0);
     }
 
     pub fn captureFor(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool) !?reads.StatementReadFence {
-        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, false, .ranked_admission);
+        return captureRankedTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, false, 0);
     }
 
     pub fn capturePublished(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
-        if (route.statement_timeline == null or route.route.execution != .replicated) return error.InvalidRetainedReadQuery;
-        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, true, true, .ranked_admission);
+        return captureRankedTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, true, true, 0);
     }
 
-    fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, published: bool, phase: CallPhase) !?reads.StatementReadFence {
+    pub fn captureRankedTraced(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, published: bool, statement_id: u128) !?reads.StatementReadFence {
+        if (published and (!ranked_only or route.statement_timeline == null or route.route.execution != .replicated)) return error.InvalidRetainedReadQuery;
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, published, .ranked_admission, statement_id);
+    }
+
+    fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, published: bool, phase: CallPhase, statement_id: u128) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
         errdefer self.cancelUnknown();
+        self.telemetry_statement_id = statement_id;
         self.fence_cancellation = route.admission_cancellation;
         // A lost reply can also lose cancellation. Limit the owner's
         // orphaned apply fence to the remaining admission budget.

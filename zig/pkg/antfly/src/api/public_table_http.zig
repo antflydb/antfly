@@ -918,6 +918,16 @@ pub const QueryTemporarilyUnavailableReason = enum {
     reranker_temporarily_unavailable,
 };
 
+test "execution separates queue pressure from all public retry reasons" {
+    const alloc = std.testing.allocator;
+    inline for (@typeInfo(QueryTemporarilyUnavailableReason).@"enum".field_names) |name| {
+        var response = try queryTemporarilyUnavailableOwnedResponse(alloc, @field(QueryTemporarilyUnavailableReason, name));
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(503, response.status);
+        try std.testing.expectEqualStrings(name, query_contract.operation_trace.availabilityCause(QueryTemporarilyUnavailableReason, response.status, response.body));
+    }
+}
+
 pub fn queryTemporarilyUnavailableOwnedResponse(
     alloc: std.mem.Allocator,
     reason: QueryTemporarilyUnavailableReason,
