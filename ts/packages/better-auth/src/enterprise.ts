@@ -35,7 +35,7 @@ import {
 } from "./enterprise-evictions.js";
 import { finishPublications, retryPublications, stagePublications } from "./enterprise-mirrors.js";
 import { revokeGrants } from "./enterprise-oauth.js";
-import { childPages } from "./enterprise-pages.js";
+import { childPages, livePages } from "./enterprise-pages.js";
 import {
   type CollectLogout,
   cacheCandidates,
@@ -44,6 +44,7 @@ import {
   otherSessionLogout,
   selectedLogout,
   stageMirror,
+  stageProfile,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -613,6 +614,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       covered: Set<string>;
       hooks?: Array<() => Promise<void>>;
       mirrors?: Map<string, string>;
+      profiles?: Set<string>;
       evictions?: Map<string, Set<string>>;
       missing?: Set<string>;
     };
@@ -681,6 +683,24 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         // before deciding which session logouts need a separate intent.
         const revoke = [...attempt.users].filter((user) => !attempt.covered.has(user));
         await stageInactive(tx, revoke.sort(), ["revoke"]);
+        // Collect only live session keys in this transaction. Repeated profile
+        // changes collapse to one pass. Session writes and profile refreshes
+        // share the encrypted outbox and the same post-publication checks.
+        if (attempt.profiles?.size) {
+          const now = new Date();
+          attempt.mirrors ??= new Map();
+          for (const owner of attempt.profiles) {
+            for await (const page of livePages<{ id: string; token: string; expiresAt: Date }>(
+              tx,
+              owner,
+              now,
+              256,
+              ["id", "token", "expiresAt"]
+            )) {
+              for (const row of page) attempt.mirrors.set(row.token, owner);
+            }
+          }
+        }
         const publications = attempt.mirrors?.size
           ? await stagePublications(
               ctx,
@@ -890,7 +910,17 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             attempt.mirrors ??= new Map();
             attempt.mirrors.set(token, owner);
           };
-          return fn(Object.assign(scoped, { [collectLogout]: collect, [stageMirror]: stage }));
+          const profile = (owner: string) => {
+            attempt.profiles ??= new Set();
+            attempt.profiles.add(owner);
+          };
+          return fn(
+            Object.assign(scoped, {
+              [collectLogout]: collect,
+              [stageMirror]: stage,
+              [stageProfile]: profile,
+            })
+          );
         }),
     };
     return wrapped;

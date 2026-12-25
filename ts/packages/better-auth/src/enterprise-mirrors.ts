@@ -69,9 +69,35 @@ async function live(ctx: AuthContext, tokens: string[], verify = false) {
   });
 }
 
+const pageSize = 100;
+type IndexPass = {
+  retry: boolean;
+  acrossPages: Set<string>;
+  results: Map<string, boolean>;
+};
+
+// stageCacheJobs groups a transaction's keys by owner before slicing jobs.
+// Inspect just page boundaries. Any owner crossing one needs a single full
+// reconciliation. Keep the incremental path for owners on only one page.
+function indexPass(jobs: Job[], retry: boolean): IndexPass {
+  const acrossPages = new Set<string>();
+  let last: string | null | undefined;
+  if (!retry) {
+    for (const { entries } of jobs) {
+      if (!entries) continue;
+      for (let i = 0; i < entries.length; i += pageSize) {
+        const owner = entries[i]?.[0];
+        if (owner && owner === last) acrossPages.add(owner);
+        last = entries[Math.min(i + pageSize, entries.length) - 1]?.[0];
+      }
+    }
+  }
+  return { retry, acrossPages, results: new Map() };
+}
+
 // One read/modify/write per owner in a page. A missing row on replay may
 // mean logout or expiry while the publisher was unavailable.
-async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], replay: boolean) {
+async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], pass: IndexPass) {
   const tokens = entries.map(([, token]) => token);
   const rows = await live(ctx, tokens);
   const byToken = new Map(rows.map((row) => [row.token, row]));
@@ -117,7 +143,20 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], replay:
       add: group.map((row) => ({ token: row.token, expiresAt: row.expiresAt.getTime() })),
     });
   }
-  for (const owner of await editIndexes(ctx, cache, edits, replay)) {
+  // A full rebuild covers later pages and jobs too. Preserve all pending
+  // entries of an owner whose index could not be repaired in this pass.
+  const needed = new Map<string, IndexEdit>();
+  for (const [owner, edit] of edits) {
+    if (pass.results.has(owner)) continue;
+    if (pass.acrossPages.has(owner)) edit.full = true;
+    needed.set(owner, edit);
+  }
+  const rejected = await editIndexes(ctx, cache, needed, pass.retry);
+  for (const [owner, edit] of needed) {
+    if (pass.retry || edit.full) pass.results.set(owner, !rejected.has(owner));
+  }
+  for (const owner of edits.keys()) {
+    if (!rejected.has(owner) && pass.results.get(owner) !== false) continue;
     for (const row of grouped.get(owner) ?? []) failed.add(row.token);
     for (const key of stale.get(owner) ?? []) failed.add(key);
   }
@@ -169,18 +208,19 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], replay:
 async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;
+  const pass = indexPass(jobs, retry);
   const done: string[] = [];
   let pending = false;
   for (const job of jobs) {
     try {
       const entries = await readEntries(ctx, job);
       const failed = new Set<string>();
-      for (let i = 0; i < entries.length; i += 100) {
-        let batch = entries.slice(i, i + 100);
+      for (let i = 0; i < entries.length; i += pageSize) {
+        let batch = entries.slice(i, i + pageSize);
         // Bound immediate reconciliation under continuous writes. Persist the
         // unresolved keys for the next maintenance pass.
         for (let n = 0; batch.length && n < 3; n++) {
-          const result = await publish(ctx, cache, batch, retry);
+          const result = await publish(ctx, cache, batch, pass);
           for (const token of result.failed) failed.add(token);
           batch = batch.filter(([, token]) => result.changed.has(token) && !failed.has(token));
         }

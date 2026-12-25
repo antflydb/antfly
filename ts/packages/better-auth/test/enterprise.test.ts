@@ -734,9 +734,13 @@ async function sessionFixture(
               return value;
             },
             set: async (key: string, value: string) => {
+              if (state.indexUnavailable && key.startsWith("active-sessions-"))
+                throw new Error("secondary storage down");
               cache.set(key, value);
             },
             delete: async (key: string) => {
+              if (state.indexUnavailable && key.startsWith("active-sessions-"))
+                throw new Error("secondary storage down");
               await state.onDelete?.(key);
               cache.delete(key);
             },
@@ -1017,7 +1021,10 @@ it.each([
   const tokens = [orphan.token];
   for (let i = 0; i < 257; i++) tokens.push((await api.createSession(first)).token);
   // Keep only the orphan in the index. The rest must come from both DB pages.
-  cache.set(index, JSON.stringify(JSON.parse(cache.get(index) ?? "[]").slice(0, 1)));
+  const partial = JSON.parse(cache.get(index) ?? "[]").slice(0, 1);
+  // Malformed neighbors cannot hide a valid orphan on logout.
+  if (operation === "deactivate") partial.unshift(null);
+  cache.set(index, JSON.stringify(partial));
   const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
   const clear = async () => {
     if (operation !== "scim") return bridge[operation](first);
@@ -1271,7 +1278,7 @@ it("shares the cache concurrency budget across owners on logout and retry", asyn
   offline = false;
   await bridge.maintain();
   expect(peak).toBe(64);
-  expect(state.cacheGets).toBe(72);
+  expect(state.cacheGets).toBe(0); // Rebuild from authoritative live rows.
   expect(cache.size).toBe(0);
 }, 30000);
 
@@ -1531,8 +1538,8 @@ it("compacts the cache index once across retries and isolates a failed owner's j
   };
   state.cacheGets = 0;
   await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
-  // The owner whose only token failed deletion needs no index read.
-  expect(state.cacheGets).toBe(1);
+  // Neither a deferred deletion nor a complete rebuild needs an index read.
+  expect(state.cacheGets).toBe(0);
   expect(jobs()).toBe(1);
   expect(tokens.some((token) => cache.has(token))).toBe(false);
   expect(cache.has(session.token)).toBe(true);
@@ -2923,7 +2930,7 @@ it("verifies committed batches of owners and sessions in bulk", async () => {
   });
   expect({ owners, rows, indexes, keys: cache.size }).toEqual({
     owners: 2,
-    rows: 2,
+    rows: 3, // Two publication checks and one cold-index seek.
     indexes: 1,
     keys: 101,
   });
@@ -3164,4 +3171,164 @@ it("reconciles a delayed session publication with a committed user profile", asy
     cached: JSON.parse(cache.get(row.token) ?? "{}")?.user?.name,
     pending: database.prepare("SELECT count(*) n FROM antflySessionCleanup").get()?.n,
   }).toEqual({ updated: "updated", db: "updated", cached: "updated", pending: 0 });
+});
+
+it.each([
+  "updateUser",
+  "updateUserByEmail",
+] as const)("reconciles delayed %s profile refreshes across workers", async (method) => {
+  const { api, first, database, cache, state, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const other = (await betterAuth({ ...options, plugins: [makeBridge().plugin] }).$context)
+    .internalAdapter;
+  const row = await api.createSession(first);
+  let signal!: () => void, resume!: () => void;
+  const entered = new Promise<void>((r) => {
+    signal = r;
+  });
+  const release = new Promise<void>((r) => {
+    resume = r;
+  });
+  state.onRead = async (key) => {
+    if (key !== `active-sessions-${first}`) return;
+    state.onRead = undefined;
+    signal();
+    await release;
+  };
+  const email = database.prepare("SELECT email FROM user WHERE id=?").get(first)?.email as string;
+  const slow = other[method](method === "updateUser" ? first : email, { name: "early" });
+  await entered;
+  try {
+    await api.updateUser(first, { name: "latest" });
+  } finally {
+    resume();
+    await slow;
+  }
+  expect({
+    cached: JSON.parse(cache.get(row.token) ?? "{}")?.user?.name,
+    db: database.prepare("select name from user").get()?.name,
+    pending: database.prepare("select count(*) n from antflySessionCleanup").get()?.n,
+  }).toEqual({ db: "latest", cached: "latest", pending: 0 });
+});
+
+it.each([
+  undefined,
+  "{}",
+  "[null]",
+  '[{"token":"broken","expiresAt":"bad"}]',
+  '[{"token":"a","expiresAt":1},{"token":"a","expiresAt":1}]',
+  "invalid",
+  "[]",
+])("restores both live sessions when the owner index contains %s", async (bad) => {
+  const { api, first, cache, database } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const one = await api.createSession(first);
+  const idx = `active-sessions-${first}`;
+  if (bad === undefined) cache.delete(idx);
+  else cache.set(idx, bad);
+  await api.createSession(first);
+  expect({
+    olderStillCached: cache.has(one.token),
+    db: database.prepare("select count(*) n from session").get()?.n,
+    index: JSON.parse(cache.get(idx) ?? "[]").length,
+    api: (await api.listSessions(first)).length,
+  }).toEqual({ olderStillCached: true, db: 2, index: 2, api: 2 });
+});
+it("rebuilds a live owner index once across all pending publication jobs", async () => {
+  const { api, ctx, first, cache, database, bridge, state } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  state.indexUnavailable = true;
+  await runWithTransaction(ctx.adapter, async () => {
+    for (let i = 0; i < 512; i++) await api.createSession(first);
+  });
+  expect(state.cacheGets).toBe(1);
+  state.indexUnavailable = false;
+  const set = cache.set.bind(cache);
+  let writes = 0,
+    refs = 0;
+  cache.set(`active-sessions-${first}`, "bad-index");
+  state.cacheGets = 0;
+  cache.set = (key, val) => {
+    if (key === `active-sessions-${first}`) {
+      writes++;
+      refs += JSON.parse(val).length;
+    }
+    return set(key, val);
+  };
+  await bridge.maintain();
+  expect(state.cacheGets).toBe(0);
+  expect({
+    writes,
+    refs,
+    pending: database.prepare("select count(*) n from antflySessionCleanup").get()?.n,
+  }).toEqual({ writes: 1, refs: 512, pending: 0 });
+  await api.updateUser(first, { name: "new profile" });
+  expect({ reads: state.cacheGets, writes }).toEqual({ reads: 1, writes: 1 });
+  const keys = JSON.parse(cache.get(`active-sessions-${first}`) ?? "[]");
+  for (const { token } of keys)
+    expect(JSON.parse(cache.get(token) ?? "{}").user.name).toBe("new profile");
+}, 15000);
+
+it("rolls back profile work, preserves application hooks and retries only committed data", async () => {
+  const { api, first, database, cache, bridge, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const row = await api.createSession(first);
+  const observed: [string, number][] = [];
+  const writer = await betterAuth({
+    ...options,
+    plugins: [makeBridge().plugin],
+    databaseHooks: {
+      ...options.databaseHooks,
+      user: {
+        update: {
+          after: async (user) => {
+            observed.push([user.name, (await writer.internalAdapter.listSessions(first)).length]);
+          },
+        },
+      },
+    },
+  }).$context;
+  const cached = () => JSON.parse(cache.get(row.token) ?? "{}").user.name;
+  const pending = () => database.prepare("SELECT count(*) n FROM antflySessionCleanup").get()?.n;
+  await expect(
+    runWithTransaction(writer.adapter, async () => {
+      await writer.internalAdapter.updateUser(first, { name: "rollback" });
+      throw new Error("rollback");
+    })
+  ).rejects.toThrow("rollback");
+  expect({ cached: cached(), pending: pending(), observed }).toEqual({
+    cached: "first",
+    pending: 0,
+    observed: [],
+  });
+  const set = cache.set.bind(cache);
+  cache.set = (key, value) => {
+    if (key === row.token) throw new Error("offline");
+    return set(key, value);
+  };
+  await runWithTransaction(writer.adapter, async () => {
+    await writer.internalAdapter.updateUser(first, { name: "committed" });
+    await writer.internalAdapter.updateUser(first, { name: "latest" });
+  });
+  expect(observed).toEqual([
+    ["committed", 1],
+    ["latest", 1],
+  ]);
+  expect({ cached: cached(), pending: pending() }).toEqual({ cached: "first", pending: 1 });
+  cache.set = set;
+  await bridge.maintain();
+  expect({ cached: cached(), pending: pending() }).toEqual({ cached: "latest", pending: 0 });
+  expect(observed).toHaveLength(2);
 });

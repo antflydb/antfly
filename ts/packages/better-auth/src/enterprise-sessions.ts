@@ -163,6 +163,7 @@ function selectedWhere(where: Predicate, liveOwners?: readonly string[]) {
 // plugin hooks inherit this symbol without sharing state across retries.
 export const collectLogout = Symbol("antfly.collectLogout");
 export const stageMirror = Symbol("antfly.stageMirror");
+export const stageProfile = Symbol("antfly.stageProfile");
 export type CollectLogout = (removed: Map<string, Set<string>>, missing?: Set<string>) => void;
 
 export async function cacheCandidates(ctx: AuthContext, userId: string) {
@@ -505,6 +506,45 @@ function guardedWrites(
   };
 }
 
+// Better Auth 1.7 appends refreshUserSessions after user.update.after.
+// Its unfenced read/modify/write can publish a stale user or session. Capture
+// that callback separately and suppress only its own index lookup. All user
+// hooks retain their order and access to the real secondary storage.
+function guardedProfiles(
+  ctx: AuthContext,
+  original: Internal
+): Pick<Internal, "updateUser" | "updateUserByEmail"> {
+  const cache = ctx.secondaryStorage;
+  if (!cache)
+    return { updateUser: original.updateUser, updateUserByEmail: original.updateUserByEmail };
+  async function write<T extends { id: string } | null>(work: () => Promise<T>) {
+    return runWithTransaction(ctx.adapter, async () => {
+      const storage = await getCurrentDBAdapterAsyncLocalStorage();
+      const scope = storage.getStore();
+      if (!scope?.isTransactionActive) throw new Error("Profile writes require a transaction");
+      const tx: DBTransactionAdapter & { [stageProfile]?: (userId: string) => void } =
+        scope.adapter;
+      const stage = tx[stageProfile];
+      if (!stage) throw new Error("Profile writes require the enterprise transaction adapter");
+      const pendingHooks: Array<() => Promise<void>> = [];
+      const user = await storage.run({ ...scope, pendingHooks }, work);
+      const refresh = pendingHooks.pop();
+      if (!refresh) throw new Error("Unsupported Better Auth profile refresh protocol");
+      for (const hook of pendingHooks) scope.pendingHooks.push(hook);
+      if (user) {
+        stage(user.id);
+        const index = `active-sessions-${user.id}`;
+        scope.pendingHooks.push(() => accountRead.run({ cache, index }, refresh));
+      }
+      return user;
+    });
+  }
+  return {
+    updateUser: (...args) => write(() => original.updateUser(...args)),
+    updateUserByEmail: (...args) => write(() => original.updateUserByEmail(...args)),
+  };
+}
+
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
 // initializers have supplied their hooks. Decorate that final instance once,
 // including direct admin calls that never run endpoint middleware.
@@ -520,6 +560,7 @@ export function installSessionLogout(ctx: AuthContext) {
       const internal: Internal = {
         ...original,
         ...guardedWrites(ctx, original),
+        ...guardedProfiles(ctx, original),
         deleteUser: (userId) => logout(ctx, original, { userId, deletingUser: true }),
         deleteUserSessions: (userId) => logout(ctx, original, { userId }),
         deleteSessions: (tokens, userId?: string) =>

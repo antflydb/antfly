@@ -23,12 +23,49 @@ type Cache = NonNullable<AuthContext["secondaryStorage"]>;
 type Reference = { token: string; expiresAt: number };
 const cacheConcurrency = 64;
 
-export async function references(cache: Cache, userId: string): Promise<Reference[]> {
+// Propagate transport failures so unfinished work stays durable. A retry
+// can replace the index even if cache reads are down.
+async function indexEntries(cache: Cache, userId: string): Promise<unknown[]> {
   const raw = await cache.get(`active-sessions-${userId}`);
   if (!raw) return [];
-  const refs = typeof raw === "string" ? JSON.parse(raw) : raw;
-  if (!Array.isArray(refs)) throw new Error("Invalid Better Auth session index");
-  return refs;
+  try {
+    const refs = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return Array.isArray(refs) ? refs : [];
+  } catch {
+    return [];
+  }
+}
+
+function isReference(ref: unknown): ref is Reference {
+  return (
+    !!ref &&
+    typeof ref === "object" &&
+    "token" in ref &&
+    typeof ref.token === "string" &&
+    !!ref.token &&
+    "expiresAt" in ref &&
+    Number.isFinite(ref.expiresAt)
+  );
+}
+
+// Logout must still see valid cache-only entries in a damaged index.
+// Callers deduplicate these candidates with the live database sessions.
+export async function references(cache: Cache, userId: string): Promise<Reference[]> {
+  return (await indexEntries(cache, userId)).filter(isReference);
+}
+
+// Only merge edits into a well-formed index. A cache miss, empty index
+// or corrupt entry requires rebuilding from the authoritative live rows.
+async function readIndex(cache: Cache, userId: string): Promise<Reference[] | null> {
+  const refs = await indexEntries(cache, userId);
+  if (!refs.length) return null;
+  const seen = new Set<string>();
+  const valid = refs.every((ref): ref is Reference => {
+    if (!isReference(ref) || seen.has(ref.token)) return false;
+    seen.add(ref.token);
+    return true;
+  });
+  return valid ? refs : null;
 }
 
 type Evictions = Map<string, Set<string>>;
@@ -106,7 +143,7 @@ export async function pooled<T>(
 }
 
 type IndexRow = { userId: string; version: string };
-export type IndexEdit = { remove?: Set<string>; add?: Reference[] };
+export type IndexEdit = { remove?: Set<string>; add?: Reference[]; full?: boolean };
 const indexModel = "antflySessionIndex";
 
 async function versions(ctx: AuthContext, owners: string[]) {
@@ -141,10 +178,10 @@ export async function editIndexes(
         try {
           const edit = edits.get(owner);
           if (!edit) throw new Error("Missing session index change");
-          const refs = await references(cache, owner);
+          const refs = rebuild ? null : await readIndex(cache, owner);
           const now = Date.now();
           const merged = new Map<string, Reference>();
-          if (rebuild) {
+          if (!refs || edit.full) {
             // Replays may resume between the cache write and the CAS.
             // Seek directly into the live range, even in preserve mode.
             for await (const page of livePages<{ id: string; token: string; expiresAt: Date }>(
@@ -161,12 +198,13 @@ export async function editIndexes(
             for (const ref of refs)
               if (ref.expiresAt > now && !edit.remove?.has(ref.token)) merged.set(ref.token, ref);
             for (const ref of edit.add ?? []) if (ref.expiresAt > now) merged.set(ref.token, ref);
-            if (
-              merged.size === refs.length &&
-              refs.every((r) => merged.get(r.token)?.expiresAt === r.expiresAt)
-            )
-              return;
           }
+          if (
+            refs &&
+            merged.size === refs.length &&
+            refs.every((r) => merged.get(r.token)?.expiresAt === r.expiresAt)
+          )
+            return;
           const sorted = [...merged.values()].sort((a, b) => a.expiresAt - b.expiresAt);
           const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? 0) - Date.now()) / 1000);
           if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
