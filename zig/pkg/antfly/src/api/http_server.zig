@@ -20936,6 +20936,20 @@ pub const ApiHttpServer = struct {
             else => return err,
         };
         var lineage = try ArtifactLineage.init(a, tables, producers.source_tables);
+        // A missing grant on a declared producer is already decisive.
+        // Check before issuing any shard reads for historical audiences so
+        // availability of those shards cannot mask a denial.
+        var caller = identity;
+        caller.catalog_aliases = &.{};
+        var read = ArtifactRead{
+            .server = self,
+            .alloc = a,
+            .request = request,
+            .caller = caller,
+            .physical = producers.source_tables,
+            .logical = try self.logicalTableNamesInArena(a, request, producers.source_tables),
+        };
+        try read.checkGrants(resolver.read_release);
         var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
         var audience_request = try request.platformDeadline();
         audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
@@ -20944,17 +20958,17 @@ pub const ApiHttpServer = struct {
         for (producers.upstream) |upstream| {
             try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &allowed);
         }
-        var caller = identity;
-        caller.catalog_aliases = &.{};
-        const read = ArtifactRead{
-            .server = self,
-            .alloc = a,
-            .request = request,
-            .caller = caller,
-            .physical = lineage.sources.keys(),
-            .logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys()),
-        };
-        try read.checkGrants(resolver.read_release);
+        // Lineage only grows. A retained publication can introduce more
+        // producers, in which case resolve the full set at one catalog
+        // revision. Never retain a slice into a map across its growth.
+        if (lineage.sources.count() != read.physical.len) {
+            read.physical = lineage.sources.keys();
+            read.logical = try self.logicalTableNamesInArena(a, request, read.physical);
+            try read.checkGrants(resolver.read_release);
+        } else if (resolver.read_release == null) {
+            // Standalone calls have no enclosing credential revision fence.
+            try read.checkGrants(null);
+        }
         if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
@@ -60919,17 +60933,21 @@ test "status source rejects every partial routing capability" {
 
 test "artifact graph expansion rechecks historical target producers and rejects filtered sources" {
     const Fixture = struct {
+        tables: [2]metadata_table_manager.TableRecord = .{
+            .{ .table_id = 7, .name = "entities", .indexes_json = "{}" },
+            .{ .table_id = 9, .name = "private" },
+        },
+        audience_reads: usize = 0,
+
         const routing = table_catalog.TestAdminRoutingAdapter(snapshot, release);
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
-        fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = @constCast(&[_]metadata_table_manager.TableRecord{
-                    .{ .table_id = 7, .name = "entities", .indexes_json = "{}" },
-                    .{ .table_id = 9, .name = "private" },
-                }),
+                .tables = &self.tables,
                 .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{
                     .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
                 }),
@@ -60940,7 +60958,9 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             };
         }
         fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-        fn lookupGroup(_: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+        fn lookupGroup(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.audience_reads += 1;
             try std.testing.expectEqualStrings("entities", table);
             try std.testing.expectEqual(@as(u64, 32), group);
             try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
@@ -60975,8 +60995,29 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .scan = undefined, .query = undefined } },
     };
     const authorize = ApiHttpServer.CatalogGraphReadContext.authorizeProjection;
+    // A current declaration must reject the request even when the
+    // historical membership service would fail for that artifact.
+    const a_ctx = arena.allocator();
+    var declaration = try @import("antfly_local_sources").storage_db_enrichment_context_sources.parsePublicJson(a_ctx,
+        \\{"peer":{"document":{"table":"private","key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:9";
+    const stored = try declaration.canonicalJsonAlloc(a_ctx);
+    fixture.tables[0].indexes_json = try std.fmt.allocPrint(a_ctx,
+        \\{{"enrichments":[{{"name":"declared","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", &.{"_artifacts.declared"}));
+    try std.testing.expectEqual(@as(usize, 0), fixture.audience_reads);
+
+    // Projected documents include current declarations. Remove the
+    // producer and open a fresh resolver to exercise retained evidence alone.
+    fixture.tables[0].indexes_json = "{}";
+    resolver = .{ .arena = arena.allocator(), .buffered_reads = &buffered };
+
     const fields = &[_][]const u8{"_artifacts.summary"};
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));
+    try std.testing.expect(fixture.audience_reads > 0);
     binding.identity.?.permissions = &permissions;
     const audience = try authorize(&binding, "entities", fields);
     try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, audience);

@@ -115,6 +115,16 @@ class _QuePaxaArtifactApi(_EncryptedArtifactApi):
                 )
         return table
 
+    def audit_groups(self):
+        # Only retry metadata collection. All three voters must agree in
+        # the same probe before we stop data nodes and inspect their stores.
+        self._server.assert_processes_alive()
+        snapshots = self._server.metadata_snapshots(request_timeout_s=3)
+        if len(snapshots) != 3 or any(snap is None for snap in snapshots):
+            return None
+        groups = [{row["group_id"] for row in snap["ranges"]} for snap in snapshots]
+        return groups[0] if groups[0] == groups[1] == groups[2] else None
+
     def restart(self):
         from test_tenant_failover import _stop
 
@@ -392,13 +402,12 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
         try:
             api = _QuePaxaArtifactApi(cluster)
             yield api
-            snapshots = cluster.metadata_snapshots()
-            groups = [{row["group_id"] for row in snap["ranges"]} for snap in snapshots]
-            assert groups[0] and all(group == groups[0] for group in groups)
+            groups = _wait_until(api.audit_groups, timeout=30)
+            assert groups, "metadata voters did not agree on groups for storage audit"
             for index in range(len(cluster.data_procs)):
                 _stop(cluster, False, index)
             _assert_quepaxa_table_protection(
-                cluster, groups[0], _source_markers(api.markers)
+                cluster, groups, _source_markers(api.markers)
             )
             request.node.user_properties.append(
                 ("quepaxa_derived_storage", "authenticated-and-scanned")
