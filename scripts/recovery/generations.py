@@ -17,6 +17,7 @@
 
 import hashlib
 import os
+import re
 import stat
 from dataclasses import dataclass
 
@@ -143,9 +144,36 @@ def scratch_identity(directory, *, private=False):
     return path, ScratchIdentity(info.st_dev, info.st_ino, private)
 
 
+@dataclass(frozen=True)
+class ReservedDirectories:
+    """Pin a set of child directories while unrelated cursor files change."""
+
+    pattern: str
+    names: frozenset[str]
+
+    def matches(self, path):
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                return False
+            allowed = re.compile(self.pattern)
+            remaining = set(self.names)
+            with os.scandir(path) as children:
+                for child in children:
+                    if not allowed.fullmatch(child.name):
+                        continue
+                    if child.name not in remaining or not child.is_dir(
+                        follow_symlinks=False
+                    ):
+                        return False
+                    remaining.remove(child.name)
+            return not remaining
+        except OSError:
+            return False
+
+
 def current_generations(sources):
     for path, observed in sources:
-        if isinstance(observed, (RootGeneration, ScratchIdentity)):
+        if isinstance(observed, (RootGeneration, ScratchIdentity, ReservedDirectories)):
             if not observed.matches(path):
                 return False
         elif observed is None:

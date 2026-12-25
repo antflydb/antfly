@@ -15091,6 +15091,13 @@ are allowed. Pending cleanup requires a fresh check after it finishes.
 This check skips index pages and journal segments. The stopped inventory
 audit remains responsible for those contents.
 
+For QuePaxa, the check also compares the physical voter epochs and WAL
+generation directories with the audited selection. An extra generation
+can already contain a separately wrapped snapshot before its selector
+is published. A new epoch or an unlisted generation requires a fresh
+inventory. Updates to the result cursor and active WAL segments do not
+change this comparison.
+
 With CLI `2d6db291c15d`, the fresh membership checks passed on encrypted
 APFS in four graph restarts, both chunked disk replacements and the
 QuePaxa document and relational archive rotation drills. The two archive

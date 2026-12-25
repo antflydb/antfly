@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .authority import pin_file, read_bytes
 from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
-from .generations import current_generations, path_absent
+from .generations import ReservedDirectories, current_generations, path_absent
 from .key_dependency import validate_wal_owner
 from .quepaxa_journals import (
     SELECTOR_NAME,
@@ -50,7 +50,7 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
             raise ValueError("unlisted Raft restart snapshot")
 
 
-def _check_quepaxa_group(directory, observed):
+def _check_quepaxa_group(directory, roots, observed):
     """Successor control spools learner images beside the genesis replica."""
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode):
@@ -58,8 +58,12 @@ def _check_quepaxa_group(directory, observed):
     # Include the listing generation even when the group has no spool yet.
     # Ordinary voter writes below the WAL do not change this directory.
     observed.add((directory, file_generation(info)))
-    if any(transfer_member(item.name) for item in directory.iterdir()):
-        raise ValueError("unlisted QuePaxa restart transfer")
+    for item in directory.iterdir():
+        if transfer_member(item.name):
+            raise ValueError("unlisted QuePaxa restart transfer")
+        # An incoming epoch can contain a snapshot before it has a WAL.
+        if replica_wal_path(item / "wal") and item not in roots:
+            raise ValueError("unlisted QuePaxa restart epoch")
 
 
 def _check_table_group(group, files, observed):
@@ -178,6 +182,7 @@ class RestartFiles:
         raft_directories = set()
         quepaxa_directories = set()
         quepaxa_groups = set()
+        quepaxa_roots = {}
         observed = set()
         covered = set()
 
@@ -239,11 +244,14 @@ class RestartFiles:
                 ):
                     # A newly installed selector can redirect an unchanged WAL.
                     root = path.parents[1]
+                    selected = root
                     quepaxa_directories.add(root)
                 else:
                     continue
                 if replica_wal_path(path.parent):
                     quepaxa_groups.add(root.parent)
+                if quepaxa_roots.setdefault(root, selected) != selected:
+                    raise ValueError("conflicting QuePaxa restart generations")
 
         expected_voters = {
             (cluster, voter) for cluster, voters in roster.items() for voter in voters
@@ -258,7 +266,18 @@ class RestartFiles:
             _check_raft_directory(directory, files, observed)
 
         for directory in quepaxa_groups:
-            _check_quepaxa_group(directory, observed)
+            _check_quepaxa_group(directory, quepaxa_roots, observed)
+
+        # A staged compaction can acquire its own snapshot and key before
+        # publishing the selector. Never use the directory order to pick a WAL.
+        for root, selected in quepaxa_roots.items():
+            expected = "wal" if selected == root else selected.name
+            listing = ReservedDirectories(
+                r"wal|quepaxa-wal-[0-9a-f]{32}", frozenset([expected])
+            )
+            if not listing.matches(root):
+                raise ValueError("unlisted or missing QuePaxa restart generation")
+            observed.add((root, listing))
 
         # Check reserved names without observing changing journal segments.
         # Partial images can carry their own recoverable transfer keys.

@@ -106,6 +106,10 @@ def load(item):
         "node-1-learner.partial",
         "node-1-learner-" + "ab" * 32 + ".snapshot",
         "node-2-learner-" + "cd" * 32 + ".snapshot",
+        "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
+        "node-2/wal/directory.key",
+        "current/quepaxa-wal-" + "aa" * 16 + "/" + SNAPSHOT_NAME,
+        "current/quepaxa-wal-" + "bb" * 16 + "/wal/directory.key",
     ],
 )
 @pytest.mark.parametrize("compacted_wal", [False, True])
@@ -113,6 +117,8 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     item, _, selector, _ = compacted
     base = tmp_path.resolve()
     if not compacted_wal:
+        # Give the genesis voter its own group, without the epoch-7 donor.
+        base = base / "genesis"
         item.pop("quepaxa_generation")
         item.pop("quepaxa_package_sha256")
         item["path"] = "group-42/node-1/wal/directory.key"
@@ -143,9 +149,20 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     pins = files.check("cluster", ["1"], index)
     (base / item["path"]).with_name("active.log").write_bytes(b"new records")
     assert current_generations(pins)
-    (selector.parent.parent / name).write_bytes(b"transfer")
+    group = base / "group-42"
+    voter = selector.parent if compacted_wal else group / "node-1"
+    (voter / "quepaxa-results.v2").write_bytes(b"advancing cursor")
+    (voter / "quepaxa-wal-operator-file").touch()
+    assert current_generations(pins)
+    extra = (
+        voter / name.removeprefix("current/")
+        if name.startswith("current/")
+        else group / name
+    )
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_bytes(b"transfer")
     assert not current_generations(pins)
-    with pytest.raises(ValueError, match="unlisted QuePaxa restart transfer"):
+    with pytest.raises(ValueError, match="unlisted.*QuePaxa restart"):
         files.check("cluster", ["1"], index)
 
 
