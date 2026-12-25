@@ -64,6 +64,19 @@ class Directory(NamedTuple):
 RAFT_CATALOG_GROUP = (1 << 63) | 1
 
 
+def raft_catalog_identity(owner):
+    if not owner.startswith("antfly/metadata-raft/"):
+        return None
+    node = owner.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[1-9][0-9]{0,19}", node):
+        for role, target in zip(
+            ("wal", "apply"), raft_catalog_targets(int(node)), strict=True
+        ):
+            if target.owner == owner:
+                return role, int(node)
+    raise ValueError("invalid Raft catalog owner")
+
+
 def raft_catalog_location(store, owner):
     """Resolve native Raft catalog pairs independently of the operator's labels."""
     wal = replica_wal_path(store)
@@ -75,15 +88,15 @@ def raft_catalog_location(store, owner):
     )
     if not journal and not projection:
         return None
-    node = owner.rsplit("/", 1)[-1]
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", node):
-        raise ValueError("invalid Raft catalog owner")
-    log, apply = raft_catalog_targets(int(node))
-    target = log if journal else apply
+    identity = raft_catalog_identity(owner)
+    if identity is None:
+        raise ValueError("expected Raft catalog owner")
+    role, node = identity
     root = store.parents[3] if journal else store.parent
+    target = raft_catalog_targets(node)[0 if journal else 1]
     if owner != target.owner or store != root / target.path:
         raise ValueError("Raft catalog owner differs from physical role")
-    return root, "wal" if journal else "apply", int(node)
+    return root, role, node
 
 
 def raft_catalog_targets(node):

@@ -23,7 +23,14 @@ from pathlib import Path
 
 from .evidence import canonical_json_sha256, enrollment_envelopes, string_set
 from .key_dependency import validate_wal_owner
-from .replica_directories import replica_table_path, replica_wal_path, table_owners
+from .replica_directories import (
+    RAFT_CATALOG_GROUP,
+    raft_catalog_identity,
+    raft_catalog_location,
+    replica_table_path,
+    replica_wal_path,
+    table_owners,
+)
 from .quepaxa import (
     AGENT_APP,
     catalog_directory,
@@ -831,6 +838,19 @@ class LiveReplicaOwners:
             ) or enrollment_envelopes(directory / "manifest.bin"):
                 raise ValueError("historical directory in live voter roster")
             verified = self.record(member, owner)
+            raft_location = raft_catalog_location(directory.absolute(), owner)
+            if raft_location is not None:
+                root, role, _ = raft_location
+                if metadata_roots.setdefault(RAFT_CATALOG_GROUP, root) != root:
+                    raise ValueError("mixed Raft catalog roots")
+                metadata_roles.setdefault(RAFT_CATALOG_GROUP, set()).add(role)
+                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
+                if directories.get(directory.absolute()) != expected:
+                    raise ValueError("ambiguous Raft catalog directory")
+                bound[ref] = verified
+                continue
+            if owner.startswith("antfly/metadata-raft/"):
+                raise ValueError("unrecognized live Raft catalog directory")
             _require_data_owner(directory, owner)
             location = catalog_directory(directory, owner, directories)
             if location is not None:
@@ -914,8 +934,11 @@ class LiveReplicaOwners:
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
 
-        for pair_roles in metadata_roles.values():
-            if pair_roles != CATALOG_STORES.keys():
+        for group, pair_roles in metadata_roles.items():
+            if self.backends[(member["cluster"], group)] == "raft":
+                if pair_roles != {"wal", "apply"}:
+                    raise ValueError("incomplete live Raft catalog recovery")
+            elif pair_roles != CATALOG_STORES.keys():
                 raise ValueError("incomplete live QuePaxa catalog recovery")
         if root_id is not None:
             key = (member["cluster"], root_id)
@@ -975,7 +998,11 @@ class LiveReplicaOwners:
     def record(self, member, owner):
         cluster = member["cluster"]
         raft = validate_wal_owner(owner)
-        if raft is not None:
+        catalog = raft_catalog_identity(owner)
+        if catalog is not None:
+            role, node = catalog
+            group = RAFT_CATALOG_GROUP
+        elif raft is not None:
             group, node = int(raft[2]), int(raft[3])
             role = "wal"
         elif owner.startswith(("quepaxa-wal/", "quepaxa-metadata/")):
@@ -996,7 +1023,11 @@ class LiveReplicaOwners:
             return
         if planned_node(member) != node:
             raise ValueError("consensus owner differs from planned voter")
-        self._bind_backend(cluster, group, "raft" if raft is not None else "quepaxa")
+        self._bind_backend(
+            cluster,
+            group,
+            "raft" if raft is not None or catalog is not None else "quepaxa",
+        )
         identity = (cluster, group, node, role)
         if identity in self.roles:
             raise ValueError("duplicate live consensus directory")

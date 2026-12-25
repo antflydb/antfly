@@ -744,3 +744,53 @@ def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
     (retained / "directory.key").write_bytes(b"unexpected")
     with pytest.raises(ValueError, match="exactly the declared"):
         catalog.collect([1], voters, history)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "voter", "detached", "split", "missing", "mixed"]
+)
+def test_live_raft_catalog_reconciles_membership(tmp_path, fault):
+    from recovery.replica_directories import raft_catalog_targets, RAFT_CATALOG_GROUP
+    from recovery.replica_roster import LiveReplicaOwners
+    from recovery.quepaxa import catalog_targets
+
+    live = LiveReplicaOwners()
+    group = str(RAFT_CATALOG_GROUP)
+    for node in (1, 2, 3):
+        targets = raft_catalog_targets(node)
+        if fault == "mixed" and node == 3:
+            targets = catalog_targets(node, "61" * 32)
+        paths = {
+            t.owner: tmp_path / str(node) / t.path / "directory.key" for t in targets
+        }
+        if node == 3:
+            projection = targets[1].owner
+            if fault == "detached":
+                paths[projection] = tmp_path / "archive/directory.key"
+            if fault == "split":
+                paths[projection] = (
+                    tmp_path / "other/metadata-apply-store/directory.key"
+                )
+            if fault == "missing":
+                del paths[projection]
+        member = dict(
+            cluster="cluster",
+            voter="4" if fault == "voter" and node == 3 else str(node),
+            scope_id=str(node),
+            stores=dict.fromkeys(paths, "current"),
+        )
+        owners = {ref: ref for ref in paths}
+        live.index_scope(str(node), paths, tmp_path, owners)
+        if fault and node == 3:
+            with pytest.raises(ValueError):
+                live.bind_member(member, paths, owners)
+            return
+        assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
+    pin = {
+        "membership_format": "catalog-groups-v1",
+        "groups": {group: {"voters": ["1", "2", "3"]}},
+    }
+    live.check_catalog_membership({"cluster": pin})
+    pin["groups"][group]["voters"].pop()
+    with pytest.raises(ValueError, match="catalog membership"):
+        live.check_catalog_membership({"cluster": pin})
