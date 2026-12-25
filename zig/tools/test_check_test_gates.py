@@ -43,6 +43,7 @@ jobs:
           # zig build comment-test
           echo zig build message-test
           zig build filtered-test -Dtest-filter=one
+          zig build video-filtered-test -Dvideo-test-filter='Apple WebM'
           zig build other-unit-test -- forwarded-test
           zig build skipped-unit-test -- --skip-test-filter sql
           zig build strict-unit-test -- --require-no-skips

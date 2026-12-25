@@ -125,7 +125,12 @@ def build_targets(script: str):
                 continue
             # A filtered compilation (e.g. the external lake qualification)
             # cannot vouch for the default compile and runtime selections.
-            if any(arg.startswith("-Dtest-filter=") for arg in words[start:]):
+            # Any build option ending in test-filter (-Dtest-filter,
+            # -Dvideo-test-filter, ...) narrows the compiled selection.
+            if any(
+                arg.startswith("-D") and re.match(r"-D[a-z0-9-]*test-filter=", arg)
+                for arg in words[start:]
+            ):
                 break
             args = words[start:]
             separator = args.index("--") if "--" in args else len(args)

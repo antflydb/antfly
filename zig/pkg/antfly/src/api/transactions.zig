@@ -6890,6 +6890,30 @@ pub const SessionRegistry = struct {
         return result;
     }
 
+    /// Records why an already adopted abort happened. External receipts carry
+    /// only the decision, so a scoped transaction that aborted on a UNIQUE or
+    /// foreign-key vote saves its typed reason here before answering. A lost
+    /// reply or session reload then reports the same constraint violation
+    /// instead of a generic write conflict.
+    pub fn recordAdoptedAbortReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, reason: CommitConflictReason) !?void {
+        defer self.snapshot_retirement.drain();
+        const session_lock = self.sessionLock(txn_id);
+        session_lock.lock();
+        defer session_lock.unlock();
+        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        errdefer candidate.deinit(alloc);
+        if (!candidate.terminal_abort) return error.SqlTransactionOutcomeUnknown;
+        if (candidate.terminal_abort_reason) |existing| {
+            // The errdefer releases the candidate on the conflict path.
+            if (existing != reason) return error.SqlTransactionOutcomeUnknown;
+            candidate.deinit(alloc);
+            return {};
+        }
+        const expected = DurableSessionStore.Version.of(candidate);
+        candidate.terminal_abort_reason = reason;
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+    }
+
     fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation) !void {
         touchSession(candidate);
         if (self.durable) |durable| try durable.saveRecord(candidate.*, self.max_record_bytes, .{
@@ -11225,6 +11249,45 @@ fn typedAbortRecovery() !void {
         defer restored.deinit(a);
         try std.testing.expect(restored.terminal_abort);
         try std.testing.expectEqual(reason, restored.terminal_abort_reason.?);
+        var reader = SessionRegistry.init(&durable);
+        defer reader.deinit(a);
+        var state = (try reader.getSqlState(a, begun.txn_id)).?;
+        defer state.deinit(a);
+        try std.testing.expect(state.terminal_abort);
+        try std.testing.expectEqual(reason, state.terminal_abort_reason.?);
+    }
+}
+
+test "distributed txn scoped constraint abort reason survives adoption and reload" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "system/api-transaction-sessions" });
+    defer store.deinit();
+    var durable = DurableSessionStore.initRuntime(a, &store);
+    var registry = SessionRegistry.init(&durable);
+    defer registry.deinit(a);
+    for (std.enums.values(CommitConflictReason)) |reason| {
+        const begun = try registry.beginForPrincipal(a, .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice");
+        const body = try std.json.Stringify.valueAlloc(a, .{ .read_set = [_]u32{}, .tables = .{ .docs = .{ .inserts = .{ .a = .{ .id = 1 } } } } }, .{});
+        defer a.free(body);
+        var request = try parseCommitRequest(a, body);
+        defer request.deinit(a);
+        var sealed = (try registry.cloneCommitRequest(a, begun.txn_id, &request)).?;
+        defer sealed.deinit(a);
+        const tables_view = try sealed.distributedTables(a);
+        defer tables_view.deinit();
+        var plan = (try registry.sealExecutionPlan(a, try registry.mutation(a, begun.txn_id, begun.version.owner), tables_view.tables)).?;
+        defer plan.deinit();
+        // A reason can only describe an abort that was already adopted.
+        try std.testing.expectError(error.SqlTransactionOutcomeUnknown, registry.recordAdoptedAbortReason(a, begun.txn_id, reason));
+        // The external receipt adopts the decision without its reason.
+        _ = try registry.recordTerminalAbort(a, begun.txn_id);
+        _ = try registry.recordAdoptedAbortReason(a, begun.txn_id, reason);
+        // Replaying the same reason is idempotent; a different one is not.
+        _ = try registry.recordAdoptedAbortReason(a, begun.txn_id, reason);
+        for (std.enums.values(CommitConflictReason)) |other| if (other != reason)
+            try std.testing.expectError(error.SqlTransactionOutcomeUnknown, registry.recordAdoptedAbortReason(a, begun.txn_id, other));
         var reader = SessionRegistry.init(&durable);
         defer reader.deinit(a);
         var state = (try reader.getSqlState(a, begun.txn_id)).?;

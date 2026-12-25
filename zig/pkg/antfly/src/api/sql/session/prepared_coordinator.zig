@@ -1975,6 +1975,22 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     defer observed.deinit(server.alloc);
     const terminal = session_completion.sealedTerminalOutcome(observed, bytes);
     if (terminal == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
+    // The durable decision carries no reason. Save a constraint vote's typed
+    // reason with the adopted abort before answering, and recover it from the
+    // session when this attempt only reconciles an earlier one.
+    if (terminal == .aborted) {
+        if (constraint_failure) |reason| {
+            _ = server.txn_sessions.recordAdoptedAbortReason(server.alloc, id, switch (reason) {
+                .unique_constraint_violation => .unique_constraint_violation,
+                .foreign_key_parent_missing => .foreign_key_parent_missing,
+                .foreign_key_referenced => .foreign_key_referenced,
+            }) catch |err| diagnoseScopedFailure(.session, err, @errorReturnTrace());
+        } else if (observed.terminal_abort_reason) |reason| constraint_failure = switch (reason) {
+            .unique_constraint_violation => .unique_constraint_violation,
+            .foreign_key_parent_missing => .foreign_key_parent_missing,
+            .foreign_key_referenced => .foreign_key_referenced,
+        };
+    }
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.

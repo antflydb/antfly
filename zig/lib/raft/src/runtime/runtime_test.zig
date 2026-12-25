@@ -2583,6 +2583,16 @@ test "multi raft drainReady admits one oversized apply ready only into an empty 
     try std.testing.expect(host.metricsSnapshot().apply_queue_denials >= 1);
     try std.testing.expect(host.group(256).?.raw_node.apply_paused);
     try std.testing.expectEqual(@as(u64, 0), host.group(256).?.status().applied_index);
+    // Draining the first group's queue frees host capacity. The paused group
+    // resumes and applies with no new proposal or message of its own.
+    host.cfg.max_apply_tasks_per_round = 8;
+    host.cfg.max_pending_apply_bytes = std.math.maxInt(usize);
+    // Only the first group is processed; its drained apply must wake the
+    // paused one directly, before any pass visits it.
+    _ = try host.processReady(255);
+    try std.testing.expect(!host.group(256).?.raw_node.apply_paused);
+    for (0..4) |_| _ = try host.drainReady(8);
+    try std.testing.expect(host.group(256).?.status().applied_index > 0);
 }
 
 test "multi raft drainReady always makes progress on one oversized Ready" {
@@ -4049,4 +4059,131 @@ test "multi raft slow continuous apply progress keeps the queue at its ceiling" 
     for (0..400) |_| _ = try host.drainReady(8);
     try std.testing.expectEqual(host.group(72).?.status().hard.commit_index, apply.last_index);
     try std.testing.expect(apply.last_index >= 121);
+}
+
+test "multi raft paused follower keeps one queued snapshot and installs the newest" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+    try store.append(&.{.{ .index = 1, .term = 1 }});
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    const Installs = struct {
+        blocked: bool = true,
+        installed: u64 = 0,
+        attempts: usize = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = blockedErr, .is_apply_blocked = blockedErr } };
+        }
+        fn blockedErr(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn apply(ptr: *anyopaque, _: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            if (self.blocked) return error.ApplyStoreGroupRetired;
+            if (snapshot) |value| self.installed = value.metadata.index;
+        }
+    };
+    var apply = Installs{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 25, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 25, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    var voters = [_]u64{ 1, 2, 3 };
+    for ([_]u64{ 5, 10, 15 }) |index| {
+        try host.step(25, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = index, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("cut") } });
+        for (0..4) |_| _ = try host.drainReady(8);
+        const load = host.apply_group_loads.get(25).?;
+        try std.testing.expect(load.tasks <= 1);
+        try std.testing.expect(load.snapshots <= 1);
+    }
+    apply.blocked = false;
+    for (0..64) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(@as(u64, 15), apply.installed);
+    try std.testing.expect(host.apply_group_loads.get(25) == null);
+}
+
+test "multi raft delivers a paused group's read backlog in bounded Readies" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    const Reads = struct {
+        blocked: bool = true,
+        reads: usize = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = blockedErr, .is_apply_blocked = blockedErr } };
+        }
+        fn blockedErr(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn apply(ptr: *anyopaque, _: u64, _: ?core.types.Snapshot, entries: []const core.Entry, read_states: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.blocked and entries.len != 0) return error.ApplyStoreGroupRetired;
+            self.reads += read_states.len;
+        }
+    };
+    var apply = Reads{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .max_single_apply_ready_bytes = 4096,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 26, &store, false);
+    try host.group(26).?.campaign();
+    for (0..4) |_| _ = try host.drainReady(8);
+    // The group's apply blocks and pauses it; 64 reads with 64-byte contexts
+    // then accumulate, more than one 4 KiB Ready can carry.
+    try host.propose(26, "block");
+    for (0..4) |_| _ = try host.drainReady(8);
+    var contexts: [64][64]u8 = undefined;
+    for (&contexts, 0..) |*ctx, i| {
+        @memset(ctx, 'r');
+        ctx[0] = @intCast(i);
+        try host.readIndex(26, ctx);
+    }
+    _ = try host.drainReady(8);
+    apply.blocked = false;
+    for (0..64) |_| _ = try host.drainReady(8);
+    try std.testing.expect(host.scheduler.groupQuarantine(26) == null);
+    try std.testing.expectEqual(@as(usize, 64), apply.reads);
+}
+
+test "raw node coalescing keeps the strongest acknowledgement and distinct rejections" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{}, .{});
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 27, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 27, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    const node = &host.group(27).?.raw_node;
+    const alloc = node.raft.alloc;
+    // A delayed duplicate acknowledging 100 arrives after the one for 110.
+    try node.raft.messages.append(alloc, .{ .msg_type = .append_entries_response, .from = 1, .to = 2, .term = 4, .log_index = 110 });
+    try node.raft.messages.append(alloc, .{ .msg_type = .append_entries_response, .from = 1, .to = 2, .term = 4, .log_index = 100 });
+    try node.raft.messages.append(alloc, .{ .msg_type = .append_entries_response, .from = 1, .to = 2, .term = 4, .log_index = 50, .reject = true });
+    try node.raft.messages.append(alloc, .{ .msg_type = .append_entries_response, .from = 1, .to = 2, .term = 4, .log_index = 60, .reject = true });
+    try node.raft.messages.append(alloc, .{ .msg_type = .append_entries_response, .from = 1, .to = 2, .term = 4, .log_index = 60, .reject = true });
+    try node.raft.messages.append(alloc, .{ .msg_type = .heartbeat_response, .from = 1, .to = 2, .term = 4 });
+    try node.raft.messages.append(alloc, .{ .msg_type = .heartbeat_response, .from = 1, .to = 2, .term = 4 });
+    node.coalesceRetainedResponses();
+    var acks: usize = 0;
+    var best: u64 = 0;
+    var rejects: usize = 0;
+    var heartbeats: usize = 0;
+    for (node.raft.messages.items) |msg| switch (msg.msg_type) {
+        .append_entries_response => if (msg.reject) {
+            rejects += 1;
+        } else {
+            acks += 1;
+            best = msg.log_index;
+        },
+        .heartbeat_response => heartbeats += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), acks);
+    try std.testing.expectEqual(@as(u64, 110), best);
+    try std.testing.expectEqual(@as(usize, 2), rejects);
+    try std.testing.expectEqual(@as(usize, 2), heartbeats);
 }

@@ -67,6 +67,14 @@ pub const RawNode = struct {
     /// state and messages keep flowing, so terms stay durable and peers see
     /// a live replica. Committed entries and read states wait in Raft.
     apply_paused: bool = false,
+    /// Bytes of committed entries plus read states (16 per state plus its
+    /// context) one Ready may hand to application. Read states beyond it stay
+    /// queued for the next Ready, so a backlog built while application was
+    /// paused never arrives as one oversized Ready. At least one is always
+    /// delivered.
+    max_ready_apply_bytes: usize = std.math.maxInt(usize),
+    /// Reused by coalesceRetainedResponses.
+    coalesce_scratch: std.AutoHashMapUnmanaged(CoalesceKey, CoalesceChoice) = .empty,
     prev_soft_state: types.SoftState,
     prev_hard_state: types.HardState,
     ready_read_states: std.ArrayListUnmanaged(types.ReadState) = .empty,
@@ -86,6 +94,7 @@ pub const RawNode = struct {
         self.clearReadyMessages();
         self.ready_read_states.deinit(self.raft.alloc);
         self.ready_messages.deinit(self.raft.alloc);
+        self.coalesce_scratch.deinit(self.raft.alloc);
         self.raft.deinit();
         self.* = undefined;
     }
@@ -220,7 +229,7 @@ pub const RawNode = struct {
             if (self.apply_paused) {
                 rd.committed_entries = &.{};
                 rd.read_states = &.{};
-            }
+            } else rd.read_states = rd.read_states[0..self.readStatePrefix(rd.read_states, rd.committed_entries)];
             return rd;
         }
 
@@ -235,8 +244,9 @@ pub const RawNode = struct {
             .messages = self.raft.messages.items,
         };
         if (!self.apply_paused and self.raft.read_states.items.len > 0) {
-            self.ready_read_states.ensureUnusedCapacity(self.raft.alloc, self.raft.read_states.items.len) catch unreachable;
-            for (self.raft.read_states.items) |read_state| {
+            const deliver = self.raft.read_states.items[0..self.readStatePrefix(self.raft.read_states.items, rd.committed_entries)];
+            self.ready_read_states.ensureUnusedCapacity(self.raft.alloc, deliver.len) catch unreachable;
+            for (deliver) |read_state| {
                 self.ready_read_states.appendAssumeCapacity(read_state.clone(self.raft.alloc) catch unreachable);
             }
             rd.read_states = self.ready_read_states.items;
@@ -279,39 +289,77 @@ pub const RawNode = struct {
         };
     }
 
-    /// Drops retained messages that a later message to the same peer fully
-    /// supersedes, so a deferred Ready cannot grow while peers keep talking:
-    /// - an append response superseded by a later one of the same term and
-    ///   outcome. They are cumulative, and the retained one leaves with the
-    ///   same Ready, so no durability promise changes.
-    /// - a leader's append superseded by a later append of the same term,
-    ///   starting at the same previous entry and carrying at least its
-    ///   entries. Repeated heartbeat responses from a probing follower each
-    ///   re-send the probe; one copy of the payload is enough.
+    /// The longest prefix of `read_states` that fits the per-Ready apply
+    /// budget left after `committed`. Never empty when states exist.
+    fn readStatePrefix(self: *const RawNode, read_states: []const types.ReadState, committed: []const types.Entry) usize {
+        if (read_states.len == 0) return 0;
+        var used = types.entriesApproxEncodedSize(committed);
+        var count: usize = 0;
+        for (read_states) |state| {
+            const size = 16 + state.request_ctx.len;
+            if (count != 0 and used +| size > self.max_ready_apply_bytes) break;
+            used +|= size;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub const CoalesceKey = struct { kind: u8, to: types.NodeId, term: types.Term, a: u64, b: u64 };
+    pub const CoalesceChoice = struct { index: usize, rank: u64 };
+
+    /// Drops retained messages another retained message to the same peer
+    /// fully supersedes, so a deferred Ready cannot grow while peers keep
+    /// talking. Linear in the message count; other message types are skipped
+    /// immediately.
+    /// - successful append responses: only the highest acknowledged index is
+    ///   kept. Order does not matter, so a delayed duplicate of a lower index
+    ///   cannot displace a stronger acknowledgement.
+    /// - rejections: one per probed index, the latest.
+    /// - leader appends with the same term and previous entry: the one with
+    ///   the most entries (latest on a tie).
     /// Heartbeat responses are left alone: each can carry a distinct
-    /// ReadIndex context.
+    /// ReadIndex context. Kept messages leave with the same Ready, so no
+    /// durability promise changes.
     pub fn coalesceRetainedResponses(self: *RawNode) void {
         const msgs = self.raft.messages.items;
+        var coalescible: usize = 0;
+        for (msgs) |msg| switch (msg.msg_type) {
+            .append_entries_response, .append_entries => coalescible += 1,
+            else => {},
+        };
+        if (coalescible < 2) return;
+        const scratch = &self.coalesce_scratch;
+        scratch.clearRetainingCapacity();
+        scratch.ensureTotalCapacity(self.raft.alloc, @intCast(coalescible)) catch return;
+        for (msgs, 0..) |msg, index| {
+            const key, const rank = coalesceKey(msg, index) orelse continue;
+            const entry = scratch.getOrPutAssumeCapacity(key);
+            if (!entry.found_existing or rank >= entry.value_ptr.rank) entry.value_ptr.* = .{ .index = index, .rank = rank };
+        }
         var retained: usize = 0;
         for (msgs, 0..) |msg, index| {
-            const superseded = for (msgs[index + 1 ..]) |later| {
-                if (later.msg_type != msg.msg_type or later.to != msg.to or later.term != msg.term) continue;
-                switch (msg.msg_type) {
-                    .append_entries_response => if (later.reject == msg.reject) break true,
-                    .append_entries => if (later.log_index == msg.log_index and later.log_term == msg.log_term and
-                        later.entries.len >= msg.entries.len and later.commit_index >= msg.commit_index) break true,
-                    else => {},
+            if (coalesceKey(msg, index)) |found| {
+                if (scratch.get(found[0]).?.index != index) {
+                    var dropped = msg;
+                    dropped.deinit(self.raft.alloc);
+                    continue;
                 }
-            } else false;
-            if (superseded) {
-                var dropped = msg;
-                dropped.deinit(self.raft.alloc);
-                continue;
             }
             msgs[retained] = msg;
             retained += 1;
         }
         self.raft.messages.shrinkRetainingCapacity(retained);
+    }
+
+    fn coalesceKey(msg: message.Message, index: usize) ?struct { CoalesceKey, u64 } {
+        return switch (msg.msg_type) {
+            .append_entries_response => if (msg.reject)
+                .{ .{ .kind = 1, .to = msg.to, .term = msg.term, .a = msg.log_index, .b = 0 }, index }
+            else
+                .{ .{ .kind = 0, .to = msg.to, .term = msg.term, .a = 0, .b = 0 }, msg.log_index },
+            .append_entries => .{ .{ .kind = 2, .to = msg.to, .term = msg.term, .a = msg.log_index, .b = msg.log_term }, msg.entries.len },
+            else => null,
+        };
     }
 
     pub fn takeDurabilityIndependentControl(self: *RawNode, alloc: std.mem.Allocator, durable_term: types.Term, durable_index: types.Index, allow_reads: bool, max_messages: usize, max_bytes: usize) ![]message.Message {
