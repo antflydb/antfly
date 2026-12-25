@@ -33,6 +33,111 @@ flight. Data and catalog operations have separate timelines. Only confirmed
 catalog receipts contribute. A stream with fewer than two confirmations has
 no measurable gap. Neither metric measures the internal quorum commit time.
 
+### Repeated 256 KiB voter loss after checkpoint changes
+
+The December 25 stripped ReleaseFast server used production changes through
+`b17c42bd77` and the harness at `7b67c94790` on macOS arm64. Its SHA-256
+was `ef8483ce7e4d0519f0e88afbfc068f9ac9da2bafc7d22b19a5a70242059f3b51`.
+The [earlier failures](#256-kib-documents-during-voter-loss) prompted six
+alternating pairs with the same eight-second read deadline. All 12 trials
+passed live and cold verification.
+
+```sh
+cd zig
+zig build antfly -Dstrip=true -Doptimize=ReleaseFast -Dantfly-bin-name=antfly-release-quorum-fix -j2
+mkdir -p zig-out/bin/release-quorum-fix
+ln zig-out/bin/antfly-release-quorum-fix zig-out/bin/release-quorum-fix/antfly
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-quorum-fix/antfly bench/consensus/results/paired-1285 \
+  --profile public_voter_crash --pairs-per-client 12 --crash-payload-bytes 262144 --rounds 6
+```
+
+The 16 clients wrote 192 indexed documents per trial and issued ReadIndex
+GETs. Each trial killed the writer during traffic. Values below are medians
+of six trial statistics per engine, including medians of trial p99s. CPU
+and peak RSS cover voters. Retained space counts allocated bytes across
+the data and metadata directories after cold verification.
+
+| Engine | Ack/s | Write p99 ms | GET p99 ms | Longest gap ms | Resume ms | CPU s | RSS MiB | Retained MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 23.4 | 517.5 | 4974.5 | 4183.9 | 4186.5 | 12.5 | 2485.7 | 972.4 |
+| QuePaxa | 46.0 | 609.3 | 219.0 | 235.1 | 90.3 | 11.1 | 2529.6 | 787.1 |
+
+Both engines recovered all 1,107 acknowledged keys each. Of 45 unconfirmed
+writes per engine, six were present on Raft and none on QuePaxa. The clients
+did not resubmit these writes. Three Raft trials needed temporary storage
+retries for strong reads. The highest Raft trial GET p99 was 6,131 ms.
+QuePaxa had higher write p99 and a shorter interruption. This shared host
+run cannot establish deployment latency bounds or explain every historical
+timeout.
+
+### Mixed workloads after checkpoint changes
+
+All 24 trials on the [same December 25 release build](#repeated-256-kib-voter-loss-after-checkpoint-changes)
+passed cold verification. The second round reversed engine order. Each
+trial used 16 clients, 75 write/read pairs per client, default full-text
+indexing, a write admission limit of 32 and ReadIndex GETs. The mixed
+profiles distributed reads across two voters with concurrency eight. The
+contended profile checked the counter history with 16 writers on one key.
+Each cell gives the median of two trial statistics on a shared macOS arm64
+host. A dash means the profile did not measure that operation.
+
+```sh
+cd zig
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-quorum-fix/antfly bench/consensus/results/paired-1286 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Rate counts mixed operations per second except for public voter loss,
+where it counts acknowledged inserts per second. Gap is the longest
+interval between write acknowledgements. CPU, peak RSS and sampled disk
+writes cover voters. Host busy includes other processes.
+
+| Profile | Engine | Rate | Write p99 ms | GET p99 ms | Gap ms | Resume ms | CPU s | RSS MiB | Disk MiB | Host busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 679.5 | 45.8 | 123.7 | 47.2 | — | 24.3 | 1539.5 | 295.4 | 90.7 |
+| steady | QuePaxa | 944.5 | 47.4 | 35.6 | 34.7 | — | 15.2 | 2155.2 | 111.6 | 84.1 |
+| contended | Raft | 617.6 | 61.6 | 123.3 | 47.4 | — | 25.1 | 1149.0 | 306.8 | 85.2 |
+| contended | QuePaxa | 975.2 | 47.0 | 43.1 | 46.7 | — | 14.3 | 1578.5 | 109.9 | 82.5 |
+| catalog_concurrent | Raft | 577.6 | 75.6 | 129.8 | 48.6 | — | 25.3 | 1299.8 | 300.2 | 86.3 |
+| catalog_concurrent | QuePaxa | 870.0 | 93.0 | 44.3 | 45.9 | — | 14.4 | 1953.4 | 120.8 | 80.5 |
+| metadata_crash | Raft | 303.0 | 43.7 | 4498.3 | 4495.6 | 4499.9 | 22.1 | 1217.8 | 298.8 | 50.7 |
+| metadata_crash | QuePaxa | 926.9 | 461.3 | 47.4 | 51.5 | 64.1 | 11.9 | 1856.6 | 105.7 | 71.6 |
+| catalog_concurrent_crash | Raft | 288.8 | 101.0 | 2559.9 | 4818.0 | 4826.5 | 22.1 | 1451.7 | 295.5 | 47.7 |
+| catalog_concurrent_crash | QuePaxa | 953.2 | 110.2 | 44.8 | 33.4 | 58.7 | 13.3 | 1980.3 | 119.2 | 75.2 |
+| public_voter_crash | Raft | 141.3 | 156.3 | 4701.5 | 4770.8 | 4770.6 | 23.0 | 850.1 | 247.3 | 54.5 |
+| public_voter_crash | QuePaxa | 455.5 | 72.5 | 36.3 | 31.7 | 15.5 | 11.8 | 1501.5 | 95.1 | 74.2 |
+
+Both cold survivors verified every acknowledged insert after public voter
+loss, 2,390 on Raft and 2,391 on QuePaxa. One unconfirmed Raft write
+survived. Each engine had nine unconfirmed writes absent after recovery.
+
+The catalog workers created SQL sequences alongside the data workload.
+Gap measures the interval between confirmed receipts. Resume measures the
+first new catalog commit after a metadata fault.
+
+| Profile | Engine | Creates/s | Create p99 ms | Gap ms | Resume ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| steady | Raft | 67.1 | 26.5 | 26.5 | — |
+| steady | QuePaxa | 76.8 | 38.0 | 35.0 | — |
+| contended | Raft | 62.4 | 30.2 | 30.2 | — |
+| contended | QuePaxa | 87.7 | 32.1 | 32.1 | — |
+| catalog_concurrent | Raft | 141.8 | 287.1 | 153.2 | — |
+| catalog_concurrent | QuePaxa | 93.2 | 548.2 | 313.8 | — |
+| metadata_crash | Raft | 3.5 | 4497.3 | 4507.9 | 4503.9 |
+| metadata_crash | QuePaxa | 39.1 | 235.4 | 230.2 | 32.1 |
+| catalog_concurrent_crash | Raft | 12.5 | 4841.4 | 4801.8 | 4828.2 |
+| catalog_concurrent_crash | QuePaxa | 115.8 | 71.4 | 25.7 | 44.1 |
+
+QuePaxa reached 1.39× Raft’s steady rate and 1.58× its contended rate.
+Peak voter RSS was higher on QuePaxa in every profile. With concurrent
+catalog creation and no fault, QuePaxa recorded 53.56 and 132.92 creates/s.
+The first trial recorded a statement read retry and a 1,034 ms create p99.
+During metadata loss, QuePaxa update p99 varied from 65 to 858 ms.
+These samples do not establish the cause of that variation. Repeat on
+isolated hosts before setting deployment limits.
+
 ### 256 KiB documents during voter loss
 
 On December 25, 2026 the harness at `91a74a7ee1` ran on a shared macOS arm64
