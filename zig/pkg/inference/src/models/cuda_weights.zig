@@ -1178,9 +1178,27 @@ pub fn prepareWithOptions(
             cfg.attention_head_dim == 256 and cfg.num_global_key_value_heads == 1 and
             cfg.global_head_dim == 512 and cfg.sliding_window == 1024;
     };
-    cuda_compute.kernels.f16_gqa16_warp_split_enabled = (a4b_inference != null or dense_q16) and
-        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
+    // A4B's decode attention is partitioned by key range on the GB10. The
+    // score-prework route's value consumer walks an eighth of the keys on one
+    // warp: a step was 65.9 ms at 63,515 tokens of context where the
+    // partitioned kernels take 23.0 and llama.cpp 20.0, and the two are level
+    // from 81 to 3,485 tokens (docs/design/inference/plan-execution.md,
+    // "Gemma 4 at maximum context on CUDA"). The dense 16-head model stays
+    // opt-in.
+    const gb10 = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
+    const a4b_partitioned = a4bPartitionedDecode(
+        a4b_inference != null,
+        cuda_compute.ctx.info.compute_major,
+        cuda_compute.ctx.info.compute_minor,
+        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") != null) platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") else null,
+    );
+    cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_partitioned or
+        (dense_q16 and gb10 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT"));
+    if (a4b_partitioned) cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
+        cuda_compute.kernels.gqa_score_prework_mode,
+        cuda_compute.kernels.gqa_score_prework_consumer_mode,
+        true,
+    );
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
     defer resident_uploads.deinit(allocator);
     var it = host_weights_owner.weights.resident_weights.iterator();
@@ -1687,4 +1705,16 @@ test "GLiDE CUDA compact projections recognize encoder and wrapped decoder names
     try std.testing.expectEqual(@as(?TensorDType, .f16), glidePackedDestination(merged, 2, .f16));
     try std.testing.expect(glidePackedDestination(merged, 2, .f32) == null);
     try std.testing.expect(glidePackedDestination("model.language_model.norm.weight", 1, .f16) == null);
+}
+
+fn a4bPartitionedDecode(a4b: bool, compute_major: i32, compute_minor: i32, configured: ?bool) bool {
+    return a4b and compute_major == 12 and compute_minor == 1 and (configured orelse true);
+}
+
+test "A4B decode attention is partitioned by key range on the GB10 unless it is switched off" {
+    try std.testing.expect(a4bPartitionedDecode(true, 12, 1, null));
+    try std.testing.expect(a4bPartitionedDecode(true, 12, 1, true));
+    try std.testing.expect(!a4bPartitionedDecode(true, 12, 1, false));
+    try std.testing.expect(!a4bPartitionedDecode(true, 8, 9, null));
+    try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
 }
