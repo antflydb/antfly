@@ -465,6 +465,7 @@ def test_zig_inventory_writers_and_python_directory_formats_stay_in_sync():
     writers = [
         embedded / "common/backup_files.zig",
         embedded / "common/directory_key.zig",
+        root / "antfly/src/api/restore_spool.zig",
         embedded / "storage/db/managed_primary_transfer.zig",
     ]
     formats = set()

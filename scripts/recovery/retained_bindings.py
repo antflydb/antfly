@@ -219,6 +219,11 @@ def directory_bindings(item, row):
             yield digest, ("directory_key", owner, primary["wrapping_key_id"])
         return
     if fmt == "directory_key":
+        for scope, spool in row.get("restore_spools", {}).items():
+            yield (
+                spool["sha256"],
+                ("restore_spool_key", item["owner"], scope, spool["wrapping_key_id"]),
+            )
         digest = item["sha256"]
     elif fmt.startswith("directory_") and "envelope_sha256" in row:
         digest = row["envelope_sha256"]

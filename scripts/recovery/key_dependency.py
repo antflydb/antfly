@@ -479,7 +479,7 @@ class EnvelopeDependency:
         required=False,
         cohort=None,
         primary=None,
-        transfer=None,
+        binding=None,
     ):
         if "key_dependency" not in row:
             # Source files always had owner-bound descriptors. Never downgrade
@@ -528,8 +528,8 @@ class EnvelopeDependency:
         elif cohort is not None:
             scope, member = cohort_identity(cohort, row["role"])
             role = "raft_" + row["role"]
-        elif transfer is not None:
-            scope, role, member = transfer
+        elif binding is not None:
+            scope, role, member = binding
         elif fmt == "raft_snapshot":
             scope, member = snapshot_identity(row)
             role = "raft_snapshot"
@@ -1116,7 +1116,7 @@ def _transfer_descriptors(copy, roles, group, backend):
         descriptors[role] = EnvelopeDependency.read(
             dict(key_dependency=raw[role], wrapping_key_id=key, envelope_cipher=cipher),
             "raft_snapshot",
-            transfer=(scope, "raft_transfer_" + role, member),
+            binding=(scope, "raft_transfer_" + role, member),
             required=True,
         )
     return descriptors
@@ -1263,9 +1263,47 @@ def repository_descriptors(copy, *, required=False):
     return descriptors
 
 
+def restore_spool_descriptors(copy, *, owner=None):
+    """Reconstruct every restore progress owner from its enrolled primary."""
+    if "restore_spools" not in copy:
+        return {}
+    spools = copy["restore_spools"]
+    if (
+        copy.get("format") != "directory_key"
+        or not isinstance(spools, dict)
+        or not spools
+    ):
+        raise ValueError("unexpected restore spool evidence")
+    primary = EnvelopeDependency.read(copy, "directory_key", owner=owner, required=True)
+    descriptors = {}
+    for scope, proof in spools.items():
+        if (
+            not isinstance(scope, str)
+            or not re.fullmatch("[0-9a-f]{64}", scope)
+            or not isinstance(proof, dict)
+            or proof.get("format") != "restore_spool_key"
+            or not isinstance(proof.get("sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
+        ):
+            raise ValueError("invalid restore spool identity")
+        member = hashlib.sha256(
+            b"antfly/restore-portable-decoder/v1\x00"
+            + bytes.fromhex(scope)
+            + primary.member.encode()
+        ).hexdigest()
+        descriptors[scope] = EnvelopeDependency.read(
+            proof,
+            "restore_spool_key",
+            required=True,
+            binding=("antfly/restore/spool/key/v1", "restore_spool", member),
+        )
+    return descriptors
+
+
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
+    restore_spool_descriptors(copy)
     if fmt in RAFT_COHORT_COMPONENTS:
         cohort_descriptors(copy, required=True)
     elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:

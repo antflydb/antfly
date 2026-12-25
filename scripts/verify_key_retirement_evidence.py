@@ -120,6 +120,7 @@ from recovery.key_dependency import (
     evidence_rows,
     native_archive_descriptors,
     require_descriptors,
+    restore_spool_descriptors,
     valid_cipher_count,
     valid_transfer_scope,
 )
@@ -146,6 +147,7 @@ from recovery.retained_dependencies import (
 )
 from recovery.retained_inventory import (
     predecessor_conflicts,
+    restore_spool_commitment,
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     match_history_pin,
@@ -1523,6 +1525,7 @@ def match_local_artifact(item, row):
     """Compare authenticated identifiers without coercing boolean or float IDs."""
     fmt = item["format"]
     EnvelopeDependency.read(row, fmt, owner=item.get("owner"))
+    restore_spool_descriptors(row, owner=item.get("owner"))
     field = "inherited_journal_marker_sha256"
     if (field in item) != (field in row) or item.get(field) != row.get(field):
         raise ValueError("inherited journal differs from inventory")
@@ -1785,6 +1788,10 @@ def match_local_inventory(
         scopes = directory_scope_members(roots, inventory_dir, expected)
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
+            if coverage.get("restore_spools_sha256") != restore_spool_commitment(
+                inventory_dir, members_in_root, copies
+            ):
+                raise ValueError("restore spool coverage differs from inventory")
             if require_voter_controls:
                 # A detached retirement plan may have no voter recovery section.
                 # Replay the mounted count before accepting its control sets.

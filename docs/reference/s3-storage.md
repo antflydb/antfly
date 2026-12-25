@@ -817,8 +817,14 @@ against the independently verified copy. For a sibling `.materializing`
 directory, the verifier authenticates `source.spool.key` using the live
 primary owner, restore scope and live recovery profile. Include every
 required wrapping key in that profile. The resulting `restore_spools`
-entries count independently toward retirement. A released directory must
-have a matching scope tombstone and no remaining key.
+entries count independently toward retirement. Each entry requires a
+version 1 `restore_spool` dependency descriptor. The verifier derives
+its member from the pinned primary owner and the 32-byte restore scope.
+It checks the envelope digest, wrapping key and AES-256-GCM suite, then
+records `restore_spools_sha256` in directory coverage. Fleet replay
+recomputes this commitment before publishing the dependency manifest.
+Recollect audits that lack descriptors for active spools. A released
+directory must have a matching scope tombstone and no remaining key.
 
 The verifier rejects missing, duplicate, unknown or overlapping classifications.
 It checks root coverage even in scopes without live voters. A successful

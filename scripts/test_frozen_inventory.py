@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 
@@ -440,19 +441,101 @@ def test_spool_materialization_requires_one_committed_key(voter):
         table_sibling_snapshot(table)
 
 
-def test_spool_retirement_is_independent_of_the_live_directory():
-    from recovery.retained_dependencies import local_dependencies
+@pytest.fixture
+def spool_row():
+    scope = "a" * 64
+    member = hashlib.sha256(
+        b"antfly/restore-portable-decoder/v1\0" + bytes.fromhex(scope) + b"primary"
+    ).hexdigest()
 
-    proof = dict(format="restore_spool_key", sha256="b" * 64, wrapping_key_id="earlier")
-    row = dict(
-        format="directory_key",
-        wrapping_key_id="current",
-        restore_spools={"a" * 64: proof},
+    def receipt(fmt, key, role, domain, owner):
+        return dict(
+            format=fmt,
+            wrapping_key_id=key,
+            envelope_cipher="aes256-gcm",
+            key_dependency=dict(
+                version=1,
+                revision=1,
+                key_version=None,
+                cipher="aes256-gcm",
+                member=owner,
+                role=role,
+                key_reference=key,
+                scope=domain,
+                recovery="cold_reopen_and_read",
+            ),
+        )
+
+    primary = receipt(
+        "directory_key",
+        "current",
+        "directory",
+        "antfly/directory-primary-key/v1",
+        "primary",
     )
-    assert local_dependencies(row, False)[0] == {"current", "earlier"}
-    proof["sha256"] = "invalid"
+    spool = receipt(
+        "restore_spool_key",
+        "earlier",
+        "restore_spool",
+        "antfly/restore/spool/key/v1",
+        member,
+    )
+    primary["restore_spools"] = {scope: dict(spool, sha256="b" * 64)}
+    return primary
+
+
+def test_spool_retirement_is_independent_of_the_live_directory(spool_row):
+    from recovery.retained_dependencies import local_dependencies, retained_dependencies
+
+    assert local_dependencies(spool_row, False)[0] == {"current", "earlier"}
+    uses = retained_dependencies(spool_row, False, owner="primary").components
+    (spool,) = [use.manifest_record() for use in uses if use.role == "restore_spool"]
+    assert spool["member"] == "a" * 64
+    assert spool["envelope"] == spool_row["restore_spools"]["a" * 64]["key_dependency"]
+    assert spool["recovery"] == "cold_reopen_and_read"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scope",
+        "owner",
+        "sha256",
+        "role",
+        "member",
+        "key_version",
+        "key_reference",
+        "cipher",
+        "recovery",
+        "omitted",
+        "parent",
+    ],
+)
+def test_spool_descriptor_requires_authenticated_primary_and_scope(spool_row, change):
+    from recovery.key_dependency import require_descriptors
+    from recovery.retained_dependencies import local_dependencies
+    from verify_key_retirement_evidence import match_local_artifact
+
+    spools = spool_row["restore_spools"]
+    proof = spools["a" * 64]
+    if change == "scope":
+        spools["c" * 64] = spools.pop("a" * 64)
+    elif change == "owner":
+        spool_row["key_dependency"]["member"] = "another"
+    elif change == "sha256":
+        proof["sha256"] = "invalid"
+    elif change == "omitted":
+        del proof["key_dependency"]
+    elif change == "parent":
+        del spool_row["key_dependency"]
+    else:
+        proof["key_dependency"][change] = "other"
     with pytest.raises(ValueError):
-        local_dependencies(row, False)
+        local_dependencies(spool_row, False)
+    with pytest.raises(ValueError):
+        require_descriptors(spool_row)
+    with pytest.raises(ValueError):
+        match_local_artifact(dict(format="directory_key", owner="primary"), spool_row)
 
 
 @pytest.mark.parametrize("narrow", [False, True])
@@ -511,3 +594,54 @@ def test_restart_pins_restore_sources_until_observation(voter, missing):
         _check_table_group(group, files - {changed}, set())
     changed.write_bytes(b"different")
     assert not current_generations(observed)
+
+
+@pytest.mark.parametrize("change", ["omit", "substitute", "stale", "different_owner"])
+def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change):
+    from recovery.index_controls import secondary_commitment
+    from recovery.retained_inventory import restore_spool_commitment
+    from verify_key_retirement_evidence import match_local_inventory
+
+    root = tmp_path / "group-5/table-db"
+    item = dict(
+        ref="primary",
+        path=str(root / "directory.key"),
+        owner="primary",
+        format="directory_key",
+        sha256="e" * 64,
+    )
+    spool_row.update(
+        ref="primary",
+        expected_sha256=item["sha256"],
+        object_id="d" * 32,
+        status="requires_key",
+    )
+    copies = {"primary": spool_row}
+    coverage = dict(
+        path=str(root),
+        envelope_count=1,
+        status="verified",
+        secondary_index_sha256=secondary_commitment(root, tmp_path, [item], copies),
+        restore_spools_sha256=restore_spool_commitment(tmp_path, [item], copies),
+    )
+    report = dict(copies=[spool_row], directory_envelope_coverage=[coverage])
+
+    def replay():
+        return match_local_inventory(
+            json.dumps(dict(version=1, copies=[item])).encode(),
+            report,
+            inventory_dir=tmp_path,
+        )
+
+    bindings = replay()
+    assert ("b" * 64, ("restore_spool_key", "primary", "a" * 64, "earlier")) in bindings
+    if change == "omit":
+        del spool_row["restore_spools"]
+    elif change == "substitute":
+        spool_row["restore_spools"]["a" * 64]["sha256"] = "f" * 64
+    elif change == "stale":
+        del coverage["restore_spools_sha256"]
+    else:
+        item["owner"] = "different"
+    with pytest.raises(ValueError):
+        replay()

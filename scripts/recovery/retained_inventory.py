@@ -23,7 +23,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from recovery.manifest_trust import policy_binding, trust_pin
-from recovery.replica_directories import replica_wal_path, table_owners
+from recovery.replica_directories import live_table_root, replica_wal_path, table_owners
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
 from recovery.quepaxa import metadata_role, parse_consensus_owner, require_ready_cut
 from recovery.archives import managed_table_inventory
@@ -692,6 +692,24 @@ def retained_table_envelopes(backend, root_id, groups, generations):
             )
         result[envelope] = owners[key][index]
     return dict(sorted(result.items()))
+
+
+def restore_spool_commitment(base, members, receipts):
+    """Bind scoped spool evidence to the same directory coverage at fleet replay."""
+    entries = {}
+    for item in members:
+        receipt = receipts[item["ref"]]
+        if "restore_spools" not in receipt:
+            continue
+        key = Path(os.path.abspath(base / item["path"]))
+        if (
+            item["format"] != "directory_key"
+            or key.name != "directory.key"
+            or not live_table_root(key.parent)
+        ):
+            raise ValueError("invalid restore spool primary")
+        entries[item["ref"]] = receipt["restore_spools"]
+    return canonical_json_sha256(entries) if entries else None
 
 
 def restore_spool_inventory(generations):

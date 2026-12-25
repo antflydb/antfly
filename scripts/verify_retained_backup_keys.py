@@ -151,6 +151,7 @@ from recovery.retained_inventory import (
     LAKE_CACHE_FORMAT,
     directory_envelope_members,
     restore_spool_inventory,
+    restore_spool_commitment,
     table_sibling_snapshot,
     inventory,
     match_history_pin,
@@ -1764,7 +1765,8 @@ def reconcile_directory_envelopes(
             spool_inventory = (
                 siblings[root][1] if live_table_root(root) else generations
             )
-            for table, keys in restore_spool_inventory(spool_inventory).items():
+            tables = restore_spool_inventory(spool_inventory)
+            for table, keys in tables.items():
                 if (
                     not live_table_root(table)
                     or table / "directory.key" not in envelopes
@@ -1774,12 +1776,18 @@ def reconcile_directory_envelopes(
                 if len(rows) != 1:
                     raise ValueError("ambiguous restore spool owner")
                 observed = rows[0][1].get("restore_spools", {})
+                if observed.keys() != keys.keys():
+                    raise ValueError("restore spool inventory mismatch")
                 for scope, path in keys.items():
                     if (
                         observed.get(scope, {}).get("sha256")
                         != pin_inventory_file(path, spool_inventory[path], {})[1]
                     ):
                         raise ValueError("unverified restore spool")
+            if len(tables) != sum("restore_spools" in row for row in receipts):
+                raise ValueError("unexpected restore spool receipt")
+            if digest := restore_spool_commitment(inventory_dir, members, by_ref):
+                report["restore_spools_sha256"] = digest
         except (ValueError, OSError, RuntimeError):
             report.update(
                 status="unverified", reason="incomplete_restore_spool_inventory"

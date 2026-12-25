@@ -53,6 +53,7 @@ from .key_dependency import (
     raft_wrapper_suites,
     repository_descriptors,
     require_descriptors,
+    restore_spool_descriptors,
     source_artifact_cipher,
     transfer_descriptors,
     valid_cipher_count,
@@ -191,12 +192,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
     validate_archive_metadata(fmt, copy)
-    if "restore_spools" in copy and (
-        fmt != "directory_key"
-        or not isinstance(copy["restore_spools"], dict)
-        or not copy["restore_spools"]
-    ):
-        raise ValueError("unexpected restore spool evidence")
+    spools = restore_spool_descriptors(copy, owner=owner)
     if fmt != "directory_key" and "quepaxa_generation" in copy:
         raise ValueError("unexpected QuePaxa generation evidence")
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
@@ -435,14 +431,14 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
-            for scope, spool in copy.get("restore_spools", {}).items():
-                if (
-                    not re.fullmatch("[0-9a-f]{64}", scope)
-                    or spool["format"] != "restore_spool_key"
-                    or not re.fullmatch("[0-9a-f]{64}", spool["sha256"])
-                ):
-                    raise ValueError("invalid restore spool identity")
-                add("restore_spool", spool["wrapping_key_id"], scope, {"aes256-gcm"})
+            for scope, descriptor in spools.items():
+                add(
+                    "restore_spool",
+                    descriptor.key_reference,
+                    scope,
+                    {descriptor.cipher},
+                    descriptor=descriptor,
+                )
             descriptors, transfer_suites = quepaxa_transfer(copy)
             for name, descriptor in descriptors.items():
                 add(

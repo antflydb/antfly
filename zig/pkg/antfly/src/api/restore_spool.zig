@@ -32,6 +32,21 @@ const body_domain = "antfly/restore/spool/body/v1";
 pub const key_name = "source.spool.key";
 const key_domain = "antfly/restore/spool/key/v1";
 const key_payload_bytes = 49;
+const Envelope = record.KeyEnvelope(key_payload_bytes, error.InvalidRestoreSourceCheckpoint);
+
+fn envelope(provider: record.KeyProvider, owner: []const u8) Envelope {
+    return .{ .provider = provider, .identity = .{ .scope = key_domain, .key = owner, .revision = 1 } };
+}
+
+fn unlock(binding: Envelope, bytes: []const u8, secret: *[key_payload_bytes]u8) !record.KeyDependency {
+    const dependency = binding.unlock(bytes, secret) catch |err| switch (err) {
+        error.UnsupportedVersion => return error.InvalidRestoreSourceCheckpoint,
+        else => return err,
+    };
+    if (secret[0] != 2) return error.InvalidRestoreSourceCheckpoint;
+    return dependency;
+}
+
 const max_key_bytes = record.header_bytes + key_domain.len + 2 * local.common_secret_contract.max_identity_bytes +
     record.max_wrapped_key_bytes + key_payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
 const Buffer = struct {
@@ -53,14 +68,14 @@ pub fn verifyEnvelope(alloc: std.mem.Allocator, io: std.Io, path: []const u8, pr
     const owner = ownerForScope(scope, primary_owner);
     const bytes = try native.readFileAlloc(alloc, io, path, max_key_bytes);
     defer alloc.free(bytes);
-    var cipher = try unpack(alloc, ring.provider(), .{ .scope = key_domain, .key = &owner, .revision = 1 }, bytes);
-    defer cipher.deinit();
+    var secret: [key_payload_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
+    const dependency = try unlock(envelope(ring.provider(), &owner), bytes, &secret);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return std.json.Stringify.valueAlloc(alloc, .{
+    return dependency.reportJson(alloc, .restore_spool, .{
         .format = "restore_spool_key",
         .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
-        .wrapping_key_id = (try record.decode(bytes)).key_id,
     }, .{});
 }
 
@@ -69,14 +84,17 @@ pub fn verifyEnvelope(alloc: std.mem.Allocator, io: std.Io, path: []const u8, pr
 pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8, managed: local.common_directory_key.Managed) !Cipher {
     const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
     defer alloc.free(key_path);
-    const binding: record.Identity = .{ .scope = key_domain, .key = managed.owner, .revision = 1 };
+    const binding = envelope(managed.provider, managed.owner);
     const existing = native.readFileAlloc(alloc, io, key_path, max_key_bytes) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     if (existing) |bytes| {
         defer alloc.free(bytes);
-        return unpack(alloc, managed.provider, binding, bytes);
+        var secret: [key_payload_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
+        _ = try unlock(binding, bytes, &secret);
+        return .{ .file_id = secret[1..17].*, .key = secret[17..49].*, .suite = .aes256_gcm };
     }
     if (try present(io, protected_path)) return error.InvalidRestoreSourceCheckpoint;
     var cipher = try Cipher.createWithSuite(io, .aes256_gcm);
@@ -86,7 +104,7 @@ pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protec
     secret[0] = 2;
     secret[1..17].* = cipher.file_id;
     secret[17..49].* = cipher.key;
-    const sealed = try record.seal(alloc, io, managed.provider, binding, &secret);
+    const sealed = try binding.wrap(alloc, io, &secret);
     defer alloc.free(sealed);
     const proposed = try std.fs.path.join(alloc, &.{ root, key_name ++ ".next" });
     defer alloc.free(proposed);
@@ -108,17 +126,6 @@ fn present(io: std.Io, path: []const u8) !bool {
         else => return err,
     };
     return true;
-}
-
-fn unpack(alloc: std.mem.Allocator, provider: record.KeyProvider, binding: record.Identity, bytes: []const u8) !Cipher {
-    if ((try record.decode(bytes)).cipher != .aes256_gcm) return error.InvalidRestoreSourceCheckpoint;
-    var secret = try record.open(alloc, provider, binding, bytes);
-    defer secret.deinit(alloc);
-    if (secret.bytes.len != key_payload_bytes) return error.InvalidRestoreSourceCheckpoint;
-    return .{ .file_id = secret.bytes[1..17].*, .key = secret.bytes[17..49].*, .suite = switch (secret.bytes[0]) {
-        2 => .aes256_gcm,
-        else => return error.InvalidRestoreSourceCheckpoint,
-    } };
 }
 
 pub const Spool = struct {

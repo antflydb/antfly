@@ -199,9 +199,15 @@ def record_operations(source):
     """Find direct module references and simple Zig aliases for the record API."""
     if "secret_record" not in source:
         return
-    values = [token.value for token in tokens(source)]
+    ts = policy_tokens(source)
+    pairs = delimiter_pairs(ts)
+    values = [token.value for token in ts]
     aliases = set()
     for i, name in enumerate(values):
+        if name == "const":
+            target = namespace_alias_target(ts, pairs, i)
+            if target is not None and values[target] == "common_secret_record":
+                aliases.add(values[i + 1])
         end = i + 1
         if (
             name == "@import"
@@ -4839,6 +4845,21 @@ class StorageKeyPolicy(unittest.TestCase):
         production = path.read_text().split('\ntest "', 1)[0]
         self.assertEqual(list(record_operations(production)), ["KeyEnvelopeSet"])
 
+    def test_restore_spools_share_the_authenticated_envelope_and_descriptor(self):
+        path = ROOT / "antfly/src/api/restore_spool.zig"
+        production = path.read_text().split('\ntest "', 1)[0]
+        self.assertEqual(list(record_operations(production)), ["KeyEnvelope"])
+        self.assertIn(
+            "binding.unlock(bytes,secret)", function_flow(production, "unlock")
+        )
+        audit = function_flow(production, "verifyEnvelope")
+        self.assertIn("tryunlock(envelope(", audit)
+        self.assertIn("dependency.reportJson(alloc,.restore_spool,", audit)
+        self.assertNotIn("openCipher(", audit)
+        live = function_flow(production, "openCipher")
+        self.assertIn("tryunlock(binding,bytes,&secret)", live)
+        self.assertIn("binding.wrap(", live)
+
     def test_lake_cache_keys_use_fixed_size_envelopes(self):
         path = ROOT / "antfly-embedded/src/common/lake_cache_key.zig"
         production = path.read_text().split('\ntest "', 1)[0]
@@ -4851,11 +4872,14 @@ class StorageKeyPolicy(unittest.TestCase):
         const read = alias.@"open";
         const write = @import("../common/secret_record.zig").seal;
         const envelope = local.common_secret_record.KeyEnvelope;
+        const qualified: type = local.common_secret_record;
+        const bounded = qualified.KeyEnvelopeSet;
         // records.open
         try db.open();
         """
         self.assertEqual(
-            list(record_operations(source)), ["open", "seal", "KeyEnvelope"]
+            list(record_operations(source)),
+            ["open", "seal", "KeyEnvelope", "KeyEnvelopeSet"],
         )
 
 

@@ -14506,6 +14506,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 full_report = report = audit(retirement_copies, 1)
                 receipts = {row["ref"]: row for row in report["copies"]}
                 _assert_independent_journals(retirement_copies, receipts)
+                observed_spools = set()
                 for node, stores in live_stores.items():
                     ref = f"voter-{node}-table-db"
                     table_dir, owner = stores[ref]
@@ -14515,8 +14516,24 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                             / f"table-db.restore-source-{scope}.materializing"
                             / "source.spool.key"
                         )
+                        observed_spools.add(key)
                         assert spool["wrapping_key_id"] == "table-next"
                         assert spool["sha256"] == file_sha256(key).hex()
+                        assert spool["key_dependency"] == {
+                            "version": 1,
+                            "role": "restore_spool",
+                            "scope": "antfly/restore/spool/key/v1",
+                            "member": hashlib.sha256(
+                                b"antfly/restore-portable-decoder/v1\0"
+                                + bytes.fromhex(scope)
+                                + owner.encode()
+                            ).hexdigest(),
+                            "revision": 1,
+                            "key_reference": "table-next",
+                            "key_version": None,
+                            "cipher": "aes256-gcm",
+                            "recovery": "cold_reopen_and_read",
+                        }
                         other = f"{int(scope, 16) ^ 1:064x}"
                         rejected = subprocess.run(
                             [
@@ -14534,6 +14551,35 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         assert rejected.returncode == 1 and not rejected.stdout, (
                             rejected.stderr
                         )
+                # Published restores may already have released both source
+                # directories. Every materialization must have an audited key
+                # or a durable tombstone for this exact scope.
+                work_dirs = {
+                    work
+                    for node, stores in live_stores.items()
+                    for work in stores[f"voter-{node}-table-db"][0].parent.glob(
+                        "table-db.restore-source-*.materializing"
+                    )
+                }
+                assert work_dirs
+                active = set()
+                for work in work_dirs:
+                    key = work / "source.spool.key"
+                    released = work / "restore-source.released"
+                    if key.exists():
+                        assert not released.exists()
+                        active.add(key)
+                    else:
+                        decoder = work.with_suffix("")
+                        digest = bytes.fromhex(
+                            decoder.name.removeprefix("table-db.restore-source-")
+                        )
+                        assert released.read_bytes() == digest
+                        assert (
+                            decoder / "restore-source.released"
+                        ).read_bytes() == digest
+                        assert not (decoder / "directory.key").exists()
+                assert observed_spools == active
                 assert {
                     entry["ref"]
                     for entry in report["copies"]
@@ -15567,6 +15613,19 @@ def _check_voter_retirement(
             assert "dependency_manifest" not in output
         elif settings["version"] == 5:
             (scope_manifest,) = output["dependency_manifest"]["scopes"]
+            expected_spools = {
+                (row["ref"], digest): spool["key_dependency"]
+                for row in report["copies"]
+                for digest, spool in row.get("restore_spools", {}).items()
+            }
+            assert {
+                (resource["resource"]["ref"], component["member"]): component[
+                    "envelope"
+                ]
+                for resource in scope_manifest["resources"]
+                for component in resource["components"]
+                if component["role"] == "restore_spool"
+            } == expected_spools
             (archive_resource,) = [
                 entry
                 for entry in scope_manifest["resources"]
