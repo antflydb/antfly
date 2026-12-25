@@ -571,16 +571,22 @@ class RecoveryReceiptIndex:
             return ("s3", source["object_key"], source["version_id"])
         return ("gcs", source["name"], source["generation"])
 
-    def register(self, row):
-        source = row["resource"]
+    @staticmethod
+    def recovery_kind(source):
+        """Classify an audited resource before requiring or consuming a receipt."""
         fmt = source.get("format")
         if fmt == "directory_key":
-            kind = "voter_recovery"
-        elif fmt in ROOT_MEMBERS:
-            kind = "artifact_recovery"
-        elif fmt == TENANT_SNAPSHOT or fmt in BACKUP_FORMATS or "object_key" in source:
-            kind = "backup_recovery"
-        else:
+            return "voter_recovery"
+        if fmt in ROOT_MEMBERS:
+            return "artifact_recovery"
+        if fmt == TENANT_SNAPSHOT or fmt in BACKUP_FORMATS or "object_key" in source:
+            return "backup_recovery"
+        return None
+
+    def register(self, row):
+        source = row["resource"]
+        kind = self.recovery_kind(source)
+        if kind is None:
             return
         key = self.identity(source)
         required = self.pending.setdefault(kind, {})

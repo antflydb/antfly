@@ -14066,6 +14066,13 @@ external copies and approves the SDK resolver used to authenticate them.
 Use a Cloud KMS key family resource name with a separate numeric version.
 Opaque references match retirement targets as a whole across versions.
 
+A rolling restart with any retained tenant chain requires a version 5
+or newer retirement plan with `backup_recovery` and a version 2 recovery
+report. This applies even when the CLI inventory has no other backups.
+An audited empty tenant directory adds no restore requirement. Missing
+or incomplete tenant evidence blocks both the next rolling checkpoint
+and final clearance.
+
 When the plan requires `backup_recovery`, supply a receipt per chain.
 Use the local scope's `inventory_sha256`, the chain's `{"ref":"archive-042"}`
 as `source` and the pinned SDK report digest as `sha256`. Restore the

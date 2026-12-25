@@ -1178,11 +1178,16 @@ a fresh checkpoint sequence.
 
 | Audited copies | Required report |
 |---|---|
-| Local backups, S3 versions or GCS generations including soft-deleted generations | `backup_recovery` in version 5 or later |
+| Local backups, tenant snapshot chains, S3 versions or GCS generations including soft-deleted generations | `backup_recovery` in version 5 or later |
 | Compute Engine snapshots, EBS snapshots or AWS Backup recovery points | `snapshot_recovery` in version 6 or later |
 | Local artifact roots or Pgwire spools | `artifact_recovery` in version 4 or later, mandatory from version 7 |
 
-Confirmed local destructions and empty cloud prefixes require no backup
+For each tenant chain in `tenant_backups`, restore the base and its
+optional increment together. In the version 2 report, use the local
+inventory digest, the chain reference as `source.ref` and the pinned
+SDK inventory digest as `sha256`. Include this report even when the
+local audit lists only directory keys. A verified empty tenant root,
+confirmed local destructions and empty cloud prefixes require no backup
 drill. Live disks and volumes alone require no snapshot drill. The verifier
 checks only the scopes in the trusted inventory. Reconcile that inventory
 with the deployment before approving it.

@@ -6717,6 +6717,94 @@ def test_rolling_plan_requires_retained_local_drill(voter_plan, backup_plan):
     assert_missing_rolling_drill(reconcile, "backup_recovery")
 
 
+def test_rolling_empty_tenant_root_needs_no_restore(rolling_plan, tmp_path):
+    plan, _, _, reconcile = rolling_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    scope.update(tenant_backup_roots=["retained"], tenant_backups=[])
+    (tmp_path / "retained").mkdir()
+    assert reconcile(dependency_manifest=True)["status"] == evidence.CLEAR
+    assert reconcile(rotation_progress=True)["status"] == evidence.PROGRESS
+
+
+def test_local_recovery_formats_match_manifest():
+    copies = [
+        dict(format=fmt, status="verified_other_key")
+        for fmt in (*evidence.BACKUP_FORMATS, *evidence.ARTIFACT_ROOTS, "directory_key")
+    ]
+    checks = {
+        copy["format"]: kind
+        for kind, copy in evidence.local_recovery_units({}, {"copies": copies})
+    }
+    assert checks == {
+        **dict.fromkeys(evidence.BACKUP_FORMATS, "backup_recovery"),
+        **dict.fromkeys(evidence.ARTIFACT_ROOTS, "artifact_recovery"),
+        "directory_key": "voter_recovery",
+    }
+
+
+@pytest.mark.parametrize("segment", [False, True])
+def test_rolling_tenant_only_backup_requires_drill(rolling_plan, tmp_path, segment):
+    plan, reports, _, reconcile = rolling_plan
+    pin = add_tenant_backup(plan, tmp_path, segment=segment)
+    assert_missing_rolling_drill(reconcile, "backup_recovery")
+    checkpoint = tmp_path / "progress.json"
+    blocked = reconcile(rotation_progress=True, checkpoint_out=checkpoint)
+    assert blocked["status"] == evidence.UNVERIFIED
+    assert not checkpoint.exists()
+
+    report = reports["local"]
+    receipt = dict(
+        scope_id="local",
+        source={"ref": pin["ref"]},
+        inventory_sha256=report["inventory_sha256"],
+        sha256=pin["sha256"],
+        recovered_at=report["completed_at"],
+        restored=True,
+        cold_reopen=True,
+        data_verified=True,
+    )
+    path = tmp_path / "tenant-recovery.json"
+    plan["version"] = 5
+
+    def publish(version, rows):
+        raw = json.dumps(
+            dict(version=version, recovery_identity="operator", copies=rows)
+        ).encode()
+        path.write_bytes(raw)
+        plan["backup_recovery"] = dict(
+            path=path.name,
+            recovery_identity="operator",
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+
+    for version, rows in (
+        (1, [receipt]),
+        (2, []),
+        (2, [dict(receipt, sha256="ff" * 32)]),
+    ):
+        publish(version, rows)
+        result = reconcile(dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        assert reconcile(rotation_progress=True)["status"] == evidence.UNVERIFIED
+
+    publish(2, [receipt])
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+    assert result["fleet"]["backup_recovery"]["copy_count"] == 1
+    local = manifest_scopes(result)["local"]
+    tenant = next(
+        row for row in local["resources"] if row["resource"].get("ref") == pin["ref"]
+    )
+    assert (
+        tenant["backup_recovery"]["report_sha256"] == plan["backup_recovery"]["sha256"]
+    )
+    progress = reconcile(rotation_progress=True, checkpoint_out=checkpoint)
+    assert progress["status"] == evidence.PROGRESS
+    assert reconcile(resume_from=checkpoint)["status"] == evidence.CLEAR
+
+
 def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
     voter_plan, compute_plan
 ):

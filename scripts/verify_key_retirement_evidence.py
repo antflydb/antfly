@@ -2769,14 +2769,23 @@ def check_local_mounts(reports, restored, result, generations, verify):
             )
 
 
-def local_recovery_check(copy):
-    if copy["status"] == "destruction_confirmed":
-        return None
-    if copy["format"] in BACKUP_FORMATS:
-        return "backup_recovery"
-    if copy["format"] in ARTIFACT_ROOTS:
-        return "artifact_recovery"
-    return None
+def local_recovery_units(entry, report):
+    """Use the same recovery units for drill selection and receipt matching."""
+    # A tenant chain lives in the SDK inventory, outside the CLI copy list.
+    # Its digest binds the base and any segment as one restore operation.
+    for pin in entry.get("tenant_backups", ()):
+        chain = {
+            "format": tenant_backups.TENANT_SNAPSHOT,
+            "ref": pin["ref"],
+            "expected_sha256": pin["sha256"],
+        }
+        yield RecoveryReceiptIndex.recovery_kind(chain), chain
+    for copy in report["copies"]:
+        if copy["status"] == "destruction_confirmed":
+            continue
+        kind = RecoveryReceiptIndex.recovery_kind(copy)
+        if kind is not None:
+            yield kind, copy
 
 
 def require_rolling_drills(reports, recoveries):
@@ -2786,9 +2795,8 @@ def require_rolling_drills(reports, recoveries):
         missing.add("snapshot_recovery")
     for entry, report, _ in reports.values():
         if entry["audit"] == LOCAL:
-            for copy in report["copies"]:
-                check = local_recovery_check(copy)
-                if check and check not in recoveries:
+            for check, _ in local_recovery_units(entry, report):
+                if check not in recoveries:
                     missing.add(check)
         elif (
             entry["audit"] in (S3, GCS)
@@ -2807,8 +2815,8 @@ def match_artifact_recovery(recovery, raw, reports, now):
     for scope_id, (entry, report, _) in reports.items():
         if entry["audit"] != LOCAL:
             continue
-        for copy in report["copies"]:
-            if local_recovery_check(copy) != "artifact_recovery":
+        for check, copy in local_recovery_units(entry, report):
+            if check != "artifact_recovery":
                 continue
             required[scope_id, copy["ref"]] = (
                 entry["inventory_sha256"],
@@ -2910,20 +2918,22 @@ def match_backup_recovery(
                 if isinstance(digest, str) and binding[0] == "directory_key"
             )
         completed = timestamp(report["completed_at"])
-        for pin in entry.get("tenant_backups", ()):
-            if rolling and version != 2:
-                raise ValueError("rolling tenant recovery requires version 2 receipts")
-            required[scope_id, (("ref", pin["ref"]),)] = (
-                entry["inventory_sha256"],
-                pin["sha256"],
-                completed,
-                None,
+        units = (
+            (
+                copy
+                for check, copy in local_recovery_units(entry, report)
+                if check == "backup_recovery"
             )
-        for copy in report["copies"]:
+            if entry["audit"] == LOCAL
+            else report["copies"]
+        )
+        for copy in units:
             if entry["audit"] == LOCAL:
-                if local_recovery_check(copy) != "backup_recovery":
-                    continue
                 if rolling and version != 2:
+                    if copy["format"] == tenant_backups.TENANT_SNAPSHOT:
+                        raise ValueError(
+                            "rolling tenant recovery requires version 2 receipts"
+                        )
                     raise ValueError(
                         "rolling local backup recovery requires version 2 receipts"
                     )
