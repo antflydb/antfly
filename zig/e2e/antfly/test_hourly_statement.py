@@ -303,6 +303,39 @@ def check_activation_probes(probes):
     )
 
 
+def check_fresh_setup(state, evidence):
+    # Fresh tables have no serving protocol before activation. Only allow
+    # the empty-table span rejection, evidenced by this one request's log.
+    # Any other unavailable response, or any legacy result, is a failure.
+    assert state in ("active", "http_503"), state
+    failures = re.findall(rb"statement_failure phase=(\w+) cause=(\w+)", evidence)
+    if state == "active":
+        assert not failures, failures
+        return
+    assert failures == [
+        (b"span", b"StorageReadTemporarilyUnavailable"),
+        (b"hosted_attempt", b"StorageReadTemporarilyUnavailable"),
+    ], failures
+
+
+def test_fresh_setup_requires_pending_span_evidence():
+    pending = (
+        b"statement_failure phase=span cause=StorageReadTemporarilyUnavailable\n"
+        b"statement_failure phase=hosted_attempt cause=StorageReadTemporarilyUnavailable\n"
+    )
+    check_fresh_setup("http_503", pending)
+    check_fresh_setup("active", b"")
+    for state, evidence in (
+        ("http_503", b""),
+        ("http_503", pending.replace(b"span", b"pin")),
+        ("query_503", pending),
+        ("active", pending),
+        ("legacy", b""),
+    ):
+        with pytest.raises(AssertionError):
+            check_fresh_setup(state, evidence)
+
+
 def test_activation_failure_survives_successful_probe():
     check_activation_probes(Counter(legacy=1, active=1))
     for failure in ("http_503", "query_503"):
@@ -1579,7 +1612,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         deadline = started + 90
         probes = Counter()
         first_unavailable = {}
+        # Activation tests keep their stricter zero-unavailable contract.
+        fresh_setup = os.getenv(
+            "ANTFLY_HOURLY_ACTIVATION_SCAN"
+        ) == "fresh" and mode in ("tagged", "restart_indexed")
         while True:
+            if fresh_setup:
+                log = api._server.data_log_path
+                start_offset = log.stat().st_size
             response = api.s.post(
                 api.url + table + "/query",
                 json={
@@ -1603,6 +1643,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 # Record the same bounded phase diagnostics before teardown.
                 report_failure_phases()
             state = activated_read(response, shards)
+            if fresh_setup:
+                with log.open("rb") as stream:
+                    stream.seek(start_offset)
+                    check_fresh_setup(state, stream.read())
             probes[state] += 1
             if state in ("http_503", "query_503") and state not in first_unavailable:
                 # This synthetic table is still empty. Capture only the first
@@ -1646,7 +1690,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     check_statement_admission(path, boundaries)
                     check_activation_probes(probes)
                     return
-                check_activation_probes(probes)
+                if not fresh_setup:
+                    check_activation_probes(probes)
                 boundaries.append((path.stat().st_size, "seed"))
                 break
             if mode != "activation" or state != "legacy":

@@ -147,6 +147,19 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   because four external Zig processes were detected at every sample.
   Run 1647 passed live and cold-restart reads at the acknowledged floor.
 
+- At `c0d77fa82c` run 1648 passed four split cases covering rollback,
+  copy overtaken with and without election, and a pending decision.
+  Run 1650 stopped at the legacy zero-failure setup assertion before
+  ingestion. On a fresh trace build, opt in to
+  `ANTFLY_HOURLY_ACTIVATION_SCAN=fresh` for tagged and restart fixtures.
+  During initial empty-table enrollment only, each HTTP 503 must have
+  exactly the expected span and enclosing admission rejections in that
+  request's log interval. Reject legacy, execution and unclassified
+  responses. The dedicated activation gate still counts every failure.
+  Run 1651 recorded 20 pre-activation rejections across three clusters,
+  then passed 266 restart-fixture reads and 359 and 242 tagged reads
+  on four and sixteen shards. No mixed batch was observed.
+
 ### Published admission design
 
 The HTTP default keeps the existing read barrier for legacy tables.
