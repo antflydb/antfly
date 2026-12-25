@@ -3671,7 +3671,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         published_admission: bool = false,
-        telemetry_statement_id: u64 = 0,
+        telemetry_statement_id: u128 = 0,
         admission_deadline_ns: ?u64,
         descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
@@ -4278,7 +4278,7 @@ pub const ProvisionedTableReadSource = struct {
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
         allow_recovery: bool = false,
         published_admission: bool = false,
-        telemetry_statement_id: u64 = 0,
+        telemetry_statement_id: u128 = 0,
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
         alloc: std.mem.Allocator,
         routes: []table_catalog.CatalogGroupRoute,
@@ -6610,12 +6610,19 @@ pub const ProvisionedTableReadSource = struct {
         const prepared = if (comptime hosted) &borrowed else span;
         // Decide on the original request. The shard planner removes minimums
         // and rewrites at_least to published after assigning the floor to us.
-        prepared.telemetry_statement_id = start_ns;
+        // Clock readings are local to one process. Keep them for timing only.
+        // The high bit distinguishes distributed IDs from legacy local IDs.
+        var trace_id: u128 = start_ns;
+        if (coordinator.io_impl) |io_impl| {
+            io_impl.io().random(std.mem.asBytes(&trace_id));
+            trace_id |= 1 << 127;
+        }
+        prepared.telemetry_statement_id = trace_id;
         prepared.published_admission = !joining and ordinaryPublication(req, consistency);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
         var admission_span = query_contract.operation_trace.Span.begin(.statement_admission);
-        admission_span.statement_id = start_ns;
+        admission_span.statement_id = trace_id;
         var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
             admission_span.failure = err;
             admission_span.finish(null);
@@ -6628,6 +6635,7 @@ pub const ProvisionedTableReadSource = struct {
             return err;
         };
         admission_span.finish(null);
+        pins.telemetry_statement_id = trace_id;
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
@@ -6708,7 +6716,7 @@ pub const ProvisionedTableReadSource = struct {
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
         var telemetry = query_contract.operation_trace.Span.begin(.ranked_execution);
-        var stats = query_contract.operation_trace.Execution{ .statement_id = start_ns, .admission = pins.admission, .shards = groups.len, .before_execution_ns = self.monotonicNs() -| start_ns };
+        var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .before_execution_ns = self.monotonicNs() -| start_ns };
         defer telemetry.finish(stats);
 
         var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
@@ -6717,7 +6725,10 @@ pub const ProvisionedTableReadSource = struct {
             return failure;
         };
         defer merged.deinit();
-        if (relation == null) try applyQueryPostProcessing(alloc, req, &merged, &meta, runtime);
+        if (relation == null) applyQueryPostProcessing(alloc, req, &merged, &meta, runtime) catch |failure| {
+            telemetry.failure = failure;
+            return failure;
+        };
         const Handoff = struct {
             cohort: @TypeOf(pins),
             source: @TypeOf(self),
@@ -6742,12 +6753,21 @@ pub const ProvisionedTableReadSource = struct {
                 try checkQueryDeadline(state.request.*);
             }
         };
-        if (pins.readers.len == 0) return error.CatalogGenerationChanged;
+        if (pins.readers.len == 0) {
+            telemetry.failure = error.CatalogGenerationChanged;
+            return error.CatalogGenerationChanged;
+        }
         meta.revision_table_id = pins.readers[0].proof.table_id;
         meta.revision_domain = pins.revision_domain;
         if (pins.catalog_timeline) {
-            meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse return error.IndexRebuilding).lineage;
-            meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
+            meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse {
+                telemetry.failure = error.IndexRebuilding;
+                return error.IndexRebuilding;
+            }).lineage;
+            meta.statement_read_time = @backingInt(pins.read_time orelse {
+                telemetry.failure = error.IndexRebuilding;
+                return error.IndexRebuilding;
+            });
         }
         stats.execution_ns = platform_time.monotonicNs() -| telemetry.start_ns;
         if (meta.aggregation_execution) |route| {
@@ -6755,7 +6775,10 @@ pub const ProvisionedTableReadSource = struct {
         }
         meta.execution_stats = stats;
         var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req };
-        try checkQueryDeadline(req);
+        checkQueryDeadline(req) catch |failure| {
+            telemetry.failure = failure;
+            return failure;
+        };
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
         return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate }) catch |failure| {
             telemetry.failure = failure;
@@ -12577,7 +12600,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             }
             for (slots, readers[start..end]) |slot, entry| {
                 if (statement_id.stats) |stats| {
-                    query_contract.operation_trace.worker(statement_id.id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
+                    query_contract.operation_trace.worker(stats.statement_id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
                     stats.observe(entry.proof.group_id, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.trace.same_thread, slot.trace.backend_ns);
                 }
                 if (slot.failure == null) finished += 1;

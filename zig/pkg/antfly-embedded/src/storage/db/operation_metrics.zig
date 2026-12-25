@@ -65,6 +65,34 @@ pub fn scanned(rows: u64) void {
     _ = Scanned.get().fetchAdd(rows, .monotonic);
 }
 
+pub const Route = enum {
+    scan,
+    materialized_temporal,
+    scan_missing_temporal_index,
+    scan_stale_temporal_index,
+    scan_temporal_index_not_ready,
+    scan_temporal_schema_changed,
+    scan_temporal_materialization_declined,
+    scan_temporal_budget,
+    scan_temporal_owner_unavailable,
+    scan_unproven_temporal_predicate,
+    scan_unsupported_temporal_shape,
+    other,
+};
+
+const routes = @typeInfo(Route).@"enum".field_names;
+const RouteCounts = @import("operation_state.zig").shared("antfly_aggregation_routes_v1", [routes.len]Counter, @splat(.init(0)), false);
+const Repins = @import("operation_state.zig").shared("antfly_statement_repins_v1", [2]Counter, @splat(.init(0)), false);
+
+pub fn recordRoute(route: Route) void {
+    _ = RouteCounts.get()[@backingInt(route)].fetchAdd(1, .monotonic);
+}
+
+pub fn recordRetries(alignment: usize, interval: usize) void {
+    if (alignment != 0) _ = Repins.get()[0].fetchAdd(alignment, .monotonic);
+    if (interval != 0) _ = Repins.get()[1].fetchAdd(interval, .monotonic);
+}
+
 const HttpFailures = @import("operation_state.zig").shared("antfly_http_failures_v1", [2]Counter, @splat(.init(0)), false);
 pub fn httpFailure(status: u16) void {
     const i: usize = switch (status) {
@@ -77,6 +105,14 @@ pub fn httpFailure(status: u16) void {
 
 pub fn writePrometheus(writer: *std.Io.Writer) !void {
     try writeCollection(writer, Operations.get());
+    try writer.writeAll("# HELP antfly_aggregation_executions_total Ranked aggregations by execution path.\n# TYPE antfly_aggregation_executions_total counter\n");
+    for (RouteCounts.get(), routes) |*counter, route| {
+        try writer.print("antfly_aggregation_executions_total{{route=\"{s}\"}} {d}\n", .{ route, counter.load(.monotonic) });
+    }
+    try writer.writeAll("# HELP antfly_statement_repins_total Reader reacquisitions for statements reaching ranked execution.\n# TYPE antfly_statement_repins_total counter\n");
+    for (Repins.get(), [_][]const u8{ "alignment", "interval" }) |*counter, reason| {
+        try writer.print("antfly_statement_repins_total{{reason=\"{s}\"}} {d}\n", .{ reason, counter.load(.monotonic) });
+    }
     try writer.writeAll("# HELP antfly_http_availability_failures_total Completed API responses with status 503 or 504.\n# TYPE antfly_http_availability_failures_total counter\n");
     for (HttpFailures.get(), 503..) |*counter, status| {
         try writer.print("antfly_http_availability_failures_total{{status=\"{d}\"}} {d}\n", .{ status, counter.load(.monotonic) });

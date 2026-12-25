@@ -135,11 +135,14 @@ def spans(record, prefix, offset=None):
         if start <= 0 or start + wall >= 2**64:
             continue
         statement = event.get("trace_id" if flight else "statement_id")
-        trace = (
-            prefix + f"{statement:016x}"
-            if number(statement) and statement
-            else secrets.token_hex(16)
-        )
+        # Distributed IDs survive separate exporter invocations. Legacy
+        # monotonic IDs must stay scoped to one server lifetime.
+        if type(statement) is int and 2**127 <= statement < 2**128:
+            trace = f"{statement:032x}"
+        elif number(statement) and statement:
+            trace = prefix + f"{statement:016x}"
+        else:
+            trace = secrets.token_hex(16)
         attrs = []
 
         def attr(name, value, attrs=attrs):

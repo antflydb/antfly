@@ -78,7 +78,7 @@ pub const Client = struct {
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
     group_id: u64 = 0,
-    telemetry_statement_id: u64 = 0,
+    telemetry_statement_id: u128 = 0,
 
     fn create(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !*Client {
         // Table names are escaped at the path boundary, not interpolated raw.
@@ -517,7 +517,7 @@ pub const Client = struct {
         var header_count: usize = 3;
         // Correlation only. Never include credentials, handles or route
         // claims in the diagnostic context or use it to select a reader.
-        var diagnostic: [20]u8 = undefined;
+        var diagnostic: [39]u8 = undefined;
         if (self.telemetry_statement_id != 0) {
             header_storage[header_count] = .{ .name = "x-antfly-statement-id", .value = try std.fmt.bufPrint(&diagnostic, "{d}", .{self.telemetry_statement_id}) };
             header_count += 1;

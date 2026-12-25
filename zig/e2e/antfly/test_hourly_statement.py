@@ -1177,6 +1177,7 @@ def check_operation_logs(path, table_name, shards):
     # This fixture uses threshold zero to make the checks independent of
     # host speed. Do not print raw logs when a redaction check fails.
     seen = Counter()
+    admitted = set()
     with path.open(errors="replace") as stream:
         for line in stream:
             pos = line.find('{"event":"slow_operation"')
@@ -1189,10 +1190,14 @@ def check_operation_logs(path, table_name, shards):
             kind = record["operation"]
             assert record["inclusive_wall_ns"] >= record["wall_ns"] >= 0
             assert record["thread_cpu_ns"] is None or record["thread_cpu_ns"] >= 0
+            if kind == "statement_admission":
+                admitted.add(record["statement_id"])
             if kind == "ranked_execution":
                 execution = record["execution"]
                 assert execution["shards"] == shards
                 assert execution["statement_id"] == record["statement_id"] > 0
+                assert record["statement_id"] in admitted
+                assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
                 assert record["rows_scanned"] >= 0
             seen[kind] += 1
@@ -2245,6 +2250,15 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 ):
                     assert "antfly_operation_thread_cpu_samples_total{" in metrics.text
                     assert "antfly_operation_thread_cpu_seconds_total{" in metrics.text
+                    assert (
+                        'antfly_statement_repins_total{reason="alignment"}'
+                        in metrics.text
+                    )
+                    assert re.search(
+                        r'^antfly_aggregation_executions_total\{route="materialized_temporal"\} [1-9]',
+                        metrics.text,
+                        re.MULTILINE,
+                    )
                     print("hourly operation counts", observed, flush=True)
                     break
                 assert time.monotonic() < deadline, observed

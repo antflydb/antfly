@@ -884,6 +884,7 @@ pub fn Cohort(comptime Pin: type) type {
         readers: []Reader(Pin),
         parallel: ?*ParallelCapture = null,
         revision_domain: ?[16]u8 = null,
+        telemetry_statement_id: u128 = 0,
         admission: ?@import("antfly_local_sources").api_query_contract.operation_trace.Admission = null,
         catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,

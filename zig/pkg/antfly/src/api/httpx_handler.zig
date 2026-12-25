@@ -5852,7 +5852,7 @@ pub const AntflyApiHandler = struct {
         var rpc_span = query_contract.operation_trace.Span.begin(.retained_rpc);
         rpc_span.shard = route.route.group_id;
         if (ctx.header("x-antfly-statement-id")) |raw| {
-            if (raw.len <= 20) rpc_span.statement_id = std.fmt.parseInt(u64, raw, 10) catch 0;
+            if (raw.len <= 39) rpc_span.statement_id = std.fmt.parseInt(u128, raw, 10) catch 0;
         }
         defer rpc_span.finish(null);
         const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{

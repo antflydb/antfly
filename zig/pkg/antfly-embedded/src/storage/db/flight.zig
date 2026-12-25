@@ -61,7 +61,9 @@ pub const Event = struct {
     wall_ns: u64,
     /// Thread CPU duration, if measured on the same thread at both ends.
     cpu_ns: ?u64 = null,
-    trace_id: u64 = 0,
+    // The recorder guard protects this non-atomic ID. Keep the array
+    // stride at 72 bytes on 64-bit hosts to retain the full incident window.
+    trace_id: u128 align(8) = 0,
     shard: u64 = 0,
     rows: u64 = 0,
     outcome: Outcome = .ok,
@@ -201,7 +203,7 @@ pub const Recorder = struct {
 };
 
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v2", Recorder, .{}, false).get();
+    return @import("operation_state.zig").shared("antfly_operation_flight_v3", Recorder, .{}, false).get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {

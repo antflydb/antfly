@@ -90,3 +90,31 @@ def test_ignore_unrelated_log_payload_and_invalid_time():
     assert not export(io.BytesIO(line.replace(b"1000", b"0")), out)
     assert export(io.BytesIO(line), out) == 1
     assert '"intValue": "92"' in out.getvalue()
+
+
+def test_statement_across_independent_servers():
+    def exported(operation, statement, offset):
+        data = {
+            "event": "slow_operation",
+            "operation": operation,
+            "statement_id": statement,
+            "start_ns": 120,
+            "clock_offset_ns": offset,
+            "wall_ns": 15,
+        }
+        out = io.StringIO()
+        assert export(io.BytesIO(json.dumps(data).encode()), out) == 1
+        return json.loads(out.getvalue())["resourceSpans"][0]["scopeSpans"][0]["spans"][
+            0
+        ]
+
+    statement = 2**127 + 891
+    coordinator = exported("statement_admission", statement, 500)
+    owner = exported("retained_rpc", statement, 510)
+    assert coordinator["traceId"] == owner["traceId"] == f"{statement:032x}"
+    assert coordinator["spanId"] != owner["spanId"]
+    assert coordinator["startTimeUnixNano"] != owner["startTimeUnixNano"]
+    assert (
+        exported("statement_admission", 17, 500)["traceId"]
+        != exported("retained_rpc", 17, 510)["traceId"]
+    )

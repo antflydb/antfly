@@ -68,20 +68,7 @@ pub const Admission = struct {
     slowest_wave_ns: u64 = 0,
 };
 
-pub const Route = enum {
-    scan,
-    materialized_temporal,
-    scan_missing_temporal_index,
-    scan_stale_temporal_index,
-    scan_temporal_index_not_ready,
-    scan_temporal_schema_changed,
-    scan_temporal_materialization_declined,
-    scan_temporal_budget,
-    scan_temporal_owner_unavailable,
-    scan_unproven_temporal_predicate,
-    scan_unsupported_temporal_shape,
-    other,
-};
+pub const Route = metrics.Route;
 
 pub const Execution = struct {
     aggregation_route: ?Route = null,
@@ -94,7 +81,7 @@ pub const Execution = struct {
     wave_tail_lock_wait_ns: u64 = 0,
     longest_wave_ns: u64 = 0,
     longest_wave_last_shard: ?u64 = null,
-    statement_id: u64 = 0,
+    statement_id: u128 = 0,
     admission: ?Admission = null,
     worker_backend_lock_wait_ns: u64 = 0,
     slowest_backend_lock_wait_ns: u64 = 0,
@@ -162,7 +149,7 @@ fn threshold() u64 {
 
 // Durations are measured at dispatch and on the worker. Keep phase
 // samples separate from the top-level duration to avoid double counting.
-pub fn worker(statement: u64, shard: u64, start: u64, queued: u64, wall: u64, cpu: ?u64, failed: bool) void {
+pub fn worker(statement: u128, shard: u64, start: u64, queued: u64, wall: u64, cpu: ?u64, failed: bool) void {
     metrics.record(.scheduler_wait, queued, false);
     metrics.record(.shard_execution, wall, failed);
     metrics.recordCpu(.shard_execution, cpu);
@@ -231,7 +218,7 @@ pub const Span = struct {
     recovery: ?*const Recovery = null,
     failure: ?anyerror = null,
     rows: ?u64 = null,
-    statement_id: u64 = 0,
+    statement_id: u128 = 0,
     shard: u64 = 0,
 
     pub fn begin(op: metrics.Operation) Span {
@@ -243,6 +230,10 @@ pub const Span = struct {
         const elapsed = end -| self.start_ns;
         metrics.record(self.op, elapsed, self.failure != null);
         if (self.rows) |n| metrics.scanned(n);
+        if (execution) |stats| {
+            if (stats.aggregation_route) |route| metrics.recordRoute(route);
+            if (stats.admission) |adm| metrics.recordRetries(adm.alignment_repins, adm.interval_repins);
+        }
         const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed;
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
         const slow = inclusive >= threshold();
@@ -275,7 +266,7 @@ pub const Span = struct {
             .outcome = if (self.failure != null) .failed else .ok,
         }, inclusive >= 5 * std.time.ns_per_s);
         if (!slow and self.failure == null) return;
-        var buf: [3072]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         var out = std.Io.Writer.fixed(&buf);
         std.json.Stringify.value(.{
             .event = if (slow) @as([]const u8, "slow_operation") else "operation_error",

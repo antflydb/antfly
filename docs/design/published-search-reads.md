@@ -57,11 +57,12 @@ backend lock measurement covers instrumented LSM mutex acquisition only.
 (default 1000). Slow and failed instrumented operations emit JSON with
 operation kind, elapsed time, thread CPU where available and error name.
 Ranked execution reports both span wall time and wall time including
-preparation. Match the process-local statement ID and coordinator to
-correlate admission, ranked work, temporal workers and post-prepare owner
-RPCs. The ID is diagnostic only, is not globally unique and carries no
-authorization. Values from different monotonic clocks cannot be ordered
-across machines.
+preparation. Coordinators with I/O generate a random statement ID
+with bit 127 set. Admission, ranked execution, temporal workers and
+post-prepare retained owner RPCs carry this ID. Preserve integer precision
+when reading JSON. Local paths without I/O can emit process-local clock
+IDs. IDs carry no authorization or visibility information. Values from
+different monotonic clocks cannot be ordered across machines.
 
 Scrape the health listener's `/metrics` after its refresh interval. Check
 `antfly_operation_duration_seconds`, `antfly_operation_failures_total`,
@@ -94,9 +95,54 @@ The converter never contacts a collector. It estimates Unix timestamps
 from the event's clock offset and preserves monotonic durations. Clock
 corrections can move spans relative to each other. For older logs supply
 `--clock-offset-ns` only with a known capture-time clock calibration.
-Only records with a shared nonzero statement ID in the same invocation
-share a trace. These are partial spans without inferred parentage.
+Distributed IDs map to the same 32 hex digits in separate exports.
+Local IDs receive a random per-invocation prefix. These are partial spans without inferred parentage.
 Incident windows can repeat slow events. Use metrics for counts.
+
+#### Availability and sampling
+
+Count returned HTTP 503 and 504 responses at the direct, linked, hosted
+and host authorization boundaries via `antfly_http_availability_failures_total`.
+Match the status to `availability_failure` logs. Causes come from a fixed
+list. Unrecognized bodies produce `unclassified_timeout` or
+`unclassified_unavailable`. These counters exclude errors synthesized
+outside the handler and failures embedded in successful HTTP envelopes.
+`antfly_aggregation_executions_total` counts ranked aggregation paths
+including fallback reasons. `antfly_statement_repins_total` distinguishes
+alignment and interval retries for requests reaching ranked execution.
+
+During a local reproduction run
+`python3 scripts/profile_execution.py PID --seconds 60 --period-ms 100`
+alongside the affected server. The sampler keeps at most 1,200 observations
+by default and prints JSON lines at completion. Each observation counts
+thread states and sums CPU deltas for threads seen at both endpoints.
+Sampling stops on process replacement. At most 1,024 threads contribute
+per observation. Use Unix time for approximate alignment with the trace.
+Linux reports runnable delay when scheduler accounting is available.
+macOS reports null for this metric. State counts include idle workers.
+This sampler cannot identify a blocked call stack or charge a wait to a
+specific request. Run performance controls without sampling.
+
+#### Incremental diagnostics comparison on main
+
+Run 1751 alternated the stripped Debug builds from 1746 and 1750b in
+A/B/B/A order. Each local Raft fixture used the `stress-medium` case
+with timeline activation, forced scans, 12,000 rows, 16 shards, four
+readers and 32 replacements. Sampling, verbose logs and diagnostic
+scrapes were off. Both builds retained terminal tracing support, default
+slow-operation logging, counters and the ring buffer.
+
+| Build | Reads/s | Read p99 ms | Materialized p99 ms | Exact p99 ms | Batch p99 ms |
+|---|---:|---:|---:|---:|---:|
+| 1746 | 37.71 | 375 | 232 | 409 | 307 |
+| 1750b | 39.69 | 421 | 372 | 473 | 369 |
+| 1750b | 37.33 | 415 | 223 | 442 | 262 |
+| 1746 | 38.48 | 375 | 220 | 464 | 269 |
+
+All 1,161 reads passed and all 140 decisions retired. Overall read p99
+increased in both candidate runs. Exact scans had only 23–30 observations
+per run. Repeat with larger optimized samples and an uninstrumented
+control before attributing the increase or clearing the overhead gate.
 
 #### Diagnosing the full workload
 
@@ -545,6 +591,9 @@ Qualification must still include contention for storage and peer RPCs.
 | Full #2164 on `86d8c8789f` | Run 1743 completed 26,283 correct reads during 1,200 replacements in 585.375 s. No public failures. 1,224 decisions retired and 13 commits during one exact scan. Eight internal recovery reads unavailable (six resolution and two coordinator) | Main functional pass, recovery open |
 | Load and resources in run 1743 | Peak combined RSS 2,126,944 KiB and allocated disk 898,908 KiB. Eight metadata WAL drops. After retirement data disk fell from 761,592 to 630,560 KiB over 60 s. P99 materialized 460 ms, forced exact 6,636 ms, batch 1,125 ms. Three additional stale-index fallbacks | Resource fixture pass, latency open |
 | Merge of `fffcdac7a2` into `86d8c8789f` | Regenerated SDK and tested its oapi package. Run 1742 passed all 124 stripped fresh build steps and 154 tests with no reported leaks | Main component pass |
+| Statement tracing and admission counters | Build 1747 exceeded the recorder budget. Run 1749 restored the 20 KiB bound at 128 events. Run 1750b passed 124 steps and 157 tests plus both timeout cases. Run 1752 verified matched admission and execution IDs, CPU metrics, aggregation routes, CLI profiles and redaction on 4 and 16 shards. 511 reads, 44 retirements, no failures. Mach-O still warns about duplicate weak accessors | Partial. Cross-process OTLP correlation tested with synthetic owner records. Full remote and hosted coverage outstanding |
+| Sampling | Run 1748 sampled a local Raft data process for six seconds. 57 samples, up to 71 paired threads, no truncation. Eight exporter and sampler tests passed including live Darwin and synthetic Linux counters. 33 hourly helper tests passed | Linux live sampling and request-level off-CPU stack attribution outstanding |
+| HTTP availability on main | Run 1746 at `b0bec3221c` passed all 124 steps and 157 Zig tests. The isolated Raft deadline fixture initially lacked owner enrollment. Run 1746b enrolled the owner and verified one event and one counter increment per forced timeout on one and two shards | HTTP 504 verified locally. Full 503 cause coverage outstanding |
 | Native execution telemetry before Azure merge | Run 1734 passed 154 Zig tests including the recorder, profile opt-in, metrics and retained reads. Run 1738 rebuilt the CLI for aggregation-only queries. Run 1740 verified CLI profiles, Prometheus worker and scan samples, positive physical row counts and JSON logs at threshold zero. Four and sixteen shards returned 253 and 512 correct reads across 40 replacements. All 44 decisions retired | Main functional checks only |
 | Intermittent recovery | Runs 1736 and 1739 still observed one and two unavailable internal recovery reads respectively. Run 1737 aborted and retired a QuePaxa orphan after 59 exact reads via separate fence and pin calls. This does not qualify the single-RPC path or explain the prior 504 | Open |
 | Cross-module telemetry | Runs 1729–1730 showed zero query counts despite completed execution. Run 1732 observed both query and ranked counters after sharing collectors. The four-shard and sixteen-shard fixtures verified 246 and 580 reads with 40 total replacements and 44 retirements. No public failures. One unavailable coordinator recovery read | Intermediate main build only |
