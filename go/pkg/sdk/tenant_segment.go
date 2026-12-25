@@ -209,7 +209,7 @@ func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, che
 	if head < cursor.After {
 		return errTenantBackup
 	}
-	var first *TenantLogEntry
+	var open tenantCommitIdentity
 	var frames tenantFrameBuffer
 	for cursor.After < head {
 		if err := ctx.Err(); err != nil {
@@ -224,8 +224,7 @@ func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, che
 		if _, err := validateTenantLog(&page, &cursor); err != nil {
 			return err
 		}
-		first, err = checkTenantFragment(first, &e, head)
-		if err != nil {
+		if err := open.accept(&e, head); err != nil {
 			return err
 		}
 		if err := emit(&e); err != nil {
@@ -234,7 +233,7 @@ func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, che
 		cursor.After = position
 	}
 	var extra [1]byte
-	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || first != nil {
+	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || open.last != 0 {
 		return errTenantBackup
 	}
 	return ctx.Err()

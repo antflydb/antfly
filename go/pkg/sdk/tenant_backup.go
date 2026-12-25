@@ -212,7 +212,7 @@ func (c *AntflyClient) AdvanceTenantBackup(ctx context.Context, raw []byte) ([]b
 // A segment ends at the first observed head even when the source keeps writing.
 func (c *AntflyClient) streamTenantLog(ctx context.Context, s tenantSnapshot, begin func(uint64) error, emit func(*TenantLogEntry) error) error {
 	var head uint64
-	var first *TenantLogEntry
+	var open tenantCommitIdentity
 	for initial := true; initial || s.Cursor.After < head; initial = false {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -235,8 +235,7 @@ func (c *AntflyClient) streamTenantLog(ctx context.Context, s tenantSnapshot, be
 			}
 			break
 		}
-		first, err = checkTenantFragment(first, page.Entry, head)
-		if err != nil {
+		if err := open.accept(page.Entry, head); err != nil {
 			return err
 		}
 		if err := emit(page.Entry); err != nil {
@@ -244,25 +243,27 @@ func (c *AntflyClient) streamTenantLog(ctx context.Context, s tenantSnapshot, be
 		}
 		s.Cursor.After = page.Cursor
 	}
-	if first != nil {
+	if open.last != 0 {
 		return errTenantDelivery
 	}
 	return nil
 }
 
-func checkTenantFragment(first, e *TenantLogEntry, head uint64) (*TenantLogEntry, error) {
-	if first == nil {
-		if e.Sequence != e.First || e.Last > head {
-			return nil, errTenantDelivery
+// validateTenantLog has already checked consecutive nonzero sequence
+// numbers. A zero last position therefore means no open commit.
+func (open *tenantCommitIdentity) accept(entry *TenantLogEntry, head uint64) error {
+	if open.last == 0 {
+		if entry.Sequence != entry.First || entry.Last > head {
+			return errTenantDelivery
 		}
-		first = e
-	} else if !sameTenantCommit(first, e) {
-		return nil, errTenantDelivery
+		*open = entry.commitIdentity()
+	} else if *open != entry.commitIdentity() {
+		return errTenantDelivery
 	}
-	if e.Sequence == e.Last {
-		return nil, nil
+	if entry.Sequence == entry.Last {
+		*open = tenantCommitIdentity{}
 	}
-	return first, nil
+	return nil
 }
 
 func (s *tenantSnapshot) validateEntry(e *TenantLogEntry) error {

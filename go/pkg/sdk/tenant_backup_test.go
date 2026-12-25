@@ -1245,3 +1245,43 @@ func TestMigrateTenantBackupPublication(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantBackupCommitIdentity(t *testing.T) {
+	first := TenantLogEntry{Sequence: 7, First: 7, Last: 8, Generation: 9, Epoch: 10, Schema: 11, Inserts: map[string]json.RawMessage{"doc": json.RawMessage(`{"data":true}`)}}
+	next := first
+	next.Sequence = 8
+	next.Inserts = map[string]json.RawMessage{}
+	var open tenantCommitIdentity
+	if open.accept(&next, 8) == nil || open.accept(&first, 7) == nil {
+		t.Fatal("accepted partial commit")
+	}
+	if err := open.accept(&first, 8); err != nil {
+		t.Fatal(err)
+	}
+	first = TenantLogEntry{}
+	for _, change := range []func(*TenantLogEntry){
+		func(e *TenantLogEntry) { e.First++ },
+		func(e *TenantLogEntry) { e.Last++ },
+		func(e *TenantLogEntry) { e.Generation++ },
+		func(e *TenantLogEntry) { e.Epoch++ },
+		func(e *TenantLogEntry) { e.Schema++ },
+	} {
+		changed := next
+		change(&changed)
+		if open.accept(&changed, 9) == nil {
+			t.Fatal("accepted changed commit")
+		}
+	}
+	if err := open.accept(&next, 8); err != nil || open != (tenantCommitIdentity{}) {
+		t.Fatal("unfinished commit", err)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		begin := next
+		begin.Sequence = 7
+		if open.accept(&begin, 8) != nil || open.accept(&next, 8) != nil {
+			panic("invalid commit")
+		}
+	}); allocs != 0 {
+		t.Fatalf("commit tracking allocated %v times", allocs)
+	}
+}
