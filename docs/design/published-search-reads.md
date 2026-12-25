@@ -303,6 +303,20 @@ physical storage. A cold lookup revalidates the current mount under the
 driver lock and seeds only completed storage progress. The observation
 is local and cannot authorize a linearizable read.
 
+Recovery reuses the applied-read tracker for a narrower purpose. Under
+the driver mutex, certify that the nonzero completed position is within
+the committed prefix and belongs to the current leader term. Newer
+entries can already be queued. Follow the monotonic completed position
+while that mount and leadership observation remain live. A published
+reader alone cannot establish the current-term requirement. A new term
+needs a new applied entry and mount retirement clears the binding.
+A busy cold driver yields a retryable observation before catalog work.
+
+This cursor authorizes only continuing a maintenance job. Participant
+reads retain their quorum round and exact validation. Each proposal
+rechecks its original decision, ownership and admission gate. QuePaxa
+recovery continues to verify its mounted quorum independently.
+
 ### Commit acknowledgement
 
 For a fresh multi-shard public proposal, the coordinator applies COMMIT

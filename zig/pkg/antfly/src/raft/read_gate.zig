@@ -44,10 +44,14 @@ pub const AppliedReadTracker = struct {
         progress: ReadSafetyBarrier.Progress = .{},
         leader: ?*raft_engine.core.raft.Raft.LeadershipObservation = null,
         mount: u64 = 0,
+        // A published reader can lag the leader's first entry. Recovery
+        // must have observed application through an entry in this term.
+        current_term_applied: bool = false,
 
         fn detach(self: *@This()) void {
             if (self.leader) |leader| leader.release();
             self.leader = null;
+            self.current_term_applied = false;
         }
     };
 
@@ -177,7 +181,7 @@ pub const AppliedReadTracker = struct {
 
     /// Install under the driver mutex after checking the durable cursor.
     /// Retire with this mount's existing apply slot, never with a query.
-    pub fn bindLeader(self: *AppliedReadTracker, group: u64, mount: u64, node: *raft_engine.core.raft.Raft) !void {
+    pub fn bindLeader(self: *AppliedReadTracker, group: u64, mount: u64, node: *raft_engine.core.raft.Raft, applied_term: ?u64) !void {
         const leader = try node.observeLeadership(self.allocator);
         errdefer leader.release();
         lock(&self.mutex);
@@ -187,16 +191,28 @@ pub const AppliedReadTracker = struct {
         entry.detach();
         entry.mount = mount;
         entry.leader = leader;
+        entry.current_term_applied = applied_term != null and applied_term.? == leader.term;
     }
 
     /// Never touch driver-owned state here. Only noteApplied advances the
     /// cursor. Check revocation after sampling it so an overlapping step-down
     /// cannot pair a previous leader with a later completion.
     pub fn publishedPrefix(self: *AppliedReadTracker, group: u64) ?ReadSafetyBarrier.FrozenProof {
+        return self.observedPrefix(group, false);
+    }
+
+    /// A recovery cursor may advance only within a certified leader term.
+    /// This is not a quorum read or an admission proof for a proposal.
+    pub fn recoveryPrefix(self: *AppliedReadTracker, group: u64) ?ReadSafetyBarrier.FrozenProof {
+        return self.observedPrefix(group, true);
+    }
+
+    fn observedPrefix(self: *AppliedReadTracker, group: u64, require_current_term: bool) ?ReadSafetyBarrier.FrozenProof {
         lock(&self.mutex);
         defer self.mutex.unlock();
         if (!self.accepting) return null;
         const entry = self.applied_indexes.get(group) orelse return null;
+        if (require_current_term and !entry.current_term_applied) return null;
         const leader = entry.leader orelse return null;
         if (entry.progress.completed == 0 or !leader.current()) return null;
         return .{ .incarnation = self.incarnation, .term = leader.term, .applied_index = entry.progress.completed, .local_mount = entry.mount };

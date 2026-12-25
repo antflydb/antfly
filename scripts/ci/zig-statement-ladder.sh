@@ -61,6 +61,7 @@ zig build "${targets[@]}" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data runtime background worker capacity" \
+    -Dtest-filter="published Raft prefix survives driver contention" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
@@ -101,6 +102,7 @@ for required in \
     "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline bounds resolution scans to one transaction" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
+    "published Raft prefix survives driver contention but not leader or mount loss" \
     "data raft read safety barrier releases canceled decision readback" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \

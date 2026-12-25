@@ -8739,8 +8739,8 @@ pub const DataServer = struct {
             job.mark(.initial_proof);
             var budget = ObservationBudget{ .deadline = deadline };
             const proof = while (true) {
-                break captureFrozenReadProof(server, group) catch |err| {
-                    try server.waitForStatementObservation(&budget, err);
+                break server.captureRecoveryPrefix(group) catch |err| {
+                    try server.waitForStatementObservation(&budget, if (err == error.PublishedPrefixBusy) error.ReadUnavailable else err);
                     continue;
                 };
             };
@@ -8959,22 +8959,18 @@ pub const DataServer = struct {
                 self.job.mark(original);
                 return;
             }
-            if (!server.data_raft_mutex.tryLock()) {
-                self.job.mark(.driver_busy);
-                return error.ReadUnavailable;
-            }
-            defer server.data_raft_mutex.unlock();
-            // A prior send can itself have advanced the coordinator log.
-            // Only the maintenance cursor may follow that progress. Each
-            // subsequent proposal independently reacquires its exact gate.
             const group = self.job.decision.groups[0];
             self.job.mark(.completed_prefix);
-            const current = try server.captureFrozenReadProofLocked(group);
+            const current = server.captureRecoveryPrefix(group) catch |err| {
+                if (err == error.PublishedPrefixBusy) {
+                    self.job.mark(.driver_busy);
+                    return error.ReadUnavailable;
+                }
+                return err;
+            };
             self.job.mark(.continuation);
+            if (current.quepaxa != null) return error.SqlRelationOwnerChanged;
             try @import("statement_recovery.zig").checkContinuation(self.proof, current);
-            const host = server.data_raft.?.host.http_host.host;
-            self.job.mark(.leader_term);
-            if (try host.raftTermAt(group, current.applied_index) != current.term) return error.ReadUnavailable;
             self.proof = current;
             self.job.mark(original);
         }
@@ -18726,6 +18722,18 @@ pub const DataServer = struct {
         // driver access to bind leadership and seed the durable apply index.
         if (!self.data_raft_mutex.tryLock()) return if (expected != null) error.PublishedPrefixBusy else error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
+        const proof = try self.bindCompletedPrefixLocked(group, .published);
+        if (expected) |prior| try prior.validateRetained(proof);
+        return proof;
+    }
+
+    // Both consumers can tolerate new committed entries behind the apply
+    // queue. Only recovery requires an applied entry from this leader term.
+    fn bindCompletedPrefixLocked(self: *DataServer, group: u64, purpose: enum { published, recovery }) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        const apply = self.data_raft_apply orelse return error.NotLeader;
+        // A concurrent observer may have populated the slot before we
+        // acquired the driver. Never downgrade its current-term proof.
+        if (apply.read_barriers.recoveryPrefix(group)) |prefix| return prefix;
         const raft = self.data_raft orelse return error.NotLeader;
         const host = raft.host.http_host.host;
         if (!host.isLocalLeader(group)) return error.NotLeader;
@@ -18739,10 +18747,33 @@ pub const DataServer = struct {
             .applied_index = completed,
             .local_mount = host.runtime_host.group_incarnations.get(group) orelse return error.NotLeader,
         };
+        const applied_term = if (purpose == .recovery) try host.raftTermAt(group, completed) else null;
+        if (purpose == .recovery and applied_term != proof.term) return error.ReadUnavailable;
         const replica = host.runtime_host.group(group) orelse return error.NotLeader;
-        try apply.read_barriers.bindLeader(group, proof.local_mount.?, &replica.raw_node.raft);
-        if (expected) |prior| try prior.validateRetained(proof);
+        try apply.read_barriers.bindLeader(group, proof.local_mount.?, &replica.raw_node.raft, applied_term);
         return proof;
+    }
+
+    // Establish the current-term anchor once per mount. Committed log
+    // terms cannot regress, and the tracker revokes this binding before
+    // changing leadership. Subsequent maintenance checks can therefore
+    // follow completed application without waiting for the driver or
+    // catching the moving commit head. Sends and reads have their own gates.
+    fn captureRecoveryPrefix(self: *DataServer, group: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| {
+                const barrier = mounted.readSafetyBarrier();
+                return barrier.vtable.capture_frozen.?(barrier.ptr, group);
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        if (self.data_raft_apply) |apply| {
+            if (apply.read_barriers.recoveryPrefix(group)) |prefix| return prefix;
+        }
+        if (!self.data_raft_mutex.tryLock()) return error.PublishedPrefixBusy;
+        defer self.data_raft_mutex.unlock();
+        return self.bindCompletedPrefixLocked(group, .recovery);
     }
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -67163,20 +67194,28 @@ fn consumerTests() type {
             try std.testing.expect(first > 0);
             try sm.read_barriers.noteApplied(group, first);
             const proof = try DataServer.publishedReadPrefix(&server, group, null);
+            try std.testing.expect(sm.read_barriers.recoveryPrefix(group) == null);
             try runtime.propose(group, "next");
             for (0..8) |_| _ = try runtime.processReady(group);
             const next = host.raftStatus(group).?.hard.commit_index;
             try std.testing.expect(next > first);
             sm.read_barriers.noteDelivered(group, next);
+            // Cold recovery must start even when the next committed
+            // entry is still queued. A frozen read cannot do that.
+            try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, group));
+            try std.testing.expectEqual(first, (try server.captureRecoveryPrefix(group)).applied_index);
             {
                 try std.testing.expect(server.data_raft_mutex.tryLock());
                 defer server.data_raft_mutex.unlock();
+                try std.testing.expectEqual(first, (try server.captureRecoveryPrefix(group)).applied_index);
                 // Neither quorum commit nor dispatch counts as application.
                 try std.testing.expectEqual(first, (try DataServer.publishedReadPrefix(&server, group, null)).applied_index);
                 try sm.read_barriers.noteApplied(group, next);
+                try std.testing.expectEqual(next, (try server.captureRecoveryPrefix(group)).applied_index);
                 try std.testing.expectEqual(next, (try DataServer.publishedReadPrefix(&server, group, proof)).applied_index);
                 try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, group));
                 try runtime.step(group, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = proof.term + 1, .commit_index = next });
+                try std.testing.expectError(error.PublishedPrefixBusy, server.captureRecoveryPrefix(group));
                 try std.testing.expectError(error.PublishedPrefixBusy, DataServer.publishedReadPrefix(&server, group, proof));
             }
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
@@ -67184,6 +67223,8 @@ fn consumerTests() type {
             for (0..8) |_| _ = try runtime.processReady(group);
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
             const replacement = try DataServer.publishedReadPrefix(&server, group, null);
+            // The completed prefix still belongs to the previous term.
+            try std.testing.expectError(error.ReadUnavailable, server.captureRecoveryPrefix(group));
             try std.testing.expect(runtime.removeGroup(group));
             try std.testing.expectEqual(@as(u64, 0), sm.read_barriers.appliedIndex(group));
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, replacement));
@@ -67199,6 +67240,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.ReadUnavailable, DataServer.publishedReadPrefix(&server, group, null));
             try sm.read_barriers.noteApplied(group, first);
             const rebound = try DataServer.publishedReadPrefix(&server, group, null);
+            try std.testing.expect(sm.read_barriers.recoveryPrefix(group) == null);
             try std.testing.expect(rebound.local_mount != replacement.local_mount);
             try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
             try std.testing.expectEqual(first, rebound.applied_index);
