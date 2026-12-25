@@ -123,15 +123,35 @@ def load_wheel(work, wheel, version):
     return lib
 
 
+def check_ciphertext(path, marker):
+    # Keep enough overlap to detect a marker spanning two reads.
+    needle = marker.encode("ascii")
+    for file in path.rglob("*") if path.is_dir() else (path,):
+        if file.is_dir():
+            continue
+        with file.open("rb") as stream:
+            tail = b""
+            while chunk := stream.read(128 * 1024):
+                block = tail + chunk
+                if needle in block:
+                    raise ValueError(f"plaintext marker in {file.name}")
+                tail = block[1 - len(needle) :]
+
+
 def recover(work, probe, library):
     import antfly_embedded as af
 
-    for key in ("writer", "transfer", "directory", "return", "reader"):
+    for key in ("writer", "transfer", "directory", "lite", "return", "reader"):
         ring = {"active": key, "keys": [{"id": key, "key": secrets.token_hex(32)}]}
-        (work / f"{key}.json").write_text(json.dumps(ring))
+        with os.fdopen(
+            os.open(work / f"{key}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+            "w",
+        ) as stream:
+            json.dump(ring, stream)
     marker = secrets.token_hex(32)
     (work / "marker").write_text(marker)
     payload = secrets.token_hex(160 * 1024)
+    (work / "payload").write_text(payload)
     source, archive = work / "source.aflite", work / "input.afe"
     with af.create(source, file_keyring=work / "writer.json") as db:
         db.create_table("records", {})
@@ -140,12 +160,17 @@ def recover(work, probe, library):
         db.sql("CREATE TABLE orders (note TEXT NOT NULL)")
         db.sql("INSERT INTO orders (_id,note) VALUES ('item',$1)", [marker])
         db.backup_to_file(archive, keyring=work / "transfer.json")
+    check_ciphertext(source, marker)
+    check_ciphertext(archive, marker)
     source.unlink()
     (work / "writer.json").unlink()
     damaged = work / "damaged.afe"
-    data = bytearray(archive.read_bytes())
-    data[-1] ^= 1
-    damaged.write_bytes(data)
+    shutil.copyfile(archive, damaged)
+    with damaged.open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        last = stream.read(1)
+        stream.seek(-1, os.SEEK_END)
+        stream.write(bytes([last[0] ^ 1]))
     env = os.environ.copy()
     env["DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"] = str(
         library.parent
@@ -160,6 +185,9 @@ def recover(work, probe, library):
     for path in (archive, damaged, work / "transfer.json"):
         path.unlink()
     subprocess.run([probe, "export"], cwd=work, env=env, check=True, timeout=120)
+    check_ciphertext(work / "directory", marker)
+    check_ciphertext(work / "rust.aflite", marker)
+    check_ciphertext(work / "output.afe", marker)
     shutil.rmtree(work / "directory")
     (work / "directory.json").unlink()
     returned = work / "output.afe"
@@ -168,17 +196,24 @@ def recover(work, probe, library):
         reader.import_encrypted_file(
             returned, keyring=work / "return.json", source_sha256=sha(returned)
         )
+    check_ciphertext(destination, marker)
     returned.unlink()
     (work / "return.json").unlink()
-    with af.open_readonly(destination, file_keyring=work / "reader.json") as reader:
-        with reader.open_table("records") as records:
-            document = records.lookup("doc")
-            if document["note"] != marker or document["data"] != payload:
-                raise ValueError("document mismatch")
-        if reader.sql("SELECT note FROM orders WHERE _id = 'item'")["rows"] != [
-            [marker]
-        ]:
-            raise ValueError("relational mismatch")
+    for path, key in (
+        (destination, "reader.json"),
+        (work / "rust.aflite", "lite.json"),
+    ):
+        with af.open_readonly(path, file_keyring=work / key) as reader:
+            if not reader.check()["valid"]:
+                raise ValueError("restored Lite integrity check failed")
+            with reader.open_table("records") as records:
+                document = records.lookup("doc")
+                if document["note"] != marker or document["data"] != payload:
+                    raise ValueError("document mismatch")
+            if reader.sql("SELECT note FROM orders WHERE _id = 'item'")["rows"] != [
+                [marker]
+            ]:
+                raise ValueError("relational mismatch")
 
 
 def main():
@@ -190,21 +225,29 @@ def main():
     args = parser.parse_args()
     version = normalize_release_version(args.version)
     crates = embedded_cargo.verify(args.snapshot, version, args.commit)
+    wheel_digest = sha(args.wheel)
     target = ROOT / "rs/target"
     target.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target) as directory:
         work = Path(directory)
         library = load_wheel(work, args.wheel, version)
+        native_digest = sha(library)
         probe = build(work, target, args.snapshot, version, library.parent)
         recover(work, probe, library)
+        if (
+            sha(args.wheel) != wheel_digest
+            or sha(library) != native_digest
+            or embedded_cargo.verify(args.snapshot, version, args.commit) != crates
+        ):
+            raise ValueError("recovery package changed during verification")
         print(
             json.dumps(
                 {
                     "version": version,
                     "commit": args.commit,
                     "crates": crates,
-                    "wheel_sha256": sha(args.wheel),
-                    "library_sha256": sha(library),
+                    "wheel_sha256": wheel_digest,
+                    "library_sha256": native_digest,
                 }
             )
         )
