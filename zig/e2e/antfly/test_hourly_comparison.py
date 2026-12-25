@@ -630,6 +630,102 @@ def route_rates(counts, elapsed_ns):
     return {key: count * 1e9 / elapsed_ns for key, count in counts.items()}
 
 
+def p99_observations(report):
+    """Diagnostic targets only. Keep correctness and host eligibility separate."""
+    routes = report["latency_by_route"]
+    phases = report.get("read_phases", {}).get("milliseconds", {})
+
+    def observation(limit, metric):
+        value = metric.get("p99_ms")
+        return {
+            "target_below_ms": limit,
+            "p99_ms": value,
+            "samples": metric.get("samples", metric.get("count", 0)),
+            "below_target": None if value is None else value < limit,
+        }
+
+    return {
+        "acquisition": observation(20, phases.get("acquire", {})),
+        "materialized": observation(50, routes.get("normal/materialized_temporal", {})),
+        "exact": observation(200, routes.get("forced/scan", {})),
+        "confirmed_commit": observation(
+            250, {"p99_ms": report["write_p99_ms"], "count": report["batches"]}
+        ),
+    }
+
+
+def test_target_observations_keep_route_and_confirmation_boundaries():
+    metrics = p99_observations(
+        {
+            "latency_by_route": {
+                "normal/scan": {"count": 100, "p99_ms": 240},
+                "normal/materialized_temporal": {"count": 20, "p99_ms": 49},
+                "forced/scan": {"count": 30, "p99_ms": 200},
+            },
+            "batches": 10,
+            "ack_p99_ms": 50,
+            "write_p99_ms": 260,
+        }
+    )
+    assert metrics["acquisition"]["below_target"] is None
+    assert metrics["materialized"]["samples"] == 20
+    assert metrics["materialized"]["below_target"]
+    assert not metrics["exact"]["below_target"]
+    assert not metrics["confirmed_commit"]["below_target"]
+
+
+def cpu_seconds(value):
+    # Darwin reports minutes:seconds.fractions. Linux can include days
+    # and hours and rounds to whole seconds.
+    days, _, clock = value.rpartition("-")
+    *prefix, seconds = clock.split(":")
+    assert len(prefix) in (1, 2), value
+    return (
+        int(days or 0) * 86400
+        + (int(prefix[0]) * 3600 if len(prefix) == 2 else 0)
+        + int(prefix[-1]) * 60
+        + float(seconds)
+    )
+
+
+def fixture_cpu(server):
+    roles = {server.data_proc.pid: "data", server.metadata_proc.pid: "metadata"}
+    rows = subprocess.check_output(
+        ["ps", "-o", "pid=,time=", "-p", ",".join(map(str, roles))],
+        text=True,
+        timeout=10,
+    )
+    sample = {}
+    for row in rows.splitlines():
+        pid, clock = row.split()
+        sample[roles[int(pid)]] = cpu_seconds(clock)
+    assert len(sample) == 2, rows
+    return time.monotonic_ns(), sample
+
+
+def cpu_interval(before, after):
+    elapsed = (after[0] - before[0]) / 1e9
+    seconds = {role: after[1][role] - start for role, start in before[1].items()}
+    assert elapsed > 0 and min(seconds.values()) >= 0
+    return {
+        "wall_seconds": elapsed,
+        "cpu_seconds": seconds,
+        "mean_busy_cores": sum(seconds.values()) / elapsed,
+    }
+
+
+def test_fixture_cpu_intervals():
+    assert cpu_seconds("123:04.50") == 7384.5
+    assert cpu_seconds("01:02:03") == 3723
+    assert cpu_seconds("1-02:03:04") == 93784
+    summary = cpu_interval(
+        (0, {"data": 4, "metadata": 1}),
+        (2_000_000_000, {"data": 9, "metadata": 2}),
+    )
+    assert summary["mean_busy_cores"] == 3
+    assert summary["cpu_seconds"] == {"data": 5, "metadata": 1}
+
+
 def test_comparison_route_rates_share_wall_time():
     rates = route_rates(
         Counter({"normal/materialized": 8, "forced/scan": 1}), 2_000_000_000
@@ -916,6 +1012,9 @@ def test_hourly_comparison(stateful_api):
     stopped = None
     if trace:
         read_start = data_path.stat().st_size
+    # Sample outside the measured loops. Process totals include maintenance
+    # and all server threads, never attribute them to an individual request.
+    cpu_start = fixture_cpu(api._server)
     with ThreadPoolExecutor(workers) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
         try:
@@ -923,6 +1022,8 @@ def test_hourly_comparison(stateful_api):
             if isolated:
                 for future in futures:
                     future.result()
+                read_end_ns = time.monotonic_ns()
+                cpu_split = fixture_cpu(api._server)
             if trace:
                 phase_start = api._server.data_log_path.stat().st_size
             writer_start = time.monotonic_ns()
@@ -940,9 +1041,18 @@ def test_hourly_comparison(stateful_api):
             stop.set()
             clock.append(time.monotonic_ns())
     end = time.monotonic_ns()
+    cpu_end = fixture_cpu(api._server)
+    cpu = (
+        {
+            "reads": cpu_interval(cpu_start, cpu_split),
+            "writes": cpu_interval(cpu_split, cpu_end),
+        }
+        if isolated
+        else {"concurrent": cpu_interval(cpu_start, cpu_end)}
+    )
     if trace:
         read_end = data_path.stat().st_size
-    seconds = ((writer_start if isolated else end) - clock[0]) / 1e9
+    seconds = ((read_end_ns if isolated else end) - clock[0]) / 1e9
     if retirement and not stopped:
         require_retirement(api, len(seed_receipts) + rounds)
     if trace:
@@ -994,6 +1104,7 @@ def test_hourly_comparison(stateful_api):
                 )
     scheduled = 4 * ((clock[1] - clock[0] + period - 1) // period) if period else None
     report = dict(
+        fixture_cpu=cpu,
         scheduled=scheduled,
         completed=outcomes.total(),
         missed=scheduled - outcomes.total() if period else None,
@@ -1015,7 +1126,7 @@ def test_hourly_comparison(stateful_api):
         sentinel=sentinel,
         sentinel_receipts=sentinel_receipts,
         correct_reads_s_by_route=route_rates(
-            verified, writer_start - clock[0] if isolated else clock[1] - writer_start
+            verified, read_end_ns - clock[0] if isolated else clock[1] - writer_start
         ),
         latency_by_route={
             key: dict(
@@ -1100,6 +1211,7 @@ def test_hourly_comparison(stateful_api):
             )
             for phase, values in bins.items()
         }
+    report["p99_observations"] = p99_observations(report)
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
@@ -1178,3 +1290,39 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     response = api.s.post(url, json=query, timeout=30)
     expected = Counter({hour: 4 for hour in hours})
     assert check_read(response, expected, True, False) == "ok", response.text[:512]
+
+    if crash:
+        return
+
+    # One extra document makes each rotation distinguishable from the
+    # preceding batch. A balanced histogram alone cannot detect a stale cut.
+    proposals, floors = Counter(), Counter()
+    seen = {token}
+    for shift in range(1, 21):
+        docs = hourly_documents(hours, prefixes, range(97), shift)
+        started = time.monotonic_ns()
+        receipt = api.batch_write(name, inserts=docs, sync_level="propose")
+        acknowledged = time.monotonic_ns()
+        proposals[(acknowledged - started + 999999) // 1000000] += 1
+        assert receipt["status"] in ("committed", "committed_pending"), receipt
+        assert "revision_token" in receipt, (shift, receipt)
+        floor = receipt["revision_token"]
+        assert floor.startswith("rev3_") and floor not in seen
+        seen.add(floor)
+        exact = shift % 2 == 0
+        query = hourly_query(hours, "h", 0, True, exact)
+        query["consistency"] = {"mode": "at_least", "minimum_revision_token": floor}
+        before = time.monotonic_ns()
+        response = api.s.post(url, json=query, timeout=30)
+        floors[(time.monotonic_ns() - before + 999999) // 1000000] += 1
+        counts = expected.copy()
+        counts[hours[shift]] += 1
+        assert check_read(response, counts, True, exact) == "ok", response.text[:512]
+    print(
+        f"proposal_samples={proposals.total()} "
+        f"proposal_p99_ms={percentile_99_ms(proposals)} "
+        f"minimum_read_p99_ms={percentile_99_ms(floors)}",
+        flush=True,
+    )
+    if os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
+        require_retirement(api, len(seen))

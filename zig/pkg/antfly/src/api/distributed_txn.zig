@@ -591,6 +591,12 @@ test "retained read client search cohort binds participant readback to transacti
     defer a.free(bytes);
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
     const Handoff = struct {
+        fn lose(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, _: [16]u8, _: u64, _: []const u64, _: u64) !u128 {
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+            return error.Timeout;
+        }
+
         fn submit(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, fence: StatementFence, id: [16]u8, version: u64, groups: []const u64, _: u64) !u128 {
             const calls: *usize = @ptrCast(@alignCast(raw));
             calls.* += 1;
@@ -618,6 +624,27 @@ test "retained read client search cohort binds participant readback to transacti
     const accepted = try acceptDecisionHandoff(port, a, 6, "docs", envelope, deadline);
     try std.testing.expectEqual(@as(usize, 1), handoffs);
     try std.testing.expectEqual(@as(u128, 123), try accepted.decode(envelope));
+    // A readback can prove the floor but cannot acknowledge the handoff.
+    // Count dispatch and observation separately from the RPC checks above.
+    var proof_calls: usize = 0;
+    var floor: ?db_mod.types.StatementMinimum = null;
+    const participants = [_]ParticipantTxn{
+        .{ .table_name = "docs", .group_id = 6, .topology_epoch = 4, .route_fence = req.fence },
+        .{ .table_name = "docs", .group_id = 9, .topology_epoch = 4 },
+    };
+    var options: ExecuteOptions = .{
+        .decision_handoff = .{ .ptr = &proof_calls, .submit = Handoff.lose, .observe = Handoff.submit },
+        .completion_context = .{ .batch_decision = &floor },
+        .report_post_commit_failure = false,
+    };
+    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expectEqual(2, proof_calls);
+    try std.testing.expectEqual(@as(u128, 123), floor.?.instant);
+    floor = null;
+    options.decision_handoff.?.observe = Handoff.lose;
+    try std.testing.expect(!tryDecisionHandoff(a, options, &participants, @splat(255), 42, .propose));
+    try std.testing.expectEqual(4, proof_calls);
+    try std.testing.expect(floor == null);
     try std.testing.expectError(error.InvalidParticipantResponse, accepted.decode(bytes));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
@@ -2084,8 +2111,11 @@ pub const SealedRetirement = struct {
 /// An accepted submission owns a copy of the verified decision. Declining
 /// the handoff leaves the original phase-two path wholly responsible.
 pub const DecisionHandoff = struct {
+    const Operation = *const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, [16]u8, u64, []const u64, u64) anyerror!u128;
     ptr: *anyopaque,
-    submit: *const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, [16]u8, u64, []const u64, u64) anyerror!u128,
+    submit: Operation,
+    // Read-only, independently fenced proof. Never enqueue a second job.
+    observe: ?Operation = null,
 };
 
 pub const ExecuteOptions = struct {
@@ -7371,10 +7401,25 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     var groups: [64]u64 = undefined;
     for (participants, 0..) |participant, i| groups[i] = participant.group_id;
     const deadline = @min(context.deadline_ns orelse cap, cap);
-    const instant = port.submit(port.ptr, alloc, first.table_name, fence, id, version, groups[0..participants.len], deadline) catch return false;
-    if (platform_time.monotonicNs() >= deadline) return false;
-    receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
-    return true;
+    const roster = groups[0..participants.len];
+    const accepted = port.submit(port.ptr, alloc, first.table_name, fence, id, version, roster, deadline) catch null;
+    if (accepted) |instant| if (platform_time.monotonicNs() < deadline) {
+        receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
+        return true;
+    };
+
+    // A lost reply or saturated recovery lane says nothing about the
+    // logical instant. Recover only that fact from the coordinator before
+    // foreground completion can retire the decision. Never infer admission
+    // from a successful read or substitute the physical commit_version.
+    const observe = port.observe orelse return false;
+    allowStatementRediscovery(options) catch return false;
+    const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+    const until = @min(limit, context.deadline_ns orelse limit, options.external_deadline_ns orelse limit);
+    const proven = observe(port.ptr, alloc, first.table_name, fence, id, version, roster, until) catch return false;
+    if (platform_time.monotonicNs() >= until or proven == 0 or proven == std.math.maxInt(u128)) return false;
+    receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = proven };
+    return false;
 }
 
 fn statementParticipants(participants: []const ParticipantTxn) !bool {

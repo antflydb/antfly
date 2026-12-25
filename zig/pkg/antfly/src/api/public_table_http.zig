@@ -2079,9 +2079,12 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         },
     };
 
+    var completed = batch_req.result();
+    if (receipt) |floor| completed.revision_token = query_contract.encodeStatementRevision(alloc, table_name, floor) catch null;
+    defer if (completed.revision_token) |token| alloc.free(token);
     return .{
         .status = 201,
-        .body = try seed_collector.spliceAlloc(alloc, try batch_api.encodeBatchResponse(alloc, batch_req.result())),
+        .body = try seed_collector.spliceAlloc(alloc, try batch_api.encodeBatchResponse(alloc, completed)),
         .json = true,
     };
 }

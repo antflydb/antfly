@@ -7831,7 +7831,7 @@ pub const DataServer = struct {
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
         self.write_source.sealed_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
-        self.write_source.decision_handoff = .{ .ptr = self, .submit = submitRoutedDecision };
+        self.write_source.decision_handoff = .{ .ptr = self, .submit = submitRoutedDecision, .observe = observeRoutedDecision };
         owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor, .prove_read_fn = proveRestoreRead });
@@ -8794,6 +8794,16 @@ pub const DataServer = struct {
             try @import("statement_recovery.zig").resumeDecision(&driver, job.decision, job.retry_cut);
         }
     };
+
+    fn observeRoutedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64) !u128 {
+        const server: *DataServer = @ptrCast(@alignCast(ptr));
+        var peers = StatementPeers{ .server = server, .alloc = alloc, .table = table, .fence = fence, .deadline = deadline };
+        defer peers.deinit();
+        const group = fence.route.group_id;
+        var budget = ObservationBudget{ .deadline = deadline };
+        const decision = try peers.readSelected(id, fence, &budget);
+        return committedDecisionInstant(decision, group, version, groups);
+    }
 
     // The submitting process may host neither participant. Dispatch once
     // using the same leader or voter authority as the other control RPCs.

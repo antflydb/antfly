@@ -439,7 +439,9 @@ def exercise_participant_loss(
                 # A successful enqueue with an ambiguous response still owns
                 # the original decision. Never redispatch the handoff.
                 assert len(attempts) == 1, attempts
-            if cut == "proposal":
+            if cut in ("proposal", "lost_ack"):
+                # The blocked follower keeps the coordinator decision live.
+                # A lost reply must recover its floor by readback alone.
                 assert token and token.startswith("rev3_")
             else:
                 assert token is None
