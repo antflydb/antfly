@@ -3335,8 +3335,14 @@ fn deriveLimitsForBackend(backend: BackendClass, info: SystemMemoryInfo) Limits 
                     if (builtin.os.tag == .macos) @max(combined / 4, mib(768)) else clampBytes(combined / 4, mib(768), gib(3)),
                     combined,
                 ),
+                // The same holds for transient encoder and decoder state: a
+                // page at the vision row cap, a text group at an embedder's
+                // token limit and a body window at an extractor's word limit
+                // each need more than 2 GiB of it. This is a category cap, not
+                // an upfront reservation; the combined ledger and the live
+                // checks still bound the sum.
                 .scratch_limit_bytes = @min(
-                    clampBytes(combined / 8, mib(384), gib(2)),
+                    if (builtin.os.tag == .macos) @max(combined / 4, mib(384)) else clampBytes(combined / 8, mib(384), gib(2)),
                     combined,
                 ),
             };
@@ -5989,6 +5995,27 @@ test "the KV cap on unified memory follows the pool" {
         try std.testing.expectEqual(gib(3), large.kv_limit_bytes);
     }
     try std.testing.expect(small.kv_limit_bytes <= small.combined_limit_bytes);
+}
+
+test "the scratch cap on unified memory follows the pool" {
+    const small = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(8), .available_bytes = gib(8) });
+    const host = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(36), .available_bytes = gib(36) });
+    const large = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(128), .available_bytes = gib(128) });
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(small.combined_limit_bytes / 4, small.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(27) / 4, host.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(104) / 4, large.scratch_limit_bytes);
+        // A page at the 4,096 vision row cap asked for 2,263,277,044 bytes
+        // and an extraction window of 4,096 body words for more than the
+        // 2,424,000,000 its predecessor still held.
+        try std.testing.expect(@as(usize, 2_263_277_044) < host.scratch_limit_bytes);
+        try std.testing.expect(@as(usize, 2 * 2_424_000_000) < host.scratch_limit_bytes);
+    } else {
+        try std.testing.expectEqual(gib(2), host.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(2), large.scratch_limit_bytes);
+    }
+    try std.testing.expect(small.scratch_limit_bytes >= mib(384));
+    try std.testing.expect(small.scratch_limit_bytes <= small.combined_limit_bytes);
 }
 
 test "generation budget downshifts target and draft together" {
