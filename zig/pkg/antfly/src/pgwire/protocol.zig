@@ -199,7 +199,7 @@ pub fn writeErrorResponse(writer: *std.Io.Writer, limit: u32, code: []const u8, 
 pub const Session = struct {
     selinux_ingress: ?backend.SelinuxIngress = null,
     logical: ?@import("logical_replication_frontend.zig").Port = null,
-    replication_failed: bool = false,
+    fatal_stream_error: bool = false,
     alloc: std.mem.Allocator,
     io: std.Io,
     source: backend.Backend,
@@ -406,6 +406,12 @@ pub const Session = struct {
             };
             self.cleanupCredit(tag == 'C' or tag == 'S');
             defer self.cleanupCredit(false);
+            // Renewal is a private control frame, independent of the
+            // extended-query cycle and any pending COPY drain.
+            if (tag == 'p') {
+                try self.receiveRenewal();
+                continue;
+            }
             var local: [512]u8 = undefined;
             const received = try self.readFrontendPayload(&local);
             const payload = received orelse local[0..0];
@@ -424,15 +430,6 @@ pub const Session = struct {
                 }
                 self.discard_copy_data = false;
             }
-            if (tag == 'p') {
-                if (!self.identity.?.renewable) return error.Unauthorized;
-                // PasswordMessage after startup is reserved for trusted gateway
-                // renewal. Never emit a client-visible response or retry work.
-                if (payload.len < 2 or payload.len > 4097 or payload[payload.len - 1] != 0) return error.ProtocolViolation;
-                const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                try renew(self.source.context, self.alloc, self.identity.?, payload[0 .. payload.len - 1]);
-                continue;
-            }
             if (self.replication_mode == .logical and tag != 'Q') {
                 try self.sendError("08P01", "logical replication connections require simple query protocol");
                 try self.writer.flush();
@@ -450,7 +447,7 @@ pub const Session = struct {
             dispatched catch |failure| {
                 if (failure == error.AdminShutdown) return self.shutdownResponse();
                 self.cleanupCredit(true);
-                if (self.replication_failed) return failure;
+                if (self.fatal_stream_error) return failure;
                 if (self.replication_copy_active) {
                     // Cancelled reads may have consumed a partial frontend
                     // frame. Close after the error, never resume SQL framing
@@ -582,20 +579,40 @@ pub const Session = struct {
         try cursor.finish();
         const user = username orelse return error.AuthenticationFailed;
         if (user.len == 0) return error.AuthenticationFailed;
-        try self.message('R', &.{ 0, 0, 0, 3 });
+        const sasl = self.source.oauth_issuer != null and std.mem.eql(u8, user, "__antfly_oauth_sasl__");
+        if (sasl) try self.message('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00") else try self.message('R', &.{ 0, 0, 0, 3 });
         try self.writer.flush();
         if (try self.reader.takeByte() != 'p') return error.ProtocolViolation;
-        const password_payload = try self.readPayload(5);
+        const password_payload = try self.readPassword();
         defer {
             std.crypto.secureZero(u8, password_payload);
             self.alloc.free(password_payload);
         }
         var password_cursor = Cursor{ .bytes = password_payload };
-        const password = try password_cursor.string();
+        const password = if (sasl) try oauthBearer(&password_cursor) else try password_cursor.string();
         try password_cursor.finish();
+        if (sasl and password.len == 0) {
+            // libpq opens a separate discovery connection before device login.
+            const uri = try std.fmt.allocPrint(self.alloc, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, self.source.oauth_issuer.?, "/")});
+            defer self.alloc.free(uri);
+            const response = try std.json.Stringify.valueAlloc(self.alloc, .{ .status = "invalid_token", .@"openid-configuration" = uri, .scope = "openid" }, .{});
+            defer self.alloc.free(response);
+            const frame = try std.mem.concat(self.alloc, u8, &.{ "\x00\x00\x00\x0b", response });
+            defer self.alloc.free(frame);
+            try self.message('R', frame);
+            try self.writer.flush();
+            if (try self.reader.takeByte() != 'p' or try self.reader.takeInt(u32, .big) != 5 or try self.reader.takeByte() != 1) return error.ProtocolViolation;
+            try self.sendError("28000", "OAuth discovery complete");
+            try self.writer.flush();
+            return false;
+        }
         self.identity = self.source.vtable.authenticate(self.source.context, self.alloc, user, password) catch |err| {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
-            try self.sendError("28P01", "authentication failed");
+            switch (err) {
+                error.StaleAuthorization => try self.sendError("28A01", "authorization changed, refresh access token"),
+                error.KeyRefreshUnavailable => try self.sendError("57P03", "signing keys temporarily unavailable"),
+                else => try self.sendError("28P01", "authentication failed"),
+            }
             try self.writer.flush();
             return false;
         };
@@ -675,8 +692,39 @@ pub const Session = struct {
         return len - 4;
     }
 
-    fn readPayload(self: *Session, minimum: u32) ![]u8 {
-        return self.reader.readAlloc(self.alloc, try self.payloadLength(minimum));
+    fn readPassword(self: *Session) ![]u8 {
+        const size = try self.payloadLength(5);
+        if (size > backend.max_renewal_payload) return error.ProtocolViolation;
+        const bytes = try self.alloc.alloc(u8, size);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
+        try self.reader.readSliceAll(bytes);
+        return bytes;
+    }
+
+    fn receiveRenewal(self: *Session) !void {
+        // A failed renewal ends the connection even inside COPY. Never
+        // continue consuming data under the previous gateway authority.
+        errdefer self.fatal_stream_error = true;
+        if (!self.identity.?.renewable) return error.Unauthorized;
+        const payload = try self.readPassword();
+        defer {
+            std.crypto.secureZero(u8, payload);
+            self.alloc.free(payload);
+        }
+        try self.checkConnection();
+        try self.applyRenewal(payload);
+    }
+
+    fn applyRenewal(self: *Session, payload: []const u8) !void {
+        if (!self.identity.?.renewable) return error.Unauthorized;
+        if (payload.len < 2 or payload.len > backend.max_renewal_payload or payload[payload.len - 1] != 0) return error.ProtocolViolation;
+        const token = payload[0 .. payload.len - 1];
+        if (std.mem.indexOfScalar(u8, token, 0) != null) return error.ProtocolViolation;
+        const renew = self.source.vtable.refresh orelse return error.Unauthorized;
+        try renew(self.source.context, self.alloc, self.identity.?, token);
     }
 
     fn readFrontendPayload(self: *Session, local: []u8) !?[]u8 {
@@ -1535,8 +1583,7 @@ pub const Session = struct {
                         .terminate => return error.EndOfStream,
                         .abort => return error.QueryCanceled,
                         .renew => |bytes| {
-                            const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                            try renew(self.source.context, self.alloc, self.identity.?, bytes[0 .. bytes.len - 1]);
+                            try self.applyRenewal(bytes);
                             try owner.authorizeRequest(a, request_value, command_value);
                         },
                         .feedback => |feedback| {
@@ -2763,6 +2810,7 @@ pub const Session = struct {
         try self.message('G', response.written());
         try self.writer.flush();
         self.receiveCopy(&decoder, &batch) catch |err| {
+            if (self.fatal_stream_error) return err;
             const code = sqlstate(err);
             if (!batch.admission_started and (std.mem.startsWith(u8, code, "22") or err == error.ProtocolViolation or err == error.CopyAborted or err == error.EndOfStream)) {
                 // Earlier accepted input precedes this framing/conversion error.
@@ -2801,6 +2849,10 @@ pub const Session = struct {
         while (true) {
             try self.request("", &.{}, &.{}).check();
             const tag = try self.reader.takeByte();
+            if (tag == 'p') {
+                try self.receiveRenewal();
+                continue;
+            }
             var local: [512]u8 = undefined;
             const bytes = try self.readFrontendPayload(&local) orelse return error.OutOfMemory;
             defer if (bytes.len > local.len) self.alloc.free(bytes);
@@ -3065,14 +3117,15 @@ pub const Session = struct {
         return true;
     }
 
-    const LogicalFrame = struct { tag: u8, len: usize, body: [4097]u8 = undefined };
-    fn logicalFrame(reader: *std.Io.Reader) !LogicalFrame {
+    const LogicalFrame = struct { tag: u8, body: []u8 };
+    fn logicalFrame(reader: *std.Io.Reader, buffer: []u8) !LogicalFrame {
         const tag = try reader.takeByte();
         const size = try reader.takeInt(u32, .big);
-        if (size < 4 or size > 4101) return error.ProtocolViolation;
-        var result: LogicalFrame = .{ .tag = tag, .len = size - 4 };
-        try reader.readSliceAll(result.body[0..result.len]);
-        return result;
+        const limit = if (tag == 'p') buffer.len else 4097;
+        if (size < 4 or size - 4 > limit) return error.ProtocolViolation;
+        const body = buffer[0 .. size - 4];
+        try reader.readSliceAll(body);
+        return .{ .tag = tag, .body = body };
     }
     fn logicalTick(io: std.Io, backlog: bool) std.Io.Cancelable!void {
         try io.sleep(.fromMilliseconds(if (backlog) 1 else 250), .awake);
@@ -3081,18 +3134,26 @@ pub const Session = struct {
         // One reader survives timer ticks, including fragmented headers and
         // feedback payloads. Only this coordinator writes or mutates the sender.
         errdefer {
-            self.replication_failed = true;
+            self.fatal_stream_error = true;
             self.setDeadline(self.limits.statement_timeout_ms);
             var cleanup: std.heap.ArenaAllocator = .init(self.alloc);
             defer cleanup.deinit();
             logical.vtable.stop(logical.ptr, cleanup.allocator(), self.request("", &.{}, &.{})) catch {};
         }
         try self.writer.flush();
+        // Keep one bounded buffer off the stack. The next read starts only
+        // after the coordinator consumes the frame, and cancellation joins
+        // the reader before the buffer is cleared and freed.
+        const buffer = try self.alloc.alloc(u8, if (self.identity.?.renewable) backend.max_renewal_payload else 4097);
+        defer {
+            std.crypto.secureZero(u8, buffer);
+            self.alloc.free(buffer);
+        }
         const Outcome = union(enum) { frame: anyerror!LogicalFrame, tick: std.Io.Cancelable!void };
         var outcomes: [2]Outcome = undefined;
         var select = std.Io.Select(Outcome).init(self.io, &outcomes);
         defer select.cancelDiscard();
-        try select.concurrent(.frame, logicalFrame, .{self.reader});
+        try select.concurrent(.frame, logicalFrame, .{ self.reader, buffer });
         try select.concurrent(.tick, logicalTick, .{ self.io, true });
         while (true) switch (try select.await()) {
             .tick => |outcome| {
@@ -3109,32 +3170,31 @@ pub const Session = struct {
                 defer arena.deinit();
                 self.setDeadline(self.limits.statement_timeout_ms);
                 switch (frame.tag) {
-                    'd' => try logical.vtable.feedback(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}), frame.body[0..frame.len], self.writer),
+                    'd' => try logical.vtable.feedback(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}), frame.body, self.writer),
                     'c' => {
-                        if (frame.len != 0) return error.ProtocolViolation;
+                        if (frame.body.len != 0) return error.ProtocolViolation;
                         try logical.vtable.stop(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}));
                         try self.message('c', "");
                         try self.message('C', "COPY 0\x00");
                         return;
                     },
                     'p' => {
-                        if (!self.identity.?.renewable or frame.len < 2 or frame.body[frame.len - 1] != 0) return error.Unauthorized;
-                        const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                        try renew(self.source.context, self.alloc, self.identity.?, frame.body[0 .. frame.len - 1]);
+                        defer std.crypto.secureZero(u8, frame.body);
+                        try self.applyRenewal(frame.body);
                     },
                     'f' => {
-                        if (frame.len == 0 or frame.body[frame.len - 1] != 0) return error.ProtocolViolation;
+                        if (frame.body.len == 0 or frame.body[frame.body.len - 1] != 0) return error.ProtocolViolation;
                         try logical.vtable.stop(logical.ptr, arena.allocator(), self.request("", &.{}, &.{}));
                         try self.sendError("57014", "Logical replication was canceled by the client.");
                         return;
                     },
                     'X' => {
-                        if (frame.len != 0) return error.ProtocolViolation;
+                        if (frame.body.len != 0) return error.ProtocolViolation;
                         return error.EndOfStream;
                     },
                     else => return error.ProtocolViolation,
                 }
-                try select.concurrent(.frame, logicalFrame, .{self.reader});
+                try select.concurrent(.frame, logicalFrame, .{ self.reader, buffer });
             },
         };
     }
@@ -3392,6 +3452,29 @@ pub const Session = struct {
     }
 };
 
+fn oauthBearer(cursor: *Cursor) ![]const u8 {
+    if (!std.mem.eql(u8, try cursor.string(), "OAUTHBEARER")) return error.ProtocolViolation;
+    const len = try cursor.int(u32);
+    // Reserve space for GS2, host, port and SASL framing independently.
+    if (len > backend.max_oauth_token_bytes + 1024) return error.ProtocolViolation;
+    const response = try cursor.take(len);
+    if (!std.mem.startsWith(u8, response, "n,,\x01") or !std.mem.endsWith(u8, response, "\x01\x01") or response.len < 6) return error.ProtocolViolation;
+    var fields = std.mem.splitScalar(u8, response[4 .. response.len - 2], 1);
+    var result: ?[]const u8 = null;
+    while (fields.next()) |field| {
+        if (std.mem.eql(u8, field, "auth=")) {
+            if (result != null) return error.ProtocolViolation;
+            result = "";
+        } else if (std.mem.startsWith(u8, field, "auth=Bearer ")) {
+            if (result != null) return error.ProtocolViolation;
+            result = field[12..];
+        } else if (!std.mem.startsWith(u8, field, "host=") and !std.mem.startsWith(u8, field, "port=")) return error.ProtocolViolation;
+    }
+    const token = result orelse return error.ProtocolViolation;
+    if (token.len > backend.max_oauth_token_bytes) return error.ProtocolViolation;
+    return token;
+}
+
 pub const Cursor = struct {
     bytes: []const u8,
     offset: usize = 0,
@@ -3631,4 +3714,21 @@ test "pgwire cursor prepared and page identities fence all precise temporal kind
     const implicit = [_]backend.Column{.{ .name = "t", .type = .datetime }};
     const explicit = [_]backend.Column{.{ .name = "t", .type = .datetime, .temporal_kind = .timestamp_tz }};
     try std.testing.expect(columnsEqual(&implicit, &explicit));
+}
+
+test "pgwire OAUTHBEARER discovery and token frames" {
+    for ([_]struct { body: []const u8, token: []const u8 }{
+        .{ .body = "n,,\x01auth=\x01\x01", .token = "" },
+        .{ .body = "n,,\x01host=db\x01port=5432\x01auth=Bearer abc.def.ghi\x01\x01", .token = "abc.def.ghi" },
+    }) |item| {
+        var bytes: [128]u8 = undefined;
+        const mech = "OAUTHBEARER\x00";
+        @memcpy(bytes[0..mech.len], mech);
+        std.mem.writeInt(u32, bytes[mech.len..][0..4], @intCast(item.body.len), .big);
+        const start = mech.len + 4;
+        @memcpy(bytes[start..][0..item.body.len], item.body);
+        var cursor = Cursor{ .bytes = bytes[0 .. start + item.body.len] };
+        try std.testing.expectEqualStrings(item.token, try oauthBearer(&cursor));
+        try cursor.finish();
+    }
 }

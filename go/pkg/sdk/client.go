@@ -223,6 +223,25 @@ func WithApiKey(keyID, keySecret string) oapi.RequestEditorFn {
 	}
 }
 
+// WithTokenSource obtains a current bearer token on each request. The source
+// owns caching, refresh and synchronization across concurrent calls.
+func WithTokenSource(source func(context.Context) (string, error)) oapi.RequestEditorFn {
+	return func(ctx context.Context, req *http.Request) error {
+		if source == nil {
+			return fmt.Errorf("missing token source")
+		}
+		token, err := source(ctx)
+		if err != nil {
+			return err
+		}
+		if token == "" || strings.ContainsAny(token, " \r\n\t") {
+			return fmt.Errorf("invalid bearer token")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return nil
+	}
+}
+
 // WithToken returns a RequestEditorFn that adds token authentication.
 func WithToken(token string) oapi.RequestEditorFn {
 	return func(_ context.Context, req *http.Request) error {

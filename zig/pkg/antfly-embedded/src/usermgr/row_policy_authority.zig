@@ -21,7 +21,12 @@ const std = @import("std");
 
 pub const ttl_seconds: i64 = 30;
 pub const maximum_token_bytes: usize = 16 * 1024;
-pub const maximum_roles: usize = 128;
+// Each nonempty JSON string needs two quotes, one byte and a separator.
+// Bound general role closures by the proof envelope. SQL role instances
+// have a separate bound for the fixed-size alias validation bitmap.
+const maximum_payload_bytes = (maximum_token_bytes - 68) * 3 / 4;
+pub const maximum_roles: usize = maximum_payload_bytes / 4;
+const maximum_sql_instances = 128;
 
 /// Private staged-intent witness, not a credential. Unfiltered statements keep
 /// an allocation-free sentinel; a changed resolved predicate fences commit.
@@ -389,7 +394,12 @@ pub fn sign(
         pinned.roles.len > maximum_roles or pinned.auth_revision == 0 or scope.table_id == 0 or
         scope.policy_generation == 0 or scope.catalog_epoch == 0)
         return error.InvalidRowPolicyPrincipal;
-    for (pinned.roles) |role| if (!validName(role)) return error.InvalidRowPolicyPrincipal;
+    var role_bytes: usize = 0;
+    for (pinned.roles) |role| {
+        if (!validName(role)) return error.InvalidRowPolicyPrincipal;
+        role_bytes += role.len + 3;
+        if (role_bytes > maximum_payload_bytes) return error.InvalidRowPolicyPrincipal;
+    }
     if (!validManagedProjection(pinned, scope)) return error.InvalidRowPolicyPrincipal;
     if (!validRoleClaims(pinned.roles, pinned.sql_roles)) return error.InvalidRowPolicyPrincipal;
     if (pinned.managed_principal_instance) |instance| {
@@ -547,13 +557,13 @@ fn validManagedPrincipal(instance: [16]u8, scope: Scope, sql_roles: []const []co
 }
 
 fn validRoleClaims(roles: []const []const u8, instances: []const []const u8) bool {
-    if (instances.len > maximum_roles or instances.len > roles.len) return false;
+    if (instances.len > maximum_sql_instances or instances.len > roles.len) return false;
     for (instances, 0..) |instance, i| {
         if (instance.len != 32 or std.mem.allEqual(u8, instance, '0')) return false;
         for (instance) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
         if (i != 0 and std.mem.order(u8, instances[i - 1], instance) != .lt) return false;
     }
-    var seen: [maximum_roles]bool = @splat(false);
+    var seen: [maximum_sql_instances]bool = @splat(false);
     var count: usize = 0;
     const prefix = @import("../system_catalog/privileges.zig").role_alias_prefix;
     for (roles) |role| if (std.mem.startsWith(u8, role, prefix)) {
@@ -798,4 +808,22 @@ test "managed grants retain signed tenant and document or SQL projection togethe
         try std.testing.expectEqual(claims.sql_projection, verified.value.sql_projection);
         try std.testing.expectEqualDeep(claims.managed_principal_instance, verified.value.managed_principal_instance);
     }
+}
+
+test "role proofs admit wide mapped closures within the wire budget" {
+    const alloc = std.testing.allocator;
+    const key = "1234567890abcdef1234567890abcdef";
+    const scope: Scope = .{ .table_id = 41, .table = "orders", .database = "main", .policy_generation = 8, .catalog_epoch = 31 };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var roles: [512][]const u8 = undefined;
+    for (&roles, 0..) |*name, i| name.* = try std.fmt.allocPrint(arena.allocator(), "role:{d}", .{i});
+    const token = try sign(alloc, key, "cluster-a", .{ .principal = "alice", .roles = &roles, .auth_revision = 5 }, scope, 100);
+    defer alloc.free(token);
+    var verified = try verify(alloc, key, "cluster-a", scope, 100, token);
+    defer verified.deinit();
+    try std.testing.expectEqual(roles.len, verified.value.roles.len);
+    try std.testing.expectEqualStrings(roles[511], verified.value.roles[511]);
+    @memset(&roles, "role:too-long-for-the-wire-budget");
+    try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(alloc, key, "cluster-a", .{ .principal = "alice", .roles = &roles, .auth_revision = 5 }, scope, 100));
 }

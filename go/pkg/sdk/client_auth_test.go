@@ -86,3 +86,18 @@ func TestConsolidatedClientAppliesRequestEditorsToAntflyAndInference(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, map[string]bool{"/db/v1/tables": true, "/ai/v1/models": true}, seen)
 }
+
+func TestTokenSourceRefresh(t *testing.T) {
+	tokens := []string{"first", "second", ""}
+	edit := WithTokenSource(func(ctx context.Context) (string, error) {
+		token := tokens[0]
+		tokens = tokens[1:]
+		return token, ctx.Err()
+	})
+	for _, expected := range []string{"first", "second"} {
+		req := httptest.NewRequest("GET", "/", nil)
+		require.NoError(t, edit(t.Context(), req))
+		require.Equal(t, "Bearer "+expected, req.Header.Get("Authorization"))
+	}
+	require.Error(t, edit(t.Context(), httptest.NewRequest("GET", "/", nil)))
+}

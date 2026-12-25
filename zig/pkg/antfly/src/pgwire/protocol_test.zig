@@ -65,6 +65,7 @@ const Mock = struct {
     authentications: usize = 0,
     renewable_auth: bool = false,
     renewals: usize = 0,
+    renewal_token: []const u8 = "renewed",
     disconnects: usize = 0,
     releases: usize = 0,
     fail_auth: bool = false,
@@ -441,7 +442,7 @@ const Mock = struct {
     }
     fn refresh(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, token: []const u8) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
-        if (!self.renewable_auth or !std.mem.eql(u8, token, "renewed")) return error.Unauthorized;
+        if (!self.renewable_auth or !std.mem.eql(u8, token, self.renewal_token)) return error.Unauthorized;
         self.renewals += 1;
     }
     fn descriptionCurrent(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, req: backend.Request, desc: backend.Description) !bool {
@@ -4768,6 +4769,54 @@ test "pgwire rejects a COPY frame at saturation and can read the next query" {
     try expectPoolReady(&reader.interface, 'I', null);
 }
 
+test "pgwire trusted envelope renews inside COPY without changing a fragmented row" {
+    const a = std.testing.allocator;
+    const token = try a.alloc(u8, backend.max_renewal_payload);
+    defer a.free(token);
+    @memset(token, 'r');
+    token[token.len - 1] = 0;
+    for ([_]bool{ true, false }) |valid| {
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        try frame(&input.writer, 'Q', "COPY t FROM STDIN\x00");
+        for (0..128) |_| try frame(&input.writer, 'd', "1\n");
+        try frame(&input.writer, 'd', "4");
+        try frame(&input.writer, 'p', if (valid) token else "expired\x00");
+        try frame(&input.writer, 'd', "2\n");
+        try frame(&input.writer, 'c', "");
+        try frame(&input.writer, 'X', "");
+        var mock: Mock = .{ .copy_in = .{}, .renewable_auth = true, .renewal_token = token[0 .. token.len - 1] };
+        if (!valid) {
+            try std.testing.expectError(error.Unauthorized, run(&mock, input.written(), .{}));
+            try std.testing.expectEqual(0, mock.copy_committed);
+            try std.testing.expectEqual(1, mock.copy_rollbacks);
+        } else {
+            var output = try run(&mock, input.written(), .{});
+            defer output.deinit();
+            try std.testing.expectEqual(1, mock.renewals);
+            try std.testing.expectEqual(129, mock.copy_committed);
+            try std.testing.expectEqual(170, mock.copy_sum);
+        }
+        try std.testing.expectEqual(0, mock.copy_staged);
+    }
+}
+
+test "pgwire trusted envelope checks the header before reading an oversized password" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |initial| {
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        if (initial) input.writer.end -= 5 + "secret\x00".len;
+        try input.writer.writeByte('p');
+        try input.writer.writeInt(u32, backend.max_renewal_payload + 5, .big);
+        var mock: Mock = .{ .renewable_auth = true };
+        try std.testing.expectError(error.ProtocolViolation, run(&mock, input.written(), .{}));
+        try std.testing.expectEqual(0, mock.renewals);
+    }
+}
+
 test "pgwire COPY input aborts an implicit transaction after a staged batch and drains queued data" {
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |copy_fail| {
@@ -5114,6 +5163,30 @@ test "pgwire trusted renewal is private silent and preserves prepared portals" {
     var basic: Mock = .{};
     try std.testing.expectError(error.Unauthorized, run(&basic, input.written(), .{}));
     try std.testing.expectEqual(@as(usize, 0), basic.renewals);
+}
+
+test "pgwire accepts the full trusted envelope on renewal and bounds its terminator" {
+    const a = std.testing.allocator;
+    const token = try a.alloc(u8, backend.max_renewal_payload + 1);
+    defer a.free(token);
+    for ([_]usize{ backend.max_renewal_payload, backend.max_renewal_payload + 1 }) |len| {
+        @memset(token, 'x');
+        token[len - 1] = 0;
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        try frame(&input.writer, 'p', token[0..len]);
+        try frame(&input.writer, 'X', "");
+        var mock: Mock = .{ .renewable_auth = true, .renewal_token = token[0 .. len - 1] };
+        if (len > backend.max_renewal_payload) {
+            try std.testing.expectError(error.ProtocolViolation, run(&mock, input.written(), .{}));
+            try std.testing.expectEqual(@as(usize, 0), mock.renewals);
+        } else {
+            var output = try run(&mock, input.written(), .{});
+            defer output.deinit();
+            try std.testing.expectEqual(@as(usize, 1), mock.renewals);
+        }
+    }
 }
 
 test "pgwire trusted client receives its disconnect receipt after TCP write shutdown or planned listener drain" {

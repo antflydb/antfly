@@ -1396,7 +1396,24 @@ pub fn runFromIterator(
     // Both metadata consensus backends own replicated transaction sessions.
     // Without a TTL the issuer only sweeps tagged SQL terminal decisions.
     const sessions = if (loaded_config) |*cfg| cfg.transaction_sessions else antfly.common.config.Config.TransactionSessionConfig{};
+    const oauth = @import("../api/oauth.zig");
+    var oauth_arena = std.heap.ArenaAllocator.init(alloc);
+    defer oauth_arena.deinit();
+    const oauth_alloc = oauth_arena.allocator();
+    const oauth_verifier: ?oauth.Verifier = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.oauth.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
+    } else null;
+    const identity_config = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .oauth_verifier = oauth_verifier,
+        .identity_config = identity_config,
         .session_ttl_ns = sessions.ttl_seconds * std.time.ns_per_s,
         .session_cleanup_interval_ns = sessions.cleanup_interval_seconds * std.time.ns_per_s,
         .session_max_count = sessions.max_count,

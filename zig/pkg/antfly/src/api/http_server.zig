@@ -1739,6 +1739,30 @@ test "cold serving session maintenance activation follows current range leadersh
     try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
 }
 
+pub fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]const u8, tls: @import("oauth.zig").JwksTls) ![]const u8 {
+    var client = httpx.Client.initWithConfig(a, io, .{
+        .tls_key_exchange = switch (tls) {
+            .require_hybrid => .require_hybrid,
+            .require_mlkem1024 => .require_mlkem1024,
+            .require_mlkem1024_mldsa87 => .require_mlkem1024_mldsa87,
+        },
+        .timeouts = .{ .connect_ms = 3000, .read_ms = 3000, .write_ms = 3000 },
+        .retry_policy = .{ .max_retries = 0 },
+        .redirect_policy = .{ .follow_redirects = false },
+        .max_response_size = 128 * 1024,
+        .verify_ssl = true,
+        .tls_ca_file = ca,
+        .keep_alive = false,
+    });
+    defer client.deinit();
+    var response = try client.request(.GET, url, .{ .timeout_ms = 3000, .follow_redirects = false });
+    defer response.deinit();
+    if (response.status.code != 200) return error.KeyRefreshUnavailable;
+    const body = response.body orelse return error.KeyRefreshUnavailable;
+    if (body.len > 128 * 1024) return error.KeyRefreshUnavailable;
+    return a.dupe(u8, body);
+}
+
 pub const WindowedBatchKeyIssuer = struct {
     ptr: *anyopaque,
     issue_fn: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
@@ -1754,6 +1778,7 @@ pub const SubscriptionWorkSource = struct {
 };
 
 pub const ApiHttpServerConfig = struct {
+    identity_config: ?@import("identity_store.zig").Config = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
     sql_deployment: ?@import("../serverless/sql/deployment.zig").Config = null,
@@ -1816,6 +1841,7 @@ pub const ApiHttpServerConfig = struct {
     managed_coordinator: ?@import("managed_point_operations.zig").Coordinator = null,
     trusted_principal_secret: ?[]const u8 = null,
     trusted_principal_issuer: ?[]const u8 = null,
+    oauth_verifier: ?@import("oauth.zig").Verifier = null,
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
     /// Local/standalone sources may authorize publication without an HTTP
@@ -2420,6 +2446,27 @@ pub const TableVisibility = enum {
 };
 
 pub const AuthenticatedIdentity = struct {
+    const OAuthPolicy = struct {
+        binding: ?@import("identity_store.zig").Binding = null,
+        watch: *usermgr.UserManager.MappedWatch,
+        manager: *usermgr.UserManager,
+        revision: u64,
+        expires: i64,
+    };
+
+    pub fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
+        return oauthPolicyCurrent(self.oauth_policy);
+    }
+
+    fn oauthPolicyCurrent(policy: ?OAuthPolicy) bool {
+        const o = policy orelse return true;
+        // A managed read may wait for Raft. Check the local policy and
+        // expiration again after the wait, without holding the manager lock.
+        const clock = @import("antfly_platform").time;
+        if (clock.realtimeNs() / std.time.ns_per_s >= o.expires or !o.watch.current()) return false;
+        const binding = o.binding orelse return true;
+        return binding.current() and o.watch.current() and clock.realtimeNs() / std.time.ns_per_s < o.expires;
+    }
     const Destination = struct {
         provider: stored_destination_authorization.External,
         principal: []u8,
@@ -2453,6 +2500,10 @@ pub const AuthenticatedIdentity = struct {
     /// Stable binding for a user token verified against the configured
     /// upstream issuer and signing authority.
     trusted_changefeed_owner: ?[32]u8 = null,
+    // Mapped locally after verifying an OAuth token. Never populated from
+    // trusted gateway claims, or treated as a native password login.
+    oauth_policy: ?OAuthPolicy = null,
+
     /// Issued only for a tenant audience after verification with the
     /// configured external issuer. Internal credentials never set this.
     gateway_policy: ?struct {
@@ -2497,6 +2548,7 @@ pub const AuthenticatedIdentity = struct {
     }
 
     pub fn deinit(self: *AuthenticatedIdentity, alloc: std.mem.Allocator) void {
+        if (self.oauth_policy) |mapped| mapped.watch.release();
         for (self.catalog_aliases) |alias| {
             alloc.free(alias.logical);
             alloc.free(alias.physical);
@@ -10824,7 +10876,66 @@ pub const ApiHttpServer = struct {
         return identity;
     }
 
+    pub const OAuthAdmission = struct { identity: AuthenticatedIdentity, expires: i64, revision: u64 };
+
+    pub fn authenticateOAuth(self: *ApiHttpServer, token: []const u8) !OAuthAdmission {
+        if (self.tenantProfile() != null) return error.Unauthorized;
+        const configured = self.cfg.oauth_verifier orelse return error.Unauthorized;
+        const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const now: i64 = @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s);
+        const verifier = configured.select(a, token) catch {
+            _ = configured.cache.rejected.fetchAdd(1, .monotonic);
+            return error.Unauthorized;
+        };
+        errdefer _ = verifier.cache.rejected.fetchAdd(1, .monotonic);
+        var verified = verifier.verify(a, token, now) catch |err| return switch (err) {
+            error.KeyRefreshUnavailable => error.KeyRefreshUnavailable,
+            else => error.Unauthorized,
+        };
+        const binding = @import("identity_store.zig").bind(self, a, &verifier, &verified, now) catch |err| return switch (err) {
+            error.StaleAuthorization => error.StaleAuthorization,
+            else => error.Unauthorized,
+        };
+        const watched = try manager.acquireWatchedPolicy(a, verified.username, verified.roles);
+        defer watched.graph.release();
+        var identity = blk: {
+            errdefer watched.watch.release();
+            var policy = watched.policy;
+            for (policy.roles) |role| {
+                for (verifier.role_index.tableGrants(role)) |grant| {
+                    try policy.permissions.append(a, try usermgr.Permission.initOwned(a, .table, grant.table, switch (grant.operation) {
+                        .read => .read,
+                        .write => .write,
+                    }));
+                }
+            }
+            if (policy.permissions.items.len == 0) return error.Unauthorized;
+            break :blk try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, policy.permissions.items, policy.filters, verified.metadata, policy.roles);
+        };
+        errdefer identity.deinit(self.alloc);
+        identity.oauth_policy = .{
+            .binding = binding,
+            .manager = manager,
+            .watch = watched.watch,
+            .revision = watched.graph.revision,
+            .expires = verified.expires,
+        };
+        if (!identity.oauthCurrent()) return error.Unauthorized;
+        _ = verifier.cache.accepted.fetchAdd(1, .monotonic);
+        return .{ .identity = identity, .expires = verified.expires, .revision = watched.graph.revision };
+    }
+
     fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
+        if (request.authorization) |auth| {
+            // Standard base64 API keys cannot contain a period.
+            if (std.mem.startsWith(u8, auth, "Bearer ") and std.mem.indexOfScalar(u8, auth, '.') != null) {
+                if (request.trusted_principal != null) return error.Unauthorized;
+                return (try self.authenticateOAuth(auth[7..])).identity;
+            }
+        }
         if (request.trusted_principal) |trusted_principal| {
             const token = std.mem.trim(u8, trusted_principal, " \t\r\n");
             const secret = self.cfg.trusted_principal_secret orelse return error.Unauthorized;
@@ -10892,6 +11003,16 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        if (identity.oauth_policy) |mapped| {
+            // Only local role mappings can select read policies. Never delegate
+            // view ownership, SQL role instances, tenant routing or writes.
+            if (self.cfg.oauth_verifier == null or self.cfg.user_manager != mapped.manager or self.tenantProfile() != null or
+                identity.is_internal_service or identity.gateway_policy != null or identity.live_user_manager != null or
+                scope.purpose != .ordinary or scope.access != .read or permission != .read or
+                !std.mem.startsWith(u8, identity.credential_principal, "oauth-token:")) return error.RowPolicyAuthenticationRequired;
+            if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read)) return error.Forbidden;
+            return usermgr.row_policy_authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{ .principal = identity.username, .roles = identity.roles, .auth_revision = mapped.revision, .expires_before = mapped.expires }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+        }
         if (identity.gateway_policy) |gateway| {
             const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
             // A SQL mutation uses separate owner checks to find the old
@@ -11140,6 +11261,7 @@ pub const ApiHttpServer = struct {
 
         var identity = self.authenticateRequest(request) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.KeyRefreshUnavailable => return .not_ready,
             else => return .unauthorized,
         };
         defer identity.deinit(self.alloc);
@@ -11274,9 +11396,10 @@ pub const ApiHttpServer = struct {
         /// without a local credential retain their existing issuer policy.
         pub fn agent(identity: ?AuthenticatedIdentity) ?ManagedReadFence {
             const user = identity orelse return null;
-            const manager = user.live_user_manager orelse return null;
+            const manager = user.live_user_manager orelse if (user.oauth_policy) |o| o.manager else return null;
             return .{
                 .manager = manager,
+                .oauth_policy = user.oauth_policy,
                 .revision = user.admitted_authorization_revision orelse manager.authorization_revision.load(.acquire),
                 .username = user.username,
                 .instance = user.user_instance_id orelse @splat(0),
@@ -11296,9 +11419,16 @@ pub const ApiHttpServer = struct {
         }
 
         pub fn checkAgent(self: ManagedReadFence) !void {
+            if (self.oauth_policy != null) {
+                if (!AuthenticatedIdentity.oauthPolicyCurrent(self.oauth_policy)) return error.Forbidden;
+                return;
+            }
             try self.manager.confirmReadRevision(self.revision, self.username, self.instance, self.credential);
         }
 
+        // Only synchronous agents borrow the mapped watch. A managed
+        // document grant requires a native user instance and confirmation.
+        oauth_policy: ?AuthenticatedIdentity.OAuthPolicy = null,
         manager: *usermgr.UserManager,
         revision: u64,
         username: []const u8,
@@ -11306,7 +11436,7 @@ pub const ApiHttpServer = struct {
         credential: []const u8,
 
         fn capture(identity: *const AuthenticatedIdentity) !ManagedReadFence {
-            if (identity.user_instance_id == null) return error.RowPolicyAuthenticationRequired;
+            if (identity.oauth_policy != null or identity.user_instance_id == null) return error.RowPolicyAuthenticationRequired;
             return agent(identity.*) orelse error.RowPolicyAuthenticationRequired;
         }
 
@@ -21114,6 +21244,7 @@ pub const ApiHttpServer = struct {
         fn init(identity: ?AuthenticatedIdentity) !ReadRelease {
             var release = ReadRelease{ .identity = identity };
             const admitted = identity orelse return release;
+            if (!admitted.oauthCurrent()) return error.Forbidden;
             const manager = admitted.live_user_manager orelse return release;
             release.revision = admitted.admitted_authorization_revision orelse manager.authorization_revision.load(.acquire);
             if (release.revision != manager.authorization_revision.load(.acquire)) return error.Forbidden;
@@ -21154,6 +21285,7 @@ pub const ApiHttpServer = struct {
         fn confirm(self: *const ReadRelease, request: api_operation.RequestContext) !void {
             try request.ensureActive();
             const caller = self.identity orelse return;
+            if (!caller.oauthCurrent()) return error.Forbidden;
             const manager = caller.live_user_manager orelse return;
             try manager.confirmReadRevision(self.revision, caller.username, caller.user_instance_id, caller.credential_principal);
         }
@@ -21169,7 +21301,7 @@ pub const ApiHttpServer = struct {
 
         fn init(identity: *const ?AuthenticatedIdentity, table: []const u8, request: api_operation.RequestContext) ?LiveRootRead {
             const caller = if (identity.*) |*value| value else return null;
-            if (caller.live_user_manager == null) return null;
+            if (caller.live_user_manager == null and caller.oauth_policy == null) return null;
             return .{ .identity = caller, .table = table, .request = request };
         }
 
@@ -21229,7 +21361,7 @@ pub const ApiHttpServer = struct {
 
         fn record(self: *@This(), identity: ?AuthenticatedIdentity, table: []const u8, join: ?*const distributed_join.ParsedSupportedJoinRequest) !void {
             const caller = identity orelse return;
-            if (caller.live_user_manager == null) return;
+            if (caller.live_user_manager == null and caller.oauth_policy == null) return;
             try self.remember(caller, table);
             var next: ?*const distributed_join.SupportedJoinRequest = if (join) |parsed| &parsed.join else null;
             while (next) |right| : (next = right.nested_join) try self.remember(caller, right.right_table);
@@ -30287,6 +30419,10 @@ pub const ApiHttpServer = struct {
         return result.body;
     }
     pub fn encodeCatalogTablePage(self: *ApiHttpServer, context: api_operation.RequestContext, request: system_catalog.TableList, identity: ?AuthenticatedIdentity) !EncodedCatalogPage {
+        // A managed binding requires a linearizable read. Pin the immutable
+        // permission set for the page, then revalidate after projection so a
+        // revocation discards the entire page. Native checks remain live.
+        if (identity) |id| if (!id.oauthCurrent()) return error.Forbidden;
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -30310,7 +30446,7 @@ pub const ApiHttpServer = struct {
             var selected: std.ArrayListUnmanaged(metadata_table_manager.TableRecord) = .empty;
             for (listing.entries) |entry| {
                 const key = try (system_catalog.Target{ .database = request.database, .namespace = request.namespace, .table = entry.name }).resourceNameAlloc(arena);
-                if (!try tablePermissionCurrentlyAllowed(identity, key, .read)) continue;
+                if (!try catalogTableReadable(identity, key)) continue;
                 try selected.append(arena, entry.table);
                 try labels.put(arena, entry.table.name, entry.name);
             }
@@ -30339,10 +30475,13 @@ pub const ApiHttpServer = struct {
         }.less);
         try context.ensureActive();
         const encoded = try std.json.Stringify.valueAlloc(arena, listed, .{ .emit_null_optional_fields = false });
-        return .{ .body = try self.projectForeignKeyNames(self.alloc, context, encoded), .cursor = next_cursor };
+        const body = try self.projectForeignKeyNames(self.alloc, context, encoded);
+        errdefer self.alloc.free(body);
+        if (identity) |id| if (!id.oauthCurrent()) return error.Forbidden;
+        return .{ .body = body, .cursor = next_cursor };
     }
 
-    pub fn selectCatalogTables(arena: std.mem.Allocator, snapshot: metadata_api.AdminSnapshot, state: system_catalog.State, database: []const u8, namespace_name: []const u8, prefix: ?[]const u8, identity: ?AuthenticatedIdentity) !struct { snapshot: metadata_api.AdminSnapshot, labels: std.StringHashMapUnmanaged([]const u8) } {
+    fn selectCatalogTables(arena: std.mem.Allocator, snapshot: metadata_api.AdminSnapshot, state: system_catalog.State, database: []const u8, namespace_name: []const u8, prefix: ?[]const u8, identity: ?AuthenticatedIdentity) !struct { snapshot: metadata_api.AdminSnapshot, labels: std.StringHashMapUnmanaged([]const u8) } {
         const namespace = try state.namespaceFor(database, namespace_name);
         var bindings = std.AutoHashMapUnmanaged(u64, system_catalog.Resource).empty;
         for (state.resources) |resource| {
@@ -30364,13 +30503,20 @@ pub const ApiHttpServer = struct {
             };
             if (prefix) |value| if (!std.mem.startsWith(u8, name, value)) continue;
             const key = try (system_catalog.Target{ .database = database, .namespace = namespace_name, .table = name }).resourceNameAlloc(arena);
-            if (!try tablePermissionCurrentlyAllowed(identity, key, .read)) continue;
+            if (!try catalogTableReadable(identity, key)) continue;
             try tables.append(arena, table);
             try labels.put(arena, table.name, name);
         }
         var selected = snapshot;
         selected.tables = try tables.toOwnedSlice(arena);
         return .{ .snapshot = selected, .labels = labels };
+    }
+
+    fn catalogTableReadable(identity: ?AuthenticatedIdentity, key: []const u8) !bool {
+        if (identity) |id| {
+            if (id.oauth_policy != null) return permissionsAllow(id.permissions, .table, key, .read);
+        }
+        return tablePermissionCurrentlyAllowed(identity, key, .read);
     }
 
     pub fn bindCatalogTransaction(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, request: *transactions_api.OwnedTransactionCommitRequest, identity: *?AuthenticatedIdentity) !void {
@@ -38964,6 +39110,7 @@ pub fn requireSqlPrincipalInstance(server: *ApiHttpServer, identity: ?Authentica
 pub const GraphPermissionCheck = usermgr.UserManager.PermissionCheck;
 pub fn resourcePermissionsCurrentlyAllowed(alloc: std.mem.Allocator, authenticated_identity: ?AuthenticatedIdentity, checks: []const usermgr.UserManager.PermissionCheck) !bool {
     const identity = authenticated_identity orelse return true;
+    if (!identity.oauthCurrent()) return false;
     for (checks) |check| if (!permissionsAllow(identity.permissions, check.resource_type, check.resource, check.permission_type)) return false;
     const manager = identity.live_user_manager orelse return true;
     if (identity.catalog_aliases.len == 0) return manager.permissionsCurrentlyAllowed(identity.username, identity.credential_principal, checks);
@@ -38989,6 +39136,7 @@ pub fn resourcePermissionCurrentlyAllowed(
     permission_type: usermgr.PermissionType,
 ) !bool {
     const identity = authenticated_identity orelse return true;
+    if (!identity.oauthCurrent()) return false;
     if (!permissionsAllow(identity.permissions, resource_type, table_name, permission_type))
         return false;
     const manager = identity.live_user_manager orelse return true;
@@ -40714,6 +40862,7 @@ fn authorizeSnapshotRead(alloc: std.mem.Allocator, admitted: AuthenticatedIdenti
 
 fn authorizeDerivedRead(alloc: std.mem.Allocator, identity: ?AuthenticatedIdentity, name: []const u8) !db_mod.types.GraphTableReadAuthorization {
     const admitted = identity orelse return .{ .allowed = true, .requires_document_admission = false };
+    if (!admitted.oauthCurrent()) return error.Forbidden;
     if (!permissionsAllow(admitted.permissions, .table, name, .read)) return .{ .allowed = false };
     if (admitted.live_user_manager) |manager| {
         if (admitted.user_instance_id) |instance| {
@@ -71095,6 +71244,8 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
         errdefer alloc.free(principal);
         owned.destination = .{ .provider = d.provider, .principal = principal, .tables = try cloneOwnedStrings(alloc, d.tables) };
     }
+    owned.oauth_policy = value.oauth_policy;
+    if (owned.oauth_policy) |mapped| mapped.watch.retain();
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
     owned.gateway_policy = value.gateway_policy;
     owned.tenant_session = try alloc.dupe(u8, value.tenant_session);
@@ -77704,4 +77855,48 @@ test "artifact graph expansion joins audience shards before accepting any result
     var denied: ApiHttpServer.AudienceWave = .{};
     defer denied.deinit();
     try std.testing.expectError(error.Forbidden, denied.read(std.testing.io, reads, &span, 0, "targets", opts));
+}
+
+test "artifact graph expansion rechecks mapped OAuth on buffered and agent release" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    defer auth.store.deinit();
+    defer auth.policy_store.deinit();
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try auth.manager.addPermissionToSubject("role:a", try usermgr.Permission.initOwned(scratch, .table, "docs", .read));
+    const watched = try auth.manager.acquireWatchedPolicy(scratch, "oauth:subject", &.{"role:a"});
+    defer watched.graph.release();
+    defer watched.watch.release();
+    var identity: ?AuthenticatedIdentity = .{
+        .username = @constCast("oauth:subject"),
+        .permissions = watched.policy.permissions.items,
+        .oauth_policy = .{ .manager = &auth.manager, .watch = watched.watch, .revision = watched.graph.revision, .expires = std.math.maxInt(i64) },
+    };
+    const root = ApiHttpServer.LiveRootRead.init(&identity, "docs", .{}).?;
+    const agent = ApiHttpServer.ManagedReadFence.agent(identity).?;
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, ApiHttpServer.ManagedReadFence.capture(&identity.?));
+    var buffered = ApiHttpServer.BufferedQueryReads.init(scratch);
+    defer buffered.foreign.deinit();
+    try buffered.record(identity, "docs", null);
+    try std.testing.expect(buffered.logical.contains("docs"));
+    var release = try ApiHttpServer.ReadRelease.init(identity);
+    defer release.deinit();
+    try auth.manager.addRoleToSubject("role:other", "group:other");
+    try agent.checkAgent();
+    try root.revalidate(a);
+    try release.confirm(.{});
+    var expired = identity.?;
+    expired.oauth_policy.?.expires = 0;
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.ReadRelease.init(expired));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.ManagedReadFence.agent(expired).?.checkAgent());
+    try auth.manager.addRoleToSubject("role:a", "group:extra");
+    try auth.manager.removeRoleFromSubject("role:a", "group:extra");
+    try std.testing.expectError(error.Forbidden, agent.checkAgent());
+    try std.testing.expectError(error.Forbidden, root.revalidate(a));
+    try std.testing.expectError(error.Forbidden, release.confirm(.{}));
+    try std.testing.expectError(error.Forbidden, authorizeDerivedRead(a, identity, "docs"));
 }
