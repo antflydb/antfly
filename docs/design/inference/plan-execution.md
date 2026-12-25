@@ -7623,8 +7623,147 @@ window and 48 rolling replays past it, the vision rows and DSpark; on the
 M4 Max the filtered Metal decoder, projection, endpoint, residual and GGUF
 tests passed (59 run, 18 skipped).
 
+### Q8 attention against BF16: KL divergence on wikitext-2
+
+Question: is the model worse with its attention projections stored as Q8
+blocks (the default above; on Metal the vocabulary head too) than with the
+BF16 the checkpoint declares? Method, chosen to sit next to llama.cpp's
+published figure (ggml-org/Inkling-2-Mini-GGUF README: KL divergence
+against the BF16 on wikitext-2, 40 × 512 tokens: Q8_0 0.0030 with 97.6%
+same top token, NVFP4 0.0029 with 97.6%):
+
+- Text: wikitext-2-raw-v1 `wiki.test.raw` from llama.cpp's
+  `scripts/get-wikitext-2.sh` source (sha256 `173c87a5…dd08`, 1,290,590
+  bytes), tokenized whole without special tokens: 312,991 tokens. Chunk
+  `c` is tokens `[512c, 512c + 512)` for `c` in 0..39, the remainder
+  dropped, no BOS (the GGUF sets `add_bos_token` false), which is how
+  `llama-perplexity -c 512 --chunks 40` cuts it. Our 20,480 token ids equal
+  llama.cpp's (read back from its logits file) and Hugging Face
+  `tokenizers`' on the same `tokenizer.json`, all 20,480.
+- Logits: `antfly-inference-inkling2-logits` (new, `zig build
+  inkling2-logits`) loads the resident decoder the way the serving
+  session does (CUDA: `Decoder.load` with the session's options; Metal:
+  `Decoder.loadServing`), starts each chunk from an empty cache and steps
+  its tokens one at a time through the serving decode path, writing the
+  full 200,058-entry softcapped logits after each of the first 511 tokens
+  as f32 (16.4 GB a run). Metal runs streamed their output to the GB10 for
+  scoring. BF16 mode is `ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` (plus
+  `ANTFLY_INKLING2_METAL_BF16_HEAD=1` on Metal); Q8 mode is the default.
+- Scoring (`scripts/inkling2/kl_divergence.py`, float64, full vocabulary):
+  KL(BF16 ‖ Q8) per position, same top token, and perplexity of the
+  actual next token. "Half" is llama.cpp's `--kl-divergence` set, the
+  positions predicting the second half of each chunk (positions 256..510,
+  255 a chunk, 10,200 in all); "all" is every position (511 a chunk,
+  20,440). llama.cpp drops base log-probabilities below −16 from its KL
+  sum; that changes these means by under 5e-7, so the exact sums are
+  reported.
+
+Hosts (measured): CUDA on the GB10 (glowworm), release build of this
+branch; Metal on the laptop M4 Max, release build of this branch
+(wolfspider had 16 GB of free disk, under its 20 GB floor, so no build
+there). Both modes keep the same NVFP4 routed experts; only the
+attention storage (and Metal's head) changes. Stepping one token at a time
+scores the decode path. On the GB10 serving decode multiplies the experts
+with BF16 activations, not the NVFP4 activation quantization the
+checkpoint declares for them (`hf_quant_config.json`:
+`required_activation_quantization` nvfp4_e2m1, block 16, per token; MXFP8
+for layers 20–23); batched prefill of 2,304-row chunks uses the
+block-scaled activations.
+
+| Pair (base ‖ test) | Backend | Positions | Mean KL ± s.e. | Median KL | p99 KL | Same top | PPL base → test |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| BF16 ‖ Q8 attention | CUDA | half (10,200) | 0.00301 ± 0.00009 | 0.00100 | 0.0302 | 97.78% | 6.7409 → 6.7355 |
+| BF16 ‖ Q8 attention | CUDA | all (20,440) | 0.00337 ± 0.00012 | 0.00114 | 0.0327 | 97.58% | 8.4438 → 8.4473 |
+| BF16 ‖ Q8 attention + Q8 head (default) | Metal | half | 0.00313 ± 0.00010 | 0.00106 | 0.0348 | 97.65% | 6.7327 → 6.7365 |
+| BF16 ‖ Q8 attention + Q8 head (default) | Metal | all | 0.00341 ± 0.00007 | 0.00120 | 0.0375 | 97.35% | 8.4418 → 8.4401 |
+| BF16 ‖ Q8 attention, BF16 head | Metal | half | 0.00311 ± 0.00010 | 0.00104 | 0.0346 | 97.72% | 6.7327 → 6.7369 |
+| BF16 ‖ Q8 attention, BF16 head | Metal | all | 0.00340 ± 0.00007 | 0.00118 | 0.0376 | 97.39% | 8.4418 → 8.4409 |
+| Q8 attention: BF16 head ‖ Q8 head | Metal | half | 0.0000135 | 0.0000078 | 0.000077 | 99.80% | 6.7369 → 6.7365 |
+| CUDA BF16 ‖ Metal BF16 | both | half | 0.00303 ± 0.00012 | 0.00094 | 0.0322 | 97.77% | 6.7409 → 6.7327 |
+| CUDA BF16 ‖ Metal BF16 | both | all | 0.00309 ± 0.00008 | 0.00105 | 0.0316 | 97.60% | 8.4438 → 8.4418 |
+| BF16 ‖ BF16, repeated run (4 chunks) | Metal | all (2,044) | 0 (bit-identical) | 0 | 0 | 100% | 8.5572 → 8.5572 |
+| BF16 ‖ BF16, repeated run (4 chunks) | CUDA | all (2,044) | 0 (bit-identical) | 0 | 0 | 100% | 8.5639 → 8.5639 |
+
+Cross-checks:
+
+(a) vLLM 0.35.0 on the GB10 (measured; `scripts/inkling2/vllm_prompt_logprobs.py`,
+text only, the same 40 token-id prompts, `prompt_logprobs=20`, so the top
+20 log-probabilities and the actual token's at each position). With only
+the top 20, the KL column is KL(vLLM ‖ ours) over vLLM's 20 plus one lumped
+remainder, a lower bound of the full divergence.
+
+| Ours | Positions | Same top as vLLM | KL lower bound, mean | p99 | PPL vLLM / ours |
+| --- | --- | ---: | ---: | ---: | --- |
+| CUDA BF16 | half | 95.48% | 0.0094 | 0.093 | 6.7527 / 6.7409 |
+| CUDA Q8 attention | half | 95.19% | 0.0098 | 0.098 | 6.7527 / 6.7355 |
+| Metal BF16 | half | 95.36% | 0.0095 | 0.092 | 6.7527 / 6.7327 |
+| Metal Q8 attention + head | half | 95.30% | 0.0098 | 0.097 | 6.7527 / 6.7365 |
+| CUDA BF16, block-scaled expert activations (`--quantized-experts`) | half | 94.66% | 0.0128 | 0.128 | 6.7527 / 6.7782 |
+| llama.cpp NVFP4 GGUF (its uint16 log-probs) | half | 94.57% | 0.0125 | 0.123 | 6.7527 / 6.7461 |
+
+So the BF16 baseline does not match vLLM to the 0.003 level: it sits about
+0.009 from it, and Q8 attention moves it by 0.0003–0.0004 more. The gap is
+not our BF16 expert activations standing in for the declared NVFP4
+activation quantization: our block-scaled expert path (the one batched
+prefill uses) moves further from vLLM (0.0128), and against our BF16
+decode it costs KL 0.0118 (median 0.0049, p99 0.109, 95.25% same top, PPL
+6.7409 → 6.7782), four times the Q8 attention change. vLLM and llama.cpp
+are no closer to each other (0.0125, 94.57%) than either is to us, so
+the three runtimes sit about 0.01 apart and ours is the nearest to vLLM
+(measured; where the remaining difference comes from was not traced).
+
+(b) llama.cpp v1.2.0 `llama-perplexity` on the GB10 (measured), with its
+NVFP4 GGUF (NVFP4 routed experts of layers 0–19, every other matrix Q8_0).
+No BF16 GGUF was made (about 52 GB to download or convert), so the README's
+0.0030 and 0.0029 are cited, not reproduced. Instead our CUDA BF16 logits
+were written as a llama.cpp base-logits file (`kl_divergence.py
+write-llama`, its uint16 encoding) and scored by `llama-perplexity
+--kl-divergence -c 512 -b 512` with the NVFP4 GGUF: mean KLD 0.010897 ±
+0.000236, median 0.004837, p99 0.0972, same top 95.31 ± 0.21%, PPL(Q)
+6.7498 against PPL(base) 6.7372 (6.7409 from the exact logits). llama.cpp's
+own run on the text (`-f wiki.test.raw -c 512 -b 512 --chunks 40`) gives
+PPL 6.7498 ± 0.1651 and saved the same token ids; scoring its saved
+log-probabilities with our script against our CUDA and Metal BF16 gives
+0.01076 and 0.01089 (95.31% and 95.23%), which matches llama.cpp's own
+figure for the pair, so the two scorers agree. llama.cpp's NVFP4 file is
+therefore about 0.011 from our BF16 while its README puts it 0.0029 from
+llama.cpp's BF16: llama.cpp's BF16 and ours differ by more than any storage
+choice here (inferred).
+
+(c) CUDA BF16 against Metal BF16 (measured, table): 0.0030 and 97.8% same
+top, the same size as the Q8 change on either backend. Each backend is
+deterministic (repeat rows), so this is a fixed difference between the two
+implementations' arithmetic (accumulation order, BF16 rounding points,
+expert kernels), not noise.
+
+Verdict: Q8 attention is measurably but only slightly worse than BF16,
+by the same amount llama.cpp reports for its own Q8_0. On the second-half
+positions llama.cpp scores, KL(BF16 ‖ Q8) is 0.0030 on CUDA and 0.0031 on
+Metal (llama.cpp: Q8_0 0.0030, NVFP4 0.0029), with 97.8% and 97.7% of
+positions keeping the same top token (llama.cpp: 97.6%). Perplexity does
+not move beyond its noise: 6.741 → 6.736 on CUDA (lower) and 6.733 →
+6.736 on Metal, against the ±0.165 llama.cpp reports for this text. Nearly all of
+Metal's change is the attention projections; the Q8 vocabulary head adds
+0.00001. For scale, our own CUDA and Metal BF16 builds differ from each
+other by 0.0030, and both differ from vLLM by at least 0.009 and from
+llama.cpp's NVFP4 file by 0.011, so the Q8 change is the size of the
+arithmetic differences between our two BF16 implementations and a
+third of the gap between any two runtimes. Nothing here argues for
+reverting the default.
+
 ### Not done
 
+- KL at depth: the measurement is 40 chunks of 512 tokens (llama.cpp's
+  method); Q8 attention against BF16 at 8k, 132k and the maximum context
+  was not scored.
+- No llama.cpp BF16 GGUF (about 52 GB): its Q8_0 and NVFP4 figures are
+  the README's, and llama.cpp's BF16 was not compared with ours directly.
+- The prefill path (Q8 blocks restored to BF16 for the GEMMs, and
+  block-scaled expert activations) was not scored separately from decode.
+  Block-scaled expert activations cost KL 0.0118 against BF16 ones in
+  decode (above), so prompt rows that go through native prefill likely
+  carry more error than the Q8 attention change (inferred).
+- The roughly 0.01 KL between ours, vLLM and llama.cpp is not attributed.
 - CUDA decode at 35k and 132k: 27.5 against 27.1 and 42.7 against 41.7
   ms (measured). Global decode attention alone runs at the streaming rate
   in isolation (19.0 ms for eight visits at 132k, measured), and
