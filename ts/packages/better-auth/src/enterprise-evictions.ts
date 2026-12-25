@@ -191,16 +191,18 @@ export async function editIndexes(
       const rebuildOwners = new Map<string, Reference[] | null>();
       async function write(owner: string, refs: Reference[] | null, entries: LiveIndex) {
         try {
-          if (
+          const current =
             refs &&
             entries.size === refs.length &&
-            refs.every((r) => entries.get(r.token)?.expiresAt === r.expiresAt)
-          )
-            return;
-          const sorted = [...entries.values()].sort((a, b) => a.expiresAt - b.expiresAt);
-          const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? 0) - Date.now()) / 1000);
-          if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
-          else await cache.delete(`active-sessions-${owner}`);
+            refs.every((r) => entries.get(r.token)?.expiresAt === r.expiresAt);
+          if (!current) {
+            const sorted = [...entries.values()].sort((a, b) => a.expiresAt - b.expiresAt);
+            const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? 0) - Date.now()) / 1000);
+            if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
+            else await cache.delete(`active-sessions-${owner}`);
+          }
+          // Even a matching index must advance the version. A worker that
+          // already read older rows can still have a cache write in flight.
           (before.has(owner) ? changed : fresh).push(owner);
         } catch {
           failed.add(owner);

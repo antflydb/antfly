@@ -3268,6 +3268,61 @@ it.each([
     api: (await api.listSessions(first)).length,
   }).toEqual({ olderStillCached: true, db: 2, index: 2, api: 2 });
 });
+it("fences a delayed index rebuild when logout finds its token already absent", async () => {
+  const { api, first, database, cache, state, bridge, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const replica = await betterAuth({ ...options, plugins: [makeBridge().plugin] }).$context;
+  const keep = await api.createSession(first);
+  const index = `active-sessions-${first}`;
+  const refs = () => JSON.parse(cache.get(index) ?? "[]").map((r: { token: string }) => r.token);
+  state.indexUnavailable = true;
+  const ending = await api.createSession(first);
+  state.indexUnavailable = false;
+  expect(refs()).toEqual([keep.token]);
+  let ended = false;
+  state.onSet = async (key) => {
+    if (key !== index) return;
+    state.onSet = undefined;
+    await replica.internalAdapter.deleteSession(ending.token);
+    ended = true;
+  };
+  await bridge.maintain();
+  expect(ended).toBe(true);
+  expect(cache.has(ending.token)).toBe(false);
+  expect(refs()).toEqual([keep.token]);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("keeps a restored expiration when an older index rebuild finishes late", async () => {
+  const { api, first, database, cache, state, bridge, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const replica = await betterAuth({ ...options, plugins: [makeBridge().plugin] }).$context;
+  const original = await api.createSession(first);
+  const index = `active-sessions-${first}`;
+  const before = cache.get(index);
+  state.indexUnavailable = true;
+  await api.updateSession(original.token, { expiresAt: new Date(Date.now() + 60000) });
+  state.indexUnavailable = false;
+  expect(cache.get(index)).toBe(before);
+  let restored = false;
+  state.onSet = async (key) => {
+    if (key !== index) return;
+    state.onSet = undefined;
+    await replica.internalAdapter.updateSession(original.token, { expiresAt: original.expiresAt });
+    restored = true;
+  };
+  await bridge.maintain();
+  expect(restored).toBe(true);
+  expect(cache.get(index)).toBe(before);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
 it("rebuilds a live owner index once across all pending publication jobs", async () => {
   const { api, ctx, first, cache, database, bridge, state } = await sessionFixture(
     { secondary: true, preserve: true },
@@ -3696,6 +3751,56 @@ it("reconciles a preserved session restored after expiration in the same transac
   ]);
   await bridge.maintain();
   expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("mirrors and revokes incrementOne with an empty predicate while update stays a no-op", async () => {
+  const { ctx, api, first, cache, revoked, owners } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const { id, token } = await api.createSession(first);
+  const target = { model: "session", where: [] };
+  const expired = { expiresAt: new Date(0) };
+  expect(await ctx.adapter.update({ ...target, update: expired })).toBeNull();
+  expect(revoked).toEqual([]);
+  expect(cache.has(token)).toBe(true);
+  await ctx.adapter.incrementOne({
+    model: "user",
+    where: [],
+    increment: {},
+    set: { name: "published" },
+  });
+  const name = JSON.parse(cache.get(token) ?? "{}").user?.name;
+  const row = await ctx.adapter.incrementOne<{ id: string }>({
+    ...target,
+    increment: {},
+    set: expired,
+  });
+  expect(row?.id).toBe(id);
+  expect(revoked).toEqual([owners.get(first)]);
+  expect(cache.has(token)).toBe(false);
+  expect(cache.has(`active-sessions-${first}`)).toBe(false);
+  expect(name).toBe("published");
+});
+
+it("keeps a single session update scoped to the published row for non-unique filters", async () => {
+  const { ctx, api, first, cache, database } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const sessions = [await api.createSession(first), await api.createSession(first)];
+  const row = await ctx.adapter.update<{ id: string }>({
+    model: "session",
+    where: [{ field: "userId", value: first }],
+    update: { userAgent: "single" },
+  });
+  expect(database.prepare("SELECT id FROM session WHERE userAgent='single'").all()).toEqual([
+    { id: row?.id },
+  ]);
+  for (const { id, token } of sessions) {
+    const session = JSON.parse(cache.get(token) ?? "{}").session;
+    expect(session.userAgent === "single").toBe(id === row?.id);
+  }
 });
 
 it("publishes guarded incrementOne profile and token changes without revoking a renewal", async () => {

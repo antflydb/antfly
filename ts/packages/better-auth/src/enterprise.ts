@@ -938,14 +938,30 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
       async function updateOne<T>(input: Update, increment?: Counter["increment"]) {
         input = versioned(input);
-        if (!input.where.length) return writeOne<T>(base, input, increment);
+        // Only update treats an empty predicate as a no-op. incrementOne
+        // can still select a row and must follow the full lifecycle.
+        if (!increment && !input.where.length) return base.update<T>(input);
         const end = ending(input);
         if (end || rekeys(input))
           return (await mutate<T>(input, true, input.update, end ? "end" : "rekey", increment)).row;
         if (!cache || (input.model !== "session" && input.model !== "user"))
           return writeOne<T>(base, input, increment);
         return run(async (tx, attempt) => {
-          const row = await writeOne<T & WrittenKey>(tx, input, increment);
+          // Some adapters implement update as UPDATE ... RETURNING and
+          // return only the first row. Use the atomic single-row primitive
+          // unless the predicate already identifies at most one row.
+          const [key] = input.where;
+          const unique =
+            input.where.length === 1 &&
+            key &&
+            (key.field === "id" || (input.model === "session" && key.field === "token")) &&
+            (!key.operator || key.operator === "eq") &&
+            key.mode !== "insensitive";
+          const row = await writeOne<T & WrittenKey>(
+            tx,
+            input,
+            unique ? increment : (increment ?? {})
+          );
           if (row) recordWrite(attempt, input.model, row);
           return row;
         });
