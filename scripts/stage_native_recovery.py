@@ -123,7 +123,13 @@ def stage(args):
             ]
         )
     ).hexdigest()
-    workspace = NativeStage(destination, plan, args.resume, args.max_copy_bytes)
+    workspace = NativeStage(
+        destination,
+        plan,
+        args.resume,
+        args.max_copy_bytes,
+        verify_published=args.verify_published,
+    )
     with workspace.locked():
         copied = {}
         prepared = []
@@ -203,14 +209,19 @@ def copy_generation(args, copy, workspace, observed, copied):
             if copied[relative] != size:
                 raise ValueError("conflicting shared blob sizes")
             continue
-        source = root / relative
-        pins = pin_file(source)
-        observed.extend(pins)
-        if pins[0][1][2] != size:
-            raise ValueError("invalid object length")
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
         copied[relative] = size
+        if workspace.verify_published:
+            # Check the exact published roster without reopening the donor
+            # blobs. verify_generation authenticates the destination bytes.
+            with workspace.output(relative, size):
+                pass
+            continue
+        pins = pin_file(root / relative)
+        observed.extend(pins)
+        if pins[0][1][2] != size:
+            raise ValueError("invalid object length")
         if not workspace.blob(relative, pins, size):
             return None
     # Keep only the commitment and identity between passes. Release the
@@ -262,7 +273,13 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--verify-published",
+        action="store_true",
+        help="Reissue a receipt for an intact published repository without writing it",
+    )
+    mode.add_argument(
         "--resume",
         action="store_true",
         help="Revalidate and continue an interrupted private staging directory",

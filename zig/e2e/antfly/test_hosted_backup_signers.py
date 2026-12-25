@@ -1096,7 +1096,19 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     publication, selected, _ = generations[row["ref"]]
                     assert row["manifest_sha256"] == publication["manifest_sha256"]
                     assert row["verified_object_count"] == len(selected["objects"])
-                return staged.stdout
+                if interrupt:
+                    return staged.stdout
+                # A lost CLI reply after publication must be recoverable
+                # without another transfer. Feed the rechecked receipt to
+                # both cold restore and provider reconciliation.
+                rechecked = subprocess.run(
+                    [*command, "--verify-published"],
+                    capture_output=True,
+                    timeout=45,
+                )
+                assert rechecked.returncode == 0, rechecked.stderr
+                assert rechecked.stdout == staged.stdout
+                return rechecked.stdout
 
             recovery_options = [
                 "--antfly",

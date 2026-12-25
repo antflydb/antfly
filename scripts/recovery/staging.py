@@ -36,13 +36,16 @@ def sync_directory(path):
 
 
 class NativeStage:
-    def __init__(self, root, plan, resume, limit):
+    def __init__(self, root, plan, resume, limit, *, verify_published=False):
+        if verify_published and (resume or limit is not None):
+            raise ValueError("published verification cannot copy or resume")
         if limit is not None and limit <= 0:
             raise ValueError("expected positive copy budget")
         self.limit = limit
         self.copied = 0
         self.root = root
         self.marker = root / (".antfly-stage-v1-" + plan)
+        self.verify_published = verify_published
         self.resume = resume
         self.directories = {}
         self.files = set()
@@ -66,7 +69,8 @@ class NativeStage:
 
     @contextmanager
     def locked(self):
-        if not self.resume:
+        creating = not self.resume and not self.verify_published
+        if creating:
             self.root.mkdir(mode=0o700)
         fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -76,18 +80,26 @@ class NativeStage:
             self.directories[self.root] = info.st_ino
             if self.check(self.root, stat.S_ISDIR).st_ino != info.st_ino:
                 raise ValueError("staging directory replaced")
-            if not self.resume:
+            if creating:
                 self.marker.mkdir(mode=0o700)
                 sync_directory(self.root)
                 sync_directory(self.root.parent)
-            self.directories[self.marker] = self.check(self.marker, stat.S_ISDIR).st_ino
             self.published = (self.root / "refs").exists()
+            if self.verify_published:
+                # Only an already complete publication is eligible. Any
+                # staging marker will also fail the exact roster check.
+                if not self.published:
+                    raise ValueError("missing published refs")
+            else:
+                self.directories[self.marker] = self.check(
+                    self.marker, stat.S_ISDIR
+                ).st_ino
             self.refs = Path("refs" if self.published else "refs.pending")
             try:
                 yield
             except Exception:
                 if (
-                    not self.resume
+                    creating
                     and not (self.root / "refs").exists()
                     and os.path.samestat(info, self.root.lstat())
                 ):
@@ -120,7 +132,7 @@ class NativeStage:
             fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         else:
             if (
-                not self.resume
+                (not self.resume and not self.verify_published)
                 or info.st_nlink != 1
                 or info.st_size > size
                 or (self.published and info.st_size != size)
@@ -183,7 +195,8 @@ class NativeStage:
     def publish(self, validate):
         # Compare actual names, including their spelling on case-folding
         # volumes. Never publish extra refs from an interrupted workspace.
-        self.sync()
+        if not self.verify_published:
+            self.sync()
         # Consume the expected roster as we enumerate it, without building
         # a second full tree or retaining unexpected entries in memory.
         directories = set(self.directories) - {self.root}
@@ -203,6 +216,8 @@ class NativeStage:
             raise ValueError("missing staged entries")
         if not validate():
             raise ValueError("recovery inputs changed")
+        if self.verify_published:
+            return
         if not self.published:
             (self.root / self.refs).rename(self.root / "refs")
             sync_directory(self.root)

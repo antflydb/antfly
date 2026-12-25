@@ -5740,6 +5740,17 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "resume_wrong_plan",
         "resume_busy",
         "resume_published",
+        "recheck_complete",
+        "recheck_corrupt",
+        "recheck_missing_blob",
+        "recheck_missing_refs",
+        "recheck_mismatch",
+        "recheck_extra",
+        "recheck_marker",
+        "recheck_link",
+        "recheck_budget",
+        "recheck_keyring_change",
+        "recheck_signature",
         "published",
         "retained_ref",
         "stale_inventory",
@@ -5844,8 +5855,17 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
 
         monkeypatch.setattr(staging, "copy_generation", change_keys)
 
+    rechecking = False
+    checked = []
+
     def verify(command, timeout):
         assert case != "keyring_rotated_during_copy"
+        if rechecking:
+            checked.append(command[3])
+            if case == "recheck_keyring_change":
+                (tmp_path / "shards").write_bytes(b"replaced")
+            if case == "recheck_signature":
+                raise subprocess.CalledProcessError(1, command)
         assert command[0] == (tmp_path / "cli").resolve()
         if command[3] == "verify-manifest":
             if case == "cli_rotated":
@@ -5853,7 +5873,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if case == "library_rotated":
                 (tmp_path / "crypto").write_bytes(b"replacement")
         assert timeout > 0
-        if case != "resume_published":
+        if case != "resume_published" and not rechecking:
             assert not (dest / "refs/daily").exists()
         if command[3] == "verify-manifest":
             assert (
@@ -5905,6 +5925,47 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         str(tmp_path / "shards"),
         *extra,
     ]
+    if case.startswith("recheck_"):
+        assert staging.main(arguments) == 0
+        receipt = capsys.readouterr().out
+        rechecking = True
+        # The original archive bytes can now be offline. The approved
+        # metadata and verifier inputs remain mounted.
+        (root / "blobs").rename(tmp_path / "offline")
+        blob = next((dest / "blobs/sha256").iterdir())
+        if case == "recheck_corrupt":
+            blob.write_bytes(b"x" * blob.stat().st_size)
+        elif case == "recheck_missing_blob":
+            blob.unlink()
+        elif case == "recheck_missing_refs":
+            (dest / "refs").rename(dest / "refs.pending")
+        elif case == "recheck_mismatch":
+            ref.write_bytes(original.replace(b'"generation":2', b'"generation":3'))
+        elif case == "recheck_extra":
+            (dest / "refs/extra").write_bytes(original)
+        elif case == "recheck_marker":
+            (dest / (".antfly-stage-v1-" + "a" * 64)).mkdir(mode=0o700)
+        elif case == "recheck_link":
+            os.link(blob, tmp_path / "alias")
+        elif case == "recheck_budget":
+            arguments.extend(["--max-copy-bytes", "1"])
+
+        def snapshot():
+            return {
+                path: (path.stat().st_ino, path.stat().st_ctime_ns)
+                for path in (dest, *dest.rglob("*"))
+            }
+
+        before = snapshot()
+        status = staging.main([*arguments, "--verify-published"])
+        console = capsys.readouterr()
+        assert snapshot() == before
+        if case == "recheck_complete":
+            assert status == 0 and console.out == receipt
+            assert checked == ["verify-manifest", "verify", "verify"]
+        else:
+            assert status == 2 and not console.out
+        return
     if case == "invalid_budget":
         arguments.extend(["--max-copy-bytes", "0"])
     if case == "bounded_copy":
@@ -5929,7 +5990,6 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
                 arguments.append("--resume")
         case = "published"
     if case.startswith("resume_"):
-        import os
         from recovery import staging as workspace
 
         def stop(*args):
@@ -6181,8 +6241,10 @@ def test_stage_native_set_publishes_only_complete_selection(
     verified = []
     scans = []
 
+    rechecking = False
+
     def verify(command, timeout):
-        assert not (dest / "refs").exists()
+        assert (dest / "refs").exists() == rechecking
         if command[3] == "verify-manifest":
             path = command[command.index("--manifest") + 1]
             backup_id = json.loads(path.read_bytes())["backup_id"]
@@ -6303,6 +6365,24 @@ def test_stage_native_set_publishes_only_complete_selection(
         assert (
             dest / "attestations/v1" / str(generation) / item["sha256"]
         ).read_bytes() == b"signed"
+
+    if case == "separate_keys":
+        # Shared ciphertext must still be authenticated separately under
+        # each historical keyring when recovering a lost batch receipt.
+        rechecking = True
+        (root / "blobs").rename(tmp_path / "offline")
+        for fault in (None, "second_signature", "changed_first_ref"):
+            verified.clear()
+            scans.clear()
+            case = fault
+            status = staging.main([*args, "--verify-published"])
+            rechecked = capsys.readouterr()
+            assert verified == ["daily", "weekly"]
+            if fault is None:
+                assert status == 0 and rechecked.out == output.out
+                assert len(scans) == len(reports) + 1
+            else:
+                assert status == 2 and not rechecked.out
 
 
 @pytest.mark.parametrize("pin", [None, "", "ab" * 31, "AB" * 32, "0" * 64, 42])

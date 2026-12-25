@@ -919,10 +919,23 @@ trust in the copied bytes. The command copies missing blob tails, checks
 metadata against the source and reauthenticates every staged object and
 signature. It rejects unexpected entries, links and mismatched metadata.
 If publication was interrupted after the refs rename and the marker is
-still present, retrying verifies the published files in place. If the
-marker is gone and you lost the success report, or the staged bytes fail
-verification, start in a new directory. Never use the presence of refs
-alone as a recovery receipt.
+still present, retrying verifies the published files in place.
+
+If the marker is gone and you lost the success report, repeat the
+original command with `--verify-published` before opening the repository.
+Keep the approved inventory, ordered references, source manifests,
+ref files, seals, signature sets, verifier policies and recovery keys
+available. The original blob files can be offline. Omit `--resume` and
+`--max-copy-bytes` for this check.
+
+The verifier takes the directory lock, opens published files read-only,
+compares the exact file list and metadata, and verifies the signatures
+and encrypted streams again. It returns a fresh staging receipt only
+after the whole selection passes. Compare its generation digests to
+independently recorded pins. An extra file, leftover marker or missing
+generation blocks the receipt. If published bytes fail verification,
+start in a new directory. Never use the presence of refs alone as a
+recovery receipt.
 
 For the drill, configure a fresh cluster with the historical verifier,
 the archive recovery keys and a fresh destination primary policy. Restore
