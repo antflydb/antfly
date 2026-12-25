@@ -515,6 +515,12 @@ pub const TranscriptionPipeline = struct {
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
                 attempt.avg_logprob < self.config.logprob_threshold or
                 attempt_index < (platform.env.getenvUsize("ANTFLY_WHISPER_FORCE_FALLBACK") orelse 0);
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                const tokens = attempt.generated.items;
+                std.debug.print("whisper_attempt: temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} no_speech={d:.3} retry={} head=", .{ temperature, tokens.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, attempt.no_speech_prob, needs_fallback });
+                for (tokens[0..@min(tokens.len, 10)]) |token| std.debug.print("{d} ", .{token});
+                std.debug.print("\n", .{});
+            }
             replaceChosenAttempt(allocator, &chosen, attempt);
             if (!needs_fallback) break;
         }
