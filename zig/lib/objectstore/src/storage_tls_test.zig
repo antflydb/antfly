@@ -17,6 +17,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const Azure = @import("azure.zig");
 const Gcs = @import("gcs.zig");
+const google = @import("antfly_google");
 
 const Event = struct {
     handshake: ?httpx.tls.HandshakeInfo = null,
@@ -26,6 +27,49 @@ const Event = struct {
         event.handshake = info;
     }
 };
+
+fn fixtureAuth(comptime azure: bool, endpoint: []const u8, ca: []const u8) !(if (azure) Azure.Auth else Gcs.Auth) {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const variable = if (azure) "ANTFLY_AZURE_AUTH_TLS_KEY_EXCHANGE" else "ANTFLY_GOOGLE_AUTH_TLS_KEY_EXCHANGE";
+    const minimum = @import("antfly_platform").env.getenvSlice(variable) orelse "";
+    const policy: google.tokens.TransportPolicy = .{
+        .ca_file = ca,
+        .minimum = if (std.mem.eql(u8, minimum, "require_mlkem1024_mldsa87")) .hybrid_on_tls else .require_mlkem1024_mldsa87,
+    };
+    if (azure) {
+        const identity = try Azure.auth.Identity.clientSecretAlloc(alloc, "tenant", "client", "fixture", endpoint);
+        const source = try Azure.auth.TokenSource.createWithTls(alloc, identity, io, io, policy);
+        errdefer source.destroy();
+        try std.testing.expect(source.shared == null);
+        return .{ .token_source = source };
+    }
+    const source = try alloc.create(google.CachedTokenSource);
+    errdefer alloc.destroy(source);
+    source.* = try google.CachedTokenSource.initWithIo(alloc, .{
+        .issuer_tls = policy,
+        .credentials = .{ .authorized_user = .{
+            .client_id = try alloc.dupe(u8, "client"),
+            .client_secret = try alloc.dupe(u8, "fixture"),
+            .refresh_token = try alloc.dupe(u8, "refresh"),
+            .token_uri = try std.fmt.allocPrint(alloc, "{s}/token", .{endpoint}),
+        } },
+        .scope = try alloc.dupe(u8, google.default_scope),
+    }, io);
+    errdefer source.deinit();
+    source.shareToken();
+    try std.testing.expect(source.shared == null);
+    return .{ .google_token_source = source };
+}
+
+fn checkAuthorization(info: httpx.testing_mod.RequestInfo) !void {
+    const expected = if (std.mem.startsWith(u8, info.path, "/storage/")) "Bearer google-fixture" else "Bearer azure-fixture";
+    try std.testing.expectEqualStrings(expected, info.header("Authorization") orelse return error.TestUnexpectedResult);
+}
+
+fn serveRequests(server: *httpx.testing_mod.TestServer, count: usize) !void {
+    for (0..count) |_| try server.handleOne();
+}
 
 test "GCS and Azure Blob read through a strict hybrid TLS proxy" {
     const proxy = @import("antfly_platform").env.getenvSlice("ANTFLY_S3_TEST_TLS_PROXY") orelse return error.SkipZigTest;
@@ -48,8 +92,10 @@ test "GCS and Azure Blob read through a strict hybrid TLS proxy" {
     };
     for (controls) |control| {
         var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{
-            .{ .path = "/storage/v1/b/bucket/o/archive", .respond = .{ .body = "gcs" } },
-            .{ .path = "/bucket/archive", .respond = .{ .body = "azure" } },
+            .{ .method = .POST, .path = "/token", .respond = .{ .body = "{\"access_token\":\"google-fixture\",\"expires_in\":3600}" } },
+            .{ .method = .POST, .path = "/tenant/oauth2/v2.0/token", .respond = .{ .body = "{\"access_token\":\"azure-fixture\",\"expires_in\":3600}" } },
+            .{ .path = "/storage/v1/b/bucket/o/archive", .assert_request = checkAuthorization, .respond = .{ .body = "gcs" } },
+            .{ .path = "/bucket/archive", .assert_request = checkAuthorization, .respond = .{ .body = "azure" } },
         });
         defer server.deinit();
         const args = [_][]const u8{
@@ -76,6 +122,23 @@ test "GCS and Azure Blob read through a strict hybrid TLS proxy" {
         try std.testing.expect(std.mem.startsWith(u8, endpoint, "https://localhost:"));
 
         inline for (.{ false, true }) |azure| {
+            var auth = try fixtureAuth(azure, endpoint, ca);
+            defer auth.deinit(alloc);
+            const reject = control.flag != null or control.classical_auth;
+            if (reject) {
+                // Check the issuer and object endpoint independently. A
+                // failed token request would otherwise mask the object test.
+                const issued = if (azure) auth.token_source.accessTokenAlloc(alloc, .{}) else auth.google_token_source.accessTokenAlloc(alloc);
+                if (issued) |unexpected| {
+                    alloc.free(unexpected);
+                    return error.TestUnexpectedResult;
+                } else |err| switch (err) {
+                    error.TlsAlert, error.TlsAuthenticationPolicyMismatch => {},
+                    else => return err,
+                }
+                auth.deinit(alloc);
+                auth = .none;
+            }
             var event = Event{};
             // With the strict environment setting, exercise policy inheritance
             // from a default caller as well as explicit application policy.
@@ -92,21 +155,24 @@ test "GCS and Azure Blob read through a strict hybrid TLS proxy" {
             var provider = if (azure) try Azure.Client.init(alloc, .{
                 .account = try alloc.dupe(u8, "account"),
                 .endpoint = try alloc.dupe(u8, endpoint),
+                .auth = auth,
                 .http_client_config = config,
                 .io = io,
             }) else try Gcs.JsonApiClient.init(alloc, .{
                 .endpoint = try std.fmt.allocPrint(alloc, "{s}/storage/v1", .{endpoint}),
                 .upload_endpoint = try std.fmt.allocPrint(alloc, "{s}/upload/storage/v1", .{endpoint}),
+                .auth = auth,
                 .http_client_config = config,
                 .io = io,
             });
+            auth = .none; // The client now owns the source.
             var client = provider.client();
             defer client.deinit();
             try std.testing.expectEqual(httpx.tls.KeyExchangePolicy.require_mlkem1024_mldsa87, provider.owned_httpx.?.client.config.tls_key_exchange);
-            var serving = try io.concurrent(httpx.testing_mod.TestServer.handleOne, .{&server});
+            var serving = try io.concurrent(serveRequests, .{ &server, @as(usize, if (reject) 1 else 2) });
             defer _ = serving.cancel(io) catch {};
             const result = client.getObject("bucket", "archive", .{ .skip_metadata_probe = true });
-            if (control.flag != null or control.classical_auth) {
+            if (reject) {
                 if (result) |unexpected| {
                     var response = unexpected;
                     defer response.deinit(alloc);

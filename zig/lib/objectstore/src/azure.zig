@@ -654,12 +654,16 @@ pub const Client = struct {
         try headers.append(arena, .{ "x-ms-version", api_version });
         try headers.appendSlice(arena, req.headers);
         if (req.content_type) |value| try headers.append(arena, .{ "Content-Type", value });
+        var bearer: ?[]u8 = null;
+        defer if (bearer) |value| std.crypto.secureZero(u8, value);
         switch (self.cfg.auth) {
             .none => {},
             .sas => |token| try url.print(arena, "{c}{s}", .{ @as(u8, if (req.query.len == 0) '?' else '&'), token }),
             .token_source => |source| {
                 const token = source.accessTokenAlloc(arena, control) catch |err| return if (err == error.Cancelled) error.Canceled else err;
-                try headers.append(arena, .{ "Authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{token}) });
+                defer std.crypto.secureZero(u8, token);
+                bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{token});
+                try headers.append(arena, .{ "Authorization", bearer.? });
             },
             .shared_key => |key| {
                 const now: u64 = @intCast(@divTrunc(platform.time.realtimeNs(), std.time.ns_per_s));

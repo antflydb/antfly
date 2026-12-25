@@ -22,6 +22,7 @@ const types = @import("types.zig");
 const transfer = @import("transfer.zig");
 const s3 = @import("s3.zig");
 const google_auth = @import("antfly_google").auth;
+const freeSensitive = @import("antfly_google").tokens.freeSensitive;
 
 const Allocator = std.mem.Allocator;
 // Control responses contain bounded object metadata, never object data. GCS
@@ -41,8 +42,8 @@ pub const Credentials = struct {
     scope: ?[]u8 = null,
 
     pub fn deinit(self: *Credentials, alloc: std.mem.Allocator) void {
-        if (self.bearer_token) |value| alloc.free(value);
-        if (self.service_account_json) |value| alloc.free(value);
+        if (self.bearer_token) |value| freeSensitive(alloc, value);
+        if (self.service_account_json) |value| freeSensitive(alloc, value);
         if (self.credentials_path) |value| alloc.free(value);
         if (self.scope) |value| alloc.free(value);
         self.* = undefined;
@@ -77,7 +78,7 @@ pub const Auth = union(enum) {
     pub fn deinit(self: *Auth, alloc: Allocator) void {
         switch (self.*) {
             .none => {},
-            .bearer_token => |value| alloc.free(value),
+            .bearer_token => |value| freeSensitive(alloc, value),
             .google_token_source => |source| {
                 source.deinit();
                 alloc.destroy(source);
@@ -1154,7 +1155,7 @@ pub const JsonApiClient = struct {
         try control.check();
         const auth_value = self.cfg.auth.authorizationValueAlloc(alloc, control) catch |err|
             return if (err == error.Cancelled) error.Canceled else err;
-        defer if (auth_value) |value| alloc.free(value);
+        defer if (auth_value) |value| freeSensitive(alloc, value);
         try control.check();
         if (auth_value) |value| try merged.append(alloc, .{ "Authorization", value });
 

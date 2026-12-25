@@ -30,13 +30,17 @@ are opt-in via environment variables.
 ### Local GCS and Azure TLS qualification
 
 From the `zig` directory, use the loopback proxy with disposable test
-certificates. The two native clients read fixture bytes with ML-KEM-1024
-and ML-DSA-87 and reject classical exchange, ML-KEM-768 and a classical
-server key. No provider credentials are used.
+certificates. The two native clients exchange synthetic credentials and use
+the issued bearer tokens to read fixture bytes. Both the issuer and the
+storage connection require ML-KEM-1024 and ML-DSA-87. Each independently
+rejects classical exchange, ML-KEM-768 and a classical server key.
+The fixture requires no cloud credentials.
 
 ```bash
 go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
 ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy" \
+ANTFLY_GOOGLE_AUTH_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
+ANTFLY_AZURE_AUTH_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
 ANTFLY_GCS_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
 ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
 zig build lib-objectstore-test -j1 -Dstrip=true -Dtest-filter='strict hybrid TLS proxy'

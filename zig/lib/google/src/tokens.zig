@@ -18,15 +18,46 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
+const httpx = @import("httpx");
 
 const Allocator = std.mem.Allocator;
+
+/// Token issuers have a separate trust boundary from object endpoints.
+/// A CA path is borrowed for the lifetime of the token source.
+pub const TransportPolicy = struct {
+    minimum: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
+    ca_file: ?[]const u8 = null,
+
+    pub fn forIssuer(self: TransportPolicy, comptime provider: []const u8) !httpx.ClientConfig {
+        return self.resolve(platform.env.getenvSlice("ANTFLY_" ++ provider ++ "_AUTH_TLS_KEY_EXCHANGE"), platform.env.getenvSlice("ANTFLY_" ++ provider ++ "_AUTH_TLS_CA_FILE"));
+    }
+
+    fn resolve(self: TransportPolicy, minimum: ?[]const u8, ca_file: ?[]const u8) !httpx.ClientConfig {
+        const Policy = httpx.tls.KeyExchangePolicy;
+        const required = if (minimum) |value| std.meta.stringToEnum(Policy, value) orelse return error.TlsKeyExchangePolicyMismatch else Policy.hybrid_on_tls;
+        const bundle = self.ca_file orelse ca_file;
+        if (bundle) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
+        const floor = if (bundle != null) Policy.require_hybrid else Policy.hybrid_on_tls;
+        return .{
+            .tls_key_exchange = @fromBackingInt(@max(@backingInt(floor), @backingInt(self.minimum), @backingInt(required))),
+            .tls_ca_file = bundle,
+            .redirect_policy = .noFollow(),
+            .cookies_enabled = false,
+        };
+    }
+};
+
+pub fn freeSensitive(alloc: Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    alloc.free(bytes);
+}
 
 pub const AccessToken = struct {
     value: []u8,
     expires_at_s: u64,
 
     pub fn deinit(self: *AccessToken, alloc: Allocator) void {
-        alloc.free(self.value);
+        freeSensitive(alloc, self.value);
         self.* = undefined;
     }
 };
@@ -65,6 +96,18 @@ pub const SharedTokens = struct {
 
     fn lock(self: *SharedTokens) void {
         while (!self.mutex.tryLock()) platform.time.yieldNow();
+    }
+
+    /// Never reuse a token obtained through a weaker exchange. A private
+    /// bundle can change in place, so cache that token only on its source.
+    pub fn acquireForIssuer(self: *SharedTokens, provider: []const u8, identity: Key, config: httpx.ClientConfig) ?*TokenSlot {
+        if (config.tls_ca_file != null) return null;
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        updateField(&digest, "antfly/issuer-token/v1");
+        updateField(&digest, provider);
+        updateField(&digest, @tagName(config.tls_key_exchange));
+        digest.update(&identity);
+        return self.acquire(digest.finalResult());
     }
 
     /// Null when every slot belongs to a live source.
@@ -132,4 +175,29 @@ test "full token tables evict only idle identities" {
     table.release(first);
     const reused = table.acquire(key).?;
     try std.testing.expect(reused == first and reused.cached == null);
+}
+
+test "issuer policy separates cached tokens and private trust roots" {
+    const policy: TransportPolicy = .{};
+    const defaults = try policy.resolve("compatible", null);
+    try std.testing.expectEqual(httpx.tls.KeyExchangePolicy.hybrid_on_tls, defaults.tls_key_exchange);
+    const strict = try policy.resolve("require_mlkem1024_mldsa87", null);
+    try std.testing.expectEqual(httpx.tls.KeyExchangePolicy.require_mlkem1024_mldsa87, strict.tls_key_exchange);
+    const private = try policy.resolve(null, "/run/issuer.pem");
+    try std.testing.expect(private.tls_key_exchange.requiresTls());
+    try std.testing.expectError(error.InvalidCaFilePath, policy.resolve(null, "relative.pem"));
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, policy.resolve("unknown", null));
+    var table: SharedTokens = .{};
+    defer table.deinit();
+    const identity: SharedTokens.Key = @splat(1);
+    const first = table.acquireForIssuer("google", identity, defaults).?;
+    defer table.release(first);
+    const second = table.acquireForIssuer("google", identity, strict).?;
+    defer table.release(second);
+    const same = table.acquireForIssuer("google", identity, strict).?;
+    defer table.release(same);
+    const other = table.acquireForIssuer("azure", identity, strict).?;
+    defer table.release(other);
+    try std.testing.expect(first != second and same == second and other != second);
+    try std.testing.expect(table.acquireForIssuer("google", identity, private) == null);
 }

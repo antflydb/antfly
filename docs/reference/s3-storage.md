@@ -122,6 +122,32 @@ upload initiated over HTTPS also requires an HTTPS session URL. These
 settings apply to object data requests. Qualify credential issuance,
 KMS, external proxies and operator tools separately.
 
+### Token issuer TLS
+
+Native Google and Azure token requests have their own connection pools
+and trust roots. Set the issuer policy independently of the storage policy
+so a private storage gateway cannot establish trust for a login service.
+
+| Issuer | Key exchange minimum | Private CA bundle |
+|---|---|---|
+| Google credentials | `ANTFLY_GOOGLE_AUTH_TLS_KEY_EXCHANGE` | `ANTFLY_GOOGLE_AUTH_TLS_CA_FILE` |
+| Microsoft Entra ID | `ANTFLY_AZURE_AUTH_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_AUTH_TLS_CA_FILE` |
+
+For example, set both `ANTFLY_GOOGLE_AUTH_TLS_KEY_EXCHANGE=require_hybrid`
+and `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require hybrid HTTPS
+for Google token exchange and GCS object requests. The Google setting
+also applies to native Google credential users outside GCS, including
+federation and service account impersonation. Tokens supplied directly by
+the caller have no native issuance step.
+
+The default `hybrid_on_tls` allows HTTP metadata services. A strict issuer
+minimum or an absolute private CA path requires verified HTTPS and will
+block HTTP metadata requests, including Azure managed identity and
+Google metadata credentials. Check the workload's credential path before
+enabling that policy. Restart clients after changing issuer policy or trust
+roots. Shared token caches separate providers and exchange policies.
+Clients with a private issuer CA cache tokens only within their own source.
+
 ## Credentials
 
 On AWS, omit static keys to use the refreshable default credential chain:

@@ -44,6 +44,7 @@ pub const Identity = union(enum) {
     managed_identity: struct { client_id: ?[]u8 = null },
 
     pub fn deinit(self: *Identity, alloc: Allocator) void {
+        if (self.* == .client_secret) std.crypto.secureZero(u8, self.client_secret.client_secret);
         switch (self.*) {
             .client_secret => |value| inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| alloc.free(@field(value, field)),
             .workload_identity => |value| inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| alloc.free(@field(value, field)),
@@ -122,7 +123,8 @@ const Transport = struct {
     io_impl: ?*std.Io.Threaded,
     client: httpx.Client,
 
-    fn create(alloc: Allocator, shared_io: ?std.Io) !*Transport {
+    fn create(alloc: Allocator, shared_io: ?std.Io, tls: tokens.TransportPolicy) !*Transport {
+        const config = try tls.forIssuer("AZURE");
         const self = try alloc.create(Transport);
         errdefer alloc.destroy(self);
         const io_impl: ?*std.Io.Threaded = if (shared_io == null) blk: {
@@ -130,7 +132,7 @@ const Transport = struct {
             owned.* = std.Io.Threaded.init(alloc, .{});
             break :blk owned;
         } else null;
-        self.* = .{ .alloc = alloc, .io_impl = io_impl, .client = httpx.Client.init(alloc, shared_io orelse io_impl.?.io()) };
+        self.* = .{ .alloc = alloc, .io_impl = io_impl, .client = httpx.Client.initWithConfig(alloc, shared_io orelse io_impl.?.io(), config) };
         return self;
     }
 
@@ -181,9 +183,13 @@ pub const TokenSource = struct {
 
     /// Takes ownership of `identity` only on success.
     pub fn create(alloc: Allocator, identity: Identity, network_io: ?std.Io, filesystem_io: ?std.Io) !*TokenSource {
+        return createWithTls(alloc, identity, network_io, filesystem_io, .{});
+    }
+
+    pub fn createWithTls(alloc: Allocator, identity: Identity, network_io: ?std.Io, filesystem_io: ?std.Io, tls: tokens.TransportPolicy) !*TokenSource {
         const self = try alloc.create(TokenSource);
         errdefer alloc.destroy(self);
-        const transport = try Transport.create(alloc, network_io);
+        const transport = try Transport.create(alloc, network_io, tls);
         errdefer transport.destroy();
         // A caller-supplied network runtime is not a filesystem authority.
         const owned_fs: ?*std.Io.Threaded = if (filesystem_io == null and network_io != null and identity == .workload_identity) blk: {
@@ -200,7 +206,7 @@ pub const TokenSource = struct {
             .io = transport.client.io,
             .filesystem_io = filesystem_io orelse if (owned_fs) |owned| owned.io() else transport.client.io,
             .owned_filesystem_io = owned_fs,
-            .shared = tokens.process.acquire(identity.digest()),
+            .shared = tokens.process.acquireForIssuer("azure", identity.digest(), transport.client.config),
             .own = .{ .alloc = alloc },
         };
         return self;
@@ -242,7 +248,7 @@ pub const TokenSource = struct {
             slot.refreshing = false;
             slot.mutex.unlock();
         }
-        const minted = self.mint(slot.alloc, control) catch |err| {
+        var minted = self.mint(slot.alloc, control) catch |err| {
             try control.check();
             if (err == error.Cancelled or err == error.Canceled) return err;
             slot.lock();
@@ -250,13 +256,14 @@ pub const TokenSource = struct {
             if (slot.cached) |token| if (token.expires_at_s > nowSeconds()) return alloc.dupe(u8, token.value);
             return err;
         };
-        const result = alloc.dupe(u8, minted.value) catch |err| {
-            slot.alloc.free(minted.value);
-            return err;
-        };
+        errdefer minted.deinit(slot.alloc);
+        try control.check();
+        const result = try alloc.dupe(u8, minted.value);
+        errdefer tokens.freeSensitive(alloc, result);
         slot.lock();
         defer slot.mutex.unlock();
-        if (slot.cached) |previous| slot.alloc.free(previous.value);
+        try control.check();
+        slot.clear();
         slot.cached = minted;
         return result;
     }
@@ -273,11 +280,15 @@ pub const TokenSource = struct {
                 else
                     try std.fmt.allocPrint(arena, "{s}{s}", .{ imds_token_url, try httpx.uri.encode(arena, storage_resource) }),
             },
-            .client_secret => |value| .{
-                .url = try tokenUrlAlloc(arena, value.authority_host, value.tenant_id),
-                .form = try std.fmt.allocPrint(arena, "grant_type=client_credentials&client_id={s}&scope={s}&client_secret={s}", .{
-                    try httpx.uri.encode(arena, value.client_id), try httpx.uri.encode(arena, storage_scope), try httpx.uri.encode(arena, value.client_secret),
-                }),
+            .client_secret => |value| blk: {
+                const secret = try httpx.uri.encode(arena, value.client_secret);
+                defer std.crypto.secureZero(u8, secret);
+                break :blk .{
+                    .url = try tokenUrlAlloc(arena, value.authority_host, value.tenant_id),
+                    .form = try std.fmt.allocPrint(arena, "grant_type=client_credentials&client_id={s}&scope={s}&client_secret={s}", .{
+                        try httpx.uri.encode(arena, value.client_id), try httpx.uri.encode(arena, storage_scope), secret,
+                    }),
+                };
             },
             .workload_identity => |value| blk: {
                 // Kubernetes rotates the projected token; read it for every exchange.
@@ -286,20 +297,25 @@ pub const TokenSource = struct {
                     error.OutOfMemory => return err,
                     else => return error.MissingAzureFederatedToken,
                 };
+                defer std.crypto.secureZero(u8, raw);
                 try control.check();
+                const assertion = try httpx.uri.encode(arena, std.mem.trim(u8, raw, &std.ascii.whitespace));
+                defer std.crypto.secureZero(u8, assertion);
                 break :blk .{
                     .url = try tokenUrlAlloc(arena, value.authority_host, value.tenant_id),
                     .form = try std.fmt.allocPrint(arena, "grant_type=client_credentials&client_id={s}&scope={s}&client_assertion_type={s}&client_assertion={s}", .{
                         try httpx.uri.encode(arena, value.client_id),
                         try httpx.uri.encode(arena, storage_scope),
                         try httpx.uri.encode(arena, "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
-                        try httpx.uri.encode(arena, std.mem.trim(u8, raw, &std.ascii.whitespace)),
+                        assertion,
                     }),
                 };
             },
         };
+        defer if (request.form) |form| std.crypto.secureZero(u8, @constCast(form));
         const started = nowSeconds();
         const response = try self.request_fn(self.request_ctx, arena, request, control);
+        defer std.crypto.secureZero(u8, response.body);
         try control.check();
         switch (response.status) {
             200 => {},
