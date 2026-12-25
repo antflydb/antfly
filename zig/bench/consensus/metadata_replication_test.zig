@@ -5748,6 +5748,19 @@ test "QuePaxa metadata ownership refreshes publication races without reusing a p
     try std.testing.expectEqual(@as(u64, 31), token.generation);
     try std.testing.expectEqual(@as(usize, 3), group.reads);
 
+    // A restore persistence lookup has no coordinator. It must take
+    // a fresh quorum observation even when called from a DELETE handler.
+    const observe = antfly.metadata.quepaxa_catalog.observeOwnership;
+    group = .{ .failures = &.{error.CatalogPublicationProofPending} };
+    try std.testing.expectEqual(token, (try observe(&group, null)).current().?);
+    try std.testing.expectEqual(@as(usize, 2), group.reads);
+    group = .{ .failures = &.{error.NotLeader} };
+    try std.testing.expectError(error.NotLeader, observe(&group, null));
+    try std.testing.expectEqual(@as(usize, 1), group.reads);
+    group = .{ .failures = &.{ error.CatalogPublicationProofPending, error.CatalogPublicationProofPending, error.CatalogPublicationProofPending } };
+    try std.testing.expectError(error.CatalogPublicationProofPending, observe(&group, null));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+
     group = .{ .failures = &.{error.QuorumUnavailable} };
     try std.testing.expectError(error.QuorumUnavailable, coordinator.step(&group, 1));
     try std.testing.expectEqual(@as(usize, 1), group.reads);

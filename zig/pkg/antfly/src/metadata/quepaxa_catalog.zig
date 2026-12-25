@@ -143,6 +143,21 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key) or std.mem.eql(u8, key, hidden_fk_placement_key);
 }
 
+/// A competing publication can advance between the quorum barrier and
+/// projection capture. Retry only this observation, including for reads
+/// inside mutating requests such as restore cancellation. Never replay
+/// the enclosing handler, proposal or compare-and-set.
+pub fn observeOwnership(group: anytype, coordinator: ?*WorkCoordinator) @TypeOf(group.readOwnership()) {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        return group.readOwnership() catch |err| {
+            if (coordinator) |worker| worker.suspected = null;
+            if (attempt < 2 and (err == error.PrefixChanged or err == error.CatalogPublicationProofPending)) continue;
+            return err;
+        };
+    }
+}
+
 /// Selects a worker from the existing catalog membership. An unreachable
 /// owner can be replaced after a grace period, even if the old process is
 /// still running. Only the committed generation can publish.
@@ -151,17 +166,7 @@ pub const WorkCoordinator = struct {
     suspected: ?struct { generation: u64, since_ns: u64 } = null,
 
     pub fn step(self: *WorkCoordinator, group: anytype, now_ns: u64) !?jobs.WorkToken {
-        // A publication can advance between the barrier and projection
-        // capture. Reacquire a quorum cut before suspending dispatch.
-        // Never carry a suspicion interval or a cached owner across a miss.
-        var attempt: usize = 0;
-        const observed = while (true) : (attempt += 1) {
-            break group.readOwnership() catch |err| {
-                self.suspected = null;
-                if (attempt < 2 and (err == error.PrefixChanged or err == error.CatalogPublicationProofPending)) continue;
-                return err;
-            };
-        };
+        const observed = try observeOwnership(group, self);
         const cfg = group.peer.log.config;
         const generation = if (observed.current()) |owner| generation: {
             if (owner.node == cfg.node) {
@@ -390,7 +395,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn readWorkCut(self: *Self, token: jobs.WorkToken) !ReadCut {
-            const observed = try self.readOwnership();
+            const observed = try observeOwnership(self, null);
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             return self.cutAt(observed.index);
         }
@@ -828,7 +833,7 @@ pub fn Group(comptime Peer: type) type {
         /// The control plane chooses when this member may take over. A retry
         /// with the same predecessor can recover the original assignment.
         pub fn claimWork(self: *Self, expected_generation: u64) !jobs.WorkToken {
-            const observed = try self.readOwnership();
+            const observed = try observeOwnership(self, null);
             const local = self.peer.log.config.node;
             const current = observed.current();
             if (current) |holder| if (holder.node == local and holder.previous == expected_generation) return self.workToken(holder);
@@ -917,7 +922,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn acquireWork(self: *Self) !jobs.WorkToken {
-            return self.requireWork(try self.readOwnership());
+            return self.requireWork(try observeOwnership(self, null));
         }
 
         /// An applied ownership check for local wakeups and cancellation.
@@ -941,7 +946,7 @@ pub fn Group(comptime Peer: type) type {
         /// Recheck the original token at the destination. A newer assignment
         /// can only win by advancing the exact prefix used for this check.
         pub fn publishWork(self: *Self, token: jobs.WorkToken, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            const observed = try self.readOwnership();
+            const observed = try observeOwnership(self, null);
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             return self.proposeUserAt(observed.index, request_id, command, true, null);
         }
@@ -961,7 +966,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
-            const observed = try self.readOwnership();
+            const observed = try observeOwnership(self, null);
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             if (cut.index != observed.index) return error.PrefixChanged;
         }
@@ -1116,7 +1121,7 @@ pub fn Group(comptime Peer: type) type {
             };
             if (merge_work) |work| {
                 if (prefix == null) return error.WrongCatalogCut;
-                const observed = try self.readOwnership();
+                const observed = try observeOwnership(self, null);
                 if (!std.meta.eql(work, try self.requireWork(observed))) return error.NotLeader;
                 if (prefix.? != observed.index) return error.PrefixChanged;
                 const work_version = topology_protocol.quepaxa_online_merge_work_version;
