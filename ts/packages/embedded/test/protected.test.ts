@@ -221,6 +221,11 @@ describeWithLibrary("protected tables", () => {
     const wrap = { scope: "field", key_id: "next" };
     expect(await table.rewrapKey(secret, wrap)).toBe(true);
     expect(await table.rewrapKey(secret, wrap)).toBe(false);
+    const wrapped = await table.keyDependencies(secret);
+    const pair = wrapped.key_dependencies;
+    expect(pair.file_envelope_sha256).toBe(before.key_dependencies.file_envelope_sha256);
+    expect(pair.field_envelope_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(pair.field_envelope_sha256).not.toBe(before.key_dependencies.field_envelope_sha256);
     const request = {
       operation_id: randomBytes(16).toString("hex"),
       expected_file_id: before.file_id,
@@ -256,7 +261,11 @@ describeWithLibrary("protected tables", () => {
     if (!previous) throw new Error("Missing predecessor after rekey");
     const digest = bytes(previous.keys.file_envelope_sha256);
     expect(digest).toHaveLength(32);
+    expect(pair.file_envelope_sha256).toBe(Buffer.from(digest).toString("hex"));
+    await expect(table.retiredKeyDependencies(randomBytes(32))).rejects.toThrow();
+    await expect(table.retiredKeyDependencies(secret)).resolves.toEqual(wrapped);
     expect(await table.reclaimRetiredFile(secret, "", digest)).toBe(true);
+    await expect(table.retiredKeyDependencies(secret)).rejects.toThrow();
     expect(await table.reclaimRetiredFile(secret, "", digest)).toBe(false);
     await db.close();
     table = (await open()).protectedTable("reports");

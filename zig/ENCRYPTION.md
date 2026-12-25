@@ -15004,6 +15004,17 @@ can change that receipt. At each resumed migration or rotation step, the
 coordinator requires a receipt for every earlier member and none for later
 members. It pins those file identities until publication. Only the current
 member can advance ahead of the fleet cursor after a lost reply.
+Verified, reclaiming, complete and cancelled member checkpoints include
+`active_dependencies_sha256`, the canonical JSON digest of the authenticated
+active dependency report. Fleet previews include this digest. A retry
+compares the current file and field envelopes with the recorded report,
+even when the file ID and both wrapping key IDs are unchanged. A change
+blocks verification and reclaim. Keep the store offline and reconcile
+the change before continuing. A completed retirement receipt can still
+document a historical removal for inventory purposes. Live inventory
+checks the current generation separately. Earlier PR checkpoints without
+the required digest cannot resume at these phases.
+
 A pending migration pins the staged file ID, exact row count and SHA-256
 of the encrypted file. Each member records the authenticated catalog digest
 as `staged_file_sha256`. The fleet cursor stores `pending_file_sha256`

@@ -199,7 +199,12 @@ def archive_bindings(copy, fmt, *, local):
                 pair = table["key_dependencies"]
                 yield (
                     ("managed_generation", digest, table["table"]),
-                    (pair["kind"], pair["primary_binding"]),
+                    (
+                        pair["kind"],
+                        pair["primary_binding"],
+                        pair["file_envelope_sha256"],
+                        pair["field_envelope_sha256"],
+                    ),
                 )
             for field in ("file_id", "policy_id", *MANAGED_CIPHERS):
                 if field in table:

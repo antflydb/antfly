@@ -157,8 +157,13 @@ func TestProtectedFieldRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type digests struct {
+		FileHash  string `json:"file_envelope_sha256"`
+		FieldHash string `json:"field_envelope_sha256"`
+	}
 	var current struct {
-		ID string `json:"file_id"`
+		ID   string  `json:"file_id"`
+		Keys digests `json:"key_dependencies"`
 	}
 	if json.Unmarshal(before, &current) != nil || current.ID == "" {
 		t.Fatal("missing file identity")
@@ -236,6 +241,7 @@ func TestProtectedFieldRotation(t *testing.T) {
 	var historical struct {
 		ID   string `json:"file_id"`
 		Keys struct {
+			digests
 			File  descriptor `json:"file"`
 			Field descriptor `json:"field"`
 		} `json:"key_dependencies"`
@@ -273,6 +279,10 @@ func TestProtectedFieldRotation(t *testing.T) {
 	digest := policy.Retired.Files[0].Keys.Digest
 	if len(digest) != 32 {
 		t.Fatal("missing envelope digest")
+	}
+	if historical.Keys.FileHash != hex.EncodeToString(digest) || historical.Keys.FileHash != current.Keys.FileHash ||
+		len(historical.Keys.FieldHash) != 64 || historical.Keys.FieldHash == current.Keys.FieldHash {
+		t.Fatal("retained envelope digests do not match field rewrap and signed file cutover")
 	}
 	for _, expected := range []string{"true", "false"} {
 		removed, err := table.ReclaimRetiredFileJSON(secret, "", digest)

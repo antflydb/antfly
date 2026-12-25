@@ -684,14 +684,14 @@ def _drill_pinned_managed_rows(
         if label != "region"
         for item in ("--" + label.replace("_", "-"), str(value))
     ]
-    restore = storage_audit.ArchiveRecovery.restore
+    restore = storage_audit.ArchiveRecovery._restore_files
 
     def observed_restore(self, *inputs, **kwargs):
         recovery_events.append("restore")
         return restore(self, *inputs, **kwargs)
 
     with monkeypatch.context() as patch, redirect_stdout(io.StringIO()) as output:
-        patch.setattr(storage_audit.ArchiveRecovery, "restore", observed_restore)
+        patch.setattr(storage_audit.ArchiveRecovery, "_restore_files", observed_restore)
         assert storage_audit.main(["--region", args.region, "s3-managed-restore", *flags]) == 0
     receipt = json.loads(output.getvalue())
     assert receipt["version"] == version

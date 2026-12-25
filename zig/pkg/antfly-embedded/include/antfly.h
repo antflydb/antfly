@@ -749,7 +749,9 @@ antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice ta
  * Values use PostgreSQL hex text. Release the result with antfly_buffer_free_zero. */
 antfly_error_code antfly_db_protected_select_decrypted_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);
 /* Reauthenticate a named table's active file and field wrapping keys and
- * report their IDs together with the enrolled file and policy IDs. */
+ * report their IDs together with the enrolled file and policy IDs.
+ * key_dependencies includes file_envelope_sha256 and field_envelope_sha256
+ * over the authenticated encoded envelopes, including for retained files. */
 antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Compare the writer's managed table catalog with its local file entries. */
 antfly_error_code antfly_db_protected_inventory_files(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);

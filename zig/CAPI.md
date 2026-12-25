@@ -727,7 +727,11 @@ pass `include_descriptors=True` to require it. The default Python result
 keeps the original nine fields. The object identifies the table kind
 (`document` or `relational`) and `primary_binding`. Its `file` and `field`
 descriptors identify the scoped file key and field key for that file ID.
-They come from the two authenticated records in the same locked read.
+The same locked read computes `file_envelope_sha256` and
+`field_envelope_sha256` over the authenticated encoded envelopes.
+Both are lowercase hexadecimal SHA-256 digests inside `key_dependencies`.
+Compare them across maintenance steps to detect a rewrap even if the
+wrapping key IDs return to their original values.
 A native library without this information cannot satisfy the opt-in call.
 
 The Lite key envelope uses `file_envelope_cipher`. Its nested record

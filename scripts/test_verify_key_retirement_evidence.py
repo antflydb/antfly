@@ -3220,6 +3220,8 @@ def describe_managed_table(table, generation):
     details = table["key_dependencies"] = {
         "kind": "document" if table["table"] == "documents" else "relational",
         "primary_binding": f"{generation:064x}",
+        "file_envelope_sha256": f"{generation + 10:064x}",
+        "field_envelope_sha256": f"{generation + 20:064x}",
     }
     for component in ("file", "field"):
         domain, role, member = primary_identity(
@@ -3327,6 +3329,13 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
             for table, pair in zip(copy[tables], inner):
                 table["key_dependencies"] = pair
         assert reconcile()["status"] == evidence.CLEAR
+        pair = local["tables"][0]["key_dependencies"]
+        for field in ("file_envelope_sha256", "field_envelope_sha256"):
+            expected = pair[field]
+            pair[field] = "ab" * 32
+            result = reconcile()
+            assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+            pair[field] = expected
         describe_managed_table(local["tables"][0], 3)
     elif change in ("file_id", "policy_id"):
         local["tables"][0][change] = "ab" * 16
@@ -14238,6 +14247,11 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
     assert resources.keys() == {"active", "retired"}
     original = doc["tables"]["reports"]["retired"][0]
     assert resources["active"]["resource"]["file_id"] == original["file_id"]
+    active = resources["active"]["resource"]
+    retired = resources["retired"]["resource"]
+    assert retired["file_envelope_sha256"] == original["envelope_sha256"]
+    assert active["file_envelope_sha256"] != retired["file_envelope_sha256"]
+    assert active["field_envelope_sha256"] == retired["field_envelope_sha256"]
     for state, item in resources.items():
         envelopes = {c["role"]: c["envelope"] for c in item["components"]}
         assert envelopes["file"]["key_reference"] == (
@@ -14249,7 +14263,7 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
     # make a successor wrapper describe the predecessor it replaced.
     pinned = local["managed_directories"][0]
     saved_receipt = receipt.read_bytes()
-    for fault in ("omit", "substitute", "cipher", "field"):
+    for fault in ("omit", "substitute", "cipher", "field", "digest", "missing_digest"):
         changed = deepcopy(doc)
         prior = changed["tables"]["reports"]["retired"][0]
         if fault == "omit":
@@ -14258,6 +14272,12 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
             prior["key_dependencies"] = changed["tables"]["reports"]["active"][
                 "key_dependencies"
             ]
+        elif fault == "digest":
+            prior["key_dependencies"]["file_envelope_sha256"] = active[
+                "file_envelope_sha256"
+            ]
+        elif fault == "missing_digest":
+            del prior["key_dependencies"]["field_envelope_sha256"]
         elif fault == "cipher":
             prior["field_value_cipher"] = "unknown"
         else:

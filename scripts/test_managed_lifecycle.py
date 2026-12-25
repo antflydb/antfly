@@ -25,6 +25,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from recovery.evidence import canonical_json_sha256
 from recovery.lifecycle import advance
 
 
@@ -277,7 +278,8 @@ def test_invalid_page(tmp_path, rows):
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
-def test_embedded_lifecycle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rewrap", [False, True])
+def test_embedded_lifecycle(tmp_path, monkeypatch, rewrap):
     import antfly_embedded as af
 
     source = tmp_path / "plain.aflite"
@@ -352,7 +354,17 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="lost reply"):
             step(migration)
     assert step(migration)["phase"] == "complete"
-    assert step(migration) == dict(staged, phase="complete")
+    completed = step(migration)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        active = db.protected_table("docs").key_dependencies(
+            operator_secret=secret, include_descriptors=True
+        )
+    assert completed == dict(
+        staged,
+        phase="complete",
+        active_dependencies_sha256=canonical_json_sha256(active),
+    )
     from recovery import managed
 
     # An abandoned partial successor must not remain a permanent blocker
@@ -475,6 +487,32 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
     receipt = (tmp_path / "retire").stat()
     assert step(retire) == verification
     assert os.path.samestat(receipt, (tmp_path / "retire").stat())
+    if rewrap:
+        # Returning to the original key ID still creates a new envelope.
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("docs")
+            auth = {"operator_secret": secret}
+            before = table.key_dependencies(**auth, include_descriptors=True)
+            for target in ("old", "new"):
+                assert table.rewrap_key("field", target, **auth)
+            after = table.key_dependencies(**auth, include_descriptors=True)
+            for key in ("file_id", "file_wrapping_key_id", "field_wrapping_key_id"):
+                assert after[key] == before[key]
+            previous, current = before["key_dependencies"], after["key_dependencies"]
+            assert current["field"] == previous["field"]
+            assert current["field_envelope_sha256"] != previous["field_envelope_sha256"]
+            assert current["file_envelope_sha256"] == previous["file_envelope_sha256"]
+        for plan in (rotate, verify, retire):
+            with pytest.raises(ValueError, match="active dependencies changed"):
+                step(plan, reclaim=plan is retire)
+        assert os.path.samestat(receipt, (tmp_path / "retire").stat())
+        # Independent fresh verification must still be able to read the predecessor.
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            fresh = advance(db, verify, tmp_path / "fresh", operator_secret=secret)
+            assert fresh["active_dependencies_sha256"] == canonical_json_sha256(after)
+        return
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
         with pytest.raises(OSError, match="lost reply"):
@@ -843,6 +881,7 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
 
     state = advance(db, plan, path, operator_secret=secret, dry_run=True)
     state["phase"] = "complete"
+    state["active_dependencies_sha256"] = canonical_json_sha256(keys)
     if kind != "retire":
         state.update(file_id=file_id, rows=42)
     if kind == "migrate":
@@ -902,7 +941,11 @@ def test_completed_retirement_requires_durable_receipt(tmp_path, monkeypatch, fa
     store = [str(tmp_path), 123, 456, "alice"]
     secret = secrets.token_bytes(32)
     path = tmp_path / "retired"
-    state = dict(lifecycle._initial(plan, "retire", store), phase="complete")
+    state = dict(
+        lifecycle._initial(plan, "retire", store),
+        phase="complete",
+        active_dependencies_sha256="cd" * 32,
+    )
     sync = os.fsync
 
     def interrupted(fd):
@@ -976,6 +1019,7 @@ def test_completed_retirement_requires_exact_bound_plan(tmp_path):
     with pytest.raises(ValueError, match="missing completed"):
         read()
     state = advance(None, plan, path, operator_secret=secret, dry_run=True, store=store)
+    state["active_dependencies_sha256"] = "ab" * 32
     for phase in ("verified", "reclaiming", "complete"):
         state["phase"] = phase
         path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
@@ -1638,6 +1682,8 @@ def fleet_receipt(root, store, path, **progress):
     identity = managed.store_identity(root / store, None)
     state = lifecycle._initial(rotation(), "rotate", identity)
     state.update(progress)
+    if state["phase"] == "complete":
+        state["active_dependencies_sha256"] = "ab" * 32
     path.write_bytes(lifecycle._checkpoint_bytes(state, (root / "secret").read_bytes()))
     path.chmod(0o600)
 
@@ -2271,7 +2317,14 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
         path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
         path.chmod(0o600)
 
-    complete = dict(initial, phase="complete")
+    active = dict(
+        file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
+    )
+    complete = dict(
+        initial,
+        phase="complete",
+        active_dependencies_sha256=canonical_json_sha256(active),
+    )
     if operation in ("migrate", "rotate"):
         complete.update(file_id=file_id, rows=6)
     if operation == "migrate":
@@ -2281,9 +2334,7 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     def inspect(**kwargs):
         if change == "rollback":
             publish(initial)
-        return dict(
-            file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
-        )
+        return active
 
     table.key_dependencies.side_effect = inspect
 
@@ -2536,6 +2587,8 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
         if status:
             store = managed.store_identity(tmp_path / members[index]["directory"], None)
             receipt = lifecycle._initial(plan, kind, store)
+            if status in ("verified", "reclaiming", "complete"):
+                receipt["active_dependencies_sha256"] = "ef" * 32
             save(state / "members" / f"{index}.json", dict(receipt, phase=status))
 
     step = Mock()
@@ -2646,6 +2699,9 @@ def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed)
 
     state = lifecycle._initial(plan, "retire", None)
     state["phase"] = "reclaiming" if missing else "verified"
+    state["active_dependencies_sha256"] = canonical_json_sha256(
+        table.key_dependencies.return_value
+    )
     path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
     path.chmod(0o600)
 
@@ -2678,7 +2734,9 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
     initial = lifecycle._initial(rotation(), "rotate", "left")
     state = dict(initial, phase="copying", rows=4)
     if fault == "terminal":
-        state.update(phase="complete", file_id="cc" * 16)
+        state.update(
+            phase="complete", file_id="cc" * 16, active_dependencies_sha256="ab" * 32
+        )
     path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
     path.chmod(0o600)
     old = path.stat(), path.read_bytes()
@@ -2910,6 +2968,7 @@ def test_managed_verify_rechecks_receipt_without_progress(
             managed_lifecycle.run(resume)
     af.open.assert_not_called()
     state = dict(initial, phase=phase, **progress)
+    state["active_dependencies_sha256"] = canonical_json_sha256(keys)
     write(state)
     tables = directory / ("embedded" if kind == "migrate" else "embedded/tables")
     tables.rename(tmp_path / "old_tables")
@@ -2943,6 +3002,10 @@ def test_managed_verify_rechecks_receipt_without_progress(
     if phase == "verified":
         assert managed_lifecycle.run(resume) == state
         assert table.verify_retired_file.call_count == 2
+    keys["key_dependencies"] = {"field": {"envelope_sha256": "cd" * 32}}
+    with pytest.raises(ValueError, match="active dependencies changed"):
+        managed_lifecycle.run(args)
+    del keys["key_dependencies"]
     keys["file_id"] = "dd" * 16
     if phase == "verified":
         with pytest.raises(ValueError, match="active file changed"):
@@ -3027,7 +3090,9 @@ def test_fleet_publication_preserves_last_valid_cursor(
         os.close(directory)
 
 
-@pytest.mark.parametrize("boundary", ["inventory", "verification", "approval"])
+@pytest.mark.parametrize(
+    "boundary", ["inventory", "verification", "approval", "between_steps"]
+)
 def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
     secret = secrets.token_bytes(32)
     db = Mock()
@@ -3064,7 +3129,9 @@ def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
         table.key_dependencies.return_value = rewrapped
         return table.file_inventory.return_value
 
-    if boundary == "inventory":
+    if boundary == "between_steps":
+        replace_active()
+    elif boundary == "inventory":
         table.file_inventory.side_effect = replace_active
     elif boundary == "verification":
         table.verify_retired_file.side_effect = replace_active
@@ -3082,6 +3149,9 @@ def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
     table.reclaim_retired_file.assert_not_called()
     if boundary == "approval":
         assert json.loads(path.read_bytes())["phase"] == "reclaiming"
+        with pytest.raises(ValueError, match="active dependencies changed"):
+            advance(db, plan, path, operator_secret=secret, reclaim=True)
+        table.reclaim_retired_file.assert_not_called()
     else:
         assert path.read_bytes() == checkpoint
 

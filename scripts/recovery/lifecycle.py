@@ -134,6 +134,9 @@ def _validate_member(state, initial):
     kind = initial["operation"]
     phase = state.get("phase")
     extras = set(state) - set(initial)
+    if phase in ("verified", "reclaiming", "complete", "cancelled"):
+        _hex(state.get("active_dependencies_sha256"), 64)
+        extras.remove("active_dependencies_sha256")
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
         valid = extras == {"file_id", "rows", "staged_file_sha256"}
@@ -278,6 +281,12 @@ def _validate_transition(previous, progress):
                 "fleet copy did not advance",
             )
         return
+    if "active_dependencies_sha256" in previous:
+        _require(
+            progress.get("active_dependencies_sha256")
+            == previous["active_dependencies_sha256"],
+            "active dependencies changed during transition",
+        )
     if phase == "staged":
         _require(
             progress["file_id"] == previous["file_id"]
@@ -558,6 +567,17 @@ def confirm_active_dependencies(table, secret, expected):
     _require(current == expected, "active dependencies changed during inventory")
 
 
+def _bind_active(state, active):
+    # Check the same authenticated dependency projection across invocations
+    # that confirm_active_dependencies checks during a single inventory read.
+    digest = canonical_json_sha256(active)
+    _require(
+        state.get("active_dependencies_sha256", digest) == digest,
+        "active dependencies changed since verification",
+    )
+    return dict(state, active_dependencies_sha256=digest)
+
+
 def _active(table, expected, secret, *, include_history=False):
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
@@ -643,8 +663,8 @@ def _migrate(db, plan, state, secret, check):
             "migration receipt changed",
         )
     # Publication may have committed before its caller received the reply.
-    _active(table, state["file_id"], secret)
-    return dict(state, phase="complete")
+    active, _, _ = _active(table, state["file_id"], secret)
+    return dict(_bind_active(state, active), phase="complete")
 
 
 def _rotate(table, plan, state, secret, cancel):
@@ -664,9 +684,11 @@ def _rotate(table, plan, state, secret, cancel):
             result.get("file_id") == plan["expected_file_id"],
             "cancelled source changed",
         )
-        version = _cancelled_version(table, plan, secret)
+        version, active = _cancelled_generation(table, plan, secret)
         _require((version is None) == (cleanup is None), "missing cancellation record")
-        return dict(state, phase="cancelled", cancelled_version=version)
+        return dict(
+            _bind_active(state, active), phase="cancelled", cancelled_version=version
+        )
     rows = result["rows_copied"]
     file_id = _hex(result["file_id"], 32)
     _require(
@@ -681,13 +703,15 @@ def _rotate(table, plan, state, secret, cancel):
             "rotation stalled",
         )
         return dict(state, phase="copying", rows=rows)
-    _verify_successor(table, plan, file_id, secret)
-    return dict(state, phase="complete", file_id=file_id, rows=rows)
+    active = _verify_successor(table, plan, file_id, secret)
+    return dict(
+        _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
+    )
 
 
-def _cancelled_version(table, plan, secret):
+def _cancelled_generation(table, plan, secret):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
-    _, files, history = _active(
+    active, files, history = _active(
         table, plan["expected_file_id"], secret, include_history=True
     )
     found = None
@@ -714,7 +738,7 @@ def _cancelled_version(table, plan, secret):
             "cancelled generation cleanup unverified",
         )
         found = version
-    return found
+    return found, active
 
 
 def _raw(value):
@@ -730,6 +754,7 @@ def _verify_successor(table, plan, file_id, secret):
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
             "unexpected successor key",
         )
+    return keys
 
 
 def _predecessor_observation(table, plan, secret):
@@ -760,6 +785,7 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
     version = plan["version"]
     observation = _predecessor_observation(table, plan, secret)
     presence, active = observation
+    state = _bind_active(state, active)
     if plan["operation"] == "retire" and state["phase"] == "complete":
         _require(presence == "missing", "retired file reappeared")
         return state
@@ -1118,12 +1144,11 @@ def advance(
         if state["phase"] == "cancelled":
             check()
             table = db.protected_table(plan["table"])
+            version, active = _cancelled_generation(table, plan, operator_secret)
             _require(
-                "cancelled_version" in state
-                and _cancelled_version(table, plan, operator_secret)
-                == state["cancelled_version"],
-                "cancelled generation changed",
+                version == state["cancelled_version"], "cancelled generation changed"
             )
+            _bind_active(state, active)
             return confirm_terminal()
         if state["phase"] == "complete" or (
             state["phase"] == "verified" and not reclaim
@@ -1136,9 +1161,13 @@ def advance(
                 _require(
                     plan["table"] in db.list_tables(), "migration no longer published"
                 )
-                _active(table, state["file_id"], operator_secret)
+                active, _, _ = _active(table, state["file_id"], operator_secret)
+                _bind_active(state, active)
             elif kind == "rotate":
-                _verify_successor(table, plan, state["file_id"], operator_secret)
+                active = _verify_successor(
+                    table, plan, state["file_id"], operator_secret
+                )
+                _bind_active(state, active)
             else:
                 _historical(table, plan, state, operator_secret, False, save)
             return confirm_terminal()

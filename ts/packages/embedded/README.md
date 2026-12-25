@@ -353,7 +353,10 @@ until the promise settles. Clear caller-owned secrets and returned byte
 buffers after use. JavaScript strings and parsed JSON cannot be reliably erased.
 
 For operator workflows, `keyDependencies(secret)` authenticates current keys
-and `fileInventory(secret)` lists local generations. Use `rewrapKey(secret, request)`
+and `fileInventory(secret)` lists local generations. For a retained file,
+`retiredKeyDependencies(secret, suffix)` authenticates both historical keys.
+Both dependency reports include `file_envelope_sha256` and `field_envelope_sha256`
+under `key_dependencies`. Use `rewrapKey(secret, request)`
 to replace a wrapping key. Resume `rekeyField(secret, request)` with the same
 operation and expected file IDs until complete. Verify each predecessor with
 `verifyRetiredFile(secret, suffix)` before `reclaimRetiredFile(secret, suffix, digest)`.

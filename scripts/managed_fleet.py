@@ -359,6 +359,7 @@ def run(argv=None):
                                 "rows",
                                 "file_id",
                                 "staged_file_sha256",
+                                "active_dependencies_sha256",
                                 "cancelled_version",
                             )
                             if key in receipt

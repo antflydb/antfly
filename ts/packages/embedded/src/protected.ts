@@ -76,6 +76,8 @@ export interface ProtectedKeyDependencies {
   key_dependencies: {
     kind: "relational" | "document";
     primary_binding: string;
+    file_envelope_sha256: string;
+    field_envelope_sha256: string;
     file: JsonObject;
     field: JsonObject;
   };
@@ -435,6 +437,15 @@ export class ProtectedTable {
         this.#name,
         s.secret(secret),
         s.json(request),
+      ])
+    );
+  }
+  retiredKeyDependencies(secret: Uint8Array, suffix = "") {
+    return this.#run((s) =>
+      s.read<ProtectedKeyDependencies>("protected_retired_key_dependencies", [
+        this.#name,
+        s.secret(secret),
+        s.text(suffix),
       ])
     );
   }

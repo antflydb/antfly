@@ -1197,8 +1197,14 @@ def managed_descriptors(tables, *, required=False):
             "primary_binding",
             "file",
             "field",
+            "file_envelope_sha256",
+            "field_envelope_sha256",
         }:
             raise ValueError("incomplete managed key descriptors")
+        for role in ("file", "field"):
+            digest = details[role + "_envelope_sha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("invalid managed envelope digest")
         name = table["table"]
         if not valid_name(name) or name in result:
             raise ValueError("invalid managed table name")

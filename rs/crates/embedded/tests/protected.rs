@@ -458,6 +458,19 @@ fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
 
         let db = open(root);
         let table = db.protected_table("reports");
+        let current = parse(&table.key_dependencies_json(SECRET).unwrap());
+        assert_eq!(current["file_id"], original["file_id"]);
+        let before = &original["key_dependencies"];
+        let after = &current["key_dependencies"];
+        assert_eq!(before["file"], after["file"]);
+        assert_ne!(
+            before["file_envelope_sha256"],
+            after["file_envelope_sha256"]
+        );
+        assert_eq!(
+            before["field_envelope_sha256"],
+            after["field_envelope_sha256"]
+        );
         for (suffix, expected) in [("", original), (version, next)] {
             assert_eq!(
                 parse(&table.retired_key_dependencies_json(SECRET, suffix).unwrap()),

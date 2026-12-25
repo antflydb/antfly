@@ -356,7 +356,8 @@ def inspect(
 def _components(directory, receipt):
     tables = receipt["tables"]
     descriptors = managed_descriptors(
-        [dict(row["active"], table=name) for name, row in tables.items()], required=True
+        [dict(row["active"], table=name) for name, row in tables.items()],
+        required=True,
     )
     files = set()
     tracked = set()
@@ -409,6 +410,11 @@ def _components(directory, receipt):
                 pair = managed_descriptors([dict(item, table=name)], required=True)[
                     name
                 ]
+                if not cancelled and (
+                    item["key_dependencies"]["file_envelope_sha256"]
+                    != item["envelope_sha256"]
+                ):
+                    raise ValueError("retained envelope differs from signed cutover")
                 if any(
                     item["key_dependencies"][k] != active["key_dependencies"][k]
                     for k in ("kind", "primary_binding")
@@ -433,6 +439,12 @@ def _components(directory, receipt):
                     table=name,
                     file_id=item["file_id"],
                     generation=version,
+                    file_envelope_sha256=item["key_dependencies"][
+                        "file_envelope_sha256"
+                    ],
+                    field_envelope_sha256=item["key_dependencies"][
+                        "field_envelope_sha256"
+                    ],
                     policy_id=active["policy_id"],
                     state="active" if live else item["role"],
                     member=file,

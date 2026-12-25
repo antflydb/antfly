@@ -2088,15 +2088,21 @@ pub const Table = opaque {
         var verified: record.KeyDependency = undefined;
         const field = try s.authenticatedFieldRecordWithDependency(&verified);
         defer s.alloc.free(field);
-        return dependencyJson(a, s, &generation, verified);
+        return dependencyJson(a, s, &generation, verified, field);
     }
 
-    fn dependencyJson(a: A, s: *State, generation: *const @import("native.zig").GenerationKey, verified: record.KeyDependency) ![]u8 {
+    fn dependencyJson(a: A, s: *State, generation: *const @import("native.zig").GenerationKey, verified: record.KeyDependency, field: []const u8) ![]u8 {
         // Both file layers and the field record are already authenticated.
         // Read their metadata without another provider call.
         const protection = try FileProtection.fromAuthenticated(generation.envelope);
         const file_record = protection.dependency.describe(.file);
         const field_record = verified.describe(.field);
+        // Rewrapping back to a previous key ID changes the envelope without
+        // changing its owner or provider. Bind the exact authenticated bytes.
+        var file_digest: [32]u8 = undefined;
+        var field_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(generation.envelope, &file_digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(field, &field_digest, .{});
         // Keep the flat projection for SDKs and report both authenticated
         // members against the same physical owner for recovery tooling.
         return std.json.Stringify.valueAlloc(a, .{
@@ -2112,6 +2118,8 @@ pub const Table = opaque {
             .key_dependencies = .{
                 .kind = @as([]const u8, if (s.column_schema != null) "relational" else "document"),
                 .primary_binding = std.fmt.bytesToHex(s.file_keys.binding, .lower)[0..],
+                .file_envelope_sha256 = std.fmt.bytesToHex(file_digest, .lower)[0..],
+                .field_envelope_sha256 = std.fmt.bytesToHex(field_digest, .lower)[0..],
                 .file = file_record,
                 .field = field_record,
             },
@@ -2165,7 +2173,7 @@ pub const Table = opaque {
         const field = try s.authenticatedFieldRecordWithDependency(&verified);
         defer s.alloc.free(field);
         if (!std.mem.eql(u8, verified.key_id, expected.field_wrapping_key_id)) return error.SourceFileChanged;
-        if (report) |out| out.bytes = try dependencyJson(out.allocator, s, &generation, verified);
+        if (report) |out| out.bytes = try dependencyJson(out.allocator, s, &generation, verified, field);
         return s.connection.backend.native_docstore.?.file.file.stat(s.io);
     }
 

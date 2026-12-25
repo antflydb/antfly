@@ -743,6 +743,14 @@ The file descriptor binds the inner `scope_cipher` and the page suite
 revision. A partial set of descriptors fails even without a version pin.
 Keep the payload cipher checks independent.
 
+For embedded managed directories and managed AFE restores, each descriptor
+pair includes `file_envelope_sha256` and `field_envelope_sha256`. Regenerate
+earlier descriptor reports with the matching SDK and native library.
+The verifier compares both digests for the same retained ciphertext across
+providers. A directory inspection also checks a retained file envelope
+against the signed cutover. A rewrap can change these digests without
+changing the file ID.
+
 The descriptor covers the authenticated envelope. A provider key version
 can remain unknown for opaque IDs, and protected tables can have additional
 field and file keys. Always reconcile the complete inventory, including

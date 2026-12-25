@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -78,6 +79,10 @@ def _key_dependency_report(result: bytes | None, include_descriptors: bool) -> d
             isinstance(descriptors.get(k), dict) for k in ("file", "field")
         ):
             raise RuntimeError("native library did not report managed key descriptors")
+        for role in ("file", "field"):
+            digest = descriptors.get(role + "_envelope_sha256")
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise RuntimeError("native library did not report managed envelope digests")
     else:
         report.pop("key_dependencies", None)
     return report
@@ -257,7 +262,8 @@ class ProtectedTable:
     def key_dependencies(self, *, operator_secret: bytes, include_descriptors: bool = False) -> dict:
         """Report the active generation's ciphers and wrapping keys.
 
-        Set include_descriptors to require both authenticated envelope identities.
+        Set include_descriptors to require both authenticated envelope identities
+        and the SHA-256 digests of their encoded bytes.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")

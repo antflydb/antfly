@@ -1130,6 +1130,7 @@ const protectedSignatures = signatures({
   protected_key_dependencies: [AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_inventory_files: [AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_verify_retired_file: [AntflySlice, AntflySlice, AntflySlice],
+  protected_retired_key_dependencies: [AntflySlice, AntflySlice, AntflySlice, PAntflyBufferOut],
   protected_reclaim_retired_file: [
     AntflySlice,
     AntflySlice,

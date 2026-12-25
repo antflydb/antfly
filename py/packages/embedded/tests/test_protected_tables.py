@@ -1405,6 +1405,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert _policy_hex(predecessor["keys"]["file_id"]) == before["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "new"
+        first_pair = first_report["key_dependencies"]
+        assert first_pair["file_envelope_sha256"] == _policy_hex(predecessor["keys"]["file_envelope_sha256"])
         prefix = str(policy["table_id"])
         files = path / "embedded" / "tables"
         assert (files / (prefix + ".aflite")).exists()
@@ -1442,6 +1444,12 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert first == predecessor
         assert second["version"] == enrollment["file_rotation"]["version"]
         assert second["keys"]["file_wrapping_key_id"] == "new"
+        second_pair = second_report["key_dependencies"]
+        assert second_pair["file_envelope_sha256"] == _policy_hex(second["keys"]["file_envelope_sha256"])
+        current = table.key_dependencies(operator_secret=secret, include_descriptors=True)["key_dependencies"]
+        assert current["file"] == first_pair["file"]
+        assert current["file_envelope_sha256"] != first_pair["file_envelope_sha256"]
+        assert current["field_envelope_sha256"] == first_pair["field_envelope_sha256"]
     deploy("file", "old", ["old"])
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
