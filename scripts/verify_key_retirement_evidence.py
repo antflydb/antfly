@@ -2934,19 +2934,21 @@ def cloud_archive_counts(entries, reports, results, *, rolling):
             scope = entry["id"]
             result = results[scope]
             count = result.get("archive_recovery_count", 0)
-            if (
-                scope not in reports
-                or result["status"] == UNVERIFIED
-                or count != len(reports[scope][1]["copies"])
-            ):
-                if audit == S3:
-                    raise ValueError("incomplete S3 archive recovery")
-                if rolling:
-                    raise ValueError("incomplete GCS archive recovery for rotation")
-                # A non-rolling GCS inventory may include native copies
-                # that use a separate verification path.
-                total = 0
-                break
+            provider = "S3" if audit == S3 else "GCS"
+            if scope not in reports or result["status"] == UNVERIFIED:
+                raise ValueError(f"incomplete {provider} archive recovery")
+            copies = reports[scope][1]["copies"]
+            if count != len(copies):
+                if (
+                    audit == GCS
+                    and not rolling
+                    and gcs_native.covered_by_signed_repositories(result, copies)
+                ):
+                    # Cold restore is checked separately against the linked
+                    # local signed publication. Never count it as a direct
+                    # restore of individual remote objects.
+                    continue
+                raise ValueError(f"incomplete {provider} archive recovery")
             total += count
         if total:
             counts[field] = total
@@ -2954,7 +2956,15 @@ def cloud_archive_counts(entries, reports, results, *, rolling):
 
 
 def match_backup_recovery(
-    recovery, raw, reports, now, *, allow_empty=False, sources=None, rolling=False
+    recovery,
+    raw,
+    reports,
+    now,
+    *,
+    allow_empty=False,
+    sources=None,
+    rolling=False,
+    provider_results=(),
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
     managed_pins = local_probes(recovery, "managed_probes")
@@ -2969,6 +2979,7 @@ def match_backup_recovery(
     version, copies = recovery_document(recovery, raw, versions=versions)
     scans = {}
     native = native_probes(recovery)
+    compared = match_signed_publications(native, provider_results)
     primary = native_primary_probes(recovery)
     reserved_envelopes = set()
     observed = sources if sources is not None else []
@@ -3007,7 +3018,9 @@ def match_backup_recovery(
                 )
             source = {"ref": copy["ref"]}
             digest = copy["expected_sha256"]
-            earliest = completed
+            # A provider comparison can finish after the local audit. Require
+            # the native restore job to start after both, including mirrors.
+            earliest = max(completed, compared.get((scope_id, copy["ref"]), completed))
             if entry.get("azure_retention") and copy["ref"] in scan.azure_downloads:
                 downloads = scan.azure_downloads[copy["ref"]]
                 if version != 2 or len(downloads) != 1:
@@ -3019,7 +3032,7 @@ def match_backup_recovery(
                     raise ValueError(
                         "Azure download principal differs from recovery identity"
                     )
-                earliest = max(completed, downloaded)
+                earliest = max(earliest, downloaded)
             required[scope_id, tuple(sorted(source.items()))] = (
                 entry["inventory_sha256"],
                 digest,
@@ -3579,12 +3592,12 @@ def reconcile(
                     )
                 rolling = "rolling" in recoveries.get("voter_recovery", {})
                 cloud = cloud_archive_counts(entries, reports, results, rolling=rolling)
-                match_signed_publications(recovery, results.values())
                 outcome = match_backup_recovery(
                     recovery,
                     evidence,
                     reports,
                     verification_time(),
+                    provider_results=results.values(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                     sources=recovery_sources,
                     rolling=rolling,

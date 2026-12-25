@@ -227,7 +227,7 @@ def match_copies(pins, audit, scan, sources, now):
             )
         )
         if "signed_repository" in pin:
-            signed.append((pin, inventory))
+            signed.append((pin, inventory, report["completed_at"]))
         bundles.add(bundle)
         for name, item in inventory["objects"].items():
             checked[prefix + name] = (item, pin["report_sha256"])
@@ -276,18 +276,34 @@ def match_copies(pins, audit, scan, sources, now):
                     "size_bytes": item["size_bytes"],
                 }
     stages = {}
-    for pin, inventory in signed:
+    for pin, inventory, compared_at in signed:
         repository = pin["signed_repository"]
         key = repository["stage"], repository["stage_sha256"]
         if key not in stages:
             stages[key] = _load(repository, "stage", sources)
         stage = stages[key]
-        scan.native_stages.append((repository, inventory, stage, pin["report_sha256"]))
+        scan.native_stages.append(
+            (repository, inventory, stage, pin["report_sha256"], compared_at)
+        )
     return {
         "backups": len(bundles),
         "native_objects": len(checked) - len(bundles),
         "zip_objects": len(bundles),
     }
+
+
+def covered_by_signed_repositories(result, copies):
+    """Only complete live ZIP and record sets can use linked cold drills."""
+    checked = result.get("native_copy_checks")
+    if not checked:
+        return False
+    # match_copies verifies disjoint sets of exact live generations.
+    # link_repositories emits one verified publication per signed receipt.
+    return (
+        checked["backups"] == len(result.get("signed_repositories", ()))
+        and checked["native_objects"] + checked["zip_objects"] == len(copies)
+        and all(copy["state"] == "live" for copy in copies)
+    )
 
 
 def index_archives(index, dependencies, digest, repository):
@@ -338,7 +354,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
     signed_members = {}
     by_scope = {}
     batches = {}
-    for pin, inventory, report, receipt in scan.native_stages:
+    for pin, inventory, report, receipt, compared_at in scan.native_stages:
         scope = pin["scope_id"]
         if scope not in reports or results[scope]["status"] == unverified:
             raise ValueError("signed repository audit unavailable")
@@ -412,6 +428,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
                 "staged native generation differs from GCS bytes or local audit"
             )
         links[receipt] = {
+            "compared_at": compared_at,
             "scope_id": scope,
             "ref": pin["ref"],
             "manifest_sha256": digest,

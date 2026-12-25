@@ -1988,10 +1988,18 @@ before fleet verification.
 
 The verifier reads operator evidence offline. Every plan with
 `backup_recovery` requires a successful restore report for each audited
-S3 version. A generic success summary cannot establish recovery of
-the exact version with the approved role and probe. Rolling rotations
-also require pinned reports for every audited GCS generation. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
-covers GCS generations. Soft-deleted generations block that check.
+S3 version and each portable GCS generation. A generic success summary
+cannot establish recovery of the exact version with the approved role
+and probe. Follow the [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+for live and noncurrent generations. Soft-deleted generations block
+recovery. Restore them separately and refresh the inventory.
+
+For a non-rolling plan with native GCS records, the verifier can match
+a complete set of live objects and ZIPs to independently audited signed
+repositories. Each linked repository requires a local cold restore after
+the last provider comparison. The local receipt counts once. A byte
+comparison alone never counts as a restore. See the [native GCS and ZIP
+checks](backup-preflight.md#verify-a-colony-native-backup-and-its-downloadable-zip).
 
 For S3, run `s3-retirement` first. Then run `s3-restore` for each Lite
 archive or `s3-managed-restore` for each managed archive using the same

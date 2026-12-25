@@ -4340,6 +4340,13 @@ def backup_plan(voter_plan, tmp_path):
     receipt_path.write_text(json.dumps(receipt))
     pin["report_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
     s3_entry["archive_recoveries"] = [pin]
+    archive = receipt["archive"]
+    gcs_entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    pin_gcs_recovery(
+        tmp_path, gcs_entry, audit, source, archive, managed=receipt["managed_restore"]
+    )
     copies = [
         {
             "scope_id": "local",
@@ -4990,6 +4997,7 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
         "status": "verified",
         "copy_count": 2,
         "s3_archive_count": 1,
+        "gcs_archive_count": 1,
         "sha256": plan["backup_recovery"]["sha256"],
     }
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
@@ -5126,6 +5134,38 @@ def test_nonrolling_recovery_requires_exact_s3_drills(backup_plan, tmp_path, fau
     assert result["status"] == evidence.UNVERIFIED, result
     assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("state", ["live", "noncurrent", "soft_deleted"])
+def test_nonrolling_provider_listing_cannot_qualify_gcs_restore(
+    backup_plan, tmp_path, state
+):
+    plan, reports, _, _, _, publish, now = backup_plan
+    entry = next(s for s in plan["scopes"] if s["id"] == "gcs")
+    del entry["archive_recoveries"]
+    audit = reports["gcs"]
+    copy = audit["copies"][0]
+    inventory = tmp_path / entry["inventory"]
+    contents = json.loads(inventory.read_bytes())
+    for row in (copy, contents["copies"][0]):
+        row["state"] = state
+        if state == "soft_deleted":
+            row["restore_token"] = "token"
+    inventory.write_text(json.dumps(contents))
+    entry["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert (
+        next(s for s in result["scopes"] if s["id"] == "gcs")["status"]
+        == evidence.CLEAR
+    )
+    assert (
+        "incomplete GCS archive recovery"
+        in result["fleet"]["backup_recovery"]["reason"]
+    )
     assert "dependency_manifest" not in result
 
 
@@ -6038,8 +6078,10 @@ def test_snapshot_scope_rejects_nested_restore_root(snapshot_plan):
 def test_snapshot_drill_without_any_archive_payload(snapshot_plan):
     plan, reports, _, publish, now = snapshot_plan
     path = publish()
-    plan["scopes"] = [s for s in plan["scopes"] if s["id"] != "s3"]
-    plan["fleet_retiring_keys"].remove("previous")
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] not in ("s3", "gcs")]
+    plan["fleet_retiring_keys"] = sorted(
+        {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
+    )
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = path.parent / scope["inventory"]
     doc = json.loads(inventory.read_bytes())
@@ -10469,6 +10511,29 @@ def test_fleet_replays_signed_native_recovery(
             "manifest_trust": manifest_trust(),
             "destination_primary_key_policy_id": "ab" * 16,
         }
+        # An identical signed generation can be compared to a cloud mirror
+        # after the local drill. That earlier drill cannot cover the mirror.
+        later = dict(
+            scope_id="local",
+            ref="saved",
+            generation_sha256=publication,
+            compared_at=(
+                evidence.timestamp(local["completed_at"]) + timedelta(seconds=1)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        raw = json.dumps(summary).encode()
+        recovery = deepcopy(plan["backup_recovery"])
+        recovery["native_probes"]["local"]["saved"]["report"] = str(path)
+        with pytest.raises(
+            ValueError, match="native recovery differs from independent audit"
+        ):
+            evidence.match_backup_recovery(
+                recovery,
+                raw,
+                {"local": (scope, local, None)},
+                now,
+                provider_results=[{"signed_repositories": [later]}],
+            )
         # A summary version change cannot remove the native publication pin.
         del plan["backup_recovery"]["report_version"], pin["generation_sha256"]
         summary["version"] = 1
@@ -10486,9 +10551,12 @@ def test_native_cold_read_matches_each_signed_provider_copy(fault):
     from recovery.native import match_signed_publications
 
     pin = {"generation_sha256": "1a" * 32}
-    recovery = {"native_probes": {"local": {"daily": pin}}}
+    probes = {("local", "daily"): pin}
     link = dict(
-        scope_id="local", ref="daily", generation_sha256=pin["generation_sha256"]
+        scope_id="local",
+        ref="daily",
+        generation_sha256=pin["generation_sha256"],
+        compared_at="2026-01-01T00:00:00Z",
     )
     scopes = [{}, {"signed_repositories": [link]}]
     if fault == "missing":
@@ -10505,9 +10573,13 @@ def test_native_cold_read_matches_each_signed_provider_copy(fault):
         )
     if fault:
         with pytest.raises(ValueError, match="signed provider publication"):
-            match_signed_publications(recovery, scopes)
+            match_signed_publications(probes, scopes)
     else:
-        match_signed_publications(recovery, scopes)
+        later = dict(link, compared_at="2026-01-02T00:00:00Z")
+        scopes.insert(0, {"signed_repositories": [later]})
+        assert match_signed_publications(probes, scopes) == {
+            ("local", "daily"): evidence.timestamp(later["compared_at"])
+        }
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -10577,6 +10649,8 @@ def test_standalone_retained_archives_replay_pinned_audits(
     selected = {"local", "s3"}
     if fault == "uncovered_gcs":
         selected.add("gcs")
+        gcs = next(s for s in plan["scopes"] if s["id"] == "gcs")
+        del gcs["archive_recoveries"]
     if fault == "volume":
         selected.add("ebs")
     plan["scopes"] = [row for row in plan["scopes"] if row["id"] in selected]
@@ -13679,7 +13753,28 @@ def test_complete_signed_native_generation_on_gcs(
         return
     assert result["status"] == evidence.DEPENDENCY, result["scopes"]
     scope = next(s for s in result["scopes"] if s["id"] == "gcs")
+    provider_reports = {"gcs": (entry, audit, None)}
+    # All live members have an independently authenticated local
+    # publication. Its own cold drill is mandatory and counts only once.
+    assert (
+        evidence.cloud_archive_counts(
+            [entry], provider_reports, {"gcs": scope}, rolling=False
+        )
+        == {}
+    )
+    with pytest.raises(ValueError, match="incomplete GCS"):
+        evidence.cloud_archive_counts(
+            [entry], provider_reports, {"gcs": scope}, rolling=True
+        )
+    with pytest.raises(ValueError, match="signed provider publication"):
+        evidence.match_signed_publications({}, [scope])
+    for state in ("live", "noncurrent", "soft_deleted"):
+        extra = dict(audit["copies"][0], state=state, generation="999")
+        more = {"gcs": (entry, dict(audit, copies=[*audit["copies"], extra]), None)}
+        with pytest.raises(ValueError, match="incomplete GCS"):
+            evidence.cloud_archive_counts([entry], more, {"gcs": scope}, rolling=False)
     (link,) = scope["signed_repositories"]
+    assert link["compared_at"] == check["completed_at"]
     assert link["generation_sha256"] == staged["generation_sha256"]
     assert link["verified_object_count"] == 2
     assert link["stage_sha256"] == pin["stage_sha256"]
@@ -13732,6 +13827,11 @@ def test_complete_signed_native_generation_on_gcs(
     resources = next(
         s for s in result["dependency_manifest"]["scopes"] if s["id"] == "gcs"
     )["resources"]
+    partial = next(s for s in result["scopes"] if s["id"] == "gcs")
+    with pytest.raises(ValueError, match="incomplete GCS"):
+        evidence.cloud_archive_counts(
+            [entry], provider_reports, {"gcs": partial}, rolling=False
+        )
     other = [r for r in resources if r.get("native_report_sha256") == unbound]
     assert len(other) == 4
     assert all("signed_member" not in row for row in other)

@@ -2107,7 +2107,9 @@ The CLI can report `other` for a portable Lite payload. The restore
 and known-document read are still required. Managed embedded payloads,
 native repository objects and downloadable ZIP files need their own
 recovery workflows. Omitting `archive_recoveries` retains the provider-only
-check. An Application Default Credentials report does not independently
+check for inventory audits. A provider listing alone cannot satisfy
+`backup_recovery` in a fleet retirement plan. An Application Default
+Credentials report does not independently
 establish which workload ran the drill. Keep the deployment identity
 evidence with the plan.
 
@@ -2278,6 +2280,16 @@ assurance that a member is free of retired keys. A native copy check
 cannot clear application ciphers, supply a restore receipt or satisfy
 a rolling recovery gate. Use separate scopes for portable
 `archive_recoveries`.
+
+In a non-rolling fleet plan with `backup_recovery`, every live native
+object and ZIP in the scope must belong to a verified signed repository.
+Link each record to its local inventory and stage through
+`signed_repository`. The verifier records the comparison completion time
+as `compared_at` on the link. Start the local restore job after the local
+audit and the latest comparison for that repository. Its cold drill must
+match the same publication digest. An unsigned record, an extra live
+object, a historical generation or a soft-deleted copy leaves recovery
+unverified even if all other records match.
 
 ## Report version 1
 

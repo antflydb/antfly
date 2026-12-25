@@ -504,9 +504,9 @@ def native_probes(recovery):
     return pins
 
 
-def match_signed_publications(recovery, scopes):
-    """Bind each independently verified provider publication to its cold drill."""
-    probes = native_probes(recovery)
+def match_signed_publications(probes, scopes):
+    """Match signed generations and return the earliest allowed restore per copy."""
+    latest = {}
     for scope in scopes:
         for publication in scope.get("signed_repositories", ()):
             locator = publication["scope_id"], publication["ref"]
@@ -515,6 +515,9 @@ def match_signed_publications(recovery, scopes):
                 raise ValueError(
                     "native cold recovery differs from signed provider publication"
                 )
+            compared = timestamp(publication["compared_at"])
+            latest[locator] = max(latest.get(locator, compared), compared)
+    return latest
 
 
 def replay_native(probe, row, manifest, completed, identity, observed):
