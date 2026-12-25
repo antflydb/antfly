@@ -49,7 +49,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
-	var hidden, covered, interrupted, allowPreview, staleAlternate, liveAlternate bool
+	var hidden, covered, interrupted, allowPreview, staleAlternate, liveAlternate, orphanAlternate bool
 	var legacy string
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey, changedEvent string
@@ -136,6 +136,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					t.Fatal("missing alternate receipt projection")
 				}
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"live_read":%t,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, liveAlternate && q.Snapshot != "", snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
+				if orphanAlternate {
+					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"ocr_recovery":`), []byte(`"unused":`), 1))
+				}
 			}
 			if interrupted && producer == artifact {
 				const warning = `"provenance":{"extraction_warning":"private; region_recovery=InferenceCapacityUnavailable; region_calls=0",`
@@ -271,6 +274,13 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		staleAlternate, liveAlternate = false, true
 		check("snapshot changed")
 		liveAlternate = false
+		t.Run("grounded alternate without receipt", func(t *testing.T) {
+			legacy, orphanAlternate = "Different reading", true
+			defer func() { legacy, orphanAlternate = text, false }()
+			if _, err := inspectRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits); err == nil || !strings.Contains(err.Error(), "incomplete literal") {
+				t.Fatalf("unbound suggestion passed qualification: %v", err)
+			}
+		})
 		t.Run("extra machine text is not corroboration", func(t *testing.T) {
 			defer func() { text = baseline; allowPreview = false }()
 			text = baseline + " SN1904"
@@ -529,10 +539,10 @@ func TestAlternateLiteralComparison(t *testing.T) {
 			t.Fatalf("different readings matched %q", pair)
 		}
 	}
-	if !(alternateEvidence{Warning: "; region_recovery=unsupported_geometry; region_calls=0"}).alternateDisagrees("text") || (alternateEvidence{}).alternateDisagrees("text") {
+	if !(alternateEvidence{Warning: "; region_recovery=unsupported_geometry; region_calls=0"}).alternateDisagrees("text") || (alternateEvidence{Grounding: `{"version":1,"candidates":[],"recovery_reader":""}`}).alternateDisagrees("text") {
 		t.Fatal("failed preflight confused with absent alternate")
 	}
-	for _, outcome := range []string{"review", "failed", "partial", "rejected", "unknown"} {
+	for _, outcome := range []string{"review", "failed", "partial", "rejected", "unknown", "recovered"} {
 		g := alternateEvidence{Recovery: recoveryReceipt{Outcome: outcome, Route: "quality_retry", Calls: 1}}
 		if !g.alternateDisagrees("text") {
 			t.Fatalf("accepted unverified %s", outcome)

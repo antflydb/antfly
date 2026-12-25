@@ -66,9 +66,34 @@ type reviewDetail struct {
 	Code         string `json:"code128,omitempty"`
 	Corroborated bool   `json:"corroborated"`
 }
+
+// Native candidate boxes are four pixel coordinates. json.Unmarshal into
+// numbers treats null as zero and fixed arrays silently drop extra values.
+// Neither may turn a partial box into evidence for a whole page.
+type reviewBox [4]float64
+
+func (b *reviewBox) UnmarshalJSON(raw []byte) error {
+	var values [5]json.RawMessage
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return err
+	}
+	if values[4] != nil {
+		return errors.New("extra review coordinate")
+	}
+	for i := range b {
+		if len(values[i]) == 0 || bytes.Equal(values[i], []byte("null")) {
+			return errors.New("missing review coordinate")
+		}
+		if err := json.Unmarshal(values[i], &b[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type reviewCandidate struct {
 	Detail *reviewDetail `json:"detail,omitempty"`
-	Box    []int         `json:"box"`
+	Box    reviewBox     `json:"box"`
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
@@ -131,10 +156,10 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && !containsBarcode(item.Text, d.Code)) {
 			return nil
 		}
-		if plain && item.Detail == nil && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
+		if plain && item.Detail == nil && (b[0] != 0 || b[1] != 0 || b[2] != float64(page.Width) || b[3] != float64(page.Height)) {
 			return nil
 		}
-		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height {
+		if b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > float64(page.Width) || b[3] > float64(page.Height) {
 			return nil
 		}
 	}
@@ -145,16 +170,33 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 // only to the primary (often just a footer). Validate the private alternate
 // even when both previous generations agree with the searchable text.
 func needsAlternate(method, status, outcome string) bool {
-	return method == "ocr_retained" && (status == "accepted" || status == "recovered") && outcome == "review"
+	return method == "ocr_retained" && (status == "accepted" || status == "recovered") && (outcome == "review" || outcome == "")
 }
 
 func (g alternateEvidence) alternateDisagrees(text string) bool {
 	switch g.Recovery.Outcome {
 	case "":
-		// A preflight failure may have left only a warning.
-		return g.Recovery != (recoveryReceipt{}) || strings.Contains(g.Warning, "; region_recovery=")
+		// A preflight failure may have left only a warning. A retained
+		// literal always has a grounding frame. Without a receipt the
+		// frame must establish that there is no unaccounted suggestion.
+		if g.Recovery != (recoveryReceipt{}) || strings.Contains(g.Warning, "; region_recovery=") || len(g.Grounding) > 2<<20 {
+			return true
+		}
+		var frame struct {
+			Version int
+			Reader  string     `json:"recovery_reader"`
+			Items   []struct{} `json:"candidates"`
+		}
+		return json.Unmarshal([]byte(g.Grounding), &frame) != nil || frame.Version != 1 || frame.Reader != "" || len(frame.Items) != 0
 	case "recovered":
-		return false // The alternate is already part of the primary reading.
+		// A successful recovery is already part of the reading. Reject
+		// incomplete receipts instead of trusting the outcome alone.
+		switch g.Recovery.Route {
+		case "regions", "photo", "contact_sheet", "quality_retry", "detected":
+			return g.Recovery.Calls < 1 || g.Recovery.Calls > 8 || !reviewDigest.MatchString(g.Recovery.ModelHash)
+		default:
+			return true
+		}
 	case "review":
 		candidates := g.reviewCandidates()
 		if candidates == nil || g.Recovery.Route != "quality_retry" {
@@ -165,7 +207,7 @@ func (g alternateEvidence) alternateDisagrees(text string) bool {
 			return true
 		}
 		b := item.Box
-		return b[0] != 0 || b[1] != 0 || b[2] != g.Width || b[3] != g.Height || !sameLiteral(text, item.Text)
+		return b[0] != 0 || b[1] != 0 || b[2] != float64(g.Width) || b[3] != float64(g.Height) || !sameLiteral(text, item.Text)
 	default:
 		return true
 	}
@@ -350,11 +392,13 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			}
 			raw, err := corpusRequestHeaders(r.Context(), client, "POST", c.tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
 			var res struct {
-				Errors    bool
+				Errors    json.RawMessage
 				Responses []struct {
 					Status   int
 					Error    json.RawMessage
 					Snapshot string `json:"remote_snapshot"`
+					Live     bool   `json:"live_read"`
+					Errors   json.RawMessage
 					Hits     struct {
 						Hits []struct {
 							Hierarchy struct{ Artifact struct{ Name string } }
@@ -366,22 +410,27 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 					}
 				}
 			}
-			if err != nil || json.Unmarshal(raw, &res) != nil || res.Errors || len(res.Responses) != 1 {
+			if err != nil || json.Unmarshal(raw, &res) != nil || hasQueryErrors(res.Errors) || len(res.Responses) != 1 {
 				failed()
 				return
 			}
 			group := res.Responses[0]
-			if group.Status != 200 || (len(group.Error) > 0 && string(group.Error) != "null") {
+			if group.Status != 200 || hasQueryErrors(group.Errors) || hasQueryErrors(group.Error) {
 				failed()
 				return
 			}
-			if len(group.Hits.Hits) != n || (body["remote_snapshot"] != nil && body["remote_snapshot"] != group.Snapshot) {
+			// Alias traversal can use its source-revision cursor. Explicit
+			// producers require a retained cut for any continuation.
+			pin, _ := body["remote_snapshot"].(string)
+			revisionOnly := children["artifact"] == nil && pin == ""
+			if len(group.Hits.Hits) != n || unitSnapshotChanged(pin, group.Snapshot, group.Live, skip && !revisionOnly) ||
+				revisionOnly && local > 1 && (group.Live || skipDone && group.Snapshot != "") {
 				conflict()
 				return
 			}
 			hit := group.Hits.Hits[n-1]
 			if skip {
-				if len(hit.Sort) != 2 || (c.Profile == "captions" && group.Snapshot == "") {
+				if len(hit.Sort) != 2 || hit.Sort[0] == "" || hit.Sort[1] == "" {
 					conflict()
 					return
 				}
