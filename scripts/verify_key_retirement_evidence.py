@@ -174,6 +174,7 @@ from recovery.retirement_targets import (
 )
 from recovery.restart_files import RestartFiles
 from recovery.rolling import (
+    MountedCheckpoints,
     check_rolling_recovery,
     publish_checkpoint,
     require_continuation,
@@ -3492,12 +3493,15 @@ def reconcile(
         fleet_status(targets, reports, results, fleet_ciphers) if has_fleet else None
     )
     recovery_sources = []
+    mounted_checkpoints = None
     mounts = MountedGenerations()
     if resume_from is not None:
         previous = json.loads(
             roster.read(resume_from.absolute(), recovery_sources),
             object_pairs_hook=unique_fields,
         )
+        if not isinstance(previous, dict):
+            raise ValueError("invalid rolling checkpoint")
 
     def observe_standby(path):
         return roster.observe_file(path, recovery_sources)
@@ -3541,6 +3545,10 @@ def reconcile(
                     files = None
                     if recovery.get("verify_restart_files"):
                         files = RestartFiles(plan_path.parent, entries)
+                        mounted_checkpoints = MountedCheckpoints(
+                            partial(files.data_checkpoints, sources=recovery_sources),
+                            previous if resume_from is not None else None,
+                        )
                     outcome = match_voter_recovery(
                         recovery,
                         evidence,
@@ -3549,11 +3557,7 @@ def reconcile(
                         verification_time(),
                         rotation_progress,
                         resume_from is not None,
-                        mounted_checkpoints=partial(
-                            files.data_checkpoints, sources=recovery_sources
-                        )
-                        if files
-                        else None,
+                        mounted_checkpoints=mounted_checkpoints,
                     )
                     if files:
                         # Keep generations pinned through checkpoint fsync and
@@ -3743,9 +3747,13 @@ def reconcile(
             "clusters": voters["rolling"].pop("steps"),
             "retained_dependency": status == DEPENDENCY,
         }
+        if resume_from is not None and mounted_checkpoints is not None:
+            previous = mounted_checkpoints.receipt_history()
         if rotation_progress:
             if resume_from is not None:
                 require_continuation(previous, progress, recoveries["voter_recovery"])
+            if mounted_checkpoints is not None:
+                mounted_checkpoints.attach(progress)
             check_current()
             if checkpoint_out is not None:
                 publish_checkpoint(

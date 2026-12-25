@@ -556,6 +556,64 @@ def _data_progress(pin, cluster, key_index):
     return progress
 
 
+class MountedCheckpoints:
+    """Replay trusted mounted observations between their surrounding receipts."""
+
+    def __init__(self, read, previous=None):
+        self.read = read
+        self.previous = previous
+        self.latest = {}
+
+    def prior(self, cluster, stages, order):
+        if self.previous is None:
+            return None
+        step = self.previous["clusters"][cluster]
+        if not isinstance(step, dict) or not isinstance(step.get("completed"), list):
+            raise ValueError("invalid mounted checkpoint step")
+        completed = step["completed"]
+        count = len(completed)
+        if completed != order[:count] or "mounted_data_checkpoints" not in step:
+            raise ValueError("missing mounted checkpoint boundary")
+        # A pending transition names the target membership, but until approval
+        # the mounted sample still describes the preceding serving roster.
+        boundary = count
+        if step.get("next_check") == "membership_transition":
+            if count == 0 or count not in stages:
+                raise ValueError("invalid mounted handoff boundary")
+            boundary -= 1
+        stage = stages[max(n for n in stages if n <= boundary)][-1][0]
+        if step.get("final_sha256") is not None:
+            if count != len(order):
+                raise ValueError("premature mounted final verification")
+            count += 1
+        return (
+            count,
+            step["mounted_data_checkpoints"],
+            stage["placement"]["generations"],
+        )
+
+    def sample(self, cluster, key_index, members, data):
+        current = self.read(cluster, key_index, members)
+        data.sample(current, members)
+        self.latest[cluster] = current
+
+    def receipt_history(self):
+        # Only independently replayed samples can advance without changing
+        # the operator's immutable report. Retain every other field verbatim.
+        if not self.latest:
+            return self.previous
+        clusters = self.previous["clusters"].copy()
+        for cluster in self.latest:
+            step = clusters[cluster].copy()
+            del step["mounted_data_checkpoints"]
+            clusters[cluster] = step
+        return dict(self.previous, clusters=clusters)
+
+    def attach(self, progress):
+        for cluster, sample in self.latest.items():
+            progress["clusters"][cluster]["mounted_data_checkpoints"] = sample
+
+
 def _restart_placement_floor(step, pin, voter, cluster, evidence):
     """Recover progress from the last verified receipt or approved handoff."""
     schedule = membership_schedule(pin, set(pin["order"]), cluster=cluster)
@@ -634,6 +692,8 @@ def require_restart_ready(
             prior["restart"]["data_checkpoints"]["after"],
             previous["placement"]["generations"],
         )
+    if data and "mounted_data_checkpoints" in step:
+        data.sample(step["mounted_data_checkpoints"], stage["placement"]["generations"])
     files = list(restart_files.check(cluster, step["expected_processes"], key_index))
     sample = observe()
     if (
@@ -1063,6 +1123,11 @@ def check_rolling_recovery(
         positions = None
         placement = pin.get("membership_format") == PLACEMENT_FORMAT
         data = _data_progress(pin, cluster, key_index)
+        prior_mount = (
+            mounted_checkpoints.prior(cluster, stages, pin["order"])
+            if data and mounted_checkpoints is not None
+            else None
+        )
         completed_count = 0
         for voter in pin["order"]:
             if (cluster, voter) not in observed:
@@ -1153,6 +1218,9 @@ def check_rolling_recovery(
                     voter,
                 )
             if data:
+                if prior_mount and prior_mount[0] == completed_count - 1:
+                    data.sample(*prior_mount[1:])
+                    prior_mount = None
                 data.restart(
                     restart["data_checkpoints"],
                     voter,
@@ -1208,6 +1276,9 @@ def check_rolling_recovery(
             ):
                 raise ValueError("incomplete readiness or lost group quorum")
 
+        if prior_mount and prior_mount[0] == completed_count:
+            data.sample(*prior_mount[1:])
+            prior_mount = None
         mounted_stage = stage
         if progress or record_steps:
             order = pin["order"]
@@ -1245,9 +1316,11 @@ def check_rolling_recovery(
             if cluster not in final:
                 if data and mounted_checkpoints is not None:
                     members = mounted_stage["placement"]["generations"]
-                    data.sample(
-                        mounted_checkpoints(cluster, key_index, members), members
-                    )
+                    if prior_mount:
+                        raise ValueError(
+                            "missing restart or final receipt for mounted checkpoint"
+                        )
+                    mounted_checkpoints.sample(cluster, key_index, members, data)
                 continue
 
         result = final[cluster]
@@ -1279,7 +1352,9 @@ def check_rolling_recovery(
             members = stage["placement"]["generations"]
             data.sample(result["data_checkpoints"], members)
             if mounted_checkpoints is not None:
-                data.sample(mounted_checkpoints(cluster, key_index, members), members)
+                if prior_mount:
+                    data.sample(*prior_mount[1:])
+                mounted_checkpoints.sample(cluster, key_index, members, data)
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:

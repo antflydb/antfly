@@ -672,6 +672,15 @@ until the handoff proof is accepted, then checks the incoming roster.
 The final mounted sample must reach the positions in the final read
 report. A changed cursor during checkpoint publication invalidates that
 observation. Collect a fresh sample before retrying the decision.
+
+Keep the entire rolling checkpoint in trusted operator storage. Each mounted
+QuePaxa step records `mounted_data_checkpoints` for the serving roster.
+On resume the verifier replays these positions after the corresponding
+receipts and before accepting a later restart. A disk that was ahead of
+the last receipt must preserve that progress. A fresh sample may advance
+without changing the report. The final retirement check also has to reach
+the saved positions. An older checkpoint without the mounted positions
+cannot resume this mode.
 See the [rolling restart procedure](s3-storage.md) for pre-stop checks.
 
 For an installed snapshot (`QWG2`), the collector records the package’s

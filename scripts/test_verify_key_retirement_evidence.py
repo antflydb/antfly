@@ -12016,7 +12016,7 @@ def test_retirement_across_mounted_handoff(
             cursors[voter] = root / "quepaxa-applied.v1"
         # Only the first three voters are serving before the joint handoff.
         for voter in ("1", "2", "3"):
-            cursors[voter].write_bytes(bytes.fromhex(_checkpoint(74)))
+            cursors[voter].write_bytes(bytes.fromhex(_checkpoint(40)))
     # An older frozen table image remains on the same disk after WAL rotation.
     frozen = (
         tmp_path
@@ -12108,7 +12108,7 @@ def test_retirement_across_mounted_handoff(
         for invalid in (
             _checkpoint(32),
             _checkpoint(33, prefix=b"x"),
-            _checkpoint(74, prefix=b"x"),
+            _checkpoint(40, prefix=b"x"),
         ):
             peer_cursor.write_bytes(bytes.fromhex(invalid))
             assert "voter_recovery" in blocked()
@@ -12176,6 +12176,32 @@ def test_retirement_across_mounted_handoff(
         member.write_bytes(original)
     files.check("cluster-1", pin["order"], index)
     options["resume_from"] = checkpoint
+    if backend == "quepaxa":
+        mounted = initial["clusters"]["cluster-1"]["mounted_data_checkpoints"]
+        assert mounted == {v: {"17": _checkpoint(40)} for v in ("1", "2", "3")}
+        # Both cuts are above the audited WAL floor. Neither may displace the
+        # stronger observation the operator saved with the prior decision.
+        for bad in (_checkpoint(39), _checkpoint(40, prefix=b"x")):
+            peer_cursor.write_bytes(bytes.fromhex(bad))
+            assert "voter_recovery" in blocked()
+        peer_cursor.write_bytes(bytes.fromhex(_checkpoint(41)))
+        checkpoint = tmp_path / "progress-advanced.json"
+        advanced = reconcile(**options, checkpoint_out=checkpoint)
+        assert advanced["clusters"]["cluster-1"]["mounted_data_checkpoints"]["2"][
+            "17"
+        ] == _checkpoint(41)
+        options["resume_from"] = checkpoint
+        # A subsequent receipt cannot report a lower pre-stop cursor even
+        # when the disk has caught up by the time the verifier runs.
+        before = voters[0]["restart"]["data_checkpoints"]["before"]["2"]
+        document["voters"] = voters[:1]
+        original_before = before["17"]
+        before["17"] = _checkpoint(40)
+        for v in ("1", "2", "3"):
+            cursors[v].write_bytes(bytes.fromhex(_checkpoint(44)))
+        assert "voter_recovery" in blocked()
+        before["17"] = original_before
+        document["voters"] = []
     # Each boundary must be published before the following voter goes offline.
     for count, voter in enumerate(voters, 1):
         if "transition" in voter["restart"]:
@@ -12188,7 +12214,7 @@ def test_retirement_across_mounted_handoff(
                 assert "voter_recovery" in blocked()
                 cursors["4"].write_bytes(bytes.fromhex(_checkpoint(34)))
                 assert "voter_recovery" in blocked()
-                cursors["4"].write_bytes(bytes.fromhex(_checkpoint(74)))
+                cursors["4"].write_bytes(bytes.fromhex(_checkpoint(44)))
             if backend == "quepaxa" and count == 3:
                 # The departing voter's envelope stays pinned, but the old
                 # replica no longer needs to advance its application cursor.
@@ -12198,6 +12224,12 @@ def test_retirement_across_mounted_handoff(
             assert step["clusters"]["cluster-1"]["voter"] == voter["voter"]
             options["resume_from"] = approved
             del document["pending_transitions"]
+        if backend == "quepaxa":
+            for v, cuts in voter["restart"]["data_checkpoints"]["after"].items():
+                cursors[v].write_bytes(bytes.fromhex(cuts["17"]))
+            if count == len(voters):
+                # A final observation can be newer than the operator report.
+                cursors["4"].write_bytes(bytes.fromhex(_checkpoint(75)))
         document["voters"] = voters[:count]
         if count == len(voters):
             document["final"] = final
@@ -12237,10 +12269,10 @@ def test_retirement_across_mounted_handoff(
     if backend == "quepaxa":
         # A cursor below the final reported cut blocks retirement even
         # when its selector, package and envelope are still byte-identical.
-        for bad in (_checkpoint(73), _checkpoint(74, prefix=b"x")):
+        for bad in (_checkpoint(73), _checkpoint(74), _checkpoint(75, prefix=b"x")):
             cursors["4"].write_bytes(bytes.fromhex(bad))
             assert "voter_recovery" in blocked()
-        cursors["4"].write_bytes(bytes.fromhex(_checkpoint(75)))
+        cursors["4"].write_bytes(bytes.fromhex(_checkpoint(76)))
     result = reconcile(**options)
     assert result["status"] == evidence.CLEAR, result
     manifest = result["dependency_manifest"]
@@ -16214,6 +16246,11 @@ def test_rolling_gate_replays_approved_placement_floor(
         assert check(prior)["data_checkpoints"] == mounted
         supplied = live.pop("data_checkpoints")
         assert check(prior)["data_checkpoints"] == mounted
+        step["mounted_data_checkpoints"] = deepcopy(mounted)
+        mounted["2"]["17"] = original
+        with pytest.raises(ValueError, match="progress"):
+            check(prior)
+        del step["mounted_data_checkpoints"]
         live["data_checkpoints"] = supplied
         mounted["2"]["17"] = original
         if not after_handoff:
