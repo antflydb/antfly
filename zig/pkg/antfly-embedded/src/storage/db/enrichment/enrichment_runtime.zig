@@ -4661,7 +4661,7 @@ fn workerLoopRetryScopeIfAllowed(runtime: *EnrichmentRuntime, err: anyerror) ?Wo
     // bad source can stop every sibling index before the next pass parks that
     // source in the repair ledger. Errors without that one-shot authorization
     // are pipeline failures and retain the generation-wide no-progress cap.
-    const request_owned = err != error.ArtifactCatalogDrift and runtime.retry_error_has_request_identity and
+    const request_owned = !requiresPipelineRetry(err) and runtime.retry_error_has_request_identity and
         runtime.active_failure_fingerprint != 0;
     runtime.retry_error_has_request_identity = false;
     if (request_owned) {
@@ -4787,14 +4787,54 @@ fn isEnrichmentProgressPending(err: anyerror) bool {
     return err == error.EnrichmentSourceChanged or err == error.IntentConflict or err == error.ArtifactPublicationPending or isGraphRecoveryPending(err);
 }
 
+// A voter can lose its work lease between dependency registration and
+// publication. Keep the replay cursor pinned and apply the bounded pipeline
+// budget even if an earlier request left a retry authorization behind.
+fn requiresPipelineRetry(err: anyerror) bool {
+    return err == error.ArtifactCatalogDrift or err == error.ContextDependencyNotOwner or err == error.NotLeader;
+}
+
 fn isEnrichmentControlError(err: anyerror) bool {
     // A producer can observe the new local plan before its ordered catalog
     // activates. Let handleWorkerLoopError verify that transition. Parking
     // drift as a document failure would poison every downstream producer.
-    if (err == error.ArtifactCatalogDrift) return true;
+    if (requiresPipelineRetry(err)) return true;
     return err == error.EnrichmentRetryAborted or err == error.Cancelled or err == error.Canceled or
         err == error.EnrichmentWaitCanceled or err == error.EnrichmentWaitTimeout or
         err == error.EnrichmentRetryInProgress or err == error.UncancellableInferenceProvider or isEnrichmentProgressPending(err);
+}
+
+test "enrichment voter handoff cannot park a document or bypass the pipeline retry cap" {
+    for ([_]anyerror{ error.ContextDependencyNotOwner, error.NotLeader }) |err| {
+        var runtime = EnrichmentRuntime{
+            .alloc = std.testing.allocator,
+            .io_impl = null,
+            .store = undefined,
+            .owns_store = false,
+            .change_journal = undefined,
+            .replay_source = undefined,
+            .index_manager = undefined,
+            .write_ctx = undefined,
+            .write_fn = undefined,
+            .notify_ctx = undefined,
+            .notify_fn = undefined,
+            .config = .{ .worker_retry_max_attempts = 2 },
+            .ownership = undefined,
+        };
+        var scope = FailureScope{};
+        scope.enter(101);
+        runtime.active_failure_fingerprint = 101;
+        runtime.retry_error_has_request_identity = true;
+        try std.testing.expectEqual(EnrichmentErrorDisposition.retryable_request, enrichmentErrorDisposition(err));
+        try std.testing.expectEqual(err, FailureScope.assetPublicationFailure(&scope, err));
+        try std.testing.expect(!scope.publication_failed);
+        try std.testing.expect(try scope.shouldYield(&runtime, err));
+        try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, err).?);
+        try std.testing.expect(!runtime.retry_error_has_request_identity);
+        runtime.consecutive_retry_count = 1;
+        try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, err));
+    }
+    try std.testing.expect(!isEnrichmentControlError(error.StoredDestinationAuthorizationRevoked));
 }
 
 test "enrichment catalog drift never spends a document retry or parks its consumers" {
