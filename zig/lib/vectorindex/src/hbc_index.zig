@@ -8878,6 +8878,7 @@ fn insertWithMetadataTxnOptionsRouted(
         .centroid_only_routing = centroid_only_routing,
         .allow_quantized_routing = allow_quantized_routing,
         .assume_absent_ids = assume_absent_ids,
+        .exact_split_routing = if (@hasField(Options, "exact_split_routing")) options.exact_split_routing else false,
         .recompute_coalesced_centroids = if (@hasField(Options, "recompute_coalesced_centroids")) options.recompute_coalesced_centroids else false,
         .coalesce_leaf_writes = coalesce_leaf_writes,
         .skip_vector_store = skip_vector_store,
@@ -9744,7 +9745,7 @@ fn splitReuseEligible(self: anytype, leaf: *const types.Node, options: hbc_runti
     // A delete/reinsert transaction can promote assume_absent_ids after
     // applying deletes. It is never an append-only source batch.
     return leaf.is_leaf and leaf.parent != 0 and self.config.dims >= 2 and
-        options.assume_absent_ids and !options.recompute_coalesced_centroids and
+        options.assume_absent_ids and !options.recompute_coalesced_centroids and !options.exact_split_routing and
         options.skip_vector_store and !options.suppress_quantized_payload_persist and
         self.config.use_quantization and self.config.quantization_bits == 4 and
         self.config.metric == .cosine and self.config.split_algo == .kmeans and
@@ -15226,6 +15227,10 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
     try std.testing.expectEqualDeep(exact, reused.rabit);
     try std.testing.expectEqualSlices(f32, data[8..], matrix[8..]);
     try vec.validateUnitVectorSet(&.{ .dims = 4, .count = 3, .data = &matrix });
+    // A valid reusable prefix must not influence stable replay placement.
+    opts.exact_split_routing = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.exact_split_routing = false;
     opts.assume_absent_ids = false;
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     opts.assume_absent_ids = true;
