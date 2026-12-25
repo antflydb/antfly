@@ -3293,6 +3293,8 @@ pub const DocumentExtractionOcrConfig = struct {
     content_aware: ?bool = null,
     /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
     preserve_from: ?[]const u8 = null,
+    /// Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+    compare_with: ?[]const []const u8 = null,
     recovery_render: ?DocumentExtractionRenderConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -3309,6 +3311,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
         .{ "preserve_from", "preserve_from", true },
+        .{ "compare_with", "compare_with", true },
         .{ "recovery_render", "recovery_render", true },
     };
 
@@ -3371,6 +3374,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.preserve_from) |value| {
             try jw.objectField("preserve_from");
+            try jw.write(value);
+        }
+        if (self.compare_with) |value| {
+            try jw.objectField("compare_with");
             try jw.write(value);
         }
         if (self.recovery_render) |value| {

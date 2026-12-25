@@ -60,6 +60,36 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	if full.reviewCandidates() == nil {
 		t.Fatal("missing valid full-page review")
 	}
+	for _, box := range []string{"[null,0,500,900]", "[0,0,500]", "[0,0,500,900,null]", "[0,0,500,900,1]"} {
+		invalid := full
+		invalid.Grounding = strings.Replace(full.Grounding, "[0,0,500,900]", box, 1)
+		if invalid.reviewCandidates() != nil || !invalid.alternateDisagrees("OPEN") {
+			t.Errorf("accepted malformed box %s as a whole page", box)
+		}
+	}
+	fractional := g
+	fractional.Grounding = strings.Replace(g.Grounding, "[1,2,30,50]", "[1.25,2,30,50]", 1)
+	if got := fractional.reviewCandidates(); got == nil || got.Items[0].Box[0] != 1.25 {
+		t.Error("lost fractional pixel geometry")
+	}
+	// A barcode must be a whole identifier, even for older receipts.
+	// Preserve unconfirmed evidence for review without accepting it.
+	for _, tc := range []struct {
+		text, code                   string
+		confirmed, visible, disputed bool
+	}{
+		{"OPEN", "OPEN", true, true, false},
+		{"SN1234", "SN123", true, false, true},
+		{"ASN123", "SN123", true, false, true},
+		{"SN1234 SN123.", "SN123", true, true, false},
+		{"SN1234", "SN123", false, true, true},
+	} {
+		v := full
+		v.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q,"detail":{"width":500,"height":900,"dpi":240,"rotation_ccw":0,"code128":%q,"corroborated":%t}`, tc.text, tc.code, tc.confirmed), 1)
+		if (v.reviewCandidates() != nil) != tc.visible || v.alternateDisagrees(tc.text) != tc.disputed {
+			t.Errorf("barcode receipt: %+v", tc)
+		}
+	}
 	full.Recovery.Calls = 2
 	crop.Recovery.Calls = 2
 	if full.reviewCandidates() == nil || crop.reviewCandidates() != nil {
@@ -424,6 +454,49 @@ func TestExplorerCollectionIndexIsolation(t *testing.T) {
 		if _, err := parseExplorerCollections(upstream.URL, "ignored", strings.Replace(raw, "document_search", bad, 1)); err == nil {
 			t.Error("accepted", bad)
 		}
+	}
+}
+
+func TestPageRegionsRequiresConsistentTraversal(t *testing.T) {
+	version := strings.Repeat("a", 64) + ":1"
+	for _, tc := range []struct {
+		name, index, first, second, cursor string
+		want                               int
+	}{
+		{"alias revision cursor", "document_search", "", "", `["pos","key"]`, 200},
+		{"live first page", "document_search", `"live_read":true,`, "", `["pos","key"]`, 409},
+		{"live despite pin", "", `"remote_snapshot":"p",`, `"remote_snapshot":"p","live_read":true,`, `["pos","key"]`, 409},
+		{"producer lacks pin", "", "", "", `["pos","key"]`, 409},
+		{"empty position", "document_search", "", "", `["","key"]`, 409},
+		{"late snapshot", "document_search", "", `"remote_snapshot":"p",`, `["pos","key"]`, 409},
+		{"partial response", "document_search", "", `"errors":["failed shard"],`, `["pos","key"]`, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("X-Antfly-Version", "1")
+					fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":1,"page_end":2,"original_pages":2},"mime_type":"application/pdf"}`, version)
+					return
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				if body["search_after"] == nil {
+					fmt.Fprintf(w, `{"responses":[{"status":200,%s"hits":{"hits":[{"_sort":%s}]}}]}`, tc.first, tc.cursor)
+					return
+				}
+				fmt.Fprintf(w, `{"responses":[{"status":200,%s"hits":{"hits":[{"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5]}}}]}}]}`, tc.second)
+			}))
+			defer srv.Close()
+			c := explorerCollection{Profile: "pdf", tableURL: srv.URL, TextIndex: tc.index}
+			w := httptest.NewRecorder()
+			c.pageRegions(srv.Client())(w, httptest.NewRequest("GET", "/?id=x&page=2&version="+version, nil))
+			if w.Code != tc.want || tc.want != 200 && strings.Contains(w.Body.String(), "box") {
+				t.Fatalf("got %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }
 

@@ -30,6 +30,38 @@ import (
 	"unicode/utf8"
 )
 
+type recoveryReceipt struct {
+	Calls     int
+	Route     string
+	Outcome   string
+	ModelHash string `json:"configured_model_sha256"`
+}
+
+// Report a known interruption only from the final machine-written suffix.
+// This hint cannot authorize a retry. Antfly checks the current selection,
+// model pin, page binding and cursor before making another call.
+var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=([0-8])$`)
+
+func recoveryInterruption(warning string, receipt recoveryReceipt) string {
+	if warning == "" {
+		return ""
+	}
+	m := interruptedRecovery.FindStringSubmatch(warning)
+	if m == nil {
+		return ""
+	}
+	calls := int(m[2][0] - '0')
+	if calls == 0 {
+		if receipt != (recoveryReceipt{}) {
+			return ""
+		}
+	} else if calls != receipt.Calls || receipt.Outcome != "failed" ||
+		(receipt.Route != "detected" && receipt.Route != "quality_retry") || !reviewDigest.MatchString(receipt.ModelHash) {
+		return ""
+	}
+	return m[1]
+}
+
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
 
 // Standalone returns a coded conflict. Hosted deployments may wrap it in
@@ -72,6 +104,15 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, failedPages, nil, nil, nil)
 }
 
+// One short response can stand alone. After requesting a retained
+// snapshot, reject live results even if they echo the requested token.
+func unitSnapshotChanged(pinned, returned string, live, continuing bool) bool {
+	if pinned != "" {
+		return live || returned != pinned
+	}
+	return continuing && (live || returned == "")
+}
+
 func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error, comparisons ...comparisonSet) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
@@ -94,7 +135,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
+	// A publication probe checks traversal and readability. Only candidate
+	// qualification needs private evidence to attest to a retained reading.
+	checkAlternate := expectedPDF != "" && unitsArtifact == correctedUnits && baseline == nil
+	fetchAlternate := false
 	for {
+		withGrounding := fetchAlternate
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
 		if profile.Evidence == pdfPageEvidence && unitsArtifact == corpusUnits && visit == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
@@ -103,12 +149,14 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
+			if review != nil || checkAlternate {
+				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
+			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics")
-				// Only the authenticated preview needs raw evidence. Restrict
-				// the projection to the batch containing the requested page.
-				if len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize {
-					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json", "provenance.ocr_recovery")
+				withGrounding = withGrounding || len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize
+				if withGrounding {
+					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
 				}
 			}
 		}
@@ -146,7 +194,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
-								reviewGeometry
+								alternateEvidence
 								Native  *nativeLayer `json:"native_text_diagnostics"`
 								Receipt string       `json:"ocr_output_quality"`
 								Digest  string       `json:"source_sha256"`
@@ -196,11 +244,33 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || cursor != nil && page.Snapshot != snapshot {
+		// v0.3.x also supports position-only seeks for unpinned publication probes.
+		continuing := cursor != nil || len(page.Hits.Hits) == pageSize
+		if headers == nil && snapshot == "" {
+			if continuing && page.Live || cursor != nil && page.Snapshot != "" {
+				return 0, fmt.Errorf("%s: native unit snapshot changed", id)
+			}
+		} else if unitSnapshotChanged(snapshot, page.Snapshot, page.Live, continuing) {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot
 		hits := page.Hits.Hits
+		// Most units need no private grounding. If an older acceptance
+		// depends on a suggestion, reread just this batch under the same
+		// snapshot, before visiting any rows or advancing the cursor.
+		if checkAlternate && !withGrounding {
+			for _, hit := range hits {
+				p := hit.Source.Provenance
+				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) {
+					fetchAlternate = true
+					break
+				}
+			}
+			if fetchAlternate {
+				continue
+			}
+		}
+		fetchAlternate = false
 		for _, hit := range hits {
 			unit := hit.Source
 			if name := hit.Hierarchy.Artifact.Name; name != "" && name != unitsArtifact {
@@ -291,12 +361,17 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					native := p.Attempted != nil && !*p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
 						p.Tasks.OCR == "not_applicable" && p.Tasks.Native == "completed" &&
 						strings.TrimSpace(text) != ""
-					if native && p.Method == "pdf_text" && p.Status == "" &&
+					// A covered route finished native extraction without invoking
+					// the reader. Its literal may still conflict with a frozen page.
+					if native && p.Method == "pdf_text" && (p.Status == "" || p.Status == "skipped_covered") &&
 						(p.Quality.Status == "needs_review" || p.Quality.Status == "accepted") {
 						nativeReview = true
 						if reason == "" && expectedPDF != "" && p.Native.unverified() {
 							reason = "unverified_text_layer"
 						}
+					}
+					if checkAlternate && reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
+						reason = "literal_disagreement"
 					}
 					if p.Method == "reviewed_transcript" {
 						var receipt struct {
@@ -315,9 +390,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
 						if comparisons[0].previewPage == units+1 {
-							geometry := p.reviewGeometry
-							geometry.Method, geometry.Quality = p.Method, p.Receipt
+							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
 							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
+							if proof.Retained != nil && geometry.alternateDisagrees(text) {
+								proof.Retained.Disputed = true
+							}
 						}
 						change, binding, err := comparisons[0].assess(units+1, text)
 						if err != nil {
@@ -339,6 +416,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					attemptedReview := p.Attempted != nil && canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text)
 					if review == nil || (!nativeReview && !attemptedReview) {
 						return 0, blocked
+					}
+					if attemptedReview && p.Quality.Status == "needs_review" && p.Method != "ocr_retained" {
+						proof.Interruption = recoveryInterruption(p.Warning, p.Recovery)
 					}
 					if err := review(units+1, text, reason, proof); err != nil {
 						return 0, fmt.Errorf("%w: %w", blocked, err)
@@ -383,7 +463,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if (headers != nil && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if len(next) != 2 || next[0] == "" || next[1] == "" || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next

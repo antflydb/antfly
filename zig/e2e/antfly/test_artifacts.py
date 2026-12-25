@@ -786,6 +786,185 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
+@pytest.mark.parametrize(
+    "alternate_result", ["matching", "stamp", "transcript", "compare"]
+)
+def test_pdf_grounded_review_resumes_with_frozen_literal(
+    stateful_api, pdf_ocr_e2e_server, alternate_result
+):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_preserve_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    candidate = "units_grounded"
+    primary = "antflydb/Florence-2-base@" + "a" * 40
+    alternate = "antflydb/Florence-2-large@" + "b" * 40
+
+    def install(name, **options):
+        artifact = _document_units_asset_enrichment()
+        artifact["producer_json"]["config"]["ocr"] = {
+            "mode": "auto",
+            "render": {"dpi": 72},
+            "reader": {
+                "provider": "antfly",
+                "model": primary,
+                "api_url": server.reader_api_url,
+            },
+            **options,
+        }
+        artifact["producer_json"] = json.dumps(artifact["producer_json"])
+        if options:
+            artifact["execution"] = {"max_ocr_recovery_regions": 2}
+        api.put(f"{_table_artifact_path(table, name)}/enrichment", artifact)
+
+    stamp = "AB12345678"
+    original = "Open weekdays from nine until five\n" + stamp
+    server.whole_page_text = original
+    install(DOCUMENT_UNITS_ARTIFACT)
+    data = base64.b64encode(_region_window_pdf(1, footer=stamp)).decode()
+    api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "page.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    before = wait_until(lambda: _manifest_ready(api, table, "pdf"), timeout_s=60)
+    assert before
+    initial_calls = server.stats()["png_requests"]
+    assert initial_calls == 1
+    if alternate_result == "compare":
+        # A plausible but incorrect superset must never supply candidate text.
+        extra = "units_unqualified"
+        server.whole_page_text = original + " SN9999"
+        install(extra)
+        result = api.post(
+            _table_artifact_path(table, extra) + "/reprocess",
+            {"selection": "incomplete", "exact_key": "pdf", "limit": 1},
+        )
+        assert result["reprocessed"] == 1
+
+        def frozen_ready():
+            try:
+                record = api.get(
+                    _document_artifact_path(table, "pdf", extra) + "?detail=raw"
+                )
+            except requests.HTTPError:
+                return False
+            return record.get("merge_status") == "converged"
+
+        assert wait_until(frozen_ready, timeout_s=60)
+        assert server.stats()["png_requests"] == 2
+        initial_calls += 1
+    server.whole_page_text = f"![text](10,10,990,990) {stamp}"
+    server.recovery_model = alternate
+    # One successful primary, then two interrupted attempts at the same slot.
+    server.read_failures = [None] + [
+        (503, {"error": "INFERENCE_STARTING", "retryable": True})
+    ] * 2
+    install(
+        candidate,
+        content_aware=True,
+        prompt="grounding",
+        **(
+            {"compare_with": [extra, DOCUMENT_UNITS_ARTIFACT]}
+            if alternate_result == "compare"
+            else {"preserve_from": DOCUMENT_UNITS_ARTIFACT}
+        ),
+        recovery_model=alternate,
+    )
+    endpoint = _table_artifact_path(table, candidate) + "/reprocess"
+    selection = {"selection": "incomplete", "exact_key": "pdf", "limit": 1}
+    path = _document_artifact_path(table, "pdf", candidate)
+
+    def published():
+        try:
+            record = api.get(path + "?detail=raw")
+        except requests.HTTPError:
+            return None
+        if (
+            record.get("merge_status") == "converged"
+            and record["generation"] > previous
+        ):
+            return record
+        return None
+
+    previous = 0
+    for attempt in range(3):
+        if attempt == 2:
+            # The primary and frozen transcript agree on the stamp in every
+            # case. The alternate may contradict only the body of the page.
+            server.whole_page_text = {
+                "compare": "Office schedule AB12345679",
+                "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
+                "stamp": "Office schedule AB12345679",
+                "transcript": "Open weekends from noon until six\n" + stamp,
+            }[alternate_result]
+        result = api.post(endpoint, selection)
+        assert result["reprocessed"] == 1, result
+        current = wait_until(published, timeout_s=60)
+        assert current, api.debug_logs()[-2000:]
+        previous = current["generation"]
+        quality = json.loads(current["manifest_json"])["quality_counts"]
+        assert quality["retryable_pages"] == int(attempt < 2)
+        selection.update(selection="needs_review", reasons=["footer_only"])
+    response = api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position", "desc": False}],
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                    "artifact": candidate,
+                }
+            },
+            "limit": 1,
+        },
+    )
+    page = response["responses"][0]["hits"]["hits"][0]["_source"]
+    if alternate_result == "compare":
+        assert page["text"].strip() == stamp
+        proof = page["provenance"]
+        assert proof["method"] != "ocr_retained"
+        assert proof["quality"]["status"] == "needs_review"
+        detail = json.loads(proof["ocr_output_quality"])
+        assert detail["comparison_disagreement"]
+        checks = detail["literal_comparisons"]
+        assert [r["artifact"] for r in checks] == [extra, DOCUMENT_UNITS_ARTIFACT]
+        assert all(r["result"] == "differs" and r["unit_fingerprint"] for r in checks)
+        assert "SN9999" not in json.dumps(page)
+        assert server.stats()["png_requests"] == initial_calls + 4
+        return
+    assert page["text"] == original
+    provenance = page["provenance"]
+    assert provenance["method"] == "ocr_retained"
+    if alternate_result == "stamp":
+        assert provenance["ocr_recovery"]["outcome"] == "rejected"
+        assert "reference_mismatch" in provenance["extraction_warning"]
+    else:
+        assert provenance["ocr_recovery"]["outcome"] == "review"
+        suggestions = json.loads(provenance["grounded_page_json"])["candidates"]
+        assert [item["text"] for item in suggestions] == [server.whole_page_text]
+    if alternate_result != "matching":
+        assert provenance["quality"]["status"] == "needs_review"
+        assert provenance["quality"]["reasons"] == ["literal_disagreement"]
+        assert provenance["tasks"]["ocr"] == "partial"
+    else:
+        assert provenance["quality"]["status"] == "accepted"
+    assert not provenance["quality"]["human_verified"]
+    assert provenance["ocr_recovery"]["calls"] == 1
+    assert api.post(endpoint, selection)["skipped"] == 1
+    assert _manifest_ready(api, table, "pdf")["generation"] == before["generation"]
+    calls = server.stats()["requests"][initial_calls:]
+    assert [call["model"] for call in calls] == [primary] + [alternate] * 3
+
+
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     server = pdf_ocr_e2e_server
     server.whole_page_text = "AB12345678"

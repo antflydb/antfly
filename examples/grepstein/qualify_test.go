@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -218,7 +219,7 @@ func TestPublicationConflict(t *testing.T) {
 }
 
 func TestPDFUnitContinuation(t *testing.T) {
-	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial"} {
+	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "position only"} {
 		t.Run(tc, func(t *testing.T) {
 			expected := 100
 			if tc == "extra" {
@@ -232,10 +233,14 @@ func TestPDFUnitContinuation(t *testing.T) {
 				}
 				hits := []any{}
 				snapshot := "a"
+				var pinned any = "a"
+				if tc == "position only" {
+					snapshot, pinned = "", nil
+				}
 				group := map[string]any{"status": 200}
 				first, last := 1, 100
 				if body["search_after"] != nil {
-					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != "a" {
+					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != pinned {
 						t.Error("lost continuation")
 					}
 					first, last = 101, expected
@@ -257,7 +262,7 @@ func TestPDFUnitContinuation(t *testing.T) {
 			}))
 			defer server.Close()
 			_, err := qualifyMediaUnits(context.Background(), server.Client(), server.URL, "doc", "source", expected, corpusProfile{Evidence: pdfPageEvidence})
-			if (err == nil) != (tc == "exact" || tc == "extra") {
+			if (err == nil) != (tc == "exact" || tc == "extra" || tc == "position only") {
 				t.Fatalf("unexpected continuation result %v", err)
 			}
 		})
@@ -369,6 +374,31 @@ func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
 	}
 }
 
+func TestInterruptedRecoveryRequiresConsistentEvidence(t *testing.T) {
+	failed := recoveryReceipt{Calls: 2, Outcome: "failed", Route: "detected", ModelHash: strings.Repeat("a", 64)}
+	terminal := failed
+	terminal.Outcome = "rejected"
+	for _, tc := range []struct {
+		warning string
+		receipt recoveryReceipt
+		want    string
+	}{
+		{"evidence; region_recovery=Timeout; region_calls=2", failed, "Timeout"},
+		{"; region_recovery=ReadModelLoadTimeout; region_preflight=true; region_calls=2", failed, "ReadModelLoadTimeout"},
+		{"; region_recovery=InferenceCapacityUnavailable; region_calls=0", recoveryReceipt{}, "InferenceCapacityUnavailable"},
+		{"; region_recovery=Timeout; region_calls=0", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", recoveryReceipt{}, ""},
+		{"; region_recovery=Timeout; region_calls=1", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", terminal, ""},
+		{"; region_recovery=Timeout; region_calls=2; region_recovery=output_limit; region_calls=2", failed, ""},
+		{"; region_recovery=arbitrary; region_calls=2", failed, ""},
+	} {
+		if got := recoveryInterruption(tc.warning, tc.receipt); got != tc.want {
+			t.Errorf("%q got %q, want %q", tc.warning, got, tc.want)
+		}
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
 	state := t.TempDir()
@@ -432,5 +462,23 @@ func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
 		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
 			t.Fatal("ambiguous image markup", s)
 		}
+	}
+}
+
+func TestPublicationReadabilityDoesNotAttestToAlternate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "grounded_page_json") {
+			t.Error("readability probe fetched private evidence")
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{
+			"text":"Open weekdays AB12345678","provenance":{"source_url":"source","page_number":1,
+			"method":"ocr_retained","ocr_attempted":true,"ocr_used":true,"extraction_status":"completed",
+			"tasks":{"ocr":"partial"},"quality":{"version":1,"status":"needs_review","reasons":["literal_disagreement"]},
+			"ocr_recovery":{"route":"quality_retry","calls":1,"outcome":"review"}}}}]}}]}`)
+	}))
+	defer srv.Close()
+	if _, err := qualifyProducerUnits(t.Context(), srv.Client(), srv.URL, "pdf", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1807,7 +1807,7 @@ class PdfOcrE2EServer:
         self._png_hashes: set[str] = set()
         self.recovery_model: str | None = None
         self.truncate_reads = False
-        self.read_failures: list[tuple[int, dict]] = []
+        self.read_failures: list[tuple[int, dict] | None] = []
         self.generator_model: str | None = None
         self.generator_calls = []
         self.generator_text = "FOOTER"

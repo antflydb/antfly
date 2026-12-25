@@ -63,7 +63,8 @@ pub const visual_description_protocol: u16 = 24;
 pub const caption_selection_protocol: u16 = 25;
 pub const content_aware_ocr_protocol: u16 = 26;
 pub const retained_literal_protocol: u16 = 27;
-pub const max_effect_protocol: u16 = retained_literal_protocol;
+pub const multi_literal_protocol: u16 = 28;
+pub const max_effect_protocol: u16 = multi_literal_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -94,8 +95,8 @@ pub const Catalogs = struct {
     // Inspect the decoded mode, including escaped JSON. Only catalog changes
     // need discovery. SemanticDigestCache retains the result for readiness.
     pub fn requiresRetainedReplay(a: std.mem.Allocator, raw: []const u8) !bool {
-        if (std.mem.indexOf(u8, raw, "preserve_from") == null and std.mem.indexOf(u8, raw, "recovery_render") == null and std.mem.indexOfScalar(u8, raw, '\\') == null) return false;
-        return (try visualProtocol(a, raw)) == retained_literal_protocol;
+        if (std.mem.indexOf(u8, raw, "preserve_from") == null and std.mem.indexOf(u8, raw, "compare_with") == null and std.mem.indexOf(u8, raw, "recovery_render") == null and std.mem.indexOfScalar(u8, raw, '\\') == null) return false;
+        return (try visualProtocol(a, raw)) >= retained_literal_protocol;
     }
 
     fn visualProtocol(alloc: std.mem.Allocator, raw: []const u8) !u16 {
@@ -113,6 +114,7 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
+        if (ocr.object.contains("compare_with")) return multi_literal_protocol;
         if (ocr.object.contains("preserve_from") or ocr.object.contains("recovery_render")) return retained_literal_protocol;
         if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;

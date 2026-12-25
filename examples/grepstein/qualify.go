@@ -158,10 +158,11 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
-	ID         string `json:"id"`
-	Page       int    `json:"original_page,omitempty"`
-	Generation uint64 `json:"generation,omitempty"`
-	Reason     string `json:"reason"`
+	Interruption string `json:"recovery_interruption,omitempty"`
+	ID           string `json:"id"`
+	Page         int    `json:"original_page,omitempty"`
+	Generation   uint64 `json:"generation,omitempty"`
+	Reason       string `json:"reason"`
 }
 
 type extractionQualification struct {
@@ -626,7 +627,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 			if issues != nil {
 				visit = func(n int, text string) error {
 					if err := reference.compare(n, text); err != nil {
-						*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, "literal_regression"})
+						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: "literal_regression"})
 					}
 					return nil
 				}
@@ -647,9 +648,9 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		review = func(n int, text, reason string, proof reviewProof) error {
 			if check == nil || check(n, text, reason, proof) != nil {
 				if proof.Change != "" && reason != proof.Change {
-					*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, proof.Change})
+					*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: proof.Change})
 				}
-				*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, reason})
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, Interruption: proof.Interruption})
 			}
 			return nil
 		}
