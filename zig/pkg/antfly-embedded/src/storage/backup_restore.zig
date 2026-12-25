@@ -1024,16 +1024,16 @@ test "native manifest copies invalidate only the projections with a bad artifact
         }
 
         if (location.* == .file) continue;
-        // A long error page is not evidence of a corrupt artifact.
+        // A failed request is not evidence of a corrupt artifact.
         var vtable = location.remote.client.vtable.*;
         vtable.get_object = struct {
             fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: object_storage.GetOptions) !object_storage.GetResult {
-                return error.ResponseTooLarge;
+                return error.RemoteUnavailable;
             }
         }.get;
         location.remote.client.vtable = &vtable;
         try copies.add(.{ .path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "good" });
-        try std.testing.expectError(error.ResponseTooLarge, copies.flush());
+        try std.testing.expectError(error.RemoteUnavailable, copies.flush());
         try std.testing.expect(!generation.projectionInvalid("good"));
     }
 }

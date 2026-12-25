@@ -1863,3 +1863,34 @@ test "azure client round-trips against env-configured account" {
     try client.deleteObject(bucket, large, .{});
     try std.testing.expectError(error.FileNotFound, client.getObject(bucket, key, .{}));
 }
+
+test "azure long error pages keep their status" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([4097]u8, @splat('e'));
+    for ([_]struct { u16, anyerror }{
+        .{ 403, error.AccessDenied },
+        .{ 404, error.FileNotFound },
+        .{ 503, error.RemoteUnavailable },
+        .{ 200, error.ResponseTooLarge },
+    }) |case| {
+        var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = "/bucket/small", .respond = .{ .status = case[0], .body = &page } }});
+        defer server.deinit();
+        const Task = struct {
+            fn serve(target: *httpx.testing_mod.TestServer) std.Io.Cancelable!void {
+                while (true) target.handleOne() catch return;
+            }
+        };
+        var serving = try io.concurrent(Task.serve, .{&server});
+        defer _ = serving.cancel(io) catch {};
+        var provider = try Client.init(alloc, .{
+            .account = try alloc.dupe(u8, "account"),
+            .endpoint = try alloc.dupe(u8, server.baseUrl()),
+            .io = io,
+        });
+        var client = provider.client();
+        defer client.deinit();
+        provider.owned_httpx.?.client.config.retry_policy.max_retries = 0;
+        try std.testing.expectError(case[1], client.getObject("bucket", "small", .{ .skip_metadata_probe = true, .max_response_bytes = 1 }));
+    }
+}

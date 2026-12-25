@@ -2149,7 +2149,8 @@ test "json api bounded HTTP reads preserve provider errors and success ceilings"
         .{ .status = 404, .bytes = 352, .expected = error.FileNotFound },
         .{ .status = 403, .bytes = 352, .expected = error.AccessDenied },
         .{ .status = 503, .bytes = 352, .expected = error.RemoteUnavailable },
-        .{ .status = 404, .bytes = 4097, .expected = error.ResponseTooLarge },
+        .{ .status = 404, .bytes = 4097, .expected = error.FileNotFound },
+        .{ .status = 503, .bytes = 4097, .expected = error.RemoteUnavailable },
         .{ .status = 200, .bytes = 2, .expected = error.ResponseTooLarge },
     }) |case| {
         const payload = @as([4097]u8, @splat('e'));

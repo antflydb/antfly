@@ -1348,10 +1348,10 @@ pub const Client = struct {
         checksum_headers.appendSliceAssumeCapacity(headers);
 
         var response = self.performWithResponseLimitAndCancellationAlloc(alloc, method, target, checksum_headers.items, null, null, max_response_size, cancellation) catch |err| switch (err) {
-            // httpx enforces the caller's body limit before returning the
-            // response status. A checksum-permission 403 can therefore look
-            // like an oversized response; retrying these safe reads without
-            // checksum mode preserves the original limit and disambiguates it.
+            // The owned transport keeps the status of a long error page, but an
+            // injected one may enforce the body limit first. Its checksum
+            // permission 403 then looks like an oversized response, so retry
+            // these safe reads without checksum mode.
             error.ResponseTooLarge => return try self.performWithResponseLimitAndCancellationAlloc(alloc, method, target, headers, null, null, max_response_size, cancellation),
             else => return err,
         };
@@ -3257,8 +3257,8 @@ test "s3 bounded reads retry when checksum permission errors exceed the response
             switch (self.calls) {
                 0 => {
                     try expectHeaderValue(headers, "x-amz-checksum-mode", "ENABLED");
-                    // This is what the real httpx transport returns when the
-                    // XML body of a checksum-mode 403 exceeds the read limit.
+                    // An injected transport can return this when the XML body
+                    // of a checksum-mode 403 exceeds the read limit.
                     return error.ResponseTooLarge;
                 },
                 1 => try expectNoHeader(headers, "x-amz-checksum-mode"),
@@ -3700,5 +3700,42 @@ test "s3 file upload sends parts in parallel and completes them in order" {
             position = std.mem.indexOfPos(u8, server.committed[0..server.committed_len], position, etag) orelse return error.PartsOutOfOrder;
         }
         try std.testing.expect(!server.aborted.load(.acquire));
+    }
+}
+
+test "s3 long error pages keep their status" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([4097]u8, @splat('e'));
+    for ([_]struct { u16, anyerror }{
+        .{ 403, error.AccessDenied },
+        .{ 404, error.FileNotFound },
+        .{ 503, error.UnexpectedHttpStatus },
+        .{ 200, error.ResponseTooLarge },
+    }) |case| {
+        var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = "/bucket/small", .respond = .{ .status = case[0], .body = &page } }});
+        defer server.deinit();
+        const Task = struct {
+            fn serve(target: *httpx.testing_mod.TestServer) std.Io.Cancelable!void {
+                while (true) target.handleOne() catch return;
+            }
+        };
+        var serving = try io.concurrent(Task.serve, .{&server});
+        defer _ = serving.cancel(io) catch {};
+        var provider = try Client.init(alloc, .{
+            .credentials = .{
+                .endpoint = try alloc.dupe(u8, server.baseUrl()["http://".len..]),
+                .use_ssl = false,
+                .access_key_id = try alloc.dupe(u8, "access"),
+                .secret_access_key = try alloc.dupe(u8, "secret"),
+                .region = try alloc.dupe(u8, "us-east-1"),
+            },
+            .addressing_style = .path,
+            .io = io,
+        });
+        var client = provider.client();
+        defer client.deinit();
+        provider.owned_httpx.?.client.config.retry_policy.max_retries = 0;
+        try std.testing.expectError(case[1], client.getObject("bucket", "small", .{ .skip_metadata_probe = true, .max_response_bytes = 1 }));
     }
 }

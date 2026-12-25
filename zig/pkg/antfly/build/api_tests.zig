@@ -807,6 +807,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "stale cluster backup attempt preserves aggregate referenced artifacts",
             "stale committed marker retires while the authoritative head is unchanged",
             "staged restore range reads classify missing and changed repository artifacts",
+            "backup reads keep the status of a long provider error page",
             "filesystem backup listing is bounded and cursor stable",
             "legacy cluster restore pins child manifests under an unchanged aggregate",
             "native backup directory copy preserves nested files",

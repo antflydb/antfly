@@ -1732,6 +1732,38 @@ test "external lake global frontier unversioned S3-compatible GC uses names thro
     try std.testing.expectEqual(@as(usize, 1), state.deletes);
 }
 
+test "external lake execution long provider error pages are not corrupt artifacts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const httpx = @import("httpx");
+    const checksum = try sha256StringWithCancellationAlloc(a, "payload", .none);
+    defer a.free(checksum);
+    const id = try makeArtifactIdAlloc(a, checksum);
+    defer a.free(id);
+    const key = try keyForArtifactIdAlloc(a, "", id);
+    defer a.free(key);
+    const encoded = try httpx.uri.encode(a, key);
+    defer a.free(encoded);
+    const path = try std.fmt.allocPrint(a, "/storage/v1/b/bucket/o/{s}", .{encoded});
+    defer a.free(path);
+    const page = @as([8192]u8, @splat('e'));
+    var server = try httpx.testing_mod.TestServer.start(a, io, &.{.{ .path = path, .respond = .{ .status = 503, .body = &page } }});
+    defer server.deinit();
+    var serving = try io.concurrent(httpx.testing_mod.TestServer.handleOne, .{&server});
+    defer _ = serving.cancel(io) catch {};
+    var json = try objectstore.Gcs.JsonApiClient.init(a, .{
+        .endpoint = try std.fmt.allocPrint(a, "{s}/storage/v1", .{server.baseUrl()}),
+        .upload_endpoint = try std.fmt.allocPrint(a, "{s}/upload/storage/v1", .{server.baseUrl()}),
+        .io = io,
+        .http_client_config = .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 } },
+    });
+    var client = json.client();
+    defer client.deinit();
+    var backend = try ObjectStore.initWithClientOptions(a, client, "bucket", "", .{ .skip_bucket_probe = true });
+    defer backend.deinit();
+    try std.testing.expectError(error.RemoteUnavailable, backend.getBoundedAllocWithCancellation(a, id, 7, .none));
+}
+
 test "external lake execution GCS ambiguous creates authenticate existing content after retry" {
     const a = std.testing.allocator;
     const io = std.testing.io;

@@ -1494,8 +1494,7 @@ pub const RemoteBackupStore = struct {
         expected_sha256: []const u8,
         cancellation: CancellationToken,
     ) !void {
-        // One more byte than expected shows that the object is too large. Do not
-        // infer that from ResponseTooLarge, which a long error page also causes.
+        // One more byte than expected shows that the object is too large.
         var object = self.client.getObject(self.bucket, key, .{
             .range = .{ .offset = 0, .length = expected_size + 1 },
             .skip_metadata_probe = true,

@@ -11986,18 +11986,50 @@ test "staged restore range reads classify missing and changed repository artifac
             try std.testing.expectEqual(0, sink.len);
         }
     }
+}
 
-    // A long error page says nothing about the artifact, so it stays retryable.
-    var vtable = remote.remote.client.vtable.*;
-    vtable.get_object = struct {
-        fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: object_storage.GetOptions) !object_storage.GetResult {
-            return error.ResponseTooLarge;
-        }
-    }.get;
-    remote.remote.client.vtable = &vtable;
-    var sink: TestRangeSink = .{};
-    try std.testing.expectError(error.ResponseTooLarge, readRangesFromLocationUsingIo(alloc, io, &remote, &.{.{ .relative_path = "present.afb", .file_size = 10, .offset = 0, .length = 10 }}, .none, &sink));
-    try std.testing.expect(!@import("restore_source_errors.zig").permanent(error.ResponseTooLarge));
+test "backup reads keep the status of a long provider error page" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([8192]u8, @splat('e'));
+    const path = "daily-metadata.json";
+    const object = "/storage/v1/b/bucket/o/backups%2F" ++ path;
+    for ([_]u16{ 404, 503 }) |status| {
+        var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = object, .respond = .{ .status = status, .body = &page } }});
+        defer server.deinit();
+        const Task = struct {
+            fn serve(target: *httpx.testing_mod.TestServer) std.Io.Cancelable!void {
+                while (true) target.handleOne() catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => {},
+                };
+            }
+        };
+        var serving = try io.concurrent(Task.serve, .{&server});
+        defer _ = serving.cancel(io) catch {};
+        var gcs = try object_storage.Gcs.JsonApiClient.init(alloc, .{
+            .endpoint = try std.fmt.allocPrint(alloc, "{s}/storage/v1", .{server.baseUrl()}),
+            .upload_endpoint = try std.fmt.allocPrint(alloc, "{s}/upload/storage/v1", .{server.baseUrl()}),
+            .io = io,
+            .http_client_config = .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 } },
+        });
+        var client = gcs.client();
+        defer client.deinit();
+        var location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, client, "bucket", "backups") };
+        defer location.deinit(alloc);
+
+        const expected: anyerror = if (status == 404) error.FileNotFound else error.RemoteUnavailable;
+        try std.testing.expectError(expected, readFileFromLocationUsingIoLimited(alloc, io, &location, path, 16));
+        try std.testing.expectError(expected, copyFileFromLocationVerifiedUsingIo(alloc, io, &location, path, "unused", 4, &@as([64]u8, @splat('0')), .none));
+        var sink: TestRangeSink = .{};
+        try std.testing.expectError(
+            if (status == 404) error.BackupArtifactMissing else error.RemoteUnavailable,
+            readRangesFromLocationUsingIo(alloc, io, &location, &.{.{ .relative_path = path, .file_size = 4, .offset = 0, .length = 4 }}, .none, &sink),
+        );
+        const exists = tableManifestRecordExistsForReconciliationWithCancellation(alloc, io, &location, "daily", .none);
+        if (status == 404) try std.testing.expect(!try exists) else try std.testing.expectError(error.RemoteUnavailable, exists);
+        try std.testing.expectEqual(4, server.routeHitCount(0));
+    }
 }
 
 pub const copyFileFromLocationVerifiedUsingIo = @import("antfly_local_sources").api_local_backups.copyFileFromLocationVerifiedUsingIo;

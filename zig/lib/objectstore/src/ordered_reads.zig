@@ -67,10 +67,8 @@ pub const Read = struct {
 const max_window = 32;
 
 /// Calls `context.consume(index, body)` for every read, in order and never
-/// concurrently. `ResponseTooLarge` does not prove that an object changed: HTTP
-/// clients also return it for a long error page, such as that of a proxy. Bodies
-/// held at a time stay within the transfer memory budget, unless a single read is
-/// larger.
+/// concurrently. Bodies held at a time stay within the transfer memory budget,
+/// unless a single read is larger.
 pub fn forEach(store: *client_mod.Client, bucket: []const u8, reads: []const Read, cancellation: ?types.CancellationToken, context: anytype) !void {
     var start: usize = 0;
     while (start < reads.len) {

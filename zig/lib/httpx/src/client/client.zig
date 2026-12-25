@@ -236,7 +236,10 @@ pub const ClientConfig = struct {
     user_agent: []const u8 = meta.default_user_agent,
     max_response_size: usize = types.default_max_body_size,
     /// Optional body ceiling for 4xx/5xx responses, independent of the request
-    /// ceiling but still bounded by max_response_size.
+    /// ceiling but still bounded by max_response_size. A longer error body does
+    /// not hide the status: buffered requests drop the body, set
+    /// `Response.body_omitted` and apply the retry policy as usual. Writer
+    /// requests return ResponseTooLarge.
     max_error_response_size: ?usize = null,
     max_response_headers: usize = 256,
     /// Optional separate allocation domain for HTTP/1 body collection,
@@ -3211,10 +3214,10 @@ pub const Client = struct {
             if (entry.is_tls) {
                 const writer: H2TlsWriter = .{ .session = &entry.session };
                 if (has_body) try writeRequestBodyH2(h2, writer, stream_id, req, pump);
-                try h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id);
+                h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             } else {
                 if (has_body) try writeRequestBodyH2(h2, &entry.socket, stream_id, req, pump);
-                try h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id);
+                h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id) catch |err| if (!omitsErrorBody(stream, err)) return err;
             }
         }
 
@@ -3232,12 +3235,16 @@ pub const Client = struct {
         errdefer response_headers.deinit();
         var response_body: ?[]u8 = null;
         errdefer if (response_body) |body| self.allocator.free(body);
+        var body_omitted = false;
 
         {
             h2.write_mutex.lockUncancelable(self.io);
             defer h2.write_mutex.unlock(self.io);
             const s = h2.stream_manager.getStream(stream_id) orelse return error.InvalidResponse;
-            if (s.stream_error) |err| return err;
+            if (s.stream_error) |err| {
+                if (!omitsErrorBody(s, err)) return err;
+                body_omitted = true;
+            }
 
             // Headers were decoded in deliverToMailbox (receive loop) to
             // avoid concurrent HPACK decode races on the shared hpack_ctx.
@@ -3250,7 +3257,7 @@ pub const Client = struct {
                 }
             }
 
-            if (s.data_buf.items.len > 0) {
+            if (s.data_buf.items.len > 0 and !body_omitted) {
                 const limit = self.responseSizeLimitForStatus(self.responseSizeLimit(req), status_code orelse return error.InvalidResponse);
                 if (s.data_buf.items.len > limit) return error.ResponseTooLarge;
                 response_body = try self.allocator.dupe(u8, s.data_buf.items);
@@ -3262,6 +3269,7 @@ pub const Client = struct {
         res.version = .HTTP_2;
         res.headers.deinit();
         res.headers = response_headers;
+        res.body_omitted = body_omitted;
 
         if (response_body) |body| {
             res.body = body;
@@ -3270,6 +3278,11 @@ pub const Client = struct {
         }
 
         return res;
+    }
+
+    /// Whether `err` only means that the body of an error response was too long.
+    fn omitsErrorBody(stream: *const Stream, err: anyerror) bool {
+        return err == error.StreamDataOverflow and stream.error_limit_selected;
     }
 
     /// Incremental reader for an HTTP/2 response body.
@@ -3612,9 +3625,11 @@ pub const Client = struct {
         }
 
         const reusable = parsedResponseReusable(&parser, req_method);
+        const response = try self.buildStreamingResponse(&parser, source, buf[0..leftover], req_method, max_response_size);
         return .{
-            .response = try self.buildStreamingResponse(&parser, source, buf[0..leftover], req_method, max_response_size),
-            .reusable = reusable,
+            .response = response,
+            // The rest of an omitted body is still on the connection.
+            .reusable = reusable and !response.body_omitted,
         };
     }
 
@@ -3931,7 +3946,9 @@ pub const Client = struct {
         success_response_size: usize,
     ) !Response {
         const code = parser.status_code orelse return error.InvalidResponse;
-        const max_response_size = if (parser.status_code_is_three_digits)
+        const error_limited = parser.status_code_is_three_digits and code >= 400 and code < 600 and
+            self.config.max_error_response_size != null;
+        const max_response_size = if (error_limited)
             self.responseSizeLimitForStatus(success_response_size, code)
         else
             success_response_size;
@@ -3945,6 +3962,21 @@ pub const Client = struct {
             (parser.chunked or (parser.content_length orelse 1) > 0);
         if (!has_body) return res;
 
+        self.readStreamingBody(&res, parser, source, leftover, max_response_size) catch |err| {
+            if (err != error.ResponseTooLarge or !error_limited) return err;
+            res.body_omitted = true;
+        };
+        return res;
+    }
+
+    fn readStreamingBody(
+        self: *Self,
+        res: *Response,
+        parser: *Parser,
+        source: anytype,
+        leftover: []const u8,
+        max_response_size: usize,
+    ) !void {
         const content_coding = responseContentCoding(&res.headers);
 
         // --- Build the Io.Reader chain (all stack-allocated) ---
@@ -4054,8 +4086,6 @@ pub const Client = struct {
             _ = res.headers.remove(HeaderName.CONTENT_ENCODING);
             _ = res.headers.remove(HeaderName.CONTENT_LENGTH);
         }
-
-        return res;
     }
 
     fn writeStreamingResponse(
@@ -6781,12 +6811,48 @@ test "H1 error envelopes use actual status for buffered and writer responses" {
                 var response = try result;
                 defer response.deinit();
                 try std.testing.expectEqual(case.body_bytes, if (to_writer) output.items.len else response.body.?.len);
+            } else if (!to_writer and case.raw_status == null and case.status == 404 and case.error_limit != null) {
+                var response = try result;
+                defer response.deinit();
+                try std.testing.expectEqual(404, response.status.code);
+                try std.testing.expect(response.body_omitted and response.body == null);
             } else {
                 try std.testing.expectError(error.ResponseTooLarge, result);
                 try std.testing.expectEqual(@as(usize, 0), output.items.len);
             }
         }
     }
+}
+
+test "oversized error bodies keep their status, retry and close the connection" {
+    const TestServer = @import("../testing.zig").TestServer;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([20_000]u8, @splat('e'));
+    var server = try TestServer.start(allocator, io, &.{.{ .path = "/", .respond = .{ .status = 503, .body = &page } }});
+    defer server.deinit();
+    const Serve = struct {
+        fn run(target: *TestServer) !void {
+            // Closing with unread data can reset the server's socket.
+            for (0..3) |_| target.handleOne() catch {};
+        }
+    };
+    var serving = try io.concurrent(Serve.run, .{&server});
+    defer serving.cancel(io) catch {};
+    var client = Client.initWithConfig(allocator, io, .{
+        .keep_alive = true,
+        .max_error_response_size = 4096,
+        .retry_policy = .{ .max_retries = 2, .initial_delay_ms = 1 },
+        .timeouts = .{ .connect_ms = 5000, .request_ms = 5000 },
+    });
+    defer client.deinit();
+    var response = try client.get(server.baseUrl(), .{ .max_response_size = 16 });
+    defer response.deinit();
+    try std.testing.expectEqual(503, response.status.code);
+    try std.testing.expect(response.body_omitted and response.body == null);
+    try serving.await(io);
+    try std.testing.expectEqual(3, server.routeHitCount(0));
+    try std.testing.expectEqual(0, client.pool.stats().total);
 }
 
 test "error envelope writer preserves upstream response start ordering" {
@@ -8429,6 +8495,46 @@ test "H2 ping timeout interrupts but leaves the socket descriptor with its owner
     try std.testing.expect(entry.broken.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), Probe.closes);
     try std.testing.expectEqual(@as(usize, 1), Probe.shutdowns);
+}
+
+test "oversized H2 error bodies keep their status and the shared connection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var socket = try Socket.connect(listener.getLocalAddress(), io);
+    defer socket.close();
+    var peer = try listener.accept();
+    defer peer.socket.close();
+    var entry: H2PoolEntry = .{ .socket = socket, .is_tls = false, .io = io, .session = undefined, .h2 = H2Connection.initClient(a, io) };
+    defer entry.h2.deinit();
+    var server = H2Connection.initServer(a, io);
+    defer server.deinit();
+    var client = Client.initWithConfig(a, io, .{ .force_http2 = true, .max_error_response_size = 128, .retry_policy = .{ .max_retries = 0 }, .timeouts = .{ .read_ms = 2_000 } });
+    defer client.deinit();
+    try client.h2_conns.put(a, "http:fixture:80", &entry);
+    defer _ = client.h2_conns.remove("http:fixture:80");
+    const body = @as([129]u8, @splat('e'));
+    // A long 404 page, then a long success body, then an ordinary response.
+    for ([_]u8{ 0x8d, 0x88, 0x88 }, [_]usize{ 129, 129, 2 }, [_]u31{ 1, 3, 5 }) |status, length, id| {
+        try server.writeFrame(&peer.socket, .headers, H2Connection.FLAG_END_HEADERS, id, &.{status});
+        try server.writeFrame(&peer.socket, .data, H2Connection.FLAG_END_STREAM, id, body[0..length]);
+        var interrupt: RequestInterrupt = .{};
+        var get = try Request.init(a, .GET, "http://fixture/");
+        defer get.deinit();
+        get.max_response_size = 16;
+        const result = client.executeRequestOnce(&get, null, null, &interrupt);
+        if (id == 3) {
+            try std.testing.expectError(error.ResponseTooLarge, result);
+        } else {
+            var response = try result;
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, if (id == 1) 404 else 200), response.status.code);
+            try std.testing.expectEqual(id == 1, response.body_omitted);
+            try std.testing.expectEqual(@as(usize, if (id == 1) 0 else 2), if (response.body) |bytes| bytes.len else 0);
+        }
+        try std.testing.expect(!entry.broken.load(.acquire));
+    }
 }
 
 test "exclusive inline H2 uploads pump peer credit and cancellation retires a silent socket" {
