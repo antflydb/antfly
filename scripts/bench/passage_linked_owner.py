@@ -110,30 +110,70 @@ def scoped_reply(reply, group, rows):
     return ids, lookups, hits
 
 
+# Stable milestones shared by the two database branches. Other profiling
+# events, including work specific to a backend, may interleave with them.
+CLOSE_MILESTONES = (
+    "begin",
+    "repair_stopped",
+    "executor_stopped",
+    "mutation_cleanup",
+    "core_deinit",
+    "text_close",
+    "dense_close",
+    "journal_close",
+    "primary_close",
+    "core_stopped",
+    "backend_close",
+    "end",
+)
+
+
 def close_progress(log):
-    # A DB may close and reopen multiple times. Use the last phase of each
-    # attempt, never report IDs, paths, request contents or other log lines.
+    # Keep overlapping closes separate. Never include identifiers or the
+    # rest of a server log in a benchmark receipt or error message.
     attempts = {}
     for step, attempt in re.findall(
         r"antfly_close phase=([a-z_]+) at_ns=\d+ close_id=(\d+)", log
     ):
-        attempts[attempt] = step
-    return sorted(attempts.values())
+        attempts.setdefault(attempt, []).append(step)
+    return list(attempts.values())
 
 
 def checked_stop(docker, container, phase, *, profile=False):
     # Stop is idempotent even for a process that already crashed.
     docker("stop", "--timeout", "60", container)
     state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
+    attempts = []
+    if profile:
+        # Docker retains earlier logs across starts, and each new process
+        # starts allocating close IDs from the same initial value.
+        logs = docker(
+            "logs",
+            "--since",
+            state["StartedAt"],
+            "--tail",
+            "4096",
+            container,
+            stderr=subprocess.STDOUT,
+        )
+        attempts = close_progress(logs)
+    detail = f", close phases={sorted(a[-1] for a in attempts)}" if profile else ""
     if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
-        detail = ""
-        if profile:
-            logs = docker("logs", "--tail", "4096", container, stderr=subprocess.STDOUT)
-            detail = f", close phases={close_progress(logs)}"
         raise RuntimeError(
             f"unclean shutdown after {phase}, exit={state['ExitCode']} "
             f"oom={state['OOMKilled']}{detail}"
         )
+    if profile:
+        # Both the serving and ingestion trees must physically close. Also
+        # reject an incomplete attempt even if two other closes succeeded.
+        for attempt in attempts:
+            milestones = tuple(s for s in attempt if s in CLOSE_MILESTONES)
+            if milestones != CLOSE_MILESTONES or attempt[-1] != "end":
+                raise RuntimeError(
+                    f"incomplete shutdown sequence after {phase}{detail}"
+                )
+        if len(attempts) < 2:
+            raise RuntimeError(f"missing shutdown evidence after {phase}{detail}")
 
 
 def run(args, dense):
@@ -225,7 +265,9 @@ def run(args, dense):
         refresh_ports()
 
         def measure():
-            snap = {} if args.unprofiled else request("/metrics")
+            if args.unprofiled:
+                return {}
+            snap = request("/metrics")
             status = docker("exec", container, "cat", "/proc/1/status")
             snap["anonymous"] = (
                 int(re.search(r"^RssAnon:\s+(\d+) kB$", status, re.MULTILINE)[1]) * 1024
@@ -447,7 +489,7 @@ def main():
     p.add_argument(
         "--unprofiled",
         action="store_true",
-        help="omit the allocation probe and sampler sleeps during shutdown stress",
+        help="skip allocation tracking, memory sampling and sampler waits during shutdown stress",
     )
     p.add_argument(
         "--verify-ordinal-scope",

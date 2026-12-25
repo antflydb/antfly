@@ -16,7 +16,14 @@
 import json
 import unittest
 
-from passage_linked_owner import SCOPES, checked_stop, ordered_ids, sample, scoped_reply
+from passage_linked_owner import (
+    CLOSE_MILESTONES,
+    SCOPES,
+    checked_stop,
+    ordered_ids,
+    sample,
+    scoped_reply,
+)
 
 
 def metrics():
@@ -49,7 +56,12 @@ class LinkedOwnerTest(unittest.TestCase):
         def docker(*args, **kwargs):
             if args[0] == "inspect":
                 return json.dumps(
-                    {"Status": "exited", "ExitCode": 139, "OOMKilled": False}
+                    {
+                        "Status": "exited",
+                        "ExitCode": 139,
+                        "OOMKilled": False,
+                        "StartedAt": "current",
+                    }
                 )
             if args[0] == "logs":
                 return (
@@ -68,6 +80,39 @@ class LinkedOwnerTest(unittest.TestCase):
             "unclean shutdown after ingestion, exit=139 oom=False, "
             "close phases=['core_deinit', 'end']",
         )
+
+    def test_transition_requires_both_closes_in_current_process(self):
+        def docker(*args, **kwargs):
+            if args[0] == "inspect":
+                return json.dumps(
+                    {
+                        "Status": "exited",
+                        "ExitCode": 0,
+                        "OOMKilled": False,
+                        "StartedAt": "new-start",
+                    }
+                )
+            if args[0] == "logs":
+                self.assertEqual(args[1:3], ("--since", "new-start"))
+                return "\\n".join(events)
+            return "subject"
+
+        def event(step, owner):
+            return f"antfly_close phase={step} at_ns=1 close_id={owner}"
+
+        events = [event(step, owner) for step in CLOSE_MILESTONES for owner in (3, 4)]
+        checked_stop(docker, "subject", "recovery", profile=True)
+        complete = events.copy()
+        for events in (
+            [],
+            complete[::2],
+            complete[:-1],
+            complete + [event("begin", 7)],
+            complete + [event("end", 3)],
+            complete[:4] + complete[6:8] + complete[4:6] + complete[8:],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "shutdown"):
+                checked_stop(docker, "subject", "recovery", profile=True)
 
     def test_shutdown_status_is_checked_even_after_a_successful_stop(self):
         state = {"Status": "exited", "ExitCode": 0, "OOMKilled": False}

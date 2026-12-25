@@ -648,9 +648,12 @@ pub const DBCore = struct {
     }
 
     pub fn deinit(self: *DBCore) void {
-        if (self.discard_storage_writes) {
-            self.index_manager.deinitImmutableSnapshot();
-        } else self.index_manager.deinit();
+        self.deinitWithProgress(0);
+    }
+
+    pub fn deinitWithProgress(self: *DBCore, close_id: u64) void {
+        self.index_manager.deinitWithProgress(self.discard_storage_writes, close_id);
+        types.write_stall_trace.closePhase(close_id, "relational_close");
         self.relational_indexes.deinit();
         self.schema_registry.deinit();
         self.alloc.destroy(self.schema_registry);
@@ -668,12 +671,16 @@ pub const DBCore = struct {
         self.repair_replay_mutex.* = undefined;
         self.alloc.destroy(self.repair_replay_mutex);
         self.alloc.destroy(self.index_manager);
+        types.write_stall_trace.closePhase(close_id, "shard_close");
         self.shard_manager.deinit();
         self.alloc.destroy(self.shard_manager);
+        types.write_stall_trace.closePhase(close_id, "journal_close");
         self.change_journal.close();
         self.alloc.destroy(self.change_journal);
+        types.write_stall_trace.closePhase(close_id, "store_close");
         self.store.close();
         self.alloc.destroy(self.store);
+        types.write_stall_trace.closePhase(close_id, "primary_close");
         self.primary_store_owner.close(self.alloc);
         if (self.index_repair_checkpoint) |*checkpoint| checkpoint.deinit(self.alloc);
         self.alloc.free(self.path);

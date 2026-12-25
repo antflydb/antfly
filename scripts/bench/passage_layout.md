@@ -1192,8 +1192,8 @@ diagnostic records anonymous RSS for the server process alongside requested
 bytes from the storage owner. Sampling these counters is asynchronous.
 
 For a shutdown stress run, use `--verify-restart --restarts 6 --unprofiled`
-instead of `--require-attribution`. This omits the allocation probe and the
-12-second sampling delays. Add `--verify-ordinal-scope` to compare the
+instead of `--require-attribution`. This omits the allocation probe, process
+memory samples and 12-second sampling delays. Add `--verify-ordinal-scope` to compare the
 initial filtered results to authoritative lookups on each reopen. Each arm
 checks the process exit status after ingestion and after every recovered
 pass, including the last one. A nonzero exit fails the run even if all
@@ -1206,8 +1206,12 @@ The dense arm enables the 320 MiB posting budget, 64 MiB ordinal windows,
 128 MiB LSM release setting and replay and read trimming. It also enables
 the built-in close phase log. Use `--owner-slabs` to include the allocator
 experiment. The fixture issues one serving query per 4,096 writes and
-checks the ordering for both owners across restarts. A shutdown failure
-reports the final recorded phase per close attempt. These lifecycle
+checks the ordering for both owners across restarts. Each stop requires
+a zero exit code and at least two complete close sequences from that
+process. The fixture checks each attempt separately so concurrent stops
+may interleave. It rejects missing or reordered milestones, including
+cleanup before executor shutdown. Use a binary built with the corresponding
+close markers. A failure reports only the last phase per attempt. These
 markers can narrow a failure to a stage but do not prove its cause.
 
 Here are the idle readings from one Linux arm64 smoke comparison using
