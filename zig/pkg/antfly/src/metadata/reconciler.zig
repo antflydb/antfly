@@ -1579,22 +1579,24 @@ test "metadata reconciler keeps serving placement stable as disk usage changes a
     };
     var evidence = try StoreEvidenceIndex.init(t.allocator, state);
     defer evidence.deinit();
+    var restores = try RestoreReadiness.init(t.allocator, &.{}, &.{});
+    defer restores.deinit();
     // Same logical rows, more physical storage during a split.
-    try t.expect(placementIntentsEqual(serving, effectivePlacementIntent(state, &.{}, &.{}, &evidence, desired)));
+    try t.expect(placementIntentsEqual(serving, effectivePlacementIntent(&restores, &evidence, desired)));
     const latest = try evidence.watermarkPtr(31);
     latest.doc_count = 43;
     latest.raft_target_index = 62;
-    const updated = effectivePlacementIntent(state, &.{}, &.{}, &evidence, desired);
+    const updated = effectivePlacementIntent(&restores, &evidence, desired);
     try t.expectEqual(43, updated.relocation_doc_count_watermark);
     try t.expectEqual(18790, updated.relocation_disk_bytes_watermark);
     try t.expectEqual(5, updated.relocation_target_sequence);
     var changed = desired;
     changed.peer_node_ids = &.{ 6, 4, 7 };
-    try t.expect(!placementIntentsEqual(serving, effectivePlacementIntent(state, &.{}, &.{}, &evidence, changed)));
+    try t.expect(!placementIntentsEqual(serving, effectivePlacementIntent(&restores, &evidence, changed)));
     changed.record.local_node_id = 7;
     changed.record.replica_id = 4;
     changed.store_id = 7;
-    const newcomer = effectivePlacementIntent(state, &.{}, &.{}, &evidence, changed);
+    const newcomer = effectivePlacementIntent(&restores, &evidence, changed);
     try t.expectEqual(.bootstrapping, newcomer.serving_state);
     try t.expectEqual(43, newcomer.relocation_doc_count_watermark);
     try t.expectEqual(94208, newcomer.relocation_disk_bytes_watermark);
@@ -1605,7 +1607,7 @@ test "metadata reconciler keeps serving placement stable as disk usage changes a
     const cold = CurrentMetadataState{ .placement_intents = &.{updated} };
     var rebuilt = try StoreEvidenceIndex.init(t.allocator, cold);
     defer rebuilt.deinit();
-    const replacement = effectivePlacementIntent(cold, &.{}, &.{}, &rebuilt, changed);
+    const replacement = effectivePlacementIntent(&restores, &rebuilt, changed);
     try t.expectEqual(43, replacement.relocation_doc_count_watermark);
     try t.expectEqual(.bootstrapping, replacement.serving_state);
 }
