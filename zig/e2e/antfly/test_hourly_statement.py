@@ -1121,11 +1121,11 @@ def slow_operation_summary(stream):
     worst = {}
     for line in stream:
         pos = line.find('{"event":')
-        if pos < 0:
+        if pos < 0 or len(line) - pos > 8192:
             continue
         try:
             event = json.loads(line[pos:])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if event.get("event") != "slow_operation":
             continue
@@ -1137,6 +1137,8 @@ def slow_operation_summary(stream):
             "write",
             "retained_rpc",
             "retained_rpc_client",
+            "consensus_apply",
+            "consensus_projection",
             "recovery",
             "temporal_scan",
             "replay",
@@ -1146,6 +1148,9 @@ def slow_operation_summary(stream):
             key: event[key]
             for key in (
                 "wall_ns",
+                "queued_ns",
+                "shard",
+                "apply_index",
                 "thread_cpu_ns",
                 "rows_scanned",
                 "inclusive_wall_ns",
@@ -1153,7 +1158,14 @@ def slow_operation_summary(stream):
             )
             if type(event.get(key)) is int and 0 <= event[key] < 2**64
         }
-        if sample.get("wall_ns", -1) > worst.get(op, {}).get("wall_ns", -1):
+        # Use the same duration as the slow threshold. A short execution
+        # can be the worst offender when it waited seconds for dispatch.
+        if "wall_ns" not in sample:
+            continue
+        prior = worst.get(op, {})
+        if sample.get("inclusive_wall_ns", sample["wall_ns"]) > prior.get(
+            "inclusive_wall_ns", prior.get("wall_ns", -1)
+        ):
             sample.update(
                 execution_timings(
                     {
@@ -1177,6 +1189,16 @@ def test_slow_operation_summary_keeps_measurements_together():
         json.dumps(dict(base, wall_ns=25, thread_cpu_ns=24)),
     ]
     assert slow_operation_summary(rows) == {"write": {"wall_ns": 50}}
+
+
+def test_queued_worker_dominates_shorter_inclusive_operation():
+    base = dict(event="slow_operation", operation="consensus_apply")
+    delayed = dict(wall_ns=1, queued_ns=100, inclusive_wall_ns=101, apply_index=7)
+    rows = [
+        json.dumps(dict(base, **delayed)),
+        json.dumps(dict(base, wall_ns=80, inclusive_wall_ns=85, apply_index=9)),
+    ]
+    assert slow_operation_summary(rows) == {"consensus_apply": delayed}
 
 
 def check_operation_logs(path, table_name, shards):
@@ -1207,7 +1229,23 @@ def check_operation_logs(path, table_name, shards):
                 assert execution["shards"] == shards
                 assert execution["statement_id"] == record["statement_id"] > 0
                 assert execution["admission"] == admitted[record["statement_id"]]
-                assert execution["admission"]["attempts"] > 0
+                admission = execution["admission"]
+                assert admission["attempts"] > 0
+                wave = admission["slowest_wave_ns"]
+                if wave:
+                    assert admission["slowest_wave_shard"] > 0
+                    assert 0 <= admission["slowest_wave_queue_ns"] <= wave
+                    assert 0 <= admission["slowest_wave_backoff_ns"] <= wave
+                    assert admission["slowest_wave_lock_ns"] >= 0
+                    cpu = admission["slowest_wave_cpu_ns"]
+                    assert cpu is None or cpu >= 0
+                assert (
+                    sum(
+                        admission["alignment_" + reason]
+                        for reason in ("disjoint", "floor", "empty", "replay_lag")
+                    )
+                    == admission["alignment_repins"]
+                )
                 assert record["statement_id"] in admitted
                 assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
@@ -1287,6 +1325,17 @@ def execution_timings(result):
             "retry_sleep_ns",
             "slowest_wave_shard",
             "slowest_wave_ns",
+            "slowest_wave_queue_ns",
+            "slowest_wave_cpu_ns",
+            "slowest_wave_lock_ns",
+            "slowest_wave_backoff_ns",
+            "capture_admit_failures",
+            "capture_fence_failures",
+            "capture_pin_failures",
+            "capture_validate_failures",
+            "capture_replay_failures",
+            "capture_visibility_failures",
+            "capture_route_failures",
         ):
             if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:
                 fields["admission_" + key] = admission[key]
@@ -2977,3 +3026,65 @@ def test_ordered_storage_managed_isolation(stateful_api):
                         raise
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
+        if os.getenv("ANTFLY_LOG_FLIGHT_RECORDER") == "1":
+            # Only this disposable fixture has a deliberately blocked worker.
+            # Require evidence from the metric refresher, independently of
+            # terminal tracing and without forwarding arbitrary log lines.
+            expected_op = (
+                "consensus_apply" if stage == b"commit" else "consensus_projection"
+            )
+            deadline = time.monotonic() + 45
+            while True:
+                evidence += trace.read()
+                if parked_worker_recorded(
+                    evidence, expected_op, int(hold[1]), int(hold[2])
+                ):
+                    break
+                assert time.monotonic() < deadline, "missing ordered worker evidence"
+                time.sleep(0.25)
+            metrics = requests.get(
+                api._server.health_url + "/metrics", timeout=10, allow_redirects=False
+            )
+            metrics.raise_for_status()
+            for kind in (expected_op, "consensus_queue"):
+                assert re.search(
+                    rf'^antfly_operation_duration_seconds_count\{{operation="{kind}"\}} [1-9]',
+                    metrics.text,
+                    re.MULTILINE,
+                )
+
+
+def parked_worker_recorded(evidence, operation, group, position):
+    slow = set()
+    captured = set()
+    for line in evidence.splitlines():
+        index = line.find(b'{"event":')
+        if index < 0:
+            continue
+        try:
+            event = json.loads(line[index:])
+        except (ValueError, UnicodeError):
+            continue
+        if event.get("event") == "flight_recorder":
+            assert 0 < event["total"] <= 128
+            assert len(event["events"]) <= 8
+            captured.update(
+                (sample["end_ns"], sample["wall_ns"])
+                for sample in event["events"]
+                if sample["op"] == "consensus_apply"
+                and sample.get("shard") == group
+                and sample["wall_ns"] >= 9_000_000_000
+            )
+        elif (
+            event.get("event") == "slow_operation"
+            and event.get("operation") == operation
+            and event.get("shard") == group
+            and event.get("apply_index") == position
+        ):
+            assert event["wall_ns"] >= 9_000_000_000
+            assert event["queued_ns"] >= 0
+            cpu = event["thread_cpu_ns"]
+            if cpu is not None:
+                assert cpu < event["wall_ns"] // 2
+            slow.add((event["start_ns"] + event["wall_ns"], event["wall_ns"]))
+    return bool(slow & captured)

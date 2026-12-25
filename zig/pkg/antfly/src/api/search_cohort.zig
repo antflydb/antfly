@@ -410,6 +410,10 @@ pub const CaptureQueue = struct {
 
         slowest_wave_shard: ?u64 = null,
         slowest_wave_ns: u64 = 0,
+        slowest_wave_queue_ns: u64 = 0,
+        slowest_wave_cpu_ns: ?u64 = null,
+        slowest_wave_lock_ns: u64 = 0,
+        slowest_wave_backoff_ns: u64 = 0,
         phase_start: ?u64 = null,
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
 
@@ -659,15 +663,29 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         failure: ?anyerror = null,
         ready: bool = false,
         finished: u64 = 0,
+        submitted: u64 = 0,
+        queue_ns: u64 = 0,
+        cpu_ns: ?u64 = null,
+        lock_ns: u64 = 0,
 
         fn run(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator, profile: bool) void {
             var local = config;
             local.capture_turn = &slot.turn;
             const start = if (profile) time.monotonicNs() else 0;
-            if (profile) slot.turn.phase_start = start;
+            const trace = @import("antfly_local_sources").api_query_contract.operation_trace;
+            const cpu = if (profile) time.threadCpuNs() else null;
+            const locks = if (profile) trace.lockWaitTotal() else 0;
+            if (profile) {
+                slot.turn.phase_start = start;
+                slot.queue_ns = start -| slot.submitted;
+            }
             defer if (profile) {
                 slot.turn.stopPhase();
                 slot.finished = time.monotonicNs();
+                slot.lock_ns = trace.lockWaitTotal() -% locks;
+                if (cpu) |before| {
+                    if (time.threadCpuNs()) |after| slot.cpu_ns = after -| before;
+                }
             };
             slot.turn.enter(.admit, part.group_id);
             slot.capture(part, dest, local, a) catch |err| {
@@ -693,8 +711,10 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         const slots = batch[0 .. end - start];
         var group: std.Io.Group = .init;
         const wave_start = if (profile) time.monotonicNs() else 0;
-        for (slots, participants[start..end], readers[start..end]) |*slot, part, *dest|
+        for (slots, participants[start..end], readers[start..end]) |*slot, part, *dest| {
+            if (profile) slot.submitted = time.monotonicNs();
             group.async(pool.io, Slot.run, .{ slot, part, dest, opts, pool.memory.allocator(), profile });
+        }
         // Even a cancelled join must drain and account for every successful
         // sibling. Compact those pins into the outer unwind prefix on error.
         var failure: ?anyerror = null;
@@ -732,6 +752,12 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
             if (elapsed > turn.slowest_wave_ns) {
                 turn.slowest_wave_shard = participants[start + last_finished].group_id;
                 turn.slowest_wave_ns = elapsed;
+                // All four measures describe the same worker, even if
+                // another sibling waited longer to start.
+                turn.slowest_wave_queue_ns = slots[last_finished].queue_ns;
+                turn.slowest_wave_cpu_ns = slots[last_finished].cpu_ns;
+                turn.slowest_wave_lock_ns = slots[last_finished].lock_ns;
+                turn.slowest_wave_backoff_ns = last.capture_wait_ns;
             }
             for (&turn.phase_ns, last.phase_ns) |*ns, value| ns.* +|= value;
             turn.capture_wait_ns +|= last.capture_wait_ns;

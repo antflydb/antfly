@@ -50,6 +50,7 @@ from test_hourly_statement import (
     hourly_resources,
     percentile_99_ms,
     require_retirement,
+    slow_operation_summary,
     statement_phase_bins,
     write_phase_bins,
 )
@@ -97,7 +98,10 @@ def admission_evidence(path):
     with path.open(errors="replace") as stream:
         counts = admission_wait_counts(observe(stream))
         stream.seek(0)
+        slow_operations = slow_operation_summary(stream)
+        stream.seek(0)
         return dict(
+            slow_operations=slow_operations,
             counts=counts,
             scheduling_failures=scheduling,
             samples=admission_wait_samples(stream),
@@ -438,7 +442,29 @@ def test_comparison_counts_internal_scheduling_failures_without_log_payloads(tmp
         "other err=ConcurrencyUnavailable\n"
         "data read-index wait failed error=ReadIndexTimeout commit=2 applied=1\n"
     )
+    with path.open("a") as stream:
+        for operation in ("consensus_apply", "consensus_projection", "private"):
+            print(
+                json.dumps(
+                    dict(
+                        event="slow_operation",
+                        operation=operation,
+                        wall_ns=101,
+                        queued_ns=4,
+                        shard=7,
+                        apply_index=2**63,
+                        query="private",
+                        thread_cpu_ns=True,
+                        rows_scanned=-1,
+                    )
+                ),
+                file=stream,
+            )
     evidence = admission_evidence(path)
+    assert evidence["slow_operations"] == {
+        op: dict(wall_ns=101, queued_ns=4, shard=7, apply_index=2**63)
+        for op in ("consensus_apply", "consensus_projection")
+    }
     assert evidence["counts"]["apply_behind"] == 1
     assert evidence["scheduling_failures"] == {"query": 2, "background": 1, "other": 1}
     assert "private" not in json.dumps(evidence)
@@ -678,6 +704,13 @@ class NativePhases:
             "alignment_replay_lag",
             "alignment_floor",
             "alignment_disjoint",
+            "capture_admit_failures",
+            "capture_fence_failures",
+            "capture_pin_failures",
+            "capture_validate_failures",
+            "capture_replay_failures",
+            "capture_visibility_failures",
+            "capture_route_failures",
             "fence_misses",
             "prefix_misses",
         ):
@@ -704,6 +737,10 @@ class NativePhases:
             "admission_replay_ns",
             "admission_retry_sleep_ns",
             "admission_alignment_backoff_ns",
+            "admission_slowest_wave_queue_ns",
+            "admission_slowest_wave_cpu_ns",
+            "admission_slowest_wave_lock_ns",
+            "admission_slowest_wave_backoff_ns",
             "admission_capture_backoff_ns",
             "execution_ns",
             "merge_ns",

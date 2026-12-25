@@ -1382,6 +1382,7 @@ class StatefulAntflyServer:
             if (
                 os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1"
                 or os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1"
+                or os.getenv("ANTFLY_LOG_FLIGHT_RECORDER") == "1"
             ):
                 self.health_port = self.port_reservations.reserve()
                 self.data_ports += (self.health_port,)

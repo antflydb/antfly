@@ -184,8 +184,8 @@ run_profile stress-medium
 [[ "$stage" != medium ]] || exit 0
 # Each pause is confined to one disposable fixture. The sibling must
 # finish its writes, read barriers and aggregations before release.
-ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
-ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
+ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
+ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
 # Probe empty-table activation independently of crash delivery. Preserve
 # failures on both the continuous and ordinary setup polling paths.
 run_profile activation-0-4-0

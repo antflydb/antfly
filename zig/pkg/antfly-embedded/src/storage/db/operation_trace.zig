@@ -84,6 +84,17 @@ pub const Admission = struct {
     retry_sleep_ns: u64 = 0,
     slowest_wave_shard: ?u64 = null,
     slowest_wave_ns: u64 = 0,
+    slowest_wave_queue_ns: u64 = 0,
+    slowest_wave_cpu_ns: ?u64 = null,
+    slowest_wave_lock_ns: u64 = 0,
+    slowest_wave_backoff_ns: u64 = 0,
+    capture_admit_failures: usize = 0,
+    capture_fence_failures: usize = 0,
+    capture_pin_failures: usize = 0,
+    capture_validate_failures: usize = 0,
+    capture_replay_failures: usize = 0,
+    capture_visibility_failures: usize = 0,
+    capture_route_failures: usize = 0,
 };
 
 pub const Route = metrics.Route;
@@ -246,6 +257,8 @@ pub const Span = struct {
     recovery: ?*const Recovery = null,
     failure: ?anyerror = null,
     rows: ?u64 = null,
+    apply_index: ?u64 = null,
+    queued_ns: ?u64 = null,
     statement_id: u128 = 0,
     shard: u64 = 0,
 
@@ -274,7 +287,8 @@ pub const Span = struct {
         if (execution) |stats| {
             if (stats.aggregation_route) |route| metrics.recordRoute(route);
         }
-        const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed;
+        if (self.queued_ns) |queued| metrics.record(.consensus_queue, queued, false);
+        const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed +| (self.queued_ns orelse 0);
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
         const slow = inclusive >= threshold();
         metrics.recordCpu(self.op, cpu);
@@ -283,6 +297,8 @@ pub const Span = struct {
                 .statement_admission => .statement_admission,
                 .temporal_scan => .temporal_scan,
                 .scheduler_wait => .scheduler_wait,
+                .consensus_apply, .consensus_projection => .consensus_apply,
+                .consensus_queue => .scheduler_wait,
                 .retained_rpc => .retained_rpc,
                 .retained_rpc_client => .retained_rpc_client,
                 .shard_execution => .shard_execution,
@@ -304,8 +320,7 @@ pub const Span = struct {
         }, inclusive >= 5 * std.time.ns_per_s);
         if (!slow and self.failure == null) return;
         var buf: [4096]u8 = undefined;
-        var out = std.Io.Writer.fixed(&buf);
-        std.json.Stringify.value(.{
+        const line = encodeOperation(&buf, .{
             .event = if (slow) @as([]const u8, "slow_operation") else "operation_error",
             .operation = @tagName(self.op),
             .statement_id = statement,
@@ -317,16 +332,68 @@ pub const Span = struct {
             .wall_ns = elapsed,
             .inclusive_wall_ns = inclusive,
             .rows_scanned = self.rows,
+            .apply_index = self.apply_index,
+            .queued_ns = self.queued_ns,
             .thread_cpu_ns = cpu,
             .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,
             .admission = admission,
             .recovery = self.recovery,
-        }, .{}, &out) catch return;
-        std.log.scoped(.execution).warn("{s}", .{out.buffered()});
+        });
+        std.log.scoped(.execution).warn("{s}", .{line});
     }
 };
+
+// A future, larger profile must not suppress the only record of a stall.
+// Restart at byte zero so the log always contains one complete JSON object.
+fn encodeOperation(buf: *[4096]u8, record: anytype) []const u8 {
+    var out = std.Io.Writer.fixed(buf);
+    std.json.Stringify.value(record, .{}, &out) catch {
+        out = std.Io.Writer.fixed(buf);
+        std.json.Stringify.value(.{
+            .event = record.event,
+            .operation = record.operation,
+            .statement_id = record.statement_id,
+            .shard = record.shard,
+            .clock_offset_ns = record.clock_offset_ns,
+            .start_ns = record.start_ns,
+            .wall_ns = record.wall_ns,
+            .inclusive_wall_ns = record.inclusive_wall_ns,
+            .thread_cpu_ns = record.thread_cpu_ns,
+            .cause = record.cause,
+            .detail_truncated = true,
+        }, .{}, &out) catch return "{\"event\":\"operation_error\",\"cause\":\"diagnostic_overflow\"}";
+    };
+    return out.buffered();
+}
+
+test "execution separates queue and retains correlatable slow events on profile overflow" {
+    var buf: [4096]u8 = undefined;
+    const extra: [4200]u8 = @splat('x');
+    const line = encodeOperation(&buf, .{
+        .event = "slow_operation",
+        .operation = "query",
+        .statement_id = @as(u128, std.math.maxInt(u128)),
+        .shard = 17,
+        .clock_offset_ns = 45,
+        .start_ns = 2,
+        .wall_ns = 99,
+        .inclusive_wall_ns = 100,
+        .thread_cpu_ns = null,
+        .cause = "Timeout",
+        .execution = @as([]const u8, &extra),
+    });
+    const parsed = try std.json.parseFromSlice(struct {
+        statement_id: u128,
+        detail_truncated: bool,
+        cause: []const u8,
+    }, std.testing.allocator, line, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.detail_truncated);
+    try std.testing.expectEqual(std.math.maxInt(u128), parsed.value.statement_id);
+    try std.testing.expectEqualStrings("Timeout", parsed.value.cause);
+}
 
 test "execution separates queue and CPU and preserves missing clocks" {
     var stats = Execution{};

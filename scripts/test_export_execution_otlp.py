@@ -140,6 +140,9 @@ def test_failed_admission_and_correlated_remote_roles():
                 "attempts": 2,
                 "slowest_wave_shard": high,
                 "slowest_wave_ns": 7,
+                "slowest_wave_cpu_ns": None,
+                "slowest_wave_queue_ns": 3,
+                "capture_fence_failures": 2,
                 "last_alignment_shard": 6,
                 "untrusted": "secret",
             },
@@ -168,6 +171,9 @@ def test_failed_admission_and_correlated_remote_roles():
         assert attrs["antfly." + key] == {"stringValue": str(high)}
     assert attrs["antfly.admission.last_alignment_shard"] == {"stringValue": "6"}
     assert attrs["antfly.admission.slowest_wave_ns"] == {"intValue": "7"}
+    assert attrs["antfly.admission.slowest_wave_queue_ns"] == {"intValue": "3"}
+    assert attrs["antfly.admission.capture_fence_failures"] == {"intValue": "2"}
+    assert "antfly.admission.slowest_wave_cpu_ns" not in attrs
     assert attrs["antfly.admission.attempts"] == {"intValue": "2"}
 
 
@@ -212,3 +218,28 @@ def test_export_worker_stats_and_reject_untrusted_fields():
     }
     with pytest.raises(ValueError, match="invalid Antfly process role"):
         export(io.BytesIO(), io.StringIO(), role="secret")
+
+
+@pytest.mark.parametrize("op", ["consensus_apply", "consensus_projection"])
+def test_worker_queue_and_unsigned_position(op):
+    data = dict(
+        event="slow_operation",
+        operation=op,
+        start_ns=100,
+        wall_ns=5,
+        queued_ns=20,
+        apply_index=2**64 - 1,
+        clock_offset_ns=1000,
+        thread_cpu_ns=0,
+        query="secret",
+    )
+    out = io.StringIO()
+    assert export(io.BytesIO(json.dumps(data).encode()), out) == 1
+    assert "secret" not in out.getvalue()
+    span = json.loads(out.getvalue())["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert span["startTimeUnixNano"] == "1100"
+    assert span["endTimeUnixNano"] == "1105"
+    attrs = {a["key"]: a["value"] for a in span["attributes"]}
+    assert attrs["antfly.apply_index"] == {"stringValue": str(2**64 - 1)}
+    assert attrs["antfly.queued_ns"] == {"intValue": "20"}
+    assert attrs["antfly.thread_cpu_ns"] == {"intValue": "0"}

@@ -1336,6 +1336,7 @@ pub const RaftTableApplyStateMachine = struct {
         } = null,
         group: u64,
         term: u64,
+        submitted_ns: u64 = 0,
         index: u64,
         // Local qualification only. Park one commit before native mutation,
         // after the driver handed off all inputs. Never delay another shard.
@@ -1389,11 +1390,34 @@ pub const RaftTableApplyStateMachine = struct {
             alloc: std.mem.Allocator,
             store: *DataRaftApplyStore,
             group: u64,
+            submitted_ns: u64 = 0,
             index: u64,
             bytes: []u8,
         },
 
         pub fn run(job: *@This()) !void {
+            // Work runs after handoff, independently of driver progress.
+            // Queue age and worker CPU have different starting points.
+            const Trace = @import("antfly_local_sources").api_query_contract.operation_trace;
+            var span = Trace.Span.begin(switch (job.*) {
+                .native => .consensus_apply,
+                .projection => .consensus_projection,
+            });
+            switch (job.*) {
+                inline else => |*item| {
+                    span.shard = item.group;
+                    span.apply_index = item.index;
+                    if (item.submitted_ns != 0) span.queued_ns = span.start_ns -| item.submitted_ns;
+                },
+            }
+            defer span.finish(null);
+            job.execute() catch |failure| {
+                span.failure = failure;
+                return failure;
+            };
+        }
+
+        fn execute(job: *@This()) !void {
             switch (job.*) {
                 .native => |*native| try native.run(),
                 .projection => |raw| {
@@ -1444,6 +1468,7 @@ pub const RaftTableApplyStateMachine = struct {
         if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
         const payload = try antfly.raft.state_machine.encodeCommittedEntries(self.alloc, entries);
         workers.submit(group, last.term, last.index, .{ .projection = .{
+            .submitted_ns = platform_time.monotonicNs(),
             .alloc = self.alloc,
             .store = store,
             .group = group,
@@ -2524,6 +2549,7 @@ pub const RaftTableApplyStateMachine = struct {
                     current_apply.dispatch = platform_time.monotonicNs() -| start;
                 };
                 workers.submit(group_id, entry.term, entry.index, .{ .native = .{
+                    .submitted_ns = platform_time.monotonicNs(),
                     .alloc = self.alloc,
                     .owner = owner,
                     .projection = projection,
@@ -19117,11 +19143,9 @@ pub const DataServer = struct {
                 defer self.data_raft_mutex.unlock();
                 const group = raft.host.http_host.host.runtime_host.group(group_id) orelse break :blk null;
                 const status = group.status();
-                break :blk .{ .backlog = if (trace_statement_rounds) raft.host.http_host.host.runtime_host.groupBacklog(group_id) else {}, .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true, .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
+                break :blk .{ .backlog = raft.host.http_host.host.runtime_host.groupBacklog(group_id), .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true, .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
             };
-            if (trace_statement_rounds) {
-                if (observed) |o| logRaftBacklog("read-index", group_id, o);
-            }
+            if (observed) |o| logRaftBacklog("read-index", group_id, o);
             std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} raft_lock_busy={} budget_ms={d} submissions={d} first_submission_ms={?} leader={?} term={?} commit={?} applied={?}", .{
                 @errorName(err),                      group_id,                           needs_quorum,                         installed,                             busy, timeout_ns / std.time.ns_per_ms, submissions, first_submission_ms,
                 if (observed) |o| o.leader else null, if (observed) |o| o.term else null, if (observed) |o| o.commit else null, if (observed) |o| o.applied else null,
@@ -29344,26 +29368,24 @@ pub const DataServer = struct {
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
-        const apply_started_ns = if (trace_statement_rounds) self.dataRaftMonotonicNs() else 0;
+        const apply_started_ns = self.dataRaftMonotonicNs();
         apply_sm.waitApplyOutcome(token, deadline_ns, cancellation) catch |err| {
             if (err == error.Timeout) {
-                if (trace_statement_rounds) {
-                    const elapsed = self.dataRaftMonotonicNs() -| apply_started_ns;
-                    // Never wait on the driver or log while holding it. An
-                    // expired proposal may have left no local apply budget.
-                    const observed = if (self.data_raft_mutex.tryLock()) blk: {
-                        defer self.data_raft_mutex.unlock();
-                        const raft = self.data_raft orelse break :blk null;
-                        break :blk .{
-                            .backlog = raft.host.http_host.host.runtime_host.groupBacklog(token.group_id),
-                            .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true,
-                        };
-                    } else null;
-                    if (observed) |o| logRaftBacklog("apply", token.group_id, o);
-                    std.log.warn("data raft local apply group_id={d} target={d} budget_ms={d} elapsed_ms={d} backlog_available={}", .{
-                        token.group_id, token.index, (deadline_ns -| apply_started_ns) / std.time.ns_per_ms, elapsed / std.time.ns_per_ms, observed != null,
-                    });
-                }
+                const elapsed = self.dataRaftMonotonicNs() -| apply_started_ns;
+                // Never wait on the driver or log while holding it. An
+                // expired proposal may have left no local apply budget.
+                const observed = if (self.data_raft_mutex.tryLock()) blk: {
+                    defer self.data_raft_mutex.unlock();
+                    const raft = self.data_raft orelse break :blk null;
+                    break :blk .{
+                        .backlog = raft.host.http_host.host.runtime_host.groupBacklog(token.group_id),
+                        .capacity = if (apply_sm.workers) |*pool| pool.hasCapacity() else true,
+                    };
+                } else null;
+                if (observed) |o| logRaftBacklog("apply", token.group_id, o);
+                std.log.warn("data raft local apply group_id={d} target={d} budget_ms={d} elapsed_ms={d} backlog_available={}", .{
+                    token.group_id, token.index, (deadline_ns -| apply_started_ns) / std.time.ns_per_ms, elapsed / std.time.ns_per_ms, observed != null,
+                });
                 self.logRaftBatchApplyTimeout(token.group_id, token.index, apply_sm.appliedIndex(token.group_id));
             }
             return err;

@@ -114,6 +114,20 @@ leave only a client span. The server clock measures local execution.
 Local IDs receive a random per-invocation prefix. These are partial spans without inferred parentage.
 Incident windows can repeat slow events. Use metrics for counts.
 
+Ordered storage jobs report separate `consensus_apply` and
+`consensus_projection` spans. Match the shard and `apply_index` to the
+timeout backlog. The submit-to-worker delay is `queued_ns`. Worker wall
+and CPU clocks start after dispatch. The slow threshold includes queue
+time. A timeout can precede the worker completion record. An unavailable
+backlog sample means the diagnostic could not acquire the driver
+immediately. It does not imply an empty queue.
+
+For acquisition, the slowest wave reports the last worker's shard,
+queue delay, backend wait, backoff and thread CPU where available.
+Capture failure counters distinguish routing, admission, fencing,
+pinning, validation, visibility and replay. Preserve these measurements
+from one request when diagnosing tail latency.
+
 #### Availability and sampling
 
 Count returned HTTP 503 and 504 responses at the direct, linked, hosted
@@ -214,6 +228,42 @@ The comparison driver requires complete timings and checks the targets
 separately from the fixture's correctness checks.
 
 #### Diagnostic coverage on main
+
+- [x] Run 1773 passed 161 Zig tests across 124 build steps, including
+  the bounded profile overflow check. Slow records exceeding 4 KiB
+  retain timing, trace identity and failure cause with
+  `detail_truncated: true`. Run 1774 verified CLI, metrics and log
+  correlation with 815 correct reads, 40 replacements, 44 retired
+  decisions and no reported waits across four and sixteen shards.
+- [x] Runs 1775 and 1776 independently held an ordered Raft commit and
+  projection for ten seconds. A sibling completed three writes,
+  read barriers and histogram requests during each pause. Matched
+  the slow event to a recorder sample by group, end time and duration.
+  Verified position, CPU when available and queue and execution
+  histograms. The first attempt lacked a metrics listener and could
+  not drain the incident. The fixture now enables one for the recorder.
+  Run 1777 passed the one- and two-shard deadline cases.
+- [ ] Repeat isolation on QuePaxa and demonstrate bounded profiling
+  overhead under identical load. These Raft checks exercise a sleeping
+  worker, not the cause of the intermittent release timeout.
+
+- [x] At `02928bd926`, the stripped diagnostic build passed 160 tests.
+  Four and sixteen shards returned 792 correct reads and retired all
+  44 decisions. Both deadline fixtures produced the expected 504.
+- [x] The optimized run 1763 completed 1,200 replacements and 24,694
+  correct reads (121.24/s) without competing compilers or internal
+  timeouts. Admission, materialized, exact and confirmed commit p99 were
+  122, 137, 456 and 607 ms respectively. All 201,447 repins were for
+  disjoint logical windows. The 1,287 ms admission included 776 ms
+  of alignment and 306 ms of capture. These results miss all four
+  performance gates. Request volume changed with latency.
+- [ ] Compare under fixed offered load. At 100 ms per reader the
+  pre-scheduling-change control `9c9af56d4b` failed at batch 47 after
+  207 correct reads. A write returned 503 with unknown outcome, a read
+  returned 504 and internal apply and read-index waits expired.
+  Run 1765 on `02928bd926` returned 6,865 correct reads. Compiler
+  overlap invalidated its timing at batches 680 and 690. The earlier
+  timeouts remain unresolved.
 
 - [x] At `9c9af56d4b`, both four- and sixteen-shard diagnostic runs
   verified the trace identity from admission through all exact scans,

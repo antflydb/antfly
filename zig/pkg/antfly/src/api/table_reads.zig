@@ -3919,6 +3919,17 @@ pub const ProvisionedTableReadSource = struct {
                 .retry_sleep_ns = retry_sleep_ns,
                 .slowest_wave_shard = turn.slowest_wave_shard,
                 .slowest_wave_ns = turn.slowest_wave_ns,
+                .slowest_wave_queue_ns = turn.slowest_wave_queue_ns,
+                .slowest_wave_cpu_ns = turn.slowest_wave_cpu_ns,
+                .slowest_wave_lock_ns = turn.slowest_wave_lock_ns,
+                .slowest_wave_backoff_ns = turn.slowest_wave_backoff_ns,
+                .capture_admit_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)],
+                .capture_fence_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.fence)],
+                .capture_pin_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.pin)],
+                .capture_validate_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.validate)],
+                .capture_replay_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.replay)],
+                .capture_visibility_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.visibility)],
+                .capture_route_failures = turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)],
             };
         }
         var last_retry: ?anyerror = null;

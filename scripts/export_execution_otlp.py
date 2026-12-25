@@ -38,6 +38,7 @@ ID_FIELDS = frozenset(
         "admission.slowest_wave_shard",
         "recovery.slowest_group",
         "incident",
+        "apply_index",
     }
 )
 ROUTES = frozenset(
@@ -70,6 +71,7 @@ OPS = frozenset(
         "flush",
         "compaction",
         "consensus_apply",
+        "consensus_projection",
         "transaction_resolution",
         "index_replay",
         "generation_retirement",
@@ -134,6 +136,17 @@ ADMISSION = (
     "capture_backoff_ns",
     "retry_sleep_ns",
     "slowest_wave_ns",
+    "slowest_wave_queue_ns",
+    "slowest_wave_cpu_ns",
+    "slowest_wave_lock_ns",
+    "slowest_wave_backoff_ns",
+    "capture_admit_failures",
+    "capture_fence_failures",
+    "capture_pin_failures",
+    "capture_validate_failures",
+    "capture_replay_failures",
+    "capture_visibility_failures",
+    "capture_route_failures",
     "slowest_wave_shard",
 )
 
@@ -199,6 +212,8 @@ def spans(record, prefix, offset=None):
             attrs.append({"key": "antfly." + name, "value": {field: str(value)}})
 
         attr("shard", event.get("shard"))
+        attr("apply_index", event.get("apply_index"))
+        attr("queued_ns", event.get("queued_ns"))
         attr("thread_cpu_ns", event.get("cpu_ns" if flight else "thread_cpu_ns"))
         if not flight or op == "temporal_scan":
             attr("rows_scanned", event.get("rows" if flight else "rows_scanned"))
