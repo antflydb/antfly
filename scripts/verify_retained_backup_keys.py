@@ -132,7 +132,7 @@ from recovery.retained_bindings import (
 )
 from recovery.repository import (
     append_limits,
-    native_profile,
+    native_authorities,
     verify_native_repository,
 )
 from recovery.retained_dependencies import (
@@ -1052,8 +1052,7 @@ def recovery_authorities(copy, args, managed_cache, selected):
     if copy.get("disposition") == "destroyed":
         return
     if fmt == "native_repository":
-        yield from native_profile(copy, args).values()
-        yield args.inventory.parent / copy["signature_set"]
+        yield from native_authorities(copy, args)
         return
     if fmt == NATIVE_PRIMARY_AFE_FORMAT:
         yield from native_primary_rings(copy, args)

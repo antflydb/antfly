@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from .archives import PLAIN_AFE_PAYLOADS
-from .authority import open_pinned
+from .authority import open_pinned, pin_file
 from .evidence import file_generation, unique_fields
 from .generations import current_generations
 from .manifest_trust import trust_pin
@@ -112,6 +112,15 @@ def native_profile(copy, args):
     return profile
 
 
+def native_authorities(copy, args):
+    """Inputs that must stay stable across the full recovery selection."""
+    profile = native_profile(copy, args)
+    for field in ("catalog_keyring", "shard_keyring", "policy"):
+        yield profile.get(field)
+    yield args.inventory.parent / copy["signature_set"]
+    yield args.manifest_openssl_library
+
+
 def verify_native_repository(copy, args, root, verified_sources, blob_reports):
     profile_name = copy.get("recovery_profile")
     profile = native_profile(copy, args)
@@ -133,7 +142,8 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             if not stat.S_ISREG(info.st_mode):
                 return {"status": "unverified", "reason": "invalid_source_type"}
             initial_sources[path] = file_generation(info)
-        sources = list(initial_sources.items())
+        library = pin_file(args.manifest_openssl_library)
+        sources = [*initial_sources.items(), *library]
         if profile_name is not None:
             sources.append(args.native_profiles_generation)
         with open_pinned([(manifest_path, initial_sources[manifest_path])]) as (
@@ -163,7 +173,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 "--signature-set",
                 signature_path,
                 "--openssl-library",
-                args.manifest_openssl_library,
+                library[-1][0],
             ],
             deadline - time.monotonic(),
         )

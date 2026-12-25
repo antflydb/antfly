@@ -91,6 +91,8 @@ def native_inventory(tmp_path, monkeypatch):
     (root / "blobs" / "sha256").mkdir(parents=True)
     trust = _native_policy(tmp_path / "active-policy", 1)
     (tmp_path / "manifest.sigset").write_bytes(b"signed")
+    (tmp_path / "crypto").write_bytes(b"library")
+    (tmp_path / "cli").write_bytes(b"cli")
     (tmp_path / "catalog").write_text("{}")
     (tmp_path / "shards").write_text("{}")
     objects, blobs, reports = [], [], {}
@@ -200,9 +202,32 @@ def native_audit_args(inventory, retiring):
         "--native-catalog-keyring",
         str(inventory.parent / "catalog"),
         "--manifest-openssl-library",
-        "/lib/libcrypto.so.3",
+        str(inventory.parent / "crypto"),
     ]
     return args if retiring is None else [*args, "--retiring-key", retiring]
+
+
+def test_native_audit_rejects_remounted_verifier_library(
+    native_inventory, monkeypatch, capsys
+):
+    inventory, _, _, scan = native_inventory
+    mount = inventory.parent / "crypto"
+    target = mount.with_suffix(".original")
+    mount.rename(target)
+    mount.symlink_to(target.name)
+
+    def remount(command, **kwargs):
+        if command[3] == "verify-manifest":
+            assert command[command.index("--openssl-library") + 1] == target.resolve()
+            mount.unlink()
+            mount.write_bytes(target.read_bytes())
+        return scan(command, **kwargs)
+
+    monkeypatch.setattr(retention.subprocess, "run", remount)
+    assert retention.main(native_audit_args(inventory, "retiring")) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "unverified"
+    assert result["copies"][0]["reason"] == "source_changed"
 
 
 @pytest.mark.parametrize(
@@ -5702,6 +5727,9 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "bad_signature",
         "generation_mismatch",
         "changed_blob",
+        "cli_rotated",
+        "library_rotated",
+        "keyring_rotated_during_copy",
         "source_rotated",
         "wrong_digest",
         "staged_seal_changed",
@@ -5783,7 +5811,24 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         path = next(iter(reports))
         path.write_bytes(b"x" * path.stat().st_size)
 
+    if case == "keyring_rotated_during_copy":
+        copy_generation = staging.copy_generation
+
+        def change_keys(*args):
+            result = copy_generation(*args)
+            (tmp_path / "shards").write_text("{}")
+            return result
+
+        monkeypatch.setattr(staging, "copy_generation", change_keys)
+
     def verify(command, timeout):
+        assert case != "keyring_rotated_during_copy"
+        assert command[0] == (tmp_path / "cli").resolve()
+        if command[3] == "verify-manifest":
+            if case == "cli_rotated":
+                (tmp_path / "cli").write_bytes(b"replacement")
+            if case == "library_rotated":
+                (tmp_path / "crypto").write_bytes(b"replacement")
         assert timeout > 0
         if case != "resume_published":
             assert not (dest / "refs/daily").exists()
@@ -5828,9 +5873,9 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         "--destination",
         str(dest),
         "--antfly",
-        "antfly",
+        str(tmp_path / "cli"),
         "--manifest-openssl-library",
-        "libcrypto",
+        str(tmp_path / "crypto"),
         "--native-catalog-keyring",
         str(tmp_path / "catalog"),
         "--archive-keyring",
@@ -6087,9 +6132,9 @@ def test_stage_native_set_publishes_only_complete_selection(
         "--destination",
         str(dest),
         "--antfly",
-        "antfly",
+        str(tmp_path / "cli"),
         "--manifest-openssl-library",
-        "crypto",
+        str(tmp_path / "crypto"),
         "--ref",
         first["ref"],
         "--ref",

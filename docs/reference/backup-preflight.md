@@ -829,6 +829,13 @@ to prepare full native generations on a private encrypted scratch volume.
 Start from a read-only repository snapshot and an independently
 approved inventory digest. The destination must be a new directory under
 a trusted parent. Run the command with the recovery identity.
+Supply a trusted OpenSSL library file path for
+`--manifest-openssl-library`. Both staging and retained-key audits
+track the verifier executable, library, signature sets, policies and
+recovery keyrings throughout each invocation. Keep these mounts stable
+until the command finishes. File identity checks detect changes during
+the operation. Independently approve the binaries and configuration
+before running it.
 
 ```sh
 python3 scripts/stage_native_recovery.py inventory.json \

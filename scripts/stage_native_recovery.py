@@ -26,6 +26,7 @@ from pathlib import Path
 from recovery.authority import (
     load_recovery_profiles,
     pin_file,
+    pin_executable,
     read_pinned,
 )
 from recovery.staging import NativeStage
@@ -38,6 +39,7 @@ from recovery.retained_inventory import (
 )
 from recovery.repository import (
     MAX_REPOSITORY_MANIFEST_BYTES,
+    native_authorities,
     native_objects,
     verify_native_repository,
 )
@@ -118,6 +120,17 @@ def stage(args):
             args.native_recovery_profiles,
             {"catalog_keyring", "shard_keyring", "policy"},
         )
+        observed.append(args.native_profiles_generation)
+    cli = pin_executable(args.antfly)
+    observed.extend(cli)
+    args.antfly = cli[-1][0]
+    authorities = {
+        path for ref in refs for path in native_authorities(copies[ref], args)
+    }
+    if None in authorities:
+        raise ValueError("missing native recovery configuration")
+    for path in authorities:
+        observed.extend(pin_file(path))
     destination = args.destination.absolute()
     plan = hashlib.sha256(
         canonical(
@@ -148,6 +161,8 @@ def stage(args):
             prepared.append(result)
         # No trust survives a restart. Authenticate only when the full set
         # is present, so pending batches never rescan earlier archives.
+        if not current_generations(observed):
+            raise ValueError("recovery inputs changed during transfer")
         verified_pins = set()
         blob_reports = {}
         results = [
@@ -171,11 +186,6 @@ def stage(args):
 
 
 def copy_generation(args, copy, workspace, observed, copied):
-    if "recovery_profile" in copy:
-        if copy["recovery_profile"] not in args.native_profiles:
-            raise ValueError("missing recovery profile")
-    elif not (args.native_catalog_keyring and args.archive_keyring):
-        raise ValueError("missing recovery keyring")
     root = args.inventory.parent / copy["path"]
     digest = copy["sha256"]
     encoded = read_pinned(
@@ -280,7 +290,8 @@ def main(argv=None):
         action="append",
         help="inventory reference (repeat for distinct backup IDs from one repository)",
     )
-    for field in ("destination", "antfly", "manifest-openssl-library"):
+    parser.add_argument("--antfly", required=True)
+    for field in ("destination", "manifest-openssl-library"):
         parser.add_argument("--" + field, type=Path, required=True)
     for field in (
         "reference-file",
