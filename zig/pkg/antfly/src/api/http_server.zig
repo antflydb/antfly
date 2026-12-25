@@ -61581,6 +61581,10 @@ test "api http server cluster restore rejects missing extension package digest" 
         .table_backup_id = try alloc.dupe(u8, "docs-snap-cluster"),
     };
     defer cluster_entry.deinit(alloc);
+    // Admission verifies the referenced table artifact before the worker
+    // can check the extension package. Keep that independent input valid.
+    const table_manifest = borrowedTestRestoreManifest("docs-snap-cluster", "docs");
+    try writeTestRestoreManifestAndArtifact(alloc, backup_root_abs, &table_manifest);
     const installed = [_]extension_domain.InstalledExtension{.{
         .name = "memoryaf",
         .package_name = "memoryaf",
