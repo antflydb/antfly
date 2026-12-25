@@ -98,7 +98,7 @@ pub const Pipeline = struct {
             Tensor.borrowFloat32(scratch, "next_pcm", &.{ 1, @intCast(next_values.len) }, next_values),
             Tensor.borrowInt64(scratch, "ahead_owner", &.{1}, &.{@as(i64, @bitCast(self.ahead_owner))}),
         };
-        const outputs = self.session.runWithControl(inputs[0..if (self.ahead_owner == 0) 2 else 4], scratch, self.control) catch |err| {
+        const outputs = runInTurn(self.session, inputs[0..if (self.ahead_owner == 0) 2 else 4], scratch, self.control) catch |err| {
             if (err == error.InferenceOutputTokensExceeded) self.tokens_remaining = 0;
             return err;
         };
@@ -132,6 +132,20 @@ pub const Pipeline = struct {
         };
     }
 };
+
+/// Run one window, waiting in arrival order for the memory its run is
+/// charged for. Requests overlap on the model (one encoding while another
+/// decodes), each charged for its own run; a request the device cannot
+/// hold beside the one running waits for it instead of being refused.
+fn runInTurn(session: backends.Session, inputs: []const backends.Tensor, allocator: std.mem.Allocator, control: Control) ![]backends.Tensor {
+    const admitted = session.withAdmissionControl(control);
+    const admission = admitted.run_admission orelse return session.runWithControl(inputs, allocator, control);
+    var waiter: @import("../runtime/tier/memory.zig").DeviceWaiter = .{};
+    defer if (waiter.queued) admission.controller.dequeueDeviceStart(&waiter);
+    var permit = try admitted.admitOrderedDeviceStart(try admitted.planRun(inputs, null), control, &waiter);
+    defer permit.deinit();
+    return permit.runWithControl(inputs, allocator, control);
+}
 
 /// A pause between two words at least this long ends a phrase.
 pub const phrase_pause_ms: u64 = 800;
