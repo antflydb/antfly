@@ -1287,12 +1287,45 @@ def local_port_exhausted(err):
     return getattr(getattr(err, "reason", err), "errno", None) == errno.EADDRNOTAVAIL
 
 
-def read_cold_receipt(uri, deadline):
+class ColdReader:
+    """One worker owns one persistent connection per surviving gateway."""
+
+    def __init__(self):
+        self.connections = {}
+        self.connects = 0
+
+    def close(self):
+        for conn in self.connections.values():
+            conn.close()
+
+    def get(self, uri, timeout):
+        url = urlsplit(uri)
+        assert url.scheme == "http" and url.query == "consistency=read_index"
+        conn = self.connections.get(url.netloc)
+        if conn is None:
+            conn = http.client.HTTPConnection(url.netloc)
+            self.connections[url.netloc] = conn
+        conn.timeout = timeout
+        if conn.sock is None:
+            self.connects += 1
+        else:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request("GET", url.path + "?" + url.query)
+            with conn.getresponse() as response:
+                return response.status, response.read()
+        except Exception:
+            # Even a failed connect can leave HTTPConnection in Request-sent.
+            conn.close()
+            raise
+
+
+def read_cold_receipt(uri, deadline, *, reader):
     """Strong GET after the timed interval. Never replay the original mutation."""
     port_retries = 0
     while (remaining := deadline - time.monotonic()) > 0:
         try:
-            status, body = json_request(uri, "GET", timeout=remaining)
+            status, body = reader.get(uri, timeout=remaining)
         except OSError as err:
             if not local_port_exhausted(err):
                 raise
@@ -6260,7 +6293,7 @@ def assert_initial_placement(
             "/db/v1/tables/placed/documents/first?consistency=read_index",
         )
 
-        def verify(receipt):
+        def verify(receipt, reader):
             key, count = receipt.key, receipt.count
             port_retries = 0
             present = []
@@ -6270,7 +6303,9 @@ def assert_initial_placement(
                     endpoint
                     + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
                 )
-                status, body, retries = read_cold_receipt(uri, time.monotonic() + 12)
+                status, body, retries = read_cold_receipt(
+                    uri, time.monotonic() + 12, reader=reader
+                )
                 port_retries += retries
                 assert status in (200, 404), (voter, key, status, body)
                 if status == 200:
@@ -6286,14 +6321,26 @@ def assert_initial_placement(
             receipt.check_recovery(present)
             return receipt.acknowledged, present[0], port_retries
 
-        with ThreadPoolExecutor(max_workers=min(8, mixed_rows[0])) as pool:
-            recovered = list(pool.map(verify, receipts))
+        # Verification follows the timed workload. Opening a new TCP
+        # connection per key and voter can exhaust the loopback port range.
+        workers = min(8, mixed_rows[0])
+
+        def verify_partition(index):
+            with closing(ColdReader()) as reader:
+                rows = [verify(row, reader) for row in receipts[index::workers]]
+                return rows, reader.connects
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            partitions = list(pool.map(verify_partition, range(workers)))
+        recovered = [row for rows, _ in partitions for row in rows]
+        assert len(recovered) == len(receipts)
         print(
             json.dumps(
                 {
                     "phase": "public_voter_crash_cold_verification",
                     "data_backend": "quepaxa" if quepaxa_data else "raft",
                     "metadata_backend": metadata_backend,
+                    "connection_attempts": sum(n for _, n in partitions),
                     "port_retries": sum(n for _, _, n in recovered),
                     "acknowledged_recovered": sum(ack for ack, _, _ in recovered),
                     "unacknowledged_present": sum(

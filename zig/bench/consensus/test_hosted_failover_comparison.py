@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
     CatalogFaultCut,
+    ColdReader,
     ContendedCounter,
     CrashRead,
     UnconfirmedIncrement,
@@ -218,8 +219,43 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(report["unconfirmed"], errors)
             self.assertEqual(len(report["refusals"]), 8)
 
+    def test_cold_reader_keeps_connections_per_gateway_and_closes_failed_get(self):
+        reader = ColdReader()
+        first, second = Mock(), Mock()
+        for conn in (first, second):
+            conn.sock = None
+        path = "/documents/key?consistency=read_index"
+        with patch(
+            "hosted_catalog_recovery.http.client.HTTPConnection",
+            side_effect=[first, second],
+        ) as connect:
+            first.request.side_effect = OSError(errno.EADDRNOTAVAIL, "busy")
+            with self.assertRaises(OSError):
+                reader.get("http://one" + path, 5)
+            first.close.assert_called_once()
+            first.request.side_effect = None
+            for conn, origin in ((first, "one"), (second, "two")):
+                response = conn.getresponse.return_value = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=False)
+                response.status = 200
+                response.read.return_value = origin.encode()
+                self.assertEqual(
+                    reader.get("http://" + origin + path, 4), (200, origin.encode())
+                )
+                conn.request.assert_called_with("GET", path)
+            first.sock = Mock()
+            self.assertEqual(reader.get("http://one" + path, 2), (200, b"one"))
+            first.sock.settimeout.assert_called_with(2)
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(reader.connects, 3)
+        reader.close()
+        second.close.assert_called_once()
+        self.assertEqual(first.close.call_count, 2)
+
     def test_cold_receipt_reads_share_the_original_deadline_across_port_pressure(self):
         uri = "http://localhost/documents/key?consistency=read_index"
+        reader = ColdReader()
         busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
         with (
             patch(
@@ -227,12 +263,12 @@ class ComparisonTests(unittest.TestCase):
             ),
             patch("hosted_catalog_recovery.time.sleep") as sleep,
             patch(
-                "hosted_catalog_recovery.json_request",
+                "hosted_catalog_recovery.ColdReader.get",
                 side_effect=[busy, (503, b""), (404, b"")],
             ) as get,
         ):
-            self.assertEqual(read_cold_receipt(uri, 2), (404, b"", 1))
-        self.assertEqual([call.args for call in get.call_args_list], [(uri, "GET")] * 3)
+            self.assertEqual(read_cold_receipt(uri, 2, reader=reader), (404, b"", 1))
+        self.assertEqual([call.args for call in get.call_args_list], [(uri,)] * 3)
         self.assertEqual(
             [call.kwargs["timeout"] for call in get.call_args_list], [2, 1, 0.95]
         )
@@ -241,21 +277,21 @@ class ComparisonTests(unittest.TestCase):
         with (
             patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.5]),
             patch("hosted_catalog_recovery.time.sleep") as sleep,
-            patch("hosted_catalog_recovery.json_request", side_effect=busy) as get,
+            patch("hosted_catalog_recovery.ColdReader.get", side_effect=busy) as get,
             self.assertRaises(TimeoutError),
         ):
-            read_cold_receipt(uri, 0.5)
+            read_cold_receipt(uri, 0.5, reader=reader)
         sleep.assert_called_once_with(0.5)
         get.assert_called_once()
         with (
             patch("hosted_catalog_recovery.time.monotonic", return_value=0),
             patch(
-                "hosted_catalog_recovery.json_request",
+                "hosted_catalog_recovery.ColdReader.get",
                 side_effect=ConnectionResetError(),
             ) as get,
             self.assertRaises(ConnectionResetError),
         ):
-            read_cold_receipt(uri, 1)
+            read_cold_receipt(uri, 1, reader=reader)
         get.assert_called_once()
 
     def test_unknown_increments_are_observed_without_replay_or_success(self):
