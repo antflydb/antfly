@@ -209,6 +209,56 @@ def _restart_artifact_cluster(api):
         api._server.restart()
 
 
+def _public_graph_control(read, *, cold):
+    # Registration can precede distributed read readiness. Only a cold
+    # public control can wait, and only for the exact empty error envelope.
+    def probe():
+        response = read()
+        if cold and response.status_code == 503:
+            error = response.json()
+            if (
+                error.get("code") == "distributed_query_unavailable"
+                and error.get("retryable") is True
+                and set(error) == {"code", "message", "retryable"}
+                and error["message"] == "distributed query unavailable"
+            ):
+                return None
+        assert response.status_code == 200, response.status_code
+        return response
+
+    response = _wait_until(probe, timeout=30) if cold else probe()
+    assert response is not None, "public graph control unavailable after restart"
+    return response
+
+
+def test_public_graph_control_only_waits_for_cold_readiness():
+    from unittest.mock import Mock
+
+    pending = {
+        "code": "distributed_query_unavailable",
+        "message": "distributed query unavailable",
+        "retryable": True,
+    }
+    unavailable = Mock(status_code=503)
+    unavailable.json.return_value = pending
+    success = Mock(status_code=200)
+    read = Mock(side_effect=[unavailable, success])
+    assert _public_graph_control(read, cold=True) is success
+    for cold, status, body in (
+        (False, 503, pending),
+        (True, 503, dict(pending, graph_results={})),
+        (True, 503, dict(pending, retryable=False)),
+        (True, 403, pending),
+        (True, 504, pending),
+    ):
+        failure = Mock(status_code=status)
+        failure.json.return_value = body
+        read = Mock(side_effect=[failure, success])
+        with pytest.raises(AssertionError):
+            _public_graph_control(read, cold=cold)
+        read.assert_called_once_with()
+
+
 def _projection_status(api, table, index):
     # Do not dump protected documents, credentials or worker logs on timeout.
     response = api.request_raw("GET", f"/tables/{table}/indexes/{index}", timeout=10)
@@ -3968,31 +4018,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
 
-        def public_walk():
-            response = api.request_raw(
-                "POST", query_path, json=manual_public, timeout=10
-            )
-            if cold and response.status_code == 503:
-                error = response.json()
-                if (
-                    error.get("code") == "distributed_query_unavailable"
-                    and error.get("retryable") is True
-                    and set(error) == {"code", "message", "retryable"}
-                    and error["message"] == "distributed query unavailable"
-                ):
-                    return None
-            response.raise_for_status()
-            public = response.json()["responses"][0]["graph_results"]["walk"]
-            assert {node["key"] for node in public["nodes"]} == {"fact"}, public
-            return True
-
-        # Node registration precedes distributed read readiness on restart.
-        # Only the public control read can wait. Every protected query below
-        # must deny on its first response, including immediately after revoke.
-        if cold:
-            assert _wait_until(public_walk, timeout=30)
-        else:
-            public_walk()
+        response = _public_graph_control(
+            lambda: api.request_raw("POST", query_path, json=manual_public, timeout=10),
+            cold=cold,
+        )
+        public = response.json()["responses"][0]["graph_results"]["walk"]
+        assert {node["key"] for node in public["nodes"]} == {"fact"}, public
         _check_manual_match(api, query_path, allowed=False, marker="classified comet")
         for query in (
             manual_generated,
@@ -4517,10 +4548,9 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             assert marker not in result.text and bridge_marker not in result.text
             assert '"graph_results"' not in result.text
 
-    def check(allowed):
+    def check(allowed, *, cold=False):
         _as(api, reader, reader)
-        public = walk(["body"])
-        assert public.status_code == 200, public.text
+        public = _public_graph_control(lambda: walk(["body"]), cold=cold)
         assert "public destination" in public.text and marker not in public.text, (
             public.text
         )
@@ -4670,7 +4700,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     check_key(False)
     junction(True)
     _restart_artifact_cluster(api)
-    check(False)
+    check(False, cold=True)
     junction(True)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)

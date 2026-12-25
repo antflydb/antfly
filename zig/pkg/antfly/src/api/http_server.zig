@@ -20988,6 +20988,59 @@ pub const ApiHttpServer = struct {
         return if (read.physical.len == 0) null else read;
     }
 
+    // Independent read-index lookups share a deadline. Keep request-owned
+    // allocators and lineage maps on the coordinator, even on failure.
+    const AudienceWave = struct {
+        const Slot = struct {
+            arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+            json: ?[]const u8 = null,
+            failure: ?anyerror = null,
+
+            fn run(slot: *@This(), reads: table_reads.TableReadSource, group: u64, name: []const u8, opts: db_mod.types.LookupOptions) void {
+                const result = reads.lookupGroupLocal(slot.arena.allocator(), group, name, "", opts, .read_index) catch |err| {
+                    slot.failure = switch (err) {
+                        error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => error.StorageReadTemporarilyUnavailable,
+                        else => err,
+                    };
+                    return;
+                };
+                if (result) |row| slot.json = row.json;
+            }
+        };
+
+        slots: [3]Slot = @splat(.{}),
+
+        fn deinit(self: *AudienceWave) void {
+            for (&self.slots) |*slot| slot.arena.deinit();
+        }
+
+        fn read(self: *AudienceWave, io: ?std.Io, reads: table_reads.TableReadSource, span: *const table_catalog.RoutedSpanSnapshot, offset: usize, name: []const u8, opts: db_mod.types.LookupOptions) ![]const Slot {
+            const groups = span.group_ids[offset..];
+            const slots = self.slots[0..@min(groups.len, if (io != null) self.slots.len else 1)];
+            var tasks: std.Io.Group = .init;
+            for (slots, groups[0..slots.len], offset..) |*slot, group, index| {
+                var scoped = reads;
+                // Reuse the route that selected this shard. Keep any stricter
+                // incoming fence and the caller's cancellation and deadline.
+                if (reads.route_fence == null and reads.vtable.lookup_group_local_routed != null) {
+                    var fence = span.fenceAt(index);
+                    fence.admission_deadline_ns = opts.execution_deadline_ns;
+                    fence.admission_cancellation = opts.cancellation orelse .none;
+                    scoped.route_fence = fence;
+                }
+                if (io) |executor| {
+                    tasks.async(executor, Slot.run, .{ slot, scoped, group, name, opts });
+                } else Slot.run(slot, scoped, group, name, opts);
+            }
+            if (io) |executor| tasks.await(executor) catch return error.Cancelled;
+            for (slots) |slot| {
+                if (slot.failure) |err| return err;
+                if (slot.json == null) return error.StorageReadTemporarilyUnavailable;
+            }
+            return slots;
+        }
+    };
+
     fn collectRecordedContextAudience(
         self: *ApiHttpServer,
         a: std.mem.Allocator,
@@ -21015,35 +21068,40 @@ pub const ApiHttpServer = struct {
                 .context = .{ .op = op, .key = "", .names = batch },
             }, .{});
             defer a.free(control);
-            for (span.group_ids) |group| {
+            var offset: usize = 0;
+            while (offset < span.group_ids.len) {
                 try request.ensureActive();
-                var result = (reads.lookupGroupLocal(a, group, owner.name, "", .{
+                var wave: AudienceWave = .{};
+                defer wave.deinit();
+                const slots = try wave.read(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, .{
                     .relational_topology_json = control,
                     .execution_deadline_ns = deadline,
                     .cancellation = request.cancellation,
-                }, .read_index) catch |err| switch (err) {
-                    error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => return error.StorageReadTemporarilyUnavailable,
-                    else => return err,
-                }) orelse return error.StorageReadTemporarilyUnavailable;
-                defer result.deinit(a);
-                const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, result.json, .{ .allocate = .alloc_always });
-                for (ids) |id| {
-                    if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
-                        return error.Forbidden;
-                    if (id.len == 0) {
-                        try lineage.addUnscoped(a, owner.name);
-                        continue;
+                });
+                try request.ensureActive();
+                offset += slots.len;
+                for (slots) |slot| {
+                    const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, slot.json.?, .{ .allocate = .alloc_always });
+                    for (ids) |id| {
+                        if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
+                            return error.Forbidden;
+                        if (id.len == 0) {
+                            try lineage.addUnscoped(a, owner.name);
+                            continue;
+                        }
+                        if (allowed.contains(id)) continue;
+                        lineage.add(a, id, "", null) catch |err| switch (err) {
+                            error.NotFound => return error.Forbidden,
+                            else => return err,
+                        };
+                        try allowed.put(a, id, {});
                     }
-                    if (allowed.contains(id)) continue;
-                    lineage.add(a, id, "", null) catch |err| switch (err) {
-                        error.NotFound => return error.Forbidden,
-                        else => return err,
-                    };
-                    try allowed.put(a, id, {});
                 }
             }
             if (artifacts == null) break;
         }
+        try request.ensureActive();
+        try table_catalog.validatePinnedTopologyEpochUntil(a, self.catalogSource(), owner.name, span.topology_epoch, deadline);
     }
 
     /// One local credential snapshot per owned result. A revision fence
@@ -60938,6 +60996,10 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             .{ .table_id = 9, .name = "private" },
         },
         audience_reads: usize = 0,
+        replace_during_lookup: bool = false,
+        ranges: [1]metadata_table_manager.RangeRecord = .{
+            .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
+        },
 
         const routing = table_catalog.TestAdminRoutingAdapter(snapshot, release);
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -60948,9 +61010,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
                 .tables = &self.tables,
-                .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{
-                    .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
-                }),
+                .ranges = &self.ranges,
                 .stores = &.{},
                 .placement_intents = &.{},
                 .split_transitions = &.{},
@@ -60961,6 +61021,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         fn lookupGroup(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.audience_reads += 1;
+            if (self.replace_during_lookup) self.ranges[0].group_id = 33;
             try std.testing.expectEqualStrings("entities", table);
             try std.testing.expectEqual(@as(u64, 32), group);
             try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
@@ -61037,6 +61098,11 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
     binding.identity.?.row_filter = &filters;
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));
+    // The original grant still covers the old shard's answer. A change
+    // in membership during the read invalidates that evidence.
+    binding.identity.?.row_filter = &.{};
+    fixture.replace_during_lookup = true;
+    try std.testing.expectError(error.TopologyChanged, authorize(&binding, "entities", fields));
 }
 
 test "API catalog adapter preserves compact routing for artifact reads" {
@@ -77571,4 +77637,71 @@ test "durable external destinations intersect signed permissions with current po
     try std.testing.expect(try store.delete(grants.External.policy_key));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeIndexesJson(a, sealed, "docs", authorizer));
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, grants.authorizeReplicationSourcesJson(a, cdc, "docs", authorizer));
+}
+
+test "artifact graph expansion joins audience shards before accepting any result" {
+    const Fixture = struct {
+        seen: std.atomic.Value(u32) = .init(0),
+        missing: ?u64 = null,
+        denied: ?u64 = null,
+
+        fn lookup(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, name: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(group, fence.route.group_id);
+            try std.testing.expectEqual(group + 100, fence.route.range_id);
+            try std.testing.expectEqual(17, fence.catalog_revision);
+            try std.testing.expectEqual(8, fence.topology_epoch);
+            try std.testing.expectEqual(opts.execution_deadline_ns, fence.admission_deadline_ns);
+            try std.testing.expectEqualStrings("targets", name);
+            try std.testing.expectEqualStrings("", key);
+            try std.testing.expectEqualStrings("audience", opts.relational_topology_json);
+            try std.testing.expectEqual(@as(?u64, 1234), opts.execution_deadline_ns);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            _ = self.seen.fetchOr(@as(u32, 1) << @intCast(group), .monotonic);
+            if (group == self.denied) return error.Forbidden;
+            if (group == self.missing) return null;
+            return .{ .json = try std.fmt.allocPrint(a, "[{d}]", .{group}), .version = 1 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const reads: table_reads.TableReadSource = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local_routed = Fixture.lookup, .scan = undefined, .query = undefined } };
+    var groups = [_]u64{ 2, 1, 3, 4 };
+    var shard_routes: [groups.len]table_catalog.CatalogGroupRoute = undefined;
+    for (groups, &shard_routes) |group, *route| route.* = .{
+        .group_id = group,
+        .range_id = group + 100,
+        .identity_namespace = .{ .table_id = 3, .shard_id = group, .range_id = group + 100 },
+    };
+    const span: table_catalog.RoutedSpanSnapshot = .{
+        .routes = &shard_routes,
+        .group_ids = &groups,
+        .metadata_group_id = 1,
+        .metadata_incarnation = null,
+        .table_id = 3,
+        .catalog_revision = 17,
+        .topology_epoch = 8,
+    };
+    const opts: db_mod.types.LookupOptions = .{ .relational_topology_json = "audience", .execution_deadline_ns = 1234 };
+    var wave: ApiHttpServer.AudienceWave = .{};
+    defer wave.deinit();
+    const slots = try wave.read(std.testing.io, reads, &span, 0, "targets", opts);
+    try std.testing.expectEqual(3, slots.len);
+    try std.testing.expectEqualStrings("[2]", slots[0].json.?);
+    try std.testing.expectEqualStrings("[1]", slots[1].json.?);
+    try std.testing.expectEqualStrings("[3]", slots[2].json.?);
+    var last: ApiHttpServer.AudienceWave = .{};
+    defer last.deinit();
+    const tail = try last.read(null, reads, &span, slots.len, "targets", opts);
+    try std.testing.expectEqualStrings("[4]", tail[0].json.?);
+    try std.testing.expectEqual(30, fixture.seen.load(.monotonic));
+    fixture.seen.store(0, .monotonic);
+    fixture.missing = 1;
+    var missing: ApiHttpServer.AudienceWave = .{};
+    defer missing.deinit();
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, missing.read(std.testing.io, reads, &span, 0, "targets", opts));
+    try std.testing.expectEqual(14, fixture.seen.load(.monotonic));
+    fixture.denied = 2;
+    var denied: ApiHttpServer.AudienceWave = .{};
+    defer denied.deinit();
+    try std.testing.expectError(error.Forbidden, denied.read(std.testing.io, reads, &span, 0, "targets", opts));
 }
