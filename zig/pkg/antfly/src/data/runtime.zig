@@ -6952,7 +6952,7 @@ pub const DataServer = struct {
     statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
     statement_sweeping: std.atomic.Value(bool) = .init(false),
-    timeline_recovery_slots: std.atomic.Value(u64) = .init(0),
+    timeline_recovery_slots: @import("statement_recovery.zig").HintAdmission = .{},
     // Owned by the sole sweep worker across bounded dispatches.
     statement_closes: @import("statement_close.zig").CloseSchedule = .{},
     dag_activation_cursors: std.AutoHashMapUnmanaged(u64, [32]u8) = .empty,
@@ -8633,7 +8633,7 @@ pub const DataServer = struct {
     }
 
     // A background job only accelerates a durable sealed decision. It
-    // shares recovery capacity, never retains the request's worker and
+    // uses ordinary maintenance capacity, never retains the request's worker and
     // cannot strand a decision if this server stops or loses leadership.
     const RetirementJob = struct {
         const txn = antfly.public_api.distributed_txn;
@@ -8651,8 +8651,8 @@ pub const DataServer = struct {
             const recovery = server.write_source.storageOwnerTransactionRecoveryOptions();
             if (!recovery.enabled or !recovery.replicated_metadata) return error.UnsupportedOperation;
             const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &decision.txn_id)));
-            try @import("statement_recovery.zig").reserveHint(&server.timeline_recovery_slots, slot, runtime.lane_limits.durable_background);
-            errdefer _ = server.timeline_recovery_slots.fetchAnd(~slot, .release);
+            try server.timeline_recovery_slots.retirement(slot, runtime.lane_limits.durable_background);
+            errdefer server.timeline_recovery_slots.releaseRetirement(slot);
             const job = try server.alloc.create(RetirementJob);
             errdefer server.alloc.destroy(job);
             job.* = .{ .server = server, .slot = slot, .decision = decision.*, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
@@ -8661,7 +8661,7 @@ pub const DataServer = struct {
 
         fn release(ptr: *anyopaque) void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
-            _ = job.server.timeline_recovery_slots.fetchAnd(~job.slot, .release);
+            job.server.timeline_recovery_slots.releaseRetirement(job.slot);
             job.server.alloc.destroy(job);
         }
 
@@ -8695,6 +8695,7 @@ pub const DataServer = struct {
         incarnation: [16]u8,
         decision: @import("kernel_owner_abi").StatementParticipantResult,
         retry_cut: u64,
+        deadline_ns: u64,
 
         stage: Stage = .hint,
 
@@ -8710,7 +8711,7 @@ pub const DataServer = struct {
         fn release(ptr: *anyopaque) void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
             const server = job.server;
-            _ = server.timeline_recovery_slots.fetchAnd(~job.slot, .release);
+            server.timeline_recovery_slots.releaseRecovery(job.slot);
             server.alloc.free(job.table);
             server.alloc.destroy(job);
         }
@@ -8728,7 +8729,8 @@ pub const DataServer = struct {
         fn recover(job: *@This()) !void {
             const server = job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-            const deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
+            const deadline = job.deadline_ns;
+            if (platform_time.monotonicNs() >= deadline) return error.Timeout;
             const group = job.decision.groups[0];
             if (!try server.acceptsTimelineHint(group)) return error.NotLeader;
             // Probe the mounted prefix before contending for the catalog and
@@ -8883,13 +8885,13 @@ pub const DataServer = struct {
         if (table.len == 0 or table.len > 1024 or decision.ordinal != 0 or (!pending and decision.phase != .committed and decision.phase != .aborted))
             return error.InvalidTimelineDecision;
         const slot = @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(decision.groups[0], &id)));
-        try @import("statement_recovery.zig").reserveHint(&self.timeline_recovery_slots, slot, runtime.lane_limits.durable_background);
-        errdefer _ = self.timeline_recovery_slots.fetchAnd(~slot, .release);
+        try self.timeline_recovery_slots.recovery(slot);
+        errdefer self.timeline_recovery_slots.releaseRecovery(slot);
         const job = try self.alloc.create(TimelineRecoveryJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut };
+        job.* = .{ .server = self, .slot = slot, .table = try self.alloc.dupe(u8, table), .id = id, .lineage = lineage, .incarnation = incarnation, .decision = decision, .retry_cut = retry_cut, .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()) };
         errdefer self.alloc.free(job.table);
-        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .operation = "TimelineRecoveryJob.run", .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
+        try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .transaction_recovery, .ptr = job, .operation = "TimelineRecoveryJob.run", .run = TimelineRecoveryJob.run, .deinit = TimelineRecoveryJob.release });
     }
 
     const TimelineRecoveryDriver = struct {
@@ -59193,6 +59195,7 @@ fn consumerTests() type {
                 .incarnation = @splat(3),
                 .decision = .{ .count = 1, .phase = .aborted, .timestamp = 1 },
                 .retry_cut = 0,
+                .deadline_ns = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs()),
             };
             job.decision.groups[0] = 7;
             try std.testing.expect(server.data_raft_mutex.tryLock());
@@ -74217,7 +74220,7 @@ fn consumerTests() type {
             // An invalid roster would fail validation if shutdown were missed.
             job.* = .{ .server = &server, .slot = 1, .decision = .{ .txn_id = @splat(0), .count = 0, .len = 0 }, .deadline_ns = std.math.maxInt(u64) };
             var gate = Gate{ .io = io, .job = job };
-            server.timeline_recovery_slots.store(1, .release);
+            try server.timeline_recovery_slots.retirement(1, 2);
             runtime.durable_jobs.submit(.{
                 .owner_id = owner_id,
                 .class = .maintenance,
@@ -74234,7 +74237,7 @@ fn consumerTests() type {
             server.drainDataServerBackgroundJobs();
             try drained;
             try std.testing.expect(gate.result != null and gate.result.? == error.Canceled);
-            try std.testing.expectEqual(@as(u64, 0), server.timeline_recovery_slots.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.timeline_recovery_slots.active.load(.acquire));
             server.quiesceBackgroundWork();
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.acquire));
             try std.testing.expectError(error.BackgroundOwnerClosing, server.dataServerBackgroundOwnerId(runtime));

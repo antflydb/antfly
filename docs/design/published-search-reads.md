@@ -113,6 +113,21 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   These runs used the initial handoff binary before deadline and
   placement refresh refinements.
 
+- Run 1630 passed 102 build steps and 80 cohort tests at `3380f8b185`.
+  Run 1635 passed QuePaxa commit, proposal and lost-reply cases.
+  Raft runs 1634 and 1636 both returned 503 before the proposal on
+  the second frontend's first read after full-index seed. Run 1636
+  logged `StorageReadTemporarilyUnavailable` at span acquisition.
+  No read had been admitted. Distinguish a pending cached projection
+  from a genuinely incomplete activation before retrying any execution.
+
+- Run 1637 completed 1,915 exact reads and both pairs of final checks
+  over 100 replacements on 16 shards. Concurrent compilers invalidated
+  timing. Run 1633 passed 138 steps and 123 tests without leaks, including
+  saturated maintenance, recovery worker exhaustion, duplicate admission,
+  release and reacquisition. Run 1638 passed the commit, proposal and
+  lost-reply disjoint QuePaxa cases with recovery isolation enabled.
+
 ### Published admission design
 
 The HTTP default keeps the existing read barrier for legacy tables.
@@ -171,6 +186,25 @@ Preserve stronger guarantees for `write`, `query` and `full_index`.
 Stable sessions, restores and externally owned decisions retain their
 completion protocols. Qualify decision delivery separately from the
 full-index comparison workload, which still waits for index visibility.
+
+### Recovery scheduling
+
+Transaction resolution and retirement share one duplicate check per
+server. A decision can be executing in only one of the two stages.
+Retiring sealed records uses ordinary maintenance workers and at most
+half their capacity. Recovery of unresolved records reserves two workers
+independently of retirement. Charge both against the runtime's aggregate
+thread budget at configuration time and create the executor on demand.
+Default reservations total 254 of 256. Custom profiles using the last
+two slots must rebalance them. Each accepted job records its executor
+for joining. Both executors use the same owner shutdown, cancellation
+and cleanup protocol.
+
+Start the resolution deadline at submission. A hash collision, capacity
+rejection or expired job cannot remove the durable work. A later owner
+can rediscover it. Under pressure a proposal that cannot hand off must
+continue ordinary delivery. This reserve isolates scheduling only.
+Qualification must still include contention for storage and peer RPCs.
 
 ### Admission and execution targets
 

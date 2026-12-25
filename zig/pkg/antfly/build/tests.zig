@@ -2711,6 +2711,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "backend runtime durable lane runs inline jobs",
         "backend runtime durable lane leaves inline failed jobs owned by caller",
         "backend runtime threaded durable lane rejects jobs after owner close",
+        "backend runtime threaded durable lane isolates bounded transaction recovery",
         "backend runtime API lane leases expose and release the interface",
         "backend runtime rejects API lane leases after shutdown begins",
         "backend runtime control lane leases are isolated from API leases",
@@ -9667,6 +9668,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "backend runtime rejects control lane leases after shutdown begins",
         "backend runtime separates native operation IO from outbound network IO",
         "backend runtime threaded durable lane rejects jobs after owner close",
+        "backend runtime threaded durable lane isolates bounded transaction recovery",
         "storage.sim_runtime.",
     };
     const sparse_unit_tests = b.addTest(.{

@@ -705,6 +705,7 @@ pub const Job = struct {
         commit_durable,
         maintenance,
         cleanup,
+        transaction_recovery,
     };
 
     pub fn execute(self: Job) !void {
@@ -2081,6 +2082,7 @@ const NativeDurableJobLane = struct {
     const Entry = struct {
         lane: *ThreadedDurableJobLane,
         job: Job,
+        executor: *IoImpl,
         future: Io.Future(void),
         completed: std.atomic.Value(bool) = .init(false),
         job_deinited: std.atomic.Value(bool) = .init(false),
@@ -2097,6 +2099,7 @@ const NativeDurableJobLane = struct {
 
     alloc: Allocator,
     io_impl: *IoImpl,
+    recovery_io: ?*IoImpl = null,
     owners: *OwnerRegistry,
     mutex: std.atomic.Mutex = .unlocked,
     reap_mutex: std.atomic.Mutex = .unlocked,
@@ -2133,6 +2136,7 @@ const NativeDurableJobLane = struct {
             self.reaper_future = null;
         }
         self.drainAll();
+        if (self.recovery_io) |executor| deinitIoLane(self.alloc, executor);
         self.entries.deinit(self.alloc);
         self.* = undefined;
     }
@@ -2147,6 +2151,7 @@ const NativeDurableJobLane = struct {
         entry.* = .{
             .lane = self,
             .job = job,
+            .executor = self.io_impl,
             .future = undefined,
         };
         errdefer self.alloc.destroy(entry);
@@ -2154,7 +2159,13 @@ const NativeDurableJobLane = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
-        entry.future = try self.io_impl.io().concurrent(runEntry, .{entry});
+        // One owner registry and one reaper cover both executors. Keep
+        // allocation lazy so embedded databases pay no recovery thread cost.
+        if (job.class == .transaction_recovery) {
+            if (self.recovery_io == null) self.recovery_io = try initIoLane(self.alloc, threaded_io_limits.backend_runtime_transaction_recovery);
+            entry.executor = self.recovery_io.?;
+        }
+        entry.future = try entry.executor.io().concurrent(runEntry, .{entry});
         self.entries.appendAssumeCapacity(entry);
     }
 
@@ -2323,7 +2334,7 @@ const NativeDurableJobLane = struct {
     }
 
     fn awaitAndDestroy(self: *ThreadedDurableJobLane, entry: *Entry) void {
-        _ = entry.future.await(self.io_impl.io());
+        _ = entry.future.await(entry.executor.io());
         if (entry.completed.swap(false, .acq_rel)) {
             _ = self.completed_count.fetchSub(1, .monotonic);
         }
@@ -2557,6 +2568,42 @@ test "backend runtime durable lane leaves inline failed jobs owned by caller" {
     try std.testing.expect(!ctx.deinit_called);
     Fns.deinit(&ctx);
     try std.testing.expect(ctx.deinit_called);
+}
+
+test "backend runtime threaded durable lane isolates bounded transaction recovery" {
+    if (comptime is_hostless) return error.SkipZigTest;
+    const Gate = struct {
+        wake: Io.Event = .unset,
+        released: std.atomic.Value(usize) = .init(0),
+        fn run(ptr: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            gate.wake.waitUncancelable(std.testing.io);
+        }
+        fn release(ptr: *anyopaque) void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            _ = gate.released.fetchAdd(1, .release);
+        }
+    };
+    // The reaper and one blocked maintenance job fill the ordinary lane.
+    var handle = try BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded, .lane_limits = .{ .durable_background = 2 } });
+    defer handle.deinit();
+    var gate: Gate = .{};
+    const jobs = handle.ptr().durable_jobs;
+    const owner = try handle.ptr().allocOwnerId();
+    defer {
+        gate.wake.set(std.testing.io);
+        jobs.closeOwner(owner);
+    }
+    var job: Job = .{ .owner_id = owner, .class = .maintenance, .ptr = &gate, .run = Gate.run, .deinit = Gate.release };
+    try jobs.submit(job);
+    try std.testing.expectError(error.ConcurrencyUnavailable, jobs.submit(job));
+    job.class = .transaction_recovery;
+    const capacity = threaded_io_limits.backend_runtime_transaction_recovery;
+    for (0..capacity) |_| try jobs.submit(job);
+    try std.testing.expectError(error.ConcurrencyUnavailable, jobs.submit(job));
+    gate.wake.set(std.testing.io);
+    jobs.drainOwner(owner);
+    try std.testing.expectEqual(@as(usize, 1 + capacity), gate.released.load(.acquire));
 }
 
 test "backend runtime threaded durable lane sees initialized jobs" {

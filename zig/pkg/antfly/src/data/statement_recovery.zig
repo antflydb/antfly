@@ -18,27 +18,60 @@
 const std = @import("std");
 const Probe = @import("statement_entry.zig").ParticipantProbe;
 
-// The bitset coalesces hints, but the number of hash buckets is not a
-// worker budget. Keep at least half of a shared lane available to other
-// jobs during recovery after an outage. Skipped hints remain durable.
-pub fn reserveHint(slots: *std.atomic.Value(u64), slot: u64, workers: u32) !void {
-    const capacity = @max(1, workers / 2);
-    var used = slots.load(.acquire);
-    while (true) {
-        if (used & slot != 0 or @popCount(used) >= capacity) return error.ResourceBudgetExceeded;
-        used = slots.cmpxchgWeak(used, used | slot, .acq_rel, .acquire) orelse return;
+// Coalesce duplicate work across both stages. Retirement uses at most
+// half the shared lane. Resolution has a separate worker budget and can
+// still run when retirement saturates its allowance.
+pub const HintAdmission = struct {
+    const recovery_capacity = @import("antfly_runtime_fs").threaded_io_limits.backend_runtime_transaction_recovery;
+
+    active: std.atomic.Value(u64) = .init(0),
+    recovering: std.atomic.Value(u64) = .init(0),
+
+    fn reserve(slots: *std.atomic.Value(u64), slot: u64, capacity: u32) !void {
+        var used = slots.load(.acquire);
+        while (true) {
+            if (used & slot != 0 or @popCount(used) >= capacity) return error.ResourceBudgetExceeded;
+            used = slots.cmpxchgWeak(used, used | slot, .acq_rel, .acquire) orelse return;
+        }
     }
-}
+
+    pub fn retirement(self: *@This(), slot: u64, workers: u32) !void {
+        try reserve(&self.active, slot, @min(workers / 2, @bitSizeOf(u64) - recovery_capacity));
+    }
+
+    pub fn recovery(self: *@This(), slot: u64) !void {
+        try reserve(&self.recovering, slot, recovery_capacity);
+        errdefer _ = self.recovering.fetchAnd(~slot, .release);
+        try reserve(&self.active, slot, 64);
+    }
+
+    pub fn releaseRetirement(self: *@This(), slot: u64) void {
+        _ = self.active.fetchAnd(~slot, .release);
+    }
+
+    pub fn releaseRecovery(self: *@This(), slot: u64) void {
+        self.releaseRetirement(slot);
+        _ = self.recovering.fetchAnd(~slot, .release);
+    }
+};
 
 test "retained read client search cohort bounds recovery fanout independently of hint hash" {
-    var slots = std.atomic.Value(u64).init(0);
-    try reserveHint(&slots, 1, 4);
-    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 1, 4));
-    try reserveHint(&slots, 1 << 63, 4);
-    try std.testing.expectError(error.ResourceBudgetExceeded, reserveHint(&slots, 2, 4));
-    _ = slots.fetchAnd(~@as(u64, 1), .release);
-    try reserveHint(&slots, 2, 4);
-    try std.testing.expectEqual(@as(u64, 1 << 63 | 2), slots.load(.acquire));
+    var slots: HintAdmission = .{};
+    try slots.retirement(1, 4);
+    try slots.retirement(2, 4);
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.retirement(4, 4));
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(1));
+    try slots.recovery(4);
+    try slots.recovery(1 << 63);
+    try std.testing.expectError(error.ResourceBudgetExceeded, slots.recovery(8));
+    slots.releaseRecovery(4);
+    try slots.recovery(8);
+    slots.releaseRecovery(8);
+    slots.releaseRecovery(1 << 63);
+    slots.releaseRetirement(1);
+    slots.releaseRetirement(2);
+    try std.testing.expectEqual(@as(u64, 0), slots.active.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), slots.recovering.load(.acquire));
 }
 
 pub fn retryStatementObservation(err: anyerror) bool {
