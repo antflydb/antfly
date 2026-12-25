@@ -2025,8 +2025,12 @@ destination does not add a retained key dependency.
 For each local `managed_afe` row, retain the version 2 report's
 `managed_restore` object. It records the checks file digest, verified
 probe count, ordinary table names and each managed table's file and
-policy identities, cipher suites and key descriptors. The verifier
-reconciles these with the independent retention audit and with mirrors.
+policy identities, cipher suites and key descriptors. Local, S3 and GCS
+drills must also report both `directory_key_required` and
+`wrong_directory_owner_rejected` as true. Each drill checks the exact
+native errors on read-only opens without a keyring and with a different
+owner, then reopens the same directory with the approved credentials.
+The verifier reconciles these with the independent retention audit and with mirrors.
 The same checks file must describe the same tables and number of probes
 across local, S3 and GCS receipts. Regenerate older version 2 managed
 receipts that lack this evidence. A version 1 summary cannot qualify a

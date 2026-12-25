@@ -506,7 +506,7 @@ def restore_managed_archive(
         raise VerificationError("expected an authenticated managed archive payload")
     try:
         EnvelopeDependency.read(protection, "managed_afe", required=True)
-        tables, recovery_sources = managed_dependencies(
+        proof, recovery_sources = managed_dependencies(
             {**config, "sha256": args.archive_sha256},
             work,
             archive,
@@ -515,9 +515,8 @@ def restore_managed_archive(
             checks=checks,
         )
         managed = {
+            **proof,
             "checks_sha256": checks_sha256,
-            "verified_probe_count": len(config["probes"]),
-            "tables": tables,
             "ordinary_tables": config.get("ordinary_tables", []),
         }
         validate_managed_restore(managed, config)

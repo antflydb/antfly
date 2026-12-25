@@ -1755,25 +1755,34 @@ def match_local_inventory(
                 inventory_dir, members_in_root, copies
             ):
                 raise ValueError("restore spool coverage differs from inventory")
-            if require_voter_controls:
-                # A detached retirement plan may have no voter recovery section.
-                # Replay the mounted count before accepting its control sets.
-                envelopes = [
-                    Path(os.path.abspath(inventory_dir / item["path"]))
-                    for item in members_in_root
-                    if item["format"] == "directory_key"
-                ]
+            if require_voter_controls or "envelope_count" in coverage:
+                # Reconcile observed walks even in inventory-only plans. A
+                # count alone cannot distinguish two same-sized generations.
+                envelopes = {}
+                for item in members_in_root:
+                    if item["format"] != "directory_key":
+                        continue
+                    path = Path(os.path.abspath(inventory_dir / item["path"]))
+                    if (
+                        path == root
+                        or path.name != "directory.key"
+                        or path in envelopes
+                    ):
+                        raise ValueError("invalid or duplicate directory envelope path")
+                    envelopes[path] = item["sha256"]
                 count = coverage.get("envelope_count")
-                if (
-                    type(count) is not int
-                    or count <= 0
-                    or count != len(envelopes)
-                    or count != len(set(envelopes))
-                    or any(path.name != "directory.key" for path in envelopes)
-                ):
+                if type(count) is not int or count <= 0 or count != len(envelopes):
                     raise ValueError(
                         "directory envelope coverage differs from inventory"
                     )
+                # The same root must have the same membership. Nested walks
+                # may cover a subset, but must agree on every shared file.
+                bindings.append((("directory_walk", root), frozenset(envelopes)))
+                bindings.extend(
+                    (("directory_mount", path), digest)
+                    for path, digest in envelopes.items()
+                )
+            if require_voter_controls:
                 for family in VOTER_CONTROL_FAMILIES:
                     refs = check_voter_controls(
                         inventory_dir, members_in_root, copies, family=family

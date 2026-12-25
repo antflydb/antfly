@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from recovery.authority import open_pinned, pin_file, read_managed_proof
+from recovery.generations import current_generations, scratch_identity
 from recovery.key_dependency import confirm_active_dependencies
 from recovery.evidence import (
     canonical_json_sha256 as recovery_json_sha256,
@@ -80,6 +81,36 @@ def check_managed_recovery_rows(db, probes):
             raise ValueError("recovered decrypted value differs from expected digest")
 
 
+def check_directory_access(af, database, mount):
+    """Prove the restored root requires its key and authenticates its owner."""
+    pins = (scratch_identity(database), *pin_file(database / "directory.key"))
+    other = (
+        "recovery-control"
+        if mount["directory_owner"] != "recovery-control"
+        else "alternate"
+    )
+    for options, diagnostic in (
+        ({"storage": mount["storage"]}, "LsmDirectoryKeyRequired"),
+        (
+            {**mount, "directory_owner": other},
+            "could not authenticate the directory owner and keyring: InvalidDirectoryCredentials",
+        ),
+    ):
+        try:
+            probe = af.open(database, mode=af.OpenMode.READONLY, **options)
+        except af.errors.InvalidArgumentError as exc:
+            if exc.message != diagnostic:
+                raise ValueError("unexpected directory rejection diagnostic") from None
+        else:
+            probe.close()
+            raise ValueError(
+                "managed directory opened without the required credentials"
+            )
+        if not current_generations(pins):
+            raise ValueError("managed directory changed during rejection checks")
+    return pins
+
+
 def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sha256):
     """Run the SDK inside the verifier's bounded child process."""
     import antfly_embedded as af
@@ -106,6 +137,9 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
             staging_dir=scratch,
             source_sha256=archive_sha256,
         )
+    # Inventory-only workers do not receive a directory keyring. Recovery
+    # drills must fail both controls and then open the same root successfully.
+    pins = check_directory_access(af, database, mount) if checks else ()
     with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         if set(db.list_tables()) != initial_tables.union(tables, ordinary_tables):
@@ -114,9 +148,14 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
             # Generic handles reject protected tables even with authority mounted.
             with db.open_table(name):
                 pass
-        return verify_restored_tables(
+        report = verify_restored_tables(
             db, tables, operator, checks[0]["probes"] if checks else None
         )
+    if checks:
+        if not current_generations(pins):
+            raise ValueError("managed directory changed during cold recovery")
+        report.update(directory_key_required=True, wrong_directory_owner_rejected=True)
+    return report
 
 
 def verify_restored_tables(db, tables, operator, probes):

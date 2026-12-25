@@ -540,6 +540,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
 def test_managed_recovery_checks_public_column_reader(monkeypatch, fault):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
     import managed_restore_worker as worker
+
     from antfly_embedded.errors import InvalidArgumentError
 
     monkeypatch.setattr(worker, "checked_proof", lambda probe, field: field)
@@ -738,6 +739,8 @@ def _drill_pinned_managed_rows(
     assert receipt["version"] == version
     assert receipt["recovery_role_id"] == role
     assert receipt["managed_restore"] == observation["managed_restore"]
+    assert receipt["managed_restore"]["directory_key_required"] is True
+    assert receipt["managed_restore"]["wrong_directory_owner_rejected"] is True
     assert receipt["managed_restore"]["verified_probe_count"] == 2
     assert receipt["managed_restore"]["checks_sha256"] == hashlib.sha256(checks_path.read_bytes()).hexdigest()
     assert {table["table"] for table in receipt["managed_restore"]["tables"]} == set(probes)

@@ -2832,6 +2832,101 @@ def _add_offline_scope(voter_plan, directory="offline", owner="node-offline"):
     return report
 
 
+@pytest.fixture
+def directory_walk_plan(voter_plan, inventories):
+    # Keep the audited voter directories without requiring restart evidence.
+    plan, _, _, _ = inventories
+    plan["version"] = 3
+    del plan["voter_recovery"]
+    return inventories
+
+
+@pytest.mark.parametrize("count", [None, True, 0, 2, 4, 3])
+def test_inventory_only_replays_reported_directory_count(directory_walk_plan, count):
+    _, reports, write, now = directory_walk_plan
+    reports["local"]["directory_envelope_coverage"][0]["envelope_count"] = count
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if count == 3:
+        assert result["status"] == evidence.CLEAR
+        assert "dependency_manifest" in result
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["unverified_scopes"] == ["local"]
+        assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("path", ["replica/1/./directory.key", "replica/2/other.key"])
+def test_directory_walk_requires_distinct_envelope_files(
+    directory_walk_plan, tmp_path, path
+):
+    plan, reports, write, now = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    file = tmp_path / local["inventory"]
+    inventory = json.loads(file.read_bytes())
+    inventory["copies"][2]["path"] = path
+    raw = json.dumps(inventory).encode()
+    file.write_bytes(raw)
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+
+
+@pytest.mark.parametrize("change", ["same", "rewrap", "other_member", "different_root"])
+def test_fleet_compares_directory_walks_without_mount_access(
+    directory_walk_plan, tmp_path, change
+):
+    plan, reports, write, now = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    second = deepcopy(local)
+    second.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    plan["scopes"].append(second)
+    mirror = reports["mirror"] = deepcopy(reports["local"])
+    inventory = json.loads((tmp_path / local["inventory"]).read_bytes())
+    # Distinct inventory names and order do not change the covered stores.
+    inventory["copies"].reverse()
+    mirror["copies"].reverse()
+    item, copy = inventory["copies"][0], mirror["copies"][0]
+    item["ref"] = copy["ref"] = "mirror-store"
+    if change == "rewrap":
+        item["sha256"] = copy["expected_sha256"] = "ee" * 32
+        copy.update(wrapping_key_id="old", status="requires_key")
+        mirror["status"] = evidence.DEPENDENCY
+        # An independently audited subdirectory still names the same file.
+        root = str(tmp_path / "replica/3")
+        second["scope"]["directory_envelope_roots"] = [root]
+        mirror["directory_envelope_coverage"][0].update(path=root, envelope_count=1)
+    elif change == "other_member":
+        item["path"] = "replica/other/directory.key"
+    elif change == "different_root":
+        root = str(tmp_path / "other")
+        second["scope"]["directory_envelope_roots"] = [root]
+        mirror["directory_envelope_coverage"][0]["path"] = root
+        for member in inventory["copies"]:
+            member["path"] = member["path"].replace("replica/", "other/")
+        item["sha256"] = copy["expected_sha256"] = "ee" * 32
+    raw = json.dumps(inventory).encode()
+    (tmp_path / second["inventory"]).write_bytes(raw)
+    second["inventory_sha256"] = mirror["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if change in ("same", "different_root"):
+        assert result["status"] == evidence.CLEAR
+        return
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+    if change == "rewrap":
+        key = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert key["dependencies"] == [
+            dict(scope_id="mirror", ref="mirror-store", format="directory_key")
+        ]
+
+
 @pytest.mark.parametrize("detached", [True, False])
 def test_fleet_reconciles_live_siblings_before_retained_classification(
     voter_plan, detached
@@ -4823,6 +4918,8 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
             inventory_sha256=digest,
             managed_restore=dict(
                 checks_sha256="db" * 32,
+                directory_key_required=True,
+                wrong_directory_owner_rejected=True,
                 verified_probe_count=2,
                 tables=deepcopy(tables),
                 ordinary_tables=["ordinary"],
@@ -4901,6 +4998,8 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
         ] == [
             dict(
                 checks_sha256="db" * 32,
+                directory_key_required=True,
+                wrong_directory_owner_rejected=True,
                 verified_probe_count=2,
                 managed_table_count=2,
                 ordinary_table_count=1,
@@ -7403,6 +7502,8 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             tables.append(row)
         recovery = restore["managed_restore"] = dict(
             checks_sha256=pin["managed_checks_sha256"],
+            directory_key_required=True,
+            wrong_directory_owner_rejected=True,
             verified_probe_count=2,
             ordinary_tables=["ordinary"],
             tables=tables,
@@ -7421,6 +7522,8 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         pin["probe_count"] = recovery["verified_probe_count"] = 2
         for field, value in (
             ("checks_sha256", "cd" * 32),
+            ("directory_key_required", False),
+            ("wrong_directory_owner_rejected", 1),
             ("verified_probe_count", 1),
             ("ordinary_tables", []),
             ("tables", tables[:1]),
@@ -7888,6 +7991,8 @@ def pinned_managed_s3_receipt(audit, tmp_path):
         role + "drill",
         managed_restore=dict(
             checks_sha256=pin["managed_checks_sha256"],
+            directory_key_required=True,
+            wrong_directory_owner_rejected=True,
             verified_probe_count=2,
             ordinary_tables=copy["ordinary_tables"],
             tables=deepcopy(copy["managed_tables"][::-1]),
@@ -7926,6 +8031,8 @@ def test_managed_checks_bind_same_probes_across_clouds(inventories, tmp_path, ch
         ]
         assert proof["managed_restore"] == {
             "checks_sha256": pin["managed_checks_sha256"],
+            "directory_key_required": True,
+            "wrong_directory_owner_rejected": True,
             "verified_probe_count": pin["probe_count"],
             "managed_table_count": len(managed["tables"]),
             "ordinary_table_count": len(managed["ordinary_tables"]),
@@ -8013,6 +8120,8 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         "recovered_at": report["completed_at"],
         "managed_restore": {
             "checks_sha256": pin["managed_checks_sha256"],
+            "directory_key_required": True,
+            "wrong_directory_owner_rejected": True,
             "verified_probe_count": pin["probe_count"],
             "managed_table_count": len(copy["managed_tables"]),
             "ordinary_table_count": len(copy["ordinary_tables"]),

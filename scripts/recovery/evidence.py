@@ -759,6 +759,10 @@ class RecoveryReceiptIndex:
         # Keep temporary wrapping keys and probe contents out of the manifest.
         if managed_restore is not None:
             row["backup_recovery"]["managed_restore"] = {
+                "directory_key_required": managed_restore["directory_key_required"],
+                "wrong_directory_owner_rejected": managed_restore[
+                    "wrong_directory_owner_rejected"
+                ],
                 "checks_sha256": managed_restore["checks_sha256"],
                 "verified_probe_count": managed_restore["verified_probe_count"],
                 "managed_table_count": len(managed_restore["tables"]),

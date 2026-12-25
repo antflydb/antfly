@@ -711,3 +711,56 @@ def test_managed_restore_rechecks_dependencies_after_rows(monkeypatch, changed):
     db = SimpleNamespace(protected_table=table)
     with pytest.raises(ValueError, match="active dependencies changed"):
         worker.verify_restored_tables(db, list(active), b"operator", [{}])
+
+
+@pytest.mark.parametrize("control", ["without_key", "wrong_owner"])
+@pytest.mark.parametrize("fault", ["opened", "other_error", "replaced", "none"])
+def test_managed_restore_requires_both_directory_denials(tmp_path, control, fault):
+    import managed_restore_worker as worker
+
+    class InvalidArgumentError(Exception):
+        def __init__(self, message):
+            self.message = message
+
+    envelope = tmp_path / "directory.key"
+    envelope.write_bytes(b"original")
+    mount = dict(
+        storage="directory",
+        directory_owner="recovery-control",
+        directory_keyring="keys",
+    )
+    calls = []
+
+    def probe(path, *, mode, **options):
+        assert path == tmp_path and mode == "readonly"
+        if calls:
+            assert options["directory_owner"] != mount["directory_owner"]
+            assert options["directory_keyring"] == mount["directory_keyring"]
+            step = "wrong_owner"
+            reason = "could not authenticate the directory owner and keyring: InvalidDirectoryCredentials"
+        else:
+            assert options == {"storage": "directory"}
+            step = "without_key"
+            reason = "LsmDirectoryKeyRequired"
+        calls.append(step)
+        if step == control:
+            if fault == "opened":
+                return SimpleNamespace(close=lambda: calls.append("closed"))
+            if fault == "other_error":
+                raise InvalidArgumentError("unrelated failure")
+            if fault == "replaced":
+                envelope.write_bytes(b"replacement")
+        raise InvalidArgumentError(reason)
+
+    af = SimpleNamespace(
+        open=probe,
+        errors=SimpleNamespace(InvalidArgumentError=InvalidArgumentError),
+        OpenMode=SimpleNamespace(READONLY="readonly"),
+    )
+    if fault == "none":
+        worker.check_directory_access(af, tmp_path, mount)
+        assert calls == ["without_key", "wrong_owner"]
+    else:
+        with pytest.raises(ValueError, match="directory"):
+            worker.check_directory_access(af, tmp_path, mount)
+        assert calls[-1] == ("closed" if fault == "opened" else control)

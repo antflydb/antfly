@@ -279,9 +279,22 @@ def match_archive_payload(pin, report, copy):
     return archive, retained, lite["file_protection"]
 
 
+def require_directory_checks(report):
+    """Require both native controls in the worker result and any replayed receipt."""
+    if (
+        not isinstance(report, dict)
+        or report.get("directory_key_required") is not True
+        or report.get("wrong_directory_owner_rejected") is not True
+    ):
+        raise ValueError("incomplete managed directory recovery checks")
+
+
 def validate_managed_restore(managed, inventory):
     """Check the cold-read proof before publication and again on fleet replay."""
-    if not isinstance(managed, dict) or managed.keys() != {
+    require_directory_checks(managed)
+    if managed.keys() != {
+        "directory_key_required",
+        "wrong_directory_owner_rejected",
         "checks_sha256",
         "verified_probe_count",
         "tables",
@@ -495,6 +508,7 @@ def repository_member_digest(path, info):
 
 
 def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
+    """Return inventory rows, or the worker's verified recovery proof when probing."""
     options, operator, observed = managed_inputs(profile)
     tables, ordinary_tables = managed_table_inventory(copy)
     request = [options, tables, ordinary_tables]
@@ -519,11 +533,13 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             scratch=scratch,
         )
     if checks is not None:
+        require_directory_checks(dependencies)
         if not valid_cipher_count(dependencies["verified_probe_count"]) or dependencies[
             "verified_probe_count"
         ] != len(checks["probes"]):
             raise ValueError("incomplete managed recovery check")
-        dependencies = dependencies["tables"]
+        proof = dependencies
+        dependencies = proof["tables"]
     if not isinstance(dependencies, list) or len(dependencies) != len(tables):
         raise ValueError("incomplete managed dependency report")
     results = []
@@ -555,4 +571,11 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
             entry["key_dependencies"] = table["key_dependencies"]
         results.append(entry)
     managed_descriptors(results, required=checks is not None)
+    if checks is not None:
+        return {
+            "directory_key_required": proof["directory_key_required"],
+            "wrong_directory_owner_rejected": proof["wrong_directory_owner_rejected"],
+            "verified_probe_count": proof["verified_probe_count"],
+            "tables": results,
+        }, observed
     return results, observed
