@@ -260,12 +260,32 @@ pub fn deviceWindowStoreTokens(window: usize, max_suffix_tokens: usize, end_limi
 }
 pub const device_window_decode_headroom_tokens: usize = 1024;
 
+/// Whether a sliding layer of a request that ends at `end_limit_tokens` keeps
+/// its full history on the device all the same. Below sixteen windows of rows
+/// a window store saves little, and a request that short replays its decode
+/// steps over rows that never move, however many tokens it generates. The
+/// rule depends on the window and the request alone, so request setup,
+/// admission and the device storage reach the same answer.
+pub fn deviceWindowKeepsHistory(window: usize, end_limit_tokens: usize) !bool {
+    if (end_limit_tokens == 0) return false;
+    const keep = std.mem.alignForward(usize, try std.math.add(usize, window, 16), 16);
+    return std.mem.alignForward(usize, end_limit_tokens, 16) <= try std.math.mul(usize, keep, device_window_history_windows);
+}
+pub const device_window_history_windows: usize = 16;
+
 test "a device window store holds the window, one write and decode headroom, bounded by the request" {
     try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 0));
     try std.testing.expectEqual(@as(usize, 528 + 16 + 1024), try deviceWindowStoreTokens(512, 1, 0));
     try std.testing.expectEqual(@as(usize, 96), try deviceWindowStoreTokens(512, 31, 95));
     try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 262144));
     try std.testing.expectError(error.Overflow, deviceWindowStoreTokens(std.math.maxInt(usize) - 8, 1, 0));
+    // A request of at most sixteen windows of rows keeps its history; a
+    // longer one, or one whose end is unknown, keeps the window.
+    try std.testing.expect(try deviceWindowKeepsHistory(1024, 16 * 1040));
+    try std.testing.expect(!try deviceWindowKeepsHistory(1024, 16 * 1040 + 1));
+    try std.testing.expect(try deviceWindowKeepsHistory(512, 8000));
+    try std.testing.expect(!try deviceWindowKeepsHistory(512, 8449));
+    try std.testing.expect(!try deviceWindowKeepsHistory(512, 0));
 }
 
 pub const KvSuffixWrite = struct {

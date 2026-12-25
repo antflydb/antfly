@@ -4232,7 +4232,12 @@ fn estimateGptGenerationWithVerification(
         if (window_cuda_kv) {
             const layer_pair_bytes = kv_dtype.bytesForTokenPairChecked(config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer)) catch
                 return error.ResourceLimitExceeded;
-            const layer_tokens = if (config.layerUsesSlidingAttention(layer))
+            // The storage decides by the request's own last token, at most
+            // a page below this aligned length: budget the history a page
+            // past the boundary so the estimate is never the smaller.
+            const layer_tokens = if (config.layerUsesSlidingAttention(layer) and
+                !(storage_runtime.deviceWindowKeepsHistory(config.sliding_window, page_aligned_tokens -| generation_kv_page_size_tokens) catch
+                    return error.ResourceLimitExceeded))
                 storage_runtime.deviceWindowStoreTokens(config.sliding_window, generationMaxInflightTokens(prefill_chunk_size), page_aligned_tokens) catch
                     return error.ResourceLimitExceeded
             else

@@ -5340,6 +5340,9 @@ pub const CudaCompute = struct {
     debug_cuda_decode_scalars_auto_advance_blocked: bool = false,
     debug_cuda_decode_scalars_upload_deferred: bool = false,
     debug_cuda_graph_decode_kv_seq_len: usize = 0,
+    /// A windowed KV layer's rows end before the request does: a captured
+    /// decode step holds their addresses, so this request's steps are launched.
+    kv_window_replay_blocked: bool = false,
     debug_cuda_graph_capture_workspace: CaptureWorkspace = .{},
     capturing_decoder_banks: DecoderBankSet = .{},
     capturing_command_banks: DecoderReplayScratch.Mask = .empty,
@@ -10783,6 +10786,7 @@ pub const CudaKvDeviceStorage = struct {
         layer.window_base_tokens = 0;
         layer.window_store_tokens = 0;
         layer.capacity_tokens = capacity;
+        self.compute.kv_window_replay_blocked = false;
         self.compute.stats.device_kv_window_materializations += 1;
     }
 
@@ -10806,9 +10810,11 @@ pub const CudaKvDeviceStorage = struct {
             const needed = try neededBlockCount(write.total_token_count, write.page_size_tokens);
             break :blk needed != 0 and blocks.len >= needed and blockTableIsIdentity(blocks, needed);
         } else false;
+        const end_limit = if (identity) @max(write.device_capacity_limit_tokens, self.forcedCapacityTokens(write.logical_blocks.?, write.page_size_tokens) orelse 0) else 0;
         const requested = write.allow_swa_ring and write.max_inflight_tokens != 0 and write.sliding_window != 0 and
             self.dtype == .f16 and layer.compressed_format != null and self.cold_bank == null and self.match_binding == null and
-            layer.capacity_owners[0] == null and layer.capacity_owners[1] == null and !write.sequence_owned_global and identity;
+            layer.capacity_owners[0] == null and layer.capacity_owners[1] == null and !write.sequence_owned_global and identity and
+            !try kv_storage_runtime.deviceWindowKeepsHistory(write.sliding_window, end_limit);
         if (layer.windowed()) {
             const continues = layer.window_sequence == write.sequence_id and start != 0;
             if (continues) {
@@ -10822,11 +10828,25 @@ pub const CudaKvDeviceStorage = struct {
 
         const window = if (start == 0) write.sliding_window else layer.window_tokens;
         const keep_from = std.mem.alignBackward(usize, start -| (window + 1), 16);
-        const end_limit = @max(write.device_capacity_limit_tokens, self.forcedCapacityTokens(write.logical_blocks.?, write.page_size_tokens) orelse 0);
         if (layer.windowed() and start != 0) {
             // A rewrite below the kept rows would need history that is gone.
             if (start -| (window + 1) < layer.window_base_tokens) return error.CudaKvWindowHistoryDropped;
-            if (write.total_token_count <= layer.window_base_tokens + layer.window_store_tokens) return true;
+            // A chunk of the prompt leaves the decode room behind it, so a
+            // short answer's replayed steps find their rows in place. A
+            // decode row moves the store only when it is full.
+            const end = layer.window_base_tokens + layer.window_store_tokens;
+            const room = if (write.suffix_token_count <= 1)
+                0
+            else if (end_limit == 0)
+                kv_storage_runtime.device_window_decode_headroom_tokens
+            else
+                @min(kv_storage_runtime.device_window_decode_headroom_tokens, end_limit -| write.total_token_count);
+            if (write.total_token_count + room <= end or
+                (write.total_token_count <= end and keep_from <= layer.window_base_tokens))
+            {
+                if (write.suffix_token_count > 1) self.compute.kv_window_replay_blocked = end_limit == 0 or end_limit > end;
+                return true;
+            }
         }
         const was_windowed = layer.windowed();
         const old_base = if (was_windowed and start != 0) layer.window_base_tokens else keep_from;
@@ -10882,6 +10902,7 @@ pub const CudaKvDeviceStorage = struct {
         layer.v = try windowView(layer.window_v, new_base, store_tokens, layer.value_row_bytes);
         layer.capacity_tokens = try checkedAdd(new_base, store_tokens);
         if (start == 0) layer.token_count = 0;
+        if (start == 0 or write.suffix_token_count > 1) self.compute.kv_window_replay_blocked = end_limit == 0 or end_limit > layer.capacity_tokens;
         return true;
     }
 
@@ -11195,6 +11216,7 @@ pub const CudaKvDeviceStorage = struct {
         var windows = self.layers.valueIterator();
         while (windows.next()) |layer| if (layer.windowed() and layer.window_sequence == sequence_id) {
             layer.token_count = 0;
+            self.compute.kv_window_replay_blocked = false;
         };
         // Global physical pages are reused by the logical pool's bounded
         // free list. No layer/map metadata or physical buffer is retired per page.
@@ -18302,6 +18324,10 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.gemma4.request_replay_disabled) return false;
     if (self.debug_cuda_graph_capture_active) return error.InvalidCudaState;
+    if (self.kv_window_replay_blocked) {
+        if (cudaRequestDecodeGraphReplayMode(self) == .required) return error.CudaGraphReplayRequired;
+        return false;
+    }
     if (self.debug_cuda_graph_capture_inhibit_once) {
         self.debug_cuda_graph_capture_inhibit_once = false;
         return false;
@@ -40141,6 +40167,69 @@ test "CUDA prefill KV reservation preserves allocations and page table through a
     storage.releaseSequenceStorage(0);
     try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
     try std.testing.expectEqual(baseline, compute.ctx.device_allocations.snapshot().physical_live);
+}
+
+test "CUDA windowed layer leaves a short answer its decode rows after the prompt and blocks replay when the request outruns them" {
+    if (!platform.env.getenvBool("ANTFLY_TEST_CUDA_REPEAT")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    var storage: CudaKvDeviceStorage = .{ .allocator = a, .compute = &compute, .dtype = .f16 };
+    defer storage.deinit();
+    const window: usize = 64;
+    const chunk: usize = 32;
+    var blocks: [512]u32 = undefined;
+    for (&blocks, 0..) |*block, index| block.* = @intCast(index);
+    const store_tokens = try kv_storage_runtime.deviceWindowStoreTokens(window, chunk, 0);
+    var write = kv_storage_runtime.KvSuffixWrite{
+        .sequence_id = 0,
+        .layer_index = 0,
+        .total_token_count = chunk,
+        .suffix_token_count = chunk,
+        .device_capacity_tokens = 16 * (window + 16),
+        .device_capacity_limit_tokens = 16 * (window + 16),
+        .position_offset = 0,
+        .num_kv_heads = 1,
+        .head_dim = 16,
+        .sliding_window = window,
+        .max_inflight_tokens = chunk,
+        .allow_swa_ring = true,
+        .logical_blocks = &blocks,
+        .page_size_tokens = 16,
+    };
+    // Sixteen windows of rows are kept whole: nothing moves under a replayed step.
+    try std.testing.expect(!(try storage.ensureLayer(write)).windowed());
+    try std.testing.expect(!compute.kv_window_replay_blocked);
+    storage.releaseSequenceStorage(0);
+    // A longer request keeps the window. While more of it is to come than
+    // the store holds, a decode step would be launched, not replayed.
+    const limit: usize = 8192;
+    write.device_capacity_tokens = limit;
+    write.device_capacity_limit_tokens = limit;
+    var total: usize = 0;
+    while (total < limit - 2 * chunk) : (total += chunk) {
+        write.total_token_count = total + chunk;
+        const layer = try storage.ensureLayer(write);
+        try std.testing.expect(layer.windowed());
+        try std.testing.expectEqual(store_tokens, layer.window_store_tokens);
+        const room = @min(kv_storage_runtime.device_window_decode_headroom_tokens, limit - (total + chunk));
+        try std.testing.expect(layer.capacity_tokens >= total + chunk + room);
+        try std.testing.expectEqual(layer.capacity_tokens < limit, compute.kv_window_replay_blocked);
+        layer.token_count = total + chunk;
+    }
+    // The prompt ended 64 tokens short of the request: the answer's rows are in place.
+    try std.testing.expect(!compute.kv_window_replay_blocked);
+    try std.testing.expectEqual(@as(usize, 1), compute.stats.device_kv_window_allocations);
+    const layer = storage.layers.getPtr(try storage.layerKey(0, 0)).?;
+    const epoch = storage.capacity_epoch;
+    write.suffix_token_count = 1;
+    while (total < limit) : (total += 1) {
+        write.total_token_count = total + 1;
+        _ = try storage.ensureLayer(write);
+        layer.token_count = total + 1;
+    }
+    try std.testing.expectEqual(epoch, storage.capacity_epoch);
+    storage.releaseSequenceStorage(0);
 }
 
 test "CUDA sliding layer keeps its window's rows as the sequence grows and returns to full history for a second sequence" {

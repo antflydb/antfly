@@ -89,6 +89,34 @@ pub fn cudaWindowConfig(config: Config) bool {
     return config.family == .gemma and config.sliding_window > 0 and config.hasMixedSlidingAndGlobalAttentionLayers();
 }
 
+/// The window a CUDA request's sliding layers may keep in place of their
+/// history, zero when the model or the process setting rules it out.
+pub fn cudaWindowRows(config: Config) usize {
+    if (comptime !@import("build_options").enable_cuda) return 0;
+    return if (cudaWindowConfig(config) and !slidingTrimForced() and cudaWindowEnabled()) @intCast(config.sliding_window) else 0;
+}
+
+/// Whether a request of `prompt_rows` and `output_rows` may replay its decode
+/// steps on CUDA. A window store holds the prompt's last rows and
+/// `device_window_decode_headroom_tokens` of answer; a longer answer moves
+/// rows mid-decode, which a captured step holding their addresses cannot
+/// follow, so that request's steps are launched one by one.
+pub fn cudaWindowAllowsReplay(device_window: usize, prompt_rows: usize, output_rows: usize) bool {
+    const storage_runtime = @import("../runtime/kv/storage_runtime.zig");
+    if (device_window == 0 or output_rows <= storage_runtime.device_window_decode_headroom_tokens) return true;
+    return storage_runtime.deviceWindowKeepsHistory(device_window, prompt_rows +| output_rows) catch false;
+}
+
+test "a CUDA request whose answer outruns its window store does not replay, and a short request keeps its history and does" {
+    // E2B's window: 16 windows of rows are 8,448 tokens.
+    try std.testing.expect(cudaWindowAllowsReplay(0, 100000, 8192));
+    try std.testing.expect(cudaWindowAllowsReplay(512, 100000, 1024));
+    try std.testing.expect(!cudaWindowAllowsReplay(512, 100000, 1025));
+    try std.testing.expect(cudaWindowAllowsReplay(512, 100, 4096));
+    try std.testing.expect(cudaWindowAllowsReplay(512, 4352, 4096));
+    try std.testing.expect(!cudaWindowAllowsReplay(512, 4353, 4096));
+}
+
 pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType) bool {
     if (comptime !@import("build_options").enable_cuda) return false;
     return dtype == .f16 and cudaWindowConfig(config) and
@@ -339,6 +367,8 @@ pub const PagedReplayRequest = struct {
     checkpoint: bool,
     exact_history: bool,
     allow_default: bool,
+    /// `cudaWindowRows` of the model.
+    device_window: usize = 0,
 };
 
 /// Install the backend and logical-state bounds together before any KV writes.
@@ -349,6 +379,7 @@ pub fn preparePagedReplay(backend: *const ComputeBackend, state: *DecodeState, d
         !request.exclusive or request.compiled or request.speculative or request.shared_prefix or request.checkpoint or
         !request.exact_history or dtype != .f16 or !state.isPaged() or
         state.total_tokens != 0 or state.sequence_id != null) return;
+    if (!cudaWindowAllowsReplay(request.device_window, prompt_rows, output_rows)) return;
     const fit_probe = @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE");
     state.cuda_request_replay_capacity = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.configureGemma4RequestReplayCapacity(
         backend,

@@ -3679,6 +3679,7 @@ pub const NativeGenerationPipeline = struct {
             .exact_history = config.kv_cache_mode == .exact_hybrid,
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
+            .device_window = if (self.cb.kind() == .cuda) decoder_storage.cudaWindowRows(self.gpt_config) else 0,
         }, prompt_token_count, max_tokens);
         const lookup_fallback = if (config.prompt_lookup)
             self.promptLookupFallback(config, decode_state, max_seq, has_images or has_audio or video_bytes != null, native_checkpoint)
