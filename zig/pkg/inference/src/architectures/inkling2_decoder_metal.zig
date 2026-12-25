@@ -207,7 +207,10 @@ pub const Decoder = struct {
             .text = text,
             .schedule = try checkpoint.compileVisits(text),
             .endpoints = try switch (source) {
-                .safetensors => |weights| Endpoints.load(a, runtime, weights),
+                // The vocabulary head takes the same Q8 storage unless
+                // ANTFLY_INKLING2_METAL_BF16_HEAD=1.
+                .safetensors => |weights| Endpoints.load(a, runtime, weights, q8_attention and
+                    !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_METAL_BF16_HEAD", false)),
                 .gguf => |weights| Endpoints.loadGguf(a, runtime, weights),
             },
             .layers = undefined,

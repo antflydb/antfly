@@ -20,6 +20,9 @@ const metal = @import("../backends/metal_runtime.zig");
 const tensors = @import("../backends/metal_tensor.zig");
 const Tensor = tensors.MetalTensor;
 
+const layout = @import("inkling2_attention_weights.zig");
+const QuantizedHead = struct { payloads: [5][]const u8 };
+
 pub const Endpoints = struct {
     weights: [5]Tensor,
     adapter_numerics: bool = false,
@@ -31,8 +34,21 @@ pub const Endpoints = struct {
     epsilon: f32,
     softcap: f32,
 
-    pub fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const checkpoint.Checkpoint) !Endpoints {
+    /// `q8_head` stores the vocabulary projection as GGUF Q8_0 blocks
+    /// (`layout.quantizeQ8Blocks`), its only resident copy, and takes the
+    /// GGUF load's Q8 head program.
+    pub fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const checkpoint.Checkpoint, q8_head: bool) !Endpoints {
         const text = source.config.value.text_config;
+        if (q8_head) {
+            const payloads = [5][]const u8{
+                try source.reader.rawTensorBytes("model.llm.embed.weight"),
+                try source.reader.rawTensorBytes("model.llm.embed_norm.weight"),
+                try source.reader.rawTensorBytes("model.llm.attn_res.output_query"),
+                try source.reader.rawTensorBytes("model.llm.norm.weight"),
+                try source.reader.rawTensorBytes("model.llm.unembed.weight"),
+            };
+            return loadFrom(a, runtime, text.hidden_size, text.unpadded_vocab_size, text.rms_norm_eps, text.final_logit_softcapping, QuantizedHead{ .payloads = payloads });
+        }
         return fromBytes(a, runtime, text.hidden_size, text.unpadded_vocab_size, text.rms_norm_eps, text.final_logit_softcapping, .{
             try source.reader.rawTensorBytes("model.llm.embed.weight"),
             try source.reader.rawTensorBytes("model.llm.embed_norm.weight"),
@@ -62,7 +78,18 @@ pub const Endpoints = struct {
         var count: usize = 0;
         errdefer for (result.weights[0..count]) |*weight| weight.deinit();
         for (&result.weights, dtypes, elements, 0..) |*weight, dtype, len, index| {
-            if (@TypeOf(source) != [5][]const u8 and (index == 0 or index == 4)) {
+            if (@TypeOf(source) == QuantizedHead and index == 4) {
+                const bf16 = source.payloads[4];
+                if (bf16.len < len * 2) return error.InvalidShape;
+                const blocks = try scratch.allocator().alloc(u8, len / layout.q8_block_values * layout.q8_block_bytes);
+                try layout.quantizeQ8Blocks(bf16[0 .. len * 2], blocks);
+                weight.* = try Tensor.deviceAllocateTyped(a, runtime, .u8, .shared, &.{std.math.cast(i32, blocks.len) orelse return error.InvalidShape});
+                count += 1;
+                try weight.uploadBytes(try @import("inkling2_gguf.zig").interleaveQ8Blocks(scratch.allocator(), blocks, width));
+                _ = scratch.reset(.free_all);
+                continue;
+            }
+            if (@TypeOf(source) != [5][]const u8 and @TypeOf(source) != QuantizedHead and (index == 0 or index == 4)) {
                 const view = try source.endpointView(index);
                 if (view.conversion == .q8_to_bf16) {
                     const byte_count = len / 32 * 34;
@@ -74,7 +101,7 @@ pub const Endpoints = struct {
                     continue;
                 }
             }
-            const bytes = if (@TypeOf(source) == [5][]const u8) source[index] else try source.endpoint(scratch.allocator(), index);
+            const bytes = if (@TypeOf(source) == [5][]const u8) source[index] else if (@TypeOf(source) == QuantizedHead) source.payloads[index] else try source.endpoint(scratch.allocator(), index);
             const extent = std.math.cast(i32, len) orelse return error.InvalidShape;
             const size = try std.math.mul(usize, len, dtype.byteSize());
             if (bytes.len < size) return error.InvalidShape;
