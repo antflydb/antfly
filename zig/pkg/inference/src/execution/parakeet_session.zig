@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Managed, single-lane Parakeet inference over normalized mono PCM.
+//! Managed Parakeet inference over normalized mono PCM. Concurrent runs
+//! share the model: their encoder forwards take the device in turn and
+//! their decodes the host decoder in turn (`native_parakeet.Model`), so one
+//! run's encoder overlaps another's decode.
 
 const std = @import("std");
 const backends = @import("../backends/backends.zig");
@@ -94,7 +97,6 @@ const Owner = struct {
     model: native.Model,
     backend_type: backends.BackendType,
     max_piece_bytes: usize = 0,
-    gate: std.atomic.Mutex = .unlocked,
 };
 
 fn owner(ptr: *anyopaque) *Owner {
@@ -253,8 +255,7 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         if (inputs[2].data.len != 0) next = inputs[2].asFloat32IfAligned() orelse return error.InvalidInputShape;
         ahead_owner = @bitCast(id.asInt64()[0]);
     }
-    try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
-    defer self.gate.unlock();
+    try control.check();
     var result = try self.model.transcribePcmWithOptions(a, pcm, window_seconds, .{ .control = control, .max_tokens = max_tokens, .next = next, .ahead_owner = ahead_owner });
     errdefer result.deinit(a);
     try control.check();
