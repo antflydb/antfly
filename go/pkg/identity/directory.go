@@ -521,11 +521,26 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 	if q.Kind == Groups {
 		order = &d.groupOrder
 	}
-	project := func(item Resource) Resource {
+	// Charge the raw profile and the wire size of each 43-byte generated
+	// member ID before cloning. Always return one whole matching resource.
+	// Once full, keep counting filtered matches without skipping a resource
+	// to include a smaller one later in the sort order.
+	const filePageBudget = 8 << 20
+	const memberBytes = len(`{"value":""},`) + 43
+	remaining := filePageBudget
+	var page []Resource
+	collect := func(item Resource) bool {
 		if q.OmitMembers && q.Kind == Groups {
 			item.Members = nil
 		}
-		return item.clone()
+		cost := 256 + len(item.ID) + len(item.External) + len(item.Name) + len(item.Display) + len(item.Region) + memberBytes*len(item.Members)
+		if cost > remaining && len(page) > 0 {
+			remaining = 0
+			return false
+		}
+		remaining -= cost
+		page = append(page, item.clone())
+		return true
 	}
 	switch q.Field {
 	case "":
@@ -533,9 +548,12 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 			return nil, len(entries), nil
 		}
 		ids := order.sorted(entries)[q.Offset:]
-		page := make([]Resource, min(q.Limit, len(ids)))
-		for i := range page {
-			page[i] = project(entries[ids[i]])
+		ids = ids[:min(q.Limit, len(ids))]
+		page = make([]Resource, 0, len(ids))
+		for _, id := range ids {
+			if !collect(entries[id]) {
+				break
+			}
 		}
 		return page, len(entries), nil
 	case "id":
@@ -546,7 +564,8 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 		if q.Limit == 0 || q.Offset != 0 {
 			return nil, 1, nil
 		}
-		return []Resource{project(item)}, 1, nil
+		collect(item)
+		return page, 1, nil
 	case "username", "displayname", "externalid":
 	default:
 		return nil, 0, ErrInvalid
@@ -554,7 +573,6 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 
 	// Count every match but retain only the detached page. Single-result
 	// filters and count-only queries need no ordering.
-	var page []Resource
 	total := 0
 	visit := func(item Resource) {
 		value := item.Display
@@ -568,8 +586,8 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 			return
 		}
 		total++
-		if total > q.Offset && len(page) < q.Limit {
-			page = append(page, project(item))
+		if total > q.Offset && len(page) < q.Limit && remaining > 0 {
+			collect(item)
 		}
 	}
 	if q.Limit == 0 || q.Field == "externalid" || (q.Field == "username" && q.Kind == Users) {

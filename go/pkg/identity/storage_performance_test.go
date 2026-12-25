@@ -438,3 +438,37 @@ func TestFileDirectoryPageWork(t *testing.T) {
 		}
 	}
 }
+
+func TestFileDirectoryPageBudget(t *testing.T) {
+	// Copying every roster or profile on a page can multiply the size of
+	// a single accepted resource by the 200-entry query limit.
+	large := make([]Member, 100_000)
+	d := &Directory{data: records{Groups: map[string]Resource{
+		"a": {ID: "a", Display: "set", Members: large},
+		"b": {ID: "b", Display: "set", Members: large},
+		"c": {ID: "c", Display: "set"},
+	}}}
+	check := func(q DirectoryQuery, ids ...string) {
+		t.Helper()
+		items, total, err := d.List(t.Context(), q)
+		if err != nil || total != 3 || len(items) != len(ids) {
+			t.Fatalf("%+v returned %d of %d, expected %d of 3: %v", q, len(items), total, len(ids), err)
+		}
+		for i, id := range ids {
+			if items[i].ID != id || (!q.OmitMembers && len(items[i].Members) != len(d.data.Groups[id].Members)) {
+				t.Fatalf("resource %s was skipped or truncated", id)
+			}
+		}
+	}
+	for _, field := range []string{"", "displayname"} {
+		q := DirectoryQuery{Kind: Groups, Field: field, Value: "set", Limit: 200}
+		check(q, "a")
+		q.Offset = 1
+		check(q, "b", "c")
+		q.Offset, q.OmitMembers = 0, true
+		check(q, "a", "b", "c")
+	}
+	big := strings.Repeat("x", 9<<20)
+	d.data.Groups["a"] = Resource{ID: "a", External: big}
+	check(DirectoryQuery{Kind: Groups, Limit: 3}, "a")
+}
