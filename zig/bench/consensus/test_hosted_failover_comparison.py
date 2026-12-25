@@ -22,6 +22,7 @@ from hosted_catalog_recovery import (
     assert_mixed_document,
     catalog_sequence_identities,
     check_counter_history,
+    crash_payload,
     check_unconfirmed_sequence,
     create_mixed_catalog_objects,
     journal_counters,
@@ -467,6 +468,31 @@ class ComparisonTests(unittest.TestCase):
         sleep.assert_called_once_with(0.4)
         get.assert_called_once()
 
+    def test_crash_payload_verifies_all_bytes_even_after_reply_loss(self):
+        key = "voter-crash-0000-00001"
+        size = 65537
+        payload = crash_payload(key, size)
+        self.assertEqual(size, len(payload.encode()))
+        for received in (payload, payload[:-1], crash_payload("another", size), None):
+            body = json.dumps({"count": 1, "payload": received})
+            with patch(
+                "hosted_catalog_recovery.json_response", return_value=(200, body, {})
+            ):
+
+                def read():
+                    return read_mixed_document(
+                        "reader", key, 1, False, allow_absent=True, payload_bytes=size
+                    )
+
+                if received == payload:
+                    self.assertTrue(read()[0])
+                else:
+                    with self.assertRaisesRegex(AssertionError, "65537-byte payload"):
+                        read()
+        for engine in ("raft", "quepaxa"):
+            args = arguments("antfly", engine, "public_voter_crash", payload_bytes=size)
+            self.assertEqual(str(size), args[args.index("--crash-payload-bytes") + 1])
+
     def test_mixed_reads_return_only_retry_counts(self):
         with patch(
             "hosted_catalog_recovery.json_response",
@@ -887,6 +913,16 @@ class ComparisonTests(unittest.TestCase):
             "unacknowledged_absent": 1,
         }
         verify([measured, cold], "raft", measured["phase"])
+        large = {"crash_payload_bytes": 65536}
+        verify(
+            [measured | large, cold | large],
+            "raft",
+            measured["phase"],
+            payload_bytes=65536,
+        )
+        for rows in ([measured, cold | large], [measured | large, cold]):
+            with self.assertRaises(ValueError):
+                verify(rows, "raft", measured["phase"], payload_bytes=65536)
         for change in (
             {"acknowledged_recovered": 397, "unacknowledged_present": 2},
             {"unacknowledged_present": 0, "unacknowledged_absent": 2},

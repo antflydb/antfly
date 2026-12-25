@@ -40,7 +40,7 @@ def catalog_workload(profile):
     )
 
 
-def arguments(binary, engine, profile, pairs=25):
+def arguments(binary, engine, profile, pairs=25, payload_bytes=0):
     args = [
         sys.executable,
         "-u",
@@ -62,6 +62,8 @@ def arguments(binary, engine, profile, pairs=25):
     ]
     if profile == "public_voter_crash":
         # The fault driver selects both survivors and manages its own readers.
+        if payload_bytes:
+            args += ["--crash-payload-bytes", str(payload_bytes)]
         return args + ["--mixed-voter-crash"]
     creates, workers = catalog_workload(profile)
     args += [
@@ -81,7 +83,7 @@ def arguments(binary, engine, profile, pairs=25):
     return args
 
 
-def verify(rows, engine, profile, pairs=25):
+def verify(rows, engine, profile, pairs=25, payload_bytes=0):
     expected_operations = 16 * pairs
 
     def phase(name):
@@ -111,7 +113,9 @@ def verify(rows, engine, profile, pairs=25):
         visible = measured["unacknowledged_visible"]
         missing = measured["unacknowledged_missing"]
         if not (
-            measured["write_admission_limit_override"] == 32
+            measured.get("crash_payload_bytes", 0) == payload_bytes
+            and cold.get("crash_payload_bytes", 0) == payload_bytes
+            and measured["write_admission_limit_override"] == 32
             and measured["writes_per_client"] == pairs
             and 0 <= visible <= cold["unacknowledged_present"]
             and 0 <= cold["unacknowledged_absent"] <= missing
@@ -309,12 +313,24 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, help="Run one matched profile")
     parser.add_argument("--pairs-per-client", type=int, default=25)
     parser.add_argument(
+        "--crash-payload-bytes",
+        type=int,
+        default=0,
+        help="Extra bytes per document in the public_voter_crash profile",
+    )
+    parser.add_argument(
         "--cooldown-seconds",
         type=int,
         default=0,
         help="Wait before each cluster starts to let local client ports recycle",
     )
     options = parser.parse_args()
+    if options.crash_payload_bytes < 0 or (
+        options.crash_payload_bytes and options.profile != "public_voter_crash"
+    ):
+        parser.error(
+            "--crash-payload-bytes requires --profile public_voter_crash and a nonnegative size"
+        )
     if options.cooldown_seconds < 0:
         parser.error("Expected a nonnegative cooldown")
     if options.pairs_per_client < 1:
@@ -339,7 +355,13 @@ def main():
                 if digest(binary) != expected:
                     raise ValueError("Server executable changed between trials")
                 log = output / f"{label}.log"
-                command = arguments(binary, engine, profile, options.pairs_per_client)
+                command = arguments(
+                    binary,
+                    engine,
+                    profile,
+                    options.pairs_per_client,
+                    options.crash_payload_bytes,
+                )
                 with (
                     tempfile.TemporaryDirectory(dir=output) as root,
                     log.open("w") as stream,
@@ -358,7 +380,13 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                measured = verify(rows, engine, profile, options.pairs_per_client)
+                measured = verify(
+                    rows,
+                    engine,
+                    profile,
+                    options.pairs_per_client,
+                    options.crash_payload_bytes,
+                )
                 metrics[profile][engine].append(
                     trial_metrics(profile, measured, storage)
                 )

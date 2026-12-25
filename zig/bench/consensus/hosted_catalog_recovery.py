@@ -359,6 +359,16 @@ def assert_mixed_document(reader, key, count, indexed, **options):
     return retries
 
 
+def crash_payload(key, size):
+    """A reproducible ASCII field unique to each write, including lost replies."""
+    return hashlib.shake_128(key.encode()).hexdigest((size + 1) // 2)[:size]
+
+
+def check_crash_payload(document, key, size):
+    if size and document.get("payload") != crash_payload(key, size):
+        raise AssertionError(f"{key}: expected the original {size}-byte payload")
+
+
 def read_mixed_document(
     reader,
     key,
@@ -366,6 +376,7 @@ def read_mixed_document(
     indexed,
     *,
     allow_absent=False,
+    payload_bytes=0,
     cold=False,
     admission=None,
     label=None,
@@ -399,6 +410,7 @@ def read_mixed_document(
                 return False, retries
             assert status == 200, (status, body)
             document = json.loads(body)
+            check_crash_payload(document, key, payload_bytes)
             if counter is not None:
                 counter.check(document, count, indexed)
                 return True, retries
@@ -1076,7 +1088,15 @@ class CrashRead(NamedTuple):
 
 
 def measure_public_voter_crash(
-    writer, survivor_urls, writer_process, clients, iterations, *, indexed, voters=None
+    writer,
+    survivor_urls,
+    writer_process,
+    clients,
+    iterations,
+    *,
+    indexed,
+    voters=None,
+    payload_bytes=0,
 ):
     """Measure a writer kill during public traffic without replaying unknown writes."""
     base = "/db/v1/tables/placed"
@@ -1094,6 +1114,8 @@ def measure_public_voter_crash(
         started = time.monotonic_ns()
         retries = 0
         document = {"count": count}
+        if payload_bytes:
+            document["payload"] = crash_payload(key, payload_bytes)
         if indexed:
             document["label"] = mixed_index_label(count)
         payload = {"inserts": {key: document}, "sync_level": "write"}
@@ -1171,7 +1193,12 @@ def measure_public_voter_crash(
             write_retries += attempts
             started = time.monotonic_ns()
             visible, retries = read_mixed_document(
-                reader, key, count, indexed, allow_absent=not acknowledged
+                reader,
+                key,
+                count,
+                indexed,
+                allow_absent=not acknowledged,
+                payload_bytes=payload_bytes,
             )
             read_retries.update(retries)
             receipts.append(CrashRead(key, count, acknowledged, visible))
@@ -1212,6 +1239,7 @@ def measure_public_voter_crash(
         **resources,
         "clients": clients,
         "writes_per_client": iterations,
+        "crash_payload_bytes": payload_bytes,
         "default_full_text": indexed,
         "unacknowledged_visible": sum(
             not row.acknowledged and row.visible for row in receipts
@@ -5190,6 +5218,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
+    crash_payload_bytes=0,
     mixed_resources=False,
     public_read_history_writers=0,
     public_read_history_lost_replies=False,
@@ -6278,6 +6307,7 @@ def assert_initial_placement(
             *mixed_rows,
             voters=measured_voters(),
             indexed=indexed,
+            payload_bytes=crash_payload_bytes,
         )
         print(
             json.dumps(
@@ -6319,6 +6349,7 @@ def assert_initial_placement(
                 assert status in (200, 404), (voter, key, status, body)
                 if status == 200:
                     row = json.loads(body)
+                    check_crash_payload(row, key, crash_payload_bytes)
                     assert row["count"] == count, (voter, key, row)
                     if indexed:
                         assert row["label"] == mixed_index_label(count), (
@@ -6347,6 +6378,7 @@ def assert_initial_placement(
             json.dumps(
                 {
                     "phase": "public_voter_crash_cold_verification",
+                    "crash_payload_bytes": crash_payload_bytes,
                     "data_backend": "quepaxa" if quepaxa_data else "raft",
                     "metadata_backend": metadata_backend,
                     "connection_attempts": sum(n for _, n in partitions),
@@ -12777,6 +12809,12 @@ if __name__ == "__main__":
         help="Put the WAL, table store, or full voter on the scratch volume (default: wal).",
     )
     parser.add_argument(
+        "--crash-payload-bytes",
+        type=int,
+        default=0,
+        help="Include this many extra ASCII bytes per insert and verify live and cold reads",
+    )
+    parser.add_argument(
         "--mixed-voter-crash",
         action="store_true",
         help="Kill the initial writer during matched public inserts and strong reads, then verify the cold majority",
@@ -13110,6 +13148,12 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-contended requires at least two clients and excludes lifecycle and voter-crash inserts"
         )
+    if args.crash_payload_bytes < 0 or (
+        args.crash_payload_bytes and not args.mixed_voter_crash
+    ):
+        parser.error(
+            "--crash-payload-bytes requires --mixed-voter-crash and a nonnegative size"
+        )
     if args.mixed_voter_crash and (
         not args.mixed_rows
         or args.mixed_rows[0] < 2
@@ -13289,6 +13333,7 @@ if __name__ == "__main__":
                 if args.voter_replacement in five_voter_modes
                 else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
+                crash_payload_bytes=args.crash_payload_bytes,
                 mixed_resources=args.mixed_resources,
                 public_read_history_writers=args.public_read_history_writers
                 or int(args.public_read_history),
