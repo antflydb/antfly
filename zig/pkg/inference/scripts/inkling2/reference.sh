@@ -55,16 +55,20 @@ cmd=${1:?command}; shift
 case $cmd in
   ids)
     ref_kind=${1:-vllm}
+    # Ours first, alone: its checkpoint and a reference server together do
+    # not fit a 36 GB Mac.
+    prompts=("What is the capital of France?" "Describe a lighthouse in two sentences.")
+    for n in 1 2; do
+      "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2-ops "$M" "${prompts[$((n - 1))]}" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
+      grep -a -E "^inkling2-ops:|^text:" "$WORK/ids-ours-$n.txt" | cut -c1-300
+    done
     case $ref_kind in
       vllm) vllm_start || exit 1; url=http://127.0.0.1:28990; served=inkling-vllm;;
       llama) LLAMA_CTX=4096 "$ref/server.sh" start inkling-llama 28992 llama "${GGUF:?set GGUF}"; url=http://127.0.0.1:28992; served=llama;;
+      *) exit 0;;
     esac
-    n=0
-    for p in "What is the capital of France?" "Describe a lighthouse in two sentences."; do
-      n=$((n + 1))
-      "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2-ops "$M" "$p" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
-      grep -a -E "^inkling2-ops:|^text:" "$WORK/ids-ours-$n.txt" | cut -c1-300
-      [ "$ref_kind" != none ] && python3 "$here/reference_ids.py" "$url" "$served" 64 "$p" "$WORK/ids-ours-$n.txt"
+    for n in 1 2; do
+      python3 "$here/reference_ids.py" "$url" "$served" 64 "${prompts[$((n - 1))]}" "$WORK/ids-ours-$n.txt"
     done
     case $ref_kind in vllm|llama) "$ref/server.sh" stop "inkling-$ref_kind";; esac;;
   depth)
