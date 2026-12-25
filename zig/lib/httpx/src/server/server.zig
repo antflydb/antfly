@@ -2341,7 +2341,9 @@ pub const Server = struct {
                 }
                 leftover -= consumed;
                 if (parser.isError()) {
-                    try self.sendError(&sock, parserErrorStatus(parser.getErrorReason()));
+                    const status = parserErrorStatus(parser.getErrorReason());
+                    try self.sendError(&sock, status);
+                    if (status == 413) self.discardRefusedBody(&sock, &buffer);
                     return;
                 }
                 if (!self.reserveH1BodyAfterHeaders(&parser, &h1_body_reserved)) {
@@ -2410,7 +2412,9 @@ pub const Server = struct {
                 }
                 leftover = n - consumed;
                 if (parser.isError()) {
-                    try self.sendError(&sock, parserErrorStatus(parser.getErrorReason()));
+                    const status = parserErrorStatus(parser.getErrorReason());
+                    try self.sendError(&sock, status);
+                    if (status == 413) self.discardRefusedBody(&sock, &buffer);
                     return;
                 }
                 if (!self.reserveH1BodyAfterHeaders(&parser, &h1_body_reserved)) {
