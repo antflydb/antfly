@@ -87,7 +87,7 @@ const EntryIndex = struct {
     }
 };
 
-fn hashMapAllocationBytes(comptime Key: type, comptime Value: type, capacity: usize) u64 {
+pub fn hashMapAllocationBytes(comptime Key: type, comptime Value: type, capacity: usize) u64 {
     if (capacity == 0) return 0;
     // std.HashMap uses one allocation containing a two-pointer/u32 header,
     // one metadata byte per slot, then aligned key and value arrays.

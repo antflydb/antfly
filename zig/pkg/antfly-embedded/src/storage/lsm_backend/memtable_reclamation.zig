@@ -218,21 +218,24 @@ test "memtable reclamation bounds last-reader release and drains FIFO under fenc
     vtable.sleep = Hook.sleep;
     var io = std.testing.io;
     io.vtable = &vtable;
-    var backend = Backend.init(std.testing.allocator, .{ .resource_manager = &manager, .read_runtime = .{ .io = io }, .maintenance_waker = .{ .ptr = &manager, .wake_fn = Hook.wake } });
-    defer backend.close();
-    const state = try makeState(std.testing.allocator, 10000, .tree);
+    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = tracking.allocator();
+    var backend = Backend.init(allocator, .{ .resource_manager = &manager, .read_runtime = .{ .io = io }, .maintenance_waker = .{ .ptr = &manager, .wake_fn = Hook.wake } });
+    var closed = false;
+    defer if (!closed) backend.close();
+    const state = try makeState(allocator, 10000, .tree);
     // Install this tree as a real mutable generation, then pin a read epoch.
     backend.mutable.ordered.root = state.ordered_root;
     backend.mutable.ordered.account = state.account;
     backend.mutable.logical_bytes = state.estimatedLogicalBytes();
-    std.testing.allocator.destroy(state);
+    allocator.destroy(state);
     var read = try backend.beginRead();
-    backend.mutable.deinit(std.testing.allocator);
+    backend.mutable.deinit(allocator);
     backend.invalidateMutableReadSnapshot();
-    Hook.arrival = try makeState(std.testing.allocator, 7, .arena);
+    Hook.arrival = try makeState(allocator, 7, .arena);
     defer if (Hook.arrival) |left| {
-        left.deinit(std.testing.allocator);
-        std.testing.allocator.destroy(left);
+        left.deinit(allocator);
+        allocator.destroy(left);
     };
     test_slice_hook = Hook.visit;
     defer test_slice_hook = null;
@@ -250,6 +253,12 @@ test "memtable reclamation bounds last-reader release and drains FIFO under fenc
     try std.testing.expectEqual(@as(u64, 0), backend.memtable_reclaim_pending);
     try std.testing.expect(backend.retired_memory_head == null and backend.retired_memory_tail == null);
     try std.testing.expect(Hook.sleeps > 0);
+    // Reclamation releases the generations. Reusable list and map
+    // allocations remain charged until close. Verify against actual bytes.
+    try std.testing.expectEqual(tracking.allocated_bytes - tracking.freed_bytes, manager.snapshot().memory.used_bytes);
+    backend.close();
+    closed = true;
+    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
     try std.testing.expectEqual(@as(u64, 0), manager.snapshot().memory.used_bytes);
 }
 

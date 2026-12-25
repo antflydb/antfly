@@ -1885,6 +1885,9 @@ pub const Backend = struct {
     /// A backend-wide reader count is too coarse: overlapping scans can keep
     /// that count non-zero forever and retain every flushed generation.
     immutable_memtable_pins: std.ArrayListUnmanaged(ImmutableMemtablePin) = .empty,
+    // A snapshot owns one pointer slot per pin, even after a cursor
+    // transfers those pointers to its combined snapshot.
+    immutable_snapshot_slots: usize = 0,
     retired_immutable_memtables: std.ArrayListUnmanaged(*State) = .empty,
     retired_mutable_snapshots: std.ArrayListUnmanaged(*State) = .empty,
     retired_mutable_snapshot_by_state: std.AutoHashMapUnmanaged(*const State, usize) = .empty,
@@ -3309,6 +3312,28 @@ pub const Backend = struct {
         manager.observeUsage(.lsm_wal_retention, &self.tracked_wal_retention_bytes, bytes);
     }
 
+    // Shared entries are charged by account below. Each heap State header
+    // has exactly one owner, independent of the number of readers. Once
+    // detached, the retired list or reclaimer charges that header instead.
+    // Lists and maps keep their allocations even after the last reader.
+    fn snapshotInventoryBytesLocked(self: *const Backend) u64 {
+        const headers = self.activeImmutableMemtableCount() + self.retired_immutable_memtables.items.len +
+            self.retired_mutable_snapshots.items.len + @as(usize, @intFromBool(self.mutable_read_snapshot != null)) +
+            @as(usize, @intFromBool(self.rotation_header != null));
+        var bytes: u64 = headers * @sizeOf(State);
+        bytes +|= self.immutable_memtables.capacity * @sizeOf(*State);
+        bytes +|= self.immutable_wal_ranges.capacity * @sizeOf(WalSegmentRange);
+        bytes +|= self.immutable_memtable_pins.capacity * @sizeOf(ImmutableMemtablePin);
+        bytes +|= self.immutable_snapshot_slots * @sizeOf(*const State);
+        bytes +|= self.retired_immutable_memtables.capacity * @sizeOf(*State);
+        bytes +|= self.retired_mutable_snapshots.capacity * @sizeOf(*State);
+        bytes +|= self.mutable_snapshot_reader_refs.capacity * @sizeOf(MutableSnapshotReaderRef);
+        bytes +|= state_mod.hashMapAllocationBytes(*const State, usize, self.mutable_snapshot_reader_ref_by_state.capacity());
+        bytes +|= state_mod.hashMapAllocationBytes(*const State, usize, self.retired_mutable_snapshot_by_state.capacity());
+        bytes +|= state_mod.hashMapAllocationBytes(*state_mod.memory_account.Account, usize, self.bulk_snapshot_accounts.capacity());
+        return bytes;
+    }
+
     fn estimateInMemoryStateBytesLocked(self: *const Backend) u64 {
         return self.estimateInMemoryStateBytesWithCandidateLocked(null);
     }
@@ -3316,6 +3341,7 @@ pub const Backend = struct {
     fn estimateInMemoryStateBytesWithCandidateLocked(self: *const Backend, candidate: ?*const ActiveMemTable) u64 {
         const pass = state_mod.memory_account.nextPass();
         var bytes = self.mutable.accountedMemoryBytes(pass);
+        bytes +|= self.snapshotInventoryBytesLocked();
         // Tickets already own builder-slice reservations. Only the queue
         // header belongs to this observer; charging tickets here duplicates
         // their contribution to the resource manager's aggregate budget.
@@ -3927,7 +3953,18 @@ pub const Backend = struct {
         errdefer self.allocator.free(snapshot);
         // Reserve for the worst case before changing any counts, making the
         // retain operation atomic with respect to allocation failure.
+        const previous_capacity = self.immutable_memtable_pins.capacity;
         try self.immutable_memtable_pins.ensureUnusedCapacity(self.allocator, active.len);
+        self.immutable_snapshot_slots += active.len;
+        if (active.len != 0) {
+            // The only new allocations here are the pointer vector and
+            // possibly the pin inventory. Avoid walking the full LSM on read.
+            if (self.options.resource_manager) |manager| {
+                const growth = self.immutable_memtable_pins.capacity - previous_capacity;
+                const extra = active.len * @sizeOf(*const State) + growth * @sizeOf(ImmutableMemtablePin);
+                manager.observeUsage(.lsm_in_memory_state, &self.tracked_in_memory_state_bytes, self.tracked_in_memory_state_bytes +| extra);
+            }
+        }
         for (active, 0..) |state, i| {
             snapshot[active.len - 1 - i] = state;
             self.retainImmutableMemtable(state);
@@ -3941,6 +3978,7 @@ pub const Backend = struct {
     }
 
     pub fn releaseImmutableMemtablePins(self: *Backend, snapshot: []const *const State) void {
+        self.immutable_snapshot_slots -= snapshot.len;
         for (snapshot) |state| self.releaseImmutableMemtable(state);
         self.syncTrackedInMemoryStateUsageCurrentLocked();
     }
@@ -4087,6 +4125,8 @@ pub const Backend = struct {
         errdefer self.allocator.destroy(snapshot);
         snapshot.* = try self.cloneMutableStateWithReason(reason);
         errdefer snapshot.deinit(self.allocator);
+        // A later failed reservation can leave earlier arrays grown.
+        errdefer self.syncTrackedInMemoryStateUsageCurrentLocked();
         try self.retired_mutable_snapshots.ensureUnusedCapacity(self.allocator, 1);
         try self.retired_mutable_snapshot_by_state.ensureUnusedCapacity(self.allocator, 1);
         try self.mutable_snapshot_reader_refs.ensureUnusedCapacity(self.allocator, 1);
@@ -21203,7 +21243,7 @@ fn implementationTests() type {
                 try std.testing.expect(after_open.bulk_ingest_current_scan_clone_active_bytes > 0);
                 try std.testing.expectEqual(after_open.bulk_ingest_current_scan_clone_active_bytes, after_open.bulk_ingest_current_scan_clone_peak_active_bytes);
                 try std.testing.expectEqual(
-                    after_open.mutable_bytes +| after_open.immutable_bytes,
+                    after_open.mutable_bytes +| after_open.immutable_bytes +| backend.snapshotInventoryBytesLocked(),
                     manager.sliceStats(.lsm_in_memory_state).used_bytes,
                 );
 
@@ -21227,7 +21267,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 0), after_close.bulk_ingest_current_scan_clone_active_bytes);
             try std.testing.expect(after_close.bulk_ingest_current_scan_clone_peak_active_bytes > 0);
             try std.testing.expectEqual(
-                after_close.mutable_bytes +| after_close.immutable_bytes,
+                after_close.mutable_bytes +| after_close.immutable_bytes +| backend.snapshotInventoryBytesLocked(),
                 manager.sliceStats(.lsm_in_memory_state).used_bytes,
             );
 
@@ -22304,6 +22344,65 @@ fn implementationTests() type {
             try std.testing.expect(state.finished.load(.acquire));
         }
 
+        test "lsm backend snapshot inventory counts shared mutable generations and retained capacity" {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            var backend = Backend.init(failing.allocator(), .{ .resource_manager = &manager });
+            defer backend.close();
+            {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                try txn.put(.{}, "doc:a", "A");
+                try txn.commit();
+            }
+
+            const base = manager.sliceStats(.lsm_in_memory_state).used_bytes;
+            const allocated = failing.allocated_bytes - failing.freed_bytes;
+            const first = try backend.snapshotMutableState();
+            defer backend.releaseMutableReadSnapshot(first);
+            const second = try backend.snapshotMutableState();
+            defer backend.releaseMutableReadSnapshot(second);
+            try std.testing.expect(first == second);
+            const growth = failing.allocated_bytes - failing.freed_bytes - allocated;
+            try std.testing.expect(growth > @sizeOf(State));
+            try std.testing.expectEqual(base + growth, manager.sliceStats(.lsm_in_memory_state).used_bytes);
+            backend.invalidateMutableReadSnapshot();
+            try std.testing.expectEqual(base + growth, manager.sliceStats(.lsm_in_memory_state).used_bytes);
+        }
+
+        test "lsm backend snapshot inventory counts immutable slots once per reader" {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            var backend = Backend.init(failing.allocator(), .{ .resource_manager = &manager });
+            defer backend.close();
+            {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                try txn.put(.{}, "doc:a", "A");
+                try txn.commit();
+            }
+            try backend.rotateMutableToImmutable();
+
+            const base = manager.sliceStats(.lsm_in_memory_state).used_bytes;
+            const allocated = failing.allocated_bytes - failing.freed_bytes;
+            {
+                const first = try backend.snapshotImmutableMemtables();
+                defer backend.releaseImmutableMemtableSnapshot(first);
+                {
+                    const second = try backend.snapshotImmutableMemtables();
+                    defer backend.releaseImmutableMemtableSnapshot(second);
+                    try std.testing.expect(first[0] == second[0]);
+                    try std.testing.expectEqual(@as(usize, 2), backend.immutable_snapshot_slots);
+                    try std.testing.expectEqual(base + (failing.allocated_bytes - failing.freed_bytes - allocated), manager.sliceStats(.lsm_in_memory_state).used_bytes);
+                }
+                try std.testing.expectEqual(@as(usize, 1), backend.immutable_snapshot_slots);
+                try std.testing.expectEqual(base + (failing.allocated_bytes - failing.freed_bytes - allocated), manager.sliceStats(.lsm_in_memory_state).used_bytes);
+            }
+            try std.testing.expectEqual(@as(usize, 0), backend.immutable_snapshot_slots);
+            try std.testing.expect(failing.allocated_bytes - failing.freed_bytes > allocated);
+            try std.testing.expectEqual(base + (failing.allocated_bytes - failing.freed_bytes - allocated), manager.sliceStats(.lsm_in_memory_state).used_bytes);
+        }
+
         test "lsm backend resource manager accounts pinned mutable read snapshots" {
             var manager = resource_manager_mod.ResourceManager.init(.{});
             var backend = Backend.init(std.testing.allocator, .{ .resource_manager = &manager });
@@ -22327,7 +22426,7 @@ fn implementationTests() type {
             const pass = state_mod.memory_account.nextPass();
             const metadata_bytes = (if (backend.run_directory) |directory| directory.accountedMemoryBytes(pass) else 0) +
                 (if (backend.read_version) |version| version.accountedMemoryBytes(pass) else 0);
-            try std.testing.expectEqual(base_bytes + metadata_bytes, with_snapshot);
+            try std.testing.expectEqual(base_bytes + metadata_bytes + backend.snapshotInventoryBytesLocked(), with_snapshot);
 
             {
                 var txn = try backend.beginWrite();
