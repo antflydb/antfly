@@ -748,17 +748,22 @@ class DebtGate(FreezeGate):
     def terminals(self):
         return cluster_terminal_events(self.cluster.data_log_paths)
 
-    def hold_commit(self, name, docs, *, base=None):
+    def hold_commit(self, name, docs, *, base=None, proposal=False, lost_ack=False):
         # A data frontend can serve a local participant without an RPC.
         # Use a metadata-only frontend so even BEGIN crosses the proxy.
         if base is None:
             base = self.cluster.metadata_leader_public_url(timeout_s=30)
         response = requests.post(
             f"{base}/tables/{name}/batch",
-            json={"inserts": docs, "sync_level": "write"},
+            json={"inserts": docs, "sync_level": "propose" if proposal else "write"},
             headers={"Connection": "close"},
             timeout=60,
         )
+        if proposal and not lost_ack:
+            assert response.status_code == 202, response.text[:256]
+            assert response.json()["revision_token"].startswith("rev3_")
+            # Delivery starts asynchronously on a different process.
+            assert wait_until(self.fault.observed, timeout_s=30, interval_s=0.1)
         assert self.fault.observed(), self.fault.transaction_observations
         with self.fault.lock:
             assert len(self.fault.committed_decisions) == 1
@@ -777,6 +782,7 @@ class DebtGate(FreezeGate):
         pending = wait_until(outstanding, timeout_s=10, interval_s=0.1)
         assert pending, self.terminals()
         (self.debt,) = pending
+        return body.get("revision_token")
 
     def require_rollback(self, original, cover):
         def rolled_back():

@@ -384,6 +384,7 @@ const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
 /// Only a live leader read-index callback may supply a participant observation.
 /// The callback must revalidate the supplied catalog fence at the read boundary.
 pub const StatementParticipantReader = struct {
+    handoff: ?DecisionHandoff = null,
     ptr: *anyopaque,
     read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
 };
@@ -416,6 +417,51 @@ fn participantRequestDigest(body: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+// Separate operation from participant observation. A version-1 status
+// reply can never authorize skipping follower delivery. Only the durable
+// coordinator may accept and it must re-read the exact committed roster.
+const HandoffRequest = struct {
+    coordinator: StatementParticipantRequest,
+    version: u64,
+    groups: []const u64,
+
+    fn validate(self: @This(), group: u64, table: []const u8) ![16]u8 {
+        if (self.version == 0 or self.groups.len < 2 or self.groups.len > 64 or self.groups[0] != group)
+            return error.InvalidParticipantRequest;
+        for (self.groups, 0..) |id, index| {
+            if (id == 0 or std.mem.indexOfScalar(u64, self.groups[0..index], id) != null) return error.InvalidParticipantRequest;
+        }
+        return self.coordinator.validate(group, table);
+    }
+};
+
+pub const HandoffReceipt = struct {
+    request_digest: [64]u8,
+    logical: [16]u8,
+
+    fn decode(self: @This(), body: []const u8) !u128 {
+        if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body))) return error.InvalidParticipantResponse;
+        const instant = std.mem.readInt(u128, &self.logical, .big);
+        if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidParticipantResponse;
+        return instant;
+    }
+};
+
+pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !HandoffReceipt {
+    if (body.len > 16384) return error.InvalidParticipantRequest;
+    const parsed = std.json.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    defer parsed.deinit();
+    const input = parsed.value;
+    const id = try input.validate(group, table);
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    const instant = try port.submit(port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline);
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    var receipt: HandoffReceipt = .{ .request_digest = participantRequestDigest(body), .logical = undefined };
+    std.mem.writeInt(u128, &receipt.logical, instant, .big);
+    _ = try receipt.decode(body);
+    return receipt;
 }
 
 pub const StatementParticipantResponse = struct {
@@ -471,6 +517,20 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
     };
     _ = try response.decode(group_id, body);
     return response;
+}
+
+pub fn forwardDecisionHandoff(client: *http_client_mod.ApiHttpClient, uri: []const u8, table: []const u8, fence: StatementFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64) !u128 {
+    const group = fence.route.group_id;
+    const request: HandoffRequest = .{ .coordinator = .{ .table = table, .participant_id_hex = std.fmt.bytesToHex(id, .lower), .fence = fence }, .version = version, .groups = groups };
+    _ = try request.validate(group, table);
+    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    defer client.alloc.free(body);
+    var response = try client.submitGroupStatementHandoff(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline));
+    defer response.deinit(client.alloc);
+    const parsed = try std.json.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    return parsed.value.decode(body);
 }
 
 pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: StatementFence, deadline_ns: u64) !StatementResult {
@@ -530,6 +590,35 @@ test "retained read client search cohort binds participant readback to transacti
     const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(bytes);
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    const Handoff = struct {
+        fn submit(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, fence: StatementFence, id: [16]u8, version: u64, groups: []const u64, _: u64) !u128 {
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+            try std.testing.expectEqual(@as(u64, 6), fence.route.group_id);
+            try std.testing.expectEqual(@as([16]u8, @splat(255)), id);
+            try std.testing.expectEqual(@as(u64, 42), version);
+            try std.testing.expectEqualSlices(u64, &.{ 6, 9 }, groups);
+            return 123;
+        }
+    };
+    var handoffs: usize = 0;
+    const port: DecisionHandoff = .{ .ptr = &handoffs, .submit = Handoff.submit };
+    const handoff: HandoffRequest = .{ .coordinator = req, .version = 42, .groups = &.{ 6, 9 } };
+    const envelope = try std.json.Stringify.valueAlloc(a, handoff, .{});
+    defer a.free(envelope);
+    try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 6, "docs", bytes, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "docs", envelope, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 7, "docs", envelope, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, acceptDecisionHandoff(port, a, 6, "other", envelope, deadline));
+    try std.testing.expectError(error.Timeout, acceptDecisionHandoff(port, a, 6, "docs", envelope, 0));
+    var duplicate = handoff;
+    duplicate.groups = &.{ 6, 6 };
+    try std.testing.expectError(error.InvalidParticipantRequest, duplicate.validate(6, "docs"));
+    try std.testing.expectEqual(@as(usize, 0), handoffs);
+    const accepted = try acceptDecisionHandoff(port, a, 6, "docs", envelope, deadline);
+    try std.testing.expectEqual(@as(usize, 1), handoffs);
+    try std.testing.expectEqual(@as(u128, 123), try accepted.decode(envelope));
+    try std.testing.expectError(error.InvalidParticipantResponse, accepted.decode(bytes));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
     try std.testing.expectError(error.Timeout, readStatementParticipant(reader, a, 6, "docs", bytes, 0));
@@ -7274,10 +7363,13 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     const fence = first.route_fence orelse return false;
     const timeline = fence.statement_timeline orelse return false;
     const context = options.completion_context.platformDeadline() catch return false;
-    const cap = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    // The transport reserves part of this same deadline for the reply.
+    const cap = platform_time.monotonicNs() +| (50 + contract.status_server_response_reserve_ms) * std.time.ns_per_ms;
     var groups: [64]u64 = undefined;
     for (participants, 0..) |participant, i| groups[i] = participant.group_id;
-    const instant = port.submit(port.ptr, alloc, first.table_name, fence, id, version, groups[0..participants.len], @min(context.deadline_ns orelse cap, cap)) catch return false;
+    const deadline = @min(context.deadline_ns orelse cap, cap);
+    const instant = port.submit(port.ptr, alloc, first.table_name, fence, id, version, groups[0..participants.len], deadline) catch return false;
+    if (platform_time.monotonicNs() >= deadline) return false;
     receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
     return true;
 }

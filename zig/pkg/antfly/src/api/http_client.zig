@@ -5577,6 +5577,13 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .participant);
     }
 
+    pub const statement_handoff_version = "handoff-1";
+
+    pub fn submitGroupStatementHandoff(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .handoff);
+    }
+
     pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
     }
@@ -5588,7 +5595,7 @@ pub const ApiHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
         timeout_ms: ?u32,
-        operation: enum { status, participant, install },
+        operation: enum { status, participant, handoff, install },
     ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
@@ -5608,8 +5615,8 @@ pub const ApiHttpClient = struct {
             status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
             header_count += 1;
         }
-        if (operation == .participant) {
-            status_headers[header_count] = .{ .name = statement_participant_header, .value = "1" };
+        if (operation == .participant or operation == .handoff) {
+            status_headers[header_count] = .{ .name = statement_participant_header, .value = if (operation == .handoff) statement_handoff_version else "1" };
             header_count += 1;
         }
         const headers = status_headers[0..header_count];

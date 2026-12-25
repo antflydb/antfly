@@ -6474,13 +6474,22 @@ pub const AntflyApiHandler = struct {
             var node = self.api_server.authenticateInternalServiceRequest(node_token) catch return unauthorizedResponse(ctx);
             defer node.deinit(self.api_server.alloc);
             if (!node.is_internal_service) return unauthorizedResponse(ctx);
-            if (!std.mem.eql(u8, version, "1") or ctx.application_deadline_invalid or
+            const handoff = std.mem.eql(u8, version, @import("http_client.zig").ApiHttpClient.statement_handoff_version);
+            if ((!handoff and !std.mem.eql(u8, version, "1")) or ctx.application_deadline_invalid or
                 ctx.header(distributed_txn_contract.status_remaining_ms_header) == null)
                 return textResponse(ctx, 400, "invalid participant request");
             const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
                 return textResponse(ctx, 400, "missing participant deadline");
             const reader = self.api_server.cfg.statement_participant orelse
                 return textResponse(ctx, 503, "statement participant unavailable");
+            if (handoff) {
+                const port = reader.handoff orelse return textResponse(ctx, 503, "decision delivery unavailable");
+                const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                    error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid handoff request"),
+                    else => return textResponse(ctx, 503, "decision delivery unavailable"),
+                };
+                return ctx.json(ack);
+            }
             const result = distributed_txn.readStatementParticipant(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
                 error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
                 error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),

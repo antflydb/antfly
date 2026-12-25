@@ -101,6 +101,18 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   It reports initial placement unavailability separately and accepts
   no failed requests after the first native response.
 
+- Run 1624 passed all 102 build steps and 80 cohort tests with the
+  remote decision handoff. Run 1625 verified that a Raft frontend
+  leading neither group could submit once, acknowledge and crash.
+  All three voters served the revision floor after recovery. Run 1626
+  passed both seven-voter QuePaxa cases with disjoint placements,
+  including a dropped acknowledgement and coordinator replacement.
+  Run 1627 stopped at the disk guard. After cache cleanup run 1631
+  passed both live and cold-restart floor tests. Run 1632 completed
+  599 exact reads over 20 replacements with both sentinels correct.
+  These runs used the initial handoff binary before deadline and
+  placement refresh refinements.
+
 ### Published admission design
 
 The HTTP default keeps the existing read barrier for legacy tables.
@@ -143,6 +155,15 @@ token identifies the logical commit instant and confers no access.
 Publication waits for safe participant visibility, including resolution
 of earlier decisions. A queued job is a scheduling hint. Durable records
 must suffice to resume the decision after process loss.
+
+A frontend that does not own the coordinator routes one authenticated
+handoff to the coordinator group. Only that owner can accept the job.
+Bind the receipt to the entire request, including its original fence
+and ordered participant set. Use the caller's remaining deadline for
+placement refresh, transport, verification and response. Refresh routing
+only before dispatch. An ambiguous reply provides no revision receipt.
+Do not send a second handoff. The durable decision remains authoritative
+even when foreground delivery races a previously accepted job.
 
 If a leader cannot validate or schedule the handoff, continue delivery
 in the foreground. Never abort or replay the mutation after commit.

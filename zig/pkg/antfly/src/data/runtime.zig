@@ -7831,7 +7831,7 @@ pub const DataServer = struct {
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         _ = owner_source.withTimelineRecovery(self.timelineRecoveryPort());
         self.write_source.sealed_retirement = .{ .ptr = self, .submit = RetirementJob.submit };
-        self.write_source.decision_handoff = .{ .ptr = self, .submit = submitCommittedDecision };
+        self.write_source.decision_handoff = .{ .ptr = self, .submit = submitRoutedDecision };
         owner_source.replicated_leann_group = .{ .ptr = self, .enabled = enablesReplicatedLeann };
         self.configureKernelTransactionRecovery(owner_source);
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor, .prove_read_fn = proveRestoreRead });
@@ -8793,9 +8793,30 @@ pub const DataServer = struct {
         }
     };
 
-    // A hint is advisory. Avoid taking a legacy work claim from a drained
-    // voter. Each job proves its exact mounted prefix or Raft leadership
-    // independently and must still pass ordered mutation admission.
+    // The submitting process may host neither participant. Dispatch once
+    // using the same leader or voter authority as the other control RPCs.
+    // The receiving endpoint is local-only and never forwards recursively.
+    fn submitRoutedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64) !u128 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const group = fence.route.group_id;
+        const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline });
+        if (observed.local) return submitCommittedDecision(ptr, alloc, table, fence, id, version, groups, deadline);
+        const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
+        // Refresh stale placement only before dispatch. The control cache
+        // and the caller may use different monotonic clock domains.
+        var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        clock.deadline_ns = clock.deadlineFrom(.{ .deadline_ns = deadline });
+        const peers = try self.acquireControlPeers(metadata, group, observed, .{ .clock = clock });
+        defer peers.release();
+        const target = try self.controlRouteTarget(peers, group, observed);
+        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
+        defer alloc.free(uri);
+        if (self.distributed_read_http_executor == null) return error.ReadUnavailable;
+        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        return antfly.public_api.distributed_txn.forwardDecisionHandoff(&client, uri, table, fence, id, version, groups, deadline);
+    }
+
     fn submitCommittedDecision(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, version: u64, groups: []const u64, deadline: u64) !u128 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -12007,7 +12028,7 @@ pub const DataServer = struct {
         self.configureHotStandbyPublicGateState();
         self.attachHotStandbyExecutors(&api_server_cfg);
         if (comptime linked_storage) if (self.data_raft != null) {
-            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant };
+            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
             api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent };
         };
         if (self.backend_runtime) |runtime| {
@@ -22358,7 +22379,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
         const context = try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding);
-        const observed = try self.observeHistoryRouteOwner(group, context);
+        const observed = try self.observeControlRouteOwner(group, context);
         if (observed.local)
             return writeForwardedBatch(self, alloc, authority, group, table, req, forwarding, context);
 
@@ -22369,10 +22390,10 @@ pub const DataServer = struct {
         if (remaining == 0) return error.DeadlineExceeded;
         const deadline = now +| remaining;
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
-        const peers = try self.acquireHistoryPeers(remote, group, observed, .{ .clock = clock, .cancellation = context.cancellation });
+        const peers = try self.acquireControlPeers(remote, group, observed, .{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
         const quepaxa = self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
-        const target = if (quepaxa) null else self.historyRouteTarget(peers, group, observed) catch |err| {
+        const target = if (quepaxa) null else self.controlRouteTarget(peers, group, observed) catch |err| {
             std.log.debug("completion route unavailable before dispatch group={d} hosted={} local_leader={?d} reported_leader={?d}", .{
                 group, observed.hosted, observed.leader, if (peers.groups.get(group)) |entry| entry.leader else null,
             });
@@ -26455,7 +26476,7 @@ pub const DataServer = struct {
         // storage. It can still coordinate transactions through the current
         // QuePaxa roster. Never treat this marker as a Raft fallback.
         const remote_only = kind == .owner and self.historyOwnerRequiresRemote(fence.route.group_id);
-        const observed = try self.observeHistoryRouteOwner(group, context);
+        const observed = try self.observeControlRouteOwner(group, context);
         if (remote_only and (observed.local or observed.hosted)) return error.StorageReadTemporarilyUnavailable;
         if (observed.local) return switch (kind) {
             .control => historyControlOperation(self, alloc, fence, table, input, context),
@@ -26485,7 +26506,7 @@ pub const DataServer = struct {
         // endpoint. Never use the generic admin-snapshot routing fallback or
         // rotate through placement candidates when the leader is unknown.
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
-        const peers = try self.acquireHistoryPeers(metadata, group, observed, .{ .clock = clock, .cancellation = context.cancellation });
+        const peers = try self.acquireControlPeers(metadata, group, observed, .{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
         const quepaxa_probe = kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
         if (remote_only and !quepaxa_probe) return error.StorageReadTemporarilyUnavailable;
@@ -26505,7 +26526,7 @@ pub const DataServer = struct {
         };
         if (observation_only and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
             return readQuePaxaHistory(alloc, &client, peers, observed.node, fence, table, kind, input, context, clock);
-        const target = try self.historyRouteTarget(peers, group, observed);
+        const target = try self.controlRouteTarget(peers, group, observed);
         const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
         defer alloc.free(uri);
         return fetchHistoryOperation(&client, uri, fence, table, kind, input, context);
@@ -26561,14 +26582,14 @@ pub const DataServer = struct {
         return error.ReadUnavailable;
     }
 
-    const HistoryRouteOwner = struct {
+    const ControlRouteOwner = struct {
         local: bool = false,
         node: u64 = 0,
         leader: ?u64 = null,
         hosted: bool = false,
     };
 
-    fn observeHistoryRouteOwner(self: *DataServer, group: u64, context: antfly.public_api.operation.RequestContext) !HistoryRouteOwner {
+    fn observeControlRouteOwner(self: *DataServer, group: u64, context: antfly.public_api.operation.RequestContext) !ControlRouteOwner {
         if (self.quepaxa_shards) |host| {
             if (host.route(group) == .mounted) return .{ .local = true, .hosted = true };
         }
@@ -26583,7 +26604,7 @@ pub const DataServer = struct {
     // PREPARE while the leader report is missing. Refresh discovery only
     // before dispatch, using the same deadline and cancellation. Never retry
     // a sent mutation or replace a hosted replica's own leader observation.
-    fn acquireHistoryPeers(self: *DataServer, remote: *RemoteMetadataSource, group: u64, observed: HistoryRouteOwner, budget: antfly.public_api.table_router.RouteBudget) !*ControlReadGeneration {
+    fn acquireControlPeers(self: *DataServer, remote: *RemoteMetadataSource, group: u64, observed: ControlRouteOwner, budget: antfly.public_api.table_router.RouteBudget) !*ControlReadGeneration {
         var peers = try remote.acquireControlReadGeneration(budget);
         errdefer peers.release();
         if (observed.hosted and observed.leader == null) return peers;
@@ -26616,7 +26637,7 @@ pub const DataServer = struct {
         }
     }
 
-    fn historyRouteTarget(self: *DataServer, peers: *const ControlReadGeneration, group: u64, observed: HistoryRouteOwner) !u64 {
+    fn controlRouteTarget(self: *DataServer, peers: *const ControlReadGeneration, group: u64, observed: ControlRouteOwner) !u64 {
         if (self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
             return peers.quepaxaHistoryProbeVoter(group, observed.node);
         return peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
@@ -27087,7 +27108,7 @@ pub const DataServer = struct {
         const original: antfly.public_api.operation.RequestContext = .{ .deadline_ns = original_fence.admission_deadline_ns, .deadline_io = original_fence.admission_deadline_io, .cancellation = original_fence.admission_cancellation };
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        const serving = try self.observeHistoryRouteOwner(intent.owner.group_id, context);
+        const serving = try self.observeControlRouteOwner(intent.owner.group_id, context);
         if (!serving.local) return error.GroupLeaderUnavailable;
         var authorized = try (@import("../api/source_retirement_authority.zig").Authority{ .catalog_source = self.write_source.catalog, .decision_port = self.historyDecisionPort() }).capture(a, intent, coordinator_locator, context);
         errdefer authorized.deinit();
@@ -71074,19 +71095,19 @@ fn consumerTests() type {
             server.quepaxa_shards = null;
             var reported = [_]antfly.metadata.reconciler.MergedGroupStatus{.{ .group_id = 77, .leader_known = true, .leader_store_id = 10 }};
             fake.snapshot.merged_group_statuses = &reported;
-            const hosted: DataServer.HistoryRouteOwner = .{ .node = 2, .hosted = true };
-            const blocked = try server.acquireHistoryPeers(&source, 77, hosted, .{});
+            const hosted: DataServer.ControlRouteOwner = .{ .node = 2, .hosted = true };
+            const blocked = try server.acquireControlPeers(&source, 77, hosted, .{});
             defer blocked.release();
-            try std.testing.expectError(error.GroupLeaderUnavailable, server.historyRouteTarget(blocked, 77, hosted));
+            try std.testing.expectError(error.GroupLeaderUnavailable, server.controlRouteTarget(blocked, 77, hosted));
             try std.testing.expectEqual(@as(usize, 0), fake.captures);
-            const refreshed = try server.acquireHistoryPeers(&source, 77, .{}, .{});
+            const refreshed = try server.acquireControlPeers(&source, 77, .{}, .{});
             defer refreshed.release();
             try std.testing.expect(refreshed != current and original.readable(77, 1));
-            try std.testing.expectEqual(@as(u64, 1), try server.historyRouteTarget(refreshed, 77, .{}));
-            try std.testing.expectError(error.GroupLeaderUnavailable, server.historyRouteTarget(refreshed, 77, hosted));
+            try std.testing.expectEqual(@as(u64, 1), try server.controlRouteTarget(refreshed, 77, .{}));
+            try std.testing.expectError(error.GroupLeaderUnavailable, server.controlRouteTarget(refreshed, 77, hosted));
             // An absent route during the shared refresh cooldown must stop
             // at the caller's deadline without another metadata request.
-            try std.testing.expectError(error.Timeout, server.acquireHistoryPeers(&source, 78, .{}, .fromTimeoutMs(10)));
+            try std.testing.expectError(error.Timeout, server.acquireControlPeers(&source, 78, .{}, .fromTimeoutMs(10)));
             for (0..100) |_| {
                 const reused = try source.refreshControlReadGenerationAfterMiss(refreshed, .{});
                 try std.testing.expect(reused == refreshed);

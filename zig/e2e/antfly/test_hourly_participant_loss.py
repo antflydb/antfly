@@ -115,6 +115,23 @@ def test_hourly_committed_participant_loss(
         marker.unlink(missing_ok=True)
 
 
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    reason="requires the fresh distributed timeline binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
+def test_hourly_remote_proposal(request, owner_link_fault, tmp_path, monkeypatch):
+    marker = tmp_path / "hold-remote-proposal"
+    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    cluster = request.getfixturevalue("debt_cluster")
+    try:
+        exercise_participant_loss(
+            cluster, owner_link_fault, cut="remote", marker=marker
+        )
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 @pytest.fixture
 def terminal_events(monkeypatch):
     # Enable the same durable-apply observations as debt_cluster before
@@ -134,7 +151,7 @@ def terminal_events(monkeypatch):
     [{"backend": "quepaxa", "data_voters": 7}],
     indirect=True,
 )
-@pytest.mark.parametrize("cut", ["commit", "prepare"])
+@pytest.mark.parametrize("cut", ["commit", "prepare", "proposal", "lost_ack"])
 def test_disjoint_completion(owner_link_fault, three_by_three_backup_cluster, cut):
     # Install proxies before creating the cluster. Six voters host two
     # disjoint groups. A seventh frontend owns neither participant.
@@ -227,7 +244,7 @@ def exercise_participant_loss(
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
     config, table, query = hourly_fixture(name)
-    if disjoint:
+    if disjoint or cut == "remote":
         config["num_shards"] = 2
     urls = [url + table for url in cluster.data_api_urls]
     keys = ["a", "m", "z", "愛", "\x07", "ѐ"]
@@ -269,8 +286,14 @@ def exercise_participant_loss(
             cluster
         )
 
-        def verify(node, hour):
-            response = session.post(urls[node] + "/query", json=query, timeout=30)
+        def verify(node, hour, minimum=None):
+            request = dict(query)
+            if minimum is not None:
+                request["consistency"] = {
+                    "mode": "at_least",
+                    "minimum_revision_token": minimum,
+                }
+            response = session.post(urls[node] + "/query", json=request, timeout=30)
             state = activated_read(response, len(groups))
             assert state == "active", {
                 "state": state,
@@ -319,13 +342,107 @@ def exercise_participant_loss(
                 for index in range(len(urls)):
                     assert verify(index, first) >= baseline
                 return
+            if cut == "remote":
+                leaders = {
+                    int(cluster.wait_for_group_leader(group)["leader_store_id"])
+                    for group in groups
+                }
+                # This frontend cannot accept the decision locally. Observe
+                # the actual coordinator RPC even if leadership later changes.
+                origin = next(
+                    index
+                    for index, node in enumerate(cluster.data_node_ids)
+                    if node not in leaders
+                )
+                observed = []
+                original = owner_link_fault.observe_request
+
+                def observe(body):
+                    if (
+                        body.get("_fault_path", "").endswith("/txn-status")
+                        and "coordinator" in body
+                    ):
+                        observed.append(body["groups"])
+                    original(body)
+
+                owner_link_fault.observe_request = observe
+                marker.touch(exist_ok=False)
+                try:
+                    reply = session.post(
+                        urls[origin] + "/batch",
+                        json={
+                            "inserts": {key: {"at": second} for key in keys},
+                            "sync_level": "propose",
+                        },
+                        timeout=30,
+                    )
+                    assert reply.status_code == 202, (reply.status_code, observed)
+                    assert len(observed) == 1 and set(observed[0]) == groups, observed
+                    receipt = reply.json()
+                    assert receipt["status"] == "committed_pending"
+                    token = receipt["revision_token"]
+                    assert token.startswith("rev3_")
+                    events = gate.terminals()
+                    decisions = {tag for tag, phase in events if phase == b"commit"}
+                    assert len(decisions) == 2
+                    assert (
+                        len(
+                            {tag for tag, phase in events if phase == b"retire"}
+                            & decisions
+                        )
+                        == 1
+                    )
+                    cluster.data_procs[origin].kill()
+                    cluster.data_procs[origin].wait(timeout=10)
+                finally:
+                    owner_link_fault.observe_request = original
+                    owner_link_fault.heal()
+                    marker.unlink(missing_ok=True)
+                assert wait_until(
+                    lambda: all(
+                        (tag, b"retire") in gate.terminals() for tag in decisions
+                    ),
+                    timeout_s=90,
+                    interval_s=0.25,
+                ), gate.terminals()
+                cluster.restart_crashed_node(metadata=False, index=origin)
+                for index in range(len(urls)):
+                    assert verify(index, second, token) > baseline
+                return
             if marker is not None:
                 marker.touch(exist_ok=False)
-            gate.hold_commit(
-                name,
-                {key: {"at": second} for key in keys},
-                base=cluster.data_api_urls[frontend - 4] if disjoint else None,
-            )
+            original_drop = owner_link_fault.drop_reply
+            attempts = []
+
+            def drop_handoff(index, body):
+                if (
+                    body.get("_fault_path", "").endswith("/txn-status")
+                    and "coordinator" in body
+                ):
+                    attempts.append(index)
+                    return True
+                return original_drop(index, body)
+
+            if cut == "lost_ack":
+                owner_link_fault.drop_reply = drop_handoff
+            try:
+                token = gate.hold_commit(
+                    name,
+                    {key: {"at": second} for key in keys},
+                    base=cluster.data_api_urls[frontend - 4] if disjoint else None,
+                    proposal=cut in ("proposal", "lost_ack"),
+                    lost_ack=cut == "lost_ack",
+                )
+            finally:
+                owner_link_fault.drop_reply = original_drop
+            if cut == "lost_ack":
+                # A successful enqueue with an ambiguous response still owns
+                # the original decision. Never redispatch the handoff.
+                assert len(attempts) == 1, attempts
+            if cut == "proposal":
+                assert token and token.startswith("rev3_")
+            else:
+                assert token is None
             participant = gate.participant()
             assert participant in groups
             if disjoint:
@@ -353,7 +470,7 @@ def exercise_participant_loss(
                     == 2
                 )
                 for index in range(len(urls)):
-                    assert verify(index, second) > baseline
+                    assert verify(index, second, token) > baseline
                 return
             old = int(cluster.wait_for_group_leader(participant)["leader_store_id"])
             assert old in (4, 5, 6)
