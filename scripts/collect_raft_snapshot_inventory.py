@@ -152,6 +152,7 @@ def collect(
     retained_wals=(),
     retained_checkpoints=(),
     replica_envelopes_pin=None,
+    digest_cache=None,
 ):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
     register = replica_envelopes.EnvelopeRegister.load(replica_envelopes_pin)
@@ -205,7 +206,10 @@ def collect(
     table_groups = {}
     inputs = []
     copies = []
-    cache = {}
+    # A locked rotation can re-scan immediately after a batch. The cache is
+    # process-local and keyed by the complete file generation. _pin still
+    # checks each physical name even when its bytes were already hashed.
+    cache = {} if digest_cache is None else digest_cache
     for position, (root, (owner, scope, snapshot, archived)) in enumerate(
         roots.items()
     ):

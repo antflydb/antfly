@@ -73,8 +73,12 @@ def reconcile(args, root, fd):
         )
         return directory_envelope_members(root, track_payloads=True)[2]
 
+    digest_cache = {}
+
     def inventory():
-        return collect([(root, args.owner, args.transfer_scope)])["copies"]
+        return collect(
+            [(root, args.owner, args.transfer_scope)], digest_cache=digest_cache
+        )["copies"]
 
     def mount(generations):
         # Only snapshot names are replaced. Preserve directory identities while
@@ -136,18 +140,27 @@ def reconcile(args, root, fd):
 
     current, successor = args.wal
 
+    # The voter owner, transfer scope and keyrings are fixed for this
+    # invocation. A retained link may share its authenticated file with a
+    # live name. Never reuse verification for a write or across invocations.
+    verified = {}
+
     def inspect(row, installed, *, advance=False):
         path = Path(row["path"])
-        command = raft_snapshot_command(
-            cli[-1][0],
-            path,
-            row,
-            successor if installed else current,
-            args.transfer_keyring,
-            path.stat().st_size,
-            successor=successor if advance else None,
-        )
-        receipt = native_report(command, 300)
+        generation = generations[path]
+        identity = (generation, installed, row["index"], row["term"], row["sha256"])
+        receipt = None if advance else verified.get(identity)
+        if receipt is None:
+            command = raft_snapshot_command(
+                cli[-1][0],
+                path,
+                row,
+                successor if installed else current,
+                args.transfer_keyring,
+                generation[2],
+                successor=successor if advance else None,
+            )
+            receipt = native_report(command, 300)
         match_raft_snapshot(row, receipt)
         transfer_descriptors(receipt, required=True)
         ring = rings["successor" if installed or advance else "current"]
@@ -159,6 +172,8 @@ def reconcile(args, root, fd):
             and (advance or receipt["sha256"] == row["sha256"]),
             "unexpected Raft snapshot receipt",
         )
+        if not advance:
+            verified[identity] = receipt
         return receipt
 
     # Preflight every name, including independently rewrapped hard links, before

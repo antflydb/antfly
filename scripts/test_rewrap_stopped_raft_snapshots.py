@@ -196,6 +196,10 @@ def test_full_preflight_before_first_write(stopped, tmp_path, monkeypatch, chang
     elif change == "extra":
         (active.parent / "retained" / ("cd" * 32 + ".snap")).hardlink_to(active)
     else:
+        # A distinct physical copy must be checked even with identical bytes.
+        independent = tmp_path / "second"
+        independent.write_bytes(active.read_bytes())
+        independent.replace(active)
         real = rotation.native_report
 
         def inspect(command, timeout):
@@ -438,3 +442,72 @@ def test_rotated_voter_mount_and_restart_evidence(stopped, tmp_path):
         raft_rotation.check_mounts([summary], {root: file_generation(root.stat())})
     with pytest.raises(ValueError, match="restart voter"):
         files.check("cluster", ["4"], index)
+
+
+def test_preflight_reuses_only_unchanged_physical_snapshots(stopped, monkeypatch):
+    root, args, writes = stopped
+    calls = []
+    real = rotation.native_report
+
+    def count(command, timeout):
+        if command[2] == "verify-raft-snapshot":
+            calls.append(command[3])
+        return real(command, timeout)
+
+    monkeypatch.setattr(rotation, "native_report", count)
+    for _ in range(2):
+        calls.clear()
+        result = rotation.run(args)
+        assert len(calls) == 1 and len(result["pending"]) == 2
+    calls.clear()
+    rotation.run([*args, "--advance"])
+    assert len(calls) == len(writes) == 1
+    calls.clear()
+    result = rotation.run([*args, "--advance"])
+    assert result["pending"] == []
+    assert (
+        sorted(calls) == sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+    )
+
+
+def test_relinked_name_stops_preflight_before_advance(stopped, monkeypatch):
+    root, args, writes = stopped
+    real = rotation.native_report
+    active = root / "snapshots/state-27-2.snap"
+
+    def change_link(command, timeout):
+        receipt = real(command, timeout)
+        if command[3].parent.name == "retained":
+            data = active.read_bytes()
+            active.unlink()
+            active.write_bytes(data)
+        return receipt
+
+    monkeypatch.setattr(rotation, "native_report", change_link)
+    with pytest.raises(ValueError, match="changed during preflight"):
+        rotation.run([*args, "--advance"])
+    assert writes == []
+
+
+def test_post_batch_hashes_only_changed_generations(stopped, tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    root, args, _ = stopped
+    active = root / "snapshots/state-27-2.snap"
+    replacement = tmp_path / "independent"
+    replacement.write_bytes(active.read_bytes())
+    replacement.replace(active)
+    opens = []
+    real_open = os.open
+
+    def count(path, flags, *args, **kwargs):
+        if isinstance(path, Path) and path.suffix == ".snap":
+            opens.append(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", count)
+    progress = rotation.run([*args, "--advance"])
+    assert progress["pending"] == ["snapshots/state-27-2.snap"]
+    # Each original is read once. Only the new inode requires a new digest.
+    assert len(opens) == 3 and opens.count(active) == 1
