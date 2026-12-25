@@ -5835,8 +5835,318 @@ give up on windows the references transcribe, concurrent requests that
 are served in turn and not as a batch, the dictation route's decode,
 and the unsupported options listed under Not done.
 
+## Parakeet and the Nemotron 3 diarizer at depth on Metal, 2026-12-24
+
+Parakeet TDT 0.6B v3 (`nvidia/parakeet-tdt-0.6b-v3`, float32
+safetensors, vocabulary of 8,193 entries with the blank, fixed by the
+checkpoint) and `nvidia/Nemotron-3-Diarization` (eight speaker slots)
+on the M4 Max 36 GB host, ReleaseFast with `-Dstrip=true`, one warm
+server, medians in ms. The base is 342424e56d; "after" is the two
+changes of this section, measured base and after in turn on one host
+state. References, both on the same host:
+
+- PyTorch MPS, transformers 5.19.0.dev0 on torch 2.16
+  (`ParakeetForTDT`, `Nemotron3Diarization`), float32, in process,
+  reading decoded PCM. NeMo is not installed. PyTorch ran with
+  `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.75`, which is what stops it at
+  21 GiB below.
+- whisper.cpp `parakeet-cli` on Metal with the same checkpoint
+  converted to float16 ggml, timed as the difference of its own total
+  time between successive warm runs in one process.
+
+Recorded speech is LibriSpeech test-clean (read English, public
+domain): single chapters joined to 4.8 s, 29.4 s, 164 s, 295 s, 595 s,
+1,192 s, 1,798 s and 3,585 s with the corpus text as truth. Speaker
+mixes are built from the same corpus with known turns: 1, 2, 4, 8 and
+9 speakers over about 180 s with 0, 10 and 30 to 37% of speech
+overlapped, and 4-speaker recordings of 60 s to 60 min (2 speakers at
+10 s) with 11 to 14% overlap. Word error is an edit distance over
+lower-cased words without punctuation. Diarization error is over 10 ms
+frames with a 0.25 s collar and the best one-to-one speaker mapping.
+Our requests are over HTTP with the recording in the body; the
+references are timed in process, so the rows flatter them by the
+request itself.
+
+The rows from 295 s up are the base's; base and after measured the
+same on every row they share but AAC.
+
+No request failed, was refused or ran out of memory at any length for
+either model, base or after.
+
+**Parakeet by length.** `/ai/v1/read`, WAV; the 60 min row is sent as
+FLAC because of the body limit below. Word error against the corpus
+text in brackets.
+
+| Recording | Ours | PyTorch MPS, one pass | PyTorch MPS, 30 s chunks | whisper.cpp | Against the fastest |
+|-----------|------|-----------------------|--------------------------|-------------|---------------------|
+| 4.8 s | 39.8 (0.0) | 43.7 (0.0) | | 40.0 | level with whisper.cpp |
+| 29.4 s | 149.2 (2.3) | 182.4 (2.3) | | 187 | 18% ahead |
+| 164 s | 520.5 (3.2) | 1,021 (6.8) | | 1,199 | 49% ahead |
+| 295 s | 846 (2.1) | 2,238 (1.5) | 1,628 (7.3) | 2,807 | 48% ahead |
+| 595 s | 2,304 (1.7) | 9,049 (1.1) | 3,248 (14.0) | 8,934 | 29% ahead |
+| 1,192 s | 4,707 (1.6) | out of memory | 6,718 (6.2) | 6,672 | 29% ahead |
+| 1,798 s | 7,130 (1.8) | invalid buffer size | 10,083 (10.5) | 10,158 | 29% ahead |
+| 3,585 s | 14,836 (2.2) | not implemented | 20,838 (8.4) | 21,196 to 30,138 | 29% ahead |
+
+The 5 s and 30 s transcripts are the reference's word for word. Past
+one window ours differs from the one-pass reference by 1.6 to 4.3% of
+words and is closer to the truth at 164 s and further at 295 s and
+595 s (0.6 to 0.7 points). The reference cut into fixed 30 s chunks loses 6
+to 14% of the words; ours cuts at pauses and does not.
+
+Process peak: ours 2,627 MB at 5 s, 2,977 at 164 s, 3,830 at 30 min
+and 4,030 at 60 min. PyTorch holds 3.7 GB loaded, 6,093 MB at 164 s,
+17 GB for 595 s in one pass and 5,121 MB in 30 s chunks. whisper.cpp
+peaks at 1,427 to 2,896 MB with float16 weights; ours is 40 to 80%
+over it with float32 weights (2.5 GB) and under PyTorch on every row.
+
+**What sets the length.** A served request is recognized in windows of
+at most 30 s cut at pauses (`parakeet_session.window_seconds`), with
+the next window's encoder running while the host decodes, so no
+recording length is refused by the model. What bounds a request is the
+body (`--http-max-body-mb`, 10 MiB unless raised; these rows ran with
+512), 100 MiB of encoded recording and 1 GiB of samples. One pass over
+a whole recording is available only through the model CLI
+(`transcribe --max-chunk-seconds`): 30 s 0.63 s and 2.97 GB, 300 s
+8.6 s and 7.6 GB, 600 s 13.5 s and 8.3 GB, 1,200 s 49.7 s and 13.9 GB,
+1,800 s 112.5 s and 19.1 GB (process wall with about 0.4 s of load).
+It answers where PyTorch fails, but the encoder's attention grows with
+the square of the length, so windows are both faster and smaller.
+PyTorch in one pass fails from 20 min (the watermark above, then a
+30 GiB buffer, then an unimplemented convolution size).
+
+**Timestamps.** On the base a Parakeet request with timestamps
+returned one segment per recognition window (1, 1 and 7 segments for
+the three clips, granularity `window`), and `/ai/v1/dictate` spread
+each window over its words by their length. The model already knows
+when each token was emitted; the times were dropped between the
+decoder and the pipeline. After, the session returns the frame and
+duration of every token, a word takes the start of its first token and
+the end of its last (a punctuation token takes no time, as in the
+reference), and a phrase ends at a sentence mark or a pause of 0.8 s.
+
+| Clip | Segments, base → after | Phrase start / end against the reference's words, mean ms | Dictated words within 80 ms, start / end | Ours, timestamps on | PyTorch, timestamps on |
+|------|------------------------|-----------------------------------------------|---------------------------|-----|-----|
+| 4.8 s | 1 → 1 | 0 / 0 | 100% / 100% | 43.6 | 116 |
+| 29.4 s | 1 → 3 | 0 / 0 | 100% / 100% | 157.4 | 603 |
+| 164 s | 7 → 42 | 36 / 49 | 98.0% / 95.5% | 529 | 2,993 |
+
+The 164 s differences are where the two runtimes cut the recording
+differently. Timestamps cost nothing measurable (600 s 2,461 against
+2,350 on that run, 30 min 7,236 against 7,174), and the text of every
+request is the base's, with or without them. The read route returns
+phrases; words are on `/ai/v1/dictate`.
+
+**Several requests at once.** Four 30 s requests sent together finish
+in 592 ms (162, 300, 445 and 583 ms each) and eight in 1,146 ms, all
+with the single-request transcript: they are served in turn. PyTorch
+answers a batch of four in 394 ms (4,890 MB) and of eight in 663 ms
+(6,511 MB). Ours is behind by 50% and 73% here. Not fixed: one
+transcription runs at a time (the transcription lane, the session gate
+and run admission all admit one). The 30 s request is 72 ms of device
+encoder and 54 to 65 ms of host decode, so letting the next request's
+encoder run while the previous one decodes bounds four at about
+350 ms; a batched encoder forward is what would pass the reference.
+
+**Compressed input.** `/ai/v1/read`, same recordings; the references
+read PCM only.
+
+| Recording | WAV | FLAC | AAC in MP4, base | AAC in MP4, after |
+|-----------|-----|------|------------------|-------------------|
+| 29.4 s | 149.2 | 156.0 | 235.5 to 244.0 | 197.8 to 200.1 |
+| 164 s | 520.5 | 559.6 | 975 to 992 | 747 to 757 |
+| 3,585 s | | 14,836 | 23,896 | 19,879 |
+
+The read route sized an MP4 recording by decoding it to count its
+samples and then decoded it again. It now takes the length from the
+track's sample table and decodes eight access units to learn the
+output rate; a track whose rate differs from the stated one (implicit
+SBR) is still counted. The AAC transcript differs from the WAV one by
+a word at 164 s and has 3.2% word error at 60 min against 2.2% from
+FLAC (32 kbit/s). What is left is the AAC decoder itself, about 5 s
+per hour on one host thread.
+
+**The diarizer by speakers and overlap.** `/ai/v1/chunk` with a
+diarize target, 180 s recordings. Error against the known turns, then
+ours against the reference with no collar.
+
+| Speakers, overlap | Ours ms | PyTorch MPS ms | Ours DER % | PyTorch DER % | Ours against PyTorch % |
+|-------------------|---------|----------------|------------|---------------|------------------------|
+| 1, 0% | 177 to 182 | 188 to 194 | 0.18 | 0.48 | 9.4 |
+| 2, 0% | | | 1.55 | 0.70 | 4.4 |
+| 2, 10% | | | 1.68 | 0.26 | 6.1 |
+| 2, 30% | | | 3.82 | 2.74 | 6.0 |
+| 4, 0% | | | 2.07 | 2.60 | 5.7 |
+| 4, 10% | | | 2.16 | 2.74 | 7.4 |
+| 4, 30% | | | 2.74 | 3.47 | 8.6 |
+| 8, 0% | | | 2.60 | 3.61 | 5.4 |
+| 8, 10% | | | 1.90 | 2.91 | 6.1 |
+| 8, 30% | | | 2.78 | 3.81 | 7.5 |
+| 9, 0% | | | 7.71 | 8.22 | 3.4 |
+| 9, 10% | | | 5.74 | 7.73 | 4.9 |
+| 9, 30% | | | 5.32 | 7.05 | 5.0 |
+
+All thirteen recordings take 177 to 182 ms in ours and 188 to 194 in
+the reference. With nine speakers both answer eight labels and a
+complete status; the ninth speaker's speech is given to another label
+(about 5% more error), and nothing says a speaker was dropped. With
+two speakers and 30% overlap both report a third. Ours is the better
+of the two with one speaker and from four up, and worse with two (0.9
+to 1.4 points). Where the 3 to 9% of frames the two runtimes disagree
+on comes from (our span smoothing or the forward) was not traced.
+
+**The diarizer by length.**
+
+| Recording | Ours | PyTorch MPS | Ours peak MB | PyTorch peak MB | Ours / PyTorch DER % |
+|-----------|------|-------------|--------------|-----------------|----------------------|
+| 10 s | 14.7 to 14.9 | 10.8 to 11.1 | 607 | 963 | 0.00 / 0.00 |
+| 60 s | 60.8 to 62.2 | 64.8 to 65.4 | 643 | 1,068 | 0.08 / 0.08 |
+| 600 s | 617 to 624 | 666.5 | 695 | 2,812 | 0.14 / 0.22 |
+| 1,800 s | 1,854 | 2,007 | under 970 | 4,794 | 0.30 / 0.16 |
+| 3,585 s, FLAC | 5,771 to 5,834 | 4,012 on PCM | 857 to 884 | 8,028 | 0.37 / 0.17 |
+
+Nothing sets a length for ours: the analyzer runs incrementally with a
+speaker cache, and memory stays under 0.9 GB at an hour where the
+reference holds 8 GB. The limits are the request's (above). The 10 s
+row is the open one: four rounds of 40 warm-ups and 20 requests gave
+14.7 to 14.9 ms against 10.8 to 11.1 on this host state, and one
+round in the fast device state gave 9.7 against 10.3.
+
+Re-measured on 2026-12-25 in two more rounds, each ours then the
+reference on one host state, with `ANTFLY_DIARIZATION_STAGE_TRACE=1`:
+
+| Share of a 10 s request | Round 1 | Round 2 |
+|-------------------------|---------|---------|
+| Ours, whole request over HTTP | 14.9 | 14.9 |
+| the same bytes again, answered from the speaker plan cache (HTTP, body, hash) | 1.74 | 1.48 |
+| embed forward, 960 mel frames | 0.34 to 0.45 | 0.34 to 0.37 |
+| step forward, 120 rows (31 encoder layers and the head) | 10.6 to 10.8 | 10.6 to 10.7 |
+| left: WAV read, features, smoothing, response | about 2.1 | about 2.3 |
+| PyTorch MPS, features + forward + speaker extraction, in process | 10.8 | 10.7 |
+
+The gap is the encoder forward, not the request: our step forward
+alone takes as long as the reference's whole call, features and
+post-processing included. 120 rows through a 100 M parameter
+encoder is about 24 GFLOP, a few ms of arithmetic on this GPU, so the
+forward is bound by its kernel sequence and not by its math. At 60 s
+(480 rows) and above we are ahead, so it is the fixed per-forward cost
+that loses. Proposal: attribute the 120-row step per kernel (frame
+count with `ANTFLY_INFERENCE_PLAN_STATS=1`, then the per-kernel
+recipe used for decode) and fuse the per-layer elementwise and
+normalization work of the conformer block; not done in this round.
+
+The hour is behind because of the decode, and the reference does not
+decode. On the chunk route a compressed recording costs about four
+times what it does on the read route: 60 s of FLAC 112 to 116 ms
+against 61 for WAV (the read route adds 7 ms for 30 s), 60 s of AAC
+503 to 511 ms, an hour of AAC 14.1 to 14.2 s. The MP4 change above
+does not touch this route. The stream provider decodes a recording
+once for analysis and again for chunk execution by design
+(`media_chunking_audio.zig`). From the code (not instrumented): a
+first request for compressed bytes misses the seek index
+(`soundSeekable` returns false when `start_ordinal` is 0), so chunk
+emission runs a `Stream` decode and the speaker analysis forks a
+second `Stream` over the same bytes (`speaker_provider.fork` in
+`server.zig`): two full decodes. Two FLAC decodes at the read route's
+rate account for about 28 ms of the 51 ms that 60 s of FLAC adds over
+WAV; the rest is unexplained (inferred: the analysis fork waits on its
+decoder where WAV reads by range).
+
+A diarize result is also kept on disk under
+`<models-dir>/.antfly-speaker-plans`, keyed by the recording: a
+repeated recording answers in 1.7 ms at 10 s, 19 ms for 60 s of FLAC
+and 1.1 s for the hour without loading the model, in a new process
+too. Every row above is a first request for its bytes.
+
+**Transcription and diarization in one request.** `/ai/v1/read` with
+`diarization`, against the reference's Parakeet with timestamps plus
+its diarizer run one after the other. A word is right when the label
+of its segment maps to the speaker who said it; the share is of the
+words the transcript got.
+
+| Recording | Ours ms | PyTorch ms | Right speaker, base | After | PyTorch words + diarizer | Right of all spoken words, ours / PyTorch |
+|-----------|---------|------------|---------------------|-------|--------------------------|--------------------|
+| 2 speakers, 0% | 713 | 3,091 | 69.2% | 100.0% | 100.0% | 84.0 / 84.7 |
+| 2, 10% | | | 76.0% | 85.9% | 99.4% | 45.2 / 32.0 |
+| 4, 0% | | 3,714 | 52.1% | 100.0% | 100.0% | 97.3 / 92.7 |
+| 4, 10% | 744 | | 66.3% | 91.1% | 97.4% | 59.9 / 31.4 |
+| 4, 30% | | | 43.7% | 82.8% | 60.9% | 29.6 / 5.6 |
+| 8, 10% | | | 50.3% | 93.3% | 95.3% | 52.4 / 43.4 |
+| 4, 60 s | 264 | 457 | | | | |
+| 4, 600 s | 2,318 | 6,601 | 50.4% | 91.8% | 96.4% | 39.3 / 18.5 |
+
+This was the failure of the round. With one segment per 30 s window,
+every word of a window took the speaker who talked most in it, so the
+right speaker on 44 to 76% of words. With phrases the diarizer's turns
+land on sentence boundaries. The request costs what it did (713 ms
+both, 2,318 against 2,320). `/ai/v1/dictate` with `diarization`
+splits at words and gets 94.9% on four speakers with 10% overlap
+where the read route gets 91.1%. With
+nine speakers the combined request answers seven labels and 88.6%.
+Where speech overlaps both recognizers drop words, the reference more
+(69 of 751 words at 30% overlap against our 268); that is the model,
+and the last column is the one that counts both.
+
+**Changed.**
+
+- `Vocab.decodeTimed` and a third session output carry each word's
+  byte span and clocks; `parakeet_transcription.phrases` builds phrase
+  segments; long and streaming transcription keep measured word clocks
+  on the clip timeline in place of the length estimate.
+- `streaming.inspect` sizes an MP4 track from its sample table.
+
+**Tests.** Debug, `-Dstrip=true`, on the M4 Max:
+`zig build test -Dstrip=true -- --test-filter arakeet --test-filter
+"long transcription" --test-filter streaming` and
+`zig build test-audio-codecs -Dstrip=true`. The MP4 test fails with
+the sizing change taken out (537 of 538) and passes with it. On a
+tree whose changed files match b3f838b171: 961 of 965 selected tests
+passed and 4 skipped; the two failed steps are `finetune-tests`
+exiting 1 with no matching test and the quant kernel code generator's
+compile exceeding its declared memory bound (2.92 GB over 2.55),
+neither touched here. Audio codecs: 538 of 538.
+
 ## Not done
 
+- **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
+  the Nemotron 3 diarizer at depth on Metal):
+  - Concurrent Parakeet requests are served in turn: four 30 s
+    requests take 592 ms against a PyTorch batch of four in 394 ms.
+    Overlapping one request's host decode with the next one's device
+    encoder bounds four at about 350 ms; a batched encoder forward is
+    what passes the reference.
+  - Parakeet holds float32 weights and peaks 40 to 80% over
+    whisper.cpp's float16 (2.6 to 4.0 GB against 1.4 to 2.9).
+    `quantize --format f16` answers `UnsupportedQuantizationFormat`
+    for this checkpoint, so a float16 export was not measured.
+  - The diarizer at 10 s is behind PyTorch outside the fast device
+    state (14.7 to 14.9 ms against 10.7 to 11.1; 9.7 against 10.3 in
+    it). Measured cause: the 120-row step forward takes 10.6 to 10.8 ms,
+    as long as the reference's whole call; HTTP adds 1.5 to 1.7 ms and
+    the host about 2.2 ms. Next: per-kernel attribution of that forward
+    and fusing the conformer block's small ops.
+  - The chunk route decodes a compressed recording at about four times
+    the read route's cost (an hour of FLAC diarized in 5.8 s against
+    4.0 s for the reference on PCM; an hour of AAC 14.2 s). Keeping
+    the decoded 16 kHz mono samples between the analysis and execution
+    passes when they fit a budget (230 MB for an hour) would remove
+    the repeat. From the code a first request decodes twice (chunk
+    emission and the speaker analysis fork); not instrumented.
+  - AAC decodes at about 5 s per hour on one host thread.
+  - A ninth speaker is folded into the eight slots without a finding.
+  - The read route labels phrases, not words: a speaker change inside
+    a phrase keeps one label (91.1% against 94.9% on `/ai/v1/dictate`
+    and 97.4% for the reference's word labels at four speakers with
+    10% overlap).
+  - With two speakers the diarizer's error is 0.9 to 1.4 points over
+    the reference's; the cause was not traced.
+  - `DictationSegment.words` in `specs/openapi/inference/api.yaml`
+    still describes word spans as estimated; for Parakeet they are
+    measured. The spec and generated clients were not regenerated.
+  - Not measured: NeMo (not installed), languages other than English,
+    spontaneous or noisy speech, real meeting recordings (the mixes
+    are read speech summed with known turns), streaming sessions'
+    timing, and batch 8 of anything longer than 30 s.
 - **Whisper on Metal** (see Whisper sizes against whisper.cpp and
   PyTorch on Metal):
   - A window whose greedy attempt and every retry fail the guards

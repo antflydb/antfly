@@ -220,7 +220,7 @@ The chunk is cut on a character boundary, so it can start or end mid-word; its t
 
 | Provider | Timestamps | Speaker labels | Notes |
 |----------|------------|----------------|-------|
-| `antfly` | Phrase timestamps from Whisper, word spans estimated | Yes, with `"diarization": {}` | Local, no network. `model` is required. Speaker labels come from the local diarization model (see below). |
+| `antfly` | Phrase timestamps; Parakeet words carry their own token clocks on `/ai/v1/dictate`, Whisper word spans are estimated | Yes, with `"diarization": {}` | Local, no network. `model` is required. Speaker labels come from the local diarization model (see below). |
 | `openai` | Segment timestamps (`verbose_json`) | No | `whisper-1` only; 25 MB request limit on their side. |
 | `vertex` | Word offsets | Yes, with `"diarization": {}` | Speech-to-Text v2 `recognize`; one minute of audio per request on Google's side. Each speaker turn becomes its own segment with a `speaker` label. |
 
