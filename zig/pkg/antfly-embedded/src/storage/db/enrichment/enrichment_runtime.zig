@@ -4661,7 +4661,7 @@ fn workerLoopRetryScopeIfAllowed(runtime: *EnrichmentRuntime, err: anyerror) ?Wo
     // bad source can stop every sibling index before the next pass parks that
     // source in the repair ledger. Errors without that one-shot authorization
     // are pipeline failures and retain the generation-wide no-progress cap.
-    const request_owned = runtime.retry_error_has_request_identity and
+    const request_owned = err != error.ArtifactCatalogDrift and runtime.retry_error_has_request_identity and
         runtime.active_failure_fingerprint != 0;
     runtime.retry_error_has_request_identity = false;
     if (request_owned) {
@@ -4788,9 +4788,52 @@ fn isEnrichmentProgressPending(err: anyerror) bool {
 }
 
 fn isEnrichmentControlError(err: anyerror) bool {
+    // A producer can observe the new local plan before its ordered catalog
+    // activates. Let handleWorkerLoopError verify that transition. Parking
+    // drift as a document failure would poison every downstream producer.
+    if (err == error.ArtifactCatalogDrift) return true;
     return err == error.EnrichmentRetryAborted or err == error.Cancelled or err == error.Canceled or
         err == error.EnrichmentWaitCanceled or err == error.EnrichmentWaitTimeout or
         err == error.EnrichmentRetryInProgress or err == error.UncancellableInferenceProvider or isEnrichmentProgressPending(err);
+}
+
+test "enrichment catalog drift never spends a document retry or parks its consumers" {
+    var runtime = EnrichmentRuntime{
+        .alloc = std.testing.allocator,
+        .io_impl = null,
+        .store = undefined,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = undefined,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{ .worker_retry_max_attempts = 2 },
+        .ownership = undefined,
+    };
+    const drift = error.ArtifactCatalogDrift;
+    runtime.active_failure_fingerprint = 101;
+    runtime.retry_failure_fingerprint = 101;
+    runtime.retry_failure_count = 1;
+    var scope = FailureScope{};
+    scope.enter(101);
+    try std.testing.expect(!try scope.shouldYield(&runtime, error.EmbedRateLimited));
+    try std.testing.expect(try scope.shouldYield(&runtime, drift));
+    try std.testing.expect(shouldYieldRequestErrorFor(&runtime, 101, drift));
+    try std.testing.expect(shouldYieldRequestError(&runtime, drift));
+
+    // Only confirmed catalog convergence is a publication wait. An
+    // unexplained mismatch still hits the bounded pipeline supervisor,
+    // even when a preceding provider left a request authorization behind.
+    runtime.retry_error_has_request_identity = true;
+    try std.testing.expect(!isEnrichmentProgressPending(drift));
+    try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, drift).?);
+    try std.testing.expect(!runtime.retry_error_has_request_identity);
+    runtime.consecutive_retry_count = 1;
+    try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, drift));
+    try std.testing.expect(workerLoopRetryBudgetAllowsYield(&runtime, error.ArtifactPublicationPending));
 }
 
 test "commit requirements prepared sources defer background publication without terminal failure" {

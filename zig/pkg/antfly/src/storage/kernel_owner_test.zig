@@ -42,6 +42,40 @@ fn applyCommittedOwnerEntry(owner: *client.Owner, table: []const u8, body: []con
     }
 }
 
+test "compiled plan admission requires authority on owners without grouped sources" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 11,
+        .identity_range_id = 13,
+        .schema_json = .fromSlice("{}"),
+        .indexes_json = .fromSlice("{}"),
+    });
+    defer owner.deinit();
+    const namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = 7, .shard_id = 11, .range_id = 13 });
+    try std.testing.expect(!try owner.preflightWriteAdmissionJson("docs", ""));
+    try std.testing.expectError(error.ArtifactCatalogDrift, owner.preflightPlanAdmission("docs", .{ .namespace = namespace, .epoch = 1, .catalog_digest = @splat(255) }));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, owner.preflightPlanAdmission("docs", .{ .namespace = @splat(255), .epoch = std.math.maxInt(u64), .catalog_digest = @splat(255) }));
+    var flags: u8 = 0;
+    const oversized: [513]u8 = @splat(0);
+    for ([_][]const u8{ "", "{}", &oversized }) |invalid| {
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_preflight_write_admission(owner.handle, &.{
+            .version = abi.plan_admission_version,
+            .table_name = .fromSlice("docs"),
+            .request_json = .fromSlice(invalid),
+        }, &flags));
+    }
+    try owner.preflightWriteAdmission("docs");
+}
+
 test "compiled ordered history grant observations preserve scope and survive reopen" {
     const a = std.testing.allocator;
     const source = @import("antfly_local_sources").api_local_table_writes.table_write_source;

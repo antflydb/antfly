@@ -31142,7 +31142,13 @@ pub const DataServer = struct {
                 // private child bootstrap and verified split replication
                 // already carry their own structural admission.
                 const ordinary = req.restore_staging_scope == null and route.initial_child_bootstrap == null;
-                const check_pressure = ordinary and storage_owner_descriptor == null and needsDenseRepairWritePreflight(req);
+                // Queued producer controls are bound to the plan observed
+                // before scheduling. Recheck it on the same owner descriptor
+                // that will be carried into the log, including older routes
+                // without the paired document preflight.
+                const check_plan = linked_storage and ordinary and storage_owner_descriptor == null and
+                    req.artifact_publication != null and req.artifact_publication.?.requiresLocalPlan();
+                const check_pressure = ordinary and storage_owner_descriptor == null and !check_plan and needsDenseRepairWritePreflight(req);
                 const check_groups = ordinary and req.merge_page == null and req.split_replication == null and
                     req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0);
                 // The kernel checks dense pressure before inspecting grouped
@@ -31172,6 +31178,11 @@ pub const DataServer = struct {
                             try owner_source.loadCompletionDescriptor(alloc, group_id, table_name, completion_context)
                         else
                             try owner_source.loadDescriptor(alloc, group_id, table_name);
+                        if (check_plan) {
+                            var admission_context = completion_context;
+                            if (route.cancellation) |signal| admission_context.cancellation = signal.token();
+                            try owner_source.preflightReplicatedWrite(alloc, group_id, table_name, &storage_owner_descriptor.?, req, admission_context);
+                        }
                         if (route.index_owner_permission) |permission| {
                             const epoch = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(storage_owner_descriptor.?.generation) catch return error.PrivateIndexRootRecoveryRequired;
                             if (epoch != permission.root_generation) return error.PrivateIndexRootRecoveryRequired;

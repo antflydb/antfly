@@ -3264,7 +3264,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!observed.eql(.fromSnapshot(snapshot)) or owner.identity.table_id != fence.table_id or
                     owner.identity.shard_id != fence.route.identity_namespace.shard_id or owner.identity.range_id != fence.route.range_id or
                     owner.restore != null or owner.initial_child_bootstrap_json != null) return error.TopologyChanged;
-                if (has_point and preflight_write and req.context_dependency == null and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
+                const check_plan = req.artifact_publication != null and req.artifact_publication.?.requiresLocalPlan();
+                if ((has_point or check_plan) and preflight_write and req.context_dependency == null and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
                     .deadline_ns = deadline,
                     .deadline_io = source.catalog.budget(null).io,
                     .cancellation = cancellation,

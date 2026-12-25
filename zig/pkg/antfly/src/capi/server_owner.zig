@@ -6875,11 +6875,23 @@ pub fn storageOwnerPreflightWriteAdmission(
     out_has_groups: *u8,
 ) callconv(.c) kernel_owner_abi.Status {
     out_has_groups.* = 0;
-    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const plan_probe = request.version == kernel_owner_abi.plan_admission_version;
+    if (!plan_probe and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     if (handle.db.denseRepairWriteBackpressured()) return .dense_repair_backpressure;
     if (handle.db.core.index_manager.hasSeedMappings()) out_has_groups.* |= kernel_owner_abi.write_admission_has_seed_mappings;
+    if (plan_probe) {
+        const local = @import("antfly_local_sources");
+        if (request.request_json.len == 0 or request.request_json.len > 512) return .invalid_argument;
+        const expected = std.json.parseFromSlice(local.storage_db_artifact_publication.Authority, handle.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+        defer expected.deinit();
+        var read = handle.db.core.store.beginReadTxn() catch |err| return storageOwnerStatusFromError(err);
+        defer read.abort();
+        const namespace = local.storage_db_online_source_contract.namespaceBytes(handle.db.core.identity_namespace);
+        local.storage_db_artifact_inventory.preflightPlanAuthority(&read, namespace, expected.value) catch |err| return storageOwnerStatusFromError(err);
+        return .ok;
+    }
     if (!handle.db.core.index_manager.hasGroupSources()) return .ok;
     out_has_groups.* |= kernel_owner_abi.write_admission_has_groups;
     if (request.request_json.len == 0) return .ok;

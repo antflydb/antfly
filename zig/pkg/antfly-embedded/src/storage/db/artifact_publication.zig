@@ -255,6 +255,17 @@ pub const Command = struct {
     completion: ?CompletionPage = null,
     chunk_generation: ?ChunkGeneration = null,
 
+    pub fn planAuthority(self: Command) Authority {
+        return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
+    }
+
+    pub fn requiresLocalPlan(self: Command) bool {
+        return switch (self.mode) {
+            .census, .complete_streams, .reconcile_units => true,
+            else => false,
+        };
+    }
+
     /// Dependencies participate in the immutable read set but do not earn a
     /// producer receipt. Only documents owning an authored output (including
     /// an explicit deletion) represent completed work for this stream.

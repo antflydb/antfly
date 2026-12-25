@@ -2172,6 +2172,11 @@ pub const ReconcileResult = extern struct {
     restore_repair_pending: u64 = 0,
 };
 
+/// A distinct version keeps older owners from acknowledging an ordinary
+/// write probe without validating the queued producer's catalog authority.
+/// request_json contains only the bounded publication Authority.
+pub const plan_admission_version = abi_version ^ 0x1000_0000;
+
 pub const WriteAdmissionRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,

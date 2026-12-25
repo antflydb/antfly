@@ -245,6 +245,7 @@ def _projection_status(api, table, index):
 def _worker_error_counts(path):
     categories = (
         "ArtifactCatalogDrift",
+        "ArtifactDependencyFailed",
         "ArtifactPublicationPending",
         "EnrichmentSourceChanged",
         "StorageKernelFailure",
@@ -255,14 +256,19 @@ def _worker_error_counts(path):
     counts = {}
     with path.open("rb") as stream:
         for line in stream:
-            if b"enrichment " not in line:
+            if b"ordered artifact plan mismatch " in line:
+                category = (
+                    "catalog_mismatch"
+                    if b"catalog_matches=false" in line
+                    else "plan_mismatch"
+                )
+            elif b"enrichment " in line and (b"failure" in line or b"failed" in line):
+                code = line.rstrip().rsplit(b": ", 1)[-1]
+                category = next(
+                    (name for name in categories if name.encode() == code), "other"
+                )
+            else:
                 continue
-            if b"failure" not in line and b"failed" not in line:
-                continue
-            code = line.rstrip().rsplit(b": ", 1)[-1]
-            category = next(
-                (name for name in categories if name.encode() == code), "other"
-            )
             counts[category] = counts.get(category, 0) + 1
     return counts
 
@@ -274,8 +280,17 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
+        b"warning: enrichment request failed index=private: ArtifactDependencyFailed\n"
+        b"info: ordered artifact plan mismatch mode=census catalog_matches=false plan_matches=true\n"
+        b"info: ordered artifact plan mismatch mode=census catalog_matches=true plan_matches=false\n"
     )
-    assert _worker_error_counts(log) == {"ArtifactCatalogDrift": 2, "other": 1}
+    assert _worker_error_counts(log) == {
+        "ArtifactCatalogDrift": 2,
+        "ArtifactDependencyFailed": 1,
+        "catalog_mismatch": 1,
+        "plan_mismatch": 1,
+        "other": 1,
+    }
 
 
 def _artifact_metadata(api):

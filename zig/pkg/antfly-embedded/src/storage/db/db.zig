@@ -40520,7 +40520,7 @@ pub const DB = struct {
         defer if (projection_reservation) |*value| value.release();
         var reservation: ?resource_manager_mod.Reservation = null;
         defer if (reservation) |*value| value.release();
-        var census_budget = if ((command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) and self.core.index_manager.resource_manager != null)
+        var census_budget = if (command.requiresLocalPlan() and self.core.index_manager.resource_manager != null)
             resource_manager_mod.BudgetedAllocator.init(self.core.index_manager.resource_manager.?, .shard_transition_working_set, self.alloc, 1)
         else
             null;
@@ -40536,7 +40536,7 @@ pub const DB = struct {
         const completion = @import("artifact_completion_progress.zig");
         var prepared_completion: ?completion.Prepared(completion.StreamVerifier.Witness) = null;
         defer if (prepared_completion) |*value| value.deinit();
-        if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+        if (command.requiresLocalPlan()) {
             var plan = try self.core.index_manager.acquireWritePlanSnapshot();
             defer plan.release();
             const census_alloc = if (census_budget) |*budget| budget.allocator() else self.alloc;
@@ -40579,8 +40579,10 @@ pub const DB = struct {
             // and plan that failed preparation, only on the drift path.
             if (preparation_error != null and preparation_error.? == error.ArtifactCatalogDrift and opts.replication_applied_lsn_marker == null) {
                 const local = try inventory.catalogs(&read);
-                local_plan_pending = !std.mem.eql(u8, &local.digest(), &command.catalog_digest) or
-                    !plan.plan().matchesArtifactInventory(local);
+                const catalog_matches = std.mem.eql(u8, &local.digest(), &command.catalog_digest);
+                const plan_matches = plan.plan().matchesArtifactInventory(local);
+                local_plan_pending = !catalog_matches or !plan_matches;
+                if (local_plan_pending and types.write_stall_trace.enabled()) std.log.info("ordered artifact plan mismatch mode={s} producer={s} epoch={d} catalog_matches={} plan_matches={}", .{ @tagName(command.mode), @tagName(command.producer_kind), command.authority_epoch, catalog_matches, plan_matches });
             }
         }
         if (command.mode == .append_chunks or command.mode == .prune_chunks or command.mode == .request_extraction) {
@@ -40796,7 +40798,7 @@ pub const DB = struct {
                     return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held, &replication_mutation);
                 }
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
-            } else if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+            } else if (command.requiresLocalPlan()) {
                 const failure: ?anyerror = if (preparation_error) |err| err else blk: {
                     if (prepared_completion) |*value| {
                         _ = value.stageCurrent(&txn, self.root_incarnation) catch |err| break :blk err;
@@ -40884,7 +40886,7 @@ pub const DB = struct {
                 if (page.coverage != null) scheduleNativeProjectionMaintenance(self.async_context);
             }
             if (command.mode == .activate) self.scheduleGeneratedArtifactCleanup();
-            if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units or command.mode == .request_extraction) {
+            if (command.requiresLocalPlan() or command.mode == .request_extraction) {
                 // A closed stream may settle a skipped input without adding
                 // a vector or appending replay. Wake the affected consumers
                 // at the committed cut even if their target has not changed.

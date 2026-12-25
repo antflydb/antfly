@@ -6614,7 +6614,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             else => return err,
         };
         defer lease.deinit();
-        if (req.writes.len != 0 or req.transforms.len != 0) {
+        if (req.artifact_publication != null and req.artifact_publication.?.requiresLocalPlan()) {
+            try lease.owner().preflightPlanAdmission(table_name, req.artifact_publication.?.planAuthority());
+        } else if (req.writes.len != 0 or req.transforms.len != 0) {
             try preflightGroupedSourceBatch(&lease, alloc, table_name, req);
         } else {
             try lease.owner().preflightWriteAdmission(table_name);
