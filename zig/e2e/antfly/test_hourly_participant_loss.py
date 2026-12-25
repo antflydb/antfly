@@ -28,12 +28,92 @@ import test_backup_restore as backup
 import test_hourly_split as split
 from helpers import wait_until
 from test_hourly_failover import activation_errors, hourly_fixture
-from test_hourly_statement import activated_read, failure_category, histogram_errors
+from test_hourly_statement import (
+    activated_read,
+    admission_wait_counts,
+    failure_category,
+    histogram_errors,
+    print_admission_failure,
+)
 
 owner_link_fault = split.owner_link_fault
 split_cluster = split.split_cluster
 debt_cluster = split.debt_cluster
 three_by_three_backup_cluster = backup.three_by_three_backup_cluster
+
+
+def participant_read(response, shards, cluster, node, *, activation=False):
+    # A 504 or a failed child can raise inside activated_read before the
+    # caller sees a state. Keep the original failure and diagnose it before
+    # teardown discards the cluster logs. Never print the response body.
+    try:
+        state = activated_read(response, shards)
+        if not activation:
+            assert state == "active", state
+        return state
+    except AssertionError:
+        report_participant_failure(response, cluster, node)
+        raise
+
+
+def report_participant_failure(response, cluster, node):
+    try:
+        free = shutil.disk_usage(cluster.data_log_paths[node].parent).free
+    except OSError:
+        free = None
+    print(
+        "participant read failed",
+        {
+            "http": response.status_code,
+            "category": failure_category(response),
+            "node": node,
+            "elapsed_ms": int(response.elapsed.total_seconds() * 1000),
+            "free_bytes": free,
+            "admission": activation_errors(cluster),
+        },
+        flush=True,
+    )
+    for index, path in enumerate(cluster.data_log_paths):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 65536))
+                tail = stream.read(65536).decode(errors="replace")
+        except OSError:
+            print("participant log unavailable", index, flush=True)
+            continue
+        waits = admission_wait_counts(tail.splitlines())
+        if waits:
+            print("participant wait counts", index, dict(waits), flush=True)
+        print_admission_failure(tail)
+
+
+def test_participant_timeout_preserves_diagnostics(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    path = tmp_path / "owner.log"
+    path.write_text(
+        "public table query read failed err=Timeout private-body\n"
+        "statement_recovery phase=committed stage=read_retire error=ReadUnavailable\n"
+    )
+    cluster = SimpleNamespace(
+        data_log_paths=[path, tmp_path / "missing"], metadata_log_paths=[]
+    )
+    reply = requests.Response()
+    reply.status_code = 504
+    reply._content = b"request deadline exceeded"
+    with pytest.raises(AssertionError, match="activation HTTP error"):
+        participant_read(reply, 2, cluster, 0)
+    output = capsys.readouterr().out
+    for expected in (
+        "participant log unavailable 1",
+        "504",
+        "deadline_exceeded",
+        "Timeout",
+        "recovery_stage_read_retire",
+    ):
+        assert expected in output
+    assert "private-body" not in output
+    assert "request deadline exceeded" not in output
 
 
 class ParticipantGate(split.DebtGate):
@@ -288,7 +368,7 @@ def exercise_participant_loss(
 
         def active():
             response = session.post(urls[0] + "/query", json=query, timeout=10)
-            state = activated_read(response, len(groups))
+            state = participant_read(response, len(groups), cluster, 0, activation=True)
             if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
                 assert state in ("http_503", "query_503", "active"), state
             else:
@@ -307,15 +387,7 @@ def exercise_participant_loss(
                     "minimum_revision_token": minimum,
                 }
             response = session.post(urls[node] + "/query", json=request, timeout=30)
-            state = activated_read(response, len(groups))
-            assert state == "active", {
-                "state": state,
-                "category": failure_category(response),
-                "node": node,
-                "elapsed_ms": int(response.elapsed.total_seconds() * 1000),
-                "free_bytes": shutil.disk_usage(cluster.data_log_paths[0].parent).free,
-                "admission": activation_errors(cluster),
-            }
+            participant_read(response, len(groups), cluster, node)
             body = response.json()
             result = body.get("responses", [body])[0]
             assert {int(row["group_id"]) for row in result["shard_reads"]} == groups

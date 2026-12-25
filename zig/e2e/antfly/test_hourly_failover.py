@@ -34,43 +34,47 @@ def activation_errors(cluster):
     # readers need different investigations. Keep only error classes.
     counts = Counter()
     for path in cluster.metadata_log_paths + cluster.data_log_paths:
-        with path.open("rb") as stream:
-            stream.seek(max(0, path.stat().st_size - 65536))
-            for line in stream:
-                failure = re.search(rb"statement_failure phase=(\w+) cause=(\w+)", line)
-                if failure:
-                    counts[
-                        ("statement", *[x.decode("ascii") for x in failure.groups()])
-                    ] += 1
-                destination = re.search(
-                    rb"statement destination (\w+)((?: \w+=(?:true|false|[0-9]+))+)",
-                    line,
-                )
-                if destination:
-                    counts[
-                        (
-                            "destination",
-                            destination[1].decode(),
-                            destination[2].decode(),
-                        )
-                    ] += 1
-                rejection = re.search(
-                    rb"retained read rejected operation=(\w+) status=(\d+) catalog_ack=(true|false) reason=(\w+)",
-                    line,
-                )
-                if rejection:
-                    counts[
-                        ("retained", *[x.decode("ascii") for x in rejection.groups()])
-                    ] += 1
-                for stage, marker in (
-                    ("activation", b"statement activation deferred"),
-                    ("read", b"public table query read failed"),
-                    ("execution", b"public table query execution failed"),
-                ):
-                    if marker in line:
-                        match = re.search(rb"\berr=(?:error\.)?([A-Za-z0-9_]+)", line)
-                        if match:
-                            counts[(stage, match[1].decode("ascii"))] += 1
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 65536))
+                tail = stream.read(65536)
+        except OSError:
+            continue
+        for line in tail.splitlines():
+            failure = re.search(rb"statement_failure phase=(\w+) cause=(\w+)", line)
+            if failure:
+                counts[
+                    ("statement", *[x.decode("ascii") for x in failure.groups()])
+                ] += 1
+            destination = re.search(
+                rb"statement destination (\w+)((?: \w+=(?:true|false|[0-9]+))+)",
+                line,
+            )
+            if destination:
+                counts[
+                    (
+                        "destination",
+                        destination[1].decode(),
+                        destination[2].decode(),
+                    )
+                ] += 1
+            rejection = re.search(
+                rb"retained read rejected operation=(\w+) status=(\d+) catalog_ack=(true|false) reason=(\w+)",
+                line,
+            )
+            if rejection:
+                counts[
+                    ("retained", *[x.decode("ascii") for x in rejection.groups()])
+                ] += 1
+            for stage, marker in (
+                ("activation", b"statement activation deferred"),
+                ("read", b"public table query read failed"),
+                ("execution", b"public table query execution failed"),
+            ):
+                if marker in line:
+                    match = re.search(rb"\berr=(?:error\.)?([A-Za-z0-9_]+)", line)
+                    if match:
+                        counts[(stage, match[1].decode("ascii"))] += 1
     return counts.most_common(12)
 
 

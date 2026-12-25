@@ -406,6 +406,9 @@ Qualification must still include contention for storage and peer RPCs.
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Retirement and cancellation on `fa1f78b3a5` | Run 1717 passed 82 tests including 15 probes for 16 owners. Run 1718 passed 90 tests covering shared routes and Raft safety barriers. Run 1719 built the stripped fresh server in 86 steps | Main component pass |
+| QuePaxa coordinator replacement | Run 1720 passed commit, proposal and lost acknowledgement. A read returned HTTP 504 during orphaned prepare. Run 1721 retired the orphan after 49 exact reads, with a maximum retained-read RPC of 3.18 s. Require a cause and regression before qualification | Open |
+| Timeout evidence | Three Python checks passed including a missing owner log. Keep the original failure, HTTP category and bounded per-owner admission and recovery counters without printing response bodies | Fixture pass |
 | Recovery cursor on `2075393967` | Run 1711 passed all eight Raft barrier tests, including cold recovery behind the commit head, completion under driver contention and invalidation on step-down and remount. Run 1712 passed 86 build steps | Main component pass |
 | Decision and split recovery | Runs 1713–1715 passed both lost-receipt and frontend-loss cases, live and restart minimum reads, and all four Raft split races | Main Raft pass |
 | Full #2164 on `2075393967` | Run 1716 passed 21,542 reads over 1,200 replacements with no public failures, mixed versions or incorrect buckets. No driver-busy or initial-proof misses. All 1,224 decisions retired | Main debug correctness pass |
