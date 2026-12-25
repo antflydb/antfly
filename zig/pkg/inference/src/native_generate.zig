@@ -6803,7 +6803,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // The full-history planes are sized once for the prompt and the
     // generation that follows, instead of growing a chunk at a time.
     const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
-        !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
+        prompt_ids.len > prefill_chunk_size and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", true))
         decoder_prefill.knownSequenceTokens(prompt_ids.len, configured_max_tokens)
     else

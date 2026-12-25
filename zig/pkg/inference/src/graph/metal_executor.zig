@@ -3164,6 +3164,11 @@ test "metal executor only enables split KV policy for mixed local and global Gem
 
     config.ple_hidden_size = 0;
     try std.testing.expect(!config.supportsSplitSwaGlobalKvRing());
+    // The routed-expert layout has no per-layer embeddings and the same
+    // local and global layers.
+    config.gemma4_channel_protocol = true;
+    try std.testing.expect(config.supportsSplitSwaGlobalKvRing());
+    config.gemma4_channel_protocol = false;
     config.ple_hidden_size = 256;
 
     config.sliding_window = 0;

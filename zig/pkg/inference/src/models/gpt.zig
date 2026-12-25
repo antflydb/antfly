@@ -500,9 +500,13 @@ pub const Config = struct {
         return false;
     }
 
+    /// Gemma 4's mixed layout: its local layers attend a window and can keep
+    /// only that window in a ring, while its global layers keep the history.
+    /// The layouts with per-layer embeddings and the routed-expert layout
+    /// both qualify.
     pub fn supportsSplitSwaGlobalKvRing(self: Config) bool {
         return self.family == .gemma and
-            self.hasPle() and
+            self.usesGemma4Channels() and
             self.sliding_window > 0 and
             self.hasMixedSlidingAndGlobalAttentionLayers();
     }

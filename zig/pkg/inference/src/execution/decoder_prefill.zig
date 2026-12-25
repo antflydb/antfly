@@ -36,9 +36,7 @@ const BorrowedDecodeStateRuntime = graph_mod.decode_state_runtime.BorrowedDecode
 /// that follows, the latter bounded so a large output limit on a short prompt
 /// does not hold planes it may never fill. Past the bound the planes grow as
 /// they always have.
-pub fn knownSequenceTokens(prompt_tokens: usize, output_tokens: usize) usize {
-    return prompt_tokens +| @min(output_tokens, @max(prompt_tokens / 8, 1024));
-}
+pub const knownSequenceTokens = runtime.kv.storage_runtime.knownSequenceTokens;
 
 /// Hold, for the length of a request's first chunk, the token count its
 /// sequence is known to reach, so the Metal full-history planes are sized

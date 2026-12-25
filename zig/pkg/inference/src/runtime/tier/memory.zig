@@ -3328,8 +3328,11 @@ fn deriveLimitsForBackend(backend: BackendClass, info: SystemMemoryInfo) Limits 
                     combined,
                 ),
                 .combined_limit_bytes = combined,
+                // On unified memory the planes of a long context share the
+                // one pool with the weights, so the cap follows the pool; a
+                // discrete device keeps its fixed ceiling.
                 .kv_limit_bytes = @min(
-                    clampBytes(combined / 4, mib(768), gib(3)),
+                    if (builtin.os.tag == .macos) @max(combined / 4, mib(768)) else clampBytes(combined / 4, mib(768), gib(3)),
                     combined,
                 ),
                 .scratch_limit_bytes = @min(
@@ -4170,6 +4173,18 @@ pub fn estimateGptGenerationForKvPolicy(
         if (config.layerSharesKv(layer)) continue;
         if (config.usesCompactQwen35Kv() and config.layerUsesQwen35LinearAttention(layer)) continue;
         var layer_capacity_tokens = if (backend == .metal) metal_capacity_tokens else page_aligned_tokens;
+        var layer_pair_bytes = kv_pair_bytes;
+        // The split route's slots are sized a layer at a time: each holds its
+        // own heads and head width, a local layer the ring and a global one
+        // the history. The F16 planes of a global layer are sized once for
+        // the count the request is known to reach.
+        if (split_gemma_kv) {
+            layer_pair_bytes = kv_dtype.bytesForTokenPairChecked(config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer)) catch
+                return error.ResourceLimitExceeded;
+            if (kv_dtype == .f16 and !config.layerUsesSlidingAttention(layer))
+                layer_capacity_tokens = storage_runtime.sizedOnceKvTokenCapacity(prompt_tokens, max_tokens, generation_kv_page_size_tokens) catch
+                    return error.ResourceLimitExceeded;
+        }
         if (split_gemma_kv and config.layerUsesSlidingAttention(layer)) {
             const ring_pages = storage_runtime.swaRingPageCount(
                 generation_kv_page_size_tokens,
@@ -4181,7 +4196,7 @@ pub fn estimateGptGenerationForKvPolicy(
                 return error.ResourceLimitExceeded;
             layer_capacity_tokens = ring_tokens;
         }
-        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, kv_pair_bytes) catch
+        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, layer_pair_bytes) catch
             return error.ResourceLimitExceeded;
         kv_bytes = std.math.add(usize, kv_bytes, layer_bytes) catch
             return error.ResourceLimitExceeded;
@@ -5841,9 +5856,10 @@ test "gpt generation estimate keeps mixed Gemma global history" {
         512,
         .split_swa_ring,
     );
-    // Four global donor layers retain geometric full history. The other 20
-    // donor layers use the 1,040-token ring actually allocated at runtime.
-    try std.testing.expectEqual(@as(usize, 137_101_312), ring_estimate.kv_bytes);
+    // Four global donor layers hold 2 x 512 rows in planes sized once for
+    // the 2,100 known tokens (2,144 with the two pages of slack). The other
+    // 20 donor layers hold 2 x 256 rows in the 1,040-token ring.
+    try std.testing.expectEqual(@as(usize, 4 * 2_144 * 4_096 + 20 * 1_040 * 2_048), ring_estimate.kv_bytes);
     try std.testing.expect(ring_estimate.kv_bytes < estimate.kv_bytes);
 
     const long_full = try estimateGptGeneration(.metal, .f16, cfg, 65_536, 300, 256);
@@ -5885,9 +5901,68 @@ test "gpt generation estimate covers a sliding ring larger than global growth" {
         16,
         .split_swa_ring,
     );
-    // Local ring: 34 pages = 544 tokens. Global growth: 32 -> 48 tokens. Both
-    // layers use the packed pool's maximum 2 x 512 row geometry.
-    try std.testing.expectEqual(@as(usize, 2_424_832), estimate.kv_bytes);
+    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: 17 known
+    // tokens are two pages, four with the slack, of 2 x 512 rows.
+    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 64 * 4_096), estimate.kv_bytes);
+}
+
+test "a routed-expert Gemma request at its context limit is charged a layer at a time" {
+    const cfg = gpt_mod.Config{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .vocab_size = 262_144,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .max_position_embeddings = 262_144,
+        .position_encoding = .rope,
+    };
+    try std.testing.expect(cfg.supportsSplitSwaGlobalKvRing());
+    const ring = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 262_080, 64, 896, .split_swa_ring);
+    // Five global layers of 2 x 512 rows over the history and its two pages
+    // of slack; 25 local layers of 8 x 256 rows in a 121-page ring (the
+    // 1,024-token window and one 896-row chunk in flight).
+    try std.testing.expectEqual(@as(usize, 5 * 262_176 * 4_096 + 25 * 1_936 * 8_192), ring.kv_bytes);
+    // Charged at the widest pair for every layer with growth by halves, the
+    // same request is 30 x 393,216 x 16,384 bytes and 4,300 tokens pass 3 GiB.
+    const full = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 262_080, 64, 896, .full_history);
+    try std.testing.expectEqual(@as(usize, 30 * 393_216 * 16_384), full.kv_bytes);
+    const refused = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 64, 896, .full_history);
+    try std.testing.expect(refused.kv_bytes > gib(3));
+    const served = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, 5 * 4_400 * 4_096 + 25 * 1_936 * 8_192), served.kv_bytes);
+    // A format whose planes are not sized once keeps growth by halves.
+    const int4 = try estimateGptGenerationForKvPolicy(.metal, .int4, cfg, 4_300, 64, 896, .split_swa_ring);
+    const f16_grown = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 4_000, 896, .split_swa_ring);
+    try std.testing.expect(int4.kv_bytes != 0 and f16_grown.kv_bytes > served.kv_bytes);
+    // Other backends keep the pool's one row geometry and no ring.
+    const cuda_ring = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
+    const cuda_full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .full_history);
+    try std.testing.expectEqual(cuda_full.kv_bytes, cuda_ring.kv_bytes);
+}
+
+test "the KV cap on unified memory follows the pool" {
+    const small = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(8), .available_bytes = gib(8) });
+    const host = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(36), .available_bytes = gib(36) });
+    const large = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(128), .available_bytes = gib(128) });
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqual(gib(1), small.kv_limit_bytes);
+        try std.testing.expectEqual(gib(27) / 4, host.kv_limit_bytes);
+        try std.testing.expectEqual(gib(104) / 4, large.kv_limit_bytes);
+        // 262,144 tokens of the routed-expert layout fit beside the 512 MiB a
+        // loaded model already holds.
+        try std.testing.expect(@as(usize, 5 * 262_176 * 4_096 + 25 * 1_936 * 8_192) + mib(512) < host.kv_limit_bytes);
+    } else {
+        try std.testing.expectEqual(gib(3), host.kv_limit_bytes);
+        try std.testing.expectEqual(gib(3), large.kv_limit_bytes);
+    }
+    try std.testing.expect(small.kv_limit_bytes <= small.combined_limit_bytes);
 }
 
 test "generation budget downshifts target and draft together" {

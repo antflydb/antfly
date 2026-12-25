@@ -181,6 +181,43 @@ pub fn geometricKvTokenCapacity(current: usize, required: usize, page_size_token
     return target;
 }
 
+/// Token count a sequence is known to reach: its prompt and the generation
+/// that follows, the latter bounded so a large output limit on a short prompt
+/// does not hold planes it may never fill. Past the bound the planes grow as
+/// they always have.
+pub fn knownSequenceTokens(prompt_tokens: usize, output_tokens: usize) usize {
+    return prompt_tokens +| @min(output_tokens, @max(prompt_tokens / 8, 1024));
+}
+
+/// Page-aligned capacity of a full-history plane sized once for a sequence
+/// whose final token count is known. Two pages of slack hold the page a
+/// decode step maps ahead.
+pub fn knownSequenceBackingTokens(known_tokens: usize, page_size_tokens: usize) ?usize {
+    if (known_tokens == 0 or page_size_tokens == 0) return null;
+    const pages = std.math.divCeil(usize, known_tokens, page_size_tokens) catch return null;
+    const padded = std.math.add(usize, pages, 2) catch return null;
+    return std.math.mul(usize, padded, page_size_tokens) catch null;
+}
+
+/// Capacity a full-history plane ends at when it was sized once for the
+/// known count and the sequence then runs to `total_tokens`: the reservation
+/// itself, or the growth steps past it.
+pub fn sizedOnceKvTokenCapacity(prompt_tokens: usize, output_tokens: usize, page_size_tokens: usize) !usize {
+    const total = std.math.add(usize, prompt_tokens, output_tokens) catch return error.KvCapacityTooSmall;
+    var capacity = knownSequenceBackingTokens(knownSequenceTokens(prompt_tokens, output_tokens), page_size_tokens) orelse return error.KvCapacityTooSmall;
+    while (capacity < total) capacity = try geometricKvTokenCapacity(capacity, capacity + 1, page_size_tokens);
+    return capacity;
+}
+
+test "a plane sized once ends at its reservation or at the growth steps past it" {
+    try std.testing.expectEqual(@as(usize, 262_144 + 32), try sizedOnceKvTokenCapacity(262_080, 64, 16));
+    try std.testing.expectEqual(@as(usize, 2_112 + 32), try sizedOnceKvTokenCapacity(2_000, 100, 16));
+    // 20 + 1,024 known tokens reserve 1,088; 32,768 more grow it by halves.
+    const grown = try sizedOnceKvTokenCapacity(20, 32_768, 16);
+    try std.testing.expect(grown >= 32_788 and grown < 32_788 * 3 / 2 + 32);
+    try std.testing.expectEqual(@as(?usize, null), knownSequenceBackingTokens(0, 16));
+}
+
 pub const SequenceState = struct {
     id: SequenceId,
     active: bool = true,

@@ -403,10 +403,8 @@ pub const MetalKvStorage = struct {
     /// known, or null when the count does not cover what is required now.
     /// Two pages of slack hold the page a decode step maps ahead.
     fn requestBackingCapacity(known_tokens: usize, required_tokens: usize, page_size_tokens: usize) ?usize {
-        if (known_tokens <= required_tokens or page_size_tokens == 0) return null;
-        const pages = std.math.divCeil(usize, known_tokens, page_size_tokens) catch return null;
-        const padded = std.math.add(usize, pages, 2) catch return null;
-        return std.math.mul(usize, padded, page_size_tokens) catch null;
+        if (known_tokens <= required_tokens) return null;
+        return storage_runtime.knownSequenceBackingTokens(known_tokens, page_size_tokens);
     }
 
     fn reserveSlotCapacity(
