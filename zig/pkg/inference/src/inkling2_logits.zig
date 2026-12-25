@@ -88,7 +88,12 @@ pub fn main(init: std.process.Init) !void {
     var context: u32 = 512;
     var requested: u32 = 40;
     var first_chunk: u32 = 0;
+    var quantized_experts = false;
     while (args.next()) |option| {
+        if (std.mem.eql(u8, option, "--quantized-experts")) {
+            quantized_experts = true;
+            continue;
+        }
         const value = args.next() orelse return error.InvalidArguments;
         if (std.mem.eql(u8, option, "--context")) {
             context = try std.fmt.parseInt(u32, value, 10);
@@ -137,8 +142,9 @@ pub fn main(init: std.process.Init) !void {
 
     const start = platform.time.monotonicNs();
     if (comptime build_options.enable_cuda) {
-        try runCuda(allocator, io, &source, header, tokens, out);
+        try runCuda(allocator, io, &source, header, tokens, out, quantized_experts);
     } else if (comptime build_options.enable_metal) {
+        if (quantized_experts) return error.InvalidArguments;
         try runMetal(allocator, io, &source, header, tokens, out);
     } else return error.NoGpuBackend;
     std.debug.print("rows={d} seconds={d:.1}\n", .{ @as(u64, chunks) * header.rows(), @as(f64, @floatFromInt(platform.time.monotonicNs() - start)) / 1e9 });
@@ -149,7 +155,7 @@ fn writeRow(io: std.Io, out: std.Io.File, logits: []const f32, vocab: u32) !void
     try out.writeStreamingAll(io, std.mem.sliceAsBytes(logits[0..vocab]));
 }
 
-fn runCuda(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.Checkpoint, header: Header, tokens: []const i32, out: std.Io.File) !void {
+fn runCuda(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.Checkpoint, header: Header, tokens: []const i32, out: std.Io.File, quantized_experts: bool) !void {
     const decoder = @import("architectures/inkling2_decoder_cuda.zig");
     var ctx = try @import("ops/cuda/context.zig").CudaContext.initDefault();
     defer ctx.deinit();
@@ -159,6 +165,9 @@ fn runCuda(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.C
         .pack_attention_weights = fast_matvec,
         .attention_pack_mode = decoder.Decoder.servingAttentionPackMode(),
         .prepare_greedy = true,
+        // Serving keeps BF16 expert activations on the GB10; this takes the
+        // checkpoint's declared activation quantization instead.
+        .quantized_expert_activations = quantized_experts,
     });
     defer model.deinit();
     const start = loaded();
@@ -204,7 +213,7 @@ fn progress(chunk: usize, chunks: u32, start: u64) void {
 }
 
 fn usage() !void {
-    std.debug.print("usage: antfly-inference-inkling2-logits MODEL_DIR TEXT_FILE OUTPUT|- [--context 512] [--chunks 40] [--first-chunk 0]\n", .{});
+    std.debug.print("usage: antfly-inference-inkling2-logits MODEL_DIR TEXT_FILE OUTPUT|- [--context 512] [--chunks 40] [--first-chunk 0] [--quantized-experts (CUDA)]\n", .{});
     return error.InvalidArguments;
 }
 

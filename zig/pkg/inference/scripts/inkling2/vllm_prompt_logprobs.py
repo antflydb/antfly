@@ -57,6 +57,8 @@ def main():
         max_logprobs=args.k,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=False,
+        # Text only, as the speed references run it: no vision profile.
+        limit_mm_per_prompt={"image": 0},
     )
     params = SamplingParams(
         max_tokens=1, temperature=0.0, prompt_logprobs=args.k, detokenize=False
