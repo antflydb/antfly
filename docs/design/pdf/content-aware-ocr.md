@@ -322,6 +322,18 @@ requires review.
 During initial migration, if the selected prior text cannot account for
 the full new reading, mark the page partial with `literal_disagreement`.
 Retain outstanding detector omissions.
+
+Apply the same guard when a quality retry saves a private suggestion.
+The primary may contain only a matching footer. Before clearing review,
+bind the single whole-page suggestion to its render and reader receipt,
+then compare its entire literal reading with the retained text. Preserve
+line order, signs, repeated values and cell boundaries. Allow differences
+in ordinary spacing and a single isolated pair of opposing arrows between
+matching lines on an unstructured sign. A crop, ambiguous receipt, or
+changed reading keeps OCR partial and requires review. Keep the suggestion
+private and the retained text searchable. Retrying OCR cannot resolve
+that disagreement.
+
 The private reviewer can inspect the two readings against the source.
 A migration must still check all pages, including accepted ones, against
 the serving version immediately before promotion. Replay the optional

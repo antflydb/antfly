@@ -49,7 +49,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
-	var hidden, interrupted bool
+	var hidden, interrupted, allowPreview, staleAlternate bool
+	var legacy string
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey, changedEvent string
 	var commits int
@@ -92,6 +93,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("transcript must use ordinary read access")
 			}
 			var q struct {
+				Snapshot  string `json:"remote_snapshot"`
 				Fields    []string
 				Hierarchy struct{ Children struct{ Artifact string } }
 			}
@@ -118,6 +120,22 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if producer == correctedUnits && pending != nil && current > generation {
 				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
+			}
+			if legacy != "" && producer == correctedUnits {
+				frame, snapshot := "", "pinned"
+				if staleAlternate && q.Snapshot != "" {
+					snapshot = "changed"
+				}
+				if slices.Contains(q.Fields, "provenance.grounded_page_json") {
+					frame = fmt.Sprintf(`{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":%q,"box":[0,0,500,900]}]}`, legacy)
+					if q.Snapshot == "" && !allowPreview {
+						t.Fatal("missing snapshot on evidence fetch")
+					}
+				}
+				if !slices.Contains(q.Fields, "provenance.ocr_recovery") {
+					t.Fatal("missing alternate receipt projection")
+				}
+				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
 			}
 			if interrupted && producer == artifact {
 				const warning = `"provenance":{"extraction_warning":"private; region_recovery=InferenceCapacityUnavailable; region_calls=0",`
@@ -231,6 +249,50 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("wanted %s got %v", want, err)
 		}
 	}
+	t.Run("legacy acceptance checks alternate before both baselines", func(t *testing.T) {
+		original, primary, other := text, baseline, secondary
+		defer func() {
+			text, baseline, secondary = original, primary, other
+			artifact, route, legacy = "document_units_v3", strings.TrimSuffix(route, "_preserved"), ""
+		}()
+		artifact, route = correctedUnits, route+"_preserved"
+		text = "Open weekdays from nine until five\nAB12345678"
+		baseline, secondary = text, text
+		legacy, staleAlternate = text, true
+		check("snapshot changed")
+		staleAlternate = false
+		for _, tc := range []struct {
+			alternate string
+			conflict  bool
+		}{
+			{"Open weekends from noon until six\nAB12345678", true},
+			{"AB12345678", true},
+			{"Open  weekdays from nine until five  \r\n← →\nAB12345678", false},
+		} {
+			legacy = tc.alternate
+			var issues []literalIssue
+			if _, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues); err != nil {
+				t.Fatal(err)
+			}
+			if tc.conflict {
+				if len(issues) != 1 || issues[0].Reason != "literal_disagreement" || issues[0].Interruption != "" {
+					t.Fatalf("missed disagreement: %+v", issues)
+				}
+				check("incomplete literal")
+				allowPreview = true
+				p := request(route, nil, 200)
+				allowPreview = false
+				if p.Binding == nil || p.Binding.Reason != "literal_disagreement" || p.Binding.Change != "" {
+					t.Fatalf("review not bound to disagreement: %+v", p.Binding)
+				}
+			} else {
+				result, err := inspectRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits)
+				if err != nil || len(issues) != 0 || result.VerifiedPages != 0 || result.Compared != 1 {
+					t.Fatalf("matching alternate: %v %+v %+v", err, result, issues)
+				}
+			}
+		}
+	})
 	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR"} {
 		t.Run(label, func(t *testing.T) {
 			hidden = label == "invisible text without OCR"
@@ -416,5 +478,31 @@ func TestVerificationIsNeverAFragmentOrFailedPage(t *testing.T) {
 	binding, err := bindTranscript(ocrSnapshot{}, 1, 1, event, "correct", "partial_review")
 	if err != nil || binding.Fragment != "fragment" || event.matches(binding) {
 		t.Fatal("partial correction counted as verification")
+	}
+}
+
+func TestAlternateLiteralComparison(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"not available", "available"},
+		{"100", "-100"},
+		{"100", "100 100"},
+		{"exit right", "exit → right"},
+		{"exit\n← →\nright", "exit\nright"},
+		{"| A | B |\n| C | D |", "| A | B | | C | D |"},
+		{"A\t\tB", "A\tB"},
+		{"", ""},
+	} {
+		if sameLiteral(pair[0], pair[1]) {
+			t.Fatalf("different readings matched %q", pair)
+		}
+	}
+	if !(alternateEvidence{Warning: "; region_recovery=unsupported_geometry; region_calls=0"}).alternateDisagrees("text") || (alternateEvidence{}).alternateDisagrees("text") {
+		t.Fatal("failed preflight confused with absent alternate")
+	}
+	for _, outcome := range []string{"review", "failed", "partial", "rejected", "unknown"} {
+		g := alternateEvidence{Recovery: recoveryReceipt{Outcome: outcome, Route: "quality_retry", Calls: 1}}
+		if !g.alternateDisagrees("text") {
+			t.Fatalf("accepted unverified %s", outcome)
+		}
 	}
 }

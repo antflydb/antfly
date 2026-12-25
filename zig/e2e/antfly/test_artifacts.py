@@ -786,9 +786,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
-@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("alternate_result", ["matching", "stamp", "transcript"])
 def test_pdf_grounded_review_resumes_with_frozen_literal(
-    stateful_api, pdf_ocr_e2e_server, conflict
+    stateful_api, pdf_ocr_e2e_server, alternate_result
 ):
     api, server = stateful_api, pdf_ocr_e2e_server
     table = f"pdf_preserve_{time.time_ns()}"
@@ -866,9 +866,14 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
 
     previous = 0
     for attempt in range(3):
-        if conflict and attempt == 2:
-            # Only the resumed alternate conflicts with the page stamp.
-            server.whole_page_text = "Office schedule AB12345679"
+        if attempt == 2:
+            # The primary and frozen transcript agree on the stamp in every
+            # case. The alternate may contradict only the body of the page.
+            server.whole_page_text = {
+                "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
+                "stamp": "Office schedule AB12345679",
+                "transcript": "Open weekends from noon until six\n" + stamp,
+            }[alternate_result]
         result = api.post(endpoint, selection)
         assert result["reprocessed"] == 1, result
         current = wait_until(published, timeout_s=60)
@@ -896,9 +901,14 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert page["text"] == original
     provenance = page["provenance"]
     assert provenance["method"] == "ocr_retained"
-    if conflict:
+    if alternate_result == "stamp":
         assert provenance["ocr_recovery"]["outcome"] == "rejected"
         assert "reference_mismatch" in provenance["extraction_warning"]
+    else:
+        assert provenance["ocr_recovery"]["outcome"] == "review"
+        suggestions = json.loads(provenance["grounded_page_json"])["candidates"]
+        assert [item["text"] for item in suggestions] == [server.whole_page_text]
+    if alternate_result != "matching":
         assert provenance["quality"]["status"] == "needs_review"
         assert provenance["quality"]["reasons"] == ["literal_disagreement"]
         assert provenance["tasks"]["ocr"] == "partial"

@@ -473,6 +473,95 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
     return crops;
 }
 
+// A review-only alternate lives in the grounding receipt, outside the
+// searchable text. Only a single, attributable whole-page reading can
+// corroborate a retained transcript. A crop cannot speak for the rest.
+pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    const receipt = unit.ocr_recovery orelse return false;
+    if (receipt.outcome != .review or receipt.route != .quality_retry or receipt.calls == 0 or receipt.calls > 2) return false;
+    const raw = unit.grounded_page_json orelse return false;
+    if (raw.len > 2 * 1024 * 1024) return false;
+    // Skip the (potentially large) detection and generation arrays.
+    const Witness = struct {
+        version: u8,
+        width: u32,
+        height: u32,
+        recovery_reader: []const u8,
+        candidates: [1]Candidate,
+    };
+    var parsed = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const page = parsed.value;
+    if (page.version != 1 or page.width == 0 or page.height == 0 or page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height or
+        page.recovery_reader.len == 0 or page.recovery_reader.len > 1024 or
+        !std.meta.eql(receipt, document.Recovery.init(page.recovery_reader, receipt.calls, .quality_retry, .review))) return false;
+    const item = page.candidates[0];
+    if (!std.meta.eql(item.box, PixelBox{ 0, 0, @floatFromInt(page.width), @floatFromInt(page.height) }) or item.text.len > 8192) return false;
+    if (item.detail) |d| {
+        const code = d.code128 orelse "";
+        if (receipt.calls != 1 or d.width == 0 or d.height == 0 or d.width > 8192 or d.height > 8192 or d.dpi == 0 or d.dpi > 600 or
+            d.rotation_ccw > 270 or d.rotation_ccw % 90 != 0 or code.len > 96 or
+            (d.corroborated and (code.len == 0 or std.mem.indexOf(u8, item.text, code) == null))) return false;
+    }
+    return sameLiteral(literal, item.text);
+}
+
+fn nextLine(text: *[]const u8) ?[]const u8 {
+    while (text.*.len != 0) {
+        const end = std.mem.indexOfScalar(u8, text.*, '\n') orelse text.*.len;
+        const line = std.mem.trim(u8, text.*[0..end], " \r");
+        text.* = text.*[@min(end + 1, text.*.len)..];
+        if (line.len != 0) return line;
+    }
+    return null;
+}
+
+// Keep row boundaries, cell separators, punctuation and multiplicity.
+// Permit a standalone navigation ornament added by the alternate on a
+// sign, never a missing token from the retained text or an inline arrow.
+fn sameLiteral(literal: []const u8, suggestion: []const u8) bool {
+    const structured = std.mem.indexOfAny(u8, literal, "|\t<") != null or std.mem.indexOfAny(u8, suggestion, "|\t<") != null;
+    var left = literal;
+    var right = suggestion;
+    var line = nextLine(&left) orelse return false;
+    var compared = false;
+    var ornament = false;
+    while (nextLine(&right)) |other| {
+        if (!structured and compared and !ornament and std.mem.eql(u8, other, "← →") and !std.mem.eql(u8, line, other)) {
+            ornament = true;
+            continue;
+        }
+        if (structured) {
+            if (!std.mem.eql(u8, line, other)) return false;
+        } else {
+            var a = std.mem.tokenizeScalar(u8, line, ' ');
+            var b = std.mem.tokenizeScalar(u8, other, ' ');
+            while (a.next()) |word| if (!std.mem.eql(u8, word, b.next() orelse return false)) return false;
+            if (b.next() != null) return false;
+        }
+        compared = true;
+        line = nextLine(&left) orelse return nextLine(&right) == null;
+    }
+    return false;
+}
+
+test "content aware OCR compares the whole review reading and preserves structure" {
+    try std.testing.expect(sameLiteral("NO PARKING\nSTOP", " NO   PARKING  \r\n← →\n\n STOP "));
+    for ([_][2][]const u8{
+        .{ "not available", "available" },
+        .{ "100", "-100" },
+        .{ "100", "100 100" },
+        .{ "exit right", "exit → right" },
+        .{ "exit\n← →\nright", "exit\nright" },
+        .{ "| A | B |\n| C | D |", "| A | B | | C | D |" },
+        .{ "A\t\tB", "A\tB" },
+        .{ "", "" },
+    }) |pair| try std.testing.expect(!sameLiteral(pair[0], pair[1]));
+}
+
 pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8) !void {
     return addDetail(a, work, unit, box, line, model, null);
 }

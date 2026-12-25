@@ -1488,6 +1488,12 @@ be a missing term, a repeated term, a changed cell or a change in reading
 order. Check redaction markers against the original without guessing
 obscured text. Treat a partial queue as diagnostic only.
 
+Qualification rechecks older accepted pages where an alternate reader
+left a private suggestion. A matching stamp and two matching baselines
+can still hide a different reading elsewhere on the page. Review the
+suggestion against the source even when neither baseline lost text.
+This check does not rerun OCR or change the published generation.
+
 Reconcile `literal_disagreement` and uncovered regions against the entire
 original page. A retained transcript preserves prior machine evidence and
 can still be wrong. Keep literal and generated results separate. Repeat

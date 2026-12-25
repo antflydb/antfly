@@ -126,7 +126,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 	units, evidence := 0, 0
 	var cursor []string
 	snapshot := ""
+	fetchAlternate := false
 	for {
+		withGrounding := fetchAlternate
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
 		if profile.Evidence == pdfPageEvidence && unitsArtifact == corpusUnits && visit == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
@@ -135,14 +137,13 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if review != nil {
+			if review != nil || unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics")
-				// Only the authenticated preview needs raw evidence. Restrict
-				// the projection to the batch containing the requested page.
-				if len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize {
+				withGrounding = withGrounding || len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize
+				if withGrounding {
 					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
 				}
 			}
@@ -181,8 +182,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
-								reviewGeometry
-								Warning string       `json:"extraction_warning"`
+								alternateEvidence
 								Native  *nativeLayer `json:"native_text_diagnostics"`
 								Receipt string       `json:"ocr_output_quality"`
 								Digest  string       `json:"source_sha256"`
@@ -232,11 +232,27 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || cursor != nil && page.Snapshot != snapshot {
+		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || (cursor != nil || snapshot != "") && page.Snapshot != snapshot {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot
 		hits := page.Hits.Hits
+		// Most units need no private grounding. If an older acceptance
+		// depends on a suggestion, reread just this batch under the same
+		// snapshot, before visiting any rows or advancing the cursor.
+		if !withGrounding && unitsArtifact == correctedUnits && baseline == nil {
+			for _, hit := range hits {
+				p := hit.Source.Provenance
+				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) {
+					fetchAlternate = true
+					break
+				}
+			}
+			if fetchAlternate {
+				continue
+			}
+		}
+		fetchAlternate = false
 		for _, hit := range hits {
 			unit := hit.Source
 			if name := hit.Hierarchy.Artifact.Name; name != "" && name != unitsArtifact {
@@ -334,6 +350,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							reason = "unverified_text_layer"
 						}
 					}
+					if reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
+						reason = "literal_disagreement"
+					}
 					if p.Method == "reviewed_transcript" {
 						var receipt struct {
 							Correction correctionReceipt `json:"correction"`
@@ -351,9 +370,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
 						if comparisons[0].previewPage == units+1 {
-							geometry := p.reviewGeometry
-							geometry.Method, geometry.Quality = p.Method, p.Receipt
+							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
 							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
+							if proof.Retained != nil && geometry.alternateDisagrees(text) {
+								proof.Retained.Disputed = true
+							}
 						}
 						change, binding, err := comparisons[0].assess(units+1, text)
 						if err != nil {
