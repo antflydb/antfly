@@ -6639,17 +6639,10 @@ pub const DB = struct {
         publishEnrichmentOwner(self);
         if (self.retained_recovery_config) |*config| deinitOwnedEnrichmentConfig(self.runtime_alloc, config);
         self.retained_recovery_config = null;
-        self.resolution_owner.deinitRuntime(self.runtime_alloc);
-        self.resolution_runtime = null;
-        self.async_context.resolution_runtime = null;
-        // After the resolution runtime (its final catch-up may journal
-        // resolution artifacts that notify the promoter) but before the
-        // resolution append context the promoter is wired into is destroyed.
-        self.promotion_owner_bundle.deinit(self.runtime_alloc);
-        self.promotion_runtime = null;
-        self.async_context.promotion_runtime = null;
-        self.resolution_owner.deinitContext(self.runtime_alloc);
-        self.resolution_append_context = null;
+        // Stop producers in dependency order while the executor can still
+        // service their final writes. An in-flight journal cleanup reads
+        // both replay watermarks, even with no configured resolvers.
+        self.stopResolverReplayRuntimes();
         // Derived full-text publishers may be asleep in merge backpressure
         // admission. Close that admission before joining their executor: the
         // merge runtime is the owner of the wakeup predicate, so joining the
@@ -6663,6 +6656,16 @@ pub const DB = struct {
         traceClose(close_id, "executor_deinit");
         if (executor_ready) self.executor.deinit(self.runtime_alloc);
         traceClose(close_id, "executor_stopped");
+        // No more truncateReplaySequenceAsync callbacks can borrow these
+        // runtimes. The promoter borrows the resolution append context.
+        self.resolution_owner.deinitRuntime(self.runtime_alloc);
+        self.resolution_runtime = null;
+        self.async_context.resolution_runtime = null;
+        self.promotion_owner_bundle.deinit(self.runtime_alloc);
+        self.promotion_runtime = null;
+        self.async_context.promotion_runtime = null;
+        self.resolution_owner.deinitContext(self.runtime_alloc);
+        self.resolution_append_context = null;
         self.runtime_alloc.destroy(self.executor);
         self.async_context.text_merge_runtime = null;
         self.text_merge_owner.deinit(self.runtime_alloc);
@@ -135136,6 +135139,58 @@ test "db text merge shutdown cancels a worker blocked on descriptor admission" {
     pool.releaseDescriptorsForTest(io, 2);
     held_descriptors = false;
     try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+}
+
+test "db close retains replay watermarks until the last journal cleanup returns" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Runtime = @import("derived/io_threaded_runtime.zig").DerivedRuntime;
+    const Gate = struct {
+        var runtime: *Runtime = undefined;
+        var entered: std.Io.Event = .unset;
+        var verified = false;
+
+        fn truncate(raw: *anyopaque, sequence: u64) !void {
+            // Pause a real cleanup dispatch until close signals the executor.
+            // The condition and its predicate share the executor's mutex.
+            const io = runtime.threaded.io();
+            {
+                runtime.mutex.lockUncancelable(io);
+                defer runtime.mutex.unlock(io);
+                entered.set(io);
+                while (!runtime.shutdown) runtime.cond.waitUncancelable(io, &runtime.mutex);
+            }
+            const ctx: *AsyncContext = @ptrCast(@alignCast(raw));
+            const resolution = ctx.resolution_runtime orelse return;
+            const promotion = ctx.promotion_runtime orelse return;
+            if (!resolution.shutdown_flag.load(.acquire) or !promotion.shutdown_flag.load(.acquire)) return;
+            try truncateReplaySequenceAsync(raw, sequence);
+            verified = true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("close-replay-watermarks");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .executor = .{ .backend = .io_threaded } });
+    var open = true;
+    defer if (open) db.close();
+    Gate.runtime = @ptrCast(@alignCast(db.executor.ptr));
+    Gate.entered = .unset;
+    Gate.verified = false;
+    Gate.runtime.truncate_fn = Gate.truncate;
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"durable\"}" }}, .sync_level = .write });
+    try Gate.entered.waitTimeout(Gate.runtime.threaded.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    db.close();
+    open = false;
+    try std.testing.expect(Gate.verified);
+
+    var reopened = try DB.open(alloc, directory.path(), .{});
+    defer reopened.close();
+    try reopened.waitForCurrentSyncLevel(.full_text);
+    const value = (try reopened.get(alloc, "doc")).?;
+    defer alloc.free(value);
+    try std.testing.expectEqualStrings("{\"body\":\"durable\"}", value);
 }
 
 test "db close stops text admission before joining derived publishers" {
