@@ -97,6 +97,8 @@ pub const Parameter = struct {
     }
 };
 
+pub const Projection = union(enum) { softcapped_bf16: f32, uncapped_f32 };
+
 pub const Trainer = struct {
     ctx: *Context,
     blas: *Blas,
@@ -108,7 +110,7 @@ pub const Trainer = struct {
     vocab: u32,
     rank: u32,
     max_rows: u32,
-    cap: f32,
+    projection: Projection,
     a: Parameter = .{},
     b: Parameter = .{},
     workspace: Buffer = .{},
@@ -133,15 +135,35 @@ pub const Trainer = struct {
         cap: f32,
         seed: u64,
     ) !Trainer {
+        return initWithProjection(allocator, ctx, blas, head, hidden, vocab, rank, max_rows, .{ .softcapped_bf16 = cap }, seed);
+    }
+
+    pub fn initWithProjection(
+        allocator: std.mem.Allocator,
+        ctx: *Context,
+        blas: *Blas,
+        head: Buffer,
+        hidden: u32,
+        vocab: u32,
+        rank: u32,
+        max_rows: u32,
+        projection: Projection,
+        seed: u64,
+    ) !Trainer {
         if (hidden == 0 or vocab == 0 or rank == 0 or max_rows == 0 or
-            !std.math.isFinite(cap) or cap <= 0) return error.InvalidShape;
+            (projection == .softcapped_bf16 and (!std.math.isFinite(projection.softcapped_bf16) or projection.softcapped_bf16 <= 0))) return error.InvalidShape;
         const a_count = try std.math.mul(usize, rank, hidden);
         const b_count = try std.math.mul(usize, rank, vocab);
         if (@max(a_count, b_count) > std.math.maxInt(i32)) return error.InvalidShape;
         const logits_bytes = try std.math.mul(usize, @as(usize, max_rows) * vocab, 4);
-        const head_bytes = try std.math.mul(usize, @as(usize, hidden) * vocab, 2);
+        // An uncapped head consumes the decoder's original F32 features and widened BF16 weights.
+        const element_bytes: usize = if (projection == .softcapped_bf16) 2 else 4;
+        const head_bytes = try std.math.mul(usize, @as(usize, hidden) * vocab, element_bytes);
         const rank_bytes = try std.math.mul(usize, @as(usize, max_rows) * rank, 4);
-        try cuda.validateRegions(1, .{head}, .{head_bytes}, .{2}, 1);
+        _ = switch (projection) {
+            .softcapped_bf16 => try cuda.validateRegion(head, head_bytes, 2),
+            .uncapped_f32 => try cuda.validateRegion(head, head_bytes, 4),
+        };
 
         var self: Trainer = .{
             .ctx = ctx,
@@ -152,7 +174,7 @@ pub const Trainer = struct {
             .vocab = vocab,
             .rank = rank,
             .max_rows = max_rows,
-            .cap = cap,
+            .projection = projection,
         };
         errdefer self.deinit();
         const initial = try allocator.alloc(f32, a_count);
@@ -189,12 +211,20 @@ pub const Trainer = struct {
 
     pub fn evaluate(self: *Trainer, batch: Batch) !f64 {
         if (batch.rows == 0 or batch.rows > self.max_rows) return error.InvalidShape;
-        try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
+        if (self.projection == .softcapped_bf16) {
+            try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
+        } else {
+            try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.base_logits, batch.f32, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
+        }
         try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.rank_rows, batch.f32, self.a.values, self.workspace, batch.rows, self.hidden, self.rank);
         try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.delta, self.rank_rows, self.b.values, self.workspace, batch.rows, self.rank, self.vocab);
-        const schedule: @import("../ops/cuda/softcapped_cross_entropy.zig").LossSchedule =
-            if (self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / self.cap)) .wide_log_softmax else .fused;
-        try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, self.cap, schedule);
+        switch (self.projection) {
+            .uncapped_f32 => try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, 1, .uncapped),
+            .softcapped_bf16 => |cap| {
+                const wide = self.blas.training_classic_bf16 != null and self.vocab >= 65536 and std.math.isFinite(1.0 / cap);
+                try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, cap, if (wide) .wide_log_softmax else .fused);
+            },
+        }
         const host = self.host.bytes()[0 .. @as(usize, batch.rows) * 4];
         try self.loss_rows.copyToHost(self.ctx, host);
         try self.ctx.synchronize();
@@ -228,6 +258,7 @@ pub const Trainer = struct {
     }
 
     fn featureAdjoint(self: *Trainer, batch: Batch, output: Buffer, train_head: bool) !f64 {
+        if (self.projection == .uncapped_f32) return error.UnsupportedFeatureAdjoint;
         const count = try std.math.mul(u32, batch.rows, self.hidden);
         const logit_count = try std.math.mul(u32, batch.rows, self.vocab);
         try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
