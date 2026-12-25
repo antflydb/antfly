@@ -23904,7 +23904,7 @@ pub fn createSessionFromManifestWithCudaOptions(
             if (backend == .metal) return resident.Runtime(.metal).load(allocator, manifest);
         }
         if (comptime build_options.enable_cuda) {
-            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded);
+            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded, cuda_options.allow_automatic_plan);
         }
         return error.UnsupportedBackend;
     }

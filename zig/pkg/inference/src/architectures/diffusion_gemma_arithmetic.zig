@@ -18,9 +18,18 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const mps = @import("diffusion_gemma_mps_reference.zig");
 
-/// Scoped to synchronous CLI planning, admission, model load and execution.
-/// Serving and callers that choose explicit switches retain their own policy.
+/// Scoped by its callers around planning, admission, model load and each
+/// request: the CLI for one generation, the serving session for its load and
+/// every request it runs. Explicit `ANTFLY_DIFFUSIONGEMMA_CUDA_*` switches
+/// override it.
 threadlocal var resident_text: bool = false;
+
+/// The resident BF16 text path (device expert banks, compact projections,
+/// device sampling and the grouped expert kernels) was qualified on SM 12.1
+/// for the 30-layer, top-8 checkpoint with canonical BF16 weights.
+pub fn residentTextQualified(store: @import("../models/tensor_store.zig").TensorStore, layers: usize, experts_per_token: usize, compute_major: i32, compute_minor: i32) bool {
+    return compute_major == 12 and compute_minor == 1 and layers == 30 and experts_per_token == 8 and canSelectResidentText(store);
+}
 
 pub fn setResidentText(enabled: bool) bool {
     const previous = resident_text;

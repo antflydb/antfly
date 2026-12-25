@@ -8738,9 +8738,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             trace("begin", "admission");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
-            if (compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
-                cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
-            {
+            if (arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
                 _ = arithmetic.setResidentText(true);
                 var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
                 try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);

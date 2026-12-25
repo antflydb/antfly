@@ -365,6 +365,19 @@ pub const CudaDriver = struct {
             attribute(&minor, 76, device) == CUDA_SUCCESS and minor == 1 and self.supportsPageableWeightAddresses(device);
     }
 
+    /// Compute capability of the device CudaContext.initDefault selects,
+    /// without creating a context. Null when the driver cannot report it.
+    pub fn defaultComputeCapability(self: *const CudaDriver) ?struct { major: i32, minor: i32 } {
+        if (self.fns.cuInit(0) != CUDA_SUCCESS) return null;
+        var device: CUdevice = 0;
+        if (self.fns.cuDeviceGet(&device, 0) != CUDA_SUCCESS) return null;
+        const attribute = self.fns.cuDeviceGetAttribute orelse return null;
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        if (attribute(&major, 75, device) != CUDA_SUCCESS or attribute(&minor, 76, device) != CUDA_SUCCESS) return null;
+        return .{ .major = major, .minor = minor };
+    }
+
     /// Capacity of the device selected by CudaContext.initDefault. No context
     /// is created and no caller thread context is changed.
     pub fn defaultDeviceMemory(self: *const CudaDriver) Error!struct { total_bytes: usize, unified: bool } {

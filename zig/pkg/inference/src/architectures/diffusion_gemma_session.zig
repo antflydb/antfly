@@ -21,6 +21,7 @@ const stores = @import("../models/tensor_store.zig");
 const diffusion = @import("../pipelines/block_diffusion.zig");
 const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
+const arithmetic = @import("diffusion_gemma_arithmetic.zig");
 
 pub const max_active_requests = 1;
 
@@ -153,6 +154,43 @@ test "DiffusionGemma resident Metal projects the real video clip from its separa
     for (clip.images.tokens_per_image) |rows| try std.testing.expect(rows > 0);
 }
 
+test "DiffusionGemma CUDA serving session selects the resident BF16 text path on a qualified device" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const manifest = Manifest{ .allocator = a, .gguf_path = path, .config_model_arch = "diffusion_gemma" };
+    var session = try Runtime(.cuda).load(a, &manifest);
+    defer session.close();
+    const resident = Runtime(.cuda).fromSession(session).?;
+    const info = resident.device.ctx.info;
+    if (info.compute_major != 12 or info.compute_minor != 1) return error.SkipZigTest;
+    // The session previously ran the slow reference path: experts stayed in
+    // the mapped GGUF and no request saw the resident switches.
+    try std.testing.expect(resident.resident_text);
+    try std.testing.expect(resident.memory.backend_weights > 40 * 1024 * 1024 * 1024);
+    try std.testing.expect(!arithmetic.cudaEnabled());
+    const Sink = struct {
+        emitted: usize = 0,
+        sampled_on_device: bool = false,
+        fn publish(raw: *anyopaque, block: []const u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.emitted += block.len;
+            self.sampled_on_device = arithmetic.cudaEnabled() and diffusion.model.cudaGroupedExpertTransfers();
+        }
+    };
+    var sink: Sink = .{};
+    const previous = resident.enterResidentText();
+    defer _ = arithmetic.setResidentText(previous);
+    var cb = resident.device.computeBackend();
+    const prompt = [_]i64{ 2, 105, 2364, 107, 9259, 236764, 1902, 106, 107, 105, 4368, 107 };
+    var request = try diffusion.TextRequest.init(a, &cb, &resident.weights, &prompt, 17, .{ .context = &sink, .publish = Sink.publish });
+    defer request.deinit();
+    try std.testing.expect(request.device_sampling);
+    const result = try diffusion.generate(&request, diffusion.canvas_length, &.{}, .{});
+    try std.testing.expectEqual(@as(usize, diffusion.canvas_length), result.emitted_tokens);
+    try std.testing.expect(sink.sampled_on_device);
+}
+
 pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     const Device = switch (backend_kind) {
         .metal => @import("../backends/compute_context.zig").BackendContext,
@@ -172,6 +210,14 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
         gate: std.atomic.Mutex = .unlocked,
+        /// The resident BF16 text path chosen at load (CUDA only). The
+        /// arithmetic switch is thread-local, so load and every request
+        /// select it for their own duration.
+        resident_text: bool = false,
+
+        fn enterResidentText(self: *const Self) bool {
+            return arithmetic.setResidentText(self.resident_text);
+        }
 
         fn initDevice(a: std.mem.Allocator) !Device {
             return if (backend_kind == .metal) Device.init(a, .metal, null) else Device.init(a);
@@ -182,10 +228,12 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         }
 
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
-            return loadWithHostAdmission(a, manifest, null, false);
+            return loadWithHostAdmission(a, manifest, null, false, true);
         }
 
-        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission, host_funded: bool) !backends.Session {
+        /// `allow_automatic_plan` is false when load admission could not fund
+        /// the resident expert banks (`load_plan.diffusionGemmaLoadPlan`).
+        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission, host_funded: bool, allow_automatic_plan: bool) !backends.Session {
             const path = manifest.gguf_path orelse return error.MissingCheckpoint;
             const self = try a.create(Self);
             errdefer a.destroy(self);
@@ -193,10 +241,25 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.* = .{ .allocator = a, .store = gguf.tensorStore(), .memory = undefined, .device = undefined, .weights = undefined };
             self.store.preserveFileCacheOnDeinit();
             errdefer self.store.deinit();
-            self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
             self.device = try initDevice(a);
             errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
+            if (backend_kind == .cuda and allow_automatic_plan and !host_funded) {
+                const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, self.store);
+                const info = self.device.ctx.info;
+                if (arithmetic.residentTextQualified(self.store, cfg.num_hidden_layers, cfg.num_experts_per_tok, info.compute_major, info.compute_minor)) {
+                    if (@import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&self.device.computeBackend())) {
+                        self.resident_text = true;
+                        self.device.pinned_bf16_file_upload = true;
+                        std.log.info("diffusion CUDA session using resident BF16 text weights and device sampling", .{});
+                    } else |err| {
+                        std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
+                    }
+                }
+            }
+            const previous_resident = self.enterResidentText();
+            defer _ = arithmetic.setResidentText(previous_resident);
+            self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
             if (backend_kind == .cuda and host_funded) {
                 self.bf16_upload_fallbacks = .{ .policy = admission orelse return error.MemoryBudgetExceeded };
                 self.device.mapped_bf16_funding = .{ .prepaid = &self.bf16_upload_fallbacks.? };
@@ -223,6 +286,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         }
 
         pub fn generate(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink) !diffusion.Generation {
+            const previous_resident = self.enterResidentText();
+            defer _ = arithmetic.setResidentText(previous_resident);
             const cfg = self.weights.cfg;
             if (limit > cfg.max_position_embeddings) return error.PromptTooLong;
             const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
@@ -293,6 +358,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         }
         fn close(ptr: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            const previous_resident = self.enterResidentText();
+            defer _ = arithmetic.setResidentText(previous_resident);
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
             self.deinitDevice();
