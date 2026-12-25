@@ -77,6 +77,10 @@ const SharedBodyBudget = @import("../protocol/body_budget.zig").SharedBodyBudget
 const HttpRuntime = @import("http_runtime.zig").HttpRuntime;
 const CancellationObserver = @import("cancellation_observer.zig").Observer;
 
+/// How long a connection whose body was refused keeps discarding it, so
+/// the client can finish writing and read the refusal.
+const refused_body_drain_ms: u64 = 5_000;
+
 fn deadlineAfter(io: Io, timeout_ms: u64) i64 {
     if (timeout_ms == 0) return 0;
     const bounded_ms: i64 = @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(i64))));
@@ -2315,6 +2319,7 @@ pub const Server = struct {
                 const consumed = parser.feed(buffer[0..leftover]) catch |err| switch (err) {
                     error.BodyTooLarge => {
                         try self.sendError(&sock, 413);
+                        self.discardRefusedBody(&sock, &buffer);
                         return;
                     },
                     error.BodyCapacityExceeded => {
@@ -2382,6 +2387,7 @@ pub const Server = struct {
                 const consumed = parser.feed(buffer[0..n]) catch |err| switch (err) {
                     error.BodyTooLarge => {
                         try self.sendError(&sock, 413);
+                        self.discardRefusedBody(&sock, &buffer);
                         return;
                     },
                     error.BodyCapacityExceeded => {
@@ -3561,6 +3567,21 @@ pub const Server = struct {
     /// Sends an error response.
     fn sendError(self: *Self, socket: *Socket, code: u16) !void {
         return self.sendErrorBody(socket, code, routeErrorBody(code));
+    }
+
+    /// A body refused from its declared length is usually still arriving.
+    /// Closing a socket with unread input resets the connection, and a
+    /// client that is still writing loses the response it has not read.
+    /// End our side of the stream and discard what arrives until the client
+    /// finishes, for at most `refused_body_drain_ms`; nothing is buffered.
+    fn discardRefusedBody(self: *Self, socket: *Socket, scratch: []u8) void {
+        socket.shutdownWrite() catch return;
+        const deadline_ms = deadlineAfter(self.io, refused_body_drain_ms);
+        while (true) {
+            applyReadDeadline(socket, self.io, deadline_ms) catch return;
+            const received = socket.recv(scratch) catch return;
+            if (received == 0) return;
+        }
     }
 
     /// HTTP/1 has no equivalent of REFUSED_STREAM. Identify a rejected
@@ -4931,6 +4952,60 @@ test "H1 oversized content length returns 413 before handler admission" {
         try std.testing.expect(mem.indexOf(u8, bytes, "HTTP/1.1 413 ") != null);
         try std.testing.expectEqual(@as(usize, 1), State.handled.load(.acquire));
     }
+}
+
+test "H1 client that sends its whole oversized body still reads the 413" {
+    const State = struct {
+        fn handler(ctx: *Context) anyerror!Response {
+            return ctx.text("ok");
+        }
+    };
+    const allocator = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(allocator, .{});
+    defer io_impl.deinit();
+    var server = Server.initWithConfig(allocator, io_impl.io(), .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_body_size = 1024,
+        .h1_disconnect_cancellation = .disabled,
+    });
+    defer server.deinit();
+    try server.post("/upload", State.handler);
+    try server.bind();
+
+    var listener_thread = try std.testing.io.concurrent(struct {
+        fn run(s: *Server) void {
+            s.listen() catch |err| std.debug.panic("refused-body listener failed: {}", .{err});
+        }
+    }.run, .{&server});
+    defer {
+        server.stop();
+        listener_thread.await(std.testing.io);
+    }
+    while (!server.listen_started.load(.acquire)) std.testing.io.sleep(.fromNanoseconds(1), .awake) catch {};
+
+    const client_io = std.Io.Threaded.global_single_threaded.io();
+    var client = try Socket.connect(server.boundAddress().?, client_io);
+    defer client.close();
+    try client.setRecvTimeout(5_000);
+    // Far more than the socket buffers hold, written before the response
+    // is read, as a client without Expect: 100-continue does. Without the
+    // drain the server closes with this unread and the connection resets.
+    const body_len = 8 * 1024 * 1024;
+    const body = try allocator.alloc(u8, body_len);
+    defer allocator.free(body);
+    @memset(body, 'a');
+    try client.sendAll(std.fmt.comptimePrint("POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: {d}\r\n\r\n", .{body_len}));
+    try client.sendAll(body);
+    var response: [1024]u8 = undefined;
+    var response_len: usize = 0;
+    while (response_len < response.len) {
+        const n = try client.recv(response[response_len..]);
+        if (n == 0) break;
+        response_len += n;
+    }
+    try std.testing.expect(mem.indexOf(u8, response[0..response_len], "HTTP/1.1 413 ") != null);
+    try std.testing.expect(mem.indexOf(u8, response[0..response_len], "Connection: close") != null);
 }
 
 test "HTTP/2 prior-knowledge preface can arrive in separate TCP reads" {
