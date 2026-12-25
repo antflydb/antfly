@@ -85,7 +85,7 @@ fn verifyInitialGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decod
     const comparison_steps = 48;
     const prefix = window - comparison_steps - 3;
     const limit = window + 32;
-    const chunk_rows = decoder.preferredPrefillRows(prefix, true);
+    const chunk_rows = @min(decoder.preferredPrefillRows(prefix, true), limit);
     const tokens = try allocator.alloc(u32, prefix);
     defer allocator.free(tokens);
     for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];

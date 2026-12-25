@@ -45,17 +45,42 @@ pub const prefill_chunk_rows = 16;
 pub const max_prefill_chunk_rows = attention.max_relative_rows;
 pub const native_prefill_min_rows = relative.wide_query_rows;
 pub const decode_batch_rows = 4;
-const wide_prefill_min_tokens = 8192;
-const narrow_prefill_prefix_tokens = 64;
 
+/// Serving prefills a batched prompt from its first token in chunks of up to
+/// 2,304 rows. Sixteen-row chunks re-read nearly every routed expert per
+/// chunk: a 3,855-token prompt took 19.5 s that way and 1.05 s in wide
+/// chunks, and the wide continuation matched vLLM's greedy ids where the
+/// sixteen-row one parted at its first token (a 0.06-nat near tie).
 pub fn preferredPrefillRows(prompt_tokens: usize, wide_supported: bool) u32 {
-    return if (wide_supported and prompt_tokens >= wide_prefill_min_tokens) max_prefill_chunk_rows else prefill_chunk_rows;
+    return if (wide_supported and prompt_tokens > prefill_chunk_rows) max_prefill_chunk_rows else prefill_chunk_rows;
 }
 
-pub fn prefillRowsAtPosition(position: usize, capacity: u32) u32 {
-    if (capacity > prefill_chunk_rows and position < narrow_prefill_prefix_tokens)
-        return @intCast(@min(prefill_chunk_rows, narrow_prefill_prefix_tokens - position));
+/// Training feature capture keeps the schedule its qualification measured:
+/// wide chunks from 8,192 tokens, after a 64-token prefix in sixteen-row chunks.
+const training_wide_min_tokens = 8192;
+const training_narrow_prefix_tokens = 64;
+
+pub fn trainingPrefillRows(prompt_tokens: usize, wide_supported: bool) u32 {
+    return if (wide_supported and prompt_tokens >= training_wide_min_tokens) max_prefill_chunk_rows else prefill_chunk_rows;
+}
+
+pub fn trainingRowsAtPosition(position: usize, capacity: u32) u32 {
+    if (capacity > prefill_chunk_rows and position < training_narrow_prefix_tokens)
+        return @intCast(@min(prefill_chunk_rows, training_narrow_prefix_tokens - position));
     return capacity;
+}
+
+test "Inkling CUDA serving prefills batched prompts in wide chunks from the first token" {
+    try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(136, true));
+    try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(3_859, true));
+    try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(35_224, true));
+    try std.testing.expectEqual(@as(u32, prefill_chunk_rows), preferredPrefillRows(prefill_chunk_rows, true));
+    try std.testing.expectEqual(@as(u32, prefill_chunk_rows), preferredPrefillRows(3_859, false));
+    // Training feature capture is unchanged.
+    try std.testing.expectEqual(@as(u32, prefill_chunk_rows), trainingPrefillRows(3_859, true));
+    try std.testing.expectEqual(max_prefill_chunk_rows, trainingPrefillRows(8_192, true));
+    try std.testing.expectEqual(@as(u32, prefill_chunk_rows), trainingRowsAtPosition(0, max_prefill_chunk_rows));
+    try std.testing.expectEqual(max_prefill_chunk_rows, trainingRowsAtPosition(64, max_prefill_chunk_rows));
 }
 
 pub fn speculativeBlockContextSupported(text: checkpoint.TextConfig, tokens: usize) bool {
@@ -901,6 +926,9 @@ pub const Request = struct {
     kv: cache.Cache = undefined,
     workspace: attention.Workspace = undefined,
     append_capacity: u32 = 1,
+    /// Chunk the first 64 prompt tokens in sixteen rows, as training's
+    /// feature capture was qualified.
+    training_prefill_prefix: bool = false,
     max_tokens: u32 = 0,
     pages: HostBuffer = .{},
     replay_position: HostBuffer = .{},
@@ -1553,7 +1581,8 @@ pub const Request = struct {
         if (tokens.len > self.max_tokens - self.position()) return error.InvalidInkling2Context;
         var offset: usize = 0;
         while (offset < tokens.len) {
-            const rows: u32 = @intCast(@min(prefillRowsAtPosition(self.position(), self.append_capacity), tokens.len - offset));
+            const capacity = if (self.training_prefill_prefix) trainingRowsAtPosition(self.position(), self.append_capacity) else self.append_capacity;
+            const rows: u32 = @intCast(@min(capacity, tokens.len - offset));
             try self.run(.{ .tokens = tokens[offset..][0..rows] }, rows, .none);
             offset += rows;
         }
