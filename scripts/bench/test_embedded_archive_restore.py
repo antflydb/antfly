@@ -626,7 +626,7 @@ def test_profile_timeout_cleans_only_automatic_destination(
         assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("failure", [False, True, "before", "during"])
 def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
     tmp_path, monkeypatch, failure
 ):
@@ -647,14 +647,26 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
             target.mkdir()
             (target / "target.aflite").write_bytes(b"encrypted")
             (target / "sidecar").touch()
+            database = target / "target.aflite"
+            generation = bench.file_generation(database.stat())
+            if failure == "before":
+                database.rename(target / "old")
+                database.write_bytes(b"encrypted")
             return subprocess.CompletedProcess(
-                command, 0, '{"peak_rss_bytes":12}', profile()
+                command,
+                0,
+                json.dumps(dict(peak_rss_bytes=12, restored_generation=generation)),
+                profile(),
             )
         copy = Path(command[3])
         assert list(copy.parent.iterdir()) == [copy]
         assert copy.read_bytes() == b"encrypted"
         assert command[-2:] == ["--file-keyring", str(key)]
         assert "backup.afe" not in str(command)
+        if failure == "during":
+            copy.rename(copy.parent / "old")
+            copy.write_bytes(b"encrypted")
+            return subprocess.CompletedProcess(command, 0, "{}", "")
         return subprocess.CompletedProcess(
             command, int(failure), json.dumps({"peak_rss_bytes": 21}), ""
         )
@@ -670,14 +682,17 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
             cold_reopen=True,
         )
 
-    if failure:
+    if isinstance(failure, str):
+        with pytest.raises(ValueError, match=f"database changed {failure} cold reopen"):
+            run()
+    elif failure:
         with pytest.raises(subprocess.CalledProcessError):
             run()
     else:
         result = run()
         assert result["peak_rss_bytes"] == 12
         assert result["cold_reopen"]["peak_rss_bytes"] == 21
-    assert calls == ["restore", "reopen"]
+    assert calls == (["restore"] if failure == "before" else ["restore", "reopen"])
     assert not list(tmp_path.iterdir())
 
 
@@ -1196,3 +1211,30 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
         assert values["cold_peak_rss_bytes"] == 20
     with pytest.raises(ValueError, match="cold text segments"):
         bench.compare(*args, **options)
+
+
+@pytest.mark.parametrize("name", ["backup.afe", "restore-key.json", "candidate"])
+def test_comparison_rejects_identical_generation_replacement(
+    tmp_path, monkeypatch, name
+):
+    import embedded_archive_restore as bench
+
+    for filename in (
+        "baseline",
+        "candidate",
+        "backup.afe",
+        "fixture.json",
+        "archive-key.json",
+        "restore-key.json",
+    ):
+        (tmp_path / filename).write_text(filename)
+
+    def replace(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_text(name)
+        replacement.replace(tmp_path / name)
+        return {}
+
+    monkeypatch.setattr(bench, "profiled_restore", replace)
+    with pytest.raises(ValueError, match="changed during comparison"):
+        bench.compare(tmp_path, tmp_path / "baseline", tmp_path / "candidate", 1)

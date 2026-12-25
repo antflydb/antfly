@@ -843,3 +843,27 @@ def test_pinned_inventory_hash_includes_header_once(tmp_path, size):
     expected = (data[:48], hashlib.sha256(data).hexdigest())
     assert pin_inventory_file(path, generation, cache) == expected
     assert cache == {generation: expected}
+
+
+def test_inventory_hash_rechecks_mount_before_caching(tmp_path, monkeypatch):
+    from recovery import evidence
+
+    mount = tmp_path / "mounted"
+    mount.mkdir()
+    member = mount / "member"
+    member.write_bytes(b"same")
+    generation = evidence.file_generation(member.stat())
+    read = evidence.hash_generation
+
+    def remount(*args, **kwargs):
+        digest = read(*args, **kwargs)
+        mount.rename(tmp_path / "detached")
+        mount.mkdir()
+        member.write_bytes(b"same")
+        return digest
+
+    monkeypatch.setattr(evidence, "hash_generation", remount)
+    cache = {}
+    with pytest.raises(ValueError, match="file changed during collection"):
+        evidence.pin_inventory_file(member, generation, cache)
+    assert not cache

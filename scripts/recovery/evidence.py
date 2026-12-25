@@ -399,7 +399,12 @@ def pin_inventory_file(path, generation, cache):
                 raise ValueError("file changed before collection")
             header = stream.read(min(48, current.st_size))
             digest = hash_generation(stream, current.st_size, prefix=header)
-            if file_generation(os.fstat(stream.fileno())) != generation:
+            # An ancestor directory may have been remounted while reading.
+            # The descriptor alone still names the original file in that case.
+            if (
+                file_generation(os.fstat(fd)) != generation
+                or file_generation(path.lstat()) != generation
+            ):
                 raise ValueError("file changed during collection")
             cache[generation] = header, digest.hexdigest()
     return cache[generation]

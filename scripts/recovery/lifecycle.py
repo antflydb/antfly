@@ -402,8 +402,8 @@ class CheckpointPin:
         return file_generation(info)
 
     def check(self, *, before_resume=False):
-        if before_resume:
-            self.check_directory()
+        # An absent cursor can remain absent across a directory replacement.
+        self.check_directory()
         _require(
             self._observe() == self.generation,
             "fleet member checkpoint changed before resume"

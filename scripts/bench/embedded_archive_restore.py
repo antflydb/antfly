@@ -29,14 +29,12 @@ within each process. The harness checks them after the workers finish.
 
 import argparse
 import base64
-import hashlib
 import json
 import math
 import multiprocessing
 import os
 import random
 import resource
-import shutil
 import statistics
 import subprocess
 import sys
@@ -56,6 +54,11 @@ from lite_backup_encryption import (
     index_probes,
     measure_index_reads,
 )
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recovery.authority import open_pinned  # noqa: E402
+from recovery.evidence import file_generation, pin_inventory_file  # noqa: E402
 
 
 def document(index, size):
@@ -445,7 +448,10 @@ def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
         # RSS alone cannot show repeated allocation and release of fresh pages.
         usage_end = resource.getrusage(resource.RUSAGE_SELF)
         peak = peak_rss_bytes()
+        generation = file_generation(path.lstat())
         verification = verify_restored(path, recovery, info)
+        if file_generation(path.lstat()) != generation:
+            raise ValueError("restored database changed during verification")
         return {
             **info,
             **verification,
@@ -463,7 +469,8 @@ def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
             "import_seconds": imported - ready,
             "close_seconds": closed - imported,
             "peak_through_import_bytes": import_peak,
-            "restored_file_bytes": path.stat().st_size,
+            "restored_file_bytes": generation[2],
+            "restored_generation": generation,
             "peak_rss_bytes": peak,
         }
 
@@ -619,6 +626,22 @@ def activation_memory(phases):
     }
 
 
+def copy_for_cold_reader(source, destination, report):
+    generation = file_generation(source.lstat())
+    if report.get("restored_generation") != list(generation):
+        raise ValueError("restored database changed before cold reopen")
+    with open_pinned(((source, generation),)) as (stream, remaining):
+        with destination.open("xb") as output:
+            while remaining:
+                block = stream.read(min(remaining, 256 * 1024))
+                if not block:
+                    raise ValueError("short restored database")
+                output.write(block)
+                remaining -= len(block)
+            if stream.read(1):
+                raise ValueError("restored database grew")
+
+
 def profiled_restore(
     root,
     destination=None,
@@ -665,7 +688,10 @@ def profiled_restore(
                 # sidecars, writer process or archive are part of the copy.
                 with tempfile.TemporaryDirectory(dir=destination) as directory:
                     isolated = Path(directory) / "copy.aflite"
-                    shutil.copyfile(destination / "target.aflite", isolated)
+                    source = destination / "target.aflite"
+                    receipt = json.loads(result.stdout)
+                    copy_for_cold_reader(source, isolated, receipt)
+                    copied = file_generation(isolated.lstat())
                     cold = subprocess.run(
                         [
                             sys.executable,
@@ -683,6 +709,12 @@ def profiled_restore(
                         env=env,
                         timeout=timeout,
                     )
+                    if not cold.returncode and (
+                        file_generation(isolated.lstat()) != copied
+                        or list(file_generation(source.lstat()))
+                        != receipt["restored_generation"]
+                    ):
+                        raise ValueError("database changed during cold reopen")
         except subprocess.TimeoutExpired as exc:
             if exc.stderr:
                 sys.stderr.buffer.write(exc.stderr[-4096:])
@@ -729,8 +761,7 @@ def profiled_restore(
 
 
 def _digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return pin_inventory_file(path, file_generation(path.lstat()), {})[1]
 
 
 def recall_hits(recall, searches, stage):
@@ -821,7 +852,24 @@ def compare(
             "restore-key.json",
         )
     ]
-    original = [_digest(path) for path in files]
+    libraries = {
+        "baseline": baseline.resolve(strict=True),
+        "candidate": candidate.resolve(strict=True),
+    }
+    # Pin the entire comparison before the first potentially slow archive read.
+    # A byte-identical replacement is still a different mounted generation.
+    generations = {
+        path: file_generation(path.lstat()) for path in [*files, *libraries.values()]
+    }
+
+    def check_inputs():
+        for path, generation in generations.items():
+            if file_generation(path.lstat()) != generation:
+                kind = "restore fixture" if path in files else "library"
+                raise ValueError(f"{kind} changed during comparison")
+
+    cache = {}
+    original = [pin_inventory_file(path, generations[path], cache)[1] for path in files]
     if source_sha256 is not None:
         if pinned_candidate:
             raise ValueError("cannot compare pin overhead with both imports pinned")
@@ -840,11 +888,10 @@ def compare(
             raise ValueError(
                 "mixed indexes require --cold-reopen and a text, vector and graph fixture"
             )
-    libraries = {
-        "baseline": baseline.resolve(strict=True),
-        "candidate": candidate.resolve(strict=True),
+    digests = {
+        name: pin_inventory_file(path, generations[path], cache)[1]
+        for name, path in libraries.items()
     }
-    digests = {name: _digest(path) for name, path in libraries.items()}
     if pinned_candidate and (low_memory_candidate or same_build_control):
         raise ValueError(
             "pin comparison requires identical allocator modes and no control"
@@ -869,6 +916,7 @@ def compare(
             library = libraries[name]
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during comparison")
+            check_inputs()
             report = profiled_restore(
                 root,
                 library=library,
@@ -879,10 +927,12 @@ def compare(
                 if pinned_candidate and name == "candidate"
                 else source_sha256,
             )
+            check_inputs()
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during restore")
             if [_digest(path) for path in files] != original:
                 raise ValueError("restore fixture changed during comparison")
+            check_inputs()
             if require_mixed_indexes:
                 metrics = mixed_index_metrics(info, report)
                 mixed_keys = metrics.keys()

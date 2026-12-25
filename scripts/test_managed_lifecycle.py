@@ -3728,3 +3728,15 @@ def test_fleet_verification_distinguishes_cancelled_and_untouched(
     assert result["targets"][1]["progress"] is None
     assert step.call_args.kwargs["verify_phase"] == "complete"
     assert not (state / "members/1.json").exists()
+
+
+def test_unpublished_checkpoint_stays_bound_to_lock_directory(tmp_path):
+    from recovery.lifecycle import CheckpointPin
+
+    parent = tmp_path / "receipts"
+    parent.mkdir()
+    pin = CheckpointPin(parent / "cursor")
+    parent.rename(tmp_path / "detached")
+    parent.mkdir()
+    with pytest.raises(ValueError, match="checkpoint directory changed"):
+        pin.check()

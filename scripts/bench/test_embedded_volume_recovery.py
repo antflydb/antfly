@@ -25,7 +25,13 @@ from pathlib import Path
 
 import pytest
 from directory_primary_encryption import write_keyring
-from embedded_archive_restore import restore_directory, verified_peak
+from embedded_archive_restore import (
+    _digest,
+    file_generation,
+    mixed_index_metrics,
+    restore_directory,
+    verified_peak,
+)
 from lite_backup_encryption import archive_sha256, index_term
 from vector_fixture import vector_value
 
@@ -181,12 +187,24 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                 assert report["verified_source_sha256"] == digest
                 target = destination / "target.aflite"
                 assert target.stat().st_dev == data.stat().st_dev
+                # Device numbers can change on remount. Carry a digest across
+                # that boundary after checking the original writer generation.
+                assert (
+                    list(file_generation(target.lstat()))
+                    == report["restored_generation"]
+                )
+                restored_digest = _digest(target)
+                assert (
+                    list(file_generation(target.lstat()))
+                    == report["restored_generation"]
+                )
                 assert archive_sha256(archive) == digest
                 with backup_offline():
                     with data_offline():
                         assert not target.exists()
                     assert not archive.exists()
                     assert target.stat().st_size == report["restored_file_bytes"]
+                    assert _digest(target) == restored_digest
                     with pytest.raises(
                         af.InvalidArgumentError, match="LiteFileKeyRequired"
                     ):
@@ -208,17 +226,9 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                     )
                     assert reopened["segments"] == report["segments"]
                     assert reopened["search"]["queries_per_batch"] == searches
+                    assert _digest(target) == restored_digest
                     if mixed:
-                        for result in (report, reopened):
-                            assert result["graph_verified"] == {
-                                "incoming": rows,
-                                "outgoing": rows,
-                            }
-                            for name in ("profiles", "terms"):
-                                assert (
-                                    result[name + "_search"]["queries_per_batch"]
-                                    == searches
-                                )
+                        mixed_index_metrics(info, dict(report, cold_reopen=reopened))
                     peak = recovery_peak(report, reopened)
                     check_encrypted_bytes(target, *markers)
                 assert archive_sha256(archive) == digest
@@ -253,6 +263,7 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
                             "export": exported,
                             "restore": report,
                             "remounted": reopened,
+                            "restored_sha256": restored_digest,
                         }
                     )
                 )
