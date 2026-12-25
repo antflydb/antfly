@@ -4140,6 +4140,25 @@ pub fn estimateGptGenerationForKvPolicy(
     prefill_chunk_size: usize,
     kv_capacity_policy: GenerationKvCapacityPolicy,
 ) EstimateError!Estimate {
+    return estimateGptGenerationWithVerification(backend, kv_dtype, config, prompt_tokens, max_tokens, prefill_chunk_size, kv_capacity_policy, .{});
+}
+
+pub const VerificationWorkspace = struct {
+    /// Pending token plus the longest draft eligible for a single forward.
+    rows: usize = 1,
+    host_bytes: usize = 0,
+};
+
+fn estimateGptGenerationWithVerification(
+    backend: kv_pool.BackendKind,
+    kv_dtype: kv_pool.KvDType,
+    config: gpt_mod.Config,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    prefill_chunk_size: usize,
+    kv_capacity_policy: GenerationKvCapacityPolicy,
+    verification: VerificationWorkspace,
+) EstimateError!Estimate {
     if (config.num_hidden_layers == 0 or
         config.hidden_size == 0 or
         config.num_attention_heads == 0 or
@@ -4202,7 +4221,9 @@ pub fn estimateGptGenerationForKvPolicy(
             return error.ResourceLimitExceeded;
     }
 
-    const scratch_rows = @min(@max(prompt_tokens, 1), @max(prefill_chunk_size, 1));
+    // Chunk downshifts only shrink prefill. Verification still runs at its full width.
+    const prefill_rows = @min(@max(prompt_tokens, 1), @max(prefill_chunk_size, 1));
+    const scratch_rows = @max(prefill_rows, verification.rows);
     const hidden = @as(usize, @intCast(config.hidden_size));
     const heads = @as(usize, @intCast(config.num_attention_heads));
     const head_dim = @as(usize, try estimateMaxHeadDim(config));
@@ -4213,7 +4234,7 @@ pub fn estimateGptGenerationForKvPolicy(
         return error.ResourceLimitExceeded;
     const attn_scratch = checkedProduct(&.{ scratch_rows, @max(attention_width, hidden), 4, @sizeOf(f32) }) catch
         return error.ResourceLimitExceeded;
-    const logits_scratch = std.math.mul(usize, vocab, @sizeOf(f32)) catch
+    const logits_scratch = checkedProduct(&.{ vocab, @max(1, verification.rows), @sizeOf(f32) }) catch
         return error.ResourceLimitExceeded;
     const activation_scratch = std.math.add(usize, hidden_scratch, attn_scratch) catch
         return error.ResourceLimitExceeded;
@@ -4265,7 +4286,11 @@ pub fn estimateGptGenerationForKvPolicy(
     // publication and one generated burst; they never prepare simultaneously.
     const owner_spill_bytes = @import("../kv/writable_blocks.zig").spillHostBytes(total_tokens, @max(prompt_tokens, max_tokens), replay_capacity, generation_kv_page_size_tokens, false) catch return error.ResourceLimitExceeded;
     const paired_spill_bytes = std.math.mul(usize, 2, owner_spill_bytes) catch return error.ResourceLimitExceeded;
-    const host_metadata_bytes = std.math.add(usize, view_metadata_bytes, paired_spill_bytes) catch return error.ResourceLimitExceeded;
+    const kv_metadata = std.math.add(usize, view_metadata_bytes, paired_spill_bytes) catch return error.ResourceLimitExceeded;
+    // A declined CUDA reduction exports the full logits while the tensor is live.
+    const exported_logits = if (backend == .cuda and verification.rows > 1) logits_scratch else 0;
+    const verification_host = std.math.add(usize, verification.host_bytes, exported_logits) catch return error.ResourceLimitExceeded;
+    const host_metadata_bytes = std.math.add(usize, kv_metadata, verification_host) catch return error.ResourceLimitExceeded;
 
     return .{
         .host_metadata_bytes = host_metadata_bytes,
@@ -4285,6 +4310,7 @@ pub fn estimateGptGenerationForKvPolicy(
 }
 
 pub const GptGenerationBudgetComponent = struct {
+    verification: VerificationWorkspace = .{},
     backend: kv_pool.BackendKind,
     kv_dtype: kv_pool.KvDType,
     config: gpt_mod.Config,
@@ -4321,7 +4347,7 @@ pub const GptGenerationBudgetComponent = struct {
     }
 
     pub fn estimate(self: @This(), prompt_tokens: usize, max_tokens: usize, chunk: usize) !Estimate {
-        var result = try estimateGptGenerationForKvPolicy(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy);
+        var result = try estimateGptGenerationWithVerification(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy, self.verification);
         if (self.backend == .native and self.backend_owns_kv) result.kv_bytes = 0;
         if (self.prompt_input_copies != 0 or self.host_prompt_input_copies != 0) {
             const input_bytes = checkedProduct(&.{ prompt_tokens, self.config.hidden_size, @sizeOf(f32) }) catch return error.ResourceLimitExceeded;

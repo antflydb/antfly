@@ -289,6 +289,9 @@ pub const SessionManager = struct {
     /// Construction-only move slot. CUDA consumes the independent pinned-host
     /// lease before upload; sessions never retain a pointer to this stack slot.
     cuda_load_options: session_factory.CudaLoadOptions = .{},
+    /// A target-only CLI session can omit the optional Inkling assistant.
+    /// Shared sessions keep the assistant available for later MTP requests.
+    load_inkling2_draft: bool = true,
     /// Load-time A4B policy. It is copied into the created session and is
     /// never consulted as mutable process-global state during inference.
     a4b_inference_request: ?backend_contracts.A4bInferenceRequest = null,

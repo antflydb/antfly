@@ -237,6 +237,7 @@ pub const Request = struct {
     input: Input,
     matvec: ?*Dense = null,
     use_packed: bool = true,
+    decode_projections: bool = false,
     output: DeviceBuffer,
     project_output: bool = true,
     workspace: Workspace,
@@ -344,7 +345,27 @@ pub const Forward = struct {
         var projected = r.workspace.slices;
         const fused = rows == 1 and r.matvec != null;
         var skipped: usize = 0;
-        if (fused) {
+        if (r.decode_projections) {
+            // Multirow GEMM rounds differently from the packed decode matvec.
+            // Preserve its accumulation order and scatter the six projections
+            // into the causal block layout, including the rollback K/V planes.
+            const dense = r.matvec orelse return error.InvalidShape;
+            const packed_output = r.workspace.get(.projection);
+            const stride = @as(usize, text.hidden_size) * 2;
+            for (0..rows) |lane| {
+                const offset = lane * stride;
+                if (!try dense.tryRunSegmented(ctx, packed_output, .{
+                    view(r.input.q, offset, stride), view(r.input.k, offset, stride), view(r.input.v, offset, stride),
+                }, layer.packed_input_weights, .{ projectionSize(text, &query_weights), kv_width, kv_width })) return error.InvalidShape;
+                var start: usize = 0;
+                for (projection_weights, output_keys) |weight, key| {
+                    const bytes = @as(usize, projectionWidth(text, weight)) * 2;
+                    try view(r.workspace.get(key), lane * bytes, bytes).copyFromDevice(ctx, view(packed_output, start, bytes), bytes);
+                    start += bytes;
+                }
+            }
+            skipped = projection_weights.len;
+        } else if (fused) {
             const packed_output = r.workspace.get(.projection);
             const segmented = !query_sources and r.use_packed and try r.matvec.?.tryRunSegmented(ctx, packed_output, .{
                 r.input.q, r.input.k, r.input.v,
@@ -407,7 +428,11 @@ pub const Forward = struct {
             .{ .v, .v_norm, .v_taps, .v_dynamic, r.input.v, r.old_history.value, r.next_history.value, 0 },
         }) |op| {
             const dynamic = if (layer.local) DeviceBuffer{} else r.workspace.get(.dynamic);
-            if (!layer.local) try blas.matmulBf16WeightBf16Out(ctx, dynamic, op[4], layer.get(op[3]), r.blas_space, rows, text.hidden_size, @as(u32, text.num_key_value_heads) * text.sconv_kernel_size);
+            if (!layer.local and r.decode_projections) {
+                const channels = @as(usize, text.num_key_value_heads) * text.sconv_kernel_size;
+                const stride = @as(usize, text.hidden_size) * 2;
+                for (0..rows) |lane| try blas.matmulBf16WeightBf16Out(ctx, view(dynamic, lane * channels * 2, channels * 2), view(op[4], lane * stride, stride), layer.get(op[3]), r.blas_space, 1, text.hidden_size, channels);
+            } else if (!layer.local) try blas.matmulBf16WeightBf16Out(ctx, dynamic, op[4], layer.get(op[3]), r.blas_space, rows, text.hidden_size, @as(u32, text.num_key_value_heads) * text.sconv_kernel_size);
             try self.convolution.runHeadNorm(ctx, .{
                 .input = projected[@backingInt(op[0])],
                 .weight = layer.get(op[2]),
@@ -426,7 +451,11 @@ pub const Forward = struct {
         const fuse_relative = !probe_bias and r.training_capture == null and r.use_native_prefill and replay == null and (layer.local or rows >= 512) and text.rel_extent != 0 and
             text.d_rel == relative.relative_width and
             self.attention.supportsRelativeProjection(ctx, rows, text.num_attention_heads, text.num_key_value_heads);
-        if (!fuse_relative)
+        if (r.decode_projections) {
+            const input_bytes = @as(usize, text.num_attention_heads) * text.d_rel * 2;
+            const output_bytes = @as(usize, text.num_attention_heads) * text.rel_extent * 2;
+            for (0..rows) |lane| try blas.matmulBf16WeightBf16Out(ctx, view(r.workspace.get(.rel_logits), lane * output_bytes, output_bytes), view(r.workspace.get(.r_norm), lane * input_bytes, input_bytes), layer.get(.relative_basis), r.blas_space, text.num_attention_heads, text.d_rel, text.rel_extent);
+        } else if (!fuse_relative)
             try blas.matmulBf16WeightBf16Out(ctx, r.workspace.get(.rel_logits), r.workspace.get(.r_norm), layer.get(.relative_basis), r.blas_space, @as(usize, rows) * text.num_attention_heads, text.d_rel, text.rel_extent);
         if (probe_bias) try r.cache_owner.matching.?.observeBias(r.visit.slot, position, rows, r.workspace.get(.rel_logits), projected[@backingInt(Temp.sink)]);
         const staged: cache.Planes = .{ .key = r.workspace.get(.k_norm), .value = r.workspace.get(.v_norm) };
@@ -454,6 +483,33 @@ pub const Forward = struct {
                 .sinks = projected[@backingInt(Temp.sink)],
                 .gate = projected[@backingInt(Temp.gate)],
             }, if (r.project_output) r.workspace.get(.attention) else r.output);
+        } else if (r.decode_projections) {
+            // Split-K boundaries depend on the live prefix of each query.
+            // Reuse the ordinary decode plan for each row of the staged KV.
+            const heads = @as(usize, text.num_attention_heads);
+            const q_bytes = @as(usize, q_width) * 2;
+            const rel_bytes = heads * text.rel_extent * 2;
+            for (0..rows) |lane| {
+                try self.attention.run(ctx, .{
+                    .geometry = .{
+                        .rows = 1,
+                        .start = position - binding.position_offset + @as(u32, @intCast(lane)),
+                        .q_heads = text.num_attention_heads,
+                        .kv_heads = text.num_key_value_heads,
+                        .window = if (layer.local) text.sliding_window_size else 0,
+                        .relative_extent = text.rel_extent,
+                        .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
+                    },
+                    .kv = binding,
+                    .device_page_ids = r.page_ids_device,
+                    .query = view(r.workspace.get(.q_norm), lane * q_bytes, q_bytes),
+                    .relative = view(r.workspace.get(.rel_logits), lane * rel_bytes, rel_bytes),
+                    .sinks = view(projected[@backingInt(Temp.sink)], lane * heads * 2, heads * 2),
+                    .gate = view(projected[@backingInt(Temp.gate)], lane * q_bytes, q_bytes),
+                    .scratch = r.attention_space,
+                    .output = view(r.workspace.get(.attention), lane * q_bytes, q_bytes),
+                });
+            }
         } else try self.attention.run(ctx, .{
             .geometry = .{
                 .rows = rows,
@@ -486,6 +542,8 @@ pub const Forward = struct {
                 try adapter.scratch.add(ctx, blas, &self.training_math, rows, q_width, text.hidden_size, heads, r.output, adapter.out);
             } else if (r.merged_output_scratch) |scratch| {
                 try self.projectTrainingOutput(ctx, blas, text, layer, rows, heads, r.output, r.blas_space, scratch);
+            } else if (r.decode_projections) {
+                try projectOutputBatch(r.matvec.?, blas, ctx, text, layer, rows, heads, r.output, r.blas_space);
             } else try projectBf16(ctx, blas, r, r.output, heads, .{
                 .raw = layer.get(.out),
                 .encoded = layer.packed_output_weights,

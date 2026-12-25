@@ -263,6 +263,27 @@ target's final hidden rows, and the compiled contract exposes only
 logits/tokens, so a speculative request must stay on the eager decoder-runtime
 path instead of silently losing MTP eligibility.
 
+## Prompt lookup
+
+Dense E2B and E4B support [prompt lookup](../../CUDA.md#prompt-lookup-decoding)
+on native CPU and CUDA. Dense 12B supports it on CUDA. Use eager greedy
+text generation with F16 paged KV. On native CPU, pass
+`--cache-dtype f16` to `generate`. The CPU default is F32, so native CPU
+chat keeps ordinary decoding. On CUDA, set
+`ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=off` and keep device token
+handoff enabled. Other Gemma 4 layouts, including A4B, and Metal remain
+outside this route. MTP eligibility is independent.
+
+On GB10, the Q4_0 checkpoints with a Q6_K head batch quantized
+projections and the greedy head while retaining one-query causal
+attention. Mixed projection formats, incompatible CUDA settings such as
+disabled linear DP4A, and drafts crossing the pending token’s KV page
+use ordered decoder steps. Set `ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY=0` for the
+ordered CUDA control. CPU continues to group only the final projection.
+Rejected drafts still cost verification time. See the
+[parity regressions](../../CUDA.md#gemma-4-parity-regressions) for the
+hardware checks and reproduction commands.
+
 ## Chat REPL
 
 `antfly inference chat` is the ollama-style interactive path: it resolves a
@@ -771,9 +792,8 @@ Ranked; each item needs the gates above and a rollback env.
    - MTP on by default on Metal: auto-draft loading of the registry companion
      assistant exists behind `ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO` (default
      off); promotion waits on the acceptance-rate work in the main Open work.
-   - Prompt-lookup decoding, MatFormer E2B-in-E4B self-drafting, and FFN
-     activation-sparsity spikes: not implemented; each needs a quality eval
-     gate.
+   - Qualify multi-row prompt lookup on Metal. MatFormer E2B-in-E4B
+     self-drafting and FFN activation sparsity also need quality evaluation.
 7. Release gates still open from the last qualification: rerun from a pristine
    zero-swap boot, resolve the E2B free-form fixture mismatch (164 vs a
    180-word floor), and retain evidence outside `/private/tmp` with hosted

@@ -12636,6 +12636,16 @@ fn deepSeekV4AttentionRowDot(
     return dot;
 }
 
+// A causal verification suffix uses the same projection, normalization and
+// FFN slots as single-token decode. Ordinary prefill still uses its own path.
+fn canFuseDecodeAttention(cb: *const ComputeBackend, attention: ops.AttentionContext, batch: usize) bool {
+    if (batch != 1 or attention.attn_or_mask != null) return false;
+    if (attention.mode == .paged_decode and attention.query_sequence_len == 1) return true;
+    if (comptime !build_options.enable_cuda) return false;
+    return attention.mode == .paged_prefill and
+        @import("../ops/cuda/cuda_compute.zig").CudaCompute.CausalDecodeScope.active(cb, attention.query_sequence_len);
+}
+
 pub fn applyAttentionResidual(
     cb: *const ComputeBackend,
     config: Config,
@@ -12693,7 +12703,7 @@ pub fn applyAttentionResidualWithCleanup(
     if (disableSlidingAttentionDebug()) {
         attention.sliding_window = 0;
     }
-    if (batch != 1 or attention.mode != .paged_decode or attention.query_sequence_len != 1 or attention.attn_or_mask != null) return null;
+    if (!canFuseDecodeAttention(cb, attention, batch)) return null;
     if (decode_context) |dc| {
         if (dc.isMixedBatch()) return null;
     }
@@ -12787,7 +12797,7 @@ pub fn applyPreparedAttentionResidual(
     if (disableSlidingAttentionDebug()) {
         attention.sliding_window = 0;
     }
-    if (batch != 1 or attention.mode != .paged_decode or attention.query_sequence_len != 1 or attention.attn_or_mask != null) return null;
+    if (!canFuseDecodeAttention(cb, attention, batch)) return null;
     if (decode_context) |dc| {
         if (dc.isMixedBatch()) return null;
     }

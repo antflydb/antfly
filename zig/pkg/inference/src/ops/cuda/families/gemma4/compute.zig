@@ -92,6 +92,101 @@ const unsetenv = cuda_compute.unsetenv;
 const a4bApplyPreparedPack = CudaCompute.a4bApplyPreparedPack;
 const loadA4bPreparedPackForConfig = CudaCompute.loadA4bPreparedPackForConfig;
 
+/// Match the resident decoder operands before reserving any speculative
+/// rows. A Q4_0 tensor elsewhere (for example in a projector) says nothing
+/// about the attention and FFN matrices. Unknown layouts use ordered decode.
+pub fn beginPromptLookupBatch(cb: *const ops.ComputeBackend, config: gpt_model.Config, rows: usize, head: CT) ?CudaCompute.CausalDecodeScope {
+    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
+    const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK") or
+        platform.env.getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
+        platform.env.getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
+        (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4) != 4 or
+        (config.hasPle() and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_PLE_GATE_FUSION", true)) or
+        !hasLookupProjections(compute, config)) return null;
+    return CudaCompute.CausalDecodeScope.begin(cb, rows, head);
+}
+
+fn lookupProjectionIsQ4(compute: *const CudaCompute, name: *[128]u8, offset: usize, suffix: []const u8, optional: bool) bool {
+    const end = offset + suffix.len;
+    @memcpy(name[offset..end], suffix);
+    const weight = compute.resident_weights.getPtr(name[0..end]) orelse return optional;
+    return cuda_compute.isKnownQuant(weight, .Q4_0);
+}
+
+fn hasLookupProjections(compute: *const CudaCompute, config: gpt_model.Config) bool {
+    if (config.family != .gemma or config.num_hidden_layers == 0 or config.usesMoe() or
+        config.num_kv_shared_layers > config.num_hidden_layers) return false;
+    // Only the canonical resident GGUF names have been qualified. Do not
+    // silently inspect a fallback if a prefixed weight could take precedence.
+    if (config.weight_prefix.len != 0 and !std.mem.eql(u8, config.weight_prefix, "model")) return false;
+    if (config.hasPle()) {
+        const dense = compute.resident_weights.getPtr("model.per_layer_input.per_layer_model_proj.weight") orelse return false;
+        if (dense.quant_type != null or dense.dtype != .f32) return false;
+    }
+    for (0..config.num_hidden_layers) |layer| {
+        var buf: [128]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&buf, "model.layers.{d}.", .{layer}) catch return false;
+        for ([_][]const u8{ "self_attn.q_proj.weight", "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight" }) |suffix| {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, suffix, false)) return false;
+        }
+        if (!config.layerSharesKv(layer)) {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, "self_attn.k_proj.weight", false) or
+                !lookupProjectionIsQ4(compute, &buf, prefix.len, "self_attn.v_proj.weight", config.layerOmitsVProj(layer))) return false;
+        }
+        if (config.hasPle()) {
+            if (!lookupProjectionIsQ4(compute, &buf, prefix.len, "per_layer_input.inp_gate.weight", false) or
+                !lookupProjectionIsQ4(compute, &buf, prefix.len, "per_layer_input.proj.weight", false)) return false;
+        }
+    }
+    return true;
+}
+
+test "CUDA prompt lookup requires complete Q4_0 projections including shared and per-layer paths" {
+    const a = std.testing.allocator;
+    var compute = cuda_compute.metadataOnlyTestCompute();
+    defer compute.resident_weights.deinit(a);
+    var shape = [_]i64{ 1, 256 };
+    const q4 = CudaTensor{ .buffer = .{}, .dtype = .u8, .shape = &shape, .elem_count = 256, .quant_type = .{ .known = .Q4_0 } };
+    var config = gpt_model.Config{ .family = .gemma, .num_hidden_layers = 1 };
+    try compute.resident_weights.put(a, "unrelated.weight", q4);
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |key| {
+        try compute.resident_weights.put(a, "model.layers.0." ++ key ++ ".weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    try std.testing.expect(compute.resident_weights.remove("model.layers.0.self_attn.v_proj.weight"));
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    config.attention_k_eq_v = true;
+    config.global_head_dim = 512;
+    config.sliding_window = 512;
+    config.sliding_window_pattern = 1;
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    const down = compute.resident_weights.getPtr("model.layers.0.mlp.down_proj.weight").?;
+    down.quant_type = .{ .known = .Q4_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    down.quant_type = .{ .known = .Q6_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    down.* = q4;
+    config.num_hidden_layers = 2;
+    config.num_kv_shared_layers = 1;
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }) |key| {
+        try compute.resident_weights.put(a, "model.layers.1." ++ key ++ ".weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    config.ple_hidden_size = 256;
+    try compute.resident_weights.put(a, "model.per_layer_input.per_layer_model_proj.weight", .{ .buffer = .{}, .dtype = .f32, .shape = &shape, .elem_count = 256 });
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+    inline for (.{ "0", "1" }) |layer| {
+        try compute.resident_weights.put(a, "model.layers." ++ layer ++ ".per_layer_input.inp_gate.weight", q4);
+        try compute.resident_weights.put(a, "model.layers." ++ layer ++ ".per_layer_input.proj.weight", q4);
+    }
+    try std.testing.expect(hasLookupProjections(&compute, config));
+    compute.resident_weights.getPtr("model.layers.1.per_layer_input.proj.weight").?.quant_type = .{ .known = .Q6_K };
+    try std.testing.expect(!hasLookupProjections(&compute, config));
+}
+
 /// Gemma 4 state carried by `CudaCompute.gemma4`.
 pub const State = struct {
     native_plan: ?@import("../../../../execution/gemma4_native_plan.zig").Plan = null,

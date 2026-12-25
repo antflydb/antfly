@@ -103,6 +103,7 @@ const Options = struct {
     repetition_penalty: f32 = 1.0,
     prefill_chunk_size: usize = 0,
     draft_model: ?[]const u8 = null,
+    prompt_lookup: bool = false,
     speculative_k: u32 = 4,
     speculation_policy: generation.SpeculationPolicy = .auto,
     speculation_calibration: generation.SpeculationCalibration = .none,
@@ -251,7 +252,7 @@ fn hasLocalKernelJitOptions(opts: Options) bool {
 
 fn selectedServerUrl(opts: Options, ambient_server_url: ?[]const u8) ?[]const u8 {
     if (opts.server_url) |url| return url;
-    if (hasLocalKernelJitOptions(opts)) return null;
+    if (opts.prompt_lookup or hasLocalKernelJitOptions(opts)) return null;
     return ambient_server_url;
 }
 
@@ -429,6 +430,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .repetition_penalty = opts.repetition_penalty,
         .prefill_chunk_size = opts.prefill_chunk_size,
         .draft_model = effective_draft_model,
+        .prompt_lookup = opts.prompt_lookup,
         .speculative_k = opts.speculative_k,
         .speculation_requested = opts.draft_model != null and opts.speculation_policy != .off,
         .speculation_policy = opts.speculation_policy,
@@ -463,6 +465,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // Gemma 4 A4B runtime) run in it, as `read`, `embed` and `transcribe` do.
     session_manager.native_call_policy = .in_process;
     session_manager.process_termination_available = false;
+    session_manager.load_inkling2_draft = !opts.prompt_lookup;
     configureBackendPreference(&session_manager, opts.backend);
     session_manager.a4b_inference_request = a4bInferenceRequest(opts);
     session_manager.kernel_jit = jit_config;
@@ -527,6 +530,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     };
     debugGenerateSetup("load model done backend={s}", .{@tagName(model.session.backend())});
     const loaded_model_at = std.Io.Timestamp.now(io, .awake);
+    if (comptime build_options.enable_cuda) {
+        const Qwen4 = @import("architectures/qwen4_session.zig");
+        const Inkling = @import("architectures/inkling2_session.zig");
+        if (Qwen4.Runtime.fromSession(model.session)) |resident|
+            return runResidentGenerate(Qwen4.Pipeline, allocator, io, opts, model, resident, &messages, config, started_at, loaded_model_at);
+        if (Inkling.Runtime.fromSession(model.session)) |resident|
+            return runResidentGenerate(Inkling.Pipeline, allocator, io, opts, model, resident, &messages, config, started_at, loaded_model_at);
+    }
     var gpt_config = session_factory.getGptConfig(model.session) orelse return error.InvalidModelForGeneration;
     if (opts.disable_gemma_embedding_scale and gpt_config.family == .gemma) {
         gpt_config.disable_token_embedding_scale = true;
@@ -852,6 +863,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .kv_dtype = kv_dtype,
         .config = gpt_config,
         .kv_capacity_policy = kv_capacity_policy,
+        .verification = if (graph_mode) .{} else generation.promptLookupWorkspace(backend_kind, gpt_config, config, opts.image_count != 0 or opts.audio_count != 0 or opts.video_path != null),
         .workspace_capacity = model.session.generationWorkspaceCapacity(),
         .backend_owns_kv = explicit_partition_backend == .pjrt,
         .fixed_prefill_shape = explicit_partition_backend == .pjrt,
@@ -1377,26 +1389,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         );
     }
 
-    if (!opts.stream) print("{s}\n", .{result.text});
-    if (opts.print_token_ids) {
-        if (result.token_ids) |ids| {
-            print("token_ids:", .{});
-            for (ids) |id| print(" {d}", .{id});
-            print("\n", .{});
-        } else {
-            print("token_ids=unavailable\n", .{});
-        }
-    }
-    if (opts.print_finish_reason or opts.print_token_count) {
-        if (opts.print_finish_reason and opts.print_token_count) {
-            print("finish_reason={s} tokens={d}\n", .{ result.finish_reason, result.tokens_used });
-        } else if (opts.print_finish_reason) {
-            print("finish_reason={s}\n", .{result.finish_reason});
-        } else {
-            print("tokens={d}\n", .{result.tokens_used});
-        }
-    }
-    if (opts.print_timing) printSpeculativeStats(&result);
+    printGenerationResult(opts, &result);
     if (opts.print_timing) {
         if (build_options.enable_metal and explicit_partition_backend == .metal and compiled_attachment_target == .whole_model) {
             printLiveWholeModelExecutorDetails(graph_cache.getSessionCompiledModelRuntime(.metal, .whole_model));
@@ -2563,6 +2556,82 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             draft_cuda_generate_stats,
         );
     }
+}
+
+fn printGenerationResult(opts: Options, result: *const generation.GenerationResult) void {
+    if (!opts.stream) print("{s}\n", .{result.text});
+    if (opts.print_token_ids) {
+        if (result.token_ids) |ids| {
+            print("token_ids:", .{});
+            for (ids) |id| print(" {d}", .{id});
+            print("\n", .{});
+        } else {
+            print("token_ids=unavailable\n", .{});
+        }
+    }
+    if (opts.print_finish_reason or opts.print_token_count) {
+        if (opts.print_finish_reason and opts.print_token_count) {
+            print("finish_reason={s} tokens={d}\n", .{ result.finish_reason, result.tokens_used });
+        } else if (opts.print_finish_reason) {
+            print("finish_reason={s}\n", .{result.finish_reason});
+        } else {
+            print("tokens={d}\n", .{result.tokens_used});
+        }
+    }
+    if (opts.print_timing) printSpeculativeStats(result);
+}
+
+fn runResidentGenerate(
+    comptime Pipeline: type,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: Options,
+    model: *model_manager_mod.LoadedModel,
+    resident: anytype,
+    messages: []const generation.Message,
+    requested: generation.GenerationConfig,
+    started_at: std.Io.Timestamp,
+    loaded_at: std.Io.Timestamp,
+) !void {
+    if (opts.mode == .compiled or opts.compiled_target != null or opts.raw_prompt or opts.no_bos or
+        opts.raw_decode_bench or opts.no_chat_template or opts.print_prompt or opts.print_prompt_token_ids or
+        opts.print_chat_template_status or opts.prefill_chunk_size != 0 or opts.draft_model != null or
+        opts.video_path != null or opts.audio_count != 0 or opts.pipeline_stage != null) return error.InvalidArguments;
+    var config = requested;
+    config.cache_dtype = opts.cache_dtype;
+    var pipeline = try Pipeline.init(allocator, resident, model.session, model.getTokenizer(), .{ .io = io, .native_call_policy = .in_process }, messages, config, null);
+    defer pipeline.deinit();
+    const prepared_at = std.Io.Timestamp.now(io, .awake);
+    var result = try generateWithOptionalStreaming(&pipeline, messages, config, opts.stream);
+    defer result.deinit();
+    const finished_at = std.Io.Timestamp.now(io, .awake);
+    const elapsed = durationMillis(prepared_at, finished_at);
+    if (result.timing_ms) |*timing| timing.total = elapsed;
+    printGenerationResult(opts, &result);
+    if (opts.print_timing) print("timing_ms: load_model={d} prompt_prep={d} generate={d} total={d}\n", .{
+        durationMillis(started_at, loaded_at), durationMillis(loaded_at, prepared_at), elapsed, durationMillis(started_at, finished_at),
+    });
+    if (opts.json_timing_path) |path| try writeJsonTiming(
+        allocator,
+        io,
+        path,
+        opts.model_dir,
+        @tagName(model.session.backend()),
+        &result,
+        durationMillis(started_at, loaded_at),
+        durationMillis(loaded_at, prepared_at),
+        0,
+        0,
+        0,
+        elapsed,
+        durationMillis(started_at, finished_at),
+        null,
+        .{},
+        null,
+        null,
+        null,
+        null,
+    );
 }
 
 fn generateHelpRequested(args: []const []const u8) bool {
@@ -4504,9 +4573,33 @@ fn writeJsonTiming(
         );
         const profile_json = try profile_out.toOwnedSlice(allocator);
         defer allocator.free(profile_json);
+        const counters = try std.fmt.allocPrint(
+            allocator,
+            \\"draft_source":"{s}",
+            \\"lookup_attempts":{d},
+            \\"lookup_hits":{d},
+            \\"lookup_ns":{d},
+            \\"verification_passes":{d},
+            \\"verification_ns":{d},
+            \\"device_verification_passes":{d},
+            \\"fallback_reason":{f},
+        ,
+            .{
+                stats.draft_source,
+                stats.lookup_attempts,
+                stats.lookup_hits,
+                stats.lookup_ns,
+                stats.rounds,
+                stats.verification_ns,
+                stats.device_verification_passes,
+                std.json.fmt(stats.fallback_reason orelse stats.mtp_disabled_reason, .{}),
+            },
+        );
+        defer allocator.free(counters);
         break :blk try std.fmt.allocPrint(
             allocator,
             \\{{
+            \\{s}
             \\"speculation_policy":"{s}",
             \\"speculation_calibration":"{s}",
             \\"speculation_policy_decision":"{s}",
@@ -4538,6 +4631,7 @@ fn writeJsonTiming(
             \\}}
         ,
             .{
+                counters,
                 stats.speculation_policy.name(),
                 stats.speculation_calibration.name(),
                 stats.speculation_policy_decision.name(),
@@ -5466,6 +5560,8 @@ fn writeJsonTiming(
             try appendFmt(
                 allocator,
                 &cuda_generate_out,
+                \\"batched_decode_passes":{d},
+                \\"argmax_choice_downloads":{d},
                 \\"device_kv_attempts":{d},
                 \\"device_kv_successes":{d},
                 \\"device_kv_reads":{d},
@@ -5483,6 +5579,8 @@ fn writeJsonTiming(
                 \\
             ,
                 .{
+                    cuda_stats.batched_decode_passes,
+                    cuda_stats.argmax_choice_downloads,
                     cuda_stats.device_kv_attempts,
                     cuda_stats.device_kv_successes,
                     cuda_stats.device_kv_reads,
@@ -5978,6 +6076,7 @@ fn writeJsonTiming(
         \\"prefill_inner":{d},
         \\"decode_inner":{d},
         \\"text_decode_inner":{d},
+        \\"first_delta_inner":{f},
         \\"total_inner":{d}
         \\}},
         \\"runtime":{s},
@@ -6012,6 +6111,7 @@ fn writeJsonTiming(
             inner_timing.prefill,
             inner_timing.decode,
             inner_timing.text_decode,
+            std.json.fmt(inner_timing.first_delta, .{}),
             inner_timing.total,
             runtime_json,
             generation_decoder_runtime_json,
@@ -7289,10 +7389,12 @@ test "raw streaming retains incomplete tokenizer bytes and emits their completed
 
 const CliStreamPrinter = struct {
     wrote_text: bool = false,
+    first_delta_ns: u64 = 0,
 
     fn onToken(raw_ctx: *anyopaque, token_text: []const u8) bool {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         if (token_text.len > 0) {
+            if (!self.wrote_text) self.first_delta_ns = platform.time.monotonicNs();
             print("{s}", .{token_text});
             self.wrote_text = true;
         }
@@ -7309,6 +7411,7 @@ fn generateWithOptionalStreaming(
     if (!stream) return pipeline.generate(messages, config);
 
     var stream_printer = CliStreamPrinter{};
+    const started_ns = platform.time.monotonicNs();
     var result = try pipeline.generateStreaming(
         messages,
         config,
@@ -7316,6 +7419,9 @@ fn generateWithOptionalStreaming(
         CliStreamPrinter.onToken,
     );
     errdefer result.deinit();
+    if (stream_printer.wrote_text) {
+        if (result.timing_ms) |*timing| timing.first_delta = (stream_printer.first_delta_ns -| started_ns) / std.time.ns_per_ms;
+    }
     if (!stream_printer.wrote_text and result.text.len > 0) {
         print("{s}", .{result.text});
     }
@@ -7637,7 +7743,7 @@ fn stripDefaultModelsDir(home: []const u8, model_dir: []const u8) ?[]const u8 {
 }
 
 fn serverGenerateSupportsOptions(opts: Options) bool {
-    return opts.video_path == null and opts.image_count == 0 and
+    return !opts.prompt_lookup and opts.video_path == null and opts.image_count == 0 and
         opts.audio_count == 0 and
         !opts.raw_prompt and
         !opts.no_bos and
@@ -7801,6 +7907,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingDraftModel;
             opts.draft_model = args[i];
+        } else if (std.mem.eql(u8, arg, "--prompt-lookup")) {
+            opts.prompt_lookup = true;
         } else if (std.mem.eql(u8, arg, "--speculative-k")) {
             i += 1;
             if (i >= args.len) return error.MissingSpeculativeK;
@@ -7969,6 +8077,8 @@ fn parseArgs(args: []const []const u8) !Options {
         }
     }
     try applyA4bEnvironment(&opts);
+    if (opts.prompt_lookup and opts.draft_model != null) return error.ConflictingDraftSources;
+    if (opts.prompt_lookup and (opts.raw_decode_bench or opts.pipeline_stage != null)) return error.InvalidArguments;
     return opts;
 }
 
@@ -8058,6 +8168,9 @@ fn printBudgetExceeded(
 
 fn printSpeculativeStats(result: *const generation.GenerationResult) void {
     const stats = result.speculative orelse return;
+    if (std.mem.eql(u8, stats.draft_source, "prompt_lookup")) {
+        print("prompt_lookup attempts={d} hits={d} lookup_ns={d} verification_ns={d} fallback={s}\n", .{ stats.lookup_attempts, stats.lookup_hits, stats.lookup_ns, stats.verification_ns, stats.fallback_reason orelse "none" });
+    }
     print(
         "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
         .{
@@ -8536,7 +8649,7 @@ const DiffusionPromptEncoding = @import("pipelines/diffusion_media.zig").PromptE
 fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const pipeline = @import("pipelines/block_diffusion.zig");
     if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
-    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
+    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or opts.prompt_lookup or
         opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
         opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
     const backend: backends.BackendType = switch (opts.backend) {
@@ -9146,7 +9259,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
@@ -9161,6 +9274,7 @@ fn printUsage() void {
         \\  --video accepts one clip with a Gemma 4 vision projector. Sampling targets 1 FPS, up to 32 frames.
         \\  CUDA uses NVDEC for supported H.264, HEVC and AV1 MP4. Portable decoding supports H.264, AV1, VP8, VP9 and MJPEG. HEVC requires NVDEC or VideoToolbox. Video may be combined with text.
         \\  --require-server or ANTFLY_INFERENCE_REQUIRE_WARM_SERVER=1 fails unless a server URL is configured.
+        \\  --prompt-lookup proposes tokens from this request for local greedy text generation without an assistant.
         \\  draft-model enables native speculative decoding with a tokenizer-compatible drafter such as a Gemma 4 *-assistant model.
         \\  speculation-calibration defaults to none; Gemma4 MTP auto mode requires probe or positive to run the drafter.
         \\  Explicit compiled backends consult ~/.antfly/inference/artifacts/<owner>/<model>/<backend>/... by default.
@@ -10432,4 +10546,13 @@ test "native generation file prompts avoid process argument limits" {
     try std.testing.expectError(error.MissingPromptFile, parseArgs(&.{ "model", "--prompt-file" }));
     try std.testing.expectError(error.ConflictingPromptSources, parseArgs(&.{ "model", "text", "--prompt-file", "long.txt" }));
     try std.testing.expectError(error.ConflictingPromptSources, parseArgs(&.{ "model", "--prompt-file", "first.txt", "--prompt-file", "second.txt" }));
+}
+
+test "prompt lookup CLI is local and never loads a draft model" {
+    const opts = try parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--speculative-k", "8", "--speculation-policy", "force" });
+    try std.testing.expect(opts.prompt_lookup and opts.draft_model == null and opts.speculative_k == 8);
+    try std.testing.expect(!serverGenerateSupportsOptions(opts));
+    try std.testing.expect(selectedServerUrl(opts, "http://localhost:8080") == null);
+    try std.testing.expectError(error.UnsupportedDiffusionOption, runDiffusionText(std.testing.allocator, std.testing.io, opts));
+    try std.testing.expectError(error.ConflictingDraftSources, parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--draft-model", "draft" }));
 }

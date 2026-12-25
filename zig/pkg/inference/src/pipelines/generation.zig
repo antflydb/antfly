@@ -23,6 +23,7 @@ const decoder_routes = @import("../execution/decoder_routes.zig");
 const decoder_checkpoint = @import("../execution/decoder_checkpoint.zig");
 const pending_step = @import("../execution/decoder_pending_step.zig");
 const decoder_prefill = @import("../execution/decoder_prefill.zig");
+const lookup = @import("prompt_lookup.zig");
 const speculative_activation = @import("../execution/speculative_activation.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const decoder_forward = @import("../execution/decoder_forward.zig");
@@ -481,6 +482,8 @@ pub const GenerationConfig = struct {
     /// draft model generates `speculative_k` candidate tokens that are then
     /// verified by the target model in a single forward pass.
     draft_model: ?[]const u8 = null,
+    /// Propose from committed text in this request. Mutually exclusive with draft_model.
+    prompt_lookup: bool = false,
     /// Number of candidate tokens the draft model proposes per speculation
     /// round (default 4).
     speculative_k: u32 = 4,
@@ -864,6 +867,8 @@ const GenerationFailureTrace = struct {
 };
 
 pub const GenerationTimingMs = struct {
+    /// Elapsed until the first visible streaming delta, when observed by the CLI.
+    first_delta: ?u64 = null,
     prompt_format: u64 = 0,
     tokenize: u64 = 0,
     /// Image/audio collection, preprocessing, projector execution, and
@@ -1019,6 +1024,13 @@ pub const SpeculativeDecodeStats = struct {
     speculation_policy: SpeculationPolicy = .auto,
     speculation_calibration: SpeculationCalibration = .none,
     speculation_policy_decision: PolicyDecision = .inactive,
+    draft_source: []const u8 = "model",
+    lookup_attempts: usize = 0,
+    lookup_hits: usize = 0,
+    device_verification_passes: usize = 0,
+    lookup_ns: u64 = 0,
+    verification_ns: u64 = 0,
+    fallback_reason: ?[]const u8 = null,
     rounds: usize = 0,
     drafted_tokens: usize = 0,
     matched_draft_tokens: usize = 0,
@@ -2156,6 +2168,70 @@ fn isPureGreedyConfig(config: GenerationConfig) bool {
     return config.temperature <= 0 and !hasSamplingPenalties(config);
 }
 
+fn promptLookupConfigFallback(backend: ops.BackendKind, model: gpt_mod.Config, config: GenerationConfig, media: bool) ?[]const u8 {
+    if (config.speculation_policy == .off) return "speculation_policy_off";
+    if (config.max_tokens <= 1) return "output_too_short";
+    if (media) return "multimodal";
+    if (config.grammar != null or config.token_observer != null) return "constrained_generation";
+    if (!isPureGreedyConfig(config)) return "non_greedy";
+    if (!decoder_routes.supportsPromptLookupTarget(backend, model)) return "target_verification_unavailable";
+    if (decoder_routes.promptLookupLimit(backend) == 0) return "unsupported_backend";
+    if (model.qwen35_has_linear_attention or model.family == .deepseek_v4 or model.gemma4_mtp_assistant) return "unsupported_target_state";
+    return null;
+}
+
+/// Reserve before constructing the decode state. Runtime-only gates can
+/// still decline lookup, but cannot increase its admitted width.
+pub fn promptLookupWorkspace(backend: runtime.kv.pool.BackendKind, model: gpt_mod.Config, config: GenerationConfig, media: bool) runtime.tier.memory.VerificationWorkspace {
+    const kind: ops.BackendKind = switch (backend) {
+        .cuda => .cuda,
+        .native => .native,
+        .metal => .metal,
+    };
+    if (!config.prompt_lookup or promptLookupConfigFallback(kind, model, config, media) != null or
+        config.cache_compaction_ratio != null or config.kv_cache_mode != .exact_hybrid or config.prompt_cache_enabled) return .{};
+    const remaining: usize = @intCast(config.max_tokens - 1);
+    return .{ .rows = 1 + @min(config.speculative_k, remaining, decoder_routes.promptLookupLimit(kind)), .host_bytes = @sizeOf(lookup.Index) };
+}
+
+test "prompt lookup admission covers index and verification even with a one-row prefill" {
+    const memory = runtime.tier.memory;
+    const model: gpt_mod.Config = .{ .hidden_size = 64, .num_hidden_layers = 2, .num_attention_heads = 1, .num_key_value_heads = 1, .attention_head_dim = 64, .vocab_size = 1024, .position_encoding = .rope };
+    var config: GenerationConfig = .{ .prompt_lookup = true, .temperature = 0, .speculative_k = 16, .max_tokens = 32 };
+    var component: memory.GptGenerationBudgetComponent = .{ .backend = .cuda, .kv_dtype = .f16, .config = model };
+    const base = try component.estimate(32, 32, 1);
+    component.verification = promptLookupWorkspace(.cuda, model, config, false);
+    try std.testing.expectEqual(@as(usize, 9), component.verification.rows);
+    const estimate = try component.estimate(32, 32, 1);
+    const row_bytes = @as(usize, model.vocab_size) * @sizeOf(f32);
+    try std.testing.expectEqual(base.kv_bytes, estimate.kv_bytes);
+    try std.testing.expectEqual(base.host_metadata_bytes + @sizeOf(lookup.Index) + 9 * row_bytes, estimate.host_metadata_bytes);
+    try std.testing.expect(estimate.scratch_bytes > base.scratch_bytes + 8 * row_bytes);
+    var budget = memory.RunBudget.init(.{ .scratch_limit_bytes = estimate.scratch_bytes - 1 });
+    try std.testing.expectError(error.MemoryBudgetExceeded, memory.reserveGptGenerationAtLargestChunk(&budget, &.{component}, 32, 32, 32));
+    try std.testing.expectEqual(@as(usize, 17), promptLookupWorkspace(.native, model, config, false).rows);
+    config.max_tokens = 3;
+    try std.testing.expectEqual(@as(usize, 3), promptLookupWorkspace(.cuda, model, config, false).rows);
+    config.speculation_policy = .off;
+    component.verification = promptLookupWorkspace(.cuda, model, config, false);
+    try std.testing.expectEqualDeep(base, try component.estimate(32, 32, 1));
+}
+
+test "prompt lookup force declines incomplete Gemma layouts before reserving verification rows" {
+    const models = [_]gpt_mod.Config{
+        .{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35, .num_kv_shared_layers = 20 },
+        .{ .family = .gemma, .hidden_size = 2560, .num_hidden_layers = 42, .num_kv_shared_layers = 18, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256, .global_head_dim = 512 },
+        .{ .family = .gemma, .hidden_size = 3840, .num_hidden_layers = 48 },
+    };
+    for (models, [_]u32{ 16, 4, 2 }) |model, width| {
+        const config: GenerationConfig = .{ .prompt_lookup = true, .speculation_policy = .force, .temperature = 0, .speculative_k = width, .max_tokens = 256 };
+        inline for (.{ .native, .cuda }) |backend| {
+            try std.testing.expectEqualStrings("target_verification_unavailable", promptLookupConfigFallback(backend, model, config, false).?);
+            try std.testing.expectEqualDeep(runtime.tier.memory.VerificationWorkspace{}, promptLookupWorkspace(backend, model, config, false));
+        }
+    }
+}
+
 fn gemma4DefaultReplayConfigEligible(config: GenerationConfig, fit_probe: bool) bool {
     return isPureGreedyConfig(config) and config.grammar == null and
         config.cache_compaction_ratio == null and config.token_observer == null and !fit_probe;
@@ -3114,6 +3190,8 @@ pub const NativeGenerationPipeline = struct {
             if (compiled_prefix) |*prefix| prefix.deinit(self.allocator);
         }
         defer if (self.native_prefix_binding) |*binding| binding.deinit();
+        if (config.prompt_lookup and (config.draft_model != null or config.speculation_requested or self.draft_cb != null))
+            return error.ConflictingDraftSources;
         try validateKvCachePolicy(config);
         const native_checkpoint = self.checkpoint_prepare != null or self.checkpoint_resume != null;
         if (native_checkpoint) try decoder_checkpoint.validateAdmission(self.checkpointRuntime().context, .{
@@ -3260,7 +3338,7 @@ pub const NativeGenerationPipeline = struct {
         }
         const loaded_draft_requested = self.draft_cb != null and self.draft_gpt_config != null;
         const draft_requested = loaded_draft_requested or config.speculation_requested;
-        try validateSpeculativeK(draft_requested, config.speculative_k);
+        try validateSpeculativeK(draft_requested or config.prompt_lookup, config.speculative_k);
         const speculation_policy = config.speculation_policy;
         const mtp_auto_uncalibrated =
             speculation_policy == .auto and
@@ -3602,9 +3680,15 @@ pub const NativeGenerationPipeline = struct {
             .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
                 (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
+        const lookup_fallback = if (config.prompt_lookup)
+            self.promptLookupFallback(config, decode_state, max_seq, has_images or has_audio or video_bytes != null, native_checkpoint)
+        else
+            null;
+        const use_lookup = config.prompt_lookup and lookup_fallback == null;
         // Batched planned steps write rows at each sequence's own position
         // too, so scheduled requests reserve ahead like a lone planned step.
-        decode_state.kv_reserve_ahead_tokens = if (self.plainKvEnabled() or (self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null))
+        const scheduled_step = self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null;
+        decode_state.kv_reserve_ahead_tokens = if (!use_lookup and (self.plainKvEnabled() or scheduled_step))
             platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
         else
             0;
@@ -3624,7 +3708,7 @@ pub const NativeGenerationPipeline = struct {
             .backend = self.cb.kind(),
             .pure_greedy = isPureGreedyConfig(config),
             .grammar = has_any_grammar,
-            .speculation = draft_requested or use_speculative,
+            .speculation = draft_requested or use_speculative or use_lookup,
             .compiled = self.graph_cache != null or self.compiled_partition_backend != null,
             .checkpoint = native_checkpoint,
             .selected_kv = config.kv_cache_mode == .select_v1,
@@ -3949,7 +4033,12 @@ pub const NativeGenerationPipeline = struct {
         speculative_stats.mtp_graph_replay_status = gemma4MtpGraphReplayStatusName();
         speculative_stats.mtp_profile.enabled = gemma4MtpProfileEnabled();
         speculative_stats.mtp_profile.sync_enabled = gemma4MtpProfileSyncEnabled();
-        if (draft_requested) {
+        if (config.prompt_lookup) {
+            speculative_stats.draft_source = "prompt_lookup";
+            speculative_stats.fallback_reason = lookup_fallback;
+            speculative_stats.speculation_policy_decision = if (speculation_policy == .off) .disabled_off else if (!use_lookup) .disabled_unavailable else if (speculation_policy == .force) .forced else .active;
+        } else if (draft_requested) {
+            if (draft_is_gemma4_mtp) speculative_stats.draft_source = "mtp";
             speculative_stats.mtp_enabled = use_speculative and draft_is_gemma4_mtp;
             speculative_stats.speculation_policy_decision = if (speculation_policy == .off)
                 .disabled_off
@@ -4037,7 +4126,7 @@ pub const NativeGenerationPipeline = struct {
             self.cb.kind(),
             enableCudaGreedyPendingTokenReadback(),
             isPureGreedyConfig(config),
-            use_speculative,
+            use_speculative or use_lookup,
             has_any_grammar,
             self.graph_cache != null or self.compiled_partition_backend != null,
             self.execution_lock != null,
@@ -4444,6 +4533,7 @@ pub const NativeGenerationPipeline = struct {
                             &seq_len,
                             decode_state,
                             &selected_request,
+                            null,
                             config,
                             &fallback_prefill_logits,
                             &fallback_greedy_token,
@@ -4489,6 +4579,7 @@ pub const NativeGenerationPipeline = struct {
                             &seq_len,
                             decode_state,
                             &selected_request,
+                            null,
                             config,
                             &fallback_prefill_logits,
                             &fallback_greedy_token,
@@ -4530,6 +4621,7 @@ pub const NativeGenerationPipeline = struct {
                 &seq_len,
                 decode_state,
                 &selected_request,
+                if (use_lookup) &speculative_stats else null,
                 config,
                 &prefill_last_logits,
                 &prefill_greedy_token,
@@ -4753,7 +4845,7 @@ pub const NativeGenerationPipeline = struct {
             .finish_reason = finish_reason,
             .cached_prompt_tokens = cached_prompt_tokens,
             .timing_ms = timing_ms,
-            .speculative = if (use_speculative or draft_requested) speculative_stats else null,
+            .speculative = if (use_speculative or draft_requested or config.prompt_lookup) speculative_stats else null,
             .allocator = allocator,
         };
     }
@@ -5428,6 +5520,110 @@ pub const NativeGenerationPipeline = struct {
         }
     }
 
+    fn promptLookupFallback(self: *const NativeGenerationPipeline, config: GenerationConfig, state: *const NativeDecodeState, max_seq: usize, media: bool, checkpoint: bool) ?[]const u8 {
+        if (promptLookupConfigFallback(self.cb.kind(), self.gpt_config, config, media)) |reason| return reason;
+        if (decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows) {
+            if (self.kv_dtype != .f16) return "unsupported_cache";
+            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null or
+                !decoder_forward.deviceTokenHandoffEnabled() or decoder_forward.gatedTokenTensorEnabled()))
+                return "target_verification_unavailable";
+        }
+        // Preserve the ordinary request's numerical route even on a miss.
+        // CUDA graph replay can choose a different greedy token than eager
+        // execution, and the graph cannot verify multiple pending rows.
+        if (state.cuda_request_replay_capacity != null or
+            (self.cb.kind() == .cuda and gpt_arch.cudaDecodeGraphReplayPrefersGraph(&self.cb))) return "cuda_graph_replay";
+        if (self.graph_cache != null or self.compiled_partition_backend != null) return "compiled_execution";
+        if (self.execution_lock != null or self.cb.execution_owner != 0 or state.kv_lock != null) return "shared_execution";
+        if (state.force_full_recompute or platform.env.getenvBool("ANTFLY_DISABLE_PAGED_KV")) return "paged_kv_disabled";
+        if (checkpoint or config.cache_compaction_ratio != null or config.kv_cache_mode != .exact_hybrid or
+            self.prompt_cache != null or config.prompt_cache_enabled or !state.isPaged() or state.kv_compacted) return "unsupported_cache";
+        if (state.kvSlidingWindowTokens()) |window| if (max_seq > window) return "sliding_window_trim";
+        return null;
+    }
+
+    const VerifiedSuffix = struct {
+        end: usize = 0,
+        matched_end: usize = 0,
+        eos: bool = false,
+        bonus: bool = false,
+    };
+
+    // CUDA can partition split attention by physical KV capacity. Rollback
+    // restores the logical length but leaves that allocation enlarged. Keep
+    // all draft rows on the page containing the first new token so a rejected
+    // suffix cannot grow the allocation ahead of the ordinary decode path.
+    fn lookupPageLimit(start: usize, page: usize, requested: usize) !usize {
+        if (page == 0) return error.InvalidPagedKvState;
+        return @min(requested, page - start % page);
+    }
+
+    test "prompt lookup CUDA decode rows cannot grow KV past the first new token's page" {
+        try std.testing.expectEqual(@as(usize, 1), try lookupPageLimit(63, 16, 8));
+        try std.testing.expectEqual(@as(usize, 8), try lookupPageLimit(64, 16, 8));
+        try std.testing.expectEqual(@as(usize, 3), try lookupPageLimit(125, 16, 4));
+        try std.testing.expectEqual(@as(usize, 2), try lookupPageLimit(125, 16, 2));
+        try std.testing.expectError(error.InvalidPagedKvState, lookupPageLimit(64, 0, 8));
+    }
+
+    fn lookupRound(self: *NativeGenerationPipeline, index: *lookup.Index, probe: *lookup.Probe, stats: *SpeculativeDecodeStats, tokens: []i64, start: usize, state: *NativeDecodeState, config: GenerationConfig, remaining: usize) !VerifiedSuffix {
+        const automatic = config.speculation_policy == .auto;
+        // tokens.len is the request's admitted context extent. The final
+        // matched input may occupy its last row, in which case there is no bonus.
+        const requested = @min(config.speculative_k, remaining, tokens.len - start, decoder_routes.promptLookupLimit(self.cb.kind()));
+        const limit = if (self.cb.kind() == .cuda and decoder_routes.promptLookupVerification(.cuda, self.gpt_config) == .decode_rows)
+            try lookupPageLimit(start, state.kvPageSizeTokens() orelse return error.InvalidPagedKvState, requested)
+        else
+            requested;
+        const before = platform.time.monotonicNs();
+        const proposal = index.propose(tokens[0..start], limit, if (automatic) 2 else 1);
+        stats.lookup_attempts += 1;
+        stats.lookup_ns +|= platform.time.monotonicNs() -| before;
+        if (proposal.len == 0) {
+            probe.misses += 1;
+            if (automatic and probe.misses >= 16) {
+                stats.fallback_reason = "no_recent_matches";
+                stats.speculation_policy_decision = .disabled_zero_match;
+                stats.adaptive_fallbacks += 1;
+            }
+            return .{};
+        }
+        probe.misses = 0;
+        stats.lookup_hits += 1;
+        stats.drafted_tokens += proposal.len;
+        const started = platform.time.monotonicNs();
+        var decoder = self.physicalDecoder();
+        if (state.total_tokens != start or state.kvView() == null) return error.InvalidSpeculativeState;
+        errdefer decoder.abortSuffix(state, start) catch platform.inference_process_supervisor.restartWorker();
+        @memcpy(tokens[start..][0..proposal.len], proposal);
+        const verification = try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
+        stats.rounds += 1;
+        var penalties = SamplingPenaltyState.init(false);
+        const bonus = shouldAcceptSpeculativeBonus(true, proposal.len, remaining);
+        const result = switch (verification) {
+            .choices => |choices| blk: {
+                defer self.allocator.free(choices);
+                stats.device_verification_passes += 1;
+                break :blk try self.acceptVerifiedDraftTokenChoicesGreedy(tokens, start, proposal, choices, &penalties, bonus, config);
+            },
+            .logits => |rows| blk: {
+                var logits = rows;
+                defer logits.deinit();
+                var grammar: ?grammar_mod.JsonGrammar = null;
+                break :blk try self.acceptVerifiedDraftTokens(tokens, start, proposal, logits.values, logits.query_rows, config, &penalties, null, &grammar, null, bonus, null);
+            },
+        };
+        if (self.execution_control) |control| try control.check();
+        try decoder.truncateTo(state, start + result.matched_drafts);
+        stats.verification_ns +|= platform.time.monotonicNs() -| started;
+        if (automatic and probe.slow(stats.rounds, stats.verification_ns +| stats.lookup_ns, stats.accepted_tokens + result.accepted)) {
+            stats.fallback_reason = "verification_cost";
+            stats.speculation_policy_decision = .disabled_slow;
+            stats.adaptive_fallbacks += 1;
+        }
+        return .{ .end = start + result.accepted, .matched_end = start + result.matched_drafts, .eos = result.hit_eos, .bonus = result.had_bonus };
+    }
+
     /// Standard autoregressive decode loop: generate one token at a time
     /// with grammar masking, sampling, and scheduler coordination.
     fn standardDecode(
@@ -5436,6 +5632,7 @@ pub const NativeGenerationPipeline = struct {
         seq_len: *usize,
         decode_state: *NativeDecodeState,
         storage_request: *const decoder_storage.SelectedRequest,
+        lookup_stats: ?*SpeculativeDecodeStats,
         config: GenerationConfig,
         prefill_last_logits: *?[]f32,
         prefill_greedy_token: *?usize,
@@ -5465,14 +5662,16 @@ pub const NativeGenerationPipeline = struct {
         // to stand in for.
         // Its views stand for the sequence's paged KV, which a compiled
         // whole-model prefill does not fill (that runtime keeps its own).
-        const plain_kv = self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
+        // Planned steps can leave a successor in flight. A lookup round
+        // must own the next write and any rollback of its pages exclusively.
+        const plain_kv = lookup_stats == null and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (plan_mod.stats_requested()) std.log.info("plain kv: decode {s} (serves={} enabled={} whole_model={} paged={} lock={} scheduler={} lease={} io={})", .{
             if (plain_kv) "planned" else "unplanned",                                                              self.plannedStepServes(),    self.plainKvEnabled(),  self.compiledWholeModel(),
             decode_state.kv_manager != null and decode_state.sequence_id != null and decode_state.pool_id != null, self.execution_lock != null, self.scheduler != null, self.scheduler_lease != null,
             self.io != null,
         });
-        if (!plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
+        if (lookup_stats == null and !plain_kv and initial_tokens_generated == 0 and self.execution_lock == null) {
             if (try self.standardDecodeCudaPendingTokenReadback(
                 token_ids,
                 seq_len,
@@ -5495,6 +5694,16 @@ pub const NativeGenerationPipeline = struct {
             }
         }
 
+        const index = if (lookup_stats != null) try allocator.create(lookup.Index) else null;
+        defer if (index) |owned| allocator.destroy(owned);
+        if (index) |owned| owned.* = .{};
+        var probe: lookup.Probe = .{};
+        var verified: VerifiedSuffix = .{};
+        // A callback or cancellation can stop publication inside a verified
+        // prefix. Keep only the rows whose tokens were actually committed.
+        defer if (lookup_stats != null and decode_state.total_tokens > seq_len.*) {
+            self.physicalDecoder().abortSuffix(decode_state, seq_len.*) catch platform.inference_process_supervisor.restartWorker();
+        };
         while (tokens_generated < max_tokens) {
             if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
             // One direct-step sample includes a declined device fast path and
@@ -5503,6 +5712,29 @@ pub const NativeGenerationPipeline = struct {
             var direct_attempted = false;
             defer if (direct_attempted) @import("antfly_readers").pipeline_metrics.observe(.decode, direct_ns);
             if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
+            if (lookup_stats) |stats| {
+                if (self.continue_fn) |check| {
+                    if (!check(self.continue_ctx orelse return error.InvalidCallbackContext)) {
+                        finish_reason = "stop";
+                        break;
+                    }
+                }
+                if (tokens_generated > 0 and seq_len.* >= verified.end and !verified.eos and stats.fallback_reason == null and
+                    (config.speculation_policy == .force or probe.ordinary_steps >= 2))
+                {
+                    verified = try self.lookupRound(index.?, &probe, stats, token_ids, seq_len.*, decode_state, config, max_tokens - tokens_generated);
+                }
+                if (verified.eos and seq_len.* == verified.end) {
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+            const publishing = seq_len.* < verified.end;
+            // The first decode can include one-time device setup. Charging
+            // it to the baseline can keep an expensive proposer active.
+            const measure_ordinary = lookup_stats != null and config.speculation_policy == .auto and
+                !publishing and tokens_generated > 1 and lookup_stats.?.fallback_reason == null;
+            const step_start = if (measure_ordinary) platform.time.monotonicNs() else 0;
             if (tokens_generated > 0 and self.executor_sequence_control != null and
                 self.gpt_config.hasQwen35VisionArchitectureContract() and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
                 self.execution_lock != null and self.io != null and self.scheduler_lease != null and
@@ -5546,6 +5778,7 @@ pub const NativeGenerationPipeline = struct {
                 }
             }
             const outcome: SampleOutcome = blk: {
+                if (publishing) break :blk .{ .token = @intCast(token_ids[seq_len.*]), .grammar_complete = false };
                 if (tokens_generated == 0) {
                     if (prefill_greedy_token.*) |token| {
                         prefill_greedy_token.* = null;
@@ -5732,6 +5965,10 @@ pub const NativeGenerationPipeline = struct {
                     gbnf_grammar,
                 );
             };
+            if (measure_ordinary) {
+                probe.ordinary_ns +|= platform.time.monotonicNs() -| step_start;
+                probe.ordinary_steps += 1;
+            }
             const next_token = outcome.token;
             debugGenerationStage(
                 "standardDecode iter={d} sampled next_token={d} grammar_complete={}",
@@ -5744,21 +5981,31 @@ pub const NativeGenerationPipeline = struct {
                 break;
             }
 
-            if (next_device_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar)) {
+            const matched = seq_len.* < verified.matched_end;
+            if ((!publishing or (!matched and decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows)) and
+                next_device_token.tensor == null and self.shouldSeedDeviceTokenHandoff(tokens_generated, decode_state, config, token_table, json_grammar, gbnf_grammar))
+            {
                 try next_device_token.seed(next_token);
                 decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
             }
             device_token.replace(next_device_token.take());
 
-            token_ids[seq_len.*] = @intCast(next_token);
-            seq_len.* += 1;
-            tokens_generated += 1;
-            _ = try storage_request.commitGeneratedToken(&decode_runtime, .{
+            // Matched KV was already written in the target pass. Corrections
+            // and bonuses are pending inputs, exactly like a normal step.
+            if (!matched) _ = try storage_request.commitGeneratedToken(&decode_runtime, .{
                 .has_prefix_cache = self.prompt_cache != null,
                 .execution = if (self.execution_lock) |mutex| self.executionAccess(mutex) else .{ .io = self.io, .control = self.execution_control },
                 .cleanup_owner = self.execution_cleanup_owner,
                 .backend = &self.cb,
             });
+            token_ids[seq_len.*] = @intCast(next_token);
+            seq_len.* += 1;
+            tokens_generated += 1;
+            if (publishing) {
+                const stats = lookup_stats.?;
+                stats.accepted_tokens += 1;
+                if (matched) stats.matched_draft_tokens += 1 else if (verified.bonus) stats.bonus_tokens += 1 else stats.correction_tokens += 1;
+            }
             try penalty_state.noteToken(allocator, @intCast(next_token));
             debugGenerationStage(
                 "standardDecode iter={d} appended token new_seq_len={d}",
@@ -6716,7 +6963,7 @@ pub const NativeGenerationPipeline = struct {
         //  and so on through seq_len+draft_count-1 which predicts the bonus token)
         const verify_seq = seq_len.* + draft_count;
 
-        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state, &draft_decoder, draft_decode_state);
+        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state);
         defer target_logits.deinit();
 
         const verify_result = try self.acceptVerifiedDraftTokens(
@@ -11379,8 +11626,8 @@ test "speculative draft A4B multi-row verification fails before target state mut
     try std.testing.expectEqual(@as(usize, 6), allowed_state.total_tokens);
 
     if (comptime !build_options.enable_native) return;
-    // A pre-forward capability refusal must retire the draft suffix without
-    // truncating target tokens which were never reserved. The kind override
+    // A pre-forward capability refusal must leave both states alone.
+    // The model proposer owns any draft rollback. The kind override
     // only exercises refusal; no Metal numerical callback is invoked.
     var model: PreparedEmbeddingsTestModel = undefined;
     model.init(std.testing.allocator);
@@ -11398,9 +11645,9 @@ test "speculative draft A4B multi-row verification fails before target state mut
     var draft_state = NativeDecodeState.initContiguous(std.testing.allocator);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state, &decoder, &draft_state));
+    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state));
     try std.testing.expectEqual(@as(usize, 2), blocked_state.total_tokens);
-    try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
+    try std.testing.expectEqual(@as(usize, 3), draft_state.total_tokens);
 }
 
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -15089,11 +15336,11 @@ test "physical materialization rolls back paged KV reservations on failed forwar
     var draft_state = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state, &decoder, &draft_state));
+    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state));
     try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
-    try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
+    try std.testing.expectEqual(@as(usize, 3), draft_state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(state.sequence_id.?).?);
-    try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(draft_state.sequence_id.?).?);
+    try std.testing.expectEqual(@as(usize, 3), manager.tokenCount(draft_state.sequence_id.?).?);
 }
 
 test "pipelined arm enters the execution lane and propagates a possible committed submission" {
@@ -15746,7 +15993,7 @@ test "speculative runtime query windows match original cached and recomputed phy
         try std.testing.expectEqual(draft_outputs.allocated_bytes, draft_outputs.freed_bytes);
         try std.testing.expectEqual(@as(usize, 2), draft.total_tokens);
         try draft.appendGeneratedTokens(2);
-        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target, &decoder, &draft);
+        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target);
         defer actual_verify.deinit();
         const verify_rows: usize = if (paged) 3 else 4;
         var target_physical = BorrowedDecodeStateRuntime.init(&target);
@@ -16163,7 +16410,7 @@ test "execution batch phase metrics include coordinator backed direct prefill an
     defer penalties.deinit(a);
     var storage_request = try decoder_storage.SelectedRequest.begin(false, &pipeline.cb, pipeline.scheduler != null, &state, &pipeline.gpt_config, pipeline.kv_dtype, 0, false, &.{});
     defer storage_request.deinit();
-    const result = try pipeline.standardDecode(&tokens, &len, &state, &storage_request, .{ .max_tokens = 1, .ignore_eos = true }, &no_logits, &no_greedy, &penalties, null, &grammar, null, 0, 1, 2, null, null, null, false);
+    const result = try pipeline.standardDecode(&tokens, &len, &state, &storage_request, null, .{ .max_tokens = 1, .ignore_eos = true }, &no_logits, &no_greedy, &penalties, null, &grammar, null, 0, 1, 2, null, null, null, false);
     try std.testing.expectEqual(@as(usize, 1), result.tokens_generated);
     const after = metrics.snapshot();
     try std.testing.expectEqual(after_prefill.counts[@backingInt(metrics.Phase.decode)] + 1, after.counts[@backingInt(metrics.Phase.decode)]);
@@ -16235,4 +16482,274 @@ test "native generation dynamic media admission preserves the full context bound
     // token waiver accompanies the conservative pre-execution estimate.
     try validateNativeGenerationPromptTokenCount(131040, config, null, 32, 0);
     try std.testing.expectError(error.PromptTooLong, validateNativeGenerationPromptTokenCount(131041, config, null, 32, 0));
+}
+
+test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
+    if (comptime !build_options.enable_native) return;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    // "zero" and "one" both predict "one". The separate sequence
+    // two -> three -> four -> zero tests EOS inside a verified suffix.
+    try model.putWeight(a, "model.norm.weight", &.{4}, &.{ 1, 1, 1, 1 });
+    try model.putWeight(a, "model.embed_tokens.weight", &.{ 5, 4 }, &.{
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    });
+    try model.putWeight(a, "lm_head.weight", &.{ 5, 4 }, &.{
+        0, 0, 0, 1,
+        1, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+    });
+    const tokenizer_json =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"zero":0,"one":1,"two":2,"three":3,"four":4,"[UNK]":5,"[PAD]":6}},"pre_tokenizer":{"type":"Whitespace"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false},"added_tokens":[{"id":5,"content":"[UNK]","special":true},{"id":6,"content":"[PAD]","special":true}]}
+    ;
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(a, tokenizer_json);
+    defer tokenizer.deinitSelf();
+    const Stream = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        stop: bool,
+        fn cancelAfterTwo(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.endsWith(u8, self.bytes.items, "one one")) return error.Cancelled;
+        }
+        fn emit(raw: *anyopaque, delta: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.bytes.appendSlice(std.testing.allocator, delta) catch return false;
+            return !self.stop or !std.mem.endsWith(u8, self.bytes.items, "one one one");
+        }
+    };
+    const Case = enum { miss, reject, partial, full, automatic, eos, stop, cancel, disabled, sampled, unsupported };
+    for ([_]Case{ .miss, .reject, .partial, .full, .automatic, .eos, .stop, .cancel, .disabled, .sampled, .unsupported }) |case| {
+        var reference: ?GenerationResult = null;
+        defer if (reference) |*value| value.deinit();
+        var baseline: Stream = .{ .stop = case == .stop };
+        defer baseline.bytes.deinit(a);
+        var actual: Stream = .{ .stop = case == .stop };
+        defer actual.bytes.deinit(a);
+        for ([_]bool{ false, true }) |enabled| {
+            var manager = runtime.kv.manager.KvManager.init(a);
+            defer manager.deinit();
+            const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 4 });
+            var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+            defer state.deinit();
+            var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 5, .weight_tying = false, .norm_type = .rms_norm, .position_encoding = .rope, .eos_token_id = if (case == .eos) 0 else -1 });
+            defer pipeline.deinit();
+            pipeline.decode_state = &state;
+            if (case == .unsupported) pipeline.decode_state = null;
+            pipeline.tokenizer = tokenizer.tokenizer();
+            pipeline.return_raw_token_ids = true;
+            pipeline.prompt_override = switch (case) {
+                .miss => "zero zero",
+                .eos => "three four zero two",
+                .automatic => "zero one one one one one one one one zero",
+                .reject => "zero one zero",
+                .partial => "zero one one zero zero",
+                else => "zero one one one one one zero",
+            };
+            const config: GenerationConfig = .{
+                .temperature = if (case == .sampled) 0.1 else 0,
+                .top_k = 1,
+                .max_tokens = if (case == .miss) 2 else 7,
+                .prompt_lookup = enabled,
+                .speculative_k = 4,
+                .speculation_policy = if (case == .disabled) .off else if (case == .automatic) .auto else .force,
+            };
+            const stream = if (enabled) &actual else &baseline;
+            const messages = [_]Message{.{ .role = "user", .content = "test" }};
+            if (case == .cancel) {
+                pipeline.execution_control = .{ .ptr = stream, .check_fn = Stream.cancelAfterTwo, .native_call_policy = .in_process };
+                try std.testing.expectError(error.Cancelled, pipeline.generateStreaming(&messages, config, stream, Stream.emit));
+                try std.testing.expectEqualStrings("one one", stream.bytes.items);
+                try std.testing.expectEqual(@as(usize, 9), state.total_tokens);
+                try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
+                continue;
+            }
+            var result = try pipeline.generateStreaming(&messages, config, stream, Stream.emit);
+            if (!enabled) {
+                reference = result;
+                try std.testing.expect(result.speculative == null);
+                continue;
+            }
+            defer result.deinit();
+            try std.testing.expectEqualSlices(i32, reference.?.token_ids.?, result.token_ids.?);
+            try std.testing.expectEqualStrings(reference.?.text, result.text);
+            try std.testing.expectEqualStrings(reference.?.finish_reason, result.finish_reason);
+            try std.testing.expectEqualStrings(baseline.bytes.items, actual.bytes.items);
+            if (case != .unsupported) {
+                try std.testing.expectEqual(result.prompt_tokens + result.token_ids.?.len, state.total_tokens);
+                try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
+            }
+            const stats = result.speculative.?;
+            try std.testing.expectEqualStrings("prompt_lookup", stats.draft_source);
+            switch (case) {
+                .miss => try std.testing.expect(stats.lookup_attempts == 1 and stats.rounds == 0),
+                .reject => try std.testing.expect(stats.correction_tokens > 0 and stats.rounds > 1),
+                .partial => try std.testing.expect(stats.correction_tokens > 0 and stats.matched_draft_tokens > 0),
+                .full => try std.testing.expect(stats.bonus_tokens > 0 and stats.matched_draft_tokens >= 4),
+                .automatic => try std.testing.expect(stats.rounds == 1 and stats.matched_draft_tokens == 3),
+                .eos => {
+                    try std.testing.expectEqualStrings("stop", result.finish_reason);
+                    try std.testing.expectEqualSlices(i32, &.{ 3, 4 }, result.token_ids.?);
+                    try std.testing.expect(stats.rounds == 1 and stats.matched_draft_tokens == 1);
+                },
+                .stop => {
+                    try std.testing.expectEqualStrings("stop", result.finish_reason);
+                    try std.testing.expectEqual(@as(usize, 2), stats.matched_draft_tokens);
+                    try std.testing.expectEqual(@as(usize, 3), result.token_ids.?.len);
+                },
+                .cancel => unreachable,
+                .unsupported => try std.testing.expectEqualStrings("unsupported_cache", stats.fallback_reason.?),
+                .disabled => try std.testing.expectEqualStrings("speculation_policy_off", stats.fallback_reason.?),
+                .sampled => try std.testing.expectEqualStrings("non_greedy", stats.fallback_reason.?),
+            }
+        }
+    }
+}
+
+test "prompt lookup preserves causal attention across rejected drafts and page reuse" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Fixture = @import("../execution/native_decoder_program.zig").Testing;
+    var model = try Fixture.init(a);
+    defer model.data.deinitOwned();
+    var compute = PreparedEmbeddingsTestModel.native_compute.NativeCompute.init(a, &model.data, null);
+    defer compute.deinit();
+    const tokenizer_json =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":12,"n":13,"o":14,"p":15,"[UNK]":16,"[PAD]":17}},"pre_tokenizer":{"type":"Whitespace"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false},"added_tokens":[{"id":16,"content":"[UNK]","special":true},{"id":17,"content":"[PAD]","special":true}]}
+    ;
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(a, tokenizer_json);
+    defer tokenizer.deinitSelf();
+    var reference: ?GenerationResult = null;
+    defer if (reference) |*value| value.deinit();
+    for ([_]u32{ 0, 1, 4, 16 }) |width| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4 });
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        var pipeline: NativeGenerationPipeline = .{
+            .allocator = a,
+            .cb = compute.computeBackend(),
+            .gpt_config = Fixture.config(),
+            .kv_dtype = .f32,
+            .decode_state = &state,
+            .tokenizer = tokenizer.tokenizer(),
+            .prompt_override = "a b c d e f g h i j k l m n o p a b",
+            .return_raw_token_ids = true,
+        };
+        defer pipeline.deinit();
+        var result = try pipeline.generate(&.{.{ .role = "user", .content = "test" }}, .{
+            .temperature = 0,
+            .ignore_eos = true,
+            .max_tokens = 48,
+            .prompt_lookup = width != 0,
+            .speculation_policy = .force,
+            .speculative_k = width,
+        });
+        if (width == 0) {
+            reference = result;
+            continue;
+        }
+        defer result.deinit();
+        try std.testing.expectEqualSlices(i32, reference.?.token_ids.?, result.token_ids.?);
+        try std.testing.expectEqual(result.prompt_tokens + 48, manager.tokenCount(state.sequence_id.?).?);
+        const stats = result.speculative.?;
+        try std.testing.expect(stats.correction_tokens > 0 and stats.rounds > 1);
+    }
+}
+
+test "prompt lookup force requires F16 paged KV for Gemma 4 decode rows" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{
+        .family = .gemma,
+        .vocab_size = 262144,
+        .hidden_size = 2560,
+        .num_hidden_layers = 42,
+        .num_kv_shared_layers = 18,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+    });
+    defer pipeline.deinit();
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const config: GenerationConfig = .{ .prompt_lookup = true, .temperature = 0, .speculation_policy = .force };
+    for ([_]runtime.kv.pool.KvDType{ .fp8, .f16 }) |dtype| {
+        pipeline.kv_dtype = dtype;
+        const pool = try manager.addPool(.{ .backend = .native, .dtype = dtype, .page_size_tokens = 2, .num_kv_heads = 2, .head_dim = 256 });
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        const reason = pipeline.promptLookupFallback(config, &state, 8, false, false);
+        if (dtype == .f16) try std.testing.expect(reason == null) else try std.testing.expectEqualStrings("unsupported_cache", reason.?);
+    }
+}
+
+test "prompt lookup rejects a model draft request even when no assistant was loaded" {
+    if (comptime !build_options.enable_native) return;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{});
+    defer pipeline.deinit();
+    try std.testing.expectError(error.ConflictingDraftSources, pipeline.generate(&.{}, .{ .prompt_lookup = true, .speculation_requested = true }));
+}
+
+test "prompt lookup and model verification errors restore the exact entry pages" {
+    if (comptime !build_options.enable_native) return;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .vocab_size = 2, .num_hidden_layers = 0, .position_encoding = .rope });
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 4 });
+    var target = NativeDecodeState.initPaged(a, &manager, pool, null);
+    defer target.deinit();
+    target.cuda_request_replay_capacity = 8;
+    try std.testing.expectEqualStrings("cuda_graph_replay", pipeline.promptLookupFallback(.{ .temperature = 0 }, &target, 8, false, false).?);
+    target.cuda_request_replay_capacity = null;
+    try target.notePrefill(4);
+    var ids = [_]i64{ 1, 0, 0, 1, -1, -1, -1, -1 };
+    var index: lookup.Index = .{};
+    var probe: lookup.Probe = .{};
+    var stats: SpeculativeDecodeStats = .{};
+    try std.testing.expectError(error.MissingWeight, pipeline.lookupRound(&index, &probe, &stats, &ids, 4, &target, .{ .speculation_policy = .force }, 4));
+    try std.testing.expectEqual(@as(usize, 4), target.total_tokens);
+    try std.testing.expectEqual(@as(usize, 2), target.kvView().?.logical_block_count);
+    try std.testing.expectEqual(@as(usize, 4), manager.tokenCount(target.sequence_id.?).?);
+
+    // The model proposer must unwind its own state when only the target fails.
+    var assistant: PreparedEmbeddingsTestModel = undefined;
+    assistant.init(a);
+    defer assistant.deinit(a);
+    try assistant.putWeight(a, "model.norm.weight", &.{4}, &.{ 1, 1, 1, 1 });
+    try assistant.putWeight(a, "model.embed_tokens.weight", &.{ 2, 4 }, &.{ 1, 0, 0, 0, 0, 1, 0, 0 });
+    var draft = assistant.pipeline(a, .{ .family = .llama, .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .intermediate_size = 8, .vocab_size = 2, .weight_tying = true, .norm_type = .rms_norm, .position_encoding = .rope });
+    var draft_state = NativeDecodeState.initPaged(a, &manager, pool, null);
+    defer draft_state.deinit();
+    try draft_state.notePrefill(4);
+    var penalties = SamplingPenaltyState.init(false);
+    var grammar: ?grammar_mod.JsonGrammar = null;
+    var length: usize = 4;
+    try std.testing.expectError(error.MissingWeight, pipeline.speculativeDecode(&draft, &ids, &length, &target, &draft_state, .{}, 2, 4, &penalties, null, &grammar, null));
+    try std.testing.expectEqual(@as(usize, 4), length);
+    for ([_]*NativeDecodeState{ &target, &draft_state }) |state| {
+        try std.testing.expectEqual(@as(usize, 4), state.total_tokens);
+        try std.testing.expectEqual(@as(usize, 2), state.kvView().?.logical_block_count);
+        try std.testing.expectEqual(@as(usize, 4), manager.tokenCount(state.sequence_id.?).?);
+    }
 }
