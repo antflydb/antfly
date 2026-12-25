@@ -12956,6 +12956,18 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
 @pytest.mark.parametrize(
     "fault",
     [
+        "batch",
+        "batch_pending",
+        "batch_duplicate_ref",
+        "batch_duplicate_backup",
+        "batch_duplicate_manifest",
+        "batch_mixed_inventory",
+        "batch_mixed_repository",
+        "batch_changed_signer",
+        "batch_unknown_sibling",
+        "batch_bad_count",
+        "batch_bad_wrapper_count",
+        "batch_mixed_header",
         None,
         "backup",
         "role",
@@ -13118,8 +13130,73 @@ def test_complete_signed_native_generation_on_gcs(
     obj, download = audit["copies"]
     prefix = obj["name"].removesuffix("manifest.json")
     audit["copies"] = [dict(obj, name=prefix + name) for name in members] + [download]
+    report = staged
+    if fault and fault.startswith("batch"):
+        # Both manifests use the exact same two blobs. Only the second
+        # publication is included in the provider comparison.
+        sibling = deepcopy(staged)
+        sibling.update(
+            ref="weekly",
+            backup_id="earlier",
+            manifest_sha256="bf" * 32,
+            generation_sha256="dc" * 32,
+        )
+        sibling["manifest_trust"]["signature_set_sha256"] = "ac" * 32
+        document["copies"].append(
+            dict(
+                document["copies"][-1],
+                ref="weekly",
+                sha256=sibling["manifest_sha256"],
+                signature_set="previous",
+                manifest_trust=deepcopy(sibling["manifest_trust"]),
+            )
+        )
+        path.write_text(json.dumps(document))
+        inventory_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        owner["inventory_sha256"] = local["inventory_sha256"] = inventory_digest
+        staged["inventory_sha256"] = sibling["inventory_sha256"] = inventory_digest
+        local["repository_coverage"][0]["manifest_count"] = 2
+        local["copies"].append(
+            dict(
+                local["copies"][-1],
+                ref="weekly",
+                backup_id="earlier",
+                expected_sha256=sibling["manifest_sha256"],
+                manifest_sha256=sibling["manifest_sha256"],
+                manifest_trust=deepcopy(sibling["manifest_trust"]),
+            )
+        )
+        report = dict(
+            version=1,
+            status="staged",
+            inventory_sha256=inventory_digest,
+            blob_count=2,
+            generations=[sibling, staged],
+        )
+        if fault == "batch_pending":
+            report["status"] = "pending"
+        elif fault == "batch_duplicate_ref":
+            sibling["ref"] = staged["ref"]
+        elif fault == "batch_duplicate_backup":
+            sibling["backup_id"] = staged["backup_id"]
+        elif fault == "batch_duplicate_manifest":
+            sibling["manifest_sha256"] = manifest
+        elif fault == "batch_mixed_inventory":
+            sibling["inventory_sha256"] = "fe" * 32
+        elif fault == "batch_mixed_repository":
+            sibling["manifest_trust"]["repository_id"] = "fe" * 32
+        elif fault == "batch_changed_signer":
+            sibling["manifest_trust"]["mldsa_key_sha256"] = "fe" * 32
+        elif fault == "batch_unknown_sibling":
+            sibling["ref"] = "other"
+        elif fault == "batch_bad_count":
+            report["blob_count"] = 3
+        elif fault == "batch_bad_wrapper_count":
+            sibling["verified_object_count"] = 1
+        elif fault == "batch_mixed_header":
+            report.update(staged)
     stage = tmp_path / "stage.json"
-    stage.write_text(json.dumps(staged))
+    stage.write_text(json.dumps(report))
     pin = entry["native_copy_checks"][0]["signed_repository"] = dict(
         scope_id="local" if fault != "scope" else "gcs",
         ref="daily",
@@ -13130,7 +13207,7 @@ def test_complete_signed_native_generation_on_gcs(
     if fault in ("stage_digest", "audit_digest"):
         pin[fault.replace("_digest", "_sha256")] = "ff" * 32
     result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
-    if fault:
+    if fault not in (None, "batch"):
         assert result["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result
         assert "gcs" in result["fleet"]["unverified_scopes"]
@@ -13140,6 +13217,7 @@ def test_complete_signed_native_generation_on_gcs(
     (link,) = scope["signed_repositories"]
     assert link["generation_sha256"] == staged["generation_sha256"]
     assert link["verified_object_count"] == 2
+    assert link["stage_sha256"] == pin["stage_sha256"]
     resources = next(
         s for s in result["dependency_manifest"]["scopes"] if s["id"] == "gcs"
     )["resources"]

@@ -872,8 +872,11 @@ signatures and every encrypted object there. Use `--max-input-bytes` and
 the entire refs directory in one rename after checking every generation.
 Only exit 0 and a JSON status of `staged` qualify the copy for a restore
 attempt. A multi-generation response includes a distinct `blob_count`
-and a `generations` array in request order. Pass each array element to
-its own recovery drill and keep one observation per inventory reference.
+and a `generations` array in request order. Preserve the original JSON
+output. Pass it as `staged` to each call to `recovery.native.drill`.
+The controller selects the row using the approved inventory entry's
+`ref` and records that row with its cold observations. Run one drill
+per inventory reference and keep each set of observations separately.
 Before opening the repository, independently verify the selected publication
 and record its `generation_sha256`. Use
 [`generation_digest`](../../scripts/recovery/native.py) on the exact map
@@ -2120,12 +2123,19 @@ entry. For example, the following pin uses the plan's local audit scope
 }
 ```
 
-Pin the exact local audit report and a trusted single-generation staging
-report. For a multi-ref staging run, save the selected row from
-`generations` as a separate file and pin that file. Resolve `stage`
-relative to the plan. The verifier checks the inventory, signing policy,
-manifest, blob descriptors and complete set of paths and bytes against
-the compared GCS and ZIP contents. A mismatch blocks clearance.
+Pin the exact local audit report and the original staging output.
+Resolve `stage` relative to the plan. A single-generation receipt and a
+complete multi-generation receipt are both accepted. Multiple checks can
+share the same `stage` and `stage_sha256`. Select each generation by
+`ref`. For a batch, the verifier checks every row against the local
+audit, including manifest identities, signing policies, key descriptors
+and the count of distinct blobs across the selection. A pending receipt
+or an ambiguous selection blocks clearance.
+
+The verifier compares the selected generation's published paths and
+bytes against the GCS objects and ZIP. Each additional generation needs
+its own provider comparison for that coverage. A mismatch blocks
+clearance.
 Successful matches appear in `signed_repositories` on the scope and
 under `native_copy.signed_repository` on matching resources.
 Each attributed member row records the comparison receipt in

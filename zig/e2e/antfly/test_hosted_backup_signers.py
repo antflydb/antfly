@@ -1096,7 +1096,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     publication, selected, _ = generations[row["ref"]]
                     assert row["manifest_sha256"] == publication["manifest_sha256"]
                     assert row["verified_object_count"] == len(selected["objects"])
-                return rows
+                return staged.stdout
 
             recovery_options = [
                 "--antfly",
@@ -1158,9 +1158,30 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             ]
             staged_copies = {}
             generation_pins = {}
-            for name in generations:
+            # Pin the exact same atomic publication for every cold restore
+            # and provider comparison, including after key rotation.
+            publication_root = tmp_path / "published"
+            stage_bytes = stage_generations(publication_root, generations)
+            stage_batch = json.loads(stage_bytes)
+            for staged_report in stage_batch.get("generations", [stage_batch]):
+                name = staged_report["ref"]
                 scratch = tmp_path / f"restore-{name}"
-                (staged_report,) = stage_generations(scratch, [name])
+                scratch.mkdir(mode=0o700)
+                digest = staged_report["manifest_sha256"]
+                members = [
+                    "refs/" + name,
+                    "seals/" + digest,
+                    "manifests/" + digest,
+                    f"attestations/v1/{generation_path}/{digest}",
+                    *(
+                        "blobs/sha256/" + w["content_sha256"]
+                        for w in audited_copies[name]["wrappers"]
+                    ),
+                ]
+                for member in members:
+                    target = scratch / member
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(publication_root / member, target)
                 # Recompute the commitment from the physical staged files,
                 # independently of signature verification and staging code.
                 commitment = hashlib.sha256(
@@ -1302,7 +1323,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 evidence = drill(
                     identity="disposable",
                     scope_id="local",
-                    staged=staged_report,
+                    staged=stage_batch,
                     restore=lambda: recover(
                         backup_id, destination_name, new_key, expected=None
                     ),
@@ -1439,5 +1460,5 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
         for name, (_, staged, _) in staged_copies.items():
             verify_signed_publication(
-                fleet_plan, tmp_path / f"published-{name}", staged
+                fleet_plan, tmp_path / f"published-{name}", staged, stage_bytes
             )

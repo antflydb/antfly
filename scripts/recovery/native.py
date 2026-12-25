@@ -26,8 +26,8 @@ from pathlib import Path
 from .evidence import canonical_json_sha256 as document_digest
 from .evidence import string_set, timestamp, unique_fields
 from .generations import recovery_generation, scratch_environment
-from .key_dependency import valid_source_pin
-from .manifest_trust import match_trust, trust_pin
+from .key_dependency import require_descriptors, valid_source_pin
+from .manifest_trust import match_trust, policy_binding, trust_pin
 
 
 def native_report(command, timeout, *, request=None, scratch=None):
@@ -138,6 +138,74 @@ def check_stage(staged):
     ):
         raise ValueError("invalid native staging receipt")
     return pin
+
+
+def stage_rows(report):
+    """Index one atomic publication without trusting a caller-supplied row position."""
+    if not isinstance(report, dict):
+        raise ValueError("invalid native staging report")
+    if "generations" not in report:
+        check_stage(report)
+        string_set([report.get("ref")])
+        if "blob_count" in report:
+            raise ValueError("missing native staging generations")
+        return {report["ref"]: report}
+    rows = report["generations"]
+    if (
+        report.keys()
+        != {"version", "status", "inventory_sha256", "blob_count", "generations"}
+        or type(report["version"]) is not int
+        or report["version"] != 1
+        or report["status"] != "staged"
+        or not valid_source_pin(report["inventory_sha256"])
+        or not isinstance(rows, list)
+        or len(rows) < 2
+        or type(report["blob_count"]) is not int
+    ):
+        raise ValueError("invalid native staging batch")
+    repositories, policies = set(), {}
+    for row in rows:
+        pin = check_stage(row)
+        repositories.add(pin["repository_id"])
+        identity, pair = policy_binding(pin)
+        if (
+            "generations" in row
+            or "blob_count" in row
+            or row.get("inventory_sha256") != report["inventory_sha256"]
+            or not valid_source_pin(row.get("generation_sha256"))
+            or policies.setdefault(identity, pair) != pair
+        ):
+            raise ValueError("inconsistent native staging batch")
+    for field in ("ref", "backup_id", "manifest_sha256", "generation_sha256"):
+        string_set([row.get(field) for row in rows])
+    counts = [row["verified_object_count"] for row in rows]
+    if len(repositories) != 1 or not max(counts) <= report["blob_count"] <= sum(counts):
+        raise ValueError("inconsistent staged repository or object count")
+    return {row["ref"]: row for row in rows}
+
+
+def audited_stages(report, copies, inventory_digest):
+    """Reconcile the full selection once, including blobs shared across refs."""
+    rows = stage_rows(report)
+    blobs = set()
+    for ref, row in rows.items():
+        copy = copies.get(ref)
+        if (
+            copy is None
+            or copy.get("scope") != "archive_wrapping_keys"
+            or row.get("inventory_sha256") != inventory_digest
+            or row["backup_id"] != copy["backup_id"]
+            or row["manifest_sha256"] != copy["manifest_sha256"]
+            or row["verified_object_count"] != len(copy["wrappers"])
+            or not valid_source_pin(row.get("generation_sha256"))
+        ):
+            raise ValueError("staged generation differs from signed repository audit")
+        require_descriptors(copy)
+        match_trust(copy, row)
+        blobs.update(wrapper["content_sha256"] for wrapper in copy["wrappers"])
+    if "generations" in report and report["blob_count"] != len(blobs):
+        raise ValueError("staged blob count differs from signed repository audit")
+    return rows
 
 
 def check_admission(staged, job, probe):
@@ -253,7 +321,10 @@ def drill(
     detach_and_restart,
 ):
     """Run inside the trusted recovery controller. Never load callbacks from a plan."""
-    staged = deepcopy(staged)
+    selected = stage_rows(staged).get(copy["ref"])
+    if selected is None:
+        raise ValueError("missing staged native generation")
+    staged = deepcopy(selected)
     expected = deepcopy(expected)
     roster = check_plan(staged, expected, inventory_sha256, copy)
     job = deepcopy(restore())

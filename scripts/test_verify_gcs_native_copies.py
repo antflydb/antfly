@@ -547,14 +547,15 @@ def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta, 
         scopes=[entry],
     )
     if signed:
-        staged, local_plan = signed
+        staged, local_plan, stage_bytes = signed
+        (tmp_path / "stage.json").write_bytes(stage_bytes)
         (local,) = local_plan["scopes"]
         pin["signed_repository"] = dict(
             scope_id=local["id"],
             ref=staged["ref"],
             audit_sha256=local.pop("report_sha256"),
             stage="stage.json",
-            stage_sha256=save("stage.json", staged),
+            stage_sha256=digest(stage_bytes),
         )
         fleet["scopes"].append(local)
         fleet["not_before"] = local_plan["not_before"]
@@ -624,7 +625,7 @@ def verify_fleet_receipt(tmp_path, inventory, plan, out, root, pins, get, meta, 
     assert len(incomplete["fleet"]["archive_ciphers"][0]["unresolved"]) == len(pins)
 
 
-def verify_signed_publication(fleet_path, repository, staged):
+def verify_signed_publication(fleet_path, repository, staged, stage_bytes):
     """Exercise the provider path using the exact files from a cold restore."""
     parent = fleet_path.parent
     local_plan = json.loads(fleet_path.read_bytes())
@@ -644,7 +645,7 @@ def verify_signed_publication(fleet_path, repository, staged):
             patch,
             None,
             fixture(None, rows, staged["backup_id"]),
-            signed=(staged, local_plan),
+            signed=(staged, local_plan, stage_bytes),
         )
 
 

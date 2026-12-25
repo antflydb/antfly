@@ -25,8 +25,8 @@ from .retirement_targets import KMS_KEY, NUMBER
 
 from .authority import pin_file, read_bytes
 from .evidence import timestamp, unique_fields
-from .key_dependency import BACKUP_FORMATS, require_descriptors
-from .native import generation_digest
+from .key_dependency import BACKUP_FORMATS
+from .native import audited_stages, generation_digest
 from .manifest_trust import attestation_path, match_trust
 
 
@@ -270,9 +270,13 @@ def match_copies(pins, audit, scan, sources, now):
                     "sha256": item["sha256"],
                     "size_bytes": item["size_bytes"],
                 }
+    stages = {}
     for pin, inventory in signed:
         repository = pin["signed_repository"]
-        stage = _load(repository, "stage", sources)
+        key = repository["stage"], repository["stage_sha256"]
+        if key not in stages:
+            stages[key] = _load(repository, "stage", sources)
+        stage = stages[key]
         scan.native_stages.append((repository, inventory, stage, pin["report_sha256"]))
     return {
         "backups": len(bundles),
@@ -328,7 +332,8 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
     links = {}
     signed_members = {}
     by_scope = {}
-    for pin, inventory, staged, receipt in scan.native_stages:
+    batches = {}
+    for pin, inventory, report, receipt in scan.native_stages:
         scope = pin["scope_id"]
         if scope not in reports or results[scope]["status"] == unverified:
             raise ValueError("signed repository audit unavailable")
@@ -345,10 +350,15 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
                 if copy["format"] == "native_repository"
                 and copy["status"] != "destruction_confirmed"
             }
-        copy = by_scope[scope].get(pin["ref"])
-        if copy is None or copy.get("scope") != "archive_wrapping_keys":
+        batch = scope, pin["stage_sha256"]
+        if batch not in batches:
+            batches[batch] = audited_stages(
+                report, by_scope[scope], entry["inventory_sha256"]
+            )
+        staged = batches[batch].get(pin["ref"])
+        if staged is None:
             raise ValueError("missing signed native generation")
-        require_descriptors(copy)
+        copy = by_scope[scope][pin["ref"]]
         digest = copy["manifest_sha256"]
         policy = copy["manifest_policy_generation"]
         if (
@@ -383,21 +393,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             or objects["manifests/" + digest]["sha256"] != digest
         ):
             raise ValueError("incomplete signed native generation")
-        fields = dict(
-            version=1,
-            status="staged",
-            ref=pin["ref"],
-            inventory_sha256=entry["inventory_sha256"],
-            manifest_sha256=digest,
-            backup_id=copy["backup_id"],
-            manifest_policy_generation=policy,
-            verified_object_count=len(copy["wrappers"]),
-            generation_sha256=generation_digest(objects),
-        )
-        if not isinstance(staged, dict) or any(
-            type(staged.get(key)) is not type(value) or staged[key] != value
-            for key, value in fields.items()
-        ):
+        if staged["generation_sha256"] != generation_digest(objects):
             raise ValueError(
                 "staged native generation differs from GCS bytes or local audit"
             )
@@ -405,7 +401,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             "scope_id": scope,
             "ref": pin["ref"],
             "manifest_sha256": digest,
-            "generation_sha256": fields["generation_sha256"],
+            "generation_sha256": staged["generation_sha256"],
             "manifest_policy_generation": policy,
             "manifest_trust": trust,
             "verified_object_count": len(copy["wrappers"]),
@@ -421,7 +417,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
                     "scope_id": scope,
                     "ref": pin["ref"],
                     "manifest_sha256": digest,
-                    "generation_sha256": fields["generation_sha256"],
+                    "generation_sha256": staged["generation_sha256"],
                     "path": wrapper["path"],
                     "role": wrapper["role"],
                     "stream_id": wrapper["stream_id"],

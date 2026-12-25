@@ -324,6 +324,86 @@ def test_native_recovery_requires_pinned_cold_observations(
 
 
 @pytest.mark.parametrize(
+    "fault", ["pending", "ambiguous", "absent", "wrong_target", "inconsistent_policy"]
+)
+def test_batch_receipt_rejected_before_native_restore(fault):
+    from recovery.native import drill
+
+    trust = dict(
+        repository_id="ab" * 32,
+        generation=1,
+        mldsa_key_sha256="dc" * 32,
+        slhdsa_key_sha256="ea" * 32,
+        signature_set_sha256="14" * 32,
+    )
+    inventory = "1a" * 32
+    first = dict(
+        version=1,
+        status="staged",
+        inventory_sha256=inventory,
+        ref="one",
+        backup_id="daily",
+        manifest_sha256="ab" * 32,
+        generation_sha256="ed" * 32,
+        manifest_policy_generation=1,
+        manifest_trust=trust,
+        verified_object_count=2,
+    )
+    second = dict(
+        first,
+        ref="two",
+        backup_id="weekly",
+        manifest_sha256="bc" * 32,
+        generation_sha256="ef" * 32,
+    )
+    batch = dict(
+        version=1,
+        status="staged",
+        inventory_sha256=inventory,
+        blob_count=3,
+        generations=[first, second],
+    )
+    copy = dict(ref="two", sha256=second["manifest_sha256"], manifest_trust=trust)
+    expected = dict(
+        table_name="restored",
+        idempotency_key="job",
+        destination_primary_key_policy_id="ac" * 16,
+        manifest_policy_generation=1,
+        document_key="doc",
+        document_sha256="dc" * 32,
+        voters=["a"],
+        generation_sha256=second["generation_sha256"],
+    )
+    if fault == "pending":
+        batch["status"] = "pending"
+    elif fault == "ambiguous":
+        first["ref"] = "two"
+    elif fault == "absent":
+        copy["ref"] = "unknown"
+    elif fault == "wrong_target":
+        expected["generation_sha256"] = first["generation_sha256"]
+    else:
+        first["manifest_trust"] = dict(trust, slhdsa_key_sha256="ff" * 32)
+
+    def unexpected(*args):
+        pytest.fail("invalid staging selection reached the recovery controller")
+
+    with pytest.raises(ValueError):
+        drill(
+            identity="disposable",
+            scope_id="local",
+            staged=batch,
+            restore=unexpected,
+            voters=unexpected,
+            read=unexpected,
+            expected=expected,
+            inventory_sha256=inventory,
+            copy=copy,
+            detach_and_restart=unexpected,
+        )
+
+
+@pytest.mark.parametrize(
     "code,stdout,diagnostic",
     [
         (0, b"", b""),
