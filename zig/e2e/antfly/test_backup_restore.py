@@ -11193,6 +11193,202 @@ def _rotate_raft_snapshots(
     return reference, None
 
 
+def _advance_frozen_checkpoint(db, amount):
+    """Retry one refused compaction setup write, only outside a transaction."""
+    psycopg = pytest.importorskip("psycopg")
+    idle = psycopg.pq.TransactionStatus.IDLE
+    assert db.autocommit and db.info.transaction_status == idle
+    statement = f"UPDATE frozen_transfer SET amount = {amount} WHERE id = 1"
+    try:
+        result = db.execute(statement)
+    except psycopg.errors.SystemError as exc:
+        if (
+            db.info.transaction_status != idle
+            or exc.sqlstate != "58000"
+            or exc.diag.message_primary
+            != "The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator."
+            or not isinstance(
+                detail := json.loads(exc.diag.message_detail or "{}"), dict
+            )
+            or detail.keys() != {"retryable"}
+            or detail["retryable"] is not True
+        ):
+            raise
+        time.sleep(0.25)
+        result = db.execute(statement)
+    assert result.rowcount == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["refused", "repeated", "uncertain", "active", "receipt", "other", "not_retryable"],
+)
+def test_frozen_checkpoint_setup_requires_explicit_nonapplication(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    info = SimpleNamespace(transaction_status=state.IDLE)
+    message = "The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator."
+    detail = dict(retryable=case != "not_retryable")
+    if case == "receipt":
+        detail["transaction_id"] = "a" * 32
+
+    class Refused(psycopg.errors.SystemError):
+        diag = SimpleNamespace(
+            message_primary=message if case != "other" else "other failure",
+            message_detail=json.dumps(detail),
+        )
+
+    def update(statement):
+        if case == "active":
+            info.transaction_status = state.INTRANS
+        if case == "uncertain":
+            raise psycopg.errors.StatementCompletionUnknown()
+        if db.execute.call_count == 1 or case == "repeated":
+            raise Refused()
+        return SimpleNamespace(rowcount=1)
+
+    db = SimpleNamespace(autocommit=True, info=info, execute=Mock(side_effect=update))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if case == "refused":
+        _advance_frozen_checkpoint(db, 54)
+    else:
+        with pytest.raises(
+            psycopg.errors.StatementCompletionUnknown
+            if case == "uncertain"
+            else Refused
+        ):
+            _advance_frozen_checkpoint(db, 54)
+    assert db.execute.call_count == (2 if case in ("refused", "repeated") else 1)
+    assert all(call == db.execute.call_args for call in db.execute.call_args_list)
+
+
+def _commit_frozen_once(cluster, db):
+    """Observe a durable decision by transaction ID without resubmitting COMMIT."""
+    psycopg = pytest.importorskip("psycopg")
+    try:
+        db.execute("COMMIT")
+        return
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        detail = json.loads(exc.diag.message_detail or "{}")
+        tx = detail.get("transaction_id")
+        if (
+            not isinstance(tx, str)
+            or not re.fullmatch("[0-9a-f]{32}", tx)
+            or detail.get("retryable") is not False
+        ):
+            raise
+
+    original = cluster.pgwire_ports.index(db.info.port)
+    observations = {}
+
+    def committed():
+        if cluster.backend == "quepaxa":
+            current = cluster.quepaxa_metadata_work_owner_once()
+        else:
+            leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+            current = None if leader is None else leader - 1
+        observer = original if current is None else current
+        base = cluster.metadata_public_urls[observer]
+        try:
+            response = requests.get(
+                f"{base}/transactions/{tx}/status", timeout=5, allow_redirects=False
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            observations[observer] = "unavailable"
+            return False
+        if response.status_code in (404, 503) or _is_metadata_not_leader_response(
+            response
+        ):
+            observations[observer] = response.status_code
+            return False
+        assert response.status_code == 200, response.status_code
+        receipt = response.json()
+        assert receipt["transaction_id"] == tx
+        assert receipt["durable"] is True
+        state = receipt["disposition"]
+        observations[observer] = state
+        if state in ("outcome_unknown", "committed_pending"):
+            return False
+        assert state == "committed", state
+        return True
+
+    assert wait_until(committed, timeout_s=30), observations
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["committed", "aborted", "wrong_id", "volatile", "missing_id", "unresolved"],
+)
+def test_frozen_commit_observes_only_original_decision(monkeypatch, backend, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    tx = "a" * 32
+    detail = dict(
+        transaction_id=tx if outcome != "missing_id" else None, retryable=False
+    )
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(message_detail=json.dumps(detail))
+
+    db = SimpleNamespace(
+        info=SimpleNamespace(port=1001), execute=Mock(side_effect=Unknown())
+    )
+    cluster = SimpleNamespace(
+        backend=backend,
+        pgwire_ports=[1001, 1002],
+        metadata_public_urls=["http://original", "http://successor"],
+        quepaxa_metadata_work_owner_once=Mock(side_effect=[None, 0, 1, 1]),
+        metadata_leader_id_once=Mock(side_effect=[None, 1, 2, 2]),
+    )
+
+    def response(state, *, final=False):
+        receipt = dict(
+            transaction_id="b" * 32 if final and outcome == "wrong_id" else tx,
+            durable=not (final and outcome == "volatile"),
+            disposition=state,
+        )
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: receipt)
+
+    end = {"aborted": "aborted", "unresolved": "outcome_unknown"}.get(
+        outcome, "committed"
+    )
+    get = Mock(
+        side_effect=[
+            SimpleNamespace(status_code=404),
+            response("outcome_unknown"),
+            response("committed_pending"),
+            response(end, final=True),
+        ]
+    )
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setitem(
+        globals(), "wait_until", lambda probe, **kwargs: any(probe() for _ in range(4))
+    )
+    if outcome == "committed":
+        _commit_frozen_once(cluster, db)
+    elif outcome == "missing_id":
+        with pytest.raises(Unknown):
+            _commit_frozen_once(cluster, db)
+    else:
+        with pytest.raises(AssertionError):
+            _commit_frozen_once(cluster, db)
+    db.execute.assert_called_once_with("COMMIT")
+    hosts = (
+        []
+        if outcome == "missing_id"
+        else ["original", "original", "successor", "successor"]
+    )
+    assert [call.args[0] for call in get.call_args_list] == [
+        f"http://{host}/transactions/{tx}/status" for host in hosts
+    ]
+
+
 def _encrypted_frozen_cluster(
     binary,
     monkeypatch,
@@ -11985,46 +12181,6 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
             historical, live = secrets.token_hex(32), secrets.token_hex(32)
             query = "SELECT amount, note FROM frozen_transfer ORDER BY id"
 
-            def commit_once(db):
-                try:
-                    db.execute("COMMIT")
-                except psycopg.errors.StatementCompletionUnknown as exc:
-                    # Never resubmit COMMIT. The maintenance worker can finish
-                    # the same sealed operation after the caller's deadline.
-                    detail = json.loads(exc.diag.message_detail or "{}")
-                    tx = detail["transaction_id"]
-                    assert re.fullmatch("[0-9a-f]{32}", tx)
-                    assert detail["retryable"] is False
-                    owner = cluster.pgwire_ports.index(db.info.port)
-                    observations = {}
-
-                    def committed():
-                        # The SQL session's metadata voter can lose its work
-                        # assignment while publication is finishing. Follow
-                        # the current assignment for read-only status probes.
-                        current = cluster.quepaxa_metadata_work_owner_once()
-                        observer = owner if current is None else current
-                        base = cluster.metadata_public_urls[observer]
-                        response = requests.get(
-                            f"{base}/transactions/{tx}/status", timeout=5
-                        )
-                        # A receipt can still be missing at the first poll.
-                        # Absence never proves an abort or permits replay.
-                        if response.status_code in (404, 503):
-                            observations[observer] = response.status_code
-                            return False
-                        receipt = _check_response(response)
-                        assert receipt["transaction_id"] == tx
-                        assert receipt["durable"] is True
-                        state = receipt["disposition"]
-                        observations[observer] = state
-                        if state in ("outcome_unknown", "committed_pending"):
-                            return False
-                        assert state == "committed", state
-                        return True
-
-                    assert wait_until(committed, timeout_s=30), observations
-
             with cluster.connect() as db, cluster.connect() as older:
                 try:
                     _create_quepaxa_relation(
@@ -12066,7 +12222,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 db.execute(
                     f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
                 )
-                commit_once(db)
+                _commit_frozen_once(cluster, db)
                 assert older.execute(query).fetchall() == [(52, historical)]
                 older.execute("COMMIT")
                 assert db.execute(query).fetchall() == [(53, live)]
@@ -12345,7 +12501,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     ).rowcount
                     == 1
                 )
-                commit_once(db)
+                _commit_frozen_once(cluster, db)
                 assert db.execute(query).fetchall() == [(54, live)]
                 assert live_pins and all(
                     file_sha256(path).hex() == digest
@@ -12630,7 +12786,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 db.execute(
                     f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
                 )
-                db.execute("COMMIT")
+                _commit_frozen_once(cluster, db)
                 approved_groups.update(_placed_raft_groups(cluster))
 
                 def enrollments():
@@ -12682,12 +12838,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    assert (
-                        db.execute(
-                            f"UPDATE frozen_transfer SET amount = {amount} WHERE id = 1"
-                        ).rowcount
-                        == 1
-                    )
+                    _advance_frozen_checkpoint(db, amount)
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2

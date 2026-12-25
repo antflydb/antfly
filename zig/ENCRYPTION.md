@@ -263,6 +263,13 @@ key. Audit its envelope under the archived owner. The live table audit
 authenticates the progress spool key against the restore scope and primary
 owner. The restart plan pins both files and requires the spool wrapping
 key. A retained decoder blocks retirement independently of the live voter.
+For an active spool, the CLI authenticates the same fixed-size envelope
+used by recovery. Fleet verification derives the member from the primary
+owner and restore scope, checks the version 1 descriptor and reconciles
+the spool set against the directory audit. Stripped Debug CLI
+`969ba2dea803` passed local QuePaxa document and relational key rotation
+on encrypted APFS. The document drill verified an active spool through
+the fleet manifest.
 
 Stripped Debug CLI `d220767eb95c` passed the local encrypted APFS QuePaxa
 document and relational rotation drills and both six-voter native archive
@@ -13534,6 +13541,18 @@ root through the storage owner within its DB open budget. Promotion still
 requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
+
+Both frozen replacement drills submit COMMIT once. On SQLSTATE `40003`
+with a non-retryable transaction ID, they follow the current metadata
+owner and require a durable committed receipt for that ID before proceeding.
+A missing receipt or pending decision cannot establish success.
+The Raft compaction setup permits one retry of an idle autocommit UPDATE
+only when the server explicitly reports nonapplication with no receipt.
+Nineteen simulated diagnostic cases cover both decision paths.
+Stripped Debug CLI `969ba2dea803` passed Raft replacement on encrypted
+APFS in 137 seconds after an earlier setup UPDATE returned SQLSTATE
+`58000`. The successful run does not establish that a live COMMIT reply
+was lost.
 
 After merging `origin/main` at `38e1af4a47`, stripped Debug CLI
 `d220767eb95c` passed the encrypted APFS replacement drill in 128 seconds.
