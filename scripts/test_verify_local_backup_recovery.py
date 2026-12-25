@@ -724,11 +724,11 @@ def test_snapshot_pins_size_and_key_mount(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(local, "inspect_destination", inspect)
     args.file_keyring, observed = local.archive_authority(mount)
     if fault == "stable":
-        local.restore_snapshot(args, source, tmp_path, observed)
+        local.restore_snapshot(args, local.pin_file(source), tmp_path, observed)
         assert {path for path, _ in observed} == {mount, ring}
     else:
         with pytest.raises(local.VerificationError, match="snapshot"):
-            local.restore_snapshot(args, source, tmp_path, observed)
+            local.restore_snapshot(args, local.pin_file(source), tmp_path, observed)
 
 
 @pytest.mark.parametrize("fmt", ["afe", "aflite"])
@@ -794,8 +794,8 @@ def test_all_scopes_pinned_before_first_restore(
         confirm_provider()
         return evidence(self.args)
 
-    def snapshot(args, path, work, authority):
-        calls.append(path.name)
+    def snapshot(args, source_pins, work, authority):
+        calls.append(source_pins[-1][0].name)
         return evidence(args)
 
     monkeypatch.setattr(local.ArchiveRecovery, "restore", restore)
@@ -827,4 +827,103 @@ def test_all_scopes_pinned_before_first_restore(
         with pytest.raises(local.VerificationError, match=stage):
             local.verify(options)
         assert calls == ["copy.afe"]
+    assert not list(tmp_path.glob("antfly-local-*"))
+
+
+@pytest.mark.parametrize(
+    "fault", ["replacement", "remount", "expired", "late", "late_eof"]
+)
+def test_local_snapshot_checks_pinned_reader_before_inspection(
+    tmp_path, monkeypatch, fault
+):
+    from types import SimpleNamespace
+    from contextlib import contextmanager
+
+    target = tmp_path / "retained"
+    target.write_bytes(b"ciphertext")
+    mount = tmp_path / "source"
+    mount.symlink_to(target)
+    pins = local.pin_file(mount)
+    now = 20 if fault == "expired" else 10
+    args = SimpleNamespace(deadline=20, archive_size=10, file_keyring=tmp_path / "keys")
+    work = tmp_path / "scratch"
+    work.mkdir()
+    monkeypatch.setattr(local.time, "monotonic", lambda: now)
+    monkeypatch.setattr(local, "recovery_cli", lambda *_: pytest.fail("unexpected CLI"))
+    original = local.open_pinned
+
+    @contextmanager
+    def opening(observed):
+        assert observed == pins and fault != "expired"
+        if fault == "replacement":
+            replacement = tmp_path / "other"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        with original(observed) as (stream, size):
+
+            class Reader:
+                def read1(self, limit):
+                    nonlocal now
+                    if fault == "late":
+                        now = 20
+                    if fault == "remount":
+                        other = tmp_path / "other"
+                        other.write_bytes(target.read_bytes())
+                        mount.unlink()
+                        mount.symlink_to(other)
+                    return stream.read1(limit)
+
+                def read(self, limit):
+                    nonlocal now
+                    if fault == "late_eof":
+                        now = 20
+                    return stream.read(limit)
+
+            yield Reader(), size
+
+    monkeypatch.setattr(local, "open_pinned", opening)
+    if fault in ("replacement", "remount"):
+        with pytest.raises(ValueError, match="recovery file changed"):
+            local.restore_snapshot(args, pins, work, ())
+    else:
+        with pytest.raises(local.VerificationError, match="deadline"):
+            local.restore_snapshot(args, pins, work, ())
+    staged = work / "recovered.aflite"
+    if fault in ("expired", "replacement"):
+        assert not staged.exists()
+    elif fault == "late":
+        assert staged.stat().st_size == 0
+
+
+def test_archive_mount_checked_across_authentication(
+    files, tmp_path, monkeypatch, capsys
+):
+    import subprocess
+
+    _, _, row, run = files
+    mount = tmp_path / row["path"]
+    target = mount.rename(tmp_path / "resolved")
+    mount.symlink_to(target)
+    calls = []
+
+    class ReplacedResult:
+        returncode = 0
+
+        @property
+        def stdout(self):
+            pytest.fail("authentication output consumed after mount change")
+
+    def authenticate(command, **kwargs):
+        calls.append(command)
+        assert str(target) in command
+        replacement = tmp_path / "other"
+        replacement.write_bytes(target.read_bytes())
+        mount.unlink()
+        mount.symlink_to(replacement)
+        return ReplacedResult()
+
+    monkeypatch.setattr(subprocess, "run", authenticate)
+    assert run() == 2
+    assert len(calls) == 1
+    assert not capsys.readouterr().out
     assert not list(tmp_path.glob("antfly-local-*"))

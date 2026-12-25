@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.authority import read_pinned
+from recovery.authority import open_pinned, pin_file, read_pinned
 from recovery.archives import (
     lite_probe_digest,
     managed_table_inventory,
@@ -47,16 +47,19 @@ from recovery.drills import (
     recovery_cli,
     remaining_seconds,
 )
-from recovery.evidence import timestamp
+from recovery.evidence import (
+    audit_timestamp,
+    bounded_recovery_chunks,
+    timestamp,
+    unique_fields,
+)
 from recovery.key_dependency import BACKUP_FORMATS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.native import read_observations, verify_native
 from recovery.native_primary import PRIMARY_PROBE_FIELDS, verify_primary_restore
 from recovery.generations import (
     current_generations,
-    recovery_generation,
     scratch_identity,
 )
-from recovery.evidence import audit_timestamp, unique_fields
 from recovery.retained_inventory import (
     inventory,
     native_primary_owner_groups,
@@ -71,29 +74,35 @@ def require_fields(value, names):
 @dataclass(frozen=True)
 class PreparedCopy:
     args: SimpleNamespace
-    source: Path
-    pins: tuple
+    source_pins: tuple
+    staging: tuple
+    authority: tuple
     archive: ArchiveRecovery | None
     lite_probe_sha256: str | None
 
+    @property
+    def source(self):
+        return self.source_pins[-1][0]
 
-def restore_snapshot(args, source, work, authority):
+    @property
+    def pins(self):
+        return (*self.source_pins, self.staging, *self.authority)
+
+
+def restore_snapshot(args, source_pins, work, authority):
     # Inspect a private copy. A lookup alone need not read all encrypted pages.
     keyring = args.file_keyring
     target = work / "recovered.aflite"
     digest = hashlib.sha256()
-    with source.open("rb") as retained, target.open("xb") as restored:
-        remaining = args.archive_size
-        while remaining:
-            chunk = retained.read(min(remaining, 1024 * 1024))
-            if not chunk:
-                raise VerificationError("snapshot truncated during recovery")
-            remaining -= len(chunk)
-            remaining_seconds(args.deadline)
-            digest.update(chunk)
-            restored.write(chunk)
-        if retained.read(1):
-            raise VerificationError("snapshot grew during recovery")
+    remaining_seconds(args.deadline)
+    with open_pinned(source_pins) as (retained, size):
+        if not size or size != args.archive_size:
+            raise VerificationError("snapshot size differs from inventory")
+        with target.open("xb") as restored:
+            for chunk in bounded_recovery_chunks(retained, size, args.deadline):
+                digest.update(chunk)
+                restored.write(chunk)
+    remaining_seconds(args.deadline)
     if digest.hexdigest() != args.archive_sha256:
         raise VerificationError("snapshot differs from inventory")
     generation = private_download(target, args.archive_size)
@@ -151,8 +160,10 @@ def prepare_copy(options, copy, source, probe):
         },
     )
     staging = scratch_identity(options.scratch_dir)
-    source_generation = recovery_generation(source)
-    args.archive_size = source_generation[1][2]
+    source_pins = pin_file(source)
+    args.archive_size = source_pins[-1][1][2]
+    if not args.archive_size:
+        raise VerificationError("empty retained backup")
     if fmt == "aflite":
         args.file_keyring, pins = archive_authority(args.file_keyring)
         pins.extend(pin_recovery_cli(args))
@@ -165,9 +176,7 @@ def prepare_copy(options, copy, source, probe):
             raise VerificationError("managed tables differ from inventory")
         pins = archive.observed
         args = archive.args
-    return PreparedCopy(
-        args, source, (source_generation, staging, *pins), archive, canary
-    )
+    return PreparedCopy(args, source_pins, staging, tuple(pins), archive, canary)
 
 
 def recover_copy(options, prepared, observed):
@@ -183,14 +192,21 @@ def recover_copy(options, prepared, observed):
         work_pin = scratch_identity(work, private=True)
         recovery = prepared.archive
         if recovery is None:
-            evidence = restore_snapshot(args, source, work, (*prepared.pins, work_pin))
+            evidence = restore_snapshot(
+                args, prepared.source_pins, work, (*prepared.pins, work_pin)
+            )
         else:
 
             def confirm_source():
                 if not current_generations(prepared.pins):
                     raise VerificationError("local archive changed during recovery")
 
-            recovery.observed.append(work_pin)
+            # Keep the preflight mount and its selected target pinned across
+            # every CLI invocation, even when authentication observes the
+            # resolved path again after entering the staging directory.
+            recovery.observed.extend(
+                (*prepared.source_pins, prepared.staging, work_pin)
+            )
             prior_count = len(recovery.observed)
             evidence = recovery.restore(source, confirm_source, work=work)
             # The disposable destination was checked before cleanup. Preserve
