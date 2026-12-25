@@ -20,6 +20,7 @@ from passage_memory_cycles import (
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
+    effort_sweep,
     exact_matches,
     history_summary,
     paired_admission,
@@ -60,6 +61,32 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_effort_sweep_requires_complete_pairs(self):
+        def sample(q, hits=9):
+            return "memory_effort " + json.dumps(
+                dict(
+                    query=q,
+                    levels=[30, 35, 40, 45, 50],
+                    matches=[hits, 7, 8, 9, 10],
+                    us=[q, 2, 3, 4, 5],
+                )
+            )
+
+        rows = [sample(q) for q in range(20)]
+        report = effort_sweep(rows, 20)
+        self.assertEqual(report[0]["recall_at_10"], 0.9)
+        self.assertEqual(report[0]["p95_us"], 18)
+        self.assertEqual(report[-1]["effort"], 0.5)
+        self.assertEqual(report[-1]["recall_at_10"], 1)
+        for bad in [
+            rows[:-1],
+            rows[::-1],
+            rows[1:] + rows[:1],
+            [sample(0, 11)] + rows[1:],
+        ]:
+            with self.assertRaises(ValueError):
+                effort_sweep(bad, 20)
+
     def test_repeated_reads_require_the_same_fixed_index_and_order(self):
         samples = receipt()
         samples[-3]["ordered_rows"] = [2, 1]

@@ -293,6 +293,18 @@ at 10 and 100. This measures ANN agreement with exhaustive cosine search.
 Use the separate frozen ordered-response checks to detect any ranking
 change during publication or recovery.
 
+For the replacement, call `passage_exact.audit_replacement` on the benchmark
+host. Pass the frozen B chunk iterator, evolved queries in order, judgments,
+a mapping from effort to ordered responses, and the expected row count
+including tenant views. Each response needs the query `id` and the raw
+`hits` with `_id` and `_source.page`. Use `cutoffs=(10, 20, 100)` for
+100 candidates. The oracle streams blocks of 4,096 source vectors and
+retains the closest distances and returned-hit distances for each query.
+It checks the chunk identity against the tenant, the structured predicate,
+the page and the eligible source documents. Keep inputs and responses
+private. Report aggregate cosine neighbor recall separately from the
+benchmark's relevance score after deduplicating pages.
+
 ### Reclaiming cold LSM blocks while serving
 
 `ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM=1` enables a bounded attempt on
@@ -318,6 +330,15 @@ LSM charges, cgroup anonymous and file memory, major faults, physical
 reads and ordered results. The counter measures released cache charges.
 Use cgroup measurements to establish how much resident memory returns
 to the system and whether queries immediately refill it.
+
+`ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM=1` also schedules an idle pass
+when dense replay advances to the latest target observed at publication.
+This handles replay that finishes well after the write-side cleanup ran,
+including a recovery with no new writes. Intermediate windows and idle
+polls cannot rearm the pass. The normal idle delay and lease checks apply.
+With read trimming enabled, idle and active ticks share the same cold
+block allowance. A refill cannot grow that allowance. Both experiments
+remain off by default.
 
 ### Constant-cardinality memory cycles
 
@@ -347,6 +368,22 @@ If it misses first place, an additional ID-constrained query must retrieve
 the updated vector at cosine one outside the latency measurement.
 The final samples separate closing the database from releasing the shared
 cache and resource manager.
+
+To compare search effort on one final generation, run a separate sweep.
+Use a multiple of five queries so each effort goes first equally often.
+
+```sh
+ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1 python3 ../scripts/bench/passage_memory_cycles.py \
+  zig-out/bin/memory-cycle-bench --cases collect --rows 4096 --cycles 2 \
+  --filtered --idle-ms 3000 --effort-queries 100
+```
+
+The sweep forces HBC and uses synthetic queries outside the indexed ID
+range. Each query gets the same exhaustive cosine reference for all five
+efforts from 0.30 to 0.50. The reported median and p95 measure the DB
+search call in microseconds. Whole-process elapsed time includes exhaustive
+scoring and cannot be used to compare ingestion. Measure post-ingestion
+cold latency separately before doing repeated reads of the same index.
 
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of
   the two indexes over the same primary keys.

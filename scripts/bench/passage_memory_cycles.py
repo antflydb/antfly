@@ -442,6 +442,40 @@ def pressure_counts(samples):
     return {key: max(s[key] for s in rows) for key in keys}
 
 
+def effort_sweep(lines, count):
+    levels = [30, 35, 40, 45, 50]
+    rows = [
+        json.loads(line.split("memory_effort ", 1)[1])
+        for line in lines
+        if "memory_effort {" in line
+    ]
+    if len(rows) != count or count < 1:
+        raise ValueError("incomplete effort sweep")
+    for idx, row in enumerate(rows):
+        if (
+            row["query"] != idx
+            or row["levels"] != levels
+            or len(row["matches"]) != len(levels)
+            or len(row["us"]) != len(levels)
+            or not all(type(v) is int and 0 <= v <= 10 for v in row["matches"])
+            or not all(type(v) is int and v >= 0 for v in row["us"])
+        ):
+            raise ValueError("unpaired or invalid effort sample")
+    result = []
+    for i, level in enumerate(levels):
+        us = sorted(row["us"][i] for row in rows)
+        result.append(
+            dict(
+                effort=level / 100,
+                queries=count,
+                recall_at_10=sum(row["matches"][i] for row in rows) / (10 * count),
+                median_us=statistics.median(us),
+                p95_us=us[(95 * count - 1) // 100],
+            )
+        )
+    return result
+
+
 def check_capacity(total, free):
     # ResourceManager's default reserve. The fixture uses std.testing.tmpDir
     # and no override. A permanently full device otherwise leaves replay
@@ -457,6 +491,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--rows", type=int, default=1024)
+    parser.add_argument(
+        "--effort-queries",
+        type=int,
+        default=0,
+        help="Compare 0.30 through 0.50 on held-out filtered HBC queries after the last cycle. Exclude exhaustive reference work from ingestion comparisons.",
+    )
     parser.add_argument(
         "--read-repeats",
         type=int,
@@ -528,6 +568,10 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 0 <= args.effort_queries <= 512 or (
+        args.effort_queries and not args.filtered
+    ):
+        parser.error("--effort-queries requires --filtered and at most 512 queries")
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
         parser.error("lexical diagnostics require --read-repeats")
@@ -570,6 +614,7 @@ def main():
             ROWS=str(args.rows),
             CYCLES=str(args.cycles),
             READ_REPEATS=str(args.read_repeats),
+            EFFORT_QUERIES=str(args.effort_queries),
             IDLE_MS=str(args.idle_ms),
         )
         if args.history:
@@ -631,6 +676,10 @@ def main():
             args.read_repeats,
             args.isolate_lexical,
         )
+        if args.effort_queries:
+            summary["effort_sweep"] = effort_sweep(
+                result.stdout.splitlines(), args.effort_queries
+            )
         if args.check_order or arm is not None:
             geometry = args.compare_geometry and bool(
                 pressure_counts(samples)["smaller_windows"]
