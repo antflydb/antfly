@@ -12675,7 +12675,7 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(!std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_DECODE_GQA_FLASH"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_metal_decode_gqa_split_eligible("));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_metal_encode_decode_gqa_split_dispatch("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, launch->head_split ? params->num_heads : params->num_kv_heads, launch->params.split_count)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, launch->shared_heads != 0u ? params->num_heads / launch->shared_heads : launch->head_split ? params->num_heads : params->num_kv_heads, launch->params.split_count)"));
     // One ABI macro supplies each binding to both original entry-point pairs.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_lightonocr3_gqa_split_stage)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_lightonocr3_gqa_split_reduce)"));

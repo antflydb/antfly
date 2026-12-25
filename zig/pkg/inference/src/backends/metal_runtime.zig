@@ -20311,6 +20311,8 @@ pub extern fn antfly_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_create_for_quant_formats(formats: u16) ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_set_parallel_row_kernels(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime: ?*RawMetalDecodeRuntime, heads: u32) u32;
+pub extern fn antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
 pub extern fn antfly_metal_decode_runtime_stream_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_wake(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_set_unwaited_uploads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;

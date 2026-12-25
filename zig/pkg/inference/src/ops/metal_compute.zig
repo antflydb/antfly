@@ -44478,6 +44478,51 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
             try std.testing.expectApproxEqAbs(expected, actual, 2e-5);
         }
     }
+
+    // The four-group stage with a group a head, then with a group reading
+    // each row once for two and for four of a key head's query heads: the
+    // same partials, so the same bits, wherever the history and the head
+    // ratio admit the stage.
+    if (!case.split) return;
+    var group_a_head: ?[]f32 = null;
+    defer if (group_a_head) |data| allocator.free(data);
+    const configured = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, 0);
+    defer _ = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, configured);
+    // Two heads a group is what a runtime starts with unless the environment
+    // names another count.
+    if (std.c.getenv("ANTFLY_INFERENCE_METAL_GQA_SHARED_ROWS") == null) try std.testing.expectEqual(@as(u32, 2), configured);
+    for ([_]u32{ 0, 2, 4 }) |shared_heads| {
+        _ = metal_runtime_mod.antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime, shared_heads);
+        const before = metal_runtime_mod.antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime);
+        const metal_out = try metal_cb.gqaPagedAttention(metal_q, metal_k, metal_v, null, metal_attention, 1, case.num_heads, case.num_kv_heads, case.head_dim);
+        defer metal_cb.free(metal_out);
+        const metal_data = try metal_cb.toFloat32(metal_out, allocator);
+        errdefer allocator.free(metal_data);
+        const taken = metal_runtime_mod.antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime) - before;
+        const admitted = shared_heads != 0 and case.head_dim == 512 and case.sliding_window == 0 and case.total_tokens >= 8192 and
+            (case.num_heads / case.num_kv_heads) % shared_heads == 0;
+        try std.testing.expectEqual(@as(u64, @intFromBool(admitted)), taken);
+        if (group_a_head) |expected| {
+            defer allocator.free(metal_data);
+            try std.testing.expectEqualSlices(u32, @ptrCast(expected), @ptrCast(metal_data));
+        } else group_a_head = metal_data;
+    }
+}
+
+test "metal_compute: split decode attention reading a key head's rows once for its query heads keeps the wide stage's bits" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+
+    // Eight query heads over one key head and over two (four heads a key
+    // head), a history that ends on a part block, pages out of order, and a
+    // history under the stage's bound.
+    const cases = [_]WideDecodeCase{
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8192, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 12_345, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
+    };
+    for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }
 
 test "metal_compute: wide decode attention matches native over F16 paged KV" {
