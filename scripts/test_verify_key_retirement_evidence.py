@@ -18137,3 +18137,46 @@ def test_fleet_rejects_unconfirmed_aws_evidence_even_with_clear_status(
     result = evidence.reconcile(write(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert scope in result["fleet"]["unverified_scopes"]
+
+
+@pytest.mark.parametrize("field", ["inventory", "report"])
+def test_native_gcs_reads_exact_preflight_generation(
+    native_gcs_fleet, tmp_path, monkeypatch, field
+):
+    entry, _, _, _, prepare, now = native_gcs_fleet
+    path = prepare()
+    original = evidence.gcs_native.match_copies
+    target = tmp_path / entry["native_copy_checks"][0][field]
+
+    def swap(*args, **kwargs):
+        replace_identical(target)
+        with pytest.raises(ValueError, match="changed before reading"):
+            original(*args, **kwargs)
+        raise ValueError("changed GCS supplement")
+
+    monkeypatch.setattr(evidence.gcs_native, "match_copies", swap)
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["gcs"]
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("field", ["inventory", "base", "segment"])
+def test_tenant_reads_exact_preflight_generation(
+    inventories, tmp_path, monkeypatch, field
+):
+    plan, _, write, now = inventories
+    pin = add_tenant_backup(plan, tmp_path)
+    original = evidence.tenant_backups.verify_chains
+
+    def swap(*args, **kwargs):
+        replace_identical(tmp_path / pin[field])
+        with pytest.raises(ValueError, match="changed since preflight"):
+            list(original(*args, **kwargs))
+        raise ValueError("changed tenant supplement")
+
+    monkeypatch.setattr(evidence.tenant_backups, "verify_chains", swap)
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result

@@ -93,6 +93,17 @@ def read_pinned(path, observed, limit=None):
     return read_bytes(pins, limit=limit)
 
 
+def read_verified_document(pins, expected, mismatch):
+    """Decode only bytes from the approved mount and digest, then recheck the mount."""
+    raw = read_bytes(pins)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(mismatch)
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    if not current_generations(pins):
+        raise ValueError("recovery document changed during decoding")
+    return document
+
+
 def read_document(observations):
     return json.loads(read_bytes(observations), object_pairs_hook=unique_fields)
 

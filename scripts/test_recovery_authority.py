@@ -867,3 +867,59 @@ def test_inventory_hash_rechecks_mount_before_caching(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="file changed during collection"):
         evidence.pin_inventory_file(member, generation, cache)
     assert not cache
+
+
+@pytest.mark.parametrize("change", ["before", "decode", "none"])
+def test_native_receipt_uses_roster_generation(tmp_path, monkeypatch, change):
+    import hashlib
+    from recovery import authority, native
+
+    target = tmp_path / "receipt"
+    target.write_bytes(b'{"version":1}')
+    mount = tmp_path / "mounted"
+    mount.symlink_to(target)
+    probe = dict(
+        report=mount.name, report_sha256=hashlib.sha256(target.read_bytes()).hexdigest()
+    )
+    roster = {mount: authority.pin_file(mount)}
+    observed = []
+    loads = json.loads
+
+    def replace():
+        other = tmp_path / "replacement"
+        other.write_bytes(target.read_bytes())
+        other.replace(target)
+
+    def decode(*args, **kwargs):
+        if change == "before":
+            pytest.fail("decoded a different receipt generation")
+        if change == "decode":
+            replace()
+        return loads(*args, **kwargs)
+
+    monkeypatch.setattr(authority.json, "loads", decode)
+
+    def read():
+        return native.read_observations(
+            tmp_path, probe, observed, observations=roster.__getitem__
+        )
+
+    if change == "before":
+        replace()
+    if change == "none":
+        assert read() == {"version": 1}
+        assert [path for path, _ in observed] == [mount, target]
+    else:
+        with pytest.raises(ValueError, match="changed"):
+            read()
+
+
+def test_verified_document_checks_digest_before_decode(tmp_path):
+    from recovery import authority
+
+    path = tmp_path / "receipt"
+    path.write_bytes(b"invalid json")
+    with pytest.raises(ValueError, match="wrong digest"):
+        authority.read_verified_document(
+            authority.pin_file(path), "aa" * 32, "wrong digest"
+        )

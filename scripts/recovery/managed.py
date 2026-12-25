@@ -15,8 +15,6 @@
 
 """Offline managed-directory inspection and read-only fleet reconciliation."""
 
-import hashlib
-import json
 import os
 import re
 import stat
@@ -24,8 +22,13 @@ from pathlib import Path
 
 from recovery import lifecycle
 from recovery.archives import managed_table_inventory
-from recovery.authority import digest_pinned, pin_file, read_bytes, read_document
-from recovery.evidence import file_generation, unique_fields
+from recovery.authority import (
+    digest_pinned,
+    pin_file,
+    read_document,
+    read_verified_document,
+)
+from recovery.evidence import file_generation
 from recovery.generations import (
     current_generations,
     root_generation,
@@ -471,7 +474,7 @@ def _verified_generation(directory, envelopes):
     return _generation(directory, check)
 
 
-def reconcile(pins, sources, fleet, inventory_dir, report):
+def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_file):
     envelopes = {}
     for row in report["copies"]:
         if row["ref"] not in fleet.directory_paths:
@@ -484,12 +487,11 @@ def reconcile(pins, sources, fleet, inventory_dir, report):
     for pin in pins:
         directory = pin["directory"]
         path = pin["receipt"]
-        receipt_pins = pin_file(path)
+        receipt_pins = observations(path)
         sources.extend(receipt_pins)
-        raw = read_bytes(receipt_pins)
-        if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
-            raise ValueError("changed managed receipt")
-        doc = json.loads(raw, object_pairs_hook=unique_fields)
+        doc = read_verified_document(
+            receipt_pins, pin["sha256"], "changed managed receipt"
+        )
         generation = _verified_generation(directory, envelopes)
         sources.append((directory, generation))
         if (

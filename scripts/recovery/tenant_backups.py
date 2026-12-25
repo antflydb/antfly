@@ -128,11 +128,14 @@ def coverage(roots, pins, sources, scan):
     return count
 
 
-def read_verified(path, expected, sources, *, inventory=False):
+def read_verified(path, expected, sources, *, inventory=False, observations=None):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
         raise ValueError("expected a regular tenant backup file")
-    pins = [(path, file_generation(info))]
+    generation = file_generation(info)
+    pins = observations(path) if observations else [(path, generation)]
+    if pins[0][1] != generation:
+        raise ValueError("tenant backup changed since preflight")
     if inventory:
         raw = read_bytes(pins, limit=65536)
         actual = hashlib.sha256(raw).hexdigest()
@@ -167,15 +170,21 @@ class ChainIdentity(NamedTuple):
     end_after: int
 
 
-def verify_chains(pins, sources):
+def verify_chains(pins, sources, *, observations=None):
     verified_files = {}
     for pin in pins:
-        components, identity = _verify(pin, sources, verified_files)
+        components, identity = _verify(pin, sources, verified_files, observations)
         yield pin, components, identity
 
 
-def _verify(pin, sources, verified_files):
-    raw = read_verified(pin["inventory"], pin["sha256"], sources, inventory=True)
+def _verify(pin, sources, verified_files, observations=None):
+    raw = read_verified(
+        pin["inventory"],
+        pin["sha256"],
+        sources,
+        inventory=True,
+        observations=observations,
+    )
     report = json.loads(raw.decode(), object_pairs_hook=unique_fields)
     roles = ["base", "segment"] if "segment" in pin else ["base"]
     if (
@@ -235,7 +244,7 @@ def _verify(pin, sources, verified_files):
         # once per reconciliation. Its generation stays in the final recheck.
         path = pin[role]
         if path not in verified_files:
-            read_verified(path, digest, sources)
+            read_verified(path, digest, sources, observations=observations)
             verified_files[path] = digest
         elif verified_files[path] != digest:
             raise ValueError("inconsistent retained tenant backup digest")

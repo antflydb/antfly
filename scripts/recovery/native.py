@@ -24,9 +24,10 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
 from .evidence import process_ids, string_set, timestamp, unique_fields
-from .generations import recovery_generation, scratch_environment
+from .generations import scratch_environment
 from .key_dependency import require_descriptors, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
 
@@ -430,16 +431,16 @@ def drill(
     }
 
 
-def read_observations(base, probe, observed):
+def read_observations(base, probe, observed, *, observations=pin_file):
     """Bind the same controller file at local receipt issuance and fleet replay."""
     if not isinstance(probe, dict) or not isinstance(probe["report"], str):
         raise ValueError("invalid native report pin")
     path = base / probe["report"]
-    observed.append(recovery_generation(path))
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != probe["report_sha256"]:
-        raise ValueError("native recovery report differs from plan")
-    return json.loads(raw, object_pairs_hook=unique_fields)
+    pins = observations(path)
+    observed.extend(pins)
+    return read_verified_document(
+        pins, probe["report_sha256"], "native recovery report differs from plan"
+    )
 
 
 def verify_native(
@@ -514,11 +515,13 @@ def match_signed_publications(probes, scopes):
     return latest
 
 
-def replay_native(probe, row, manifest, completed, identity, observed):
+def replay_native(
+    probe, row, manifest, completed, identity, observed, *, observations=pin_file
+):
     """Recheck the operator's observations against the independent retention audit."""
     if probe is None or row["native_report_sha256"] != probe["report_sha256"]:
         raise ValueError("missing or mismatched native recovery pin")
-    report = read_observations(Path.cwd(), probe, observed)
+    report = read_observations(Path.cwd(), probe, observed, observations=observations)
     recovered = verify_native(
         report,
         probe,

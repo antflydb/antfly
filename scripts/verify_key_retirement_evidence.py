@@ -94,7 +94,12 @@ from recovery.archives import (
     retained_archive_bindings,
     validate_managed_probe,
 )
-from recovery.authority import digest_pinned, pin_file, read_bytes
+from recovery.authority import (
+    digest_pinned,
+    pin_file,
+    read_bytes,
+    read_verified_document,
+)
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     RecoveryReceiptIndex,
@@ -248,7 +253,6 @@ from recovery.retained_bindings import (
     directory_artifact_identity,
     directory_bindings,
     history_bindings,
-    load_destruction_records,
     local_copy_bindings,
     match_raft_snapshot,
     reconcile_index_control_members,
@@ -1967,7 +1971,7 @@ def match_inventory(
         raise ValueError("retained resource evidence differs from inventory")
 
 
-def match_tenant_backups(entry, report, sources, fleet):
+def match_tenant_backups(entry, report, sources, fleet, *, observations=pin_file):
     # Each standalone snapshot or snapshot plus increment is one recovery
     # unit. Keep both key uses and pin the receipt to the exact SDK report.
     refs = {copy["ref"] for copy in report["copies"]}
@@ -1975,7 +1979,9 @@ def match_tenant_backups(entry, report, sources, fleet):
     count = tenant_backups.coverage(
         entry["tenant_backup_roots"], pins, sources, root_generation
     )
-    for pin, components, identity in tenant_backups.verify_chains(pins, sources):
+    for pin, components, identity in tenant_backups.verify_chains(
+        pins, sources, observations=observations
+    ):
         if pin["ref"] in refs:
             raise ValueError("tenant backup collides with local inventory")
         fleet.tenant_chains[pin["ref"]] = tenant_backups.restore_chain(
@@ -2007,12 +2013,11 @@ def match_destruction_records(entry, report, sources, result, roster):
         if destroyed:
             raise ValueError("missing independent destruction registry")
         return
-    records, registry, digest = load_destruction_records(entry["destruction_records"])
-    if digest != entry["destruction_records_sha256"] or digest != report.get(
-        "destruction_records_sha256"
-    ):
+    registry = entry["destruction_records"]
+    digest = entry["destruction_records_sha256"]
+    if digest != report.get("destruction_records_sha256"):
         raise ValueError("destruction registry digest differs from plan or report")
-    sources.append(registry)
+    records = roster.destruction_records(entry)
     receipts = {}
     for row in destroyed:
         # local_status validated receipt fields and timestamps. match_local_inventory
@@ -2031,7 +2036,7 @@ def match_destruction_records(entry, report, sources, result, roster):
             raise ValueError("destruction record differs from retained copy evidence")
         # Use only receipt paths from the independently pinned registry. Batch
         # destruction can legitimately reference one receipt for many copies.
-        path = registry[0].parent / record["receipt"]
+        path = registry.parent / record["receipt"]
         if path not in receipts:
             receipts[path] = digest_pinned(roster.observe_file(path, sources))
         if receipts[path] != record["receipt_sha256"]:
@@ -2452,15 +2457,20 @@ class EvidenceRoster:
         if hashlib.sha256(inventory).hexdigest() != entry["inventory_sha256"]:
             raise ValueError("inventory digest differs from plan")
         path = entry["destruction_records"]
-        raw = read_bytes(self.observations(path))
-        if hashlib.sha256(raw).hexdigest() != entry["destruction_records_sha256"]:
-            raise ValueError("destruction registry digest differs from plan")
-        records = json.loads(raw, object_pairs_hook=unique_fields)
-        if not isinstance(records, dict):
-            raise ValueError("expected an object of destruction records")
+        records = self.destruction_records(entry)
         for item in local_inventory(inventory):
             if item.get("disposition") == "destroyed":
                 self.pin(path.parent / records[item["ref"]]["receipt"])
+
+    def destruction_records(self, entry):
+        records = read_verified_document(
+            self.observations(entry["destruction_records"]),
+            entry["destruction_records_sha256"],
+            "destruction registry digest differs from plan",
+        )
+        if not isinstance(records, dict) or not records:
+            raise ValueError("expected an object of destruction records")
+        return records
 
     @staticmethod
     def supplements(scope):
@@ -3000,6 +3010,7 @@ def match_backup_recovery(
     sources=None,
     rolling=False,
     provider_results=(),
+    observations=pin_file,
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
     managed_pins = local_probes(recovery, "managed_probes")
@@ -3195,6 +3206,7 @@ def match_backup_recovery(
                 completed,
                 recovery["recovery_identity"],
                 observed,
+                observations=observations,
             )
         if (
             row["inventory_sha256"] != inventory_digest
@@ -3435,6 +3447,7 @@ def reconcile(
                             fleet,
                             entry["inventory"].parent,
                             report,
+                            observations=roster.observations,
                         )
                     if "azure_retention" in entry:
                         result["azure_retention"] = azure_inventory.reconcile(
@@ -3447,7 +3460,11 @@ def reconcile(
                     if "tenant_backups" in entry:
                         roots = entry["tenant_backup_roots"]
                         result["tenant_backup_files"] = match_tenant_backups(
-                            entry, report, sources, fleet
+                            entry,
+                            report,
+                            sources,
+                            fleet,
+                            observations=roster.observations,
                         )
                         result["tenant_backup_root_count"] = len(roots)
                         result["tenant_backup_count"] = len(entry["tenant_backups"])
@@ -3477,6 +3494,7 @@ def reconcile(
                         fleet,
                         sources,
                         verification_time(),
+                        observations=roster.observations,
                     )
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     result.update(status=UNVERIFIED, reason=str(error))
@@ -3645,6 +3663,7 @@ def reconcile(
                     reports,
                     verification_time(),
                     provider_results=results.values(),
+                    observations=roster.observations,
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                     sources=recovery_sources,
                     rolling=rolling,

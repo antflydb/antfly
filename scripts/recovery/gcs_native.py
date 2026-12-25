@@ -16,15 +16,14 @@
 """Bind native backup byte comparisons to provider retirement inventories."""
 
 import hashlib
-import json
 import re
 import uuid
 from bisect import bisect_right
 
 from .retirement_targets import KMS_KEY, NUMBER
 
-from .authority import pin_file, read_bytes
-from .evidence import timestamp, unique_fields
+from .authority import pin_file, read_verified_document
+from .evidence import timestamp
 from .key_dependency import BACKUP_FORMATS
 from .native import (
     audited_stages,
@@ -161,16 +160,17 @@ def _pin_file(pin, field, base):
     pin[field] = (base / pin[field]).absolute()
 
 
-def _load(pin, field, sources):
-    observations = pin_file(pin[field])
-    sources.extend(observations)
-    raw = read_bytes(observations)
-    if hashlib.sha256(raw).hexdigest() != pin[field + "_sha256"]:
-        raise ValueError("native GCS evidence digest differs from plan")
-    return json.loads(raw, object_pairs_hook=unique_fields)
+def _load(pin, field, sources, observations=pin_file):
+    pins = observations(pin[field])
+    sources.extend(pins)
+    return read_verified_document(
+        pins,
+        pin[field + "_sha256"],
+        "native GCS evidence digest differs from plan",
+    )
 
 
-def match_copies(pins, audit, scan, sources, now):
+def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
     """Pin every live object in each selected backup and its separate ZIP.
 
     A checksum comparison adds no application-key or restore coverage.
@@ -183,7 +183,7 @@ def match_copies(pins, audit, scan, sources, now):
     members = []
     signed = []
     for pin in pins:
-        inventory = _load(pin, "inventory", sources)
+        inventory = _load(pin, "inventory", sources, observations)
         prefix, bundle = layout(inventory)
         if (
             prefix in prefixes
@@ -192,7 +192,7 @@ def match_copies(pins, audit, scan, sources, now):
         ):
             raise ValueError("duplicate or foreign native GCS backup")
         prefixes.add(prefix)
-        report = _load(pin, "report", sources)
+        report = _load(pin, "report", sources, observations)
         expected = copy_summary(
             inventory, audit["bucket_created_at"], audit["bucket_metageneration"]
         )
@@ -280,7 +280,7 @@ def match_copies(pins, audit, scan, sources, now):
         repository = pin["signed_repository"]
         key = repository["stage"], repository["stage_sha256"]
         if key not in stages:
-            stages[key] = _load(repository, "stage", sources)
+            stages[key] = _load(repository, "stage", sources, observations)
         stage = stages[key]
         scan.native_stages.append(
             (repository, inventory, stage, pin["report_sha256"], compared_at)

@@ -361,7 +361,9 @@ def test_native_evidence_rechecks_mounted_target_before_read(
     mount = tmp_path / field
     mount.symlink_to(target)
     pin = {field: mount, field + "_sha256": digest(b"{}")}
-    original = gcs_native.read_bytes
+    from recovery import authority
+
+    original = authority.read_bytes
 
     def swap(observed):
         assert [path for path, _ in observed] == [mount, target]
@@ -370,7 +372,7 @@ def test_native_evidence_rechecks_mounted_target_before_read(
         replacement.replace(target)
         return original(observed)
 
-    monkeypatch.setattr(gcs_native, "read_bytes", swap)
+    monkeypatch.setattr(authority, "read_bytes", swap)
     with pytest.raises(ValueError, match="changed before reading"):
         gcs_native._load(pin, field, [])
 
