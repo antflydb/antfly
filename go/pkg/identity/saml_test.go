@@ -247,14 +247,15 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 			groups[i] = RandomID()
 		}
 		s.assignments.Manual = map[string][]string{d.UserID: groups}
-		_, wide, err = s.prepareToken(t.Context(), *d, false)
+		prepared, err := s.prepareToken(t.Context(), *d, false)
+		wide = prepared.value
 		if err != nil || len(wide) <= 4096 || len(wide) > MaxAccessTokenBytes {
 			t.Fatalf("wide access token length %d: %v", len(wide), err)
 		}
 		for i := range groups {
 			groups[i] += RandomID() + RandomID() + RandomID()
 		}
-		if _, _, err := s.prepareToken(t.Context(), *d, false); !errors.Is(err, ErrUnavailable) {
+		if _, err := s.prepareToken(t.Context(), *d, false); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("oversized access token: %v", err)
 		}
 		delete(s.assignments.Manual, d.UserID)

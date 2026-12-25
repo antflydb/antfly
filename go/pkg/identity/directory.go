@@ -44,14 +44,35 @@ type records struct {
 	Versions      map[string]uint64
 	Users, Groups map[string]Resource
 }
+
+// Key order is independent of profile and membership updates. Build once
+// on the first page, then invalidate only on a committed insert or delete.
+// The directory write lock excludes in-flight readers during invalidation.
+type resourceOrder struct {
+	once sync.Once
+	ids  []string
+}
+
+func (o *resourceOrder) sorted(entries map[string]Resource) []string {
+	o.once.Do(func() {
+		o.ids = make([]string, 0, len(entries))
+		for id := range entries {
+			o.ids = append(o.ids, id)
+		}
+		slices.Sort(o.ids)
+	})
+	return o.ids
+}
+
 type Directory struct {
-	broken bool
-	mu     sync.Mutex
-	file   string
-	lock   *flock.Flock
-	data   records
-	token  [32]byte
-	audit  *slog.Logger
+	broken                bool
+	mu                    sync.RWMutex
+	userOrder, groupOrder resourceOrder
+	file                  string
+	lock                  *flock.Flock
+	data                  records
+	token                 [32]byte
+	audit                 *slog.Logger
 }
 
 // OpenDirectory binds a directory to exactly one upstream provider. An
@@ -105,6 +126,13 @@ func (d *Directory) commit(next records) error {
 		d.broken = true
 		return err
 	}
+	// Apply publishes one change at a time. IDs never change in place.
+	if len(d.data.Users) != len(next.Users) {
+		d.userOrder = resourceOrder{}
+	}
+	if len(d.data.Groups) != len(next.Groups) {
+		d.groupOrder = resourceOrder{}
+	}
 	d.data = next
 	return nil
 }
@@ -114,8 +142,8 @@ func (d *Directory) Lookup(ctx context.Context, subject string) (Identity, uint6
 }
 
 func (d *Directory) LookupChecked(ctx context.Context, subject string) (Identity, uint64, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.broken || ctx.Err() != nil {
 		return Identity{}, 0, ErrUnavailable
 	}
@@ -463,8 +491,8 @@ func (r Resource) clone() Resource {
 }
 
 func (d *Directory) Read(ctx context.Context, kind ResourceKind, id string) (Resource, uint64, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.broken || ctx.Err() != nil {
 		return Resource{}, 0, ErrUnavailable
 	}
@@ -480,8 +508,8 @@ func (d *Directory) Read(ctx context.Context, kind ResourceKind, id string) (Res
 }
 
 func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.broken || ctx.Err() != nil {
 		return nil, 0, ErrUnavailable
 	}
@@ -489,27 +517,71 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 	if err != nil || q.Offset < 0 || q.Limit < 0 || q.Limit > 200 {
 		return nil, 0, ErrInvalid
 	}
+	order := &d.userOrder
+	if q.Kind == Groups {
+		order = &d.groupOrder
+	}
+	project := func(item Resource) Resource {
+		if q.OmitMembers && q.Kind == Groups {
+			item.Members = nil
+		}
+		return item.clone()
+	}
 	switch q.Field {
-	case "", "username", "displayname", "externalid", "id":
+	case "":
+		if q.Limit == 0 || q.Offset >= len(entries) {
+			return nil, len(entries), nil
+		}
+		ids := order.sorted(entries)[q.Offset:]
+		page := make([]Resource, min(q.Limit, len(ids)))
+		for i := range page {
+			page[i] = project(entries[ids[i]])
+		}
+		return page, len(entries), nil
+	case "id":
+		item, ok := entries[q.Value]
+		if !ok {
+			return nil, 0, nil
+		}
+		if q.Limit == 0 || q.Offset != 0 {
+			return nil, 1, nil
+		}
+		return []Resource{project(item)}, 1, nil
+	case "username", "displayname", "externalid":
 	default:
 		return nil, 0, ErrInvalid
 	}
-	var list []Resource
-	for _, e := range entries {
-		if q.Field == "" || map[string]string{"username": e.Name, "displayname": e.Display, "externalid": e.External, "id": e.ID}[q.Field] == q.Value {
-			list = append(list, e)
+
+	// Count every match but retain only the detached page. Single-result
+	// filters and count-only queries need no ordering.
+	var page []Resource
+	total := 0
+	visit := func(item Resource) {
+		value := item.Display
+		switch q.Field {
+		case "username":
+			value = item.Name
+		case "externalid":
+			value = item.External
+		}
+		if value != q.Value {
+			return
+		}
+		total++
+		if total > q.Offset && len(page) < q.Limit {
+			page = append(page, project(item))
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	offset := min(q.Offset, len(list))
-	page := slices.Clip(list[offset:min(offset+q.Limit, len(list))])
-	for i := range page {
-		if q.OmitMembers && q.Kind == Groups {
-			page[i].Members = nil
+	if q.Limit == 0 || q.Field == "externalid" || (q.Field == "username" && q.Kind == Users) {
+		for _, item := range entries {
+			visit(item)
 		}
-		page[i] = page[i].clone()
+	} else {
+		for _, id := range order.sorted(entries) {
+			visit(entries[id])
+		}
 	}
-	return page, len(list), nil
+	return page, total, nil
 }
 
 // Compact a detached roster in first-occurrence order, in linear time.

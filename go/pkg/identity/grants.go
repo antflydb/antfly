@@ -271,7 +271,7 @@ func (s *grantStore) exchange(ctx context.Context, key, replacement string, now 
 		observed = s.data.Refresh[key]
 		broken := s.broken
 		s.mu.Unlock()
-		if broken {
+		if broken || ctx.Err() != nil {
 			return Device{}, ErrUnavailable
 		}
 		if !observed.Until.After(transitionTime(now)) {
@@ -287,7 +287,9 @@ func (s *grantStore) exchange(ctx context.Context, key, replacement string, now 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.broken {
+	// A canceled waiter must not consume a still-valid one-time grant
+	// after a slow preparation or waiting for another snapshot write.
+	if s.broken || ctx.Err() != nil {
 		return Device{}, ErrUnavailable
 	}
 	at := transitionTime(now)

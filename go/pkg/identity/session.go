@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -381,6 +382,27 @@ func (t *databaseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil || resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Antfly-Auth-Error") != "stale_authorization" {
 		return resp, err
 	}
+	// The issuer can share a single pooled connection with the database.
+	// Release it before refreshing, but keep a rejected write (or failed
+	// refresh) readable. An unexpected large error remains a streaming 401.
+	const maxRejection = 8 << 10
+	if resp.ContentLength > maxRejection {
+		return resp, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRejection+1))
+	if err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	if len(body) > maxRejection {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+		return resp, nil
+	}
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	next, err := t.session.Refresh(r.Context(), token)
 	if err != nil || (r.Method != "GET" && r.Method != "HEAD") || (r.Body != nil && r.Body != http.NoBody) {
 		return resp, nil

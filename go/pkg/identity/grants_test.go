@@ -24,6 +24,52 @@ import (
 	"github.com/go-jose/go-jose/v4"
 )
 
+type delayedIssuer struct {
+	testRefreshIssuer
+	delay time.Duration
+}
+
+func (i delayedIssuer) Issue(id Identity, clientID string, at time.Time) (string, error) {
+	time.Sleep(i.delay)
+	return i.testRefreshIssuer.Issue(id, clientID, at)
+}
+
+func TestTokenRemainingLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sessions := &memorySessions{items: map[string]*Device{}}
+		s := Service{
+			dir: &Directory{data: records{
+				Users:    map[string]Resource{"u": {ID: "u", External: "subject", Active: new(true)}},
+				Versions: map[string]uint64{"u": 1},
+			}},
+			credentials: &localCredentials{sessions: sessions},
+			assignments: Assignments{Manual: map[string][]string{"u": {"reader"}}},
+			audit:       slog.New(slog.DiscardHandler),
+		}
+		redeem := func(delay time.Duration) *httptest.ResponseRecorder {
+			s.issuer = delayedIssuer{delay: delay}
+			sessions.items[digest("approved")] = &Device{Subject: "subject", UserID: "u", Version: 1, Expires: time.Now().Add(2 * Lifetime)}
+			form := url.Values{"grant_type": {deviceGrant}, "client_id": {client}, "device_code": {"approved"}}
+			r := httptest.NewRequest("POST", "/token", strings.NewReader(form.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			w := httptest.NewRecorder()
+			s.token(w, r)
+			return w
+		}
+		w := redeem(10*time.Second + 100*time.Millisecond)
+		var token struct {
+			Expires int `json:"expires_in"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &token) != nil || token.Expires != 289 {
+			t.Errorf("issuer advertised the wrong remaining lifetime: %d %s", w.Code, w.Body)
+		}
+		w = redeem(Lifetime)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "temporarily_unavailable") || sessions.items[digest("approved")] == nil {
+			t.Fatalf("expired token released or approval consumed: %d %s", w.Code, w.Body)
+		}
+	})
+}
+
 func TestFileCheckedDeviceAndRefreshRetry(t *testing.T) {
 	now := time.Now()
 	store, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
@@ -52,8 +98,8 @@ func TestFileCheckedDeviceAndRefreshRetry(t *testing.T) {
 	dir := &Directory{broken: true, data: records{Users: map[string]Resource{"fixture": {ID: "fixture", External: "user", Active: new(true)}}, Versions: map[string]uint64{"fixture": 1}}}
 	service := Service{dir: dir, credentials: file, issuer: testRefreshIssuer{}, assignments: Assignments{Manual: map[string][]string{"fixture": {"reader"}}}}
 	prepare := func(ctx context.Context, d Device) (Identity, error) {
-		id, _, err := service.prepareToken(ctx, d, true)
-		return id, err
+		token, err := service.prepareToken(ctx, d, true)
+		return token.user, err
 	}
 	next := digest(RandomID())
 	if err := file.RotateRefreshChecked(ctx, initial, next, now, prepare); !errors.Is(err, ErrUnavailable) {
@@ -450,6 +496,31 @@ func TestLedgerRefusesCorruptState(t *testing.T) {
 	if store, err := openGrants(path, "realm"); err == nil {
 		store.close()
 		t.Fatal("corrupt ledger opened")
+	}
+}
+
+func TestRefreshCanceledDuringPreparation(t *testing.T) {
+	g, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.close()
+	now := time.Now()
+	first, next := digest("first"), digest("next")
+	if err := g.issue(Device{UserID: "account", Subject: "upstream", Expires: now.Add(time.Minute)}, first, now); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = g.RotateRefreshChecked(ctx, first, next, now, func(context.Context, Device) (Identity, error) {
+		cancel()
+		return Identity{}, nil
+	})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("canceled rotation: %v", err)
+	}
+	if _, err := g.RotateRefresh(t.Context(), first, next, now); err != nil {
+		t.Fatalf("cancellation consumed the original grant: %v", err)
 	}
 }
 

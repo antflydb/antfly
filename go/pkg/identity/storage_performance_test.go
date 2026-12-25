@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -193,10 +194,15 @@ func TestStaleLoginRotation(t *testing.T) {
 			return
 		}
 		w.Header().Set("X-Antfly-Auth-Error", "stale_authorization")
-		w.WriteHeader(401)
+		send(w, 401, map[string]string{"code": "stale_authorization"})
 	}))
 	defer server.Close()
-	s := Session{Issuer: server.URL, Transport: server.Client().Transport, File: filepath.Join(t.TempDir(), "saved")}
+	// A combined gateway may share a single pooled connection with the
+	// issuer. The rejection body must release that connection before refresh.
+	base := server.Client().Transport.(*http.Transport).Clone()
+	base.MaxConnsPerHost = 1
+	defer base.CloseIdleConnections()
+	s := Session{Issuer: server.URL, Transport: base, File: filepath.Join(t.TempDir(), "saved")}
 	if err := writePrivate(s.File, savedLogin{s.Issuer, oauth2.Token{AccessToken: "a0", RefreshToken: "0", TokenType: "Bearer", Expiry: time.Now().Add(Lifetime)}}); err != nil {
 		t.Fatal(err)
 	}
@@ -227,12 +233,47 @@ func TestStaleLoginRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	var failure struct{ Code string }
+	if err := json.NewDecoder(resp.Body).Decode(&failure); err != nil || failure.Code != "stale_authorization" {
+		t.Fatalf("lost original write rejection: %v %q", err, failure.Code)
+	}
 	if resp.StatusCode != 401 || writes.Load() != 1 || refreshes.Load() != 2 {
 		t.Fatal("wrong write/recovery count")
 	}
 	if _, token, _, err := s.DatabaseCredential(t.Context()); err != nil || token != "a2" {
 		t.Fatal("stale cache", err)
+	}
+}
+
+func TestStaleLoginLargeRejection(t *testing.T) {
+	const origin = "https://db.example"
+	s := Session{Issuer: origin, File: filepath.Join(t.TempDir(), "saved")}
+	if err := writePrivate(s.File, savedLogin{origin, oauth2.Token{AccessToken: "a0", RefreshToken: "r0", TokenType: "Bearer", Expiry: time.Now().Add(Lifetime)}}); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat("upstream diagnostic", 4096)
+	var calls atomic.Int32
+	s.Transport = deadlineProbe(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{
+			StatusCode:    http.StatusUnauthorized,
+			Header:        http.Header{"X-Antfly-Auth-Error": {"stale_authorization"}},
+			ContentLength: -1, Body: io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+	transport, err := s.DatabaseTransport(origin, s.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: transport}).Get(origin + "/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || string(got) != body || resp.StatusCode != 401 || calls.Load() != 1 {
+		t.Fatalf("unexpected response: %d bytes, %d calls, %v", len(got), calls.Load(), err)
 	}
 }
 
@@ -344,5 +385,56 @@ func TestSCIMGroupProjection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFileDirectoryPageWork(t *testing.T) {
+	d := &Directory{file: filepath.Join(t.TempDir(), "directory"), data: records{Groups: make(map[string]Resource)}}
+	const n = 4096
+	for i := range n {
+		id := fmt.Sprintf("%05d", i)
+		d.data.Groups[id] = Resource{ID: id, External: id, Display: strconv.Itoa(i % 2), Members: []Member{{Value: "member"}}}
+	}
+	ctx := t.Context()
+	for _, tc := range []struct {
+		q     DirectoryQuery
+		total int
+		first string
+	}{
+		{DirectoryQuery{Kind: Groups, Limit: 0}, n, ""},
+		{DirectoryQuery{Kind: Groups, Limit: 1, Offset: n - 1, OmitMembers: true}, n, "04095"},
+		{DirectoryQuery{Kind: Groups, Field: "displayname", Value: "0", Limit: 1, Offset: n/2 - 1, OmitMembers: true}, n / 2, "04094"},
+		{DirectoryQuery{Kind: Groups, Field: "id", Value: "00001", Limit: 1, OmitMembers: true}, 1, "00001"},
+	} {
+		allocs := testing.AllocsPerRun(4, func() {
+			page, total, err := d.List(ctx, tc.q)
+			if err != nil || total != tc.total || len(page) != tc.q.Limit || (len(page) > 0 && (page[0].ID != tc.first || page[0].Members != nil)) {
+				t.Fatalf("query %+v got page %+v, total %d, err %v", tc.q, page, total, err)
+			}
+		})
+		if allocs > 3 {
+			t.Errorf("one page allocated %.0f times after warmup for %+v", allocs, tc.q)
+		}
+	}
+	// A deletion followed by an insert restores the count but changes the
+	// ordered keys. The page must also remain detached from the directory.
+	if _, err := d.Apply(ctx, DirectoryChange{Kind: Groups, ID: "00000", Remove: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Apply(ctx, DirectoryChange{Kind: Groups, Resource: Resource{External: "extra", Display: "extra"}}); err != nil {
+		t.Fatal(err)
+	}
+	page, total, err := d.List(ctx, DirectoryQuery{Kind: Groups, Limit: 2})
+	if err != nil || total != n || len(page) != 2 || page[0].ID == "" || page[0].ID == "00000" {
+		t.Fatalf("stale page: %+v, %d, %v", page, total, err)
+	}
+	for _, item := range page {
+		if len(item.Members) > 0 {
+			item.Members[0].Value = "changed"
+			stored, _, err := d.Read(ctx, Groups, item.ID)
+			if err != nil || stored.Members[0].Value != "member" {
+				t.Fatalf("page was not detached: %v", err)
+			}
+		}
 	}
 }
