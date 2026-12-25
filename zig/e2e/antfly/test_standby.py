@@ -2865,7 +2865,12 @@ def _check_promoted_source_revocation(client, verify, denied, check_revoked):
 
 
 def test_standby_promotion_preserves_context_vectors(
-    ha_cluster, monkeypatch, echo_generator, progressive_openai_embedder, request
+    ha_cluster,
+    monkeypatch,
+    echo_generator,
+    progressive_openai_embedder,
+    inference_reranker_server,
+    request,
 ):
     from conftest import InferenceEmbeddingServer
     from index_alias_qualification import swap
@@ -2876,6 +2881,10 @@ def test_standby_promotion_preserves_context_vectors(
     providers.callback(sparse_server.stop)
     cluster = ha_cluster
     api = _setup_context_standby(cluster, monkeypatch, echo_generator)
+    api.post(
+        "/tables/outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
     artifacts = "/tables/outputs/artifacts"
     api.put(
         f"{artifacts}/chunks/enrichment",
@@ -2952,6 +2961,27 @@ def test_standby_promotion_preserves_context_vectors(
         "fields": ["body"],
         "limit": 20,
     }
+    reranker = {
+        "provider": "antfly",
+        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "url": inference_reranker_server.url,
+        "field": "body",
+    }
+    public_rank = {**public, "reranker": reranker, "profile": True}
+    # Independently protect the provider input selector and the provenance
+    # of ranked candidates, even with just a public field in the response.
+    derived_rank = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "protected"},
+        "reranker": {**reranker, "field": "statement"},
+        "profile": True,
+        "limit": 20,
+    }
+    selector_rank = {
+        **public_rank,
+        "reranker": {**reranker, "field": "_artifacts.brief.statement"},
+    }
+    sparse_rank = {**public_rank, **sparse}
     hybrid = {**public, **search, "highlight": {"fields": ["body"]}}
     counts = [{**query, "count": True} for query in (search, sparse, alias)]
     hybrid_count = {**hybrid, "count": True}
@@ -3033,6 +3063,12 @@ def test_standby_promotion_preserves_context_vectors(
     echo_generator.stop()
     progressive_openai_embedder.stop()
 
+    def assert_reranked(client, query):
+        before = inference_reranker_server.requests_received
+        response = client.post(path, query)["responses"][0]
+        assert response["profile"]["reranker"]["documents_reranked"] > 0, response
+        assert inference_reranker_server.requests_received > before
+
     def verify(client):
         _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
         # The local chunk projection can finish after the vector index on promotion.
@@ -3048,6 +3084,8 @@ def test_standby_promotion_preserves_context_vectors(
         _as(client, "both_tables", "both_tables")
         for query in (search, sparse, alias):
             assert ready(client, keys, expected_ids, query=query)
+        for query in (derived_rank, sparse_rank):
+            assert_reranked(client, query)
         for query in aggregated:
             result = client.post(path, query)["responses"][0]
             buckets = result["aggregations"]["owners"]["buckets"]
@@ -3088,7 +3126,12 @@ def test_standby_promotion_preserves_context_vectors(
         visible = client.post(path, public)["responses"][0]["hits"]["hits"]
         assert [hit["_id"] for hit in visible] == ["seeded"]
         assert "protected" not in json.dumps(visible)
+        assert_reranked(client, public_rank)
+        before = inference_reranker_server.requests_received
         for query in (
+            selector_rank,
+            derived_rank,
+            sparse_rank,
             search,
             *counts,
             similar,
@@ -3109,6 +3152,7 @@ def test_standby_promotion_preserves_context_vectors(
                 "protected streamed",
             ):
                 assert marker not in response.text
+        assert inference_reranker_server.requests_received == before
 
     verify(api)
     check_revoked(api, denied)

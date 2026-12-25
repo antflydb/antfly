@@ -9731,6 +9731,16 @@ inherited API key produced the same denials. This drill exercises a
 revocation already present at capture. It does not test changing auth
 policy through the HA mutation gate.
 
+The same stripped CLI passed the context vector drill with a separate
+local reranker online. Before and after promotion, a reader with both
+grants could rerank generated statements and a sparse hybrid search.
+The test checked both the reported document count and provider calls.
+Restricted readers could rerank public text. Requests selecting a
+protected reranker field, generated text index or sparse candidate
+source returned HTTP 403 without another provider call. This included
+the inherited API key and a repeat after the promoted server refused
+an unreplicated grant change.
+
 The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
 removes the reader's table permission while a local model fixture is
 answering. The client receives HTTP 403 without the source or answer.
