@@ -51,7 +51,7 @@ echo "Statement qualification reports in $reports"
 if [[ "$stage" == release ]]; then
     # Exercise unfiltered recovery and scheduler suites before fault injection.
     zig build lib-raft-test antfly-raft-snapshot-publication-test \
-        -Dstatement-timeline=migrate -Dstatement-mounted-migration=true -Dstatement-terminal-trace=true \
+        -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
@@ -64,7 +64,7 @@ zig build "${targets[@]}" \
     -Dtest-filter="data raft immutable image prefix" \
     -Dtest-filter="apply rw lock VOPR ordered worker" \
     -Dtest-filter="lsm backend ordered late publication" \
-    -Dstatement-timeline=migrate -Dstatement-mounted-migration=true -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+    -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
@@ -133,7 +133,7 @@ unset ANTFLY_HOURLY_MEMORY_TRACE ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL A
     ANTFLY_HOURLY_BATCHES ANTFLY_HOURLY_PENDING ANTFLY_HOURLY_RESOURCES
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
     ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 \
-    ANTFLY_HOURLY_ACTIVATION_SCAN=migrate ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
+    ANTFLY_HOURLY_ACTIVATION_SCAN=fresh ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
     ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
 [[ -x "$ANTFLY_BIN" ]]
 runner=(uv run --project e2e/antfly python)
@@ -168,7 +168,7 @@ run_profile stress-medium
 # Require real post-seal handoff and drain every multi-shard decision.
 # The one-row freshness probe falls outside retirement trace accounting.
 (
-    export ANTFLY_STATEMENT_PHASES=1 ANTFLY_COMPARISON_ARM=migrate \
+    export ANTFLY_STATEMENT_PHASES=1 ANTFLY_COMPARISON_ARM=fresh \
         ANTFLY_COMPARISON_SIZE=small ANTFLY_COMPARISON_WORKLOAD=isolated \
         ANTFLY_READER_PERIOD_MS=0 ANTFLY_COMPARISON_REPORT="$reports/handoff.json"
     run_case test_hourly_comparison handoff test_hourly_comparison
@@ -178,7 +178,7 @@ run_profile stress-medium
 # finish its writes, read barriers and aggregations before release.
 ANTFLY_TEST_PARK_ORDERED_COMMIT=1 run_case test_ordered_storage_managed_isolation isolation-commit
 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
-# Probe empty-table migration independently of crash delivery. Preserve
+# Probe empty-table activation independently of crash delivery. Preserve
 # failures on both the continuous and ordinary setup polling paths.
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0

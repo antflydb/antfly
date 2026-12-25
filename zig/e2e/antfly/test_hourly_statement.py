@@ -303,37 +303,31 @@ def check_activation_probes(probes):
     )
 
 
-def check_fresh_setup(state, evidence):
-    # Fresh tables have no serving protocol before activation. Only allow
-    # the empty-table span rejection, evidenced by this one request's log.
-    # Any other unavailable response, or any legacy result, is a failure.
-    assert state in ("active", "http_503"), state
-    failures = re.findall(rb"statement_failure phase=(\w+) cause=(\w+)", evidence)
-    if state == "active":
-        assert not failures, failures
-        return
-    assert failures == [
-        (b"span", b"StorageReadTemporarilyUnavailable"),
-        (b"hosted_attempt", b"StorageReadTemporarilyUnavailable"),
-    ], failures
+def test_pending_create_waits_for_statement_readiness():
+    class Fixture:
+        def __init__(self):
+            self._created_tables = set()
+            self.reads = 0
 
+        def _check(self, response):
+            return response.json()
 
-def test_fresh_setup_requires_pending_span_evidence():
-    pending = (
-        b"statement_failure phase=span cause=StorageReadTemporarilyUnavailable\n"
-        b"statement_failure phase=hosted_attempt cause=StorageReadTemporarilyUnavailable\n"
+        def _request(self, method, path):
+            assert (method, path) == ("GET", "/tables/events")
+            self.reads += 1
+            return response(200, name="events", statement_ready=self.reads == 2)
+
+    def response(code, **fields):
+        result = requests.Response()
+        result.status_code = code
+        result._content = json.dumps(fields).encode()
+        return result
+
+    api = Fixture()
+    result = finish_create_table(
+        api, "events", response(202, status="committed_visibility_pending")
     )
-    check_fresh_setup("http_503", pending)
-    check_fresh_setup("active", b"")
-    for state, evidence in (
-        ("http_503", b""),
-        ("http_503", pending.replace(b"span", b"pin")),
-        ("query_503", pending),
-        ("active", pending),
-        ("legacy", b""),
-    ):
-        with pytest.raises(AssertionError):
-            check_fresh_setup(state, evidence)
+    assert api.reads == 2 and result["statement_ready"] is True
 
 
 def test_activation_failure_survives_successful_probe():
@@ -1612,14 +1606,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         deadline = started + 90
         probes = Counter()
         first_unavailable = {}
-        # Activation tests keep their stricter zero-unavailable contract.
-        fresh_setup = os.getenv(
-            "ANTFLY_HOURLY_ACTIVATION_SCAN"
-        ) == "fresh" and mode in ("tagged", "restart_indexed")
         while True:
-            if fresh_setup:
-                log = api._server.data_log_path
-                start_offset = log.stat().st_size
             response = api.s.post(
                 api.url + table + "/query",
                 json={
@@ -1643,10 +1630,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 # Record the same bounded phase diagnostics before teardown.
                 report_failure_phases()
             state = activated_read(response, shards)
-            if fresh_setup:
-                with log.open("rb") as stream:
-                    stream.seek(start_offset)
-                    check_fresh_setup(state, stream.read())
+            if os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh":
+                assert state == "active", (state, response.text[:512])
             probes[state] += 1
             if state in ("http_503", "query_503") and state not in first_unavailable:
                 # This synthetic table is still empty. Capture only the first
@@ -1690,8 +1675,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     check_statement_admission(path, boundaries)
                     check_activation_probes(probes)
                     return
-                if not fresh_setup:
-                    check_activation_probes(probes)
+                check_activation_probes(probes)
                 boundaries.append((path.stat().st_size, "seed"))
                 break
             if mode != "activation" or state != "legacy":

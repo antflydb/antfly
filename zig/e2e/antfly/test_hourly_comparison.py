@@ -737,6 +737,8 @@ def test_hourly_comparison(stateful_api):
         if observed.status_code != 404:
             info = api._check(observed)
             assert (info.get("name") or info.get("table_name")) == name
+            if arm == "fresh":
+                assert info.get("statement_ready") is True, info
             break
         missing += 1
         assert time.monotonic() - started < 30, "new table not visible"
@@ -767,18 +769,12 @@ def test_hourly_comparison(stateful_api):
         state = activated_read(response, shards)
         if state == ("active" if active else "legacy"):
             break
-        # Fresh tables must never answer on the legacy path, even once.
-        # Record unavailable responses separately during initial placement.
-        # Once active, every error counts against the measurement.
-        if arm == "fresh":
-            pending_reads[state] += 1
-            assert state in ("query_503", "http_503") and time.monotonic() < deadline, (
-                state,
-                pending_reads,
-                response.text[:512],
-            )
-        else:
-            assert active and state == "legacy" and time.monotonic() < deadline, state
+        # A completed fresh CREATE owes a serving reader on the first
+        # request. Only historical migration controls can start on legacy.
+        assert arm == "migrate" and state == "legacy" and time.monotonic() < deadline, (
+            state,
+            response.text[:512],
+        )
         time.sleep(0.25)
 
     activation_ms = round((time.monotonic() - started) * 1000)

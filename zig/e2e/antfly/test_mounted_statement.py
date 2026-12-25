@@ -36,7 +36,7 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="requires a disposable QuePaxa cluster and a timeline migration build",
+    reason="requires a disposable QuePaxa cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [{"backend": "quepaxa"}], indirect=True
@@ -47,8 +47,8 @@ def test_mounted_hourly_activation(three_by_three_backup_cluster):
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "migrate",
-    reason="requires a disposable Raft cluster and a timeline migration build",
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    reason="requires a disposable Raft cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [{"backend": "raft"}], indirect=True
@@ -60,7 +60,7 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
 
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="requires a disposable QuePaxa cluster and a timeline migration build",
+    reason="requires a disposable QuePaxa cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
@@ -119,7 +119,10 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
             response = session.post(url, json=query, timeout=15)
             state = activated_read(response, len(groups))
             probes[state] += 1
-            if state in ("http_503", "query_503"):
+            if state in ("http_503", "query_503") or (
+                os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") == "fresh"
+                and state != "active"
+            ):
                 pytest.fail(
                     f"Activation {dict(probes)} {response.text[:512]}\n{cluster.debug_logs()}"
                 )

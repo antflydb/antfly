@@ -710,8 +710,9 @@ def _create_cluster_table_when_admitted(
                         assert int(table["table_id"]) == expected_table_id, (
                             "observed table does not match the reserved publication"
                         )
-                    return remember_table(table)
-                if observed.status_code not in (404, 503):
+                    if table.get("statement_ready", True) is True:
+                        return remember_table(table)
+                elif observed.status_code not in (404, 503):
                     _check_response(observed)
                     raise AssertionError("unexpected table create observation")
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))

@@ -106,7 +106,9 @@ def finish_create_table(api, table_name: str, response, *, timeout_s: float = 30
         observed = api._request("GET", f"/tables/{table_name}")
         if observed.status_code == 200:
             last = api._check(observed)
-            if (last.get("name") or last.get("table_name")) == table_name:
+            if (last.get("name") or last.get("table_name")) == table_name and last.get(
+                "statement_ready", True
+            ) is True:
                 return last
         elif observed.status_code not in (404, 500, 503):
             api._check(observed)
