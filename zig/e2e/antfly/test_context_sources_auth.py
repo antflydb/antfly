@@ -4222,8 +4222,22 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    for table in ("links", "targets", "inputs"):
+    for table in ("links", "targets", "inputs", "bridge_inputs"):
         api.create_table(table, {"num_shards": num_shards})
+    bridge_marker = "restricted pulsar"
+    api.batch_write("bridge_inputs", {"inserts": {"secret": {"title": bridge_marker}}})
+    api.put(
+        "/tables/links/artifacts/bridge/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "bridge_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                },
+            },
+        ),
+    )
     marker = "restricted nebula"
     api.batch_write(
         "inputs", {"inserts": {"secret": {"title": marker, "org": "allowed"}}}
@@ -4261,6 +4275,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                 {"name": "records"},
                 {"name": "blocks"},
                 {"name": "notes"},
+                {"name": "through"},
             ],
         },
     )
@@ -4281,17 +4296,26 @@ def test_graph_target_rechecks_its_own_artifact_sources(
                             "cites": [edge],
                             "records": [qualified],
                             "notes": [{"target": "destination"}],
+                            "through": [{"target": "middle"}],
                         }
                     },
                 },
                 "destination": {"body": "wrong table"},
+                "middle": {
+                    "body": "public middle",
+                    "source": "secret",
+                    "_edges": {"manual": {"through": [{"target": "leaf"}]}},
+                },
+                "leaf": {"body": "public leaf"},
             },
-            "sync_level": "write",
+            "sync_level": "enrichments",
         },
     )
     reader = "target_reader"
     _create_user(
-        api, reader, [(table, "read") for table in ("links", "targets", "inputs")]
+        api,
+        reader,
+        [(table, "read") for table in ("links", "targets", "inputs", "bridge_inputs")],
     )
     path = "/tables/targets/documents/destination?fields=body,_artifacts"
     assert _wait_until(lambda: marker in str(api.get(path).get("_artifacts", {})))
@@ -4336,13 +4360,48 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             assert result.status_code == 200, result.text
             (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
             assert row["b"]["key"] == row["remote"]["key"] == "destination"
-            assert row["b"]["document"] == {"body": "wrong table"}
+            assert row["b"]["document"] == {"body": "wrong table", "_artifacts": {}}
             assert row["absent"] is None
             assert marker in str(row["remote"]["document"]["_artifacts"]["brief"])
         else:
             assert result.status_code == 403, result.text
             assert marker not in result.text
             assert '"graph_results"' not in result.text
+
+    def junction(allowed):
+        # The two endpoints read public fields. Only the middle binding
+        # consumes a generated artifact, from a separate source table.
+        query = _manual_match(mode="compute", target_table=None)
+        matches = query["graph_queries"]["matches"]
+        matches["match"]["nodes"]["a"]["filter"] = {"ids": ["origin"]}
+        matches["match"]["nodes"]["c"] = {}
+        matches["match"]["edges"] = [
+            {"from": "a", "to": "b", "types": ["through"]},
+            {"from": "b", "to": "c", "types": ["through"]},
+        ]
+        matches["return"]["bindings"].append("c")
+        evaluate = query.pop("evaluate")
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        assert result.status_code == 200, result.text
+        (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
+        assert row["b"]["document"] == {"body": "public middle"}
+        assert row["c"]["document"] == {"body": "public leaf"}
+        assert bridge_marker not in result.text
+        evaluate["compute"]["publication"] = {
+            "field": "b.document._artifacts.bridge.value"
+        }
+        query["evaluate"] = evaluate
+        result = api.request_raw("POST", "/tables/links/query", json=query)
+        if allowed:
+            assert result.status_code == 200, result.text
+            graph = result.json()["responses"][0]["graph_results"]["matches"]
+            assert bridge_marker in str(graph["computed"][0]["publication"])
+        else:
+            assert result.status_code == 403, result.text
+            assert (
+                bridge_marker not in result.text
+                and '"graph_results"' not in result.text
+            )
 
     def check(allowed):
         _as(api, reader, reader)
@@ -4407,7 +4466,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             assert result.status_code == 200, result.text
             (row,) = result.json()["responses"][0]["graph_results"]["matches"]["rows"]
             assert row["local"]["key"] == row["b"]["key"] == "destination"
-            assert row["local"]["document"] == {"body": "wrong table"}
+            assert row["local"]["document"] == {"body": "wrong table", "_artifacts": {}}
             assert row["missing"] is None
             assert marker in str(row["b"]["document"]["_artifacts"]["brief"])
         else:
@@ -4450,10 +4509,41 @@ def test_graph_target_rechecks_its_own_artifact_sources(
             )
         optional_target(allowed)
 
+    def public_ready():
+        response = walk(["body"])
+        if response.status_code == 503:
+            error = response.json()
+            if (
+                error.get("code") == "index_rebuilding"
+                and error.get("retryable") is True
+            ):
+                return False
+        response.raise_for_status()
+        return "public destination" in response.text and marker not in response.text
+
+    # Only wait for initial publication and public graph readiness, before
+    # changing grants. Every protected request gets a single attempt.
+    assert _wait_until(
+        _statement_containing(api, "links", "middle", "bridge", bridge_marker)
+    )
+    assert _wait_until(public_ready, timeout=60)
     check(True)
     check_key(True)
+    junction(True)
     permissions = f"/auth/v1/users/{reader}/permissions"
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.delete(permissions + "?resource=bridge_inputs&resourceType=table")
+    _as(api, reader, reader)
+    junction(False)
+    assert marker in str(api.get(path)["_artifacts"]["brief"])
+    api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+    junction(False)
+    assert marker in str(api.get(path)["_artifacts"]["brief"])
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.post(
+        permissions,
+        {"resource": "bridge_inputs", "resource_type": "table", "type": "read"},
+    )
     assert (
         api.request_raw(
             "DELETE", permissions + "?resource=inputs&resourceType=table"
@@ -4462,8 +4552,10 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     )
     check(False)
     check_key(False)
+    junction(True)
     _restart_artifact_cluster(api)
     check(False)
+    junction(True)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     if isinstance(api, _QuePaxaArtifactApi):
