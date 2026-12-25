@@ -864,7 +864,7 @@ def test_exclusive_voter_operation_and_plan_required(voter):
     fd = os.open(voter.root, os.O_DIRECTORY | os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
+        with pytest.raises(rotate.InvalidRotation, match="voter root is still open"):
             rotate.run([*voter.command, "--max-envelopes", "1"])
     finally:
         os.close(fd)

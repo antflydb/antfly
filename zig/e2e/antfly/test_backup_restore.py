@@ -497,9 +497,13 @@ def _check_frozen_roster(
     return consensus | _rotate_frozen_voter(cluster, replica, groups, ring, held, node)
 
 
-def _rewrap_consensus_disk(cluster, replica, node, root_id, shards, held, replacement):
+def _rewrap_consensus_disk(
+    cluster, replica, node, root_id, shards, held, replacement, *, expect_open=False
+):
     """Advance a pinned stopped rotation one envelope at a time."""
-    assert cluster.data_procs[cluster.data_node_ids.index(node)].poll() is not None
+    assert (
+        cluster.data_procs[cluster.data_node_ids.index(node)].poll() is None
+    ) == expect_open
     plan = cluster.root / f"consensus-{node}.json"
     completion = plan.with_suffix(".completed.json")
     command = [
@@ -534,6 +538,16 @@ def _rewrap_consensus_disk(cluster, replica, node, root_id, shards, held, replac
             ]
         )
         successor[setting] = str(path)
+
+    if expect_open:
+        result = subprocess.run(
+            command, env=cluster.process_env, capture_output=True, timeout=15
+        )
+        assert (
+            result.returncode != 0 and b"voter root is still open" in result.stderr
+        ), result.stderr[:256]
+        assert not result.stdout and not plan.exists()
+        return
 
     def invoke(*options):
         result = subprocess.run(
@@ -9400,7 +9414,15 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
 
 
 def _rewrap_stopped_groups(
-    cluster, root, groups, ring, successor, *, held=None, history_ring=None
+    cluster,
+    root,
+    groups,
+    ring,
+    successor,
+    *,
+    held=None,
+    history_ring=None,
+    expect_open=False,
 ):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
@@ -9427,6 +9449,14 @@ def _rewrap_stopped_groups(
 
     if held:
         command.extend(["--retained-keyring", history_ring])
+
+    if expect_open:
+        result = subprocess.run(command, capture_output=True, timeout=15)
+        assert (
+            result.returncode != 0 and b"voter root is still open" in result.stderr
+        ), result.stderr[:256]
+        assert not result.stdout and not plan.exists()
+        return
 
     def invoke(*args):
         result = subprocess.run([*command, *args], capture_output=True, timeout=60)
@@ -13612,6 +13642,15 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             )
             assert topology, cluster.debug_logs()
             (group,) = topology[1]
+            node = cluster.data_node_ids[0]
+            _rewrap_stopped_groups(
+                cluster,
+                cluster._data_volume(node) / f"data-{node}-replicas",
+                [group],
+                Path(cluster.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"]),
+                keyring(work / "unused-primary.json", "unused-primary"),
+                expect_open=True,
+            )
             docs = {"seed": {"body": "initial"}}
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=docs)
             # A second write observes the committed format barrier while
@@ -16519,9 +16558,40 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                 voters.append((str(node), disk, root_id, "WAL", "DATA", "PRIMARY"))
                 for compact in (True, False):
                     _assert_group_local_rows(cluster, topology, documents)
+                    _rewrap_consensus_disk(
+                        cluster,
+                        disk,
+                        node,
+                        root_id,
+                        [shard],
+                        {},
+                        replacement,
+                        expect_open=True,
+                    )
                     proc = cluster.data_procs[index]
                     proc.kill()
                     proc.wait(timeout=10)
+                    if index == 0 and compact:
+                        # A supervisor must not reopen this disk between
+                        # preflight and publication of a replacement envelope.
+                        import fcntl
+
+                        guard = os.open(disk, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            denied = subprocess.run(
+                                command(index),
+                                env=cluster.process_env,
+                                cwd=REPO_ROOT,
+                                capture_output=True,
+                                timeout=15,
+                            )
+                            assert (
+                                denied.returncode != 0
+                                and b"DataRootAlreadyOpen" in denied.stderr
+                            ), denied.stderr[-256:]
+                        finally:
+                            os.close(guard)
                     peers = set(range(3)) - {index}
                     _assert_group_local_rows(
                         cluster,

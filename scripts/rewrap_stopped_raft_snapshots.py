@@ -36,7 +36,7 @@ from recovery.native import native_report
 from recovery.raft_rotation import commitment
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
-from recovery.stopped_rotation import approved_plan, main, run_locked
+from recovery.stopped_rotation import approved_plan, main, run_locked, runtime_locks
 
 
 def reconcile(args, root, fd):
@@ -71,7 +71,10 @@ def reconcile(args, root, fd):
             and current_generations(pins.items()),
             "rotation inputs changed",
         )
-        return directory_envelope_members(root, track_payloads=True)[2]
+        # The native rewrap command acquires this same lock during each
+        # replacement. Release it between scans so the writer can enter.
+        with runtime_locks([root / "quepaxa-replica.lock"], "Raft snapshot"):
+            return directory_envelope_members(root, track_payloads=True)[2]
 
     digest_cache = {}
 

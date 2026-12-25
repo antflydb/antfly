@@ -54945,6 +54945,20 @@ pub fn runFromIterator(
     const effective_auth_enabled = auth_enabled or trusted_principal_secret != null;
 
     try ensureDirAndParent(setup_io.io(), resolved.replica_root_dir, resolved.replica_catalog_path);
+    // The offline primary and consensus rotators flock this exact directory.
+    // Hold it before any session, journal or table opens, including while a
+    // shard is unmounted. Per-replica genesis locks still fence native tools.
+    const data_root_guard: ?std.Io.Dir = switch (@import("builtin").os.tag) {
+        .linux, .macos => guard: {
+            const dir = try std.Io.Dir.cwd().openDir(setup_io.io(), resolved.replica_root_dir, .{ .iterate = true });
+            errdefer dir.close(setup_io.io());
+            const file: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+            if (!try file.tryLock(setup_io.io(), .exclusive)) return error.DataRootAlreadyOpen;
+            break :guard dir;
+        },
+        else => null,
+    };
+    defer if (data_root_guard) |dir| dir.close(setup_io.io());
     try fs_paths.createDirPathPortable(setup_io.io(), resolved.snapshot_root_dir);
     try fs_paths.createDirPathPortable(setup_io.io(), resolved.auth_store_root_dir);
 

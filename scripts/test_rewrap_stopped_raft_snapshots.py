@@ -511,3 +511,17 @@ def test_post_batch_hashes_only_changed_generations(stopped, tmp_path, monkeypat
     assert progress["pending"] == ["snapshots/state-27-2.snap"]
     # Each original is read once. Only the new inode requires a new digest.
     assert len(opens) == 3 and opens.count(active) == 1
+
+
+def test_snapshot_rotation_excludes_native_runtime(stopped):
+    import fcntl
+    from recovery.envelope_rotation import InvalidRotation
+
+    root, args, writes = stopped
+    with (root / "quepaxa-replica.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for command in (args[: args.index("--plan")], args, args + ["--advance"]):
+            with pytest.raises(InvalidRotation, match="still open"):
+                rotation.run(command)
+    assert not writes
+    assert rotation.run(args)["pending"]

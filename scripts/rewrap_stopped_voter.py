@@ -16,7 +16,6 @@
 """Plan or resume offline table, journal and session rewrap on one data voter."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -28,6 +27,7 @@ from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
+from recovery.stopped_rotation import with_voter_root
 from recovery.envelope_rotation import (
     InvalidRotation,
     authenticate_controls,
@@ -580,13 +580,7 @@ def run(argv=None):
         )
     else:
         require(args.retained_profile is None, "unexpected retained profile")
-    root = args.root.absolute()
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return reconcile(args, root, fd)
-    finally:
-        os.close(fd)
+    return with_voter_root(args, reconcile)
 
 
 if __name__ == "__main__":

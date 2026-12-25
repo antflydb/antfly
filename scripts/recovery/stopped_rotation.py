@@ -16,11 +16,13 @@
 """Resumable rotation of logged envelopes on one stopped voter."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 import subprocess
 
@@ -57,6 +59,7 @@ def reconcile_logged(
     targets,
     spec,
     inspect_mount,
+    check_locks,
     rewrap,
     family,
     packages=(),
@@ -117,6 +120,7 @@ def reconcile_logged(
         require_transfer_coverage(generations, packages)
         if family == "consensus":
             check_result_journals(root, generations, targets.values())
+        check_locks()
         mount = inspect_mount(root, generations, envelopes)
         if "mount_sha256" in spec:
             require(mount == spec["mount_sha256"], "rotation mount changed")
@@ -198,6 +202,7 @@ def reconcile_logged(
         name = pending.pop(0)
         target = targets[name]
         envelope = paths[name]
+        check_locks()
         rewrap(binary, envelope.parent, target.owner, *getattr(args, target.role))
         fresh = snapshot()
         # Atomic envelope replacement changes its parent directory timestamps.
@@ -222,17 +227,66 @@ def reconcile_logged(
     )
 
 
+@contextmanager
+def runtime_locks(locks, kind):
+    """Hold native runtime locks through inventory, mutation and verification."""
+    with ExitStack() as stack:
+        pins = {}
+        for path in locks:
+            require(
+                path.parent.resolve(strict=True) == path.parent,
+                "expected physical runtime lock directory",
+            )
+            handle = os.open(
+                path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+            )
+            stack.callback(os.close, handle)
+            info = os.fstat(handle)
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                f"invalid {kind} runtime lock",
+            )
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise InvalidRotation(f"{kind} voter is still open") from None
+            pins[path] = handle
+
+        def check_locks():
+            for path, handle in pins.items():
+                info = os.fstat(handle)
+                require(
+                    info.st_nlink == 1 and os.path.samestat(info, path.lstat()),
+                    f"{kind} runtime lock changed",
+                )
+
+        check_locks()
+        yield check_locks
+        check_locks()
+
+
 def run_locked(args, reconcile):
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)
         and (args.plan or not args.advance),
         "advance requires a pinned plan",
     )
+    return with_voter_root(args, reconcile)
+
+
+def with_voter_root(args, reconcile):
+    """Exclude the data host and other offline operations on the same inode."""
     root = args.root.absolute()
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return reconcile(args, root, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise InvalidRotation("voter root is still open") from None
+        require(os.path.samestat(os.fstat(fd), root.lstat()), "changed voter root")
+        result = reconcile(args, root, fd)
+        require(os.path.samestat(os.fstat(fd), root.lstat()), "changed voter root")
+        return result
     finally:
         os.close(fd)
 

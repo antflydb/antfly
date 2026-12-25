@@ -45,6 +45,24 @@ each owner and digest with the recovery keys and reconcile independently
 retained backups and snapshots before retiring a key. Collection alone
 cannot establish recovery or the completeness of the supplied disk list.
 
+## Exclude writers during offline data rotation
+
+On Linux and macOS the data server holds an exclusive lock on its replica
+root directory from startup until shutdown. The primary and QuePaxa
+consensus rotation commands take the same lock for planning, inspection
+and execution. A busy root stops either operation. Pause automatic
+restarts for the entire rotation, including the intervals between commands.
+Use the actual mounted directory on a filesystem that supports advisory
+locks. Keep independent fencing in place for older binaries and tools
+that do not take this lock.
+
+The QuePaxa consensus tool also locks each selected epoch directory,
+including when a compacted WAL lives below a generation selector. Raft
+snapshot rotation checks the native replica lock during each inventory
+scan. The native writer acquires that lock again for each replacement.
+Keep the voter stopped until all active and retained names have been
+verified with the approved keyrings.
+
 ## Rotate a stopped Raft catalog voter
 
 Stop the voter and exclude concurrent writers. Keep the plan, CLI and

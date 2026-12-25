@@ -32,6 +32,7 @@ from recovery.stopped_rotation import (
     reconcile_logged,
     rotation_parser,
     run_locked,
+    runtime_locks,
 )
 from recovery.evidence import validate_data_root, pin_inventory_file
 from recovery.quepaxa import Shard, consensus_mount_digest, data_directories
@@ -42,6 +43,18 @@ def reconcile(args, root, fd):
     directories = data_directories(
         args.node, args.incarnation.encode().hex(), args.root_id, shards
     )
+    # Genesis holds this lock on the epoch directory even when a
+    # compaction selector redirects the WAL into a generation below it.
+    locks = [
+        (root / t.path).parent / "quepaxa-replica.lock"
+        for t in directories
+        if t.role == "wal"
+    ]
+    with runtime_locks(locks, "consensus") as check_locks:
+        return rotate_locked(args, root, fd, shards, directories, check_locks)
+
+
+def rotate_locked(args, root, fd, shards, directories, check_locks):
     _, _, original, _ = directory_envelope_members(root, track_payloads=True)
     scope = os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE")
     labeled = [(t.path, t, None) for t in directories]
@@ -113,6 +126,7 @@ def reconcile(args, root, fd):
         spec=spec,
         inspect_mount=inspect_mount,
         rewrap=rewrap,
+        check_locks=check_locks,
         family="consensus",
         packages=[item.snapshot for item in selected.values()],
         audit_transfers=audit_transfers if selected else None,

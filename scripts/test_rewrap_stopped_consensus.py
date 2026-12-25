@@ -409,3 +409,67 @@ def test_consensus_preserves_frozen_envelopes(voter, tmp_path, fault):
         assert not final["pending"]
         assert final["retained_primary"] == approval["retained_primary"]
         assert key.read_bytes() == b"historical"
+
+
+@pytest.mark.parametrize("shard", SHARDS)
+def test_consensus_excludes_each_live_runtime(voter, shard):
+    import fcntl
+    from recovery.envelope_rotation import InvalidRotation
+
+    directory = (voter.root / shard.wal_path(shard.group, 4, shard.epoch)).parent
+    with (directory / "quepaxa-replica.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for command in (voter.command, voter.approved, voter.approved + ["--advance"]):
+            with pytest.raises(InvalidRotation, match="still open"):
+                rotate.run(command)
+    assert not voter.writes
+    assert rotate.run(voter.approved)["pending"]
+
+
+def test_consensus_lock_replacement_stops_first_write(voter, monkeypatch):
+    from recovery import stopped_rotation
+    from recovery.envelope_rotation import InvalidRotation
+
+    lock = voter.root / "group-13/node-4/quepaxa-replica.lock"
+    verify = stopped_rotation.inspect_rotation
+
+    def replace(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        lock.rename(voter.root.parent / "displaced.lock")
+        lock.touch()
+        return result
+
+    monkeypatch.setattr(stopped_rotation, "inspect_rotation", replace)
+    with pytest.raises(InvalidRotation, match="lock changed"):
+        rotate.run([*voter.approved, "--advance"])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+def test_invalid_runtime_lock_releases_earlier_shards(voter, kind):
+    import fcntl
+    from recovery.envelope_rotation import InvalidRotation
+
+    locks = [
+        (voter.root / shard.wal_path(shard.group, 4, shard.epoch)).parent
+        / "quepaxa-replica.lock"
+        for shard in sorted(SHARDS, key=lambda shard: shard.group)
+    ]
+    assert len(locks) > 1
+    target = voter.root.parent / "unrelated"
+    target.write_bytes(b"untouched")
+    invalid = locks[-1]
+    invalid.unlink()
+    if kind == "symlink":
+        invalid.symlink_to(target)
+    elif kind == "hardlink":
+        invalid.hardlink_to(target)
+    else:
+        invalid.mkdir()
+    with pytest.raises((OSError, InvalidRotation)):
+        rotate.run(voter.approved + ["--advance"])
+    assert target.read_bytes() == b"untouched"
+    assert not voter.writes
+    for path in locks[:-1]:
+        with path.open("rb") as prior:
+            fcntl.flock(prior, fcntl.LOCK_EX | fcntl.LOCK_NB)
