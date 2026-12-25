@@ -321,9 +321,14 @@ handoff to the coordinator group. Only that owner can accept the job.
 Bind the receipt to the entire request, including its original fence
 and ordered participant set. Use the caller's remaining deadline for
 placement refresh, transport, verification and response. Refresh routing
-only before dispatch. An ambiguous reply provides no revision receipt.
-Do not send a second handoff. The durable decision remains authoritative
-even when foreground delivery races a previously accepted job.
+only before dispatch. An ambiguous reply provides no proof of acceptance.
+Never send a second handoff. Before foreground completion retires the
+decision, use the existing bounded participant reader to recover the
+commit instant independently. Verify the original fence, decision ID,
+commit version, coordinator ordinal and ordered roster. Return a proven
+floor on either a pending or a completed response. If that read also
+fails, preserve the known commit result without inventing a floor.
+A recovered floor never authorizes skipping foreground delivery.
 
 If a leader cannot validate or schedule the handoff, continue delivery
 in the foreground. Never abort or replay the mutation after commit.
@@ -373,6 +378,66 @@ Qualification must still include contention for storage and peer RPCs.
   cross-shard commits. Record CPU and wall time separately. These are
   targets, not measurements. Reject any mixed batch, wrong bucket,
   unauthorized result, avoidable timeout or avoidable 503.
+
+#### Main qualification at `9d32331573` including `d5a7983e95`
+
+| Acceptance check | Evidence | Status |
+|---|---|---|
+| Pinned storage cancellation and cold sort admission | Run 1687 passed 192 tests | Main targeted pass |
+| Verified commit floor independent of worker acceptance | Run 1690 passed 102 build steps and 82 tests, including failed readback and recovered floor | Main targeted pass |
+| Raft proposal, per-write minimum and crash recovery | Run 1691 passed both fixtures, 21 live decisions retired, zero pending. The 20 rotations measured 154 ms proposal p99 and 147 ms minimum-read p99 | Small debug fixture |
+| QuePaxa disjoint voters | Run 1692 passed proposal and lost reply. One dispatch, independently verified floor, coordinator replacement and reads through all frontends | Main targeted pass |
+| Concurrent correctness | Run 1693 passed 238 small and 511 medium reads without waits or failures | Main targeted pass |
+| Full #2164 workload | Run 1694 passed 27,801 reads over 1,200 replacements across 16 shards and 120,000 rows. Zero public failures or incorrect buckets. All 1,224 decisions retired. Up to 14 commits during one scan | Main debug correctness pass |
+| Idle optimized comparison | Competing compiler processes, high load and insufficient free space for three more fresh builds | Open |
+
+Run 1694 used the stripped debug binary built with
+`zig build antfly-api-ranked-cohort-test antfly -Dstatement-terminal-trace=true -Dstatement-timeline=fresh -Dstrip=true -j1`.
+The four-reader phase lasted 748.391 seconds. The 27,607 materialized
+reads measured 746 ms p99, the 194 forced scans 16,961 ms p99, and
+full-index writes 3,484 ms p99. 32 internal recovery reads reported
+unavailable (14 participant, 11 driver busy, four completed prefix, three
+initial proof). Separate host pressure from execution cost before drawing
+a performance conclusion. Default activation and backport remain open.
+
+#### Local admission and measurement evidence on main
+
+- Cold dynamic sort discovery can request a zero-work preflight to open a
+  resident handle. Apply the same installed-timeline, local owner and
+  completed-prefix requirements as statement admission. Keep remote
+  leader selection unchanged. The probe never supplies a query reader.
+  Validate the statement independently. Keep the QuePaxa schema-open
+  barrier when the catalog descriptor still needs proof of local replay.
+- Parallel hydration passes the statement deadline and cancellation
+  explicitly to storage permit admission, including temporal corrections,
+  numeric reductions, highlights and vector window lookups. A projection
+  is optional. A worker cannot rely on inherited thread-local state.
+  Run 1687 passed the saturated queue and permit-return regression among
+  110 storage tests. Run 1685 passed 129 build steps including 77 ranked
+  cohort checks before the cold sort change.
+- Run 1687 passed all 116 steps and 192 tests after the sort change.
+  Run 1688 completed 1,002 materialized and 262 forced histogram reads,
+  both final queries and both sentinel checks. All 21 decisions retired.
+  This small debug run missed all four timing targets under contention.
+  One full-index batch returned pending after 7.1 seconds and confirmed
+  after 9.7 seconds. The largest recorded delivery phase took 6.2 seconds.
+- Run 1689 caught a pending response without a revision on proposal 21.
+  The server logged a commit and deferred participant acknowledgement.
+  The log does not identify why handoff failed. Require a different
+  revision after each rotation and use a 97th row to make the previous
+  version distinguishable even when all shards are internally consistent.
+- The comparison harness records process CPU deltas for the data and
+  metadata servers and elapsed wall time. Isolated mode samples between
+  readers and writers. Concurrent mode includes the reader drain.
+  CPU includes background work. Interpret short intervals with care on
+  systems reporting whole seconds. Run 1686 on the stripped debug build
+  returned 60 exact materialized results and 20 exact scans before 20
+  replacements on four shards. This validates instrumentation only.
+- Inspect `p99_observations` with the raw route counts and outcomes.
+  Missing acquisition traces remain unknown. Count confirmed writes
+  separately from the initial acknowledgement. Exclude fallback scans
+  from materialized latency. Require the full workload and host checks
+  above before making a performance claim.
 
 Use the same three acceptance tests across every engine and operator.
 Keep the existing statement transaction as the single owner of readers.
