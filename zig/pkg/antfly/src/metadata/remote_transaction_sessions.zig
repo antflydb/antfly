@@ -47,7 +47,7 @@ pub const Runtime = struct {
         self.durable = sessions.DurableSessionStore.initRuntime(a, &self.store);
         self.durable.routing_access = .{
             .ptr = &self.adapter_store,
-            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled },
+            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled, .get_owned = getOwned },
         };
     }
 
@@ -63,6 +63,21 @@ pub const Runtime = struct {
         request.sql_command_fence = null;
         request.sql_completion = null;
         return self.source.call(self.source.ptr, a, request, input);
+    }
+
+    fn getOwned(ptr: *anyopaque, a: A, context: Context, key: []const u8) !?[]u8 {
+        const store: *adapter.Store = @ptrCast(@alignCast(ptr));
+        const self: *Runtime = @ptrCast(@alignCast(store.host.ptr));
+        const encoded = try wire.encodeBytes(a, key);
+        defer a.free(encoded);
+        const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .{ .get = encoded } } });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        defer value.deinit();
+        const identity = value.value.cut.identity;
+        if (identity.group == 0 or std.mem.allEqual(u8, &identity.incarnation, 0))
+            return error.InvalidTransactionSessionRecord;
+        return Read.decodePoint(a, value.value, encoded);
     }
 
     fn open(ptr: *anyopaque, a: A, context: Context) !adapter.Host.Snapshot {
@@ -180,9 +195,14 @@ const Read = struct {
         defer a.free(encoded);
         const value = try self.query(a, .{ .get = encoded });
         defer value.deinit();
-        const entry = value.value.entry orelse return error.NotFound;
+        return (try decodePoint(self.arena.allocator(), value.value, encoded)) orelse error.NotFound;
+    }
+
+    fn decodePoint(a: A, result: wire.ReadResult, encoded: []const u8) !?[]u8 {
+        if (result.count != null) return error.InvalidTransactionSessionRecord;
+        const entry = result.entry orelse return null;
         if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
-        return wire.decodeBytes(self.arena.allocator(), entry.value, record.max_bytes + record.max_receipt_growth);
+        return try wire.decodeBytes(a, entry.value, record.max_bytes + record.max_receipt_growth);
     }
 
     fn contains(ptr: *anyopaque, key: []const u8) !bool {
@@ -313,6 +333,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         lag_once: bool = false,
         interrupt_scans: usize = 0,
         interrupt_gets: usize = 0,
+        malformed: ?wire.ReadResult = null,
+        reads: usize = 0,
         quorum_gets: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
@@ -321,6 +343,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
             try std.testing.expect(request.setting_admin);
             switch (input) {
                 .transaction_session_read => |query| {
+                    self.reads += 1;
+                    if (self.malformed) |result| return std.json.Stringify.valueAlloc(a, result, .{});
                     if (query.selection == .scan and self.interrupt_scans != 0) {
                         self.interrupt_scans -= 1;
                         var advanced = query.cut.?;
@@ -400,6 +424,25 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         try write.put("receipt", "\x00\x80\xff");
         try write.commit();
     }
+    const access = second.durable.routing_access.?;
+    const before = fixture.reads;
+    const bytes = (try access.getOwned(a, .{}, "receipt")).?;
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("\x00\x80\xff", bytes);
+    try std.testing.expect((try access.getOwned(a, .{}, "absent")) == null);
+    try std.testing.expectEqual(before + 2, fixture.reads);
+    try std.testing.expectEqual(@as(usize, 2), fixture.quorum_gets);
+    fixture.quorum_gets = 0;
+    const cut: wire.Cut = .{ .identity = Fixture.identity, .epoch = 1 };
+    for ([_]wire.ReadResult{
+        .{ .cut = cut, .entry = .{ .key = "b3RoZXI", .value = "" } },
+        .{ .cut = cut, .count = 0 },
+        .{ .cut = .{ .identity = .{ .group = 7, .incarnation = @splat(0) }, .epoch = 1 } },
+    }) |invalid| {
+        fixture.malformed = invalid;
+        try std.testing.expectError(error.InvalidTransactionSessionRecord, access.getOwned(a, .{}, "receipt"));
+    }
+    fixture.malformed = null;
     try std.testing.expectError(error.SessionLeaseLost, old_read.get("receipt"));
     var current = try second.store.beginRead();
     defer current.abort();

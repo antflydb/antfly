@@ -1652,9 +1652,23 @@ pub const DurableSessionStore = struct {
         pub const VTable = struct {
             read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.ReadTxn,
             write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.WriteTxn,
+            get_owned: ?*const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const u8) anyerror!?[]u8 = null,
         };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
+        /// One independent observation. Never combine separate calls to
+        /// reconstruct a coherent multi-key read or a conditional write.
+        pub fn getOwned(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, key: []const u8) !?[]u8 {
+            if (self.vtable.get_owned) |get|
+                return Boundary.call("get_owned", self.boundary_dispatch, get, .{ self.ptr, alloc, context, key });
+            var txn = try self.read(alloc, context);
+            defer txn.abort();
+            const bytes = txn.get(key) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            return try alloc.dupe(u8, bytes);
+        }
         fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.ReadTxn {
             return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context });
         }
