@@ -51,9 +51,11 @@ func SealTenantBackup(raw, key []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeTenantBackup(raw); err != nil {
+	a, err := decodeTenantBackup(raw)
+	if err != nil {
 		return nil, err
 	}
+	a.Snapshot.clearRows()
 	return aead.Seal(nil, nil, raw, []byte(snapshotDomain)), nil
 }
 
@@ -69,7 +71,13 @@ func OpenTenantBackup(sealed, key []byte, tenant, source string) ([]byte, error)
 		return nil, errTenantBackup
 	}
 	a, err := decodeTenantBackup(raw)
-	if err != nil || a.Snapshot.TenantID != tenant || a.Snapshot.Source != source {
+	if err != nil {
+		clear(raw)
+		return nil, errTenantBackup
+	}
+	a.Snapshot.clearRows()
+	if a.Snapshot.TenantID != tenant || a.Snapshot.Source != source {
+		clear(raw)
 		return nil, errTenantBackup
 	}
 	return raw, nil
@@ -160,6 +168,7 @@ func (c *AntflyClient) WriteTenantLogSegment(ctx context.Context, w io.Writer, r
 	if err != nil {
 		return err
 	}
+	defer a.Snapshot.clearRows()
 	s := tenantSegmentWriter{w: w, aead: aead, checksum: a.Checksum}
 	return c.streamTenantLog(ctx, a.Snapshot, s.begin, s.entry)
 }
@@ -178,6 +187,7 @@ func ApplyTenantLogSegment(ctx context.Context, r io.Reader, raw, key []byte) ([
 	if err != nil {
 		return nil, err
 	}
+	defer a.Snapshot.clearRows()
 	if err := replayTenantSegment(ctx, r, aead, a.Checksum, a.Snapshot.Cursor, a.Snapshot.applyEntry); err != nil {
 		return nil, err
 	}

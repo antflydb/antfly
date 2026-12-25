@@ -96,6 +96,7 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 		if err != nil {
 			return errTenantBackup
 		}
+		clear(data)
 		if len(data) > maxSnapshotPageBytes {
 			return errTenantPageSize
 		}
@@ -247,6 +248,53 @@ func (frames *tenantFrameBuffer) preflight(ctx context.Context, r io.ReadSeeker,
 		return nil, err
 	}
 	return s, nil
+}
+
+// MigrateTenantBackup converts a complete in-memory BackupTenantDocuments
+// archive into the same encrypted stream as WriteTenantSnapshot. Supply the
+// trusted SHA-256 of the exact plaintext input, independently of its internal
+// checksum. The caller owns raw and key and should clear them after use.
+// This requires memory for the decoded archive. Discard partial output on
+// error and verify a durable replacement before retiring the plaintext.
+func MigrateTenantBackup(ctx context.Context, dst io.Writer, raw []byte, tenant, source string, key []byte, sourceSHA256 string) (TenantLogCursor, error) {
+	var zero TenantLogCursor
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if dst == nil || !validPublicationDigest(sourceSHA256) {
+		return zero, errTenantBackup
+	}
+	digest := sha256.Sum256(raw)
+	if hex.EncodeToString(digest[:]) != sourceSHA256 {
+		return zero, errTenantBackup
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return zero, err
+	}
+	archive, err := decodeTenantBackup(raw)
+	if err != nil {
+		return zero, err
+	}
+	s := archive.Snapshot
+	defer s.clearRows()
+	if s.TenantID != tenant || s.Source != source {
+		return zero, errTenantBackup
+	}
+	keys, err := s.restoreKeys(ctx)
+	if err != nil {
+		return zero, err
+	}
+	out, err := newTenantSnapshotPageWriter(dst, aead, source, tenant, s.TenantColumn, s.Cursor)
+	if err != nil {
+		return zero, err
+	}
+	for _, k := range keys {
+		if err := out.put(ctx, k, s.Rows[k]); err != nil {
+			return zero, err
+		}
+	}
+	return out.finish(ctx)
 }
 
 // RekeyTenantSnapshot authenticates an immutable snapshot against a trusted

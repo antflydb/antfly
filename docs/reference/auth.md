@@ -1550,6 +1550,22 @@ after the SDK succeeds and the output is durably flushed and closed.
   exactly the same file after an interruption. Use `FollowTenantLog`
   with the saved cursor for subsequent replication.
 
+**Migrating an in-memory archive.** Use
+`sdk.MigrateTenantBackup(ctx, writer, archive, tenantID, source, key, sourceSHA256)`
+to convert a complete plaintext archive from `BackupTenantDocuments`
+or `AdvanceTenantBackup` into the encrypted `WriteTenantSnapshot` format.
+Supply the trusted lowercase SHA-256 of the exact input bytes recorded
+at export. The embedded checksum alone cannot establish provenance.
+The SDK validates the tenant, source and checksum before writing the
+first frame. It sorts the keys in memory and preserves the log cursor.
+Keep room for the input and decoded archive. No plaintext staging file
+is required. Clear caller-owned plaintext and key buffers after use.
+
+Discard partial output on any error. Record the ciphertext digest
+separately, verify the durable file with `VerifyTenantBackupInventory`,
+and perform a cold restore before retiring the original. Start a new
+incremental chain from that encrypted file.
+
 **Incremental recovery with bounded memory.** Start with a file from
 `WriteTenantSnapshot`. With source replication permission and
 `raw_changes` enabled on the table and grant, call

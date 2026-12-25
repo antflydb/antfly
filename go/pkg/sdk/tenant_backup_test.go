@@ -492,8 +492,8 @@ func TestTenantRotatingStream(t *testing.T) {
 	}
 	dir := args[2]
 	switch args[0] {
-	case "tenant-stream-export":
-		exportTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), dir, auth.Key, auth.SegmentKey)
+	case "tenant-stream-export", "tenant-stream-migrate":
+		exportTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), dir, auth.Key, auth.SegmentKey, args[0] == "tenant-stream-migrate")
 	case "tenant-stream-merge":
 		mergeTenantStream(t, dir, auth.Key, auth.SegmentKey, auth.DestinationKey, auth.Pins)
 	case "tenant-stream-rekey":
@@ -521,11 +521,25 @@ func TestTenantRotatingStream(t *testing.T) {
 	}
 }
 
-func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key, segmentKey []byte) {
+func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key, segmentKey []byte, migrate bool) {
 	ctx := t.Context()
 	base := createTenantStreamFile(t, dir, "base")
 	baseHash := sha256.New()
-	if _, err := c.WriteTenantSnapshot(ctx, io.MultiWriter(base, baseHash), "tenant_docs", 3, key); err != nil {
+	dst := io.MultiWriter(base, baseHash)
+	if migrate {
+		// Capture the trusted source pin directly at export. Never stage
+		// the in-memory plaintext archive in the recovery directory.
+		raw, err := c.BackupTenantDocuments(ctx, "tenant_docs", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := fmt.Sprintf("%x", sha256.Sum256(raw))
+		_, err = MigrateTenantBackup(ctx, dst, raw, "t0", "tenant_docs", key, pin)
+		clear(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if _, err := c.WriteTenantSnapshot(ctx, dst, "tenant_docs", 3, key); err != nil {
 		t.Fatal(err)
 	}
 	// One SDK transaction spans the old admission limit and two log
@@ -1094,5 +1108,140 @@ func TestTenantRestoreProbeBackoff(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestMigrateTenantBackup(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := NewTenantPartition("t0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, 1, 128, 129} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			s := tenantSnapshot{Version: 1, TenantID: "t0", TenantColumn: "account", Source: "docs",
+				Cursor: TenantLogCursor{Scope: "private-scope", After: 37}, Rows: map[string]json.RawMessage{}}
+			for i := n; i > 0; i-- {
+				k, err := part.Key(fmt.Sprintf("row-%04d", i))
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.Rows[k] = json.RawMessage(fmt.Sprintf(`{"account":"t0","private-value":9007199254740993,"i":%d}`, i))
+			}
+			raw, err := s.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pin := fmt.Sprintf("%x", sha256.Sum256(raw))
+			var dst bytes.Buffer
+			cursor, err := MigrateTenantBackup(t.Context(), &dst, raw, "t0", "docs", key, pin)
+			if err != nil || cursor != s.Cursor || fmt.Sprintf("%x", sha256.Sum256(raw)) != pin {
+				t.Fatal(cursor, err)
+			}
+			if bytes.Contains(dst.Bytes(), []byte("private-")) {
+				t.Fatal("plaintext marker")
+			}
+			ciphertext := dst.Bytes()
+			info, err := readTenantSnapshot(t.Context(), bytes.NewReader(ciphertext), aead, "t0", "docs", nil, func(_ int, page *TenantExportPage) error {
+				for k, doc := range page.Rows {
+					if !bytes.Equal(doc, s.Rows[k]) {
+						t.Fatal("changed document")
+					}
+				}
+				return nil
+			})
+			if err != nil || info.rows != n || info.cursor != s.Cursor || info.terminal != uint64((n+127)/128) {
+				t.Fatal(info, err)
+			}
+			p := TenantBackupPin{SHA256: fmt.Sprintf("%x", sha256.Sum256(ciphertext)), KeyReference: "tenant", KeyVersion: "4"}
+			inv, err := VerifyTenantBackupInventory(t.Context(), "t0", "docs", bytes.NewReader(ciphertext), p, nil, nil, func(context.Context, string, string) ([32]byte, error) { return [32]byte(key), nil })
+			if err != nil || inv.BaseRows != n || inv.End != s.Cursor {
+				t.Fatal(inv, err)
+			}
+		})
+	}
+}
+
+func TestMigrateTenantBackupRejectsUnapprovedInput(t *testing.T) {
+	s := tenantSnapshot{Version: 1, TenantID: "t0", TenantColumn: "owner", Source: "docs", Cursor: TenantLogCursor{Scope: "scope", After: 8}, Rows: map[string]json.RawMessage{}}
+	raw, err := s.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := fmt.Sprintf("%x", sha256.Sum256(raw))
+	broken := bytes.Replace(raw, []byte(`"after":8`), []byte(`"after":9`), 1)
+	key := bytes.Repeat([]byte{3}, 32)
+	ctx := t.Context()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, test := range []struct {
+		ctx                 context.Context
+		raw, key            []byte
+		tenant, source, pin string
+	}{
+		{ctx, raw, key, "t0", "docs", ""},
+		{ctx, raw, key, "t0", "docs", strings.Repeat("e", 64)},
+		{ctx, raw, key, "t1", "docs", pin},
+		{ctx, raw, key, "t0", "wrong", pin},
+		{ctx, raw, key[:31], "t0", "docs", pin},
+		{cancelled, raw, key, "t0", "docs", pin},
+		{ctx, broken, key, "t0", "docs", fmt.Sprintf("%x", sha256.Sum256(broken))},
+	} {
+		var dst bytes.Buffer
+		cursor, err := MigrateTenantBackup(test.ctx, &dst, test.raw, test.tenant, test.source, test.key, test.pin)
+		if err == nil || cursor != (TenantLogCursor{}) || dst.Len() != 0 {
+			t.Fatal("published invalid input", cursor, err)
+		}
+	}
+}
+
+type interruptedTenantMigration struct {
+	buf    bytes.Buffer
+	writes int
+}
+
+func (w *interruptedTenantMigration) Write(data []byte) (int, error) {
+	w.writes++
+	if w.writes == 3 { // Only part of the terminal frame reaches the destination.
+		data = data[:len(data)/2]
+	}
+	return w.buf.Write(data)
+}
+
+func TestMigrateTenantBackupPublication(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	s := tenantSnapshot{Version: 1, TenantID: "t0", TenantColumn: "owner", Source: "docs", Cursor: TenantLogCursor{Scope: "scope", After: 8}, Rows: map[string]json.RawMessage{}}
+	for _, size := range []int{8, maxSnapshotPageBytes} {
+		s.Rows["t/dDA/YQ"] = json.RawMessage(`{"owner":"t0","value":"` + strings.Repeat("x", size) + `"}`)
+		raw, err := s.encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := fmt.Sprintf("%x", sha256.Sum256(raw))
+		var dst interruptedTenantMigration
+		cursor, err := MigrateTenantBackup(t.Context(), &dst, raw, "t0", "docs", key, pin)
+		if err == nil || cursor != (TenantLogCursor{}) {
+			t.Fatal("published partial snapshot")
+		}
+		if size == maxSnapshotPageBytes {
+			if dst.writes != 0 {
+				t.Fatal("oversized row reached writer")
+			}
+			continue
+		}
+		if !errors.Is(err, io.ErrShortWrite) || dst.writes != 3 {
+			t.Fatal(err)
+		}
+		aead, err := tenantBackupCipher(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readTenantSnapshot(t.Context(), &dst.buf, aead, "t0", "docs", nil, nil); err == nil {
+			t.Fatal("missing terminal frame accepted")
+		}
 	}
 }

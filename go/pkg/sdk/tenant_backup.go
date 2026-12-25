@@ -126,6 +126,7 @@ func (s tenantSnapshot) checksum() (string, error) {
 		return "", err
 	}
 	sum := sha256.Sum256(data)
+	clear(data)
 	return hex.EncodeToString(sum[:]), nil
 }
 
@@ -137,13 +138,22 @@ func (s tenantSnapshot) encode() ([]byte, error) {
 	return json.Marshal(tenantArchive{Snapshot: s, Checksum: sum})
 }
 
+// Clear owned decoded JSON buffers, never the caller's archive bytes.
+func (s tenantSnapshot) clearRows() {
+	for _, doc := range s.Rows {
+		clear(doc)
+	}
+}
+
 func decodeTenantBackup(raw []byte) (*tenantArchive, error) {
 	var a tenantArchive
 	if jsonv2.Unmarshal(raw, &a, jsonv2.RejectUnknownMembers(true)) != nil {
+		a.Snapshot.clearRows()
 		return nil, errTenantBackup
 	}
 	sum, err := a.Snapshot.checksum()
 	if err != nil || sum != a.Checksum {
+		a.Snapshot.clearRows()
 		return nil, errTenantBackup
 	}
 	return &a, nil
@@ -156,6 +166,7 @@ func decodeTenantBackup(raw []byte) (*tenantArchive, error) {
 func (c *AntflyClient) BackupTenantDocuments(ctx context.Context, table string, limit int) ([]byte, error) {
 	var pos *TenantExportCursor
 	s := tenantSnapshot{Version: 1, Source: table, Rows: make(map[string]json.RawMessage)}
+	defer s.clearRows()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -191,6 +202,7 @@ func (c *AntflyClient) AdvanceTenantBackup(ctx context.Context, raw []byte) ([]b
 	if err != nil {
 		return nil, err
 	}
+	defer a.Snapshot.clearRows()
 	if err := c.streamTenantLog(ctx, a.Snapshot, nil, a.Snapshot.applyEntry); err != nil {
 		return nil, err
 	}
@@ -271,9 +283,11 @@ func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
 		return err
 	}
 	for _, k := range e.Deletes {
+		clear(s.Rows[k])
 		delete(s.Rows, k)
 	}
 	for k, v := range e.Inserts {
+		clear(s.Rows[k])
 		s.Rows[k] = v
 	}
 	s.Cursor.After = e.Sequence
@@ -375,6 +389,25 @@ func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req 
 	return previous, ErrTenantOperationUnavailable
 }
 
+// Both restore and migration must reject an oversized row before
+// publishing a checkpoint or writing a stream header.
+func (s tenantSnapshot) restoreKeys(ctx context.Context) ([]string, error) {
+	keys := make([]string, 0, len(s.Rows))
+	for key, v := range s.Rows {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if tenantRowUpperBound(key, v)+2 > maxSnapshotPageBytes {
+			if _, err := tenantRowEncodedSize(key, v); err != nil {
+				return nil, err
+			}
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys, ctx.Err()
+}
+
 // RestoreTenantDocuments loads an archive into a pristine managed tenant
 // destination. Keep that destination private through completion. Each page
 // commits with its checkpoint. Retry with the same bytes after interruption.
@@ -384,16 +417,11 @@ func (c *AntflyClient) RestoreTenantDocuments(ctx context.Context, table string,
 		return 0, err
 	}
 	s := a.Snapshot
-	keys := make([]string, 0, len(s.Rows))
-	for key, v := range s.Rows {
-		if tenantRowUpperBound(key, v)+2 > maxSnapshotPageBytes {
-			if _, err := tenantRowEncodedSize(key, v); err != nil {
-				return 0, err
-			}
-		}
-		keys = append(keys, key)
+	defer s.clearRows()
+	keys, err := s.restoreKeys(ctx)
+	if err != nil {
+		return 0, err
 	}
-	sort.Strings(keys)
 	req := tenantRestoreRequest{TenantID: s.TenantID, TenantColumn: s.TenantColumn, Archive: a.Checksum, Total: len(keys)}
 	var progress tenantRestoreProgress
 	for {

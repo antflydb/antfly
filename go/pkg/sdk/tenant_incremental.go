@@ -207,17 +207,13 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if _, err := base.Seek(0, io.SeekStart); err != nil {
 		return zero, err
 	}
-	w, err := newTenantStreamWriter(dst, outputCipher, source)
+	out, err := newTenantSnapshotPageWriter(dst, outputCipher, source, tenant, info.column, end)
 	if err != nil {
 		return zero, err
 	}
-	out := tenantSnapshotPageWriter{writer: w, page: TenantExportPage{
-		TenantID: tenant, TenantColumn: info.column, Scope: end.Scope, Head: end.After,
-		WholeTenant: true, Rows: make(map[string]json.RawMessage),
-	}}
 	checked, err := readTenantSnapshot(ctx, base, aead, tenant, source, info.header, func(_ int, p *TenantExportPage) error {
 		for _, k := range slices.Sorted(maps.Keys(p.Rows)) {
-			if err := run.mergeBase(ctx, &out, k, p.Rows[k]); err != nil {
+			if err := run.mergeBase(ctx, out, k, p.Rows[k]); err != nil {
 				return err
 			}
 		}
@@ -229,23 +225,38 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if checked.archive != info.archive {
 		return zero, errTenantBackup
 	}
-	if err := run.mergeBase(ctx, &out, "", nil); err != nil {
+	if err := run.mergeBase(ctx, out, "", nil); err != nil {
 		return zero, err
 	}
 	if err := changes.close(); err != nil {
 		return zero, err
 	}
-	if len(out.page.Rows) > 0 {
-		if err := out.flush(ctx); err != nil {
-			return zero, err
+	return out.finish(ctx)
+}
+
+func newTenantSnapshotPageWriter(dst io.Writer, aead cipher.AEAD, source, tenant, column string, end TenantLogCursor) (*tenantSnapshotPageWriter, error) {
+	w, err := newTenantStreamWriter(dst, aead, source)
+	if err != nil {
+		return nil, err
+	}
+	return &tenantSnapshotPageWriter{writer: w, page: TenantExportPage{
+		TenantID: tenant, TenantColumn: column, Scope: end.Scope, Head: end.After,
+		WholeTenant: true, Rows: make(map[string]json.RawMessage),
+	}}, nil
+}
+
+func (w *tenantSnapshotPageWriter) finish(ctx context.Context) (TenantLogCursor, error) {
+	if len(w.page.Rows) > 0 {
+		if err := w.flush(ctx); err != nil {
+			return TenantLogCursor{}, err
 		}
 	}
 	// Without this authenticated terminal frame a partial file can never
 	// pass the restore preflight.
-	if err := out.flush(ctx); err != nil {
-		return zero, err
+	if err := w.flush(ctx); err != nil {
+		return TenantLogCursor{}, err
 	}
-	return end, nil
+	return TenantLogCursor{Scope: w.page.Scope, After: w.page.Head}, nil
 }
 
 type tenantSnapshotPageWriter struct {
@@ -282,6 +293,7 @@ func tenantRowEncodedSize(k string, v json.RawMessage) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	clear(single)
 	if len(single) > maxSnapshotPageBytes {
 		return 0, errors.New("tenant snapshot row exceeds 1 MiB")
 	}
@@ -298,6 +310,7 @@ func (b *tenantPageBudget) add(rows map[string]json.RawMessage, k string, v json
 		if err != nil {
 			return false, err
 		}
+		clear(raw)
 		b.contentBytes = len(raw) - 2
 		b.exact = true
 	}
