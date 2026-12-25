@@ -720,6 +720,16 @@ pub const Raft = struct {
         return self.messages.items.len > 0;
     }
 
+    /// hasReady without committed entries or read states, for a host that
+    /// has paused application. Persistence and messages still count.
+    pub fn hasReadyExceptApply(self: *const Raft) bool {
+        if (!types.SoftState.eql(self.soft_state, self.prev_soft_state)) return true;
+        if (!types.HardState.eql(self.hard_state, self.prev_hard_state)) return true;
+        if (self.log.unstableEntries().len > 0) return true;
+        if (self.pending_snapshot != null) return true;
+        return self.messages.items.len > 0;
+    }
+
     pub fn ready(self: *Raft) ready_mod.Ready {
         const rd: ready_mod.Ready = .{
             .soft_state = if (!types.SoftState.eql(self.soft_state, self.prev_soft_state)) self.soft_state else null,
@@ -1468,6 +1478,14 @@ pub const Raft = struct {
         }
     }
 
+    fn hasUnsentAppend(self: *const Raft, to: types.NodeId, prev_index: types.Index, prev_term: types.Term, entry_count: usize) bool {
+        for (self.messages.items) |msg| {
+            if (msg.msg_type == .append_entries and msg.to == to and msg.term == self.hard_state.current_term and
+                msg.log_index == prev_index and msg.log_term == prev_term and msg.entries.len >= entry_count) return true;
+        }
+        return false;
+    }
+
     fn sendAppend(self: *Raft, to: types.NodeId) !void {
         try self.sendAppendWithProbe(to, false);
     }
@@ -1501,6 +1519,12 @@ pub const Raft = struct {
         {
             return;
         }
+        // A probe identical to one still waiting in the outbound queue adds
+        // nothing: the host has not sent the first yet. Skip it before
+        // cloning its entries, so repeated heartbeat responses from a lagging
+        // follower cannot multiply one replication payload.
+        if (to != self.cfg.id and self.progress[idx].state == .probe and
+            self.hasUnsentAppend(to, prev_index, prev_term, entries.len)) return;
         const sent_last_index = if (entries.len > 0) entries[entries.len - 1].index else prev_index;
         const inflight_bytes = types.entriesApproxEncodedSize(entries);
 

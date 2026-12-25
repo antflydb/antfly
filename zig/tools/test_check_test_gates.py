@@ -47,6 +47,7 @@ jobs:
           zig build skipped-unit-test -- --skip-test-filter sql
           zig build strict-unit-test -- --require-no-skips
           zig build listed-unit-test -- --list-tests
+          zig build validated-unit-test -- --validate-selection
           zig build suppressed-test || true
           zig build tolerated-test || echo ignored
           zig build backgrounded-test &

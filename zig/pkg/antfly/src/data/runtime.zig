@@ -538,6 +538,14 @@ const DataRaftBatchRoute = struct {
         if (self.row_dispatch) |state| state.* = .submitted;
         if (self.dispatched) |flag| flag.* = true;
     }
+
+    /// A forwarding failure proven to precede the peer (for example a
+    /// refused connection) returns the request to its pre-dispatch state.
+    /// Ambiguous transport failures keep the dispatched state.
+    fn markRetrySafe(self: DataRaftBatchRoute) void {
+        if (self.row_dispatch) |state| state.* = .preparing;
+        if (self.dispatched) |flag| flag.* = false;
+    }
 };
 
 const DataRaftBatchForwardState = struct {
@@ -25121,7 +25129,7 @@ pub const DataServer = struct {
                                         return error.PreDispatchDecisionAdmissionUnavailable;
                                     switch (classifyDataRaftForwardError(err)) {
                                         .safe_to_retry => {
-                                            if (route.row_dispatch) |state| state.* = .preparing;
+                                            route.markRetrySafe();
                                             failed_known_leader_node_id = target_node_id;
                                             last_placement_target_node_id = target_node_id;
                                             if (self.dataRaftMonotonicNs() >= deadline_ns) {
@@ -25549,7 +25557,7 @@ pub const DataServer = struct {
                 return error.PreDispatchDecisionAdmissionUnavailable;
             switch (classifyDataRaftForwardError(err)) {
                 .safe_to_retry => {
-                    if (route.row_dispatch) |state| state.* = .preparing;
+                    route.markRetrySafe();
                     if (self.dataRaftMonotonicNs() >= deadline_ns) {
                         self.logRaftBatchForwardTimeout(
                             group_id,

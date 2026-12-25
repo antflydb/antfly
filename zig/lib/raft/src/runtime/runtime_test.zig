@@ -2575,10 +2575,14 @@ test "multi raft drainReady admits one oversized apply ready only into an empty 
     try host.campaignGroup(255);
     try host.campaignGroup(256);
 
-    try std.testing.expectEqual(@as(usize, 1), (try host.drainReady(8)).processed_ready_steps);
+    _ = try host.drainReady(8);
     try std.testing.expect(host.metricsSnapshot().pending_apply_bytes > 1);
-    try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().apply_queue_denials);
-    try std.testing.expect(host.group(256).?.hasReady());
+    // The second group still persists and sends, but its application waits
+    // in Raft: only the first group's oversized Ready entered the queue.
+    try std.testing.expectEqual(@as(usize, 1), host.pending_apply.items.len);
+    try std.testing.expect(host.metricsSnapshot().apply_queue_denials >= 1);
+    try std.testing.expect(host.group(256).?.raw_node.apply_paused);
+    try std.testing.expectEqual(@as(u64, 0), host.group(256).?.status().applied_index);
 }
 
 test "multi raft drainReady always makes progress on one oversized Ready" {
@@ -3869,6 +3873,16 @@ test "multi raft apply backpressure keeps heartbeat responses flowing" {
         _ = try host.drainReady(8);
         try std.testing.expect(host.group(23).?.raw_node.raft.messages.items.len <= 2);
     }
+    // A further leader change while still saturated: term 3 must become
+    // durable, and more heartbeats than the outbound message ceiling must
+    // each be answered.
+    const before_term_change = transport.heartbeats;
+    for (0..12) |_| {
+        try host.step(23, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 3, .commit_index = 3 });
+        _ = try host.drainReady(8);
+    }
+    try std.testing.expectEqual(@as(u64, 3), host.group(23).?.raw_node.raft.prev_hard_state.current_term);
+    try std.testing.expect(transport.heartbeats >= before_term_change + 12);
     try std.testing.expectEqual(@as(u64, 0), apply.last_blocked_index);
     apply.blocked = false;
     for (0..16) |_| _ = try host.drainReady(8);
@@ -3887,6 +3901,9 @@ test "multi raft apply backpressure keeps one copy of a leader's probe to a lagg
     var host = runtime.MultiRaft.init(std.testing.allocator, .{
         .max_blocked_group_apply_tasks = 1,
         .applied_log_retained_entries = 0,
+        // One copy of the 4 KiB probe plus follower 3's traffic fits; two
+        // copies of the probe would exceed it and quarantine the group.
+        .max_single_outbound_ready_bytes = 7 * 1024,
     }, .{ .state_machine = apply.iface(), .transport = transport.iface() });
     defer host.deinit();
     try host.addGroup(.{ .group_id = 24, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 24, .peers = &.{ 1, 2, 3 }, .pre_vote = false }, .storage = store.storage() });
@@ -3903,20 +3920,23 @@ test "multi raft apply backpressure keeps one copy of a leader's probe to a lagg
     try host.step(24, .{ .msg_type = .append_entries_response, .from = 3, .to = 1, .term = term, .log_index = leader_entry });
     _ = try drainGroup(&host, 24);
     try std.testing.expect(host.apply_group_loads.get(24).?.blocked);
-    try host.propose(24, "more");
+    const payload: [4096]u8 = @splat('p');
+    try host.propose(24, &payload);
     _ = try drainGroup(&host, 24);
     try host.step(24, .{ .msg_type = .append_entries_response, .from = 3, .to = 1, .term = term, .log_index = leader_entry + 1 });
     _ = try drainGroup(&host, 24);
     // Each heartbeat response from the lagging follower re-sends its probe
     // while the Ready stays deferred; only one copy may be retained.
     for (0..16) |_| {
-        try host.step(24, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = term });
+        // Several responses arrive between drains, each re-sending the probe.
+        for (0..4) |_| try host.step(24, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = term });
         _ = try host.drainReady(8);
         var probes: usize = 0;
         for (host.group(24).?.raw_node.raft.messages.items) |msg| {
             if (msg.msg_type == .append_entries and msg.to == 2) probes += 1;
         }
         try std.testing.expect(probes <= 1);
+        try std.testing.expect(host.scheduler.groupQuarantine(24) == null);
     }
     try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > 0);
     apply.blocked = false;
@@ -3966,6 +3986,9 @@ test "multi raft persistent writer contention keeps retrying without growing the
         // Contention is retryable, not blocked: the head is retried every
         // round, but the queue stays at the ceiling until something applies.
         if (host.apply_group_loads.get(71)) |load| try std.testing.expect(load.tasks <= 3);
+        // Persistence keeps up while application waits: proposals do not pile
+        // up in the unstable log.
+        try std.testing.expect(host.group(71).?.raw_node.raft.log.unstableEntries().len <= 1);
     }
     try std.testing.expect(apply.attempts >= 40);
     try std.testing.expectEqual(@as(u64, 0), apply.last_index);
@@ -3973,4 +3996,57 @@ test "multi raft persistent writer contention keeps retrying without growing the
     for (0..64) |_| _ = try host.drainReady(8);
     try std.testing.expectEqual(host.group(71).?.status().hard.commit_index, apply.last_index);
     try std.testing.expect(apply.last_index >= 41);
+}
+
+test "multi raft slow continuous apply progress keeps the queue at its ceiling" {
+    const Slow = struct {
+        attempts: usize = 0,
+        /// Successful applies allowed this round.
+        credits: usize = 0,
+        last_index: u64 = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = retryable, .is_apply_blocked = notBlocked } };
+        }
+        fn retryable(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.RaftApplyWriterUnavailable;
+        }
+        fn notBlocked(_: *anyopaque, _: u64, _: anyerror) bool {
+            return false;
+        }
+        fn apply(ptr: *anyopaque, _: u64, _: ?core.types.Snapshot, entries: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            // Contended except for one success per round, while two Readies
+            // commit each round.
+            if (self.credits == 0) return error.RaftApplyWriterUnavailable;
+            self.credits -= 1;
+            for (entries) |entry| {
+                try std.testing.expectEqual(self.last_index + 1, entry.index);
+                self.last_index = entry.index;
+            }
+        }
+    };
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = Slow{};
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 3,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 72, &store, false);
+    try host.group(72).?.campaign();
+    for (0..60) |_| {
+        apply.credits = 1;
+        // Two Readies commit per round while one task applies.
+        for ([_][]const u8{ "a", "b" }) |data| {
+            try host.propose(72, data);
+            _ = try host.drainReady(8);
+            if (host.apply_group_loads.get(72)) |load| try std.testing.expect(load.tasks <= 4);
+        }
+    }
+    apply.credits = std.math.maxInt(usize);
+    for (0..400) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(host.group(72).?.status().hard.commit_index, apply.last_index);
+    try std.testing.expect(apply.last_index >= 121);
 }

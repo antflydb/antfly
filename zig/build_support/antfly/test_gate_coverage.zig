@@ -260,7 +260,9 @@ fn parseSelection(alloc: std.mem.Allocator, argv: []const std.Build.Step.Run.Arg
         if (argv[i] != .bytes) continue;
         const raw = argv[i].bytes;
         const arg = if (std.mem.eql(u8, raw, "--common-skip-filter")) "--skip-test-filter" else raw;
-        if (std.mem.eql(u8, arg, "--list-tests")) return null;
+        // Listing and validation check the selection and exit without
+        // running a test, so neither proves execution.
+        if (std.mem.eql(u8, arg, "--list-tests") or std.mem.eql(u8, arg, "--validate-selection")) return null;
         if (std.mem.eql(u8, arg, "--require-no-skips")) {
             require_no_skips = true;
             continue;
@@ -330,6 +332,7 @@ test "gates may jointly cover alternatives but user filters and exclusions narro
     try runs.append(arena.allocator(), .{ .step = undefined, .selection = .{ .suite = &.{"graph"} } });
     try std.testing.expect(covers(runs, .{ .suite = &.{ "sql lock", "graph restore" }, .skip = &.{"slow"} }));
     try std.testing.expect(parseSelection(arena.allocator(), &.{.{ .bytes = @constCast("--list-tests") }}) == null);
+    try std.testing.expect(parseSelection(arena.allocator(), &.{.{ .bytes = @constCast("--validate-selection") }}) == null);
 }
 
 test "partition complement is scoped to storage and preserves common exclusions" {

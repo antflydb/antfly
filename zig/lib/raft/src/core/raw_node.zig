@@ -62,6 +62,11 @@ test "durability-independent heartbeat extraction respects persisted term and qu
 pub const RawNode = struct {
     raft: raft_mod.Raft,
     async_storage_writes: bool,
+    /// While set, Ready carries no committed entries or read states. The host
+    /// pauses application when its apply queue is full; persistence, hard
+    /// state and messages keep flowing, so terms stay durable and peers see
+    /// a live replica. Committed entries and read states wait in Raft.
+    apply_paused: bool = false,
     prev_soft_state: types.SoftState,
     prev_hard_state: types.HardState,
     ready_read_states: std.ArrayListUnmanaged(types.ReadState) = .empty,
@@ -189,13 +194,15 @@ pub const RawNode = struct {
     }
 
     pub fn hasReady(self: *const RawNode) bool {
-        if (!self.async_storage_writes) return self.raft.hasReady();
+        if (!self.async_storage_writes) return if (self.apply_paused) self.raft.hasReadyExceptApply() else self.raft.hasReady();
         if (!types.SoftState.eql(self.raft.soft_state, self.prev_soft_state)) return true;
         if (!types.HardState.eql(self.raft.hard_state, self.prev_hard_state)) return true;
         if (self.raft.log.hasNextUnstableEntries()) return true;
         if (self.raft.pending_snapshot != null and !self.raft.snapshot_in_progress) return true;
-        if (self.raft.log.hasNextCommittedEntriesAllow(false)) return true;
-        if (self.raft.read_states.items.len > 0) return true;
+        if (!self.apply_paused) {
+            if (self.raft.log.hasNextCommittedEntriesAllow(false)) return true;
+            if (self.raft.read_states.items.len > 0) return true;
+        }
         return self.raft.messages.items.len > 0;
     }
 
@@ -208,7 +215,14 @@ pub const RawNode = struct {
     /// Admission may inspect this Ready repeatedly without consuming it.
     /// Its borrowed slices remain valid until the next prepare/step call.
     pub fn prepareReady(self: *RawNode) ready_mod.Ready {
-        if (!self.async_storage_writes) return self.raft.ready();
+        if (!self.async_storage_writes) {
+            var rd = self.raft.ready();
+            if (self.apply_paused) {
+                rd.committed_entries = &.{};
+                rd.read_states = &.{};
+            }
+            return rd;
+        }
 
         self.clearReadyMessages();
         var rd = ready_mod.Ready{
@@ -216,11 +230,11 @@ pub const RawNode = struct {
             .hard_state = if (!types.HardState.eql(self.raft.hard_state, self.prev_hard_state)) self.raft.hard_state else null,
             .snapshot = if (!self.raft.snapshot_in_progress) self.raft.pending_snapshot else null,
             .entries = self.raft.log.unstableEntries(),
-            .committed_entries = self.raft.log.nextCommittedEntriesMaxAllow(self.raft.cfg.max_committed_size_per_ready, false),
+            .committed_entries = if (self.apply_paused) &.{} else self.raft.log.nextCommittedEntriesMaxAllow(self.raft.cfg.max_committed_size_per_ready, false),
             .read_states = &.{},
             .messages = self.raft.messages.items,
         };
-        if (self.raft.read_states.items.len > 0) {
+        if (!self.apply_paused and self.raft.read_states.items.len > 0) {
             self.ready_read_states.ensureUnusedCapacity(self.raft.alloc, self.raft.read_states.items.len) catch unreachable;
             for (self.raft.read_states.items) |read_state| {
                 self.ready_read_states.appendAssumeCapacity(read_state.clone(self.raft.alloc) catch unreachable);

@@ -144,8 +144,14 @@ def build_targets(script: str):
 def narrows_runtime_selection(runtime_args: list[str]) -> bool:
     """Whether test-runner arguments select, skip or merely list tests."""
     for arg in runtime_args:
-        # --list-tests prints the selection and exits without running it.
-        if "filter" in arg or arg.startswith("--list") or not arg.startswith("-"):
+        # --list-tests prints the selection and --validate-selection checks
+        # it; both exit without running a test.
+        if (
+            "filter" in arg
+            or arg.startswith("--list")
+            or arg == "--validate-selection"
+            or not arg.startswith("-")
+        ):
             return True
     return False
 
