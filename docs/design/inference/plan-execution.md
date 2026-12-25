@@ -4532,6 +4532,188 @@ its rows and its other kernels run apart (8.64 and 1.91 against 11.36),
 which llama.cpp's is not; what the rows and the small kernels cost each
 other when interleaved was not found.
 
+### A4B against llama.cpp family by family, and the three models at their context limits, 2026-12-24
+
+**A4B's long request by family.** The same instrumented llama.cpp
+(0da2b84, its repeat key now a kernel name with both threadgroup
+sizes) and this branch at bd54e4eb52 on the M4 Max, the 3,473 to
+3,483-token prompt and 64 tokens. llama.cpp encodes the prompt as seven
+graphs of 512 rows whose command buffers run for 2,657 to 2,661 ms
+(2,703 with `GGML_METAL_CONCURRENCY_DISABLE=1`; its timer reads 2,736);
+ours is four frames of 896, 896, 896 and 785 rows that run for 2,904 ms
+(706, 741, 754 and 703). Device ms for the prompt, ours from the
+encoder trace with coalescing off (one encoder a kernel; the encoders
+sum to 2,978), llama.cpp's as what a second issue of the family adds
+and as what the buffers fall by with the family removed:
+
+| family | ours | llama.cpp, issued twice | llama.cpp, removed |
+| --- | ---: | ---: | ---: |
+| dense Q4_0 matrices: q, o and the shared FFN's gate, up and down | 907 | 729 | 820 |
+| the K and V pair | 382 | 167 | 126 |
+| expert gate, up and down | 1,054 | 954 | 1,103 |
+| local attention, 25 layers of width 256 | 187 | 138 | 78 |
+| global attention, 5 layers of width 512 | 126 | 132 | 114 |
+| norms | 163 | 60 | 257 |
+| activations and the rest | 159 | 100 | 306 |
+
+Neither llama.cpp column is a cost: a second issue of a small kernel
+overlaps its neighbours on the concurrent encoder, and a removed family
+leaves hidden states that route the experts differently (with every
+matrix removed 433 ms remain, with everything else removed 2,059). The
+two agree on where the difference is. The K and V pair is 215 ms of the
+244: llama.cpp's is one float32 tile kernel at about 12.8 TFLOPS and
+ours orders its sums to keep the token history, which
+`ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1` trades away (see The F32
+tile against llama.cpp); its default is the open decision there. The
+dense matrices are the next 90 to 180 ms (10.5 TFLOPS against 12.8 on
+the same shapes), and local attention 50.
+
+A decode step at 3,473 keys runs for 9.60 to 9.64 ms on llama.cpp
+(10.46 with concurrency off) and 10.25 to 10.30 on ours. llama.cpp's
+graph is 1,023 dispatches and 631 barriers; between barriers it
+overlaps q, k and v, then the shared FFN's gate and up with the
+experts' gate and up, then the shared down with the experts' down.
+Ours already encodes the step on a concurrent encoder with range-tracked
+barriers (486 calls, 485 barriers, 305 of them for a real conflict), but
+the layer issues the whole shared FFN before the router, so only the
+shared down and the router projection can overlap. Its families: expert
+gate and up with the activation 86 µs a layer (2.58 ms), the one-row
+matrices 17.6 µs each (2.46 ms for 140), the shared pair 30 µs a layer,
+the head 1.63 ms, attention 1.59 ms (38 µs a local layer, 129 a global
+one). By removal on ours at this depth: attention 1.70 ms, of which
+one more pass of the stage is 0.44; the head 1.6; the one-row matrices
+2.3; norms 0.8. The rows of a step run alone for 6.77 ms and
+everything else alone for 3.25, against 11.04 together (6.72 and 1.83
+against 9.74 at 25 keys): the 1.0 to 1.2 ms a step that the E4B step
+showed is here too and is still not explained.
+
+**The stage at depth.** At 31,934 keys an E2B step is 11.6 ms of device
+time, 5.9 of it the split stage of the seven global layers (5.76 with
+the stage removed, 17.6 with it issued twice). With the global schedule
+held to 16 splits the step is 16.5 ms and with 8 it is 26.6: the stage
+is bound by how many SIMD groups it runs, 32 a query head however long
+the history is. From 8,192 keys a global layer's stage now runs four
+SIMD groups a head and split
+(`antfly_paged_gqa_f16_head_split_wide_hd512_sg4`): each walks every
+fourth block of the split's keys and they merge maxima, masses and
+value sums in threadgroup memory, so the partials and the merge kernel
+are unchanged. Below 8,192 keys nothing changes. A stage whose lanes
+each walk all 32 keys of a block, so that no row index or probability
+is broadcast, gave the same bits and a slower step (12.7 against 11.6
+ms at 31,934 keys, 7.3 against 6.9 at 3,480) and was dropped; so were a
+prefill attention with one threadgroup barrier a key chunk instead of
+two (196 against 188 ms on A4B's local layers) and the dense matrix
+with its grid walked rows-first as llama.cpp's is (669 against 670).
+
+**KV planes sized once.** A full-history slot grew by half whenever a
+chunk outran it and copied its planes each time: E4B's four global
+slots went through ten sizes on a 63,849-token prompt, ended 23% above
+what the prompt uses, and at 127,680 tokens ended 39% above with the
+previous planes still held during the last copy. The request's first
+chunk now carries the token count the sequence is known to reach (the
+prompt and its generation, the latter bounded by an eighth of the
+prompt or 1,024 tokens, whichever is more) to the Metal storage, which
+sizes those slots once, two pages above it. Ring-backed slots are not
+affected; a sequence that outgrows the count grows as before.
+`ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV=0` still turns the A4B
+route's reservation off; it no longer stops at 4,262 tokens.
+
+**At the context limit.** E2B and E4B declare 131,072 positions and A4B
+262,144. Our server admits a prompt of up to the model's positions less
+`max_tokens` (`nativeGenerationPromptTokenLimit`): 130,901 prompt
+tokens with 64 to generate are served by E2B and E4B, and 131,500 are
+refused with HTTP 400. llama.cpp was run with `-c` at the same context
+and one slot; it allocates its whole KV cache at load (about 786 MB for
+E2B and 2.1 GB for E4B), so its footprint does not move with depth. One
+request a depth below 64,000 tokens was repeated; 64 greedy tokens;
+whole request in ms, then prefill ms and decode ms a token by each
+runtime's own timer, then footprint after the request and peak in MB.
+"Before" is this branch at bd54e4eb52.
+
+| model, prompt tokens | request: before, after, llama.cpp | prefill: after, llama.cpp | decode a token: before, after, llama.cpp | footprint / peak: before, after, llama.cpp |
+| --- | --- | --- | --- | --- |
+| E2B 7,996 | 1,637, 1,659, 1,743 | 1,141, 1,239 | 7.45, 8.05, 7.84 | 964 / 1,283, 951 / 1,229, 1,068 / 1,204 |
+| E2B 15,975 | 3,124, 3,089, 3,438 | 2,559, 2,887 | 8.75, 8.23, 8.42 | 1,167 / 1,330, 977 / 1,263, 1,269 / 1,269 |
+| E2B 31,934 | 7,019, 6,913, 8,184 | 6,280, 7,536 | 11.4, 9.83, 9.63 | 1,212 / 1,372, 1,193 / 1,352, 1,263 / 1,399 |
+| E2B 63,849 | 18,851, 18,594, 23,053 | 17,486, 22,234 | 16.5, 13.2, 11.94 | 1,476 / 1,622, 1,389 / 1,431, 1,121 / 1,257 |
+| E2B 127,680 | 57,088, 56,696, 74,869 | 55,169, 73,694 | 27.1, 19.7, 16.43 | 1,945 / 2,596, 1,704 / 1,787, 1,391 / 1,391 |
+| E2B 130,901 | not run, 59,004, 77,927 | 57,440, 76,719 | not run, 20.0, 17.00 | not run, 1,593 / 1,837, 1,263 / 1,399 |
+| E4B 7,996 | 4,582, 4,622, 4,775 | 3,839, 4,002 | 12.3, 13.0, 12.63 | 1,754 / 2,010, 1,573 / 1,974, 2,674 / 2,674 |
+| E4B 15,975 | 8,746, 8,736, 9,288 | 8,041, 8,566 | 13.6, 13.3, 13.31 | 1,970 / 2,285, 1,713 / 2,099, 2,820 / 2,820 |
+| E4B 31,934 | 18,901, 19,107, 20,519 | 17,875, 19,494 | 16.5, 14.9, 14.97 | 2,040 / 2,396, 2,138 / 2,280, 3,105 / 3,105 |
+| E4B 63,849 | 45,315, 44,798, 49,483 | 43,326, 48,328 | 22.1, 18.9, 17.15 | 2,854 / 3,340, 2,475 / 2,722, 2,610 / 2,610 |
+| E4B 127,680 | 122,601, 120,059, 144,075 | 118,126, 142,452 | 33.0, 26.1, 23.31 | 4,218 / 5,909, 3,540 / 3,612, 2,806 / 2,806 |
+| E4B 130,901 | not run, 125,064, 142,753 | 123,177, 141,199 | not run, 26.5, 23.65 | not run, 3,504 / 3,688, 2,753 / 2,753 |
+
+The 7,996-token rows are under the stage's threshold; their decode moved
+with the hour for both runtimes (the base build reads 8.0 ms a token on
+E2B when rerun beside the new one, llama.cpp 7.43 to 7.84). The E4B
+31,934-token "after" request is the server's first; its own timer gives
+18,828. Every request is ahead of llama.cpp, by 5 to 24% on E2B and 3
+to 17% on E4B. A decode step is not: from 63,849 keys E2B is 10 to 20%
+behind and E4B 10 to 12%. Every query head of a global layer still
+reads the K and V rows its key head shares (eight heads a key head on
+E2B, four on E4B); a stage that reads a block once for the heads of a
+key head is the next step and was not written.
+
+The response to each request is the same as llama.cpp's on every row
+before, and on every row after but E2B's at 63,849 tokens, which leaves
+llama.cpp's continuation at its ninth token ("statement that
+describes" for "statement about"): the four SIMD groups sum a split's
+masses and values in another order than the one group did. The base
+build gives llama.cpp's ids on that prompt. Rows under 8,192 keys keep
+their bits.
+
+Memory at the limit is above llama.cpp's: E2B's peak by 31% (1,837
+against 1,399 MB) and E4B's by 34% (3,688 against 2,753); at 127,680
+tokens they were 87% and 111% above before the planes were sized once
+and are 28% and 29% after. The KV planes are now the
+size llama.cpp's are (E2B 3 global layers of 268 MB, E4B 4 of 537);
+what is above is the process without a prompt (607 MB for E2B, 822 for
+E4B, against about 480 and 610 for llama.cpp less its KV) and what a
+prefill chunk leaves in the plan's slots (about 200 MB for E2B, 500 for
+E4B). That split is by subtraction between rows, not a buffer trace.
+
+**A4B is refused past 4,300 prompt tokens.** The server answers HTTP
+507 (`MEMORY_BUDGET`) for an A4B prompt of 4,300 tokens or more, and
+with `--process-memory-budget-mb 30000` HTTP 400 at 4,000 (run
+admission, `ResourceLimitExceeded`). `estimateGptGenerationForKvPolicy`
+charges each of the 30 layers the full history at the widest layer's
+pair size (16,384 bytes a token) with geometric growth, 3,224,371,200
+bytes at 4,300 tokens against the 3 GiB default `kv_limit_bytes`; 25 of
+the layers attend 1,024 keys and their slots hold the full history on
+this route all the same. Serving A4B's context needs ring storage for
+its local layers, an estimate by layer, and a KV limit that follows
+the budget. None of the three is done, so A4B has no row past 4,300
+tokens. llama.cpp at `-c 262144` serves 8,000 tokens in 7,303 ms
+(prefill 6,579, 11.04 ms a token, 6,768 / 6,904 MB), 15,979 in 15,231
+(14,497, 11.79, 6,937 / 7,080), 31,938 in 35,494 (34,651, 13.37, 7,289
+/ 7,426), 63,853 in 93,278 (92,184, 16.29, 6,133 / 6,270) and 127,684
+in 280,129 (278,571, 22.69, 6,268 / 6,404); 256,000 was not run.
+
+**The standing rows after.** ReleaseFast before and after with
+llama.cpp between, 13 requests a row, medians in ms (ours before, ours
+after, llama.cpp): E2B short 409 to 411, 409 to 410, 473; long 935.5
+to 939, 938 to 939, 974.5 to 975; image 413 to 414.5, 413 to 413.5,
+422 to 423. E4B short 760 to 763, 761 to 763, 778.5 to 779; long 2,395
+to 2,399, 2,397.5 to 2,399, 2,456 to 2,457.5; image 668.5 to 669.5,
+669, 685. A4B short 691 to 694, 692 to 693, 694.5 to 695.5; long
+3,588.5, 3,589.5 to 3,590, 3,403.5 to 3,410.5; image 990.5 to 991, 989
+to 990, 1,064 to 1,064.5. Nothing moved on these rows and the response
+hash of each is the same before and after; it equals llama.cpp's on
+E4B's three rows, E2B's image row and A4B's long row. A4B's long
+request is 5.3% behind llama.cpp, where the family table above puts
+it. Peaks (MB, before to after): E2B 857 to 858, 1,211 to 1,303 and
+1,204 to 1,260 on long, 1,485 to 1,552 and 1,465 to 1,545 on image;
+E4B 1,074 to 1,075, 1,996 and 1,908 to 1,980, 2,152 to 2,159 and 2,069
+to 2,073; A4B 651 and 652 to 655, 3,117 to 3,163 and 3,163 to 3,167,
+3,193 to 3,229 and 3,222 to 3,270.
+
+Tests: "split decode attention with four SIMD groups a head and split
+matches native over a long F16 history", "a known request size replaces
+geometric growth with one page-aligned reservation", "a sequence's
+known size bounds the generation it reserves for".
+
 ## Whisper sizes against whisper.cpp and PyTorch on Metal, 2026-12-24
 
 One M4 Max (36 GB, shared; load average 1.0 to 4.1 while timing),
@@ -5165,6 +5347,29 @@ transcript is not the base text (77 words at 30 s; 493 to 495 at 180 s).
   planned step runs generic ops where the replay runs the gated decoder's
   fused kernels (E2B 90.4 against 117 tokens per second, E4B 61.5 against
   70).
+- **Gemma 4 at its context limit on Metal** (see A4B against llama.cpp
+  family by family, and the three models at their context limits):
+  - A4B is refused past 4,300 prompt tokens: its local layers hold the
+    full history on the whole-model route and the admission estimate
+    charges all 30 layers at the widest pair size against a 3 GiB KV
+    limit. It needs ring storage for the local layers, an estimate by
+    layer and a KV limit that follows the budget.
+  - From 63,849 keys a decode step is 10 to 20% behind llama.cpp on E2B
+    and 10 to 12% on E4B; the stage reads a key head's K and V rows once
+    a query head.
+  - E2B's 63,849-token response leaves llama.cpp's at the ninth token
+    with the four-group stage and did not before; the stage's order of
+    sums was not qualified beyond the depth rows.
+  - Peak memory at 130,901 tokens is 31% (E2B) and 34% (E4B) above
+    llama.cpp's: the process without a prompt and what a prefill chunk
+    leaves in the plan's slots, split by subtraction and not traced.
+  - A4B's long request is 5.3% behind llama.cpp: the K and V pair (its
+    float32 tile is the open default), the dense matrices at 10.5
+    against 12.8 TFLOPS, and a decode step that issues the shared FFN
+    before the router, so it cannot overlap the experts as llama.cpp's
+    does. The reorder was not tried. The 1.0 to 1.2 ms a step that rows
+    and the other kernels cost together beyond what they cost apart, and
+    the stage's 14 µs at one block of keys, are still not explained.
 - **Gemma 4 on Metal.** The planned step serves Gemma 4 (sliding layers
   through the cache ops' window, shared-KV layers through their donor's
   view, each layer's head geometry and the sequence's SWA ring policy in
