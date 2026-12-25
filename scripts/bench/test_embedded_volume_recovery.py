@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 from directory_primary_encryption import write_keyring
-from embedded_archive_restore import restore_directory
+from embedded_archive_restore import restore_directory, verified_peak
 from lite_backup_encryption import archive_sha256, index_term
 from vector_fixture import vector_value
 
@@ -58,45 +58,23 @@ def check_encrypted_bytes(path, *markers):
 
 def recovery_peak(restore, remounted):
     """Validate the independent process counters before applying a per-trial cap."""
-    peaks = []
-    for report, phases in (
-        (
-            restore,
-            (
-                "peak_through_import_bytes",
-                "peak_rss_bytes",
-                "peak_through_search_bytes",
-                "peak_through_verification_bytes",
-            ),
-        ),
-        (
-            remounted,
-            (
-                "peak_through_search_bytes",
-                "peak_through_verification_bytes",
-                "peak_rss_bytes",
-            ),
-        ),
-    ):
-        previous = 0
-        for phase in phases:
-            value = report.get(phase)
-            if type(value) is not int or value <= 0 or value < previous:
-                raise ValueError(f"invalid recovery memory counter {phase}")
-            previous = value
-        peaks.append(previous)
-    return max(peaks)
+    return max(
+        verified_peak(restore, indexed=True),
+        verified_peak(remounted, cold=True, indexed=True),
+    )
 
 
 @pytest.mark.parametrize("cold_peak", [8, 12])
 def test_recovery_peak_includes_verification_in_each_process(cold_peak):
     restore = {
+        "integrity_verified": True,
         "peak_through_import_bytes": 4,
         "peak_rss_bytes": 5,
         "peak_through_search_bytes": 6,
         "peak_through_verification_bytes": 10,
     }
     reader = {
+        "integrity_verified": True,
         "peak_through_search_bytes": 7,
         "peak_through_verification_bytes": cold_peak,
         "peak_rss_bytes": cold_peak,
@@ -104,6 +82,8 @@ def test_recovery_peak_includes_verification_in_each_process(cold_peak):
     assert recovery_peak(restore, reader) == max(10, cold_peak)
     for report in (restore, reader):
         for phase, value in report.items():
+            if phase == "integrity_verified":
+                continue
             for invalid in (None, True, 0, -1):
                 report[phase] = invalid
                 with pytest.raises(ValueError, match=phase):
@@ -168,6 +148,7 @@ def test_indexed_archive_across_volume_remounts(monkeypatch):
         # The default recovery key must never be consulted during this drill.
         (fixture / "restore-key.json").unlink()
         digest = archive_sha256(archive)
+        assert exported["archive_sha256"] == digest
         assert exported["archive_bytes"] == archive.stat().st_size
         with backup_offline():
             assert not archive.exists()

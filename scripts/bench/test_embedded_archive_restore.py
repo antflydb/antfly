@@ -152,6 +152,7 @@ def test_merge_samples_are_complete_and_scoped_to_each_idle_drain():
 def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     tmp_path, monkeypatch
 ):
+    import hashlib
     import json
     import subprocess
     from embedded_archive_restore import compare
@@ -218,6 +219,41 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     emit_mode = True
     compare(tmp_path, baseline, baseline, 2, low_memory_candidate=True)
     assert observed == ["0", "1", "1", "0"]
+
+    trusted = hashlib.sha256(b"test").hexdigest()
+    order.clear()
+    pins.clear()
+    observed.clear()
+    with pytest.raises(ValueError, match="trusted archive digest"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            low_memory_candidate=True,
+            source_sha256="0" * 64,
+        )
+    with pytest.raises(ValueError, match="both imports pinned"):
+        compare(
+            tmp_path,
+            baseline,
+            baseline,
+            1,
+            pinned_candidate=True,
+            source_sha256=trusted,
+        )
+    assert not order
+    result = compare(
+        tmp_path,
+        baseline,
+        baseline,
+        2,
+        low_memory_candidate=True,
+        source_sha256=trusted,
+    )
+    assert observed == ["0", "1", "1", "0"]
+    assert result["trusted_source_sha256"] == trusted
+    assert pins == [trusted] * 4
     emit_mode = False
     order.clear()
     with pytest.raises(ValueError, match="distinct"):
@@ -335,13 +371,28 @@ def test_cli_peak_limit_gates_each_candidate_and_preserves_json(
             "peak_through_import_bytes": 8,
             "peak_rss_bytes": 10,
             "peak_through_verification_bytes": 30,
+            "integrity_verified": True,
         }
         if mode != "compare":
             return row
         return {
             "trials": {
                 "baseline": [{"peak_rss_bytes": 100}],
-                "candidate": [{"peak_rss_bytes": 8}, row, {"peak_rss_bytes": 8}],
+                "candidate": [
+                    {
+                        "peak_through_import_bytes": 6,
+                        "peak_rss_bytes": 8,
+                        "peak_through_verification_bytes": 15,
+                        "integrity_verified": True,
+                    },
+                    row,
+                    {
+                        "peak_through_import_bytes": 6,
+                        "peak_rss_bytes": 8,
+                        "peak_through_verification_bytes": 14,
+                        "integrity_verified": True,
+                    },
+                ],
             }
         }
 
@@ -373,10 +424,45 @@ def test_cli_peak_limit_gates_each_candidate_and_preserves_json(
         "max_peak_rss_bytes": 10,
         "passed": False,
     }
+    sys.argv[-1] = "10"
+    sys.argv.extend(["--max-verification-rss-bytes", "29"])
+    with pytest.raises(SystemExit, match="verification exceeded"):
+        bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["memory_check"]["passed"]
+    assert report["verification_memory_check"] == {
+        "limit_bytes": 29,
+        "max_peak_rss_bytes": 30,
+        "passed": False,
+    }
+    sys.argv[-1] = "30"
+    bench.main()
+    assert json.loads(capsys.readouterr().out)["verification_memory_check"]["passed"]
     sys.argv[-1] = "0"
     with pytest.raises(SystemExit) as error:
         bench.main()
     assert error.value.code == 2
+    del sys.argv[-2:]
+    sys.argv[-1] = "0"
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "peak,verified", [(10, False), (10, 1), (9, True), (None, True), (True, True)]
+)
+def test_verification_limit_requires_integrity_and_cumulative_peak(peak, verified):
+    from embedded_archive_restore import emit_report
+
+    trial = {
+        "peak_through_import_bytes": 8,
+        "peak_rss_bytes": 10,
+        "peak_through_verification_bytes": peak,
+        "integrity_verified": verified,
+    }
+    with pytest.raises(ValueError, match="verification"):
+        emit_report(trial, None, verification_limit=20)
 
 
 @pytest.mark.parametrize("peak", [0, None, False, "1024"])
@@ -601,10 +687,24 @@ def test_cold_reader_limit_checks_every_candidate_separately(paired, capsys):
 
     from embedded_archive_restore import emit_report
 
-    row = {"peak_rss_bytes": 5, "cold_reopen": {"peak_rss_bytes": 17}}
+    row = {
+        "peak_rss_bytes": 5,
+        "cold_reopen": {
+            "peak_rss_bytes": 17,
+            "peak_through_verification_bytes": 4,
+            "integrity_verified": True,
+        },
+    }
     report = row
     if paired:
-        small = {"peak_rss_bytes": 3, "cold_reopen": {"peak_rss_bytes": 4}}
+        small = {
+            "peak_rss_bytes": 3,
+            "cold_reopen": {
+                "peak_rss_bytes": 4,
+                "peak_through_verification_bytes": 4,
+                "integrity_verified": True,
+            },
+        }
         report = {
             "trials": {
                 "baseline": [{"cold_reopen": {"peak_rss_bytes": 999}}],

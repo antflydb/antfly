@@ -14,7 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Prepare a reproducible AFE, or time one verified cold SDK restore."""
+"""Prepare an AFE or measure verified cold SDK restores.
+
+Keep the JSON from prepare --encrypted-source separately from the archive.
+Use its archive_sha256 as compare --source-sha256 to pin both sides of a
+build or allocator comparison. Use --pinned-candidate alone to measure the
+cost of checking the digest. The latter derives the pin from the fixture.
+
+The candidate limits apply independently through close (--max-peak-rss-bytes),
+through the integrity walk (--max-verification-rss-bytes), and to the separate
+reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
+within each process. The harness checks them after the workers finish.
+"""
 
 import argparse
 import base64
@@ -66,6 +77,9 @@ def measure_export(source, source_key, archive, archive_key):
     peak = peak_rss_bytes()
     return {
         "archive_bytes": archive.stat().st_size,
+        # Capture the pin after sampling export cost, before a later
+        # remount or comparison can observe a different artifact.
+        "archive_sha256": _digest(archive),
         "export_seconds": elapsed,
         "archive_export_bytes_per_second": archive.stat().st_size / elapsed,
         "peak_rss_bytes": peak,
@@ -792,6 +806,7 @@ def compare(
     low_memory_candidate=False,
     same_build_control=False,
     pinned_candidate=False,
+    source_sha256=None,
     require_mixed_indexes=False,
 ):
     """Alternate fresh processes over the same immutable archive and keyrings."""
@@ -807,6 +822,11 @@ def compare(
         )
     ]
     original = [_digest(path) for path in files]
+    if source_sha256 is not None:
+        if pinned_candidate:
+            raise ValueError("cannot compare pin overhead with both imports pinned")
+        if source_sha256 != original[0]:
+            raise ValueError("fixture differs from trusted archive digest")
     if require_mixed_indexes:
         info = json.loads((root / "fixture.json").read_text())
         if (
@@ -857,7 +877,7 @@ def compare(
                 low_memory=(name == "candidate") if low_memory_candidate else None,
                 source_sha256=original[0]
                 if pinned_candidate and name == "candidate"
-                else None,
+                else source_sha256,
             )
             if _digest(library) != digests[name]:
                 raise ValueError("library changed during restore")
@@ -875,6 +895,7 @@ def compare(
             else {}
         ),
         "archive_sha256": original[0],
+        "trusted_source_sha256": source_sha256,
         "comparison": (
             "source_pin"
             if pinned_candidate
@@ -919,6 +940,25 @@ def compare(
     }
 
 
+def verified_peak(report, *, cold=False, indexed=False):
+    """Validate high-water marks within one process in observation order."""
+    if report.get("integrity_verified") is not True:
+        raise ValueError("incomplete verification for RSS measurement")
+    phases = [] if cold else ["peak_through_import_bytes", "peak_rss_bytes"]
+    if indexed or report.get("index_searches") or "peak_through_search_bytes" in report:
+        phases.append("peak_through_search_bytes")
+    phases.append("peak_through_verification_bytes")
+    if cold:
+        phases.append("peak_rss_bytes")
+    previous = 0
+    for phase in phases:
+        value = report.get(phase)
+        if type(value) is not int or value <= 0 or value < previous:
+            raise ValueError(f"invalid verification RSS measurement {phase}")
+        previous = value
+    return previous
+
+
 def _memory_check(peaks, limit):
     if not peaks or any(type(v) is not int or v <= 0 for v in peaks):
         raise ValueError("missing or invalid restore RSS measurement")
@@ -952,16 +992,35 @@ def merge_sample(row):
     return work, peak
 
 
-def emit_report(report, limit, *, paired=False, cold_limit=None, merge_limit=None):
+def emit_report(
+    report,
+    limit,
+    *,
+    paired=False,
+    cold_limit=None,
+    merge_limit=None,
+    verification_limit=None,
+):
     """Check restore through close and isolated reader processes independently."""
     trials = report["trials"]["candidate"] if paired else [report]
     if limit is not None:
         report["memory_check"] = _memory_check(
             [trial.get("peak_rss_bytes") for trial in trials], limit
         )
+    if verification_limit is not None:
+        report["verification_memory_check"] = _memory_check(
+            [verified_peak(trial) for trial in trials], verification_limit
+        )
     if cold_limit is not None:
         report["cold_reopen_memory_check"] = _memory_check(
-            [trial.get("cold_reopen", {}).get("peak_rss_bytes") for trial in trials],
+            [
+                verified_peak(
+                    trial.get("cold_reopen", {}),
+                    cold=True,
+                    indexed=bool(trial.get("index_searches")),
+                )
+                for trial in trials
+            ],
             cold_limit,
         )
     if merge_limit is not None:
@@ -994,6 +1053,13 @@ def emit_report(report, limit, *, paired=False, cold_limit=None, merge_limit=Non
         raise SystemExit("merge exceeded --max-merge-task-bytes")
     if limit is not None and not report["memory_check"]["passed"]:
         raise SystemExit("restore exceeded --max-peak-rss-bytes")
+    if (
+        verification_limit is not None
+        and not report["verification_memory_check"]["passed"]
+    ):
+        raise SystemExit(
+            "restore and verification exceeded --max-verification-rss-bytes"
+        )
     if cold_limit is not None and not report["cold_reopen_memory_check"]["passed"]:
         raise SystemExit("reader exceeded --max-cold-reopen-rss-bytes")
 
@@ -1085,10 +1151,6 @@ def main():
     read = commands.add_parser("restore", help="measure one restore")
     read.add_argument("directory", type=Path)
     read.add_argument(
-        "--source-sha256",
-        help="require this SHA-256 of the exact AFE input during import",
-    )
-    read.add_argument(
         "--file-keyring",
         type=Path,
         help="use a separate destination keyring instead of the generated fixture key",
@@ -1104,6 +1166,15 @@ def main():
         help="include native phase times, process memory and staged file sizes",
     )
     for command in (read, paired):
+        command.add_argument(
+            "--source-sha256",
+            help="require this trusted lowercase SHA-256 during every import, including both sides of a comparison",
+        )
+        command.add_argument(
+            "--max-verification-rss-bytes",
+            type=int,
+            help="cap each candidate process through restore, index probes, row checks and the integrity walk",
+        )
         command.add_argument(
             "--cold-reopen",
             action="store_true",
@@ -1198,6 +1269,17 @@ def main():
                 "--max-merge-task-bytes requires a positive value and restore --profile or compare"
             )
         worker_options = {}
+        if (
+            args.max_verification_rss_bytes is not None
+            and args.max_verification_rss_bytes <= 0
+        ):
+            parser.error("--max-verification-rss-bytes must be positive")
+        if args.source_sha256 is not None:
+            if paired and args.pinned_candidate:
+                parser.error(
+                    "--source-sha256 cannot be combined with --pinned-candidate"
+                )
+            worker_options["source_sha256"] = args.source_sha256
         if args.cold_reopen:
             if not (paired or args.profile):
                 parser.error("--cold-reopen requires restore --profile or compare")
@@ -1227,8 +1309,6 @@ def main():
                 **worker_options,
             )
         else:
-            if args.source_sha256 is not None:
-                worker_options["source_sha256"] = args.source_sha256
             run = profiled_restore if args.profile else restore
             report = run(
                 args.directory,
@@ -1242,6 +1322,7 @@ def main():
             paired=paired,
             cold_limit=args.max_cold_reopen_rss_bytes,
             merge_limit=args.max_merge_task_bytes,
+            verification_limit=args.max_verification_rss_bytes,
         )
 
 
