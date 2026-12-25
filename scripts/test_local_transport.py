@@ -83,6 +83,13 @@ def results(path, names, *, volume=False):
                 name=f"{backend}_derived_storage",
                 value="authenticated-and-scanned",
             )
+        if name in local.DISCONNECT_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="commit_disconnect",
+                value=f"{local.DISCONNECT_CASES[name]}:1:2:6",
+            )
         if volume:
             marker = "encrypted_checkpoint_volume"
             if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
@@ -488,7 +495,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-raft-derived-grants", 36, {"antfly"}),
         ("encrypted-derived-grants", 24, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
-        ("encrypted-replica-recovery", 41, {"antfly"}),
+        ("encrypted-replica-recovery", 43, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1096,3 +1103,24 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert report["volume_recovery"].get("verified_remounts", 0) == int(
         focus == local.STANDBY_UPGRADE_FOCUS
     )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[], ["raft:1:2:6"] * 2, ["quepaxa:1:2:6"], ["raft:1:1:6"], ["raft:1:2:5"]],
+)
+def test_commit_disconnect_requires_new_owner_and_all_catalog_keys(tmp_path, values):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, report = local.verify_results(path, matrix)
+    assert set(report["commit_disconnect"]) == {"raft", "quepaxa"}
+    props = suite.find(
+        "./testcase[@name='test_encrypted_commit_disconnect_cold_receipt[raft]']/properties"
+    )
+    props.clear()
+    for value in values:
+        ET.SubElement(props, "property", name="commit_disconnect", value=value)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="commit disconnect"):
+        local.verify_results(path, matrix)

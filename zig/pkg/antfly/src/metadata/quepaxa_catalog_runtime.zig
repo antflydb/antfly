@@ -89,7 +89,8 @@ pub const ServiceAuth = struct {
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
-            if (public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
+            const transaction_status = ctx.request.method == .GET and public_routes.isTransactionStatusPath(path);
+            if (transaction_status or public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
                 if (!restore.available(restore.ptr)) {
                     const common = @import("antfly_local_sources").common_http_http_common;
                     if (public_routes.isPrivacyControlPath(path)) {

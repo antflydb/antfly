@@ -40,7 +40,7 @@ from .quepaxa import (
     metadata_role,
     parse_consensus_owner,
 )
-from .replica_directories import replica_wal_path
+from .replica_directories import raft_catalog_location, replica_wal_path
 from .key_dependency import EnvelopeDependency, valid_name
 
 
@@ -445,7 +445,7 @@ def voter_control_family(base, item):
     if item["format"] != "directory_key" or "disposition" in item:
         return None
     owner = item["owner"]
-    if metadata_role(owner) is not None:
+    if metadata_role(owner) is not None or owner.startswith("antfly/metadata-raft/"):
         return "metadata"
     store = Path(os.path.abspath(base / item["path"])).parent
     if (
@@ -483,10 +483,19 @@ def require_voter_roots(items, base, roots):
 def _check_metadata_pairs(base, items):
     """Reconcile native catalog and agent stores per physical root on replay."""
     directories = {}
+    raft_pairs = {}
     for key in items:
         if key["format"] != "directory_key" or "disposition" in key:
             continue
         store = Path(os.path.abspath(base / key["path"])).parent
+        raft = raft_catalog_location(store, key["owner"])
+        if raft is not None:
+            root, role, node = raft
+            pair = raft_pairs.setdefault(root, {})
+            if role in pair:
+                raise ValueError("duplicate Raft catalog directory")
+            pair[role] = node
+            continue
         # Detached archives may use arbitrary names. Only canonical WAL
         # and projection locations form a native physical voter layout.
         if (
@@ -497,6 +506,10 @@ def _check_metadata_pairs(base, items):
         if store in directories:
             raise ValueError("duplicate QuePaxa store directory")
         directories[store] = key["owner"]
+
+    for pair in raft_pairs.values():
+        if pair.keys() != {"wal", "apply"} or len(set(pair.values())) != 1:
+            raise ValueError("incomplete or inconsistent Raft catalog pair")
 
     pairs = {}
     for store, owner in directories.items():

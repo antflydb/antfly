@@ -13542,6 +13542,19 @@ requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
 
+The separate `test_encrypted_commit_disconnect_cold_receipt` drill passed
+on Raft and QuePaxa with stripped Debug CLI `db1f8f94e555` on encrypted
+APFS. The loopback pgwire client sent COMMIT once, received the transaction
+ID and disconnected before consuming CommandComplete. With all three
+metadata voters stopped, each drill compared six catalog envelope owners
+and digests against authenticated CLI receipts and scanned for the row
+marker. A cold majority without the issuer returned a durable committed
+decision for the original ID. Anonymous inspection was denied. The row
+showed amount 53 and a new update advanced it to 54. The original receipt
+remained committed. This covers loss of the completion message after ID
+delivery. Loss of the entire response and a naturally occurring SQLSTATE
+`40003` remain separate cases.
+
 Both frozen replacement drills submit COMMIT once. On SQLSTATE `40003`
 with a non-retryable transaction ID, they follow the current metadata
 owner and require a durable committed receipt for that ID before proceeding.

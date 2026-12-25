@@ -218,6 +218,23 @@ pub fn isPublicRestorePath(path: []const u8) bool {
     return tablePathWithSuffix(path, Routes.restore_suffix, false);
 }
 
+/// Match both the generated route pattern and a concrete request. The
+/// authenticated handler parses the ID and checks the transaction principal.
+pub fn isTransactionStatusPath(path: []const u8) bool {
+    const prefix = "/db/v1/transactions/";
+    const suffix = "/status";
+    if (path.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return false;
+    return std.mem.indexOfScalar(u8, path[prefix.len .. path.len - suffix.len], '/') == null;
+}
+
+test "restore worker routes transaction status without mounting session mutations" {
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/:transaction_id/status"));
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/0123456789abcdef0123456789abcdef/status"));
+    for ([_][]const u8{ "/db/v1/transactions//status", "/db/v1/transactions/id/commit", "/db/v1/transactions/id/extra/status", "/internal/v1/transactions/id/status" }) |path| {
+        try std.testing.expect(!isTransactionStatusPath(path));
+    }
+}
+
 /// SQL rewrite submission and its receipt endpoint run on the restore worker.
 pub fn isRestoreWorkerPath(path: []const u8) bool {
     return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");

@@ -61,6 +61,50 @@ class Directory(NamedTuple):
     owner: str
 
 
+RAFT_CATALOG_GROUP = (1 << 63) | 1
+
+
+def raft_catalog_location(store, owner):
+    """Resolve native Raft catalog pairs independently of the operator's labels."""
+    wal = replica_wal_path(store)
+    journal = (
+        wal and wal["raft"] and store.parents[2].name == f"group-{RAFT_CATALOG_GROUP}"
+    )
+    projection = store.name == "metadata-apply-store" and (
+        store.parent.name != "metadata" or owner.startswith("antfly/metadata-raft/")
+    )
+    if not journal and not projection:
+        return None
+    node = owner.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", node):
+        raise ValueError("invalid Raft catalog owner")
+    log, apply = raft_catalog_targets(int(node))
+    target = log if journal else apply
+    root = store.parents[3] if journal else store.parent
+    if owner != target.owner or store != root / target.path:
+        raise ValueError("Raft catalog owner differs from physical role")
+    return root, "wal" if journal else "apply", int(node)
+
+
+def raft_catalog_targets(node):
+    """The Raft catalog journal and projection share a ring and distinct owners."""
+    if type(node) is not int or not 0 < node < 1 << 64:
+        raise ValueError("invalid Raft catalog voter")
+    group = RAFT_CATALOG_GROUP
+    return [
+        Directory(
+            "metadata",
+            f"group-{group}/node-{node}/raft-log/state-wal",
+            f"antfly/metadata-raft/wal/v1/{group}/{node}",
+        ),
+        Directory(
+            "metadata",
+            "metadata-apply-store",
+            f"antfly/metadata-raft/apply/v1/{group}/{node}",
+        ),
+    ]
+
+
 def _validate_root(root):
     if (
         not isinstance(root, str)

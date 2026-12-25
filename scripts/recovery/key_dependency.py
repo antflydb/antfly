@@ -408,11 +408,12 @@ class EnvelopeDependency:
         # for detached catalogs and agents and the native layout for mounted replicas.
         if (
             metadata_role(owner) is not None
+            or (isinstance(owner, str) and owner.startswith("antfly/metadata-raft/"))
             or directory == "wal"
             or replica_wal_path(directory)
             or re.search(
                 r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
-                r"data-apply-groups/group-[1-9][0-9]*|metadata/metadata-apply-store|"
+                r"data-apply-groups/group-[1-9][0-9]*|metadata-apply-store|"
                 r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal)\Z",
                 directory,
             )

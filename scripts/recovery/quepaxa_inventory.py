@@ -20,7 +20,6 @@ from pathlib import Path
 import re
 
 from recovery.evidence import pin_inventory_file
-from recovery.envelope_rotation import standalone_control_inventory
 from recovery.quepaxa_journals import (
     HISTORY_PACKAGE,
     check_result_journals,
@@ -30,10 +29,8 @@ from recovery.quepaxa_journals import (
 from recovery.quepaxa import parse_consensus_owner
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
-from recovery.replica_roster import ReplicaRoster
-from recovery.replica_envelopes import EnvelopeRegister
+from recovery.replica_inventory import collect_stopped
 from recovery.retained_inventory import (
-    directory_envelope_members,
     retained_table_envelopes,
     predecessor_binding,
     predecessor_conflicts,
@@ -100,132 +97,83 @@ def collect_replicas(
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
         raise ValueError("expected the 32-character catalog incarnation")
     scope = incarnation.encode().hex()
-    register = EnvelopeRegister.load(replica_envelopes_pin)
-    roster = ReplicaRoster(members, retired_members)
-    roots = {}
-    copies = []
-    cache = {}
-    for kind, entries in (("voter", voters), ("retained", retained)):
-        for position, (node, path, *options) in enumerate(entries):
-            if not re.fullmatch(r"[1-9][0-9]{0,19}", node):
-                raise ValueError("unexpected QuePaxa voter")
-            roster.record(
-                int(node),
-                retained=kind == "retained",
-                root_id=options[0] if validate_root is not None else None,
+
+    def prepare(node, root, options, generations, cache, retained):
+        targets = list(derive_targets(node, scope, root, *options))
+        manifests = {
+            (root / target.path).parent / "archive.v1.json"
+            for _, target, _ in targets
+            if isinstance(target, HistoryDirectory)
+        }
+        if manifests != {
+            path
+            for path in generations
+            if path.name == "archive.v1.json"
+            and path.is_relative_to(root / "quepaxa-history-archives")
+        }:
+            raise ValueError("incomplete QuePaxa history manifest inventory")
+        selected = {}
+        if validate_root is not None:
+            selected = select_data_wals(root, targets, generations, data_snapshot_scope)
+        packages = {
+            (root / t.path).parent / HISTORY_PACKAGE
+            for _, t, _ in targets
+            if isinstance(t, HistoryDirectory) and "snapshot_index" in t.quepaxa_history
+        }
+        packages.update(g.snapshot for g in selected.values())
+        require_transfer_coverage(generations, packages)
+        if validate_root is not None:
+            check_result_journals(root, generations, (t for _, t, _ in targets))
+        if validate_catalog is not None:
+            validate_catalog(root, generations, retained=retained)
+        history = {}
+        if validate_root is not None:
+            validate_root(root, generations, cache, *options)
+            profiles = {
+                (root / t.path).parent: profile
+                for _, t, profile in targets
+                if Path(t.path).name == "table-db"
+            }
+            history = retained_table_envelopes(
+                "quepaxa", options[0], profiles, generations
             )
-            root = Path(path).absolute()
-            if any(root.is_relative_to(r) or r.is_relative_to(root) for r in roots):
-                raise ValueError("overlapping QuePaxa roots")
-            targets = list(derive_targets(int(node), scope, root, *options))
-            snapshot = directory_envelope_members(root, track_payloads=True)
-            envelopes, required, generations, snapshots = snapshot
-            manifests = {
-                (root / target.path).parent / "archive.v1.json"
-                for _, target, _ in targets
-                if isinstance(target, HistoryDirectory)
-            }
-            if manifests != {
-                path
-                for path in generations
-                if path.name == "archive.v1.json"
-                and path.is_relative_to(root / "quepaxa-history-archives")
-            }:
-                raise ValueError("incomplete QuePaxa history manifest inventory")
-            selected = {}
-            if validate_root is not None:
-                selected = select_data_wals(
-                    root, targets, generations, data_snapshot_scope
-                )
-            packages = {
-                (root / t.path).parent / HISTORY_PACKAGE
-                for _, t, _ in targets
-                if isinstance(t, HistoryDirectory)
-                and "snapshot_index" in t.quepaxa_history
-            }
-            packages.update(g.snapshot for g in selected.values())
-            require_transfer_coverage(generations, packages)
-            if validate_root is not None:
-                check_result_journals(root, generations, (t for _, t, _ in targets))
-            if validate_catalog is not None:
-                validate_catalog(root, generations, retained=kind == "retained")
-            history = {}
-            if validate_root is not None:
-                validate_root(root, generations, cache, *options)
-                profiles = {
-                    (root / t.path).parent: profile
-                    for _, t, profile in targets
-                    if Path(t.path).name == "table-db"
-                }
-                history = retained_table_envelopes(
-                    "quepaxa", options[0], profiles, generations
-                )
-                for path, owner in history.items():
-                    relative = path.parent.relative_to(root)
-                    profile = profiles[root / relative.parts[0]]
-                    targets.append(
-                        (
-                            str(relative),
-                            Directory("primary", str(relative), owner),
-                            profile,
-                        )
-                    )
-            expected = {root / t.path / "directory.key" for _, t, _ in targets}
-            if envelopes != expected or not required <= envelopes or snapshots:
-                difference = (expected ^ envelopes) | (required - envelopes) | snapshots
-                first = min(difference).relative_to(root)
-                raise ValueError(
-                    f"expected exactly the declared QuePaxa directory envelopes, "
-                    f"{len(difference)} mismatches starting at {first}"
-                )
-            primaries = {}
-            start = len(copies)
-            roots[root] = snapshot
-            for label, target, profile in targets:
-                envelope = root / target.path / "directory.key"
-                _, digest = pin_inventory_file(envelope, generations[envelope], cache)
-                copies.append(
-                    dict(
-                        ref=f"{kind}-{position}/node-{node}/{label}",
-                        path=str(envelope),
-                        format="directory_key",
-                        owner=target.owner,
-                        sha256=digest,
-                        recovery_profile=profile,
+            for path, owner in history.items():
+                relative = path.parent.relative_to(root)
+                profile = profiles[root / relative.parts[0]]
+                targets.append(
+                    (
+                        str(relative),
+                        Directory("primary", str(relative), owner),
+                        profile,
                     )
                 )
-                if envelope.parent.name == "table-db" or (
-                    envelope in history and envelope.parent.name != "change_journal"
-                ):
-                    primaries[envelope.parent] = copies[-1]
-                if isinstance(target, HistoryDirectory):
-                    copies[-1].update(history_fields(root, target, generations, cache))
-                elif target.path in selected:
-                    copies[-1].update(
-                        generation_fields(
-                            target,
-                            selected[target.path],
-                            data_snapshot_scope,
-                            generations,
-                            cache,
-                        )
-                    )
-                copies.extend(standalone_control_inventory(copies[-1]))
-            if indexes is not None:
-                indexes.extend(copies, generations, primaries, envelopes=copies[start:])
-            if register is not None:
-                register.disk(copies[start:], retained=kind == "retained")
-    roster.finish()
-    manifest = {"version": 1, "copies": copies}
-    validate_collection(manifest)
-    for root, snapshot in roots.items():
-        if directory_envelope_members(root, track_payloads=True) != snapshot:
-            raise ValueError("QuePaxa replica changed during collection")
-    if indexes is not None:
-        indexes.finish()
-    if register is not None:
-        register.finish()
-    return manifest
+        fields = {}
+        for _, target, _ in targets:
+            if isinstance(target, HistoryDirectory):
+                fields[target.path] = history_fields(root, target, generations, cache)
+            elif target.path in selected:
+                fields[target.path] = generation_fields(
+                    target,
+                    selected[target.path],
+                    data_snapshot_scope,
+                    generations,
+                    cache,
+                )
+        return targets, history, fields
+
+    return collect_stopped(
+        "QuePaxa",
+        members,
+        voters,
+        retained,
+        prepare,
+        validate_collection,
+        pin_inventory_file,
+        retired_members=retired_members,
+        replica_envelopes_pin=replica_envelopes_pin,
+        indexes=indexes,
+        data_roots=validate_root is not None,
+    )
 
 
 def validate_collection(manifest):

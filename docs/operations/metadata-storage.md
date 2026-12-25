@@ -17,6 +17,34 @@ For a co-located QuePaxa agent voter, configure both
 use these two settings directly. See the
 [QuePaxa storage and migration procedure](../../zig/ENCRYPTION.md#quepaxa-replica-storage).
 
+## Inventory stopped catalog voters
+
+Collect from isolated, stopped copies. Keep the live roster from the committed
+configuration separate from the list of retained disks. For example, a Raft
+catalog with three current voters and a retained copy of voter 4 can use
+
+```sh
+python3 scripts/collect_raft_catalog_inventory.py \
+  --members 1 2 3 --retired-members 4 \
+  --voter 1 /mnt/one/replicas metadata-current \
+  --voter 2 /mnt/two/replicas metadata-current \
+  --voter 3 /mnt/three/replicas metadata-current \
+  --retained 4 /mnt/old/replicas metadata-previous
+```
+
+Each profile names the recovery configuration for both the journal and
+projection on that disk. Supply additional retained images with repeated
+`--retained` arguments, including older copies of current voters. For QuePaxa,
+use [the catalog collector](../../scripts/collect_quepaxa_catalog_inventory.py)
+with the recorded incarnation and separate WAL and metadata profiles.
+
+Both collectors pin the directory envelopes and WAL controls, then recheck
+the disks for changes. A missing voter, unaccounted envelope or separate
+snapshot file stops collection. The result is a candidate inventory. Verify
+each owner and digest with the recovery keys and reconcile independently
+retained backups and snapshots before retiring a key. Collection alone
+cannot establish recovery or the completeness of the supplied disk list.
+
 ## Encrypt paired backups
 
 Set `ANTFLY_AGENT_BACKUP_KEYRING` to a separate backup wrapping-key file on the

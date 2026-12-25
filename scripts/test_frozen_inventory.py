@@ -645,3 +645,102 @@ def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change):
         item["owner"] = "different"
     with pytest.raises(ValueError):
         replay()
+
+
+@pytest.mark.parametrize("node", [True, 0, -1, 1 << 64, "1"])
+def test_raft_catalog_rejects_invalid_voter(node):
+    from recovery.replica_directories import raft_catalog_targets
+
+    with pytest.raises(ValueError, match="catalog voter"):
+        raft_catalog_targets(node)
+
+
+def test_raft_catalog_binds_both_owners_to_each_voter():
+    from recovery.replica_directories import raft_catalog_targets
+
+    owners = set()
+    for node in (1, 2, 3):
+        journal, projection = raft_catalog_targets(node)
+        assert journal.role == projection.role == "metadata"
+        assert (
+            journal.path == f"group-9223372036854775809/node-{node}/raft-log/state-wal"
+        )
+        assert projection.path == "metadata-apply-store"
+        for target, role in ((journal, "wal"), (projection, "apply")):
+            assert (
+                target.owner
+                == f"antfly/metadata-raft/{role}/v1/9223372036854775809/{node}"
+            )
+            owners.add(target.owner)
+    assert len(owners) == 6
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "duplicate", "missing", "voter", "path", "other_disk", "swapped"]
+)
+def test_raft_catalog_pair_requires_same_voter_and_physical_disk(tmp_path, fault):
+    from recovery.envelope_rotation import _check_metadata_pairs, voter_control_family
+    from recovery.replica_directories import raft_catalog_targets
+
+    def pair(node, disk):
+        return [
+            dict(
+                format="directory_key",
+                path=str(disk / target.path / "directory.key"),
+                owner=target.owner,
+            )
+            for target in raft_catalog_targets(node)
+        ]
+
+    root = tmp_path / "metadata"
+    keys = pair(1, root)
+    assert all(voter_control_family(tmp_path, key) == "metadata" for key in keys)
+    if fault == "duplicate":
+        keys.extend(pair(2, root))
+    elif fault == "missing":
+        keys.pop()
+    elif fault == "voter":
+        keys[1] = pair(2, root)[1]
+    elif fault == "path":
+        keys[0]["path"] = pair(2, root)[0]["path"]
+    elif fault == "other_disk":
+        keys[1] = pair(1, tmp_path / "retained")[1]
+    elif fault == "swapped":
+        keys[0]["owner"], keys[1]["owner"] = keys[1]["owner"], keys[0]["owner"]
+    else:
+        _check_metadata_pairs(tmp_path, keys + pair(1, tmp_path / "retained"))
+        return
+    with pytest.raises(ValueError, match="Raft catalog"):
+        _check_metadata_pairs(tmp_path, keys)
+
+
+def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
+    import collect_raft_catalog_inventory as catalog
+    from recovery.replica_directories import raft_catalog_targets
+
+    root = tmp_path.resolve() / "live"
+    for target in raft_catalog_targets(1):
+        store = root / target.path
+        store.mkdir(parents=True)
+        (store / "directory.key").write_bytes(target.owner.encode())
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "wal").mkdir()
+        (store / "wal/index").write_bytes(bytes(68))
+    retained = shutil.copytree(root, tmp_path.resolve() / "old")
+    voters = [("1", root, "current")]
+    history = [("1", retained, "previous")]
+    rows = catalog.collect([1], voters, history)["copies"]
+    envelopes = [row for row in rows if row["format"] == "directory_key"]
+    assert len(rows) == 12
+    assert len(envelopes) == 4
+    assert [e["recovery_profile"] for e in envelopes] == ["current"] * 2 + [
+        "previous"
+    ] * 2
+    assert {e["owner"] for e in envelopes} == {t.owner for t in raft_catalog_targets(1)}
+    with pytest.raises(ValueError, match="missing retained"):
+        catalog.collect([1], voters, retired_members=[2])
+    with pytest.raises(ValueError, match="overlapping"):
+        catalog.collect([1], voters, voters)
+    (retained / "directory.key").write_bytes(b"unexpected")
+    with pytest.raises(ValueError, match="exactly the declared"):
+        catalog.collect([1], voters, history)

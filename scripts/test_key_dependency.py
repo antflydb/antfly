@@ -1175,3 +1175,15 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
         del item["key_dependency"]
     with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
         retained_model.retained_dependencies(copy, False)
+
+
+@pytest.mark.parametrize("role", ["wal", "apply"])
+def test_detached_raft_catalog_enrollment_requires_primary(role):
+    owner = f"antfly/metadata-raft/{role}/v1/9223372036854775809/3"
+    row = {"index_format": "primary", "required_wal_cipher": "aes256-gcm"}
+    EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
+    row["index_format"] = "graph"
+    with pytest.raises(ValueError, match="standalone replica"):
+        EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
+    with pytest.raises(ValueError, match="standalone replica"):
+        EnvelopeDependency.check_replica_policy(row, "replicas/metadata-apply-store")

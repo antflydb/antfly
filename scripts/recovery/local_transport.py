@@ -69,6 +69,10 @@ SESSION_CASES = {
     f"test_encrypted_{backend}_session_expiry": (None,)
     for backend in ("raft", "quepaxa")
 }
+DISCONNECT_CASES = {
+    f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
@@ -319,7 +323,8 @@ FOCUSED = {
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
             **SESSION_CASES,
-            "test_quepaxa_encrypted_frozen_replacement": ("replay", "checkpoint"),
+            "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
+            "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
@@ -847,6 +852,27 @@ def verify_results(path, matrix, *, require_volume=False):
             timings.setdefault("peer_recovery", {})[name] = {
                 "backend": backend,
                 "verified_directories": stores,
+            }
+        receipts = [
+            prop.get("value")
+            for prop in case.findall("./properties/property")
+            if prop.get("name") == "commit_disconnect"
+        ]
+        if name in DISCONNECT_CASES or receipts:
+            backend = DISCONNECT_CASES.get(name)
+            valid = {
+                f"{backend}:{issuer}:{successor}:6": (issuer, successor)
+                for issuer in range(1, 4)
+                for successor in range(1, 4)
+                if issuer != successor
+            }
+            if not backend or len(receipts) != 1 or receipts[0] not in valid:
+                raise ValueError(f"invalid commit disconnect evidence: {name}")
+            issuer, successor = valid[receipts[0]]
+            timings.setdefault("commit_disconnect", {})[backend] = {
+                "issuer": issuer,
+                "successor": successor,
+                "verified_directories": 6,
             }
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))

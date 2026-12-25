@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -2419,7 +2420,7 @@ class ThreeByThreeBackupCluster:
                     )
                 if protect_raft_wal:
                     assert protect_raft_transfer
-                    roles.append("WAL")
+                    roles.extend(("WAL", "METADATA"))
                 if protect_quepaxa_replica:
                     roles.extend(("WAL", "METADATA", "DATA", "DATA_SNAPSHOT"))
                     self.process_env.setdefault(
@@ -11281,7 +11282,14 @@ def _commit_frozen_once(cluster, db):
         ):
             raise
 
-    original = cluster.pgwire_ports.index(db.info.port)
+    _observe_committed_transaction(
+        cluster, cluster.pgwire_ports.index(db.info.port), tx
+    )
+
+
+def _observe_committed_transaction(cluster, original, tx):
+    """Follow metadata ownership using only the original durable receipt."""
+    assert re.fullmatch("[0-9a-f]{32}", tx)
     observations = {}
 
     def committed():
@@ -11313,9 +11321,11 @@ def _commit_frozen_once(cluster, db):
         if state in ("outcome_unknown", "committed_pending"):
             return False
         assert state == "committed", state
-        return True
+        return receipt
 
-    assert wait_until(committed, timeout_s=30), observations
+    receipt = wait_until(committed, timeout_s=30)
+    assert receipt, observations
+    return receipt
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
@@ -11389,6 +11399,189 @@ def test_frozen_commit_observes_only_original_decision(monkeypatch, backend, out
     ]
 
 
+def _disconnect_before_command_complete(db):
+    """End a dedicated loopback client at the transaction notice boundary."""
+    psycopg = pytest.importorskip("psycopg")
+    assert db.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+    assert db.info.host == "127.0.0.1"
+    # This fixture uses plaintext loopback pgwire on a disposable local cluster.
+    # Read exact frames to avoid libpq consuming CommandComplete in the same read.
+    with socket.fromfd(db.fileno(), socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.settimeout(45)
+
+        def read_exact(size):
+            data = bytearray()
+            while len(data) < size:
+                block = client.recv(size - len(data))
+                assert block, "connection closed before the transaction ID arrived"
+                data.extend(block)
+            return bytes(data)
+
+        try:
+            query = b"COMMIT\x00"
+            client.sendall(b"Q" + struct.pack("!I", 4 + len(query)) + query)
+            for _ in range(32):
+                tag, size = struct.unpack("!cI", read_exact(5))
+                assert 4 <= size <= 65536
+                assert tag in (b"N", b"E", b"S"), ("missing transaction notice", tag)
+                payload = read_exact(size - 4)
+                if tag == b"S":
+                    continue
+                fields = {
+                    field[:1]: field[1:] for field in payload.split(b"\x00") if field
+                }
+                code = fields.get(b"C")
+                if tag == b"E":
+                    assert code == b"40003", code
+                elif code != b"01000":
+                    continue
+                detail = json.loads(fields.get(b"D", b"{}"))
+                if "transaction_id" not in detail:
+                    continue
+                tx = detail["transaction_id"]
+                assert re.fullmatch("[0-9a-f]{32}", tx)
+                assert detail["retryable"] is False
+                return tx
+            pytest.fail("no transaction identity in commit diagnostics")
+        finally:
+            client.shutdown(socket.SHUT_RDWR)
+            db.close()
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend):
+    """Lose CommandComplete, crash all issuers, then resolve without replay."""
+    from encrypted_volumes import encrypted_image
+
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image(f"{backend}-lost-commit") as work:
+        if backend == "raft":
+            cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+        else:
+            rings = _quepaxa_session_keys(monkeypatch, work)
+            cluster = MetadataPgwireRecoveryCluster(
+                binary, backend=backend, root_parent=work
+            )
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            marker = secrets.token_hex(32)
+            db = cluster.connect()
+            try:
+                create = "CREATE TABLE lost_commit (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                if backend == "quepaxa":
+                    _create_quepaxa_relation(cluster, db, create)
+                else:
+                    db.execute(create)
+                issuer = cluster.pgwire_ports.index(db.info.port)
+                db.execute("BEGIN")
+                db.execute("TRUNCATE lost_commit")
+                with db.cursor().copy(
+                    "COPY lost_commit FROM STDIN WITH (FORMAT CSV, FREEZE)"
+                ) as stream:
+                    stream.write(f"1,52,{marker}\n")
+                assert (
+                    db.execute(
+                        "UPDATE lost_commit SET amount = amount + 1 WHERE id = 1"
+                    ).rowcount
+                    == 1
+                )
+                tx = _disconnect_before_command_complete(db)
+            finally:
+                db.close()
+
+            def inspect():
+                monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+                import collect_quepaxa_catalog_inventory as quepaxa_catalog
+                import collect_raft_catalog_inventory as raft_catalog
+                from recovery.quepaxa import catalog_targets
+                from recovery.replica_directories import raft_catalog_targets
+
+                members = [1, 2, 3]
+                profiles = ("metadata",) if backend == "raft" else ("wal", "metadata")
+                voters = [
+                    (str(node), cluster.root / f"metadata-{node}-replicas", *profiles)
+                    for node in members
+                ]
+                manifest = (
+                    raft_catalog.collect(members, voters)
+                    if backend == "raft"
+                    else quepaxa_catalog.collect(
+                        cluster.catalog_incarnation, members, voters
+                    )
+                )
+                envelopes = {
+                    Path(row["path"]): row
+                    for row in manifest["copies"]
+                    if row["format"] == "directory_key"
+                }
+                assert len(envelopes) == 6
+                identities = set()
+                for node in range(1, 4):
+                    root = cluster.root / f"metadata-{node}-replicas"
+                    _assert_markers_absent(root, [marker.encode()])
+                    targets = (
+                        raft_catalog_targets(node)
+                        if backend == "raft"
+                        else catalog_targets(
+                            node, cluster.catalog_incarnation.encode().hex()
+                        )
+                    )
+                    assert set(root.rglob("directory.key")) == {
+                        root / target.path / "directory.key" for target in targets
+                    }
+                    for target in targets:
+                        role = target.role.upper()
+                        receipt = _verify_directory_key(
+                            binary, root / target.path, target.owner, rings[role], role
+                        )
+                        row = envelopes.pop(root / target.path / "directory.key")
+                        assert row["owner"] == target.owner
+                        assert row["sha256"] == receipt["sha256"]
+                        assert row["recovery_profile"] == target.role
+                        identities.add(receipt["store_id"])
+                assert not envelopes and len(identities) == 6
+
+            survivors = tuple(node for node in range(3) if node != issuer)
+            cluster.restart_cold_majority(
+                metadata=True, voters=survivors, inspect_stopped=inspect
+            )
+            successor = cluster.wait_for_metadata_work_owner(timeout_s=45)
+            assert successor in survivors
+            _observe_committed_transaction(cluster, issuer, tx)
+            address = urlsplit(cluster.metadata_public_urls[successor])
+            with requests.Session() as anonymous:
+                anonymous.trust_env = False
+                denied = anonymous.get(
+                    f"http://{cluster.host}:{address.port}{address.path}/transactions/{tx}/status",
+                    timeout=5,
+                    allow_redirects=False,
+                )
+                assert denied.status_code in (401, 403), denied.status_code
+                assert tx not in denied.text
+            with cluster.connect_after_recovery() as db:
+                query = "SELECT amount, note FROM lost_commit ORDER BY id"
+                assert wait_until(
+                    partial(_frozen_read, db, query, [(53, marker)]), timeout_s=45
+                )
+                assert (
+                    db.execute(
+                        "UPDATE lost_commit SET amount = amount + 1 WHERE id = 1"
+                    ).rowcount
+                    == 1
+                )
+                assert db.execute(query).fetchall() == [(54, marker)]
+            _observe_committed_transaction(cluster, issuer, tx)
+            request.node.user_properties.append(
+                ("commit_disconnect", f"{backend}:{issuer + 1}:{successor + 1}:6")
+            )
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
+
+
 def _encrypted_frozen_cluster(
     binary,
     monkeypatch,
@@ -11402,7 +11595,7 @@ def _encrypted_frozen_cluster(
     monkeypatch.setenv("TMPDIR", str(work))
     monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
     rings = {}
-    for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
+    for role in ("METADATA", "PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"):
         rings[role] = keyring(work / f"{role}.json", role)
         monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(rings[role]))
     cluster = cluster_type(
