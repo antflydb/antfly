@@ -412,7 +412,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
-        ("encrypted-standby-recovery", 2, {"antfly"}),
+        ("encrypted-standby-recovery", 3, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )

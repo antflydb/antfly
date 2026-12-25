@@ -914,6 +914,7 @@ def standby_storage(request):
         "test_standby_promotion_preserves_context_vectors",
         "test_released_plaintext_standby_verifier_upgrade",
         "test_standby_promotion_preserves_artifact_source_access",
+        "test_standby_promotion_preserves_ranked_graph_grants",
     ):
         yield None, None
         return
@@ -2430,7 +2431,7 @@ def _start_captured_standby(
     return checkpoint_lsn
 
 
-def _setup_context_standby(cluster, monkeypatch, echo_generator):
+def _start_context_primary(cluster, monkeypatch, *, sources=()):
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     for node in (cluster.primary, cluster.standby):
         node.extra_runtime_args += ["--auth", "true"]
@@ -2440,10 +2441,22 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     api = AuthApi(cluster.primary.url + DB_API_ROOT, cluster.primary)
     assert _wait_for_admin_auth(api.auth_url)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    for table in ("inputs", "outputs"):
+    for table in ("inputs", "outputs", *sources):
         api.create_table(
             table, {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
         )
+    grants = [(table, "read") for table in ("inputs", "outputs", *sources)]
+    _create_user(api, "filtered", grants)
+    _create_user(api, "owner_only", [("outputs", "read")])
+    _create_user(api, "both_tables", grants)
+    api.put(
+        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
+    )
+    return api
+
+
+def _setup_context_standby(cluster, monkeypatch, echo_generator):
+    api = _start_context_primary(cluster, monkeypatch)
     api.put(
         "/tables/outputs/artifacts/brief/enrichment",
         _enrichment(
@@ -2455,12 +2468,6 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
                 },
             },
         ),
-    )
-    _create_user(api, "filtered", [("inputs", "read"), ("outputs", "read")])
-    _create_user(api, "owner_only", [("outputs", "read")])
-    _create_user(api, "both_tables", [("inputs", "read"), ("outputs", "read")])
-    api.put(
-        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
     )
     return api
 
@@ -2761,10 +2768,12 @@ def test_released_plaintext_standby_verifier_upgrade(
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
-def _seed_context_standby(cluster, monkeypatch, api, projection):
+def _seed_context_standby(cluster, monkeypatch, api, projection, *, sources=()):
     # Revoke after a successful read. Both the seed and subsequent replay
-    # must respect this user's remaining output-only permission.
-    _create_user(api, "revoked", [("inputs", "read"), ("outputs", "read")])
+    # must respect loss of the inputs grant while outputs remains readable.
+    _create_user(
+        api, "revoked", [(table, "read") for table in ("inputs", "outputs", *sources)]
+    )
     inherited = api.post("/auth/v1/users/revoked/api-keys", {"name": "inherited"})
     keys = "/auth/v1/users/both_tables/api-keys"
     retired = api.post(keys, {"name": "retired"})
@@ -3010,6 +3019,205 @@ def test_standby_promotion_preserves_context_vectors(
     _check_promoted_source_revocation(
         _promote_context_standby(cluster, lsn, identity), verify, denied, check_revoked
     )
+
+
+def test_standby_promotion_preserves_ranked_graph_grants(
+    ha_cluster, monkeypatch, echo_generator
+):
+    """Both the ranked corpus and the graph behind its hits survive promotion."""
+    from index_alias_qualification import swap
+    from test_context_sources_auth import _artifact_identity
+
+    cluster = ha_cluster
+    sources = ("notes",)
+    api = _start_context_primary(cluster, monkeypatch, sources=sources)
+    api.post(
+        "/tables/inputs/indexes/links",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
+    rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
+    for start, target in (("start", "middle"), ("middle", "end")):
+        rows[start] = {
+            "org": "restricted" if start == "middle" else "permitted",
+            "_edges": {"links": {"cites": [{"target": target}]}},
+        }
+    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
+    walk = {
+        "table": "inputs",
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": [{"$source": "/start"}]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+    }
+    ranking = {
+        "table": "notes",
+        "full_text_index": "lookup",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "limit": 1,
+    }
+
+    def configure(table, artifact, query, field):
+        api.put(
+            f"/tables/{table}/artifacts/{artifact}/enrichment",
+            _enrichment(
+                echo_generator, {"reference": {"query": query, "fields": [field]}}
+            ),
+        )
+        api.post(
+            f"/tables/{table}/indexes/lookup",
+            {
+                "type": "full_text",
+                "sources": [{"artifact": artifact, "field": "statement"}],
+            },
+        )
+
+    configure("notes", "note", walk, "title")
+    api.batch_write(
+        "notes",
+        {
+            "inserts": {"note": {"body": "context", "start": "start"}},
+            "sync_level": "full_index",
+        },
+    )
+
+    def ready():
+        result = api.request_raw(
+            "POST",
+            "/tables/notes/query",
+            json={k: v for k, v in ranking.items() if k != "table"},
+        )
+        if result.status_code == 503:
+            return False
+        assert result.status_code == 200, result.text
+        return "protected moon reference" in result.text
+
+    assert _wait_until(ready, timeout=30)
+    configure("outputs", "brief", ranking, "statement")
+
+    def batch(key):
+        return {"inserts": {key: {"body": key}}, "sync_level": "enrichments"}
+
+    api.batch_write("outputs", batch("seeded"))
+
+    def projection(client, key):
+        return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
+
+    def published(key):
+        return "protected moon reference" in (
+            _statement(api, "outputs", key, "brief") or ""
+        )
+
+    assert _wait_until(lambda: published("seeded"), timeout=30)
+    swap(api.s, api.url, "outputs", "lookup", "ranked-brief")
+    # Warm a bearer token before removing only its access to the ranking table.
+    _create_user(
+        api, "lost_notes", [(t, "read") for t in ("inputs", "notes", "outputs")]
+    )
+    token = api.post("/auth/v1/users/lost_notes/api-keys", {"name": "reader"})
+
+    def bearer(client):
+        client.s.headers["Authorization"] = f"Bearer {token['encoded']}"
+
+    bearer(api)
+    assert published("seeded")
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    removed = api.request_raw(
+        "DELETE",
+        "/auth/v1/users/lost_notes/permissions?resource=notes&resourceType=table",
+    )
+    assert removed.status_code == 204, removed.text
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection, sources=sources
+    )
+    result = api.request_raw(
+        "POST", "/tables/outputs/batch", json=batch("streamed"), timeout=60
+    )
+    _wait_for_batch_durability(cluster, result)
+    assert _wait_until(lambda: published("streamed"), timeout=30)
+    keys = ("seeded", "streamed")
+    expected = {key: projection(api, key) for key in keys}
+    tables = sorted(
+        f"srv:{api.get('/tables/' + name)['table_id']}" for name in ("inputs", "notes")
+    )
+    echo_generator.stop()
+
+    def check(client, *, status):
+        for key in keys:
+            report = client.request_raw(
+                "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+            )
+            assert report.status_code == status, report.text
+            if status == 200:
+                assert (
+                    report.json()["versions"][-1]["inherited_source_table_ids"]
+                    == tables
+                )
+                assert projection(client, key) == expected[key]
+            else:
+                assert "versions" not in report.text and "moon" not in report.text
+                assert projection(client, key) == {"body": key}
+        for index in ("lookup", "live"):
+            for count in (False, True):
+                query = {
+                    "full_text_index": index,
+                    "full_text_search": {"field": "statement", "match": "moon"},
+                    "highlight": {"fields": ["statement"]},
+                    "count": count,
+                    "limit": 0 if count else 10,
+                }
+                response = client.request_raw(
+                    "POST", "/tables/outputs/query", json=query
+                )
+                if status != 200:
+                    assert response.status_code == 403, response.text
+                    assert all(
+                        k not in response.text
+                        for k in ("moon", "_highlights", '"total"', '"hits"')
+                    )
+                    continue
+                assert response.status_code == 200, response.text
+                hits = response.json()["responses"][0]["hits"]
+                if count:
+                    assert hits["total"]["value"] == len(keys)
+                    assert not hits.get("hits")
+                else:
+                    assert {hit["_id"] for hit in hits["hits"]} == {
+                        "af1:asset:" + _artifact_identity(key, "brief") for key in keys
+                    }
+                    for hit in hits["hits"]:
+                        assert any(
+                            "moon" in fragment["text"].lower()
+                            for fragment in hit["_highlights"]["statement"]
+                        )
+
+    def denied(client):
+        check(client, status=403)
+
+    def verify(client):
+        _as(client, "both_tables", "both_tables")
+        check(client, status=200)
+        _as(client, "filtered", "filtered")
+        for key in ("start", "end"):
+            assert client.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
+        assert (
+            client.request_raw("GET", "/tables/inputs/documents/middle").status_code
+            == 404
+        )
+        check(client, status=404)
+        bearer(client)
+        assert client.get("/tables/inputs/documents/middle")["org"] == "restricted"
+        denied(client)
+
+    verify(api)
+    check_revoked(api, denied)
+    promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
+    _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
 
 
 def test_standby_promotion_preserves_artifact_source_access(

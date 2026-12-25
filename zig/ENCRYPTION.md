@@ -18118,15 +18118,27 @@ capture's `content/TOPOLOGY.json`. They reconstruct
 `content/standalone-metadata.bin` in a separate copy after removing
 public enrollments. They publish with the original manifest and capture
 receipt, restore, repeat activation, start live replication and promote.
-Both the vector and artifact drills check the original primary's automatically
-enrolled ML-DSA-87 fingerprint before transfer and on the promoted standby.
+All three drills check the original primary's automatically enrolled
+ML-DSA-87 fingerprint before transfer and on the promoted standby.
 Only the exact `POST /store-roots/enrollment-status` observation is read-only
 among these store-root operations. A table reader receives HTTP 403. An
 administrator observing a different fingerprint receives HTTP 409. HA
 continues to reject enrollment writes. The retained pin identifies the
 source verifier and does not authorize the standby to sign as the source.
 
-To exercise both promotion paths with an independently mounted public
+The ranked graph drill traverses two edges to generate a note. A second
+producer ranks notes by full-text search and publishes a brief. One brief
+enters the seed and another arrives by replication. With the generator
+offline, an authorized reader must recover both briefs, highlighted
+search results, counts and dependency reports identifying both source
+tables. The drill checks the physical index and its alias before and
+after promotion. A row filter hides only the middle node and leaves both
+endpoints readable. Separate bearer keys lose the graph or ranking
+table grant before capture. In each restricted case, the destination's
+public fields remain readable while both briefs and their derived results
+stay hidden.
+
+To exercise all three promotion paths with an independently mounted public
 archive, run the following from the repository root on macOS or a Linux
 host with the encrypted volume fixture prerequisites.
 
@@ -18150,7 +18162,12 @@ covers all 16 subsets of the public enrollment and ML-DSA-87 rows for
 two successive root incarnations of one store. It rejects exchanged
 verifiers and missing activation markers.
 
-Both promotion drills and all five offline archive cases passed on
+Stripped Debug CLI `4ea389eb8b8d` passed all three promotion drills on
+macOS arm64 with three verified APFS archive remounts. The grants were
+revoked before capture. HA rejects unreplicated permission changes, so
+this run does not qualify a live permission update during replication.
+
+The vector and direct artifact drills and all five offline archive cases passed on
 macOS arm64 CLI `b3534d78db02`. The focused runner recorded two APFS
 verifier remounts. With the archive unavailable, neither preview nor
 restore created an output or a staging file that survived the command. The drills checked source authorization

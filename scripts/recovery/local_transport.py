@@ -259,6 +259,7 @@ FOCUSED = {
         "test_standby": {
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
+            "test_standby_promotion_preserves_ranked_graph_grants": (None,),
         },
     },
     ROTATION_FOCUS: {
