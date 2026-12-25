@@ -1502,11 +1502,13 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
             "inserts": {
                 "concept/alpha": {
                     "entity_type": "concept",
+                    "name": "Alpha",
                     "canonical_name": "CONFIDENTIAL_ENTITY",
                     "tier": "private",
                 },
                 "concept/beta": {
                     "entity_type": "concept",
+                    "name": "Beta",
                     "canonical_name": "Public entity",
                     "tier": "public",
                 },
@@ -1538,8 +1540,20 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                 "key_template": "concept/{{uslug _entity.text}}",
                 "candidate_search": candidate_search,
                 "scorer": {
-                    "comparisons": [],
-                    "combine": {"bias": 5},
+                    # Prefix search sees both rows. Match on the surface name
+                    # so a tie cannot mask the destination's canonical value.
+                    "comparisons": [
+                        {
+                            "name": "surface",
+                            "left": "canonical_text",
+                            "right": "name",
+                            "levels": [
+                                {"when": "exact", "weight": 8.0},
+                                {"else": True, "weight": -6.0},
+                            ],
+                        }
+                    ],
+                    "combine": {"bias": -3},
                     "decision": {"match": 0.9, "review": 0.6},
                 },
             }
@@ -1642,6 +1656,7 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
             "inserts": {
                 "concept/redirect": {
                     "entity_type": "concept",
+                    "name": "Redirect",
                     "canonical_name": "Redirect",
                     "tier": "public",
                     "merged_into": "concept/hidden",
@@ -1906,9 +1921,36 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     preview_body = {"policy": policy, "sample": {"keys": ["doc"]}}
     preview = api.post(path + "/preview", preview_body)
     assert preview["documents"][0]["fields"][0]["findings"] == []
-    saved = api.put(path, policy)
-    scan = api.post(path + "/scans", {"limit": 1})
-    assert api.get(path + "/scans/" + scan["scan_id"])["scan_id"] == scan["scan_id"]
+
+    def accepted_scan(response, previous_id=None):
+        if response.status_code == 202:
+            result = response.json()
+        else:
+            assert response.status_code == 409, response.text
+            assert response.json()["code"] == "privacy_mutation_outcome_unknown"
+
+            # The worker can advance the catalog before the writer observes
+            # its receipt. Only this test starts scans on this fresh table.
+            # Confirm a new scan without replaying a possibly committed write.
+            def newly_committed():
+                current = api.get(path)
+                if current.get("scan_id") and current["scan_id"] != previous_id:
+                    return current
+
+            result = _wait_until(newly_committed)
+            assert result is not None, response.text
+        assert result["scan_id"] and result["scan_id"] != previous_id
+        return result
+
+    saved = accepted_scan(api.s.put(api.url + path, json=policy, timeout=30))
+    assert saved["policy_version"] == preview["policy_version"]
+    scan = accepted_scan(
+        api.s.post(api.url + path + "/scans", json={"limit": 1}, timeout=30),
+        saved["scan_id"],
+    )
+    progress = api.get(path + "/scans/" + scan["scan_id"])
+    assert progress["scan_id"] == scan["scan_id"]
+    assert progress["policy_version"] == saved["policy_version"]
     assert api.get(path + "/findings")["findings"] == []
     assert api.post(path + "/findings", {"limit": 1})["findings"] == []
     operations = [
@@ -1945,7 +1987,9 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
             headers={"If-Match": before["etag"]},
             timeout=30,
         )
-        assert response.status_code == 202, response.text
+        replaced = accepted_scan(response, before["scan_id"])
+        assert replaced["resource_version"] == before["resource_version"] + 1
+        assert replaced["policy_version"] != before["policy_version"]
         assert api.get(path + "/scans/" + saved["scan_id"])["phase"] == "superseded"
     assert api.get(path)["policy_version"] == saved["policy_version"]
 
