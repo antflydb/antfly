@@ -194,6 +194,15 @@ pub const UploadSource = struct {
         if (cancellation) |token| try token.check();
     }
 
+    /// Archive readers may share decryption scratch. Serialize their callbacks
+    /// while allowing network requests with independent buffers to overlap.
+    pub fn readPart(self: UploadSource, io: ?std.Io, mutex: *std.Io.Mutex, offset: u64, dest: []u8, cancellation: ?CancellationToken) !void {
+        if (io) |runtime| try mutex.lock(runtime);
+        defer if (io) |runtime| mutex.unlock(runtime);
+        try self.readExact(offset, dest, cancellation);
+        try self.validate(self.ptr);
+    }
+
     pub fn verifyEnd(self: UploadSource, cancellation: ?CancellationToken) !void {
         if (cancellation) |token| try token.check();
         var extra: [1]u8 = undefined;

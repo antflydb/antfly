@@ -1068,6 +1068,14 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
         .{ .key = "tone:1", .projection = tone },
         .{ .key = "tone:2", .projection = tone },
     };
+    var query_inputs: [members.len]lineage.ManifestInput = undefined;
+    for (members, &query_inputs) |member, *input| input.* = .{
+        .source = "tone",
+        .table_id = "srv:11",
+        .key = member.key,
+        .revision = member.revision(),
+        .row_digest = lineage.sourceRowDigest(tone),
+    };
     const output = "retained cohort output";
     const output_digest = std.crypto.hash.sha2.Sha256;
     var digest: [output_digest.digest_length]u8 = undefined;
@@ -1077,20 +1085,12 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
         defer document.deinit();
         var bound = try contexts.bindForKeyAlloc(alloc, &declaration, doc, document.value);
         defer bound.deinit();
-        var query_inputs: [members.len]lineage.ManifestInput = undefined;
-        for (members, &query_inputs) |member, *input| input.* = .{
-            .source = "tone",
-            .table_id = "srv:11",
-            .key = member.key,
-            .revision = member.revision(),
-            .row_digest = lineage.sourceRowDigest(tone),
-        };
         const query_record = lineage.ManifestQuery{
             .source = "tone",
             .table_id = "srv:11",
             .query_identity = bound.items[0].query_identity,
             .member_count = members.len,
-            .membership = lineage.membershipDigest(&members),
+            .membership = lineage.membershipDigest(&query_inputs),
         };
         var plan = lineage.Plan.init(alloc);
         defer plan.deinit();
@@ -1113,10 +1113,10 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
         const output_key = try local.storage_internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", producer.name);
         defer alloc.free(output_key);
         try plan.put(output_key, output);
-        const writes = try alloc.alloc(local.storage_docstore.KVPair, plan.puts.items.len);
+        const writes = try alloc.alloc(local.storage_docstore.KVPair, plan.puts.count());
         defer alloc.free(writes);
-        for (writes, plan.puts.items) |*write, put| write.* = .{ .key = put.key, .value = put.value };
-        try source.core.store.putBatch(writes, plan.deletes.items);
+        for (writes, plan.puts.keys(), plan.puts.values()) |*write, key, value| write.* = .{ .key = key, .value = value };
+        try source.core.store.putBatch(writes, plan.deletes.keys());
     }
 
     // The fixture materialized the complete producer output and its lineage
@@ -1281,7 +1281,7 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
             try std.testing.expectEqual(@as(usize, 2), parsed.value().object.get("inputs").?.array.items.len);
             const restored_query = parsed.value().object.get("queries").?.array.items[0].object;
             try std.testing.expectEqualStrings("srv:12", restored_query.get("table_id").?.string);
-            try std.testing.expectEqual(lineage.membershipDigest(&members), lineage.parseRevision(restored_query.get("membership").?.string).?);
+            try std.testing.expectEqual(lineage.membershipDigest(&query_inputs), lineage.parseRevision(restored_query.get("membership").?.string).?);
             const document = try std.json.parseFromSlice(std.json.Value, alloc, content, .{});
             defer document.deinit();
             var binding = try contexts.bindForKeyAlloc(alloc, &target_declaration, doc, document.value);

@@ -8255,7 +8255,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub const RestoreOwnerOptions = struct {
         secret_store: ?*anyopaque = null,
         node_config: ?*const anyopaque = null,
-        source_byte_budget: u64 = 1024 * 1024,
+        /// A step sets up its own connections, so small steps mostly wait.
+        source_byte_budget: u64 = @import("restore_materialization.zig").chunk_bytes,
         /// Borrowed only for this synchronous restore control. Supplied by
         /// the local receiver after joining the exact hidden owner scope.
         population_boot: ?*const @import("../metadata/sql/relation_lifecycle/boots.zig").Observation = null,

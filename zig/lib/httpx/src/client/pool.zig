@@ -19,6 +19,7 @@ const socket_mod = @import("../net/socket.zig");
 const Socket = socket_mod.Socket;
 const Address = socket_mod.Address;
 const resolveAddress = socket_mod.resolveAddress;
+const AddressFilter = socket_mod.AddressFilter;
 const TlsConfig = @import("../tls/tls.zig").TlsConfig;
 const TlsSession = @import("../tls/tls.zig").TlsSession;
 const milliTimestamp = @import("../util/common.zig").milliTimestamp;
@@ -117,11 +118,11 @@ pub const Connection = struct {
     }
 
     /// Creates a new TCP connection (DNS resolve + TCP connect).
-    pub fn createNew(allocator: Allocator, io: Io, host: []const u8, port: u16, _: void) !*Connection {
+    pub fn createNew(allocator: Allocator, io: Io, host: []const u8, port: u16, ctx: TcpPoolContext) !*Connection {
         const host_owned = try allocator.dupe(u8, host);
         errdefer allocator.free(host_owned);
 
-        var socket = try Socket.connectHost(host, port, io);
+        var socket = try connectVetted(io, host, port, ctx.address_filter);
         errdefer socket.close();
         socket.setNoDelay(true) catch {};
         socket.setKeepAlive(true) catch {};
@@ -140,8 +141,21 @@ pub const Connection = struct {
     }
 };
 
+/// Context passed to `Connection.createNew`.
+pub const TcpPoolContext = struct {
+    /// Applied to every address this pool connects to.
+    address_filter: ?AddressFilter = null,
+};
+
+fn connectVetted(io: Io, host: []const u8, port: u16, filter: ?AddressFilter) !Socket {
+    if (filter == null) return Socket.connectHost(host, port, io);
+    return Socket.connect(try socket_mod.resolveAddressFiltered(io, host, port, filter), io);
+}
+
 /// Context passed to `TlsConnection.createNew` for TLS-specific configuration.
 pub const TlsPoolContext = struct {
+    /// Applied to every address this pool connects to.
+    address_filter: ?AddressFilter = null,
     verify_ssl: bool,
     ca_file: ?[]const u8 = null,
     key_exchange_policy: @FieldType(TlsConfig, "key_exchange_policy") = .hybrid_on_tls,
@@ -195,7 +209,7 @@ pub const TlsConnection = struct {
         errdefer allocator.destroy(entry);
 
         // Resolve and connect the TCP socket.
-        entry.socket = try Socket.connectHost(host, port, io);
+        entry.socket = try connectVetted(io, host, port, ctx.address_filter);
         errdefer entry.socket.close();
         entry.socket.setNoDelay(true) catch {};
 
@@ -619,7 +633,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
 // ---------------------------------------------------------------------------
 
 /// HTTP connection pool (plain TCP).
-pub const ConnectionPool = GenericPool(Connection, void);
+pub const ConnectionPool = GenericPool(Connection, TcpPoolContext);
 
 /// HTTPS connection pool (TCP + TLS).
 pub const TlsPool = GenericPool(TlsConnection, TlsPoolContext);
@@ -630,7 +644,7 @@ pub const TlsPool = GenericPool(TlsConnection, TlsPoolContext);
 
 test "ConnectionPool initialization" {
     const allocator = std.testing.allocator;
-    var pool_inst = ConnectionPool.init(allocator, std.testing.io, {});
+    var pool_inst = ConnectionPool.init(allocator, std.testing.io, .{});
     defer pool_inst.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), pool_inst.totalCount());
@@ -649,7 +663,7 @@ test "ConnectionPool config" {
     var pool_inst = ConnectionPool.initWithConfig(allocator, std.testing.io, .{
         .max_connections = 50,
         .max_per_host = 10,
-    }, {});
+    }, .{});
     defer pool_inst.deinit();
 
     try std.testing.expectEqual(@as(u32, 50), pool_inst.config.max_connections);
@@ -681,7 +695,7 @@ test "Connection health check" {
 
 test "ConnectionPool stats helpers" {
     const allocator = std.testing.allocator;
-    var pool_inst = ConnectionPool.init(allocator, std.testing.io, {});
+    var pool_inst = ConnectionPool.init(allocator, std.testing.io, .{});
     defer pool_inst.deinit();
 
     const s = pool_inst.stats();
@@ -693,7 +707,7 @@ test "ConnectionPool stats helpers" {
 
 test "ConnectionPool mutex prevents data races" {
     const allocator = std.testing.allocator;
-    var pool_inst = ConnectionPool.init(allocator, std.testing.io, {});
+    var pool_inst = ConnectionPool.init(allocator, std.testing.io, .{});
     defer pool_inst.deinit();
 
     // Verify that mutex-protected methods can be called from the same thread
@@ -762,7 +776,7 @@ test "H1 pooled connections disable Nagle across reuse" {
     const io = std.testing.io;
     var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
     defer listener.deinit();
-    var pool = ConnectionPool.init(std.testing.allocator, io, {});
+    var pool = ConnectionPool.init(std.testing.allocator, io, .{});
     defer pool.deinit();
     const first = try pool.getConnection("127.0.0.1", listener.getLocalAddress().getPort());
     var value: c_int = 0;

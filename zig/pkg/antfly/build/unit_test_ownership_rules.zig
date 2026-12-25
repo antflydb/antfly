@@ -365,6 +365,7 @@ pub const rules: []const @import("unit_test_ownership.zig").Rule = &.{
         .artifact = "test",
         .selection = "host restores through an explicitly authorized bootstrap owner",
         .skip = &.{
+            "storage.backup_restore.test.native manifest copies invalidate only the projections with a bad artifact",
             "storage.backup_restore.test.prepared native restore repair reuses target backend admission",
             "storage.backup_restore.test.restore binding pins the authenticated native generation manifest",
             "raft.host.test.",

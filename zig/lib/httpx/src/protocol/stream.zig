@@ -116,6 +116,8 @@ pub const Stream = struct {
     max_data_size: ?usize = null,
     /// Client error-body ceiling selected from the initial response status.
     max_error_data_size: ?usize = null,
+    /// The response has an error status and uses max_error_data_size.
+    error_limit_selected: bool = false,
 
     /// Bytes charged to the server's aggregate H2 mailbox budget. The stream
     /// owns this reservation until removal, including error paths.

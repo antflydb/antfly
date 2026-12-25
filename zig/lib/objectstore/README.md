@@ -8,6 +8,7 @@ Currently supported backends:
 - local filesystem
 - S3-compatible object storage
 - GCS JSON API
+- Azure Blob Storage REST API
 
 ## Test Commands
 
@@ -80,6 +81,27 @@ The service-account path is implemented in
 `lib/objectstore/src/google_auth.zig`. It is intentionally narrow and specific
 to GCS objectstore auth, not a generic repo-wide OAuth library.
 
+## Azure Blob Integration
+
+Enable the round-trip test against Azurite or a real storage account with:
+
+```bash
+export OBJECTSTORE_AZURE_INTEGRATION=1
+export OBJECTSTORE_AZURE_TEST_BUCKET=my-test-container
+export AZURE_STORAGE_CONNECTION_STRING=...
+
+cd lib/objectstore
+zig build test
+```
+
+`src/azure.zig` implements the store and Shared Key signing. `src/azure_auth.zig`
+implements the Microsoft Entra token sources: client secret, workload identity,
+and managed identity. Azure, S3 and GCS accept the same pinned upload source
+for encrypted backups. Azure stages blocks within the transfer memory budget
+and checks the source again before committing the block list. Azure object-version
+inventory is unsupported, so a listing of current blobs cannot establish that
+a retired key is unused by retained versions.
+
 ## Serverless Runtime
 
 The serverless runtime consumes these backends through URI configuration:
@@ -87,6 +109,7 @@ The serverless runtime consumes these backends through URI configuration:
 - `file://...`
 - `s3://bucket/prefix`
 - `gs://bucket/prefix`
+- `az://container/prefix` and `abfss://container@account.dfs.core.windows.net/prefix`
 
 Cloudflare R2 uses the same `s3://bucket/prefix` runtime path and the same
 AWS-compatible environment variables as other S3-compatible backends.

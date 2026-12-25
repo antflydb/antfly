@@ -29,6 +29,10 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const Sha = std.crypto.hash.sha2.Sha256;
 pub const chunk_bytes = 8 * 1024 * 1024;
+/// Each range is durable before the next is applied, so a step that runs out of
+/// time keeps most of what it fetched.
+const range_bytes = 2 * 1024 * 1024;
+const max_step_ranges = 32;
 
 const Checkpoint = struct {
     version: u8 = 1,
@@ -163,6 +167,129 @@ fn forgetLegacyNativeProgress(alloc: std.mem.Allocator, io: std.Io, root: []cons
     if (removed) try fs.syncDirPortable(io, root);
 }
 
+/// The ranges one step fetches, in the order it applies them.
+const Plan = struct {
+    ranges: [max_step_ranges]backups.RangeRead = undefined,
+    /// Position of each range's file in the manifest.
+    files: [max_step_ranges]usize = undefined,
+    len: usize = 0,
+    remaining: usize,
+    max_range: usize = range_bytes,
+
+    /// Splitting a range only pays when the parts are fetched in parallel.
+    fn init(location: *const backups.BackupLocation, byte_budget: usize) Plan {
+        return .{ .remaining = byte_budget, .max_range = if (location.* == .file) chunk_bytes else range_bytes };
+    }
+
+    /// Plans the next range of a file that is durable up to `offset`. Returns
+    /// false when the file is fully planned or the step is full.
+    fn add(self: *Plan, file: usize, path: []const u8, size: u64, offset: u64) bool {
+        var start = offset;
+        if (self.len > 0 and self.files[self.len - 1] == file) {
+            const last = self.ranges[self.len - 1];
+            start = last.offset + last.length;
+            if (start == size) return false;
+        }
+        if (self.remaining == 0 or self.len == max_step_ranges) return false;
+        const length = @min(size - start, self.remaining, self.max_range);
+        self.ranges[self.len] = .{ .relative_path = path, .file_size = size, .offset = start, .length = length };
+        self.files[self.len] = file;
+        self.len += 1;
+        self.remaining -= @intCast(length);
+        return true;
+    }
+
+    /// Whether the last planned range completes this file.
+    fn completes(self: *const Plan, file: usize) bool {
+        if (self.len == 0 or self.files[self.len - 1] != file) return false;
+        const last = self.ranges[self.len - 1];
+        return last.offset + last.length == last.file_size;
+    }
+};
+
+test "restore materialization plans bounded ranges across files" {
+    const mib = 1024 * 1024;
+    var plan: Plan = .{ .remaining = chunk_bytes };
+    while (plan.add(0, "a", 5 * mib, mib)) {}
+    try std.testing.expect(plan.completes(0));
+    while (plan.add(1, "empty", 0, 0)) {}
+    try std.testing.expect(plan.completes(1));
+    while (plan.add(2, "b", 9 * mib, 0)) {}
+    try std.testing.expect(!plan.completes(2));
+    const expected = [_]struct { usize, u64, u64 }{ .{ 0, mib, 2 * mib }, .{ 0, 3 * mib, 2 * mib }, .{ 1, 0, 0 }, .{ 2, 0, 2 * mib }, .{ 2, 2 * mib, 2 * mib } };
+    try std.testing.expectEqual(expected.len, plan.len);
+    for (expected, plan.files[0..plan.len], plan.ranges[0..plan.len]) |want, file, range| {
+        try std.testing.expectEqual(want[0], file);
+        try std.testing.expectEqual(want[1], range.offset);
+        try std.testing.expectEqual(want[2], range.length);
+    }
+}
+
+test "restore materialization resumes a remote archive and rejects changed bytes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const object_storage = @import("antfly_local_sources").storage_object_storage;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = try alloc.alloc(u8, 5 * 1024 * 1024 + 3);
+    defer alloc.free(body);
+    for (body, 0..) |*byte, index| byte.* = @truncate(index / 251);
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var location: backups.BackupLocation = .{ .remote = try @import("antfly_local_sources").api_local_backups.RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer location.deinit(alloc);
+    const client = &location.remote.client;
+    try client.makeBucket("bucket");
+    var stored = try client.putObject("bucket", "backups/snap.afb", body, .{});
+    stored.deinit(alloc);
+
+    var source: @import("../metadata/restore_staging.zig").SourceArtifact = .{
+        .target_group_id = 1,
+        .source_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .format = .portable,
+        .snapshot_path = "snap.afb",
+        .artifact_size_bytes = body.len,
+        .artifact_sha256 = undefined,
+        .repository_schema_digest = @splat(4),
+    };
+    Sha.hash(body, &source.artifact_sha256, .{});
+    const scope: staging.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = source.artifact_sha256,
+        .source_descriptor_digest = try source.digest(alloc),
+        .source_namespace = source.source_namespace,
+        .target_namespace = .{ .table_id = 2, .shard_id = 2, .range_id = 2 },
+        .target_schema_digest = @splat(3),
+    };
+    const range: @import("antfly_local_sources").storage_docstore.ByteRange = .{ .start = "", .end = "" };
+    const budget = 3 * 1024 * 1024;
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/good", .{tmp.sub_path});
+    defer alloc.free(root);
+    for ([_]usize{ budget, body.len }) |durable| {
+        try std.testing.expect(!try stepPortableWithBudget(alloc, io, &location, source, scope, range, root, null, .none, budget));
+        const copied = try tmp.dir.readFileAlloc(io, "good/source.afb", alloc, .unlimited);
+        defer alloc.free(copied);
+        try std.testing.expectEqualSlices(u8, body[0..durable], copied);
+    }
+
+    // A replaced object of the same size fails the digest of the whole file,
+    // and keeps failing.
+    const bad_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/bad", .{tmp.sub_path});
+    defer alloc.free(bad_root);
+    try std.testing.expect(!try stepPortableWithBudget(alloc, io, &location, source, scope, range, bad_root, null, .none, budget));
+    body[body.len - 1] ^= 1;
+    stored = try client.putObject("bucket", "backups/snap.afb", body, .{});
+    stored.deinit(alloc);
+    for (0..2) |_| try std.testing.expectError(error.BackupArtifactIntegrityMismatch, stepPortableWithBudget(alloc, io, &location, source, scope, range, bad_root, null, .none, budget));
+    // So does one of another size.
+    stored = try client.putObject("bucket", "backups/snap.afb", body[1..], .{});
+    stored.deinit(alloc);
+    try std.testing.expectError(error.SourceFileChanged, stepPortableWithBudget(alloc, io, &location, source, scope, range, bad_root, null, .none, budget));
+}
+
 /// Returns an authenticated logical manifest for the logical downloader, or a
 /// physical manifest once its decoder files are durable.
 pub fn step(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !?native.LoadedManifest {
@@ -252,42 +379,27 @@ pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *bac
     const physical_size = (try artifact.file.stat(io)).size;
     if (physical_size < try artifact.physicalSize(checkpoint.offset)) return error.InvalidRestoreSourceCheckpoint;
     if (checkpoint.file == 0) {
-        var hash = try checkpoint.hash();
-        const bytes = try backups.readFileRangeFromLocationUsingIo(alloc, io, location, source.path, source.size, checkpoint.offset, byte_budget, cancellation);
-        defer {
-            if (artifact.cipher != null) std.crypto.secureZero(u8, bytes);
-            alloc.free(bytes);
-        }
-        if (bytes.len != 0) tail_len = try artifact.append(checkpoint.offset, bytes, tail);
-        hash.update(bytes);
-        checkpoint.setHash(hash);
-        if (checkpoint.offset == source.size) {
-            var digest: [32]u8 = undefined;
-            hash.final(&digest);
-            if (!std.mem.eql(u8, &digest, &source.digest)) return error.BackupArtifactIntegrityMismatch;
-            try artifact.file.setLength(io, try artifact.physicalSize(source.size));
-            checkpoint.file = 1;
-        }
-        try artifact.file.sync(io);
-        try fs.syncDirPortable(io, root);
-        if (artifact.cipher) |*cipher| {
-            const json = try std.json.Stringify.valueAlloc(alloc, checkpoint, .{});
-            defer {
-                std.crypto.secureZero(u8, json);
-                alloc.free(json);
+        const Apply = struct {
+            alloc: std.mem.Allocator,
+            io: std.Io,
+            root: []const u8,
+            state_path: []const u8,
+            source: Download,
+            artifact: *spool_mod.Spool,
+            checkpoint: *Checkpoint,
+            tail: []u8,
+            tail_len: *usize,
+
+            pub fn consume(self: *const @This(), _: usize, bytes: []u8) !void {
+                try applyDownloadRange(self.alloc, self.io, self.root, self.state_path, self.source, self.artifact, self.checkpoint, self.tail, self.tail_len, bytes);
             }
-            const payload = try alloc.alloc(u8, 4 + json.len + tail_len + spool_mod.overhead);
-            defer {
-                std.crypto.secureZero(u8, payload);
-                alloc.free(payload);
-            }
-            std.mem.writeInt(u32, payload[0..4], @intCast(json.len), .little);
-            @memcpy(payload[4..][0..json.len], json);
-            @memcpy(payload[4 + json.len ..][0..tail_len], tail[0..tail_len]);
-            try cipher.sealAt(io, progress_domain, 0, &scope.digest(), payload[0 .. payload.len - spool_mod.overhead], payload);
-            try writeAtomic(alloc, io, state_path, payload);
-        } else try save(alloc, io, state_path, checkpoint, null);
-        return .{ .status = if (checkpoint.file == 1) .committed else .pending, .bytes_read = bytes.len };
+        };
+        var plan: Plan = .init(location, byte_budget);
+        const start = checkpoint.offset;
+        while (plan.add(0, source.path, source.size, start)) {}
+        const apply: Apply = .{ .alloc = alloc, .io = io, .root = root, .state_path = state_path, .source = source, .artifact = artifact, .checkpoint = &checkpoint, .tail = tail, .tail_len = &tail_len };
+        try backups.readRangesFromLocationUsingIo(alloc, io, location, plan.ranges[0..plan.len], cancellation, &apply);
+        return .{ .status = if (checkpoint.file == 1) .committed else .pending, .bytes_read = @intCast(checkpoint.offset - start) };
     }
     if (checkpoint.offset != source.size or physical_size != try artifact.physicalSize(source.size)) return error.InvalidRestoreSourceCheckpoint;
     var finished_hash = try checkpoint.hash();
@@ -295,6 +407,39 @@ pub fn stepVerifiedDownload(alloc: std.mem.Allocator, io: std.Io, location: *bac
     finished_hash.final(&finished_digest);
     if (!std.mem.eql(u8, &finished_digest, &source.digest)) return error.InvalidRestoreSourceCheckpoint;
     return .{ .status = .reopened };
+}
+
+fn applyDownloadRange(alloc: std.mem.Allocator, io: std.Io, root: []const u8, state_path: []const u8, source: Download, artifact: *spool_mod.Spool, checkpoint: *Checkpoint, tail: []u8, tail_len: *usize, bytes: []u8) !void {
+    var hash = try checkpoint.hash();
+    if (bytes.len != 0) tail_len.* = try artifact.append(checkpoint.offset, bytes, tail);
+    hash.update(bytes);
+    checkpoint.setHash(hash);
+    if (checkpoint.offset == source.size) {
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        if (!std.mem.eql(u8, &digest, &source.digest)) return error.BackupArtifactIntegrityMismatch;
+        try artifact.file.setLength(io, try artifact.physicalSize(source.size));
+        checkpoint.file = 1;
+    }
+    try artifact.file.sync(io);
+    try fs.syncDirPortable(io, root);
+    if (artifact.cipher) |*cipher| {
+        const json = try std.json.Stringify.valueAlloc(alloc, checkpoint.*, .{});
+        defer {
+            std.crypto.secureZero(u8, json);
+            alloc.free(json);
+        }
+        const payload = try alloc.alloc(u8, 4 + json.len + tail_len.* + spool_mod.overhead);
+        defer {
+            std.crypto.secureZero(u8, payload);
+            alloc.free(payload);
+        }
+        std.mem.writeInt(u32, payload[0..4], @intCast(json.len), .little);
+        @memcpy(payload[4..][0..json.len], json);
+        @memcpy(payload[4 + json.len ..][0..tail_len.*], tail[0..tail_len.*]);
+        try cipher.sealAt(io, progress_domain, 0, &checkpoint.scope, payload[0 .. payload.len - spool_mod.overhead], payload);
+        try writeAtomic(alloc, io, state_path, payload);
+    } else try save(alloc, io, state_path, checkpoint.*, null);
 }
 
 fn parseTransferCheckpoint(alloc: std.mem.Allocator, bytes: []const u8) !Checkpoint {
@@ -449,34 +594,34 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
     if (checkpoint.file == loaded.value().artifacts.len and checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
     var vector_cipher: ?spool_mod.Cipher = null;
     defer if (vector_cipher) |*key| key.deinit();
-    var remaining: usize = byte_budget;
-    var visited: usize = 0;
-    while (checkpoint.file < loaded.value().artifacts.len) {
+    const artifacts = loaded.value().artifacts;
+    var paths = std.heap.ArenaAllocator.init(alloc);
+    defer paths.deinit();
+    var plan: Plan = .init(location, byte_budget);
+    // Where the checkpoint stands once every planned range is applied.
+    const first_file = checkpoint.file;
+    var end = first_file;
+    while (end < artifacts.len and end - first_file < max_step_ranges) : (end += 1) {
         try cancellation.check();
-        if (visited == 32) {
-            try save(alloc, io, checkpoint_path, checkpoint, cipher);
-            return null;
-        }
-        visited += 1;
-        const artifact = loaded.value().artifacts[checkpoint.file];
+        const artifact = artifacts[end];
         const source_vector = native.isSourceVectorPath(artifact.path);
+        const offset = if (end == checkpoint.file) checkpoint.offset else 0;
         if (artifact.role == .projection or artifact.role == .shared_acceleration or (logical and !source_vector)) {
-            if (checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
-            checkpoint.file += 1;
+            if (offset != 0) return error.InvalidRestoreSourceCheckpoint;
             continue;
         }
-        if (checkpoint.offset > artifact.size_bytes) return error.InvalidRestoreSourceCheckpoint;
-        if (remaining == 0) {
-            try save(alloc, io, checkpoint_path, checkpoint, cipher);
-            return null;
-        }
+        if (offset > artifact.size_bytes) return error.InvalidRestoreSourceCheckpoint;
         if (protect_vectors and source_vector) {
-            if (checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
+            // Finish ordered decoder ranges before switching to a vector's
+            // authenticated spool. Each part has its own resumable cursor.
+            if (plan.len != 0 or plan.remaining == 0) break;
+            checkpoint.file = end;
+            if (offset != 0) return error.InvalidRestoreSourceCheckpoint;
             const tree = try std.fs.path.join(alloc, &.{ root, "files", vector_spool.basename });
             defer alloc.free(tree);
             if (vector_cipher == null) vector_cipher = try vector_spool.openTree(alloc, io, tree, scope, protection.?, true);
-            const progress = try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, remaining);
-            remaining -= progress.bytes_read;
+            const progress = try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, plan.remaining);
+            plan.remaining -= progress.bytes_read;
             if (progress.status == .pending) {
                 try save(alloc, io, checkpoint_path, checkpoint, cipher);
                 return null;
@@ -485,44 +630,32 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
             try save(alloc, io, checkpoint_path, checkpoint, cipher);
             continue;
         }
-        const from = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source.snapshot_path, artifact.path });
-        defer alloc.free(from);
-        const destination = try std.fmt.allocPrint(alloc, "{s}/files/{s}", .{ root, artifact.install_path });
-        defer alloc.free(destination);
-        try fs.createDirPathPortable(io, std.fs.path.dirname(destination).?);
-        const bytes = try backups.readFileRangeFromLocationUsingIo(alloc, io, location, from, artifact.size_bytes, checkpoint.offset, remaining, cancellation);
-        defer {
-            if (cipher != null) std.crypto.secureZero(u8, bytes);
-            alloc.free(bytes);
+        const from = try std.fmt.allocPrint(paths.allocator(), "{s}/{s}", .{ source.snapshot_path, artifact.path });
+        while (plan.add(end, from, artifact.size_bytes, offset)) {}
+        if (!plan.completes(end)) break;
+    }
+    const Apply = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        root: []const u8,
+        artifacts: []const native.Artifact,
+        plan: *const Plan,
+        checkpoint: *Checkpoint,
+        checkpoint_path: []const u8,
+        cipher: ?*const spool_mod.Cipher,
+
+        pub fn consume(self: *const @This(), index: usize, bytes: []u8) !void {
+            // Skips the artifacts in between that this decoder does not need.
+            self.checkpoint.file = self.plan.files[index];
+            try applyNativeRange(self.alloc, self.io, self.root, self.artifacts[self.checkpoint.file], self.checkpoint, bytes, self.checkpoint_path, self.cipher);
         }
-        const first_chunk = checkpoint.offset == 0;
-        var hash = try checkpoint.hash();
-        const file = try fs.createFilePortable(io, destination, .{ .truncate = false });
-        defer file.close(io);
-        if ((try file.stat(io)).size < checkpoint.offset) return error.InvalidRestoreSourceCheckpoint;
-        try file.writePositionalAll(io, bytes, checkpoint.offset);
-        hash.update(bytes);
-        checkpoint.setHash(hash);
-        remaining -= bytes.len;
-        if (checkpoint.offset == artifact.size_bytes) {
-            var digest: [32]u8 = undefined;
-            hash.final(&digest);
-            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), artifact.sha256)) return error.BackupArtifactIntegrityMismatch;
-            try file.setLength(io, artifact.size_bytes);
-            checkpoint.file += 1;
-            checkpoint.setHash(Sha.init(.{}));
-        }
-        try file.sync(io);
-        if (first_chunk) {
-            // A durable progress record must never certify a file whose newly
-            // created directory entry can disappear after a power loss.
-            var parent = std.fs.path.dirname(destination).?;
-            while (parent.len > root.len) {
-                try fs.syncDirPortable(io, parent);
-                parent = std.fs.path.dirname(parent) orelse return error.InvalidRestoreSourceCheckpoint;
-            }
-        }
+    };
+    const apply: Apply = .{ .alloc = alloc, .io = io, .root = root, .artifacts = artifacts, .plan = &plan, .checkpoint = &checkpoint, .checkpoint_path = checkpoint_path, .cipher = cipher };
+    try backups.readRangesFromLocationUsingIo(alloc, io, location, plan.ranges[0..plan.len], cancellation, &apply);
+    if (checkpoint.file < end) checkpoint.file = end;
+    if (end < artifacts.len) {
         try save(alloc, io, checkpoint_path, checkpoint, cipher);
+        return null;
     }
     const retained = try std.fs.path.join(alloc, &.{ root, "files", retained_native_manifest });
     defer alloc.free(retained);
@@ -585,6 +718,40 @@ pub fn nativeDirectoryOwner(alloc: std.mem.Allocator, io: std.Io, decoder: []con
         return error.BackupArtifactIntegrityMismatch;
     const view = try local.common_secret_record.decode(encoded);
     return try alloc.dupe(u8, view.identity.key);
+}
+
+/// Appends one range to its file and makes both the file and the progress durable.
+fn applyNativeRange(alloc: std.mem.Allocator, io: std.Io, root: []const u8, artifact: native.Artifact, checkpoint: *Checkpoint, bytes: []const u8, checkpoint_path: []const u8, cipher: ?*const spool_mod.Cipher) !void {
+    const destination = try std.fmt.allocPrint(alloc, "{s}/files/{s}", .{ root, artifact.install_path });
+    defer alloc.free(destination);
+    try fs.createDirPathPortable(io, std.fs.path.dirname(destination).?);
+    const first_chunk = checkpoint.offset == 0;
+    var hash = try checkpoint.hash();
+    const file = try fs.createFilePortable(io, destination, .{ .truncate = false });
+    defer file.close(io);
+    if ((try file.stat(io)).size < checkpoint.offset) return error.InvalidRestoreSourceCheckpoint;
+    try file.writePositionalAll(io, bytes, checkpoint.offset);
+    hash.update(bytes);
+    checkpoint.setHash(hash);
+    if (checkpoint.offset == artifact.size_bytes) {
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), artifact.sha256)) return error.BackupArtifactIntegrityMismatch;
+        try file.setLength(io, artifact.size_bytes);
+        checkpoint.file += 1;
+        checkpoint.setHash(Sha.init(.{}));
+    }
+    try file.sync(io);
+    if (first_chunk) {
+        // A durable progress record must never certify a file whose newly
+        // created directory entry can disappear after a power loss.
+        var parent = std.fs.path.dirname(destination).?;
+        while (parent.len > root.len) {
+            try fs.syncDirPortable(io, parent);
+            parent = std.fs.path.dirname(parent) orelse return error.InvalidRestoreSourceCheckpoint;
+        }
+    }
+    try save(alloc, io, checkpoint_path, checkpoint.*, cipher);
 }
 
 /// A deterministic existing-generation sibling survives loss of the worker

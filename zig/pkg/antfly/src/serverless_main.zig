@@ -125,7 +125,7 @@ pub fn runFromIterator(
             if (cfg.backend != .serverless) return error.InvalidConfig;
             // Bootstrap credentials come from workload identity/environment,
             // independently of the encrypted store being opened.
-            if (!(std.mem.startsWith(u8, cfg.path, "s3://") or std.mem.startsWith(u8, cfg.path, "gs://") or std.mem.startsWith(u8, cfg.path, "file://"))) return error.InvalidConfig;
+            if (!(std.mem.startsWith(u8, cfg.path, "s3://") or std.mem.startsWith(u8, cfg.path, "gs://") or @import("antfly_local_sources").serverless_remote_uri.azureLocation(cfg.path) != null or std.mem.startsWith(u8, cfg.path, "file://"))) return error.InvalidConfig;
             native_objects = try @import("antfly_local_sources").serverless_object_store_support.OpenedObjectStore.initRemoteUriWithS3AndOpenOptions(alloc, cfg.path, "native-secrets", null, .{ .ensure_bucket = false });
             native_keys = .{ .alloc = alloc, .io = runtime_io, .path = cfg.keyring_path.? };
             try native_keys.validate();
@@ -186,6 +186,7 @@ pub fn runFromIterator(
         .wal_gc = cli.wal_gc orelse try parseEnvBoolOrDefault(init.environ_map, "ANTFLY_SERVERLESS_WAL_GC", false),
         .s3_options = configured_uris.s3_options,
         .gcs_options = configured_uris.gcs_options,
+        .azure_options = configured_uris.azure_options,
         .query_cache_dir = cli.query_cache_dir orelse init.environ_map.get("ANTFLY_SERVERLESS_QUERY_CACHE_DIR"),
         .query_cache_max_bytes = cli.query_cache_max_bytes orelse try parseEnvIntOrDefault(init.environ_map, u64, "ANTFLY_SERVERLESS_QUERY_CACHE_MAX_BYTES", serverless_default_query_cache_max_bytes),
         .query_cache_payload_max_bytes = cli.query_cache_payload_max_bytes orelse try parseEnvIntOrDefault(init.environ_map, u64, "ANTFLY_SERVERLESS_QUERY_CACHE_PAYLOAD_MAX_BYTES", serverless_default_query_cache_payload_max_bytes),
@@ -527,6 +528,7 @@ const ConfiguredStorageUris = struct {
     catalog: ?[]u8 = null,
     s3_options: [5]?serverless.BootstrapConfig.S3Options = .{ null, null, null, null, null },
     gcs_options: [5]?serverless.BootstrapConfig.GcsOptions = .{ null, null, null, null, null },
+    azure_options: [5]?serverless.BootstrapConfig.AzureOptions = .{ null, null, null, null, null },
     resolved_credentials: [5]?antfly.common.config.Config.ResolvedExternalIoCredentials = .{ null, null, null, null, null },
 
     fn init(
@@ -557,6 +559,7 @@ const ConfiguredStorageUris = struct {
             const scheme: []const u8 = switch (external.protocol) {
                 .s3 => "s3",
                 .gcs => "gs",
+                .azure_blob => "az",
                 else => return error.InvalidServerlessStorageConfig,
             };
             uris[index].* = if (lane.prefix) |lane_prefix|
@@ -566,6 +569,15 @@ const ConfiguredStorageUris = struct {
             switch (external.protocol) {
                 .s3 => out.s3_options[index] = try storageS3Options(alloc, external, secret_store, &out.resolved_credentials[index]),
                 .gcs => out.gcs_options[index] = try storageGcsOptions(alloc, external, secret_store, &out.resolved_credentials[index]),
+                .azure_blob => {
+                    out.resolved_credentials[index] = try antfly.common.config.Config.resolveExternalIoCredentials(alloc, external, secret_store);
+                    out.azure_options[index] = .{
+                        .account = external.account,
+                        .endpoint = external.endpoint,
+                        .credentials = out.resolved_credentials[index].?.azure,
+                        .create_bucket = external.bucket_provisioning == .create_if_missing,
+                    };
+                },
                 else => unreachable,
             }
         }
@@ -799,6 +811,8 @@ fn printUsage(argv0: []const u8) void {
         \\  file://...
         \\  s3://bucket/prefix
         \\  gs://bucket/prefix
+        \\  az://container/prefix
+        \\  abfss://container@account.dfs.core.windows.net/prefix
         \\
         \\environment:
         \\  ANTFLY_SERVERLESS_ARTIFACTS_URI
@@ -838,7 +852,7 @@ fn reportStartupError(err: anyerror) void {
 
 fn startupErrorHint(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.UnsupportedRemoteUri => "unsupported storage URI scheme; expected file://..., s3://bucket/prefix, or gs://bucket/prefix",
+        error.UnsupportedRemoteUri => "unsupported storage URI scheme; expected file://..., s3://bucket/prefix, gs://bucket/prefix, az://container/prefix, or abfss://container@account.dfs.core.windows.net/prefix",
         error.InvalidRemoteUri => "invalid storage URI; expected a non-empty path or bucket/prefix",
         error.InvalidTickInterval => "invalid tick interval; ANTFLY_SERVERLESS_TICK_INTERVAL_MS must be greater than zero",
         error.InvalidQueryCacheDir => "invalid query cache dir; ANTFLY_SERVERLESS_QUERY_CACHE_DIR must be non-empty when set",
@@ -854,6 +868,9 @@ fn startupErrorHint(err: anyerror) ?[]const u8 {
         error.MissingSecretAccessKey => "missing S3 secret key; configure the storage connection secret or AWS_SECRET_ACCESS_KEY",
         error.BucketNotFound => "configured object-storage bucket does not exist; provision it or set bucket_provisioning=create_if_missing for development",
         error.MissingServiceAccount => "missing GCS auth; set GCS_BEARER_TOKEN, GOOGLE_OAUTH_ACCESS_TOKEN, GOOGLE_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS for gs:// backends",
+        error.MissingAzureAccount => "missing Azure storage account; set AZURE_STORAGE_ACCOUNT, or use abfss://container@account.dfs.core.windows.net/prefix",
+        error.InvalidAzureLocation, error.InvalidAzureContainer, error.InvalidAzureAccount, error.AzureAccountMismatch => "invalid Azure Blob location, or its storage account does not match the configured credentials",
+        error.InvalidAzureCredentials, error.InvalidAzureConnectionString, error.InvalidAzureEndpoint => "invalid Azure Blob credentials or endpoint; check the AZURE_STORAGE_* environment or the storage connection",
         error.MissingProjectId => "missing GCS project id; set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT, or use a service account that includes project_id",
         else => null,
     };
@@ -891,7 +908,7 @@ fn printRuntimeStatusSummary(status: *const serverless.ServerlessRuntimeStatus) 
 fn backendSummary(target: serverless.RuntimeStorageTarget) []const u8 {
     return switch (target.backend) {
         .file => target.path orelse "file",
-        .s3, .gs => target.prefix orelse target.bucket orelse target.uri,
+        .s3, .gs, .az => target.prefix orelse target.bucket orelse target.uri,
     };
 }
 
@@ -1100,6 +1117,29 @@ test "serverless main derives GCS lanes and configured credentials" {
     try std.testing.expectEqualStrings("gcs-token", configured.gcs_options[0].?.bearer_token.?);
     try std.testing.expectEqualStrings("antfly-prod", configured.gcs_options[0].?.project_id.?);
     try std.testing.expectEqualStrings("https://storage.example/v1", configured.gcs_options[0].?.endpoint.?);
+}
+
+test "serverless main derives Azure Blob lanes and configured credentials" {
+    const alloc = std.testing.allocator;
+    var cfg = try antfly.common.config.Config.parseFromSlice(alloc,
+        \\{
+        \\  "deployment_mode": "serverless",
+        \\  "connections": {
+        \\    "azure-data": { "kind": "external_io", "capabilities": ["storage.primary"], "external_io": { "protocol": "azure_blob", "account": "antflydata", "buckets": ["antfly-data"], "bucket_provisioning": "create_if_missing", "credentials": { "source": "shared_key", "account_key": "a2V5" } } }
+        \\  },
+        \\  "storage": { "engine": "object", "object": { "connection": "azure-data", "bucket": "antfly-data", "prefix": "/prod/" } }
+        \\}
+    );
+    defer cfg.deinit();
+    var configured = try ConfiguredStorageUris.init(alloc, &cfg, null);
+    defer configured.deinit(alloc);
+    try std.testing.expectEqualStrings("az://antfly-data/prod/artifacts", configured.artifacts.?);
+    try std.testing.expect(configured.s3_options[0] == null and configured.gcs_options[0] == null);
+    const options = configured.azure_options[4].?;
+    try std.testing.expectEqualStrings("antflydata", options.account.?);
+    try std.testing.expectEqual(.shared_key, options.credentials.source);
+    try std.testing.expectEqualStrings("a2V5", options.credentials.account_key.?);
+    try std.testing.expect(options.create_bucket);
 }
 
 /// Server fixtures retain this compilation root's source and type identity.

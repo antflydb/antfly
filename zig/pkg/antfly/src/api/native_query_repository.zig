@@ -167,6 +167,7 @@ pub const Repository = struct {
                 const allowed: []const []const u8 = switch (external.protocol) {
                     .s3 => &.{ "protocol", "endpoint", "region", "sse_kms_key_id", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" },
                     .gcs => &.{ "protocol", "endpoint", "upload_endpoint", "project_id", "bucket_provisioning", "buckets", "prefix" },
+                    .azure_blob => &.{ "protocol", "account", "endpoint", "bucket_provisioning", "buckets", "prefix" },
                     .filesystem => &.{ "protocol", "root" },
                     .http => &.{ "protocol", "hosts" },
                 };
@@ -181,6 +182,10 @@ pub const Repository = struct {
                 }
                 if (external.protocol == .gcs) {
                     const encoded = try std.json.Stringify.valueAlloc(scratch, external.gcs_credentials, .{ .emit_null_optional_fields = false });
+                    try fields.object.put(scratch, "credentials", try std.json.parseFromSliceLeaky(std.json.Value, scratch, encoded, .{}));
+                }
+                if (external.protocol == .azure_blob) {
+                    const encoded = try std.json.Stringify.valueAlloc(scratch, external.azure_credentials, .{ .emit_null_optional_fields = false });
                     try fields.object.put(scratch, "credentials", try std.json.parseFromSliceLeaky(std.json.Value, scratch, encoded, .{}));
                 }
                 if (external.protocol == .http) {

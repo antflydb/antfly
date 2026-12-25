@@ -1799,7 +1799,10 @@ test "relational integrity portable decoder resumes bounded row pages across LSM
                 try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, try codec.decodeDenseEmbeddingAlloc(a, artifact_value));
             }
             const sparse_value = try store.get(a, sparse_key);
-            try std.testing.expect(!(try codec.decodeHeader(sparse_value)).flags.has_source_hash);
+            // Sparse seeds rely on the original source hash during replay.
+            const sparse_header = try codec.decodeHeader(sparse_value);
+            try std.testing.expect(sparse_header.flags.has_source_hash);
+            try std.testing.expectEqual(@as(u64, 456), sparse_header.source_hash);
             const sparse = try codec.decodeSparseEmbeddingAlloc(a, sparse_value);
             try std.testing.expectEqualSlices(u32, &.{ 3, 7 }, sparse.indices);
             try std.testing.expectEqualSlices(f32, &.{ 0.5, 1 }, sparse.values);

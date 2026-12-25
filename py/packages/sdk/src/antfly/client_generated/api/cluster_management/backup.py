@@ -151,6 +151,8 @@ def sync_detailed(
     **Storage Locations:**
     - Local filesystem: `file:///path/to/backup`
     - Amazon S3: `s3://bucket-name/path/to/backup`
+    - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+    - Azure Blob Storage: `az://container-name/path/to/backup`
 
     **Backup Structure:**
     ```
@@ -218,6 +220,8 @@ def sync(
     **Storage Locations:**
     - Local filesystem: `file:///path/to/backup`
     - Amazon S3: `s3://bucket-name/path/to/backup`
+    - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+    - Azure Blob Storage: `az://container-name/path/to/backup`
 
     **Backup Structure:**
     ```
@@ -279,6 +283,8 @@ async def asyncio_detailed(
     **Storage Locations:**
     - Local filesystem: `file:///path/to/backup`
     - Amazon S3: `s3://bucket-name/path/to/backup`
+    - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+    - Azure Blob Storage: `az://container-name/path/to/backup`
 
     **Backup Structure:**
     ```
@@ -344,6 +350,8 @@ async def asyncio(
     **Storage Locations:**
     - Local filesystem: `file:///path/to/backup`
     - Amazon S3: `s3://bucket-name/path/to/backup`
+    - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+    - Azure Blob Storage: `az://container-name/path/to/backup`
 
     **Backup Structure:**
     ```

@@ -66,3 +66,14 @@ pub fn downloadContentOutcomeAllocWithHeaders(
 pub fn authorizeLocalSource(_: std.mem.Allocator, _: std.Io, _: []const u8, _: ?*const RemoteContentConfig) !void {
     return error.UnsupportedPlatform;
 }
+
+/// Nothing is fetched here, so there is nothing to keep open.
+pub const ConnectionCache = struct {
+    pub fn init(_: std.Io) ConnectionCache {
+        return .{};
+    }
+    pub fn deinit(_: *ConnectionCache) void {}
+    pub fn trim(_: *ConnectionCache) ?u64 {
+        return null;
+    }
+};

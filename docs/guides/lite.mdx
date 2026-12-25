@@ -246,7 +246,7 @@ antfly lite promote app.aflite \
   --location file:///tmp/antfly_backups
 ```
 
-`antfly restore --input app.aflite --table docs --connection archive-writer --location file:///tmp/antfly_backups --url http://127.0.0.1:8080` does the same thing through the normal restore command. Either way `--connection` and `--location` are required: the target server reads the staged backup through that named connection, from a shared `file://`, `s3://`, or `gs://` location it can reach. For a repeatable release or disaster-recovery workflow, make the `.afb` explicit first:
+`antfly restore --input app.aflite --table docs --connection archive-writer --location file:///tmp/antfly_backups --url http://127.0.0.1:8080` does the same thing through the normal restore command. Either way `--connection` and `--location` are required: the target server reads the staged backup through that named connection, from a shared `file://`, `s3://`, `gs://`, or `az://` location it can reach. For a repeatable release or disaster-recovery workflow, make the `.afb` explicit first:
 
 ```bash
 antfly lite backup app.aflite --out app.afb

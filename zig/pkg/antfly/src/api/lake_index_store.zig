@@ -103,15 +103,16 @@ pub const Store = struct {
             hash.update(&namespace);
             hash.final(&cache_identity);
         }
+        opened.bindAzureScope(&cache_identity, .credentials);
         implementation.cloud_cache_scope = cache_identity;
         const locator: local.metadata_lake_index_catalog.StoreLocator = .{
             .version = if (storage.artifact_protection != null) 2 else 1,
             .filesystem_namespace = if (storage.artifact_protection) |policy| try policy.identity() else null,
-            .protocol = if (opened.fs_client != null) .filesystem else if (opened.s3_client != null) .s3 else .gcs,
+            .protocol = if (opened.fs_client != null) .filesystem else if (opened.s3_client != null) .s3 else if (opened.azure_client != null) .azure_blob else .gcs,
             .connection = storage.artifacts.connection,
             .bucket = opened.bucket,
             .prefix = if (storage.artifact_protection != null) storage.artifacts.prefix orelse "native-lake-indexes" else opened.prefix,
-            .root = if (opened.fs_client) |fs| fs.root_dir else if (opened.s3_client) |s3| s3.cfg.credentials.endpoint else if (opened.gcs_client) |gcs| gcs.cfg.endpoint else return error.NativeArtifactStorageRequired,
+            .root = if (opened.fs_client) |fs| fs.root_dir else if (opened.s3_client) |s3| s3.cfg.credentials.endpoint else if (opened.gcs_client) |gcs| gcs.cfg.endpoint else if (opened.azure_client) |azure| azure.cfg.endpoint else return error.NativeArtifactStorageRequired,
             .tls = if (opened.s3_client) |s3| s3.cfg.credentials.use_ssl else true,
         };
         try locator.validate();
@@ -244,6 +245,10 @@ pub const Store = struct {
             // Claims are small control records. A data-sized response ceiling
             // would reserve the entire byte gate and serialize heartbeats.
             if (result.opened.gcs_client) |gcs| if (gcs.owned_httpx) |http| {
+                http.client.config.max_response_size = 64 * 1024;
+                http.client.config.max_error_response_size = 4096;
+            };
+            if (result.opened.azure_client) |azure| if (azure.owned_httpx) |http| {
                 http.client.config.max_response_size = 64 * 1024;
                 http.client.config.max_error_response_size = 4096;
             };

@@ -47,7 +47,7 @@ The public stateful API exposes:
 - table-scoped backup and restore routes
 - cluster `/backup`, `/restore`, and `/backups` routes
 - manifest handling for table and cluster backup artifacts over `file://`,
-  `s3://`, and `gs://` locations
+  `s3://`, `gs://`, and `az://` (or `abfss://`) locations
 - `gcs://` accepted as a compatibility alias for `gs://`
 
 The remaining gap is not basic route presence; it is full Go-parity
@@ -1609,7 +1609,7 @@ progress.
 ## Cluster Backup and Restore
 
 `/backup`, `/restore`, and `/backups` are implemented for stateful backups
-over `file://`, `s3://`, and `gs://`:
+over `file://`, `s3://`, `gs://`, and `az://`:
 
 - cluster backup writes a cluster manifest plus per-table manifests under the
   same location
@@ -1622,9 +1622,19 @@ over `file://`, `s3://`, and `gs://`:
 ## Object Store Backends
 
 Object-store backup locations are supported alongside `file://`, through a
-backend-neutral backup IO seam; `file://` remains the reference path. `s3://`
-and `gs://` (with `gcs://` accepted as a compatibility alias) are implemented
+backend-neutral backup IO seam; `file://` remains the reference path. `s3://`,
+`az://`, and `gs://` (with `gcs://` accepted as a compatibility alias) are implemented
 for both table and cluster backup/restore.
+
+For Azure, keep credentials in the configured connection. Restore source
+identities reject query strings, including SAS tokens. Streaming uploads
+revalidate the source before publishing the block list. A failed attempt
+can leave uncommitted blocks until Azure expires them.
+
+Azure version inventory and exact-version deletion are outside the current
+object-store interface for this backend. Account for retained blob versions
+and snapshots separately before retiring a wrapping key. A successful
+restore of the current blob only verifies that copy.
 
 ## E2E Parity Coverage
 

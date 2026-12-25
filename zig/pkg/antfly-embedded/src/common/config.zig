@@ -678,6 +678,7 @@ pub const Config = struct {
     pub const ExternalIoProtocol = enum {
         s3,
         gcs,
+        azure_blob,
         filesystem,
         http,
     };
@@ -686,6 +687,8 @@ pub const Config = struct {
     pub const BucketProvisioning = enum { require_existing, create_if_missing };
     pub const AwsCredentialSource = enum { default, static, profile, web_identity };
     pub const GcsCredentialSource = scraping.GcsCredentialSource;
+    pub const AzureCredentialSource = scraping.AzureCredentialSource;
+    pub const AzureCredentialConfig = scraping.AzureCredentialConfig;
 
     pub const AwsCredentialConfig = struct {
         source: AwsCredentialSource = .default,
@@ -882,6 +885,9 @@ pub const Config = struct {
         headers: std.StringArrayHashMapUnmanaged([]u8) = .{},
         credentials: AwsCredentialConfig = .{},
         gcs_credentials: GcsCredentialConfig = .{},
+        azure_credentials: AzureCredentialConfig = .{},
+        /// Azure storage account name.
+        account: ?[]u8 = null,
         project_id: ?[]u8 = null,
         upload_endpoint: ?[]u8 = null,
         root: ?[]u8 = null,
@@ -902,12 +908,16 @@ pub const Config = struct {
             self.headers.deinit(alloc);
             self.credentials.deinit(alloc);
             self.gcs_credentials.deinit(alloc);
+            self.azure_credentials.deinit(alloc);
+            if (self.account) |value| alloc.free(value);
             if (self.project_id) |value| alloc.free(value);
             if (self.upload_endpoint) |value| alloc.free(value);
             if (self.root) |value| alloc.free(value);
             self.* = undefined;
         }
     };
+
+    pub const azure_credential_fields = [_][]const u8{ "account_key", "sas_token", "tenant_id", "client_id", "client_secret", "token_file", "authority_host" };
 
     /// Owned credential material for an external-I/O client snapshot.
     /// The node config retains `${secret:...}` references; callers resolve an
@@ -916,10 +926,12 @@ pub const Config = struct {
     pub const ResolvedExternalIoCredentials = struct {
         aws: AwsCredentialConfig = .{},
         gcs: GcsCredentialConfig = .{},
+        azure: AzureCredentialConfig = .{},
 
         pub fn deinit(self: *ResolvedExternalIoCredentials, alloc: std.mem.Allocator) void {
             self.aws.deinit(alloc);
             self.gcs.deinit(alloc);
+            self.azure.deinit(alloc);
             self.* = undefined;
         }
 
@@ -927,6 +939,7 @@ pub const Config = struct {
             var resolved = external;
             resolved.credentials = self.aws;
             resolved.gcs_credentials = self.gcs;
+            resolved.azure_credentials = self.azure;
             return resolved;
         }
     };
@@ -939,6 +952,7 @@ pub const Config = struct {
         var resolved = ResolvedExternalIoCredentials{
             .aws = .{ .source = external.credentials.source },
             .gcs = .{ .source = external.gcs_credentials.source },
+            .azure = .{ .source = external.azure_credentials.source },
         };
         errdefer resolved.deinit(alloc);
 
@@ -956,6 +970,10 @@ pub const Config = struct {
         resolved.gcs.service_account_json = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.service_account_json);
         resolved.gcs.credentials_path = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.credentials_path);
         resolved.gcs.scope = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.scope);
+
+        inline for (azure_credential_fields) |name| {
+            @field(resolved.azure, name) = try resolveOptionalConnectionSecret(alloc, secret_store, @field(external.azure_credentials, name));
+        }
         return resolved;
     }
 
@@ -2085,6 +2103,47 @@ test "common config keeps GCS and filesystem connection credentials protocol sco
     ));
 }
 
+test "common config validates Azure Blob connections" {
+    var cfg = try Config.parseFromSlice(std.testing.allocator,
+        \\{
+        \\  "connections": {
+        \\    "archive": { "kind": "external_io", "capabilities": ["storage.primary"], "external_io": { "protocol": "azure_blob", "account": "antflydata", "buckets": ["antfly-data"], "prefix": "prod", "credentials": { "source": "shared_key", "account_key": "literal-key" } } },
+        \\    "aks": { "kind": "external_io", "capabilities": ["backup.write"], "external_io": { "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "workload_identity" } } }
+        \\  }
+        \\}
+    );
+    defer cfg.deinit();
+    const archive = cfg.connections.get("archive").?.external_io.?;
+    try std.testing.expectEqual(Config.ExternalIoProtocol.azure_blob, archive.protocol);
+    try std.testing.expectEqualStrings("antflydata", archive.account.?);
+    var resolved = try Config.resolveExternalIoCredentials(std.testing.allocator, archive, null);
+    defer resolved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Config.AzureCredentialSource.shared_key, resolved.apply(archive).azure_credentials.source);
+    try std.testing.expectEqualStrings("literal-key", resolved.apply(archive).azure_credentials.account_key.?);
+
+    for ([_][]const u8{
+        // Account is required, and names cannot smuggle a host.
+        \\{ "protocol": "azure_blob", "buckets": ["backups"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "acct.evil", "buckets": ["backups"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups@other.blob.core.windows.net"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": [] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "region": "eastus" }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "shared_key" } }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "managed_identity", "account_key": "x" } }
+        ,
+    }) |external| {
+        const json = try std.fmt.allocPrint(std.testing.allocator, "{{\"connections\":{{\"bad\":{{\"kind\":\"external_io\",\"capabilities\":[\"backup.write\"],\"external_io\":{s}}}}}}}", .{external});
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, json));
+    }
+}
+
 test "common config command deployment context supplies topology and rejects conflicting assertions" {
     var cfg = try Config.parseFromSliceWithSecretsForDeployment(std.testing.allocator,
         \\{
@@ -2197,7 +2256,7 @@ fn remoteContentForConnections(
         const connection = entry.value_ptr;
         if (connection.kind != .external_io) continue;
         const external = connection.external_io orelse continue;
-        if (external.protocol != .gcs) continue;
+        if (external.protocol != .gcs and external.protocol != .azure_blob) continue;
         var fetch_allowed = false;
         for (connection.capabilities) |capability| if (std.mem.eql(u8, capability, "content.fetch")) {
             fetch_allowed = true;
@@ -2205,6 +2264,16 @@ fn remoteContentForConnections(
         };
         if (!fetch_allowed) continue;
         if (result == null) result = .{};
+        if (external.protocol == .azure_blob) {
+            try result.?.azure_connections.put(alloc, entry.key_ptr.*, .{
+                .account = external.account,
+                .endpoint = external.endpoint,
+                .buckets = external.buckets,
+                .prefix = external.prefix,
+                .credentials = external.azure_credentials,
+            });
+            continue;
+        }
         try result.?.gcs_connections.put(alloc, entry.key_ptr.*, .{
             .buckets = external.buckets,
             .prefix = external.prefix,
@@ -2385,12 +2454,17 @@ fn remoteContentConfigJsonAlloc(alloc: std.mem.Allocator, config: *const scrapin
     for (config.gcs_connections.keys(), config.gcs_connections.values(), gcs) |name, connection, *out| {
         out.* = .{ .name = name, .connection = connection };
     }
+    const azure = try scratch.alloc(Data.NamedAzureConnection, config.azure_connections.count());
+    for (config.azure_connections.keys(), config.azure_connections.values(), azure) |name, connection, *out| {
+        out.* = .{ .name = name, .connection = connection };
+    }
     return try std.json.Stringify.valueAlloc(alloc, Data{
         .security = config.security orelse .{},
         .default_s3 = config.default_s3,
         .s3 = s3,
         .http = http,
         .gcs_connections = gcs,
+        .azure_connections = azure,
     }, .{});
 }
 
@@ -2594,7 +2668,7 @@ fn validateStorageConnection(
     const connection = connections.get(connection_id) orelse return error.InvalidConfig;
     if (connection.kind != .external_io) return error.InvalidConfig;
     const external = connection.external_io orelse return error.InvalidConfig;
-    if (external.protocol != .s3 and external.protocol != .gcs) return error.InvalidConfig;
+    if (external.protocol != .s3 and external.protocol != .gcs and external.protocol != .azure_blob) return error.InvalidConfig;
     var authorized = false;
     for (connection.capabilities) |capability| {
         if (std.mem.eql(u8, capability, "storage.primary")) {
@@ -3092,6 +3166,17 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
             cfg.prefix = try optionalStringFieldDup(alloc, value.object, "prefix");
             cfg.gcs_credentials = try parseGcsCredentialConfig(alloc, value.object.get("credentials"));
         },
+        .azure_blob => {
+            if (!objectContainsOnly(value.object, &.{ "protocol", "account", "endpoint", "bucket_provisioning", "buckets", "prefix", "credentials" })) return error.InvalidConfig;
+            cfg.account = try requiredStringFieldDup(alloc, value.object, "account");
+            scraping.validateAzureAccount(cfg.account.?) catch return error.InvalidConfig;
+            cfg.endpoint = try optionalStringFieldDup(alloc, value.object, "endpoint");
+            cfg.bucket_provisioning = try optionalEnumField(Config.BucketProvisioning, value.object, "bucket_provisioning") orelse .require_existing;
+            cfg.buckets = try optionalStringArrayField(alloc, value.object, "buckets") orelse &.{};
+            for (cfg.buckets) |container| scraping.validateAzureContainer(container) catch return error.InvalidConfig;
+            cfg.prefix = try optionalStringFieldDup(alloc, value.object, "prefix");
+            cfg.azure_credentials = try parseAzureCredentialConfig(alloc, value.object.get("credentials"));
+        },
         .filesystem => {
             if (!objectContainsOnly(value.object, &.{ "protocol", "root" })) return error.InvalidConfig;
             cfg.root = try requiredStringFieldDup(alloc, value.object, "root");
@@ -3103,7 +3188,7 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
         },
     }
 
-    if (cfg.protocol == .s3 or cfg.protocol == .gcs) {
+    if (cfg.protocol == .s3 or cfg.protocol == .gcs or cfg.protocol == .azure_blob) {
         if (cfg.buckets.len == 0 or cfg.buckets.len > 64) return error.InvalidConfig;
         for (cfg.buckets, 0..) |bucket, i| {
             if (bucket.len < 3 or bucket.len > 63 or !std.mem.eql(u8, bucket, std.mem.trim(u8, bucket, " \t\r\n"))) {
@@ -3156,6 +3241,16 @@ fn parseGcsCredentialConfig(alloc: std.mem.Allocator, maybe_value: ?std.json.Val
         .bearer_token => if (cfg.bearer_token == null or cfg.service_account_json != null or cfg.credentials_path != null) return error.InvalidConfig,
         .service_account => if ((cfg.service_account_json == null) == (cfg.credentials_path == null) or cfg.bearer_token != null) return error.InvalidConfig,
     }
+    return cfg;
+}
+
+fn parseAzureCredentialConfig(alloc: std.mem.Allocator, maybe_value: ?std.json.Value) !Config.AzureCredentialConfig {
+    const value = maybe_value orelse return .{};
+    if (value != .object or !objectContainsOnly(value.object, &(.{"source"} ++ Config.azure_credential_fields))) return error.InvalidConfig;
+    var cfg = Config.AzureCredentialConfig{ .source = try requiredEnumField(Config.AzureCredentialSource, value.object, "source") };
+    errdefer cfg.deinit(alloc);
+    inline for (Config.azure_credential_fields) |name| @field(cfg, name) = try optionalStringFieldDup(alloc, value.object, name);
+    cfg.validate() catch return error.InvalidConfig;
     return cfg;
 }
 
@@ -5351,6 +5446,20 @@ test "common config resources share byte and inference request policy" {
     inline for (.{ "{\"admission\":{}}", "{\"graph_execution\":{}}", "{\"inference\":{\"max_concurrent_requests\":1}}" }) |raw| {
         try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, raw));
     }
+}
+
+test "Azure content views require the fetch capability" {
+    var config = try Config.parseFromSlice(std.testing.allocator,
+        \\{"connections":{
+        \\ "fetch":{"kind":"external_io","capabilities":["content.fetch"],"external_io":{"protocol":"azure_blob","account":"antflydata","buckets":["originals"],"prefix":"objects"}},
+        \\ "storage":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"azure_blob","account":"antflydata","buckets":["private-data"]}}
+        \\}}
+    );
+    defer config.deinit();
+    const views = config.remote_content.?.azure_connections;
+    try std.testing.expectEqual(@as(usize, 1), views.count());
+    try std.testing.expectEqualStrings("antflydata", views.get("fetch").?.account.?);
+    try std.testing.expectEqualStrings("objects", views.get("fetch").?.prefix.?);
 }
 
 test "GCS content views require explicit connection capability and borrow scoped configuration" {

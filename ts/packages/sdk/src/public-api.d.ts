@@ -849,6 +849,8 @@ export interface paths {
          *     **Storage Locations:**
          *     - Local filesystem: `file:///path/to/backup`
          *     - Amazon S3: `s3://bucket-name/path/to/backup`
+         *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+         *     - Azure Blob Storage: `az://container-name/path/to/backup`
          *
          *     **Backup Structure:**
          *     ```
@@ -9610,7 +9612,7 @@ export interface components {
          * @description External IO transport protocol.
          * @enum {string}
          */
-        ExternalIoProtocol: "s3" | "gcs" | "filesystem" | "http";
+        ExternalIoProtocol: "s3" | "gcs" | "azure_blob" | "filesystem" | "http";
         WebSearchConnection: {
             /** @description Provider-specific service flavor, such as agent_search for provider vertex. */
             service?: string;
@@ -13141,6 +13143,7 @@ export interface components {
              *     - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
              *     - Amazon S3: `s3://bucket-name/path/to/backup`
              *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+             *     - Azure Blob Storage: `az://container-name/path/to/backup`
              *
              *     The backup includes all table data, indexes, and metadata for the specified table.
              * @example s3://mybucket/antfly-backups/users-table/2025-01-15
@@ -13222,6 +13225,7 @@ export interface components {
              *     - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
              *     - Amazon S3: `s3://bucket-name/path/to/backup`
              *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+             *     - Azure Blob Storage: `az://container-name/path/to/backup`
              *
              *     The backup includes all table data, indexes, and metadata.
              * @example s3://mybucket/antfly-backups/cluster/2025-01-15
@@ -21341,7 +21345,7 @@ export interface components {
             /** @description Required for object_version_digest; pins a Parquet object inventory. */
             digest?: string;
         };
-        /** @description Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery. */
+        /** @description Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery. */
         LakeCatalogConfig: {
             /** @enum {string} */
             type: "managed" | "rest";
@@ -37460,6 +37464,8 @@ export interface operations {
                  * @description Storage location to search for backups.
                  *     - Local filesystem: `file:///path/to/backup`
                  *     - Amazon S3: `s3://bucket-name/path/to/backup`
+                 *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+                 *     - Azure Blob Storage: `az://container-name/path/to/backup`
                  * @example s3://mybucket/antfly-backups/
                  */
                 location: string;

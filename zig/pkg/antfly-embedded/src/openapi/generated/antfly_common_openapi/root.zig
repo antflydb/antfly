@@ -4,6 +4,8 @@
 pub const types = @import("types.zig");
 
 pub const AwsCredentialConfig = types.AwsCredentialConfig;
+pub const AzureBlobExternalIoConfig = types.AzureBlobExternalIoConfig;
+pub const AzureCredentialConfig = types.AzureCredentialConfig;
 pub const BackupConfig = types.BackupConfig;
 pub const CdcConnectionConfig = types.CdcConnectionConfig;
 pub const CdcConnectionVariant = types.CdcConnectionVariant;

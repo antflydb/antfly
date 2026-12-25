@@ -20,6 +20,7 @@ const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const backups_api = @import("../api/backups.zig");
 const db_mod = @import("db/selected_root.zig").db;
 const doc_identity = @import("db/doc_identity.zig");
+const object_storage = @import("object_storage.zig");
 const portable_backup = @import("portable_backup.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
@@ -922,24 +923,27 @@ fn applyManifestNativeRestore(
         generation.shared_acceleration_invalid = true;
     }
 
+    var copies: ManifestCopies = .{
+        .alloc = alloc,
+        .io = io,
+        .location = location,
+        .cancellation = restore.cancellation,
+        .generation = &generation,
+        .snapshot_path = shard.snapshot_path,
+        .staged_path = staged_path,
+        .logical_primary_root = logical_primary_root,
+        .physical_primary = physical_primary,
+    };
+
     // Primary and small durable metadata come first. They let the restored
     // catalog classify config/incarnation/checkpoint compatibility before any
     // projection corpus bytes are requested from remote storage.
     for (generation.value().artifacts) |artifact| {
         if (artifact.role == .projection) continue;
         if (options.recipient_keys != null and artifact.role != .metadata) continue;
-        try copyNativeManifestArtifact(
-            alloc,
-            io,
-            restore,
-            location,
-            shard.snapshot_path,
-            staged_path,
-            logical_primary_root,
-            physical_primary,
-            artifact,
-        );
+        try copies.add(artifact);
     }
+    try copies.flush();
 
     std.log.info("native restore staged generation phase=primary_validation", .{});
     try db_mod.DB.restoreMaterializedNativePrimaryAndPlanProjectionsWithIoAndCancellation(
@@ -964,29 +968,12 @@ fn applyManifestNativeRestore(
 
     // Transfer only artifact groups which survived static and restored-catalog
     // planning. A single missing/corrupt member invalidates its projection and
-    // causes every later member of that group to be skipped.
+    // causes every later member of that group to be skipped, apart from those
+    // already being copied.
     for (generation.value().artifacts) |artifact| {
-        if (artifact.role != .projection or generation.projectionInvalid(artifact.projection_name)) continue;
-        copyNativeManifestArtifact(
-            alloc,
-            io,
-            restore,
-            location,
-            shard.snapshot_path,
-            staged_path,
-            logical_primary_root,
-            physical_primary,
-            artifact,
-        ) catch |err| switch (err) {
-            error.NativeBackupArtifactMissing => {
-                try generation.invalidateProjection(artifact.projection_name, .missing_artifact);
-            },
-            error.NativeBackupArtifactIntegrityMismatch => {
-                try generation.invalidateProjection(artifact.projection_name, .integrity_mismatch);
-            },
-            else => return err,
-        };
+        if (artifact.role == .projection) try copies.add(artifact);
     }
+    try copies.flush();
     try generation.discardInvalidProjectionArtifacts(io, staged_path);
 
     std.log.info("native restore staged generation phase=physical_validation", .{});
@@ -1002,42 +989,219 @@ fn applyManifestNativeRestore(
     return restore_plan;
 }
 
-fn copyNativeManifestArtifact(
+/// Copies the artifacts of a native manifest. Object stores copy several at a
+/// time, within the memory budget of a single large transfer.
+const ManifestCopies = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    restore: RestoreSource,
     location: *backups_api.BackupLocation,
+    cancellation: CancellationToken,
+    generation: *db_mod.native_backup.LoadedManifest,
     snapshot_path: []const u8,
     staged_path: []const u8,
     logical_primary_root: []const u8,
     physical_primary: bool,
-    artifact: db_mod.native_backup.Artifact,
-) !void {
-    try restore.cancellation.check();
-    const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_path, artifact.path });
-    defer alloc.free(source_path);
-    // Logical primary streams are imported into the live engine. All other
-    // artifacts already have a validated runtime-relative install path,
-    // including source-vectors beside the LSM and shared index acceleration.
-    const logical_stream = !physical_primary and artifact.role == .primary and
-        (std.mem.eql(u8, artifact.path, "store.bin") or std.mem.eql(u8, artifact.path, "change-journal.bin"));
-    const destination_root = if (logical_stream) logical_primary_root else staged_path;
-    const destination_path = try std.fs.path.join(alloc, &.{ destination_root, artifact.install_path });
-    defer alloc.free(destination_path);
-    backups_api.copyFileFromLocationVerifiedUsingIo(
-        alloc,
-        io,
-        location,
-        source_path,
-        destination_path,
-        artifact.size_bytes,
-        artifact.sha256,
-        restore.cancellation,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.NativeBackupArtifactMissing,
-        error.BackupArtifactIntegrityMismatch => return error.NativeBackupArtifactIntegrityMismatch,
-        else => return err,
+    /// Borrowed from the manifest.
+    pending: [64]db_mod.native_backup.Artifact = undefined,
+    /// Why a projection artifact could not be restored.
+    failures: [64]?db_mod.native_backup.InvalidProjectionReason = undefined,
+    len: usize = 0,
+    memory: u64 = 0,
+
+    fn add(self: *ManifestCopies, artifact: db_mod.native_backup.Artifact) !void {
+        const memory = object_storage.transfer.downloadMemory(artifact.size_bytes);
+        // Local files are copied one at a time, so waiting gains nothing.
+        const capacity: usize = if (self.location.* == .remote) self.pending.len else 1;
+        if (self.len == capacity or (self.len > 0 and self.memory + memory > object_storage.transfer.memory_budget)) try self.flush();
+        if (artifact.role == .projection and self.generation.projectionInvalid(artifact.projection_name)) return;
+        self.pending[self.len] = artifact;
+        self.failures[self.len] = null;
+        self.len += 1;
+        self.memory += memory;
+    }
+
+    fn flush(self: *ManifestCopies) !void {
+        if (self.len == 0) return;
+        // Only this thread may run a checkpoint. The workers poll its result.
+        try self.cancellation.check();
+        const remote = switch (self.location.*) {
+            .file => null,
+            .remote => |*store| &store.client,
+        };
+        try object_storage.parallel.forEach(self, .{
+            .alloc = if (remote) |client| client.allocator else self.alloc,
+            .io = if (remote) |client| client.fanOutIo() else null,
+            .count = self.len,
+            .cancellation = backups_api.objectCancellationToken(self.cancellation),
+        });
+        for (self.pending[0..self.len], self.failures[0..self.len]) |artifact, failure| {
+            if (failure) |reason| try self.generation.invalidateProjection(artifact.projection_name, reason);
+        }
+        self.len = 0;
+        self.memory = 0;
+    }
+
+    pub fn run(self: *ManifestCopies, index: usize, _: []u8, cancellation: ?object_storage.CancellationToken) !void {
+        const artifact = self.pending[index];
+        self.copy(artifact, cancellation) catch |err| {
+            const reason: db_mod.native_backup.InvalidProjectionReason = switch (err) {
+                error.NativeBackupArtifactMissing => .missing_artifact,
+                error.NativeBackupArtifactIntegrityMismatch => .integrity_mismatch,
+                else => return err,
+            };
+            if (artifact.role != .projection) return err;
+            self.failures[index] = reason;
+        };
+    }
+
+    fn copy(self: *ManifestCopies, artifact: db_mod.native_backup.Artifact, cancellation: ?object_storage.CancellationToken) !void {
+        const alloc = switch (self.location.*) {
+            .file => self.alloc,
+            .remote => |*store| store.client.allocator,
+        };
+        const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.snapshot_path, artifact.path });
+        defer alloc.free(source_path);
+        // Only logical streams are imported. Source vectors and shared
+        // acceleration use the authenticated runtime-relative install path.
+        const logical_stream = !self.physical_primary and artifact.role == .primary and
+            (std.mem.eql(u8, artifact.path, "store.bin") or std.mem.eql(u8, artifact.path, "change-journal.bin"));
+        const destination_root = if (logical_stream) self.logical_primary_root else self.staged_path;
+        const destination_path = try std.fs.path.join(alloc, &.{ destination_root, artifact.install_path });
+        defer alloc.free(destination_path);
+        backups_api.copyFileFromLocationVerifiedUsingIo(
+            alloc,
+            self.io,
+            self.location,
+            source_path,
+            destination_path,
+            artifact.size_bytes,
+            artifact.sha256,
+            if (self.location.* == .file) self.cancellation else if (cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else .none,
+        ) catch |err| switch (err) {
+            error.FileNotFound => return error.NativeBackupArtifactMissing,
+            error.BackupArtifactIntegrityMismatch => return error.NativeBackupArtifactIntegrityMismatch,
+            else => return err,
+        };
+    }
+};
+
+test "native manifest copies invalidate only the projections with a bad artifact" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const good = comptime digest: {
+        @setEvalBranchQuota(100_000);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("data", &digest, .{});
+        break :digest std.fmt.bytesToHex(digest, .lower);
     };
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote: backups_api.BackupLocation = .{ .remote = try backups_api.RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote.deinit(alloc);
+    try remote.remote.client.makeBucket("bucket");
+    const local_root = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(local_root);
+    var local: backups_api.BackupLocation = .{ .file = local_root };
+    try tmp.dir.createDirPath(io, "source/snap/indexes/vector-blocks");
+    try tmp.dir.createDirPath(io, "source/snap/source-vectors");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "indexes/vector-blocks/CURRENT", "data" },
+        .{ "source-vectors/CURRENT", "data" },
+        .{ "catalog", "data" },
+        .{ "indexes/good", "data" },
+        .{ "indexes/changed", "dat4" },
+        .{ "indexes/short", "dat" },
+        .{ "indexes/long", "data5" },
+        .{ "indexes/empty", "" },
+    }) |file| {
+        const key = try std.fmt.allocPrint(alloc, "backups/snap/{s}", .{file[0]});
+        defer alloc.free(key);
+        var stored = try remote.remote.client.putObject("bucket", key, file[1], .{});
+        stored.deinit(alloc);
+        const path = try std.fmt.allocPrint(alloc, "source/snap/{s}", .{file[0]});
+        defer alloc.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = file[1] });
+    }
+
+    for ([_]*backups_api.BackupLocation{ &local, &remote }, [_][]const u8{ "from-local", "from-remote" }) |location, name| {
+        const staged_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, name });
+        defer alloc.free(staged_path);
+        var generation: db_mod.native_backup.LoadedManifest = .{ .alloc = alloc, .parsed = undefined };
+        defer {
+            for (generation.invalid_projections.items) |invalid| alloc.free(invalid.name);
+            generation.invalid_projections.deinit(alloc);
+        }
+        var copies: ManifestCopies = .{
+            .alloc = alloc,
+            .io = io,
+            .location = location,
+            .cancellation = .none,
+            .generation = &generation,
+            .snapshot_path = "snap",
+            .staged_path = staged_path,
+            .logical_primary_root = staged_path,
+            .physical_primary = true,
+        };
+        // Shared vector acceleration drops the snapshot prefix on install,
+        // while source vectors retain their own namespace beside the primary.
+        try copies.add(.{ .path = "indexes/vector-blocks/CURRENT", .install_path = "vector-blocks/CURRENT", .size_bytes = 4, .sha256 = &good, .role = .shared_acceleration, .projection_name = "" });
+        try copies.add(.{ .path = "source-vectors/CURRENT", .install_path = "source-vectors/CURRENT", .size_bytes = 4, .sha256 = &good, .role = .primary, .projection_name = "" });
+        try copies.add(.{ .path = "catalog", .install_path = "catalog", .size_bytes = 4, .sha256 = &good, .role = .metadata, .projection_name = "" });
+        for ([_][]const u8{ "changed", "good", "short", "missing", "long", "empty" }) |projection| {
+            var path: [32]u8 = undefined;
+            const relative = try alloc.dupe(u8, try std.fmt.bufPrint(&path, "indexes/{s}", .{projection}));
+            defer alloc.free(relative);
+            try copies.add(.{ .path = relative, .install_path = relative, .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = projection });
+            try copies.flush();
+        }
+        const expected = [_]db_mod.native_backup.InvalidProjectionReason{ .integrity_mismatch, .integrity_mismatch, .missing_artifact, .integrity_mismatch, .integrity_mismatch };
+        try std.testing.expectEqual(expected.len, generation.invalid_projections.items.len);
+        for (expected, [_][]const u8{ "changed", "short", "missing", "long", "empty" }, generation.invalid_projections.items) |reason, projection, invalid| {
+            try std.testing.expectEqualStrings(projection, invalid.name);
+            try std.testing.expectEqual(reason, invalid.reason);
+        }
+        // Later members of an invalid projection are not even requested.
+        try copies.add(.{ .path = "indexes/good", .install_path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "missing" });
+        try std.testing.expectEqual(0, copies.len);
+        // Anything else that is missing or corrupt fails the restore.
+        for ([_]struct { []const u8, anyerror }{
+            .{ "absent", error.NativeBackupArtifactMissing },
+            .{ "indexes/changed", error.NativeBackupArtifactIntegrityMismatch },
+        }) |case| {
+            try copies.add(.{ .path = case[0], .install_path = case[0], .size_bytes = 4, .sha256 = &good, .role = .metadata, .projection_name = "" });
+            try std.testing.expectError(case[1], copies.flush());
+            copies.len = 0;
+            copies.memory = 0;
+        }
+        for ([_][]const u8{ "catalog", "indexes/good", "vector-blocks/CURRENT", "source-vectors/CURRENT" }) |relative| {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, relative });
+            defer alloc.free(path);
+            var buffer: [8]u8 = undefined;
+            try std.testing.expectEqualStrings("data", try tmp.dir.readFile(io, path, &buffer));
+            if (@import("builtin").os.tag != .windows) {
+                const stat = try tmp.dir.statFile(io, path, .{});
+                try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+            }
+        }
+
+        if (location.* == .file) continue;
+        // A failed request is not evidence of a corrupt artifact.
+        var vtable = location.remote.client.vtable.*;
+        vtable.get_object = struct {
+            fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: object_storage.GetOptions) !object_storage.GetResult {
+                return error.RemoteUnavailable;
+            }
+        }.get;
+        location.remote.client.vtable = &vtable;
+        try copies.add(.{ .path = "indexes/good", .install_path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "good" });
+        try std.testing.expectError(error.RemoteUnavailable, copies.flush());
+        try std.testing.expect(!generation.projectionInvalid("good"));
+    }
 }
 
 fn sha256Matches(bytes: []const u8, expected: []const u8) bool {

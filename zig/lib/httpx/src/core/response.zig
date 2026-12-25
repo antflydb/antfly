@@ -28,6 +28,8 @@ pub const Response = struct {
     body: ?[]const u8 = null,
     body_owned: bool = false,
     body_allocator: ?Allocator = null,
+    /// The error body exceeded the client's error limit and was dropped.
+    body_omitted: bool = false,
 
     const Self = @This();
 

@@ -37,7 +37,7 @@ pub const max_directory_bytes: usize = 16 * 1024 * 1024;
 /// Credentials are never copied into publication metadata.
 pub const StoreLocator = struct {
     /// Stable type identity across independently analyzed native owners.
-    pub const Protocol = enum { filesystem, s3, gcs };
+    pub const Protocol = enum { filesystem, s3, gcs, azure_blob };
     version: u16 = 1,
     protocol: Protocol,
     connection: ?[]const u8 = null,

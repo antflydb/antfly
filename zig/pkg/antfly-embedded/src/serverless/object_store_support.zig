@@ -57,6 +57,19 @@ pub const GcsOptions = struct {
     create_bucket: bool = false,
 };
 
+pub const AzureOptions = struct {
+    account: ?[]const u8 = null,
+    endpoint: ?[]const u8 = null,
+    /// Borrowed; the opened client copies what it needs.
+    credentials: object_storage.Azure.Credentials = .{},
+    create_bucket: bool = false,
+};
+
+pub fn azureConfigAlloc(alloc: Allocator, bucket: ?[]const u8, maybe_options: ?AzureOptions, io: ?std.Io) !object_storage.Azure.Config {
+    const options = maybe_options orelse AzureOptions{};
+    return object_storage.Azure.configAlloc(alloc, options.credentials, options.account, options.endpoint, bucket, io, io);
+}
+
 pub fn s3ConfigAlloc(alloc: Allocator, options: ?S3Options) !object_storage.S3.Config {
     const opts = options orelse S3Options{};
     var config = try object_storage.S3.fromEnvAlloc(
@@ -144,6 +157,7 @@ pub const OpenedObjectStore = struct {
     fs_client: ?*object_storage.FilesystemObjectStorage = null,
     gcs_client: ?*object_storage.Gcs.JsonApiClient = null,
     s3_client: ?*object_storage.S3.Client = null,
+    azure_client: ?*object_storage.Azure.Client = null,
     owns_client: bool = true,
     credential_context: ?*if (@import("builtin").os.tag == .freestanding) void else AwsCredentialContext = null,
     credential_io: ?*if (@import("builtin").os.tag == .freestanding) void else std.Io.Threaded = null,
@@ -205,7 +219,7 @@ pub const OpenedObjectStore = struct {
         defer switch (parsed) {
             .file => |value| alloc.free(value),
             .gcs => |*value| value.deinit(alloc),
-            .s3 => |*value| value.deinit(alloc),
+            .s3, .azure => |*value| value.deinit(alloc),
         };
 
         return switch (parsed) {
@@ -216,7 +230,57 @@ pub const OpenedObjectStore = struct {
             },
             .gcs => |value| try initGcsUriWithOptions(alloc, value.bucket, value.prefix, open_options),
             .s3 => |value| try initS3UriWithS3AndOpenOptions(alloc, value.bucket, value.prefix, s3_options, open_options),
+            .azure => |value| try initAzureUriWithOptions(alloc, value.bucket, value.prefix, null, open_options),
         };
+    }
+
+    pub fn initAzureUriWithOptions(
+        alloc: Allocator,
+        bucket: []const u8,
+        prefix: []const u8,
+        azure_options: ?AzureOptions,
+        options: OpenOptions,
+    ) !OpenedObjectStore {
+        const azure = try alloc.create(object_storage.Azure.Client);
+        errdefer alloc.destroy(azure);
+        azure.* = blk: {
+            var cfg = try azureConfigAlloc(alloc, bucket, azure_options, options.io);
+            errdefer cfg.deinit(alloc);
+            break :blk try object_storage.Azure.Client.init(alloc, cfg);
+        };
+        if (azure.owned_httpx) |transport| {
+            transport.client.config.request_limit = options.requests;
+            transport.client.config.query_request_limit = options.query_requests;
+            transport.client.config.speculative_io = options.speculative;
+            transport.client.config.wait_for_speculative_io = options.wait_for_speculative_io;
+        }
+        var owned_client = azure.client();
+        errdefer owned_client.deinit();
+        if (options.ensure_bucket and !(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
+        return .{
+            .alloc = alloc,
+            .client = owned_client,
+            .azure_client = azure,
+            .bucket = owned_bucket,
+            .prefix = try alloc.dupe(u8, prefix),
+        };
+    }
+
+    /// Extend a location or cache digest with the Azure account. Other
+    /// providers' digests are persisted, so they must not change.
+    pub fn bindAzureScope(self: *const OpenedObjectStore, digest: *[32]u8, scope: enum { location, credentials }) void {
+        if (comptime @import("builtin").os.tag == .freestanding) return;
+        const azure = self.azure_client orelse return;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("azure-blob-v1");
+        hash.update(digest);
+        switch (scope) {
+            .location => hash.update(azure.cfg.endpoint),
+            .credentials => hash.update(&azure.cfg.credentialDigest()),
+        }
+        hash.final(digest);
     }
 
     pub fn initFileUri(alloc: Allocator, uri: []const u8, bucket: []const u8) !OpenedObjectStore {
@@ -499,6 +563,7 @@ pub const OpenedObjectStore = struct {
         if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| self.alloc.destroy(fs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.s3_client) |s3| self.alloc.destroy(s3);
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.azure_client) |azure| self.alloc.destroy(azure);
         self.alloc.free(self.bucket);
         self.alloc.free(self.prefix);
         self.* = undefined;
@@ -541,6 +606,27 @@ test "external lake provider clients borrow the live runtime without private tra
     }
     // Both provider clients are gone; the borrowed runtime remains usable.
     try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+}
+
+test "lake store opening scopes azure cache and location digests by account and credential" {
+    const a = std.testing.allocator;
+    var requests: @import("httpx").RequestLimit = .{ .capacity = 4 };
+    var before = "Zmlyc3Q=".*;
+    var after = "c2Vjb25k".*;
+    const bucket = "lake@acct.dfs.core.windows.net";
+    var first = try OpenedObjectStore.initAzureUriWithOptions(a, bucket, "prefix", .{ .credentials = .{ .source = .shared_key, .account_key = &before } }, .{ .ensure_bucket = false, .io = std.testing.io, .requests = &requests });
+    defer first.deinit();
+    try std.testing.expect(first.azure_client.?.owned_httpx.?.client.config.request_limit == &requests);
+    try std.testing.expect(first.azure_client.?.owned_httpx.?.io_impl == null);
+    var rotated = try OpenedObjectStore.initAzureUriWithOptions(a, bucket, "prefix", .{ .credentials = .{ .source = .shared_key, .account_key = &after } }, .{ .ensure_bucket = false });
+    defer rotated.deinit();
+    var digests: [4][32]u8 = @splat(@splat(0));
+    first.bindAzureScope(&digests[0], .location);
+    rotated.bindAzureScope(&digests[1], .location);
+    first.bindAzureScope(&digests[2], .credentials);
+    rotated.bindAzureScope(&digests[3], .credentials);
+    try std.testing.expectEqual(digests[0], digests[1]);
+    try std.testing.expect(!std.mem.eql(u8, &digests[2], &digests[3]));
 }
 
 test "external lake provider clients preserve explicit GCS endpoint and bearer configuration" {
