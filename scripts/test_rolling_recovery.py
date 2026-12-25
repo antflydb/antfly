@@ -1302,6 +1302,8 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
         VoterReportsPending,
         stable_catalog_membership,
         stable_catalog_placements,
+        stable_catalog_sample,
+        check_placement_sample,
         placement_digest,
     )
 
@@ -1349,6 +1351,10 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
     )
     snapshots = [deepcopy(snapshot), snapshot]
     snapshots[0]["stores"].reverse()
+    if backend == "raft":
+        snapshots[0]["stores"][0]["group_statuses"][0]["raft_applied_index"] = 10
+        snapshot["stores"][0]["group_statuses"][0]["raft_applied_index"] = 9
+
     assert stable_catalog_membership(
         "prod", groups, snapshots, backend=backend
     ) == digest(["prod", groups])
@@ -1360,6 +1366,16 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
     assert placement_digest("prod", groups, observed) == digest(
         ["catalog-placements-v1", "prod", groups, observed]
     )
+    placement, sample = stable_catalog_sample(
+        "prod", groups, snapshots, backend=backend
+    )
+    assert placement == observed
+    positions = check_placement_sample(
+        sample, {"groups": groups, "placement": placement}
+    )
+    assert positions.applied == {
+        ("17", str(node)): 8 if backend == "raft" else 0 for node in voters
+    }
     status = snapshot["stores"][0]["group_statuses"][0]
     intent = snapshot["placement_intents"][0]
     if fault == "wrong_store":

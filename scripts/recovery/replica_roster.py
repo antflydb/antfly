@@ -16,6 +16,7 @@
 """Membership accounting for live consensus reports and stopped replica inventories."""
 
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import re
 import struct
@@ -295,7 +296,9 @@ def stable_voter_reports(snapshot, expected, *, backend):
     return _stable_voter_reports(snapshot, expected, backend=backend) is True
 
 
-def _stable_voter_reports(snapshot, expected, *, backend, incarnations=None):
+def _stable_voter_reports(
+    snapshot, expected, *, backend, incarnations=None, samples=None
+):
     """Check stable consensus membership on each expected store in a metadata snapshot.
 
     Both engines report a fingerprint over the public voter IDs. Raft
@@ -394,6 +397,16 @@ def _stable_voter_reports(snapshot, expected, *, backend, incarnations=None):
                 value = bytes(value)
             if value != fingerprint:
                 return False
+            if samples is not None:
+                # Preserve one actual observation from the least advanced
+                # endpoint. Discard the whole batch on any missing report.
+                rows = samples[str(group)]
+                old = rows.get(str(voter))
+                if old is None or applied < old["raft_applied_index"]:
+                    rows[str(voter)] = {
+                        key: report[key] for key in _report_fields(backend)
+                    }
+                    rows[str(voter)]["voter_set_fingerprint"] = list(value)
     return None if pending else True
 
 
@@ -656,6 +669,10 @@ def raft_handoff_placements(captures, stages):
 
 
 def stable_catalog_placements(cluster, groups, snapshots, *, backend):
+    return stable_catalog_sample(cluster, groups, snapshots, backend=backend)[0]
+
+
+def stable_catalog_sample(cluster, groups, snapshots, *, backend):
     """Bind a stable placement inventory to placement and voter reports.
 
     Use one fresh snapshot per metadata endpoint. This adapter is for
@@ -669,6 +686,7 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
         int(g): list(map(int, ids)) for g, ids in _catalog_groups(groups).items()
     }
     pending = False
+    reports = {name: {} for name in groups}
     first = None
     planned = {gid: set(voters) for gid, voters in expected.items()}
     for snapshot in snapshots:
@@ -719,7 +737,11 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
         elif first != incarnations:
             raise ValueError("catalogs disagree on placement generations")
         status = _stable_voter_reports(
-            snapshot, expected, backend=backend, incarnations=incarnations
+            snapshot,
+            expected,
+            backend=backend,
+            incarnations=incarnations,
+            samples=reports,
         )
         if status is None:
             pending = True
@@ -727,13 +749,131 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
             raise ValueError("voter reports differ from planned membership")
     if pending:
         raise VoterReportsPending("incomplete voter reports for stable membership")
-    return {
+    placement = {
         "backend": backend,
         "generations": {
             str(group): {str(node): first[node, group] for node in nodes}
             for group, nodes in expected.items()
         },
     }
+    return placement, reports
+
+
+_STABLE_FIELDS = frozenset(
+    {
+        "group_id",
+        "relocation_generation",
+        "local_voter",
+        "voter_set_known",
+        "voter_set_fingerprint",
+        "joint_consensus",
+        "transition_pending",
+        "voter_count",
+        "raft_membership_index",
+        "raft_applied_index",
+    }
+)
+
+
+def _report_fields(backend):
+    return (
+        _STABLE_FIELDS
+        if backend == "raft"
+        else _STABLE_FIELDS | {"raft_term", "local_leader"}
+    )
+
+
+@dataclass(frozen=True)
+class PlacementProgress:
+    applied: dict[tuple[str, str], int]
+    # Only direct Raft observations carry the actual configuration entry.
+    # Stable heartbeat membership indexes may track the local applied cut.
+    entries: dict[str, int]
+
+
+def committed_positions(reports):
+    """Extract positions after check_committed_placements verifies agreement."""
+    applied, entries = {}, {}
+    for group, rows in reports.items():
+        for node, report in rows.items():
+            applied[group, node] = report.get("applied_index", 0)
+            if "membership_index" in report:
+                entries[group] = report["membership_index"]
+    return PlacementProgress(applied, entries)
+
+
+def handoff_positions(reports, previous, prior_groups, stage):
+    """Check each committed cut against the last observed local apply."""
+    current = committed_positions(reports)
+    for group, entry in current.entries.items():
+        if prior_groups[group] == stage["groups"][group]:
+            continue
+        last = max(
+            index for (name, _), index in previous.applied.items() if name == group
+        )
+        if entry <= last:
+            raise ValueError("Raft handoff did not follow observed placement")
+    return _advance_positions(previous, current)
+
+
+def _advance_positions(previous, current):
+    if previous is not None and any(
+        index < previous.applied.get(identity, 0)
+        for identity, index in current.applied.items()
+    ):
+        raise ValueError("Raft placement applied progress regressed")
+    return current
+
+
+def check_placement_sample(reports, stage, previous=None):
+    """Replay a stable heartbeat sample or direct joint-consensus reports."""
+    groups = stage["groups"]
+    placement = stage["placement"]
+    backend = placement["backend"]
+    if any("outgoing" in group for group in groups.values()):
+        check_committed_placements(reports, stage)
+        current = committed_positions(reports)
+        if previous is not None and previous.entries != current.entries:
+            raise ValueError("Raft placement entry changed inside joint stage")
+    else:
+        if not isinstance(reports, dict) or reports.keys() != groups.keys():
+            raise ValueError("incomplete placement report groups")
+        expected = {}
+        generations = {}
+        stores = {}
+        positions = {}
+        for group, config in groups.items():
+            rows = reports[group]
+            if not isinstance(rows, dict) or rows.keys() != set(config["voters"]):
+                raise ValueError("incomplete placement report voters")
+            expected[int(group)] = list(map(int, config["voters"]))
+            for node, report in rows.items():
+                if (
+                    not isinstance(report, dict)
+                    or report.keys() != _report_fields(backend)
+                    or report["group_id"] != int(group)
+                ):
+                    raise ValueError("invalid stable placement report")
+                stores.setdefault(int(node), []).append(report)
+                generations[int(node), int(group)] = placement["generations"][group][
+                    node
+                ]
+                positions[group, node] = report["raft_applied_index"]
+        snapshot = {
+            "stores": [
+                dict(store_id=node, group_statuses=rows)
+                for node, rows in stores.items()
+            ]
+        }
+        if (
+            _stable_voter_reports(
+                snapshot, expected, backend=backend, incarnations=generations
+            )
+            is not True
+        ):
+            raise ValueError("stable reports differ from approved placement")
+        current = PlacementProgress(positions, {})
+    return _advance_positions(previous, current)
 
 
 def planned_node(member):

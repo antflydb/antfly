@@ -36,6 +36,9 @@ from recovery.replica_roster import (
     raft_catalog_caught_up,
     quepaxa_catalog_cut,
     check_committed_placements,
+    check_placement_sample,
+    committed_positions,
+    handoff_positions,
     placement_digest,
     planned_node,
 )
@@ -370,6 +373,8 @@ def verify_handoff(
     rings,
     *,
     prior_views,
+    positions,
+    prior_groups,
     started=None,
 ):
     """Reconcile every committed stage before admitting the next restart."""
@@ -394,7 +399,10 @@ def verify_handoff(
         check_live_inputs(observation["live_inputs"], live, rings)
         prior = target["membership_sha256"]
         prior_views = observation.get("committed_placements")
-    return digest(proof), prior_views
+        if prior_views is not None:
+            positions = handoff_positions(prior_views, positions, prior_groups, target)
+            prior_groups = target["groups"]
+    return digest(proof), prior_views, positions
 
 
 def restart_inputs_digest(cluster, pin, key_index_sha256):
@@ -482,6 +490,34 @@ def rotation_step(
     return step
 
 
+def _restart_placement_floor(step, pin, voter, cluster, evidence):
+    """Recover progress from the last verified receipt or approved handoff."""
+    schedule = membership_schedule(pin, set(pin["order"]), cluster=cluster)
+    index = pin["order"].index(voter)
+    stage = schedule[max(n for n in schedule if n <= index)][-1][0]
+    if (
+        stage["membership_sha256"] != step["membership_sha256"]
+        or step["completed"] != pin["order"][:index]
+        or len(step["receipt_sha256"]) != index
+    ):
+        raise ValueError("wrong restart placement stage")
+    if not index:
+        if evidence is not None:
+            raise ValueError("unexpected prior placement evidence")
+        return stage, None
+    if index in schedule:
+        expected = step.get("transition_sha256", {}).get(voter)
+        if not expected or digest(evidence) != expected:
+            raise ValueError("missing or changed prior placement handoff")
+        last = evidence[-1] if isinstance(evidence, list) else evidence
+        reports = last["committed_placements"]
+        check_committed_placements(reports, stage)
+        return stage, committed_positions(reports)
+    if digest(evidence) != step["receipt_sha256"][-1]:
+        raise ValueError("missing or changed prior placement receipt")
+    return stage, check_placement_sample(evidence["restart"]["placement_after"], stage)
+
+
 def require_restart_ready(
     step,
     pin,
@@ -491,6 +527,7 @@ def require_restart_ready(
     cluster,
     key_index,
     restart_files,
+    prior_evidence=None,
 ):
     """Collect a live restart sample between the file audit and its final recheck.
 
@@ -506,14 +543,22 @@ def require_restart_ready(
         raise ValueError("restart decision no longer matches the live roster")
     files = restart_files.check(cluster, step["expected_processes"], key_index)
     sample = observe()
+    placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if (
         not isinstance(sample, dict)
-        or sample.keys() != {"membership_sha256", "processes", "ready", "keyrings"}
+        or sample.keys()
+        != {"membership_sha256", "processes", "ready", "keyrings"}
+        | ({"placement_reports"} if placement else set())
         or step["membership_sha256"] != sample["membership_sha256"]
         or step["expected_processes"] != sample["processes"]
         or string_set(sample["ready"]) != string_set(step["required_ready"])
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    if placement:
+        stage, floor = _restart_placement_floor(
+            step, pin, voter, cluster, prior_evidence
+        )
+        check_placement_sample(sample["placement_reports"], stage, floor)
     processes = sample["processes"]
     keyrings = sample["keyrings"]
     if (
@@ -913,6 +958,8 @@ def check_rolling_recovery(
         previous = None
         transitions = {}
         prior_views = None
+        positions = None
+        placement = pin.get("membership_format") == PLACEMENT_FORMAT
         completed_count = 0
         for voter in pin["order"]:
             if (cluster, voter) not in observed:
@@ -922,6 +969,7 @@ def check_rolling_recovery(
             handoff = stages.get(completed_count) if completed_count else None
             if handoff:
                 prior = stage["membership_sha256"]
+                prior_groups = stage["groups"]
                 stage, groups = handoff[-1]
             completed_count += 1
             row = observed[cluster, voter]
@@ -930,6 +978,7 @@ def check_rolling_recovery(
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"transition"} if handoff else set())
+                | ({"placement_before", "placement_after"} if placement else set())
                 | ({catalog_kind} if voter in catalog else set())
                 | {
                     "before_process",
@@ -967,7 +1016,7 @@ def check_rolling_recovery(
                 catalog_after = restart["raft_catalog"]["after"]
             started = timestamp(restart["started_at"])
             if handoff:
-                transitions[voter], prior_views = verify_handoff(
+                transitions[voter], prior_views, positions = verify_handoff(
                     restart["transition"],
                     prior,
                     handoff,
@@ -977,7 +1026,16 @@ def check_rolling_recovery(
                     live,
                     rings,
                     prior_views=prior_views,
+                    positions=positions,
+                    prior_groups=prior_groups,
                     started=started,
+                )
+            if placement:
+                positions = check_placement_sample(
+                    restart["placement_before"], stage, positions
+                )
+                positions = check_placement_sample(
+                    restart["placement_after"], stage, positions
                 )
             successor = restart["after_process"]
             if (
@@ -1036,7 +1094,7 @@ def check_rolling_recovery(
             if cluster in pending_transitions:
                 if not completed_count or completed_count not in stages:
                     raise ValueError("unexpected membership preflight")
-                transitions[order[completed_count]], _ = verify_handoff(
+                transitions[order[completed_count]], _, _ = verify_handoff(
                     pending_transitions[cluster],
                     stage["membership_sha256"],
                     stages[completed_count],
@@ -1046,6 +1104,8 @@ def check_rolling_recovery(
                     live,
                     rings,
                     prior_views=prior_views,
+                    positions=positions,
+                    prior_groups=stage["groups"],
                 )
             steps[cluster] = rotation_step(
                 cluster,
@@ -1065,7 +1125,8 @@ def check_rolling_recovery(
         if (
             not isinstance(result, dict)
             or result.keys()
-            != {
+            != ({"placement_reports"} if placement else set())
+            | {
                 "processes",
                 "live_inputs",
                 "membership_sha256",
@@ -1082,6 +1143,8 @@ def check_rolling_recovery(
             or string_set(result["local_reads"]) != voters
         ):
             raise ValueError("incomplete or stale final cluster verification")
+        if placement:
+            check_placement_sample(result["placement_reports"], stage, positions)
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:

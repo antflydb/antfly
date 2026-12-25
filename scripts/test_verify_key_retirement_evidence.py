@@ -14173,6 +14173,53 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
         publish(*proof)
 
 
+def _placement_heartbeats(stage, applied):
+    from recovery.replica_roster import voter_set_fingerprint
+
+    group = stage["groups"]["17"]
+    placement = stage["placement"]
+    raft = placement["backend"] == "raft"
+    fingerprint = list(voter_set_fingerprint(list(map(int, group["voters"]))))
+    return {
+        "17": {
+            voter: dict(
+                group_id=17,
+                relocation_generation=placement["generations"]["17"].get(voter),
+                local_voter=True,
+                voter_set_known=True,
+                voter_set_fingerprint=fingerprint,
+                joint_consensus=False,
+                transition_pending=False,
+                voter_count=len(group["voters"]),
+                raft_applied_index=applied if raft else 0,
+                raft_membership_index=applied if raft else 0,
+                **({} if raft else dict(raft_term=0, local_leader=False)),
+            )
+            for voter in group["voters"]
+        }
+    }
+
+
+def _add_placement_reports(pin, document):
+    stages = {pin["membership_sha256"]: pin}
+    stages.update(
+        {
+            stage["membership_sha256"]: stage
+            for stage in pin.get("membership_transitions", [])
+        }
+    )
+    for row in document["voters"]:
+        restart = row["restart"]
+        stage = stages.get(restart["membership_sha256"], pin)
+        if "outgoing" in stage["groups"]["17"]:
+            sample = restart["transition"]["committed_placements"]
+        else:
+            sample = _placement_heartbeats(stage, 5 if stage is pin else 25)
+        restart["placement_before"] = deepcopy(sample)
+        restart["placement_after"] = deepcopy(sample)
+    document["final"]["cluster-1"]["placement_reports"] = deepcopy(sample)
+
+
 def _configure_handoff(voter_plan, rolling_plan, backend, placements, between_restarts):
     plan, _, document, _ = rolling_plan
     pin = bind_rolling_processes(plan, document)
@@ -14297,6 +14344,8 @@ def _configure_handoff(voter_plan, rolling_plan, backend, placements, between_re
             evidence.timestamp(voters[-1]["recovered_at"]) + timedelta(seconds=1)
         ).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    if placements:
+        _add_placement_reports(pin, document)
     return pin, first
 
 
@@ -15536,6 +15585,14 @@ def test_rotation_inputs_pinned_before_scope_reads(inventories, tmp_path, fault)
         "extra",
         "opaque",
         "wrong_final",
+        "report_missing_before",
+        "report_missing_after",
+        "report_missing_final",
+        "report_generation",
+        "report_fingerprint",
+        "report_applied",
+        "report_final_position",
+        "report_between",
         "wrong_restart",
     ],
 )
@@ -15577,6 +15634,30 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
     )
     for row in document["voters"]:
         row["restart"]["membership_sha256"] = digest
+    _add_placement_reports(pin, document)
+    restart = document["voters"][0]["restart"]
+    final = document["final"][cluster]
+    if fault == "report_missing_before":
+        del restart["placement_before"]
+    elif fault == "report_missing_after":
+        del restart["placement_after"]["17"]["2"]
+    elif fault == "report_missing_final":
+        del final["placement_reports"]
+    elif fault == "report_generation":
+        restart["placement_before"]["17"]["3"]["relocation_generation"] += 1
+    elif fault == "report_fingerprint":
+        restart["placement_after"]["17"]["2"]["voter_set_fingerprint"][0] ^= 1
+    elif fault in {"report_applied", "report_final_position", "report_between"}:
+        # Valid individual Raft observations must also advance across boundaries.
+        # A QuePaxa public placement must never claim a Raft position.
+        row = {
+            "report_applied": restart["placement_before"],
+            "report_final_position": document["voters"][-1]["restart"][
+                "placement_after"
+            ],
+            "report_between": restart["placement_after"],
+        }[fault]
+        row["17"]["1"]["raft_applied_index"] = 6
     if fault == "wrong_restart":
         document["voters"][0]["restart"]["membership_sha256"] = "ab" * 32
     _bind_live_owners(
@@ -15597,7 +15678,11 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
     assert ("dependency_manifest" in result) == (fault == "none")
     document.update(voters=[], final={})
     result = reconcile(rotation_progress=True)
-    valid_plan = fault in {"none", "wrong_final", "wrong_restart"}
+    valid_plan = fault.startswith("report_") or fault in {
+        "none",
+        "wrong_final",
+        "wrong_restart",
+    }
     assert result["status"] == (
         evidence.PROGRESS if valid_plan else evidence.UNVERIFIED
     )
@@ -15953,3 +16038,105 @@ def test_rolling_quepaxa_catalog_binds_live_owners_to_cut(voter_plan, rolling_pl
     result = reconcile(dependency_manifest=True)
     assert result["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("between", [True, False])
+@pytest.mark.parametrize("after_handoff", [False, True])
+def test_rolling_gate_replays_approved_placement_floor(
+    voter_plan, rolling_plan, backend, between, after_handoff
+):
+    from recovery.rolling import require_restart_ready
+    from types import SimpleNamespace
+
+    _, _, document, reconcile = rolling_plan
+    pin, _ = _configure_handoff(voter_plan, rolling_plan, backend, True, between)
+    voters = document["voters"]
+    count = 3 if after_handoff else 1
+    document.update(voters=voters[:count], final={})
+    if after_handoff:
+        prior = voters[count - 1]
+    else:
+        prior = voters[count]["restart"]["transition"]
+        document["pending_transitions"] = {"cluster-1": prior}
+    result = reconcile(rotation_progress=True)
+    step = result["clusters"]["cluster-1"]
+    next_voter = step["voter"]
+    live = dict(
+        membership_sha256=step["membership_sha256"],
+        processes=step["expected_processes"],
+        ready=pin["order"],
+        keyrings=pin["keyrings"],
+        placement_reports=deepcopy(voters[count]["restart"]["placement_before"]),
+    )
+
+    def check(prior):
+        return require_restart_ready(
+            step,
+            pin,
+            voter=next_voter,
+            cluster="cluster-1",
+            key_index=result["voter_key_index"],
+            restart_files=SimpleNamespace(check=lambda *_: []),
+            observe=lambda: live,
+            prior_evidence=prior,
+        )
+
+    assert check(prior) == live
+    with pytest.raises(ValueError, match="prior placement"):
+        check(voters[0])
+    with pytest.raises(ValueError, match="prior placement"):
+        check(None)
+    report = live["placement_reports"]["17"]["2"]
+    if backend == "raft":
+        if between or after_handoff:
+            report.update(raft_membership_index=20, raft_applied_index=20)
+        else:
+            report["applied_index"] = report["membership_index"]
+    elif between or after_handoff:
+        report["relocation_generation"] += 1
+    else:
+        report["outgoing"] = []
+    with pytest.raises(ValueError, match="placement"):
+        check(prior)
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize("between", [True, False])
+def test_raft_joint_entry_must_follow_last_applied_heartbeat(
+    voter_plan, rolling_plan, between
+):
+    _, _, document, reconcile = rolling_plan
+    _configure_handoff(voter_plan, rolling_plan, "raft", True, between)
+    voters = document["voters"]
+    document.update(
+        voters=voters[:1],
+        final={},
+        pending_transitions={"cluster-1": voters[1]["restart"]["transition"]},
+    )
+    receipt = voters[0]["restart"]["placement_after"]["17"]["1"]
+    receipt["raft_applied_index"] = 10
+    result = reconcile(rotation_progress=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "clusters" not in result
+    receipt["raft_applied_index"] = 9
+    assert reconcile(rotation_progress=True)["status"] == evidence.PROGRESS
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize("boundary", ["placement_before", "placement_after"])
+def test_joint_restart_cannot_substitute_earlier_configuration_entry(
+    voter_plan, rolling_plan, boundary
+):
+    _, _, document, reconcile = rolling_plan
+    _configure_handoff(voter_plan, rolling_plan, "raft", True, False)
+    # Every voter still agrees on its membership and applied index.
+    # Changing only the entry for the joint configuration must stop retirement.
+    reports = document["voters"][1]["restart"][boundary]["17"]
+    for report in reports.values():
+        report["membership_index"] -= 1
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    assert "entry changed" in result["fleet"]["voter_recovery"]["reason"]

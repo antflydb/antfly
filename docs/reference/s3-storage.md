@@ -927,17 +927,38 @@ fresh snapshot from every expected metadata endpoint before and after
 each restart and again after the final local reads. Check the endpoint
 roster independently. Pass the snapshots, backend, approved group map
 and cluster identity to
-[`stable_catalog_placements`](../../scripts/recovery/replica_roster.py).
+[`stable_catalog_sample`](../../scripts/recovery/replica_roster.py).
 It requires serving placements with the exact voting peers and no learners.
 Each voter's report must match its placement generation and voter-set
 fingerprint. All catalogs must agree on each generation. The check also
 requires Raft apply progress or a QuePaxa public voter report without
-Raft state. Compute `placement_digest` from the observed placement and
-compare with the trusted plan at each boundary. Return the pre-restart
-digest in the `observe` callback to `require_restart_ready`. If
-`VoterReportsPending` indicates
-a missing report, discard the sample and collect fresh snapshots from
-all endpoints within the operation deadline. Never combine partial
+Raft state. The result contains the observed placement and compact voter
+reports, keyed by decimal group ID and voter ID. When metadata replicas
+observe different applied positions for a voter, the adapter keeps the
+report with the lowest applied index.
+
+For `catalog-placements-v1`, compute `placement_digest` from the observed
+placement and compare it with the trusted plan at each boundary. Keep the
+reports from the same observation in the following fields.
+
+| Boundary | Evidence |
+|---|---|
+| Before stopping a voter | Return `membership_sha256` and `placement_reports` with the process, readiness and keyring sample from the `observe` callback to `require_restart_ready`. Copy the approved reports to `restart.placement_before`. |
+| After recovery | Collect a fresh sample and save its reports in `restart.placement_after`. |
+| After final local reads | Save a fresh sample in `final[cluster].placement_reports`. |
+
+Pass `prior_evidence` to `require_restart_ready`. Use `None` for the first
+restart, the exact previous voter receipt for an unchanged configuration,
+or the approved pending transition object or array at a handoff. The gate
+checks the checkpoint digest and compares the live sample with the last
+verified applied positions. Keep the previous receipt intact until the
+next checkpoint is durable. Reports are required even if membership and
+keyring digests have stayed constant. During a joint stage, use the direct
+`committed_placements` report format below for all groups, including the
+outgoing voters, at each restart boundary.
+
+If `VoterReportsPending` indicates a missing report, discard the sample
+and collect fresh snapshots from all endpoints within the operation deadline. Never combine partial
 samples. Other validation errors stop the rollout. The adapter rejects pending changes
 and joint consensus. A joint handoff requires independent observations
 of both committed configurations. A placement intent or a single joint

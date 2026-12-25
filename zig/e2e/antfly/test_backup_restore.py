@@ -111,6 +111,7 @@ with pytest.MonkeyPatch.context() as patch:
         placement_digest,
         raft_bootstrap_placement,
         stable_catalog_placements,
+        stable_catalog_sample,
         stable_voter_reports,
     )
     from recovery.rolling import require_restart_ready
@@ -5926,7 +5927,7 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
     with encrypted_image("raft-graph") as work:
         if not backfill:
             monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
-        for role in ("PRIMARY", "DATA", "WAL", "DATA_SNAPSHOT"):
+        for role in ("PRIMARY", "DATA", "WAL", "METADATA", "DATA_SNAPSHOT"):
             monkeypatch.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
         monkeypatch.setenv("TMPDIR", str(work))
         cluster = ThreeByThreeBackupCluster(
@@ -5951,17 +5952,18 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
         from recovery.key_dependency import EnvelopeDependency
+        from recovery.replica_directories import raft_catalog_targets
+        from recovery.quepaxa import catalog_targets
 
     binary = cluster.cli_binary
     backend = cluster.backend
     # Per voter, the session directory and apply root are shared. Each
     # range adds a primary, change journal, apply projection and WAL.
     counts = {"primary": 1 + 2 * shards, "data": 1 + shards, "wal": shards}
-    catalog = backend == "quepaxa"
-    if catalog:
+    counts["metadata"] = 2 if backend == "raft" else 1
+    if backend == "quepaxa":
         # The catalog and data quorum share a WAL keyring. Include both in
         # the same cut so restarting the catalog never needs the old key.
-        counts["metadata"] = 1
         counts["wal"] += 1
     settings = {
         role: f"ANTFLY_{backend.upper()}_{role.upper()}_KEYRING" for role in counts
@@ -5973,26 +5975,23 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
     assert all(process.poll() is not None for process in cluster.data_procs)
     targets = list(inventory)
     identities = dict(observed)
-    if catalog:
-        for process in cluster.metadata_procs:
-            process.kill()
-        for process in cluster.metadata_procs:
-            process.wait(timeout=10)
-        scope = cluster.catalog_incarnation.encode().hex()
-        kind = int.from_bytes(b"AFMCATL1", "big")
-        group = (1 << 63) | 1
-        for node in range(1, 4):
-            root = cluster.root / f"metadata-{node}-replicas"
-            for role, path in (
-                ("wal", "wal"),
-                ("metadata", "metadata/metadata-apply-store"),
-            ):
-                owner = f"quepaxa-{role}/{scope}/{kind}/{group}/1/{node}"
-                receipt = _verify_directory_key(
-                    binary, root / path, owner, original[role], "test"
-                )
-                identities[owner] = receipt["store_id"]
-                targets.append((root / path, owner, original[role], receipt))
+    for process in cluster.metadata_procs:
+        process.kill()
+    for process in cluster.metadata_procs:
+        process.wait(timeout=10)
+    for node in range(1, 4):
+        root = cluster.root / f"metadata-{node}-replicas"
+        stores = (
+            raft_catalog_targets(node)
+            if backend == "raft"
+            else catalog_targets(node, cluster.catalog_incarnation.encode().hex())
+        )
+        for target in stores:
+            path = root / target.path
+            ring = original[target.role]
+            receipt = _verify_directory_key(binary, path, target.owner, ring, "test")
+            identities[target.owner] = receipt["store_id"]
+            targets.append((path, target.owner, ring, receipt))
 
     assert len(targets) == len(identities) == len(set(identities.values()))
     assert {path / "directory.key" for path, _, _, _ in targets} == set(
@@ -6046,8 +6045,7 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
     for role, setting in settings.items():
         original[role].unlink()
         cluster.process_env[setting] = str(successors[role])
-    if catalog:
-        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    cluster.restart_crashed_nodes(metadata=True, indices=range(3))
     return (
         successors["primary"],
         {successors[role]: ids[role] for role in counts},
@@ -16964,7 +16962,7 @@ def _roll_recovered_voters(
         snapshots = cluster.metadata_snapshots(request_timeout_s=5)
         assert len(snapshots) == len(cluster.metadata_admin_urls)
         try:
-            return stable_catalog_placements(
+            return stable_catalog_sample(
                 name, groups, snapshots, backend=cluster.backend
             )
         except VoterReportsPending:
@@ -16974,7 +16972,10 @@ def _roll_recovered_voters(
 
     def observe_membership():
         observed = observe_placement()
-        return None if observed is None else placement_digest(name, groups, observed)
+        if observed is None:
+            return None
+        placement, reports = observed
+        return placement_digest(name, groups, placement), reports
 
     def processes():
         cluster.assert_processes_alive(offline_data=offline)
@@ -17048,7 +17049,7 @@ def _roll_recovered_voters(
             ids.extend(entry["id"] for entry in json.loads(path.read_bytes())["keys"])
         return sorted(ids)
 
-    placement = wait_until(observe_placement, timeout_s=30)
+    placement, _ = wait_until(observe_placement, timeout_s=30)
     membership = placement_digest(name, groups, placement)
     voter_plan = settings["voter_recovery"]
     voter_plan["verify_restart_files"] = True
@@ -17143,10 +17144,11 @@ def _roll_recovered_voters(
 
         def observe_restart():
             ready = scan()
-            observed = wait_until(observe_membership, timeout_s=30)
+            observed, reports = wait_until(observe_membership, timeout_s=30)
             return dict(
                 ready=ready,
                 membership_sha256=observed,
+                placement_reports=reports,
                 keyrings={str(n): available(n) for n in nodes},
                 processes=processes(),
             )
@@ -17159,6 +17161,7 @@ def _roll_recovered_voters(
             cluster=name,
             key_index=key_index,
             restart_files=restart_files,
+            prior_evidence=report["voters"][-1] if report["voters"] else None,
         )
         observed_membership = sample["membership_sha256"]
         before = sample["ready"]
@@ -17182,7 +17185,8 @@ def _roll_recovered_voters(
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
-        assert wait_until(observe_membership, timeout_s=30) == observed_membership
+        after_digest, after_reports = wait_until(observe_membership, timeout_s=30)
+        assert after_digest == observed_membership
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)
@@ -17197,6 +17201,8 @@ def _roll_recovered_voters(
                 restart=dict(
                     started_at=started,
                     membership_sha256=observed_membership,
+                    placement_before=sample["placement_reports"],
+                    placement_after=after_reports,
                     before_process=str(proc.pid),
                     after_process=str(cluster.data_procs[index].pid),
                     processes_before_sha256=canonical_json_sha256(before_processes),
@@ -17218,10 +17224,11 @@ def _roll_recovered_voters(
         keys = available(node)
         assert keys == voter_plan["rolling"][name]["keyrings"][str(node)]
         live_inputs[str(node)] = dict(stores=opened, available_keys=keys)
-    final_membership = wait_until(observe_membership, timeout_s=30)
+    final_membership, final_reports = wait_until(observe_membership, timeout_s=30)
     assert final_membership == membership
     report["final"][name] = dict(
         membership_sha256=final_membership,
+        placement_reports=final_reports,
         rollout=recovered[0]["rollout"],
         verified_at=later(previous),
         ready=reads,
