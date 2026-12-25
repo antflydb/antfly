@@ -136,6 +136,8 @@ const ScalarInputs = struct {
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
         .{ "pgp_key_id", .pgp_key_id },
+        .{ "pgp_sym_decrypt", .pgp_sym_decrypt },
+        .{ "pgp_sym_decrypt_bytea", .pgp_sym_decrypt_bytea },
         .{ "position", .strpos },
         .{ "power", .power },
         .{ "regexp_count", .regexp_count },
@@ -1949,6 +1951,40 @@ test "managed JSONB binds object keys, unselected values and dynamic paths" {
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
     const missing: Scalar = .{ .call = .{ .name = "jsonb_extract_path", .args = &.{&object} } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &missing));
+}
+
+test "managed pgcrypto OpenPGP decryption binds passphrases and optional settings" {
+    const Scalar = local.sql_ast.Scalar;
+    const packet: Scalar = .{ .column = "packet" };
+    const password: Scalar = .{ .column = "password" };
+    const options: Scalar = .{ .column = "options" };
+    const args = [_]*const Scalar{ &packet, &password, &options, &packet };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "packet", "password", "options", "unused" },
+        .selected = &selected,
+    };
+    for ([_][]const u8{ "pgp_sym_decrypt", "pgp_sym_decrypt_bytea" }) |name| {
+        for (1..5) |arity| {
+            selected = .empty;
+            const expression: Scalar = .{ .call = .{ .name = name, .args = args[0..arity] } };
+            if (arity == 2 or arity == 3) {
+                try ScalarInputs.visitProjection(inputs, &expression);
+                try std.testing.expectEqual(arity, selected.count());
+                try std.testing.expect(selected.isSet(0) and selected.isSet(1));
+                try std.testing.expectEqual(arity == 3, selected.isSet(2));
+                try std.testing.expect(!selected.isSet(3));
+            } else {
+                try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &expression));
+            }
+        }
+    }
+    // Randomized encryption cannot participate in a replayable row expression.
+    const encrypt: Scalar = .{ .call = .{ .name = "pgp_sym_encrypt_bytea", .args = args[0..2] } };
+    const nested: Scalar = .{ .call = .{ .name = "pgp_sym_decrypt_bytea", .args = &.{ &encrypt, &password } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &nested));
 }
 
 test "managed pgcrypto armor binds optional header arrays and skips unrelated columns" {

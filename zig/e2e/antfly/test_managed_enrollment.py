@@ -6803,11 +6803,25 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             (b"public-code", b"unrelated"),
         )
 
+    # Generate application packets independently of the managed read. The
+    # SQL value passphrase has no relationship to either storage keyring.
+    label_marker = b"label-private-" + secrets.token_hex(16).encode()
+    binary_password = secrets.token_hex(24)
+    pgp_text = "private moon 雪 " + secrets.token_hex(16)
+    pgp_bytes = b"range-upper\xff\x00" + secrets.token_bytes(16)
+    with connect(admin) as conn:
+        text_packet, binary_packet = conn.execute(
+            "SELECT pgp_sym_encrypt(%s::text, %s::text, 'cipher-algo=aes256'), "
+            "pgp_sym_encrypt_bytea(%s::bytea, %s::text, 'cipher-algo=aes256')",
+            (pgp_text, label_marker.decode(), pgp_bytes, binary_password),
+            binary=True,
+        ).fetchone()
+
     split_key = "80"  # Initial midpoint of the two-shard byte keyspace.
     rows = [
         ("0-lower", 3, b"range-lower\x00\xff" + secrets.token_bytes(16)),
         (split_key, 4, b"range-boundary\x00\xff" + secrets.token_bytes(16)),
-        ("z-upper", 5, b"range-upper\xff\x00" + secrets.token_bytes(16)),
+        ("z-upper", 5, binary_packet),
     ]
     lookups = [
         {"target": target, "key_hex": key.encode().hex(), "require_serving": True}
@@ -6873,7 +6887,6 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 == "INSERT 0 1"
             )
 
-        label_marker = b"label-private-" + secrets.token_hex(16).encode()
         for key, visits, _ in (rows[0], rows[-1]):
             writes.execute(
                 "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
@@ -7224,6 +7237,31 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 "SELECT dearmor(armor(r.notes)) "
                 "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
                 "WHERE r.visits > 0 ORDER BY r.visits",
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def packet_only(password=binary_password):
+            # An application password does not replace the table decrypt
+            # grant. This point read has no dependency on the label grant.
+            return reads.execute(
+                "SELECT pgp_sym_decrypt_bytea(notes, %s) FROM range_records WHERE _id = %s",
+                (password, rows[-1][0]),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def protected_pgp():
+            # The first row provides a protected UTF-8 passphrase. The
+            # last provides a protected packet with binary plaintext.
+            return reads.execute(
+                "SELECT pgp_sym_decrypt(%s, convert_from("
+                "CASE WHEN r.visits = 3 THEN l.notes END, 'UTF8')), "
+                "pgp_sym_decrypt_bytea(CASE WHEN r.visits = 5 THEN r.notes END, %s, "
+                "CASE WHEN l.notes = %s THEN 'cipher-algo=aes256' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (text_packet, binary_password, rows[0][2]),
                 binary=True,
                 prepare=True,
             ).fetchall()
@@ -7865,6 +7903,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 (None, None),
                 (rows[-1][2], rows[-1][2]),
             ]
+            assert read_mixed(packet_only) == [(pgp_bytes,)]
+            assert read_mixed(protected_pgp) == [
+                (pgp_text, None),
+                (None, None),
+                (None, pgp_bytes),
+            ]
             assert protected_armor() == [
                 (rows[0][2], "0123456789ABCDEF"),
                 (rows[1][2], None),
@@ -8116,6 +8160,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             derived_bytes,
             protected_aes,
             protected_armor,
+            protected_pgp,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8246,6 +8291,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             derived_bytes,
             protected_aes,
             protected_armor,
+            protected_pgp,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -8304,6 +8350,12 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             joined_private(both=True)
         assert joined_private() == expected_private
         assert payload_only() == [(data,) for _, _, data in rows]
+        wrong_password = secrets.token_hex(24)
+        with pytest.raises(psycopg.Error) as rejected:
+            packet_only(wrong_password)
+        assert rejected.value.sqlstate == "39000"
+        assert wrong_password not in str(rejected.value)
+        assert packet_only() == [(pgp_bytes,)]
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -9045,12 +9097,18 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             full_residual()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_comparisons()
+        # Revocation must stop the same prepared statement before it can
+        # disclose whether the supplied application password was correct.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            packet_only(wrong_password)
         for query in (
             payload_only,
+            packet_only,
             conditional_projection,
             derived_bytes,
             protected_aes,
             protected_armor,
+            protected_pgp,
             protected_text,
             protected_escape,
             protected_text_part,
@@ -9107,7 +9165,13 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             private_rows()
         assert public_rows() == [("z-upper", 5)]
 
-    markers = (label_marker, *(notes for _, _, notes in rows))
+    markers = (
+        label_marker,
+        pgp_text.encode(),
+        pgp_bytes,
+        binary_password.encode(),
+        *(notes for _, _, notes in rows),
+    )
     if load_rows:
         markers += (load_marker,)
     if wide_join:

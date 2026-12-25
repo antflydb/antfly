@@ -9143,6 +9143,34 @@ authorized results after leader replacement and checked revocation
 of the payload grant. The [Pgwire comparison](e2e/antfly/test_pgcrypto.py)
 also passed against PostgreSQL 18.7.
 
+Managed reads and joins accept `pgp_sym_decrypt` for text and
+`pgp_sym_decrypt_bytea` for binary values. For example, an application
+can store an OpenPGP packet in a protected `BYTEA` column and supply its
+own password at execution time.
+
+```sql
+SELECT pgp_sym_decrypt_bytea(notes, $1)
+FROM range_records WHERE _id = $2
+```
+
+The managed column grant permits reading the packet. The application
+password opens the packet and cannot substitute for that grant. The
+planner checks dependencies in all arguments, including optional
+settings and expressions that produce the password. A missing outer
+join operand yields SQL NULL. The shared pgcrypto implementation
+enforces the same packet, integrity and work limits as ordinary SQL.
+Randomized OpenPGP encryption remains outside the managed row function
+list.
+
+The stripped Debug CLI (SHA-256 prefix `98249693a1ec`) passed the
+PostgreSQL 18.7 symmetric pgcrypto comparison and the encrypted APFS
+cluster range test. The latter exercised a prepared two-table join
+before and after data leader loss. On a point read, an authorized
+caller using the wrong password received SQLSTATE `39000`. After
+revocation, both passwords produced insufficient privilege on the
+same prepared statement. The storage scan found none of the test
+markers for the stored packet, plaintext or passwords.
+
 Each protected operand requires its decrypt grant, including operands in a conditional branch that the executor
 might skip. A changed receipt
 aborts the read before row delivery. The stripped pgwire fixture on encrypted APFS verified
