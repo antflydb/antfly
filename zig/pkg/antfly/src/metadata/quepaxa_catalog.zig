@@ -450,6 +450,15 @@ pub fn Group(comptime Peer: type) type {
             return self.cutAt(try self.readBarrier());
         }
 
+        /// Establish an applied quorum barrier, then attest a common prefix
+        /// even if another proposer advanced the catalog between voter probes.
+        pub fn recoveryCut(self: *Self, requested: ?u64) !ReadCut {
+            const applied = try self.readBarrier();
+            const index = requested orelse applied;
+            if (index == 0 or index > applied) return error.CatalogCutUnavailable;
+            return self.cutAt(index);
+        }
+
         pub fn readWorkCut(self: *Self, token: jobs.WorkToken) !ReadCut {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;

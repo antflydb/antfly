@@ -83,11 +83,11 @@ def results(path, names, *, volume=False):
                 name=f"{backend}_derived_storage",
                 value="authenticated-and-scanned",
             )
-        if name == local.RAFT_CATALOG_CASE:
+        if name in local.CATALOG_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
-                name="raft_catalog_rotation",
+                name=local.CATALOG_CASES[name],
                 value="[[3,15],[1,26],[2,48]]",
             )
         if name in local.DISCONNECT_CASES:
@@ -502,7 +502,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-raft-derived-grants", 36, {"antfly"}),
         ("encrypted-derived-grants", 24, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
-        ("encrypted-replica-recovery", 44, {"antfly"}),
+        ("encrypted-replica-recovery", 45, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1144,20 +1144,22 @@ def test_commit_disconnect_requires_new_owner_and_all_catalog_keys(tmp_path, val
         "[[1,15],[2,26],[3,18446744073709551616]]",
     ],
 )
+@pytest.mark.parametrize("backend", ["Raft", "QuePaxa"])
 def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
-    tmp_path, evidence
+    tmp_path, evidence, backend
 ):
     path = tmp_path / "report.xml"
     matrix = local.FOCUSED[local.REPLICA_FOCUS]
     suite = results(path, local.expected_cases(matrix), volume=True)
     _, report = local.verify_results(path, matrix)
-    assert report["raft_catalog_rotation"][-1] == {"voter": 2, "applied_through": 48}
+    key = f"{backend.lower()}_catalog_rotation"
+    assert report[key][-1] == {"voter": 2, "applied_through": 48}
     props = suite.find(
-        "./testcase[@name='test_encrypted_raft_rolling_catalog_rotation']/properties"
+        f"./testcase[@name='test_encrypted_{backend.lower()}_rolling_catalog_rotation']/properties"
     )
     props.clear()
     if evidence is not None:
-        ET.SubElement(props, "property", name="raft_catalog_rotation", value=evidence)
+        ET.SubElement(props, "property", name=key, value=evidence)
     ET.ElementTree(suite).write(path)
-    with pytest.raises(ValueError, match="Raft catalog rotation"):
+    with pytest.raises(ValueError, match=f"{backend} catalog rotation"):
         local.verify_results(path, matrix)

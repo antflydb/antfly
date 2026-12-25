@@ -196,6 +196,7 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
             try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            try self.http_server.post("/internal/v1/catalog/recovery-cut", httpx.Handler.bind(self, recoveryCut));
             try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
@@ -853,6 +854,45 @@ pub fn Server(comptime voters: usize) type {
                 if (worked) last_error = null;
                 std.Io.sleep(io, .fromMilliseconds(if (worked) 100 else 1000), .awake) catch return;
             }
+        }
+
+        fn recoveryCut(self: *Self, ctx: *httpx.Context) !httpx.Response {
+            if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+            const body = (try ctx.body()) orelse return ctx.status(400).text("missing request");
+            if (body.len > 512) return ctx.status(413).text("request too large");
+            const Request = struct {
+                node: u64,
+                incarnation: []const u8,
+                generation: []const u8,
+                index: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
+            defer parsed.deinit();
+            const input = parsed.value;
+            if (input.index == 0) return ctx.status(400).text("invalid recovery index");
+            const profile = self.host.profile;
+            const generation: []const u8 = if (profile.voter_generation) |*v| v else "";
+            const catalog = &self.host.voter.catalog;
+            const cfg = catalog.peer.log.config;
+            if (input.node != cfg.node or !std.mem.eql(u8, input.incarnation, &profile.incarnation) or !std.mem.eql(u8, input.generation, generation))
+                return ctx.status(409).text("wrong catalog voter or generation");
+            const cut = catalog.recoveryCut(input.index) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                error.SnapshotRequired => return ctx.status(409).text("catalog cut compacted"),
+                else => return ctx.status(503).text("catalog cut unavailable"),
+            };
+            const prefix = std.fmt.bytesToHex(cut.prefix, .lower);
+            return ctx.json(.{
+                .version = 1,
+                .group = cut.group,
+                .node = cfg.node,
+                .members = cfg.members,
+                .epoch = cfg.epoch,
+                .incarnation = @as([]const u8, &cut.incarnation),
+                .generation = generation,
+                .index = cut.index,
+                .prefix = @as([]const u8, &prefix),
+            });
         }
 
         fn journalCounters(self: *Self, ctx: *httpx.Context) !httpx.Response {

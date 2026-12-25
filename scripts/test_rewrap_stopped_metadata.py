@@ -761,3 +761,38 @@ def test_raft_catalog_rejects_quepaxa_options_and_changed_payload(voter):
     (root / "metadata-apply-store/payload").write_bytes(b"changed")
     with pytest.raises(InvalidRotation, match="changed metadata plan"):
         rotate.run(approved + ["--advance"])
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_metadata_runtime_excludes_planning_and_writes(voter):
+    import fcntl
+
+    root, command, approved = voter
+    locks = [root.with_name(root.name + ".metadata-runtime.lock")]
+    if "--backend" not in command:
+        locks.append(root / "quepaxa-replica.lock")
+    for lock in locks:
+        with lock.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for args in (command, approved + ["--advance"]):
+                with pytest.raises(InvalidRotation, match="still open"):
+                    rotate.run(args)
+    assert rotate.run(approved)["pending"]
+
+
+def test_metadata_runtime_lock_replacement_blocks_rewrap(voter, monkeypatch):
+    root, _, approved = voter
+    from recovery import stopped_rotation
+
+    verify = stopped_rotation.inspect_rotation
+    lock = root.with_name(root.name + ".metadata-runtime.lock")
+
+    def swap(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        lock.rename(root.parent / "prior.lock")
+        lock.touch()
+        return result
+
+    monkeypatch.setattr(stopped_rotation, "inspect_rotation", swap)
+    with pytest.raises(InvalidRotation, match="lock changed"):
+        rotate.run(approved + ["--advance"])

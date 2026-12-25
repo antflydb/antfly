@@ -33,6 +33,7 @@ from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
     raft_catalog_caught_up,
+    quepaxa_catalog_cut,
     check_committed_placements,
     placement_digest,
     planned_node,
@@ -671,6 +672,33 @@ def voter_rows(rows, *, observed, rolling=False):
     return members
 
 
+def require_quepaxa_catalog_restart(
+    evidence, incarnation, generation, nodes, node, previous=None
+):
+    """Bind the returning catalog to a prefix read while it was offline."""
+    if not isinstance(evidence, dict) or evidence.keys() != {
+        "before",
+        "during",
+        "after",
+    }:
+        raise ValueError("missing QuePaxa catalog restart observations")
+    before = quepaxa_catalog_cut(evidence["before"], nodes, incarnation, generation)
+    during = quepaxa_catalog_cut(
+        evidence["during"], nodes, incarnation, generation, offline=node
+    )
+    after = quepaxa_catalog_cut(evidence["after"], nodes, incarnation, generation)
+    if during != after:
+        raise ValueError("returning QuePaxa catalog differs from surviving quorum")
+    for earlier, later in ((previous, before), (before, during)):
+        if earlier is not None and (
+            later[0] < earlier[0] or (later[0] == earlier[0] and later != earlier)
+        ):
+            raise ValueError(
+                "QuePaxa catalog restart changed or regressed a committed prefix"
+            )
+    return after
+
+
 def _catalog_progress(previous, current):
     # Both samples have already established a common term and leader.
     term = current[0]["metadata_raft_term"]
@@ -722,6 +750,8 @@ def check_rolling_recovery(
     audited_stores,
     key_index,
     raft_catalogs=None,
+    quepaxa_catalogs=None,
+    catalog_generations=None,
     pending_transitions=None,
     progress=False,
     record_steps=False,
@@ -805,7 +835,13 @@ def check_rolling_recovery(
             if used or unknown or not required[cluster, voter] <= approved:
                 raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters, cluster=cluster)
-        catalog = (raft_catalogs or {}).get(cluster, set())
+        raft = (raft_catalogs or {}).get(cluster, set())
+        quepaxa = (quepaxa_catalogs or {}).get(cluster, set())
+        if raft and quepaxa:
+            raise ValueError("mixed live catalog backends")
+        catalog = raft or quepaxa
+        catalog_kind = "raft_catalog" if raft else "quepaxa_catalog"
+        catalog_name = "Raft" if raft else "QuePaxa"
         catalog_nodes = []
         catalog_cut = 1
         catalog_after = None
@@ -814,7 +850,9 @@ def check_rolling_recovery(
                 pin.get("membership_format") != "catalog-groups-v1"
                 or not catalog <= voters
             ):
-                raise ValueError("rolling Raft catalog requires its audited voter set")
+                raise ValueError(
+                    f"rolling {catalog_name} catalog requires its audited voter set"
+                )
             for stage in (pin, *pin.get("membership_transitions", ())):
                 group = stage["groups"].get(str(RAFT_CATALOG_GROUP))
                 if (
@@ -822,11 +860,20 @@ def check_rolling_recovery(
                     or "outgoing" in group
                     or string_set(group["voters"]) != catalog
                 ):
-                    raise ValueError("rolling Raft catalog requires stable membership")
+                    raise ValueError(
+                        f"rolling {catalog_name} catalog requires stable membership"
+                    )
             catalog_nodes = [planned_node(planned[cluster, v]) for v in catalog]
             if None in catalog_nodes:
-                raise ValueError("Raft catalog requires numeric voter identities")
+                raise ValueError(
+                    f"{catalog_name} catalog requires numeric voter identities"
+                )
             catalog_nodes.sort()
+            if quepaxa:
+                if not catalog_generations or cluster not in catalog_generations:
+                    raise ValueError("missing QuePaxa generation binding")
+                generation = catalog_generations[cluster]
+                previous_prefix = None
         live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0][0]
         group_count += len(pin["groups"])
@@ -851,7 +898,7 @@ def check_rolling_recovery(
                 not isinstance(restart, dict)
                 or restart.keys()
                 != ({"transition"} if handoff else set())
-                | ({"raft_catalog"} if voter in catalog else set())
+                | ({catalog_kind} if voter in catalog else set())
                 | {
                     "before_process",
                     "after_process",
@@ -867,7 +914,16 @@ def check_rolling_recovery(
                 or restart["membership_sha256"] != stage["membership_sha256"]
             ):
                 raise ValueError("missing restart evidence or changed membership")
-            if voter in catalog:
+            if voter in quepaxa:
+                previous_prefix = require_quepaxa_catalog_restart(
+                    restart[catalog_kind],
+                    cluster,
+                    generation,
+                    catalog_nodes,
+                    planned_node(planned[cluster, voter]),
+                    previous_prefix,
+                )
+            elif voter in raft:
                 catalog_cut = require_raft_catalog_restart(
                     restart["raft_catalog"],
                     cluster,

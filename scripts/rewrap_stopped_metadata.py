@@ -15,7 +15,12 @@
 
 """Plan or resume offline rewrap of a stopped Raft or QuePaxa catalog or QuePaxa agent voter."""
 
-from recovery.envelope_rotation import require, rewrap
+from contextlib import ExitStack
+import fcntl
+import os
+import stat
+
+from recovery.envelope_rotation import InvalidRotation, require, rewrap
 from recovery.stopped_rotation import (
     main,
     reconcile_logged,
@@ -28,6 +33,45 @@ from recovery.quepaxa import catalog_targets, metadata_mount_digest
 
 
 def reconcile(args, root, fd):
+    # Match lockMetadataRoot and lockReplica. Flocking the directory alone
+    # serializes two rotators but does not exclude an active metadata host.
+    require(root.resolve(strict=True) == root, "expected physical metadata root")
+    locks = []
+    if args.agent_group is None:
+        locks.append(root.with_name(root.name + ".metadata-runtime.lock"))
+    if args.backend == "quepaxa":
+        locks.append(root / "quepaxa-replica.lock")
+    with ExitStack() as stack:
+        pins = {}
+        for path in locks:
+            handle = os.open(
+                path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+            )
+            stack.callback(os.close, handle)
+            info = os.fstat(handle)
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                "invalid metadata runtime lock",
+            )
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise InvalidRotation("metadata voter is still open") from None
+            pins[path] = handle
+
+        def check_locks():
+            for path, handle in pins.items():
+                info = os.fstat(handle)
+                require(
+                    info.st_nlink == 1 and os.path.samestat(info, path.lstat()),
+                    "metadata runtime lock changed",
+                )
+
+        check_locks()
+        return rotate_locked(args, root, fd, check_locks)
+
+
+def rotate_locked(args, root, fd, check_locks):
     raft = args.backend == "raft"
     if raft:
         require(
@@ -51,6 +95,7 @@ def reconcile(args, root, fd):
         spec["voter_generation"] = args.voter_generation
 
     def inspect_mount(root, generations, envelopes):
+        check_locks()
         require(
             envelopes == {root / t.path / "directory.key" for t in targets.values()},
             "unexpected metadata roster",
@@ -62,6 +107,10 @@ def reconcile(args, root, fd):
         )
         return metadata_mount_digest(root, generations)
 
+    def guarded_rewrap(*params):
+        check_locks()
+        return rewrap(*params)
+
     return reconcile_logged(
         args,
         root,
@@ -69,7 +118,7 @@ def reconcile(args, root, fd):
         targets=targets,
         spec=spec,
         inspect_mount=inspect_mount,
-        rewrap=rewrap,
+        rewrap=guarded_rewrap,
         family="metadata",
     )
 

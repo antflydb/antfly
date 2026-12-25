@@ -72,6 +72,13 @@ SESSION_CASES = {
 RAFT_CATALOG_CASE = (
     "test_backup_restore.py::test_encrypted_raft_rolling_catalog_rotation"
 )
+QUEPAXA_CATALOG_CASE = (
+    "test_backup_restore.py::test_encrypted_quepaxa_rolling_catalog_rotation"
+)
+CATALOG_CASES = {
+    RAFT_CATALOG_CASE: "raft_catalog_rotation",
+    QUEPAXA_CATALOG_CASE: "quepaxa_catalog_rotation",
+}
 DISCONNECT_CASES = {
     f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
     for backend in ("raft", "quepaxa")
@@ -327,6 +334,7 @@ FOCUSED = {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
+            "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
             "test_raft_encrypted_frozen_generation": (None,),
@@ -863,14 +871,22 @@ def verify_results(path, matrix, *, require_volume=False):
             if prop.get("name") == "commit_disconnect"
         ]
         rotations = [
-            prop.get("value")
+            (prop.get("name"), prop.get("value"))
             for prop in case.findall("./properties/property")
-            if prop.get("name") == "raft_catalog_rotation"
+            if prop.get("name") in CATALOG_CASES.values()
         ]
-        if name == RAFT_CATALOG_CASE or rotations:
-            if name != RAFT_CATALOG_CASE or len(rotations) != 1 or not rotations[0]:
-                raise ValueError("missing or misplaced Raft catalog rotation evidence")
-            steps = json.loads(rotations[0])
+        if name in CATALOG_CASES or rotations:
+            expected_key = CATALOG_CASES.get(name)
+            backend = "Raft" if name == RAFT_CATALOG_CASE else "QuePaxa"
+            if (
+                len(rotations) != 1
+                or rotations[0][0] != expected_key
+                or not rotations[0][1]
+            ):
+                raise ValueError(
+                    f"missing or misplaced {backend} catalog rotation evidence"
+                )
+            steps = json.loads(rotations[0][1])
             if (
                 not isinstance(steps, list)
                 or len(steps) != 3
@@ -883,8 +899,8 @@ def verify_results(path, matrix, *, require_volume=False):
                 or {node for node, _ in steps} != {1, 2, 3}
                 or not steps[0][1] < steps[1][1] < steps[2][1]
             ):
-                raise ValueError("invalid Raft catalog rotation evidence")
-            timings["raft_catalog_rotation"] = [
+                raise ValueError(f"invalid {backend} catalog rotation evidence")
+            timings[expected_key] = [
                 {"voter": node, "applied_through": cut} for node, cut in steps
             ]
         if name in DISCONNECT_CASES or receipts:

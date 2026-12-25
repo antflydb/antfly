@@ -33,6 +33,7 @@ from .replica_directories import (
 )
 from .quepaxa import (
     AGENT_APP,
+    CATALOG_GROUP,
     catalog_directory,
     parse_consensus_owner,
     CATALOG_STORES,
@@ -184,6 +185,75 @@ def raft_catalog_caught_up(statuses, voters, incarnation, cut):
             return False
         leadership.add((term, leader))
     return len(leadership) == 1
+
+
+def quepaxa_catalog_cut(samples, voters, incarnation, generation, *, offline=None):
+    """Match a quorum read on each available voter to one committed prefix."""
+
+    def valid(n):
+        return type(n) is int and 0 < n < 2**64
+
+    if (
+        not isinstance(voters, (list, tuple))
+        or len(voters) < 3
+        or not all(map(valid, voters))
+        or len(set(voters)) != len(voters)
+        or (offline is not None and (not valid(offline) or offline not in voters))
+        or not isinstance(incarnation, str)
+        or not re.fullmatch("[0-9a-f]{32}", incarnation)
+        or not int(incarnation, 16)
+        or (
+            generation != ""
+            and (
+                not isinstance(generation, str)
+                or not re.fullmatch("[0-9a-f]{32}", generation)
+                or not int(generation, 16)
+            )
+        )
+        or not isinstance(samples, list)
+    ):
+        raise ValueError("invalid QuePaxa catalog roster")
+    expected = [n for n in voters if n != offline]
+    if len(samples) != len(expected):
+        raise ValueError("incomplete QuePaxa catalog observations")
+    cuts = set()
+    for node, row in zip(expected, samples, strict=True):
+        if (
+            not isinstance(row, dict)
+            or row.keys()
+            != {
+                "version",
+                "node",
+                "group",
+                "epoch",
+                "members",
+                "incarnation",
+                "generation",
+                "index",
+                "prefix",
+            }
+            or not all(
+                valid(row[key])
+                for key in ("version", "node", "group", "epoch", "index")
+            )
+            or row["version"] != 1
+            or row["node"] != node
+            or row["group"] != CATALOG_GROUP
+            or row["epoch"] != 1
+            or row["incarnation"] != incarnation
+            or row["generation"] != generation
+            or not isinstance(row["members"], list)
+            or not all(map(valid, row["members"]))
+            or sorted(row["members"]) != sorted(voters)
+            or not isinstance(row["prefix"], str)
+            or not re.fullmatch("[0-9a-f]{64}", row["prefix"])
+            or not int(row["prefix"], 16)
+        ):
+            raise ValueError("invalid QuePaxa catalog observation")
+        cuts.add((row["index"], row["prefix"]))
+    if len(cuts) != 1:
+        raise ValueError("inconsistent QuePaxa catalog prefix")
+    return cuts.pop()
 
 
 def stable_voter_reports(snapshot, expected, *, backend):
@@ -720,6 +790,7 @@ class LiveReplicaOwners:
         self.backends = {}
         self.group_voters = {}
         self.raft_catalogs = {}
+        self.quepaxa_catalogs = {}
         self._directories = {}
         self._wals = {}
         self._history = {}
@@ -826,6 +897,13 @@ class LiveReplicaOwners:
     def check_catalog_membership(self, pins):
         """Compare native membership exports with independently audited owners."""
         for cluster, pin in pins.items():
+            if (
+                cluster in self.quepaxa_catalogs
+                and self.groups[cluster, CATALOG_GROUP][0] != cluster.encode().hex()
+            ):
+                raise ValueError(
+                    "QuePaxa catalog incarnation differs from audited owners"
+                )
             if pin.get("membership_format") == PLACEMENT_FORMAT:
                 for name in pin["groups"]:
                     if (
@@ -916,6 +994,10 @@ class LiveReplicaOwners:
             if location is not None:
                 root, role = location
                 group = int(owner.split("/")[3])
+                if group == CATALOG_GROUP:
+                    self.quepaxa_catalogs.setdefault(member["cluster"], set()).add(
+                        member["voter"]
+                    )
                 if metadata_roots.setdefault(group, root) != root:
                     raise ValueError("mixed QuePaxa catalog roots")
                 metadata_roles.setdefault(group, set()).add(role)

@@ -14576,13 +14576,24 @@ def test_fleet_pins_consensus_owners_before_first_restart(
         )
     else:
         _bind_live_owners(voter_plan, {f"live-{n}": owner(n) for n in (1, 2, 3)})
-    assert reconcile()["status"] == evidence.CLEAR
+    initial = reconcile()
+    if backend == "catalog":
+        # A single paired catalog store cannot establish a rolling roster.
+        assert initial["status"] == evidence.UNVERIFIED
+        assert (
+            "rolling QuePaxa catalog requires its audited voter set"
+            in initial["fleet"]["voter_recovery"]["reason"]
+        )
+    else:
+        assert initial["status"] == evidence.CLEAR
     # Every digest, receipt and key agrees. The approved identity must still
     # match the consensus node, even on a voter whose restart is pending.
     _bind_live_owners(
         voter_plan, {"live-1" if backend == "catalog" else "live-3": owner(4)}
     )
-    assert reconcile()["status"] == evidence.UNVERIFIED
+    changed = reconcile()
+    assert changed["status"] == evidence.UNVERIFIED
+    assert "differs from planned voter" in changed["fleet"]["voter_recovery"]["reason"]
     document["voters"] = []
     document["final"] = {}
     result = reconcile(rotation_progress=True)
@@ -15853,3 +15864,92 @@ def test_rotated_snapshot_checkpoint_matches_final_cold_receipt(
     assert "raft_snapshot_rotation" not in resources["live-2"]["voter_recovery"]
     assert "voter_recovery" not in resources["cut"]
     scan.receipts.require_complete("voter_recovery")
+
+
+def test_rolling_quepaxa_catalog_binds_live_owners_to_cut(voter_plan, rolling_plan):
+    from recovery.quepaxa import CATALOG_GROUP, catalog_targets
+
+    plan, reports, document, reconcile = rolling_plan
+    recovery = plan["voter_recovery"]
+    cluster = "a" * 32
+    pin = recovery["rolling"].pop("cluster-1")
+    recovery["rolling"][cluster] = pin
+    final = document["final"].pop("cluster-1")
+    document["final"][cluster] = final
+    pin["membership_format"] = "catalog-groups-v1"
+    pin["groups"] = {str(CATALOG_GROUP): pin["groups"].pop("group-1")}
+    digest = canonical_json_sha256([cluster, pin["groups"]])
+    pin["membership_sha256"] = final["membership_sha256"] = digest
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = voter_plan[3].parent / scope["inventory"]
+    contents = json.loads(inventory.read_bytes())
+    local = reports["local"]
+    local["directory_envelope_coverage"][0]["envelope_count"] += 3
+
+    def samples(index, offline=None):
+        return [
+            dict(
+                version=1,
+                node=n,
+                members=[1, 2, 3],
+                group=CATALOG_GROUP,
+                epoch=1,
+                incarnation=cluster,
+                generation="",
+                index=index,
+                prefix=f"{index:064x}",
+            )
+            for n in (1, 2, 3)
+            if n != offline
+        ]
+
+    for n, (member, row) in enumerate(
+        zip(recovery["roster"], document["voters"], strict=True), 1
+    ):
+        member["cluster"] = row["cluster"] = cluster
+        row["restart"].update(
+            membership_sha256=digest,
+            quepaxa_catalog=dict(
+                before=samples(n), during=samples(n + 1, n), after=samples(n + 1)
+            ),
+        )
+        wal, metadata = catalog_targets(n, cluster.encode().hex())
+        source = next(c for c in contents["copies"] if c["ref"] == f"live-{n}")
+        source.update(owner=wal.owner, path=f"replica/{n}/{wal.path}/directory.key")
+        ref = f"projection-{n}"
+        sha = f"{n + 10:02x}" * 32
+        store = sha[:32]
+        contents["copies"].append(
+            dict(
+                source,
+                ref=ref,
+                owner=metadata.owner,
+                path=f"replica/{n}/{metadata.path}/directory.key",
+                sha256=sha,
+            )
+        )
+        local["copies"].append(
+            dict(
+                ref=ref,
+                format="directory_key",
+                expected_sha256=sha,
+                object_id=store,
+                wrapping_key_id="new",
+                status="verified_other_key",
+            )
+        )
+        member["stores"][ref] = "new"
+        row["stores"][ref] = dict(
+            store_id=store, envelope_sha256=sha, wrapping_key_id="new"
+        )
+        final["live_inputs"][str(n)]["stores"] = deepcopy(row["stores"])
+    inventory.write_text(json.dumps(contents))
+    _bind_live_owners(voter_plan, {})
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result["fleet"]["voter_recovery"]
+    document["voters"][1]["restart"]["quepaxa_catalog"]["after"][1]["prefix"] = (
+        "bb" * 32
+    )
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result

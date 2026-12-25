@@ -2310,6 +2310,21 @@ def match_voter_recovery(
             raft_packages=raft_packages,
             snapshot_pins=snapshot_pins,
         )
+        catalog_generations = {}
+        for cluster, voters in owners.quepaxa_catalogs.items():
+            for voter in voters:
+                member = planned[cluster, voter]
+                scan = reports[member["scope_id"]][2]
+                pin = scan.rotated_voters.get(voter_rotation.member_identity(member))
+                generation = (
+                    pin.voter_generation
+                    if isinstance(pin, voter_rotation.RotatedMetadata)
+                    else None
+                )
+                if catalog_generations.setdefault(cluster, generation or "") != (
+                    generation or ""
+                ):
+                    raise ValueError("inconsistent QuePaxa catalog generations")
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
             document["final"],
@@ -2320,6 +2335,8 @@ def match_voter_recovery(
             now,
             audited_stores=audited_stores,
             raft_catalogs=owners.raft_catalogs,
+            quepaxa_catalogs=owners.quepaxa_catalogs,
+            catalog_generations=catalog_generations,
             key_index=key_index,
             pending_transitions=document.get("pending_transitions"),
             progress=progress,

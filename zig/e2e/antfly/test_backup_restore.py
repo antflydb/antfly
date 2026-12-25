@@ -11653,6 +11653,63 @@ def _quepaxa_session_keys(monkeypatch, work):
 
 @e2e_resource("antfly_process")
 def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
+    _rolling_catalog_rotation(monkeypatch, request, "raft")
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1", reason="enable QuePaxa qualification"
+)
+def test_encrypted_quepaxa_rolling_catalog_rotation(monkeypatch, request):
+    _rolling_catalog_rotation(monkeypatch, request, "quepaxa")
+
+
+def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
+    """Confirm the same log position through each available local state machine."""
+    from recovery.replica_roster import quepaxa_catalog_cut
+
+    generation = cluster.voter_generation or ""
+    samples = []
+    for node in (1, 2, 3):
+        if node == offline:
+            continue
+        url = (
+            cluster.metadata_admin_urls[node - 1] + "/internal/v1/catalog/recovery-cut"
+        )
+        body = dict(node=node, incarnation=incarnation, generation=generation)
+        if cut is not None:
+            body["index"] = cut
+
+        def probe():
+            try:
+                response = requests.post(
+                    url,
+                    json=body,
+                    headers=internal_service_headers(),
+                    timeout=5,
+                    allow_redirects=False,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 200, (
+                response.status_code,
+                response.text[:100],
+            )
+            return response.json()
+
+        sample = wait_until(probe, timeout_s=30)
+        assert sample, node
+        if cut is None:
+            cut = sample["index"]
+        assert sample["index"] == cut
+        samples.append(sample)
+    quepaxa_catalog_cut(samples, [1, 2, 3], incarnation, generation, offline=offline)
+    return samples
+
+
+def _rolling_catalog_rotation(monkeypatch, request, backend):
     """Keep a writable majority while replacing the catalog wrapping key."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
@@ -11660,27 +11717,64 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
     monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from recovery.replica_directories import raft_catalog_stores
     from recovery.replica_roster import raft_catalog_caught_up
-    from recovery.rolling import require_raft_catalog_restart
+    from recovery.rolling import (
+        require_raft_catalog_restart,
+        require_quepaxa_catalog_restart,
+    )
+    from recovery.quepaxa import catalog_targets
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
 
-    with encrypted_image("raft-rolling-catalog") as work:
-        next_ring = keyring(work / "next.json", "METADATA-next")
-        cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+    raft = backend == "raft"
+    with encrypted_image(f"{backend}-rolling-catalog") as work:
+        roles = ("METADATA",) if raft else ("WAL", "METADATA")
+        next_rings = {
+            role: keyring(work / f"{role}-next.json", role + "-next") for role in roles
+        }
+        if raft:
+            cluster, rings = _encrypted_frozen_cluster(binary, monkeypatch, work)
+        else:
+            rings = _quepaxa_session_keys(monkeypatch, work)
+            cluster = MetadataPgwireRecoveryCluster(
+                binary, backend=backend, root_parent=work
+            )
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             query = "SELECT amount, note FROM rolling_catalog ORDER BY id"
             marker = secrets.token_hex(32)
             with cluster.connect() as db:
-                db.execute(
-                    "CREATE TABLE rolling_catalog (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
-                )
+                create = "CREATE TABLE rolling_catalog (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
+                if raft:
+                    db.execute(create)
+                else:
+                    _create_quepaxa_relation(cluster, db, create)
                 db.execute(f"INSERT INTO rolling_catalog VALUES (1, 0, '{marker}')")
                 leader = cluster.pgwire_ports.index(db.info.port)
             incarnation = _check_response(
                 cluster.metadata_snapshot_response(leader, request_timeout_s=5)
             )["status"]["metadata_incarnation"]
             assert re.fullmatch("[0-9a-f]{32}", incarnation)
+
+            if not raft:
+                assert incarnation == cluster.catalog_incarnation
+                endpoint = (
+                    cluster.metadata_admin_urls[leader]
+                    + "/internal/v1/catalog/recovery-cut"
+                )
+                body = dict(node=leader + 1, incarnation=incarnation, generation="")
+                assert requests.post(endpoint, json=body, timeout=5).status_code == 403
+                for change, expected in (
+                    ({"node": leader + 4}, 409),
+                    ({"generation": "invalid"}, 409),
+                    ({"index": 0}, 400),
+                ):
+                    response = requests.post(
+                        endpoint,
+                        headers=internal_service_headers(),
+                        json=body | change,
+                        timeout=5,
+                    )
+                    assert response.status_code == expected, response.status_code
 
             def position():
                 statuses = cluster.metadata_statuses()
@@ -11694,32 +11788,38 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
                 if raft_catalog_caught_up(statuses, [1, 2, 3], incarnation, cut):
                     return statuses
 
-            cut = wait_until(position, timeout_s=30)
+            cut = wait_until(position, timeout_s=30) if raft else 1
+            prior_prefix = None
             assert cut
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
             steps = []
             for amount, index in enumerate(order, 1):
-                before = wait_until(partial(caught_up, cut), timeout_s=30)
-                assert before, _metadata_status_observations(
-                    cluster.last_metadata_statuses
-                )
-                proc = cluster.metadata_procs[index]
-                proc.kill()
-                proc.wait(timeout=10)
+                if raft:
+                    before = wait_until(partial(caught_up, cut), timeout_s=30)
+                    assert before, _metadata_status_observations(
+                        cluster.last_metadata_statuses
+                    )
+                else:
+                    before = _quepaxa_catalog_samples(cluster, incarnation)
                 node = index + 1
                 root = cluster.root / f"metadata-{node}-replicas"
-                _assert_markers_absent(root, [marker.encode()])
-                command, plan = _metadata_rotation_plan(
+                inputs = (
                     binary,
-                    "raft",
+                    backend,
                     node,
                     root,
                     work / f"plan-{node}.json",
                     incarnation,
                     rings,
-                    {"METADATA": next_ring},
+                    next_rings,
                 )
+                _metadata_rotation_plan(*inputs, expect_open=True)
+                proc = cluster.metadata_procs[index]
+                proc.kill()
+                proc.wait(timeout=10)
+                _assert_markers_absent(root, [marker.encode()])
+                command, plan = _metadata_rotation_plan(*inputs)
 
                 def step(*args):
                     return json.loads(
@@ -11727,7 +11827,7 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
                     )
 
                 partial_result = step("--advance")
-                assert partial_result["pending"] == ["apply"]
+                assert partial_result["pending"] == ["apply" if raft else "metadata"]
                 assert step() == partial_result
                 with cluster.connect_after_recovery() as db:
                     assert db.info.port != cluster.pgwire_ports[index]
@@ -11739,14 +11839,30 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
                     )
                     assert db.execute(query).fetchall() == [(amount, marker)]
                 previous = cut
-                cut = wait_until(position, timeout_s=30)
+                if raft:
+                    cut = wait_until(position, timeout_s=30)
+                else:
+                    during = _quepaxa_catalog_samples(
+                        cluster, incarnation, offline=node
+                    )
+                    cut = during[0]["index"]
+                    assert cut > before[0]["index"]
                 assert cut and cut > previous
                 completed = step("--advance")
                 assert completed["pending"] == [] and step("--advance") == completed
-                for label, target in raft_catalog_stores(node).items():
+                stores = (
+                    raft_catalog_stores(node)
+                    if raft
+                    else {
+                        t.role: t
+                        for t in catalog_targets(node, incarnation.encode().hex())
+                    }
+                )
+                for label, target in stores.items():
+                    role = target.role.upper()
                     path = root / target.path
                     row = _verify_directory_key(
-                        binary, path, target.owner, next_ring, "METADATA-next"
+                        binary, path, target.owner, next_rings[role], role + "-next"
                     )
                     assert row == completed["stores"][label]
                     assert row["store_id"] == plan["stores"][label]["store_id"]
@@ -11755,22 +11871,36 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
                         binary,
                         path,
                         target.owner,
-                        rings["METADATA"],
+                        rings[role],
                         None,
                         require_unavailable=True,
                     )
-                cluster.process_env["ANTFLY_RAFT_METADATA_KEYRING"] = str(next_ring)
+                for role, ring in next_rings.items():
+                    cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"] = (
+                        str(ring)
+                    )
                 cluster.restart_crashed_node(metadata=True, index=index)
-                after = wait_until(partial(caught_up, cut), timeout_s=45)
-                assert after, _metadata_status_observations(
-                    cluster.last_metadata_statuses
-                )
-                require_raft_catalog_restart(
-                    {"before": before, "cut": cut, "after": after},
-                    incarnation,
-                    [1, 2, 3],
-                    previous,
-                )
+                if raft:
+                    after = wait_until(partial(caught_up, cut), timeout_s=45)
+                    assert after, _metadata_status_observations(
+                        cluster.last_metadata_statuses
+                    )
+                    require_raft_catalog_restart(
+                        {"before": before, "cut": cut, "after": after},
+                        incarnation,
+                        [1, 2, 3],
+                        previous,
+                    )
+                else:
+                    after = _quepaxa_catalog_samples(cluster, incarnation, cut=cut)
+                    prior_prefix = require_quepaxa_catalog_restart(
+                        {"before": before, "during": during, "after": after},
+                        incarnation,
+                        cluster.voter_generation or "",
+                        [1, 2, 3],
+                        node,
+                        prior_prefix,
+                    )
                 steps.append([node, cut])
             assert len(identities) == 6
             cluster.restart_cold_majority(metadata=True, voters=(order[0], order[2]))
@@ -11780,7 +11910,9 @@ def test_encrypted_raft_rolling_catalog_rotation(monkeypatch, request):
                 )
         finally:
             cluster.stop()
-    request.node.user_properties.append(("raft_catalog_rotation", json.dumps(steps)))
+    request.node.user_properties.append(
+        (f"{backend}_catalog_rotation", json.dumps(steps))
+    )
     record_volume_evidence(request)
 
 
@@ -11796,6 +11928,7 @@ def _metadata_rotation_plan(
     *,
     agent_group=None,
     voter_generation=None,
+    expect_open=False,
 ):
     command = [
         sys.executable,
@@ -11818,6 +11951,13 @@ def _metadata_rotation_plan(
         command.extend(["--voter-generation", voter_generation])
     for role in next_rings:
         command.extend(["--" + role.lower(), rings[role], next_rings[role]])
+    if expect_open:
+        result = subprocess.run(command, capture_output=True, timeout=10)
+        assert (
+            result.returncode != 0 and b"metadata voter is still open" in result.stderr
+        ), result.stderr
+        assert not result.stdout and not plan.exists()
+        return
     raw = subprocess.check_output(command, timeout=30)
     plan.write_bytes(raw)
     command.extend(

@@ -2164,7 +2164,8 @@ def catalog_sample():
 @pytest.mark.parametrize(
     "fault", [None, "missing", "cut", "behind", "term", "voters", "cluster", "opaque"]
 )
-def test_catalog_restart_evidence_gates_rolling_progress(fault):
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     from recovery.rolling import check_rolling_recovery, timestamp
 
     nodes, cluster, before = catalog_sample()
@@ -2201,7 +2202,25 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault):
         available_keys=["new"],
         raft_catalog=dict(before=before, cut=60, after=after),
     )
-    if fault == "missing":
+    if backend == "quepaxa":
+        del restart["raft_catalog"]
+        sample = quepaxa_restart_sample(cluster)
+        restart["quepaxa_catalog"] = sample
+        if fault == "missing":
+            del restart["quepaxa_catalog"]
+        elif fault == "cut":
+            sample["during"][0]["prefix"] = "ab" * 32
+        elif fault == "behind":
+            sample["after"][0]["index"] = 59
+        elif fault == "term":
+            sample["before"][0]["epoch"] = 2
+        elif fault == "voters":
+            sample["during"][0]["node"] = 1
+        elif fault == "cluster":
+            sample["before"][2]["incarnation"] = "12" * 16
+        elif fault == "opaque":
+            del pin["membership_format"]
+    elif fault == "missing":
         del restart["raft_catalog"]
     elif fault == "cut":
         restart["raft_catalog"]["cut"] = 53
@@ -2232,12 +2251,14 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault):
             timestamp("2026-01-01T00:03:00Z"),
             key_index={},
             audited_stores={key: row["stores"] for key, row in planned.items()},
-            raft_catalogs={cluster: set(labels)},
+            raft_catalogs={cluster: set(labels)} if backend == "raft" else None,
+            quepaxa_catalogs={cluster: set(labels)} if backend == "quepaxa" else None,
+            catalog_generations={cluster: ""},
             progress=True,
         )
 
     if fault:
-        with pytest.raises(ValueError, match="Raft catalog|missing restart evidence"):
+        with pytest.raises(ValueError, match="catalog|missing restart evidence"):
             check()
     else:
         assert check()["steps"][cluster]["voter"] == "2"
@@ -2264,4 +2285,87 @@ def test_catalog_restart_rejects_regression_between_receipts(field):
             nodes,
             50,
             previous,
+        )
+
+
+def quepaxa_restart_sample(cluster):
+    def rows(voters, index):
+        return [
+            dict(
+                version=1,
+                group=9223372036854775809,
+                node=n,
+                members=[1, 2, 3],
+                epoch=1,
+                incarnation=cluster,
+                generation="",
+                index=index,
+                prefix=f"{index:064x}",
+            )
+            for n in voters
+        ]
+
+    return dict(
+        before=rows([1, 2, 3], 54), during=rows([2, 3], 60), after=rows([1, 2, 3], 60)
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "old",
+        "generation",
+        "reordered",
+        "duplicate",
+        "missing",
+        "changed_prefix",
+        "wrong_group",
+        "extra",
+        "unknown_member",
+        "wrong_voter",
+        "history",
+        "zero",
+        "boolean",
+        "truncated",
+    ],
+)
+def test_quepaxa_rotation_binds_every_sample_to_quorum_and_generation(fault):
+    from recovery.rolling import require_quepaxa_catalog_restart
+
+    incarnation = "01" * 16
+    sample = quepaxa_restart_sample(incarnation)
+    previous = (53, "cd" * 32)
+    generation = ""
+    if fault == "old":
+        previous = (55, "cd" * 32)
+    elif fault == "history":
+        previous = (54, "cd" * 32)
+    elif fault == "generation":
+        generation = "ee" * 16
+    elif fault == "reordered":
+        sample["after"].reverse()
+    elif fault == "duplicate":
+        sample["during"][1] = sample["during"][0]
+    elif fault == "missing":
+        sample["during"].pop()
+    elif fault == "extra":
+        sample["during"].append(sample["after"][0])
+    elif fault == "changed_prefix":
+        for row in sample["after"]:
+            row["prefix"] = "de" * 32
+    elif fault == "wrong_group":
+        sample["after"][0]["group"] = 2
+    elif fault == "unknown_member":
+        sample["before"][1]["members"] = [1, 2, 4]
+    elif fault == "wrong_voter":
+        sample["after"][2]["node"] = 2
+    elif fault == "zero":
+        sample["during"][0]["prefix"] = "00" * 32
+    elif fault == "boolean":
+        sample["after"][0]["members"][0] = True
+    elif fault == "truncated":
+        sample["during"][0]["prefix"] = "de" * 31
+    with pytest.raises(ValueError, match="QuePaxa"):
+        require_quepaxa_catalog_restart(
+            sample, incarnation, generation, [1, 2, 3], 1, previous
         )

@@ -116,6 +116,46 @@ majority returned all three updates. This covers a stable three-voter
 catalog and a single writer. It does not qualify a concurrent membership
 change or a hosted KMS rollout.
 
+### QuePaxa catalog rotation and restart evidence
+
+Use the same stopped-voter plan and approval procedure with
+`--backend quepaxa`, the catalog incarnation and separate
+`--wal CURRENT_WAL_RING NEXT_WAL_RING` and
+`--metadata CURRENT_METADATA_RING NEXT_METADATA_RING` arguments.
+Supply `--voter-generation` for a rebuilt disk. Keep both keyrings
+available until the journal and projection have each been verified.
+
+Planning and advancing take the metadata host's sibling
+`ROOT.metadata-runtime.lock` and, for QuePaxa, the replica's
+`ROOT/quepaxa-replica.lock`. Run on the host with the actual replica
+root and its parent visible. Stop the voter before planning. A busy lock
+means the operation must wait. Never remove or replace the lock files.
+
+Pin the same stable catalog group as for Raft. Use the 32-character
+catalog incarnation as the cluster ID. Record three ordered arrays in
+`restart.quepaxa_catalog`. For each sample, send a service-authenticated
+`POST /internal/v1/catalog/recovery-cut` to that voter with JSON fields
+`node` (numeric ID), `incarnation` and `generation` (empty string for
+genesis, approved generation for a rebuilt catalog).
+
+1. For `before`, query every voter in ascending node order. Omit
+   `index` on the first request and pass its returned index to the others.
+2. For `during`, repeat with the surviving voters while the target is
+   stopped. Obtain a fresh index from the first survivor.
+3. For `after`, query every voter at the exact `during` index. Preserve
+   each complete response, including its authenticated log prefix.
+
+A local quorum read must cover the requested index. A 409 response can
+indicate mismatched identity or a compacted prefix. Stop the rollout and
+re-establish evidence before continuing. Substituting a newer position
+cannot establish agreement at the requested index.
+
+The local encrypted APFS drill for QuePaxa verified all six envelopes,
+one committed update per outage and a cold majority read after rotation.
+Both backend drills also confirmed that a live voter refuses planning.
+These checks cover stable three-voter catalogs. Hosted IAM, managed
+disks and concurrent membership changes require separate drills.
+
 ## Encrypt paired backups
 
 Set `ANTFLY_AGENT_BACKUP_KEYRING` to a separate backup wrapping-key file on the
