@@ -6037,8 +6037,10 @@ test "the scratch cap on unified memory follows the pool" {
         try std.testing.expect(@as(usize, 2_263_277_044) < host.scratch_limit_bytes);
         try std.testing.expect(@as(usize, 2 * 2_424_000_000) < host.scratch_limit_bytes);
     } else {
-        try std.testing.expectEqual(gib(2), host.scratch_limit_bytes);
-        try std.testing.expectEqual(gib(2), large.scratch_limit_bytes);
+        // Elsewhere the combined limit tops out at 12 GiB and scratch keeps
+        // an eighth of it.
+        try std.testing.expectEqual(gib(12) / 8, host.scratch_limit_bytes);
+        try std.testing.expectEqual(gib(12) / 8, large.scratch_limit_bytes);
     }
     try std.testing.expect(small.scratch_limit_bytes >= mib(384));
     try std.testing.expect(small.scratch_limit_bytes <= small.combined_limit_bytes);
