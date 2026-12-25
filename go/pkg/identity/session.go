@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -143,6 +144,56 @@ func usable(t *oauth2.Token) bool {
 	return t != nil && t.AccessToken != "" && strings.EqualFold(t.TokenType, "Bearer") && t.Expiry.After(time.Now().Add(30*time.Second))
 }
 
+// The pinned oauth2 DeviceAuth helper sends a request without the caller's
+// context and leaves its response open. Own this one exchange so cancellation
+// and response lifetime match the rest of the client. Keep oauth2 polling.
+func (s Session) startDevice(ctx context.Context, h *http.Client, cfg *oauth2.Config, save bool) (*oauth2.DeviceAuthResponse, error) {
+	form := url.Values{"client_id": {cfg.ClientID}}
+	if save {
+		form.Set("scope", "offline_access")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.Endpoint.DeviceAuthURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, errExchange
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	start := time.Now()
+	resp, err := h.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errExchange
+	}
+	defer resp.Body.Close()
+	const limit = 1 << 20
+	if resp.StatusCode != http.StatusOK || resp.ContentLength > limit {
+		return nil, errExchange
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	var challenge deviceChallenge
+	if err != nil || len(raw) > limit || json.Unmarshal(raw, &challenge) != nil ||
+		challenge.VerificationURI != s.Issuer+"/activate" || challenge.DeviceCode == "" ||
+		challenge.UserCode == "" || strings.ContainsAny(challenge.UserCode, "\x1b\r\n") {
+		return nil, errExchange
+	}
+	if challenge.Interval == 0 {
+		challenge.Interval = defaultPollSeconds
+	}
+	// Check seconds before conversion. DeviceAccessToken uses a ticker.
+	lifetime := min(challenge.ExpiresIn, int64(deviceLifetime/time.Second))
+	if challenge.Interval < 0 || challenge.Interval >= lifetime {
+		return nil, errExchange
+	}
+	expiry := start.Add(time.Duration(lifetime) * time.Second)
+	if !time.Now().Add(time.Duration(challenge.Interval) * time.Second).Before(expiry) {
+		return nil, errExchange
+	}
+	return &oauth2.DeviceAuthResponse{DeviceCode: challenge.DeviceCode, UserCode: challenge.UserCode,
+		VerificationURI: challenge.VerificationURI, Expiry: expiry, Interval: challenge.Interval}, nil
+}
+
 // Authorize runs the browser flow. When save is false the token is one-shot
 // and the session file is untouched. Only the access token is returned.
 func (s Session) Authorize(ctx context.Context, prompt io.Writer, save bool) (string, error) {
@@ -150,15 +201,17 @@ func (s Session) Authorize(ctx context.Context, prompt io.Writer, save bool) (st
 	if err != nil {
 		return "", err
 	}
-	if save {
-		cfg.Scopes = []string{"offline_access"}
+	if prompt == nil {
+		return "", ErrInvalid
+	}
+	code, err := s.startDevice(ctx, h, cfg, save)
+	if err != nil {
+		return "", err
+	}
+	if _, err := fmt.Fprintf(prompt, "Visit %s and enter %s\n", code.VerificationURI, code.UserCode); err != nil {
+		return "", err
 	}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, h)
-	code, err := cfg.DeviceAuth(ctx)
-	if err != nil || code.VerificationURI != s.Issuer+"/activate" || code.UserCode == "" || strings.ContainsAny(code.UserCode, "\x1b\r\n") {
-		return "", errExchange
-	}
-	fmt.Fprintf(prompt, "Visit %s and enter %s\n", code.VerificationURI, code.UserCode)
 	t, err := cfg.DeviceAccessToken(ctx, code)
 	if err != nil || !usable(t) {
 		return "", errExchange

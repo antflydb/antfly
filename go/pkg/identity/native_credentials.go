@@ -199,7 +199,7 @@ func (t *credentialTx) absent(key string, duplicate error) error {
 func (s *nativeStore) CreateDevice(ctx context.Context, key, code string, offline bool, expires time.Time) error {
 	return s.transact(ctx, func(t *credentialTx) error {
 		now := time.Now()
-		if !validDigest(key) || !validDigest(code) || !expires.After(now) || expires.After(now.Add(10*time.Minute)) {
+		if !validDigest(key) || !validDigest(code) || !expires.After(now) || expires.After(now.Add(deviceLifetime)) {
 			return ErrInvalidGrant
 		}
 		if err := t.absent("device:"+key, ErrConflict); err != nil {

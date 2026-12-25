@@ -242,6 +242,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
 const client = "antfly-cli"
+const deviceLifetime = 10 * time.Minute
+const defaultPollSeconds = 5
+
+type deviceChallenge struct {
+	DeviceCode      string `json:"device_code"`
+	UserCode        string `json:"user_code"`
+	VerificationURI string `json:"verification_uri"`
+	ExpiresIn       int64  `json:"expires_in"`
+	Interval        int64  `json:"interval"`
+}
 
 func failure(w http.ResponseWriter, code string) { send(w, 400, map[string]string{"error": code}) }
 func (s *Service) device(w http.ResponseWriter, r *http.Request) {
@@ -263,11 +273,12 @@ func (s *Service) device(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	id := RandomID()
 	code := RandomID()[:12]
-	if err := s.credentials.CreateDevice(r.Context(), digest(id), digest(code), offline, now.Add(10*time.Minute)); err != nil {
+	if err := s.credentials.CreateDevice(r.Context(), digest(id), digest(code), offline, now.Add(deviceLifetime)); err != nil {
 		failure(w, "temporarily_unavailable")
 		return
 	}
-	send(w, 200, map[string]any{"device_code": id, "user_code": code, "verification_uri": s.url + "/activate", "expires_in": 600, "interval": 5})
+	send(w, 200, deviceChallenge{DeviceCode: id, UserCode: code, VerificationURI: s.url + "/activate",
+		ExpiresIn: int64(deviceLifetime / time.Second), Interval: defaultPollSeconds})
 }
 
 const cookieName = "__Host-antfly-device"
@@ -284,7 +295,7 @@ func (s *Service) activate(w http.ResponseWriter, r *http.Request) {
 	}
 	code := strings.TrimSpace(r.PostFormValue("code"))
 	var target string
-	cookie := &http.Cookie{Name: cookieName, Value: RandomID(), HttpOnly: true, Secure: true, Path: "/", MaxAge: 600, SameSite: http.SameSiteLaxMode}
+	cookie := &http.Cookie{Name: cookieName, Value: RandomID(), HttpOnly: true, Secure: true, Path: "/", MaxAge: int(deviceLifetime / time.Second), SameSite: http.SameSiteLaxMode}
 	state := RandomID()
 	challenge := BrowserChallenge{Browser: browserBinding(state, cookie.Value), Nonce: RandomID()}
 	if s.oidc != nil {

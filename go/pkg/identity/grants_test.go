@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -300,6 +301,109 @@ func TestRestartAndRefreshReplay(t *testing.T) {
 	}
 	if _, err := s.RotateRefresh(t.Context(), digest(expired), digest(RandomID()), now.Add(RefreshLifetime)); err == nil {
 		t.Fatal("expired family")
+	}
+}
+
+type deviceResponseBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *deviceResponseBody) Close() error { b.closed = true; return nil }
+
+func TestDeviceAuthorizationResponseLifetime(t *testing.T) {
+	const issuer = "https://login.example"
+	const valid = `{"device_code":"d","user_code":"code","interval":1,"expires_in":30,"verification_uri":"https://login.example/activate"}`
+	for _, tc := range []struct {
+		label, body string
+		status      int
+	}{
+		{"malformed", "{", 200}, {"unavailable", "temporarily unavailable", 503},
+		{"trailing document", valid + "{}", 200},
+		{"too large", valid + strings.Repeat(" ", (1<<20)-len(valid)+1), 200},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			body := &deviceResponseBody{Reader: strings.NewReader(tc.body)}
+			type requestKey struct{}
+			ctx := context.WithValue(t.Context(), requestKey{}, "device")
+			s := Session{Issuer: issuer, Transport: deadlineProbe(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				if r.Context().Value(requestKey{}) != "device" {
+					t.Error("lost caller context during device authorization")
+				}
+				return &http.Response{StatusCode: tc.status, Body: body, Header: make(http.Header)}, nil
+			})}
+			cfg, h, err := s.config()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.startDevice(ctx, h, cfg, false); err == nil || !body.closed {
+				t.Errorf("err=%v, device response closed=%t", err, body.closed)
+			}
+		})
+	}
+}
+
+func TestDeviceAuthorizationCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := Session{Issuer: "https://login.example", Transport: deadlineProbe(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			cancel()
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		start := time.Now()
+		if _, err := s.Authorize(ctx, io.Discard, false); !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+			t.Fatalf("cancellation returned %v after %s", err, time.Since(start))
+		}
+	})
+}
+
+type brokenPrompt struct{ err error }
+
+func (p brokenPrompt) Write([]byte) (int, error) { return 0, p.err }
+
+func TestAuthorizeRequiresUsableChallengeAndPrompt(t *testing.T) {
+	writeErr := errors.New("prompt unavailable")
+	for _, tc := range []struct {
+		name, device     string
+		interval, expiry int64
+		prompt           io.Writer
+		want             error
+	}{
+		{"prompt failed", "device", 1, 30, brokenPrompt{writeErr}, writeErr},
+		{"missing code", "", 1, 30, io.Discard, errExchange},
+		{"missing expiry", "device", 1, 0, io.Discard, errExchange},
+		{"expired", "device", 1, -1, io.Discard, errExchange},
+		{"interval beyond lifetime", "device", 60, 30, io.Discard, errExchange},
+		{"negative interval", "device", -1, 30, io.Discard, errExchange},
+		{"overflowing interval", "device", 1 << 62, 30, io.Discard, errExchange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const issuer = "https://login.example"
+				var polls int
+				s := Session{Issuer: issuer, Transport: deadlineProbe(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					w := httptest.NewRecorder()
+					if r.URL.Path == "/device" {
+						send(w, http.StatusOK, map[string]any{"device_code": tc.device, "user_code": "challenge",
+							"interval": tc.interval, "verification_uri": issuer + "/activate", "expires_in": tc.expiry})
+					} else {
+						polls++
+						failure(w, "access_denied")
+					}
+					return w.Result(), nil
+				})}
+				start := time.Now()
+				_, err := s.Authorize(t.Context(), tc.prompt, false)
+				if !errors.Is(err, tc.want) || polls != 0 || time.Since(start) != 0 {
+					t.Errorf("got %v, polls=%d, elapsed=%s", err, polls, time.Since(start))
+				}
+			})
+		})
 	}
 }
 

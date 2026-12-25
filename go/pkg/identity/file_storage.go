@@ -78,7 +78,7 @@ func (l *localCredentials) update(ctx context.Context, change func(map[string]*D
 func (l *localCredentials) CreateDevice(ctx context.Context, key, code string, offline bool, expires time.Time) error {
 	return l.update(ctx, func(m map[string]*Device) error {
 		now := time.Now()
-		if !validDigest(key) || !validDigest(code) || !expires.After(now) || expires.After(now.Add(10*time.Minute)) {
+		if !validDigest(key) || !validDigest(code) || !expires.After(now) || expires.After(now.Add(deviceLifetime)) {
 			return ErrInvalidGrant
 		}
 		for id, d := range m {
@@ -235,7 +235,7 @@ func (d *Device) poll(now time.Time) error {
 	}
 	if d.Subject == "" {
 		if d.Interval == 0 {
-			d.Interval = 5 * time.Second
+			d.Interval = defaultPollSeconds * time.Second
 		}
 		d.NextPoll = now.Add(d.Interval)
 		return ErrPending

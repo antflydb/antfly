@@ -135,8 +135,8 @@ func run() error {
 			return err
 		}
 		if os.Args[1] == "token" {
-			fmt.Println(token)
-			return nil
+			_, err := fmt.Println(token)
+			return err
 		}
 		child := exec.Command("psql", "-X", "-w", "-U", "__antfly_oauth__", "-d", "default", "-h", *host, "-p", *port)
 		for _, setting := range os.Environ() {
