@@ -155,15 +155,19 @@ policy and private CA path.
 
 Set `ANTFLY_AWS_AUTH_TLS_KEY_EXCHANGE` for native discovery used by S3
 and KMS. With both `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`
-configured, an unsuccessful STS exchange stops discovery. External profile
-helpers such as the AWS CLI manage their own transport settings.
+configured, an unsuccessful STS exchange stops discovery. If discovery
+reaches a configured ECS task endpoint, a failed request or unreadable
+authorization token file also stops discovery. Antfly will only try the
+EC2 host role when the task endpoint is absent. External profile helpers
+such as the AWS CLI manage their own transport settings.
 
 ## Credentials
 
 On AWS, omit static keys to use the refreshable default credential chain:
 environment credentials, web identity/IRSA, shared profiles, ECS task
-credentials, and EC2 instance metadata. Temporary credentials refresh before
-their safety window.
+credentials, and EC2 instance metadata. Native STS and metadata responses
+must include a session token and a valid future UTC expiration. Antfly
+refreshes those credentials when they enter the five-minute safety window.
 
 For an S3-compatible service that requires static credentials, reference a
 protected secret-store file:
