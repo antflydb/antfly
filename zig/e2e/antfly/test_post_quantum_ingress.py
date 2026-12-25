@@ -31,16 +31,18 @@ import requests
 
 import conftest as harness
 from helpers import wait_until
-from recovery_files import embedded_markers
+from recovery_files import assert_voter_no_cleartext, embedded_markers
 from process_lifecycle import metadata_quorum_leader_id
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
+    _assert_table_protection,
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
     _seed_cluster_docs_when_writable,
     _rotate_stopped_metadata,
+    _rotate_stopped_replica_stores,
 )
 
 
@@ -890,11 +892,146 @@ def _raft_tls_proxy(
                     process.wait(timeout=5)
 
 
+@pytest.fixture
+def peer_disk(monkeypatch):
+    """Keep the ordinary peer checks runnable without mounting a filesystem."""
+    if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1":
+        yield None, None
+        return
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("peer-recovery") as (mount, offline):
+        monkeypatch.setenv("TMPDIR", str(mount))
+        for backend in ("RAFT", "QUEPAXA"):
+            for role in ("PRIMARY", "WAL", "METADATA", "DATA", "DATA_SNAPSHOT"):
+                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+            monkeypatch.delenv(f"ANTFLY_{backend}_DATA_SNAPSHOT_SCOPE", raising=False)
+        yield mount, offline
+
+
+def _require_peer_listeners(log, route, listeners, *, offset=0):
+    def served_all():
+        with log.open("rb") as trace:
+            trace.seek(offset)
+            observed = {
+                listener
+                for _, listener in _strict_peer_requests(trace.read().decode(), route)
+            }
+        return listeners <= observed
+
+    assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
+
+
+def test_recovered_peer_requires_fresh_tls_on_the_expected_listener(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    # Run one polling cycle per assertion without waiting for an absent row.
+    monkeypatch.setattr(sys.modules[__name__], "wait_until", lambda fn, **kwargs: fn())
+    log = tmp_path / "peer.log"
+    route = '"POST /raft/v1/batch '
+    row = (
+        "127.0.0.1:41007 peer2~ 202 TLSv1.3 SecP384r1MLKEM1024 "
+        'TLS_AES_256_GCM_SHA384 "POST /raft/v1/batch HTTP/1.1"\n'
+    )
+    log.write_text(row)
+    offset = log.stat().st_size
+    for other in (
+        row.replace("peer2~", "peer1~"),
+        row.replace("/raft/v1/batch", "/quepaxa/v1/peer"),
+        row.replace("202", "503"),
+        row.replace("SecP384r1MLKEM1024", "X25519"),
+    ):
+        log.write_text(row + other)
+        with pytest.raises(AssertionError):
+            _require_peer_listeners(log, route, {"peer2~"}, offset=offset)
+    log.write_text(row + row)
+    _require_peer_listeners(log, route, {"peer2~"}, offset=offset)
+
+
+def _remount_peer_cluster(
+    cluster, offline, api, table, rows, shards, request, data_log
+):
+    """Require committed local state before and after losing every live process."""
+    from encrypted_volumes import record_volume_evidence
+
+    def check_voters(documents):
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=shards),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _assert_group_local_rows(cluster, topology, documents)
+        return topology
+
+    table_id = cluster.table_ids[table]
+    final = {
+        (part["start_key"] or "0") + "-peer-marker": {"value": secrets.token_hex(32)}
+        for part in cluster.last_metadata_snapshots[0]["ranges"]
+        if part["table_id"] == table_id
+    }
+    assert len(final) == shards and not rows.keys() & final.keys()
+    _seed_cluster_docs_when_writable(cluster, api, table, final)
+    expected = {**rows, **final}
+    # Check the marker rows separately so the retained rows cannot hide
+    # two markers in one shard and an untested shard elsewhere.
+    before = check_voters(final)
+    _assert_group_local_rows(cluster, before, rows)
+    for processes in (cluster.data_procs, cluster.metadata_procs):
+        for proc in processes:
+            proc.kill()
+        for proc in processes:
+            proc.wait(timeout=10)
+    cluster.remount_stopped_volume(offline)
+    markers = tuple(
+        marker
+        for row in final.values()
+        for marker in embedded_markers(row["value"].encode())
+    )
+    inventory = []
+    observed = _assert_table_protection(
+        cluster, before[1], markers, inventory=inventory
+    )
+    assert len(observed) == 3 * (2 + 4 * shards)
+    for node in cluster.data_node_ids:
+        assert_voter_no_cleartext(cluster.root, node, markers)
+    # QuePaxa shares the WAL ring with the catalog. The rotation helper
+    # rewraps those six additional directories and restarts that quorum.
+    _, _, rotated = _rotate_stopped_replica_stores(
+        cluster, inventory, observed, shards=shards
+    )
+    if cluster.backend == "raft":
+        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    offset = data_log.stat().st_size
+    cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+    assert check_voters(expected) == before
+    # Reopening read-only state does not establish that the new quorum can
+    # still replicate after losing all cached connections and keys.
+    fresh = {key: {"value": secrets.token_hex(32)} for key in final}
+    _seed_cluster_docs_when_writable(cluster, api, table, fresh)
+    assert check_voters({**expected, **fresh}) == before
+    route = (
+        '"POST /raft/v1/batch '
+        if cluster.backend == "raft"
+        else '"POST /quepaxa/v1/peer '
+    )
+    _require_peer_listeners(
+        data_log, route, {"peer0~", "peer1~", "peer2~"}, offset=offset
+    )
+    record_volume_evidence(request)
+    request.node.user_properties.append(
+        ("peer_recovery", f"{cluster.backend}:{rotated}")
+    )
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "strict_metadata", [False, True], ids=["data-only", "full-cluster"]
 )
-def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metadata):
+def test_data_raft_requires_post_quantum_tls(
+    tmp_path, monkeypatch, strict_metadata, peer_disk, request
+):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -995,7 +1132,14 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                     peer_log=True,
                 )
 
-        cluster = TlsCluster(binary)
+        mount, offline = peer_disk
+        cluster = TlsCluster(
+            binary,
+            root_parent=mount,
+            protect_primary=bool(mount),
+            protect_raft_transfer=bool(mount),
+            protect_raft_wal=bool(mount),
+        )
         success = False
         try:
 
@@ -1013,12 +1157,19 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
             table, key = "pq_data_raft", "z:document"
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
             _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 3})
-            assert wait_until(
+            topology = wait_until(
                 lambda: cluster.fully_replicated_topology(table), timeout_s=90
             )
-            _seed_cluster_docs_when_writable(
-                cluster, api, table, {key: {"phase": "before"}}
-            )
+            assert topology, cluster.debug_logs()
+            rows = {
+                (part["start_key"] or "0"): {"phase": "retained"}
+                for part in cluster.last_metadata_snapshots[0]["ranges"]
+                if part["table_id"] == topology[0]
+            }
+            assert len(rows) == 3 and key not in rows
+            rows[key] = {"phase": "before"}
+            _seed_cluster_docs_when_writable(cluster, api, table, rows)
+            _assert_group_local_rows(cluster, topology, rows)
             assert wait_until(
                 lambda: reuses_raft_connection(cluster.first_data_log),
                 timeout_s=10,
@@ -1092,9 +1243,17 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                 timeout=30,
             )
             assert write.ok, write.text
+            offset = accepted.stat().st_size
             cluster.restart_crashed_node(metadata=False, index=first - 4)
-            assert wait_until(
+            restored = wait_until(
                 lambda: cluster.fully_replicated_topology(table), timeout_s=90
+            )
+            assert restored == topology, cluster.debug_logs()
+            rows[key] = expected
+            _assert_group_local_rows(cluster, restored, rows)
+
+            _require_peer_listeners(
+                accepted, '"POST /raft/v1/batch ', {f"peer{first - 4}~"}, offset=offset
             )
             for base in cluster.data_api_urls:
                 assert wait_until(
@@ -1103,6 +1262,10 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                         == expected
                     ),
                     timeout_s=30,
+                )
+            if offline:
+                _remount_peer_cluster(
+                    cluster, offline, api, table, rows, 3, request, accepted
                 )
             success = True
         finally:
@@ -1115,7 +1278,7 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 @pytest.mark.parametrize("rolling", [False, True], ids=["cold", "rolling"])
-def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
+def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling, peer_disk, request):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -1277,16 +1440,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 )
 
         def require_peer_traffic(log, route='"POST /quepaxa/v1/peer ', *, single=False):
-            def served_all():
-                listeners = {
-                    listener
-                    for _, listener in _strict_peer_requests(log.read_text(), route)
-                }
-                return listeners == (
-                    {"peer0~"} if single else {"peer0~", "peer1~", "peer2~"}
-                )
-
-            assert wait_until(served_all, timeout_s=15), log.read_text()[-2000:]
+            _require_peer_listeners(
+                log, route, {"peer0~"} if single else {"peer0~", "peer1~", "peer2~"}
+            )
 
         def require_rejected_listeners(log, reason):
             def rejected_all():
@@ -1308,7 +1464,14 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                     pass
             assert '"POST /quepaxa/v1/peer ' not in log.read_text(), log.read_text()
 
-        cluster = TlsCluster(binary, backend="quepaxa", protect_primary=True)
+        mount, offline = peer_disk
+        cluster = TlsCluster(
+            binary,
+            backend="quepaxa",
+            protect_primary=True,
+            root_parent=mount,
+            protect_quepaxa_replica=bool(mount),
+        )
         success = False
         try:
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
@@ -1385,6 +1548,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 # Do not introduce another outage until every voter has applied
                 # the writes and every public route serves them again.
                 check_rows(phase)
+                return recovered
 
             def check_rows(transition):
                 topology = wait_until(
@@ -1480,6 +1644,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                             identity=new_pem,
                         )
                     )
+                    if role == "control":
+                        # Cached connections to other catalog members may
+                        # serve every read. Force a fresh catalog client.
+                        voter = cluster.data_procs[index]
+                        voter.kill()
+                        voter.wait(timeout=10)
+                        cluster.restart_crashed_node(metadata=False, index=index)
                     batch = {phase: {"phase": phase}}
                     _seed_cluster_docs_when_writable(cluster, api, table, batch)
                     witnessed.update(batch)
@@ -1583,7 +1754,13 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             )
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
             require_peer_traffic(current_control, catalog_read)
-            exercise_peers("retired", group, "SSL handshake failure", "rotated")
+            active_data = exercise_peers(
+                "retired", group, "SSL handshake failure", "rotated"
+            )
+            if offline:
+                _remount_peer_cluster(
+                    cluster, offline, api, table, witnessed, 1, request, active_data
+                )
             success = True
         finally:
             cluster.stop(test_failed=not success)

@@ -98,6 +98,15 @@ def results(path, names, *, volume=False):
                 name=marker,
                 value=local.volume_profile(),
             )
+        if volume and name in local.expected_cases(
+            local.FOCUSED[local.PEER_DISK_FOCUS]
+        ):
+            ET.SubElement(
+                case.find("properties"),
+                "property",
+                name="peer_recovery",
+                value="raft:42" if "test_data_raft_" in name else "quepaxa:24",
+            )
         if name in local.SESSION_BACKENDS or name in local.CONTINUITY_BACKENDS:
             metrics = (
                 expiry_metrics(local.SESSION_BACKENDS[name])
@@ -473,6 +482,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 20, {"antfly"}),
         ("encrypted-raft-derived-grants", 36, {"antfly"}),
@@ -500,7 +510,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     matrix = local.FOCUSED[focus]
     expected = local.expected_cases(matrix)
     assert len(expected) == count
-    if focus.endswith("checkpoints") or focus == local.PEER_FOCUS:
+    if focus.endswith("checkpoints") or focus in (
+        local.PEER_FOCUS,
+        local.PEER_DISK_FOCUS,
+    ):
         assert expected <= local.expected_cases(local.SERVER)
     calls = []
 
@@ -537,6 +550,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 in (
                     local.REPLICA_FOCUS,
                     local.PEER_FOCUS,
+                    local.PEER_DISK_FOCUS,
                     local.TENANT_FOCUS,
                     local.GO_TLS_FOCUS,
                 )
@@ -547,6 +561,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
             local.ROTATION_FOCUS,
             local.STANDBY_FOCUS,
@@ -567,6 +582,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.CONTINUITY_FOCUS,
                 local.NATIVE_FOCUS,
                 local.PEER_FOCUS,
+                local.PEER_DISK_FOCUS,
                 local.OWNER_FOCUS,
                 local.QUEPAXA_DERIVED_FOCUS,
             )
@@ -580,6 +596,13 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     report = local.qualify_focused(tools[0], focus)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.PEER_DISK_FOCUS:
+        assert report["peer_recovery"] == {
+            name: dict(backend="raft", verified_directories=42)
+            if "test_data_raft_" in name
+            else dict(backend="quepaxa", verified_directories=24)
+            for name in expected
+        }
     if focus == local.GO_TLS_FOCUS:
         sessions = report["relay_sessions"]
         assert len(sessions) == 14
@@ -654,7 +677,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "verified_cases": count,
             **(
                 {"verified_remounts": count}
-                if focus in (local.NATIVE_FOCUS, local.STANDBY_FOCUS)
+                if focus
+                in (local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.PEER_DISK_FOCUS)
                 else {}
             ),
         }
@@ -712,6 +736,7 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     [
         "managed-encrypted-checkpoints",
         *local.RELEASE_FOCUSES,
+        local.PEER_DISK_FOCUS,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
         local.NATIVE_FOCUS,
@@ -727,6 +752,35 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="encrypted volume evidence"):
         local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "case_name", sorted(local.expected_cases(local.FOCUSED[local.PEER_DISK_FOCUS]))
+)
+@pytest.mark.parametrize(
+    "change", ["missing", "duplicate", "wrong-backend", "incomplete"]
+)
+def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
+    matrix = local.FOCUSED[local.PEER_DISK_FOCUS]
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(item for item in suite if item.get("name") == case_name.split("::")[1])
+    props = case.find("properties")
+    receipt = props.find("property[@name='peer_recovery']")
+    if change == "missing":
+        props.remove(receipt)
+    elif change == "duplicate":
+        props.append(receipt)
+    elif change == "wrong-backend":
+        receipt.set(
+            "value", "quepaxa:24" if "test_data_raft_" in case_name else "raft:42"
+        )
+    else:
+        backend, stores = receipt.get("value").split(":")
+        receipt.set("value", f"{backend}:{int(stores) - 1}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="peer recovery evidence"):
+        local.verify_results(path, matrix)
 
 
 @pytest.mark.parametrize(

@@ -3927,6 +3927,39 @@ topology already on disk. The listener logs exclude query strings, headers
 and bodies. The loopback backend uses HTTP, so qualify any deployed proxy
 to server connection separately.
 
+To exercise disk recovery and peer TLS together, run the four data
+cluster cases on a host that supports the disposable APFS or LUKS2
+fixture. The runner supplies the volume and QuePaxa flags.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-peer-recovery --binary zig/zig-out/bin/antfly
+```
+
+Raft loses a leader during a classical-only listener outage. Recovery
+requires a successful strict TLS batch on the returning voter and a
+local read of the write it missed. QuePaxa tests cold and rolling
+issuer replacement. Each case writes a distinct marker per shard,
+checks its local copy on every voter, stops all six processes and
+remounts the encrypted volume. The stopped inventory covers the session
+store, primary, change journal, apply projection and WAL. The drill
+scans every data voter for plaintext and base64 marker fragments,
+rewraps each directory, rejects the predecessor key and verifies the
+successor with the original store identity.
+
+The `peer_recovery` report requires 42 directories for three Raft
+shards or 24 for one QuePaxa shard, including the six QuePaxa catalog
+directories that share the rotation. After reopening with successor
+directory keyrings, all voters must serve the retained and updated
+rows locally. Every data listener must record a fresh strict TLS
+request. This offline rotation leaves transfer keyrings unchanged.
+It cannot authorize retirement of keys held by retained copies.
+
+Stripped Debug CLI `98249693a1ec` passed the four cases in 322.16 seconds
+on macOS arm64 with four verified APFS remounts. Both Raft configurations
+and both QuePaxa issuer transitions reported the expected directory counts.
+The test protects the peer links up to the loopback TLS terminators.
+
 Stripped Debug CLI `fa8d91d9b557` passed all six cases in 328.03 seconds
 on macOS arm64 with HAProxy 3.5.0 and the OpenSSL 3.5.9 CLI. The cold
 QuePaxa case required the X25519MLKEM768 rejection check. The rolling

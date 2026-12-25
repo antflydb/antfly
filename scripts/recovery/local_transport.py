@@ -77,6 +77,7 @@ STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
+PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
@@ -89,6 +90,7 @@ DERIVED_BACKENDS = {
     QUEPAXA_DERIVED_FOCUS: "encrypted-quepaxa",
 }
 VOLUME_FOCUSES = (
+    PEER_DISK_FOCUS,
     *RELEASE_FOCUSES,
     DERIVED_FOCUS,
     STANDBY_FOCUS,
@@ -281,6 +283,15 @@ FOCUSED = {
         }
     },
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
+    PEER_DISK_FOCUS: {
+        "test_post_quantum_ingress": {
+            test: PEER_CASES[test]
+            for test in (
+                "test_data_raft_requires_post_quantum_tls",
+                "test_quepaxa_peers_require_post_quantum_tls",
+            )
+        },
+    },
     NATIVE_FOCUS: {
         "test_backup_restore": {
             **{
@@ -783,6 +794,7 @@ def verify_results(path, matrix, *, require_volume=False):
         FOCUSED[CONTINUITY_FOCUS],
         FOCUSED[TENANT_FOCUS],
         FOCUSED[OWNER_FOCUS],
+        FOCUSED[PEER_DISK_FOCUS],
     ):
         marker = checkpoint_marker
     seen = set()
@@ -818,6 +830,24 @@ def verify_results(path, matrix, *, require_volume=False):
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
+        if matrix == FOCUSED[PEER_DISK_FOCUS]:
+            # Each of three voters has a session store and apply root plus
+            # primary, change journal, WAL and apply store per shard.
+            # QuePaxa also rotates the catalog WAL and projection on each voter.
+            backend, stores = (
+                ("raft", 42) if "::test_data_raft_" in name else ("quepaxa", 24)
+            )
+            receipts = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "peer_recovery"
+            ]
+            if receipts != [f"{backend}:{stores}"]:
+                raise ValueError(f"missing or invalid peer recovery evidence: {name}")
+            timings.setdefault("peer_recovery", {})[name] = {
+                "backend": backend,
+                "verified_directories": stores,
+            }
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
@@ -954,6 +984,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         "managed-encrypted-checkpoints",
         SNAPSHOT_FOCUS,
         PEER_FOCUS,
+        PEER_DISK_FOCUS,
     )
     required = TLS_TOOLS if tls else ()
     if focus == TENANT_FOCUS:
@@ -975,6 +1006,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         CONTINUITY_FOCUS,
         NATIVE_FOCUS,
         PEER_FOCUS,
+        PEER_DISK_FOCUS,
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
     ):
@@ -1000,7 +1032,12 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
             "architecture": platform.machine(),
             "verified_cases": len(cases),
         }
-        if focus in (NATIVE_FOCUS, STANDBY_FOCUS, STANDBY_UPGRADE_FOCUS):
+        if focus in (
+            NATIVE_FOCUS,
+            STANDBY_FOCUS,
+            STANDBY_UPGRADE_FOCUS,
+            PEER_DISK_FOCUS,
+        ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
     return report
 

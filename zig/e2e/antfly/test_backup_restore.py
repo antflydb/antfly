@@ -5928,8 +5928,8 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
             cluster.stop()
 
 
-def _rotate_stopped_index_stores(cluster, inventory, observed):
-    """Rotate the stopped fixture's complete directory inventory before reopening indexes."""
+def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
+    """Rotate the stopped fixture's complete directory inventory before recovery."""
     from test_encrypted_volume_recovery import keyring
 
     with pytest.MonkeyPatch.context() as patch:
@@ -5938,7 +5938,9 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
 
     binary = cluster.cli_binary
     backend = cluster.backend
-    counts = {"primary": 3, "data": 2, "wal": 1}
+    # Per voter, the session directory and apply root are shared. Each
+    # range adds a primary, change journal, apply projection and WAL.
+    counts = {"primary": 1 + 2 * shards, "data": 1 + shards, "wal": shards}
     catalog = backend == "quepaxa"
     if catalog:
         # The catalog and data quorum share a WAL keyring. Include both in
@@ -6030,7 +6032,11 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
         cluster.process_env[setting] = str(successors[role])
     if catalog:
         cluster.restart_crashed_nodes(metadata=True, indices=range(3))
-    return successors["primary"], {successors[role]: ids[role] for role in counts}
+    return (
+        successors["primary"],
+        {successors[role]: ids[role] for role in counts},
+        len(targets),
+    )
 
 
 def _is_replica_store(directory):
@@ -6541,7 +6547,7 @@ def _restart_index_voters(
     if previous is not None:
         assert observed == previous[0]
     if rotate and previous is None:
-        ring, key_ids = _rotate_stopped_index_stores(cluster, inventory, observed)
+        ring, key_ids, _ = _rotate_stopped_replica_stores(cluster, inventory, observed)
     else:
         ring = Path(
             cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
