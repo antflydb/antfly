@@ -1177,6 +1177,7 @@ def test_reconcile_recovery_point_keys(inventories, tmp_path, arn, conflicts):
         "access",
         "different_children",
         "different_parent",
+        "different_state",
     ],
 )
 def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
@@ -1218,6 +1219,10 @@ def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
         leaf["status"] = "CREATING"
     elif fault == "access":
         vault["vault_type"] = "RESTORE_ACCESS_BACKUP_VAULT"
+    elif fault == "different_state":
+        # A stale listing must not attest the same copy as both recoverable
+        # and expired, even when its topology and wrapping key agree.
+        leaf["status"] = "EXPIRED"
     elif fault == "different_children":
         leaf["recovery_point_arn"] += "-other"
     elif fault == "different_parent":

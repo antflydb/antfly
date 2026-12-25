@@ -91,7 +91,7 @@ def validate_backup_vault_report(vault, points):
 
 
 def backup_point_bindings(vault):
-    """Compare both sides of each shared parent-child relationship across audits."""
+    """Reconcile lifecycle state and both sides of shared parent-child relationships."""
     points = vault["recovery_points"]
     children = {}
     for point in points:
@@ -106,6 +106,7 @@ def backup_point_bindings(vault):
                 point.get("parent_recovery_point_arn"),
                 frozenset(children.get(arn, ())),
                 point.get("encrypted"),
+                point.get("status"),
             ),
         )
 
