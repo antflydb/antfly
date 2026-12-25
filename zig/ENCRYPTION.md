@@ -9768,6 +9768,16 @@ source returned HTTP 403 without another provider call. This included
 the inherited API key and a repeat after the promoted server refused
 an unreplicated grant change.
 
+The [standby drills](e2e/antfly/test_standby.py) also revoke an upstream
+table grant while a local reranker holds candidates. One request combines
+sparse search with parent buckets. The other uses an alias for generated
+statements derived from a ranked table and a two-hop graph. In both cases
+the bearer stays valid and the upstream grant changes before seed capture.
+The pending request must return HTTP 403 without hits, totals, highlights,
+buckets or profiling data. Retrying the request must stop before provider
+dispatch. After promotion the same bearer can still read public document
+fields. A reader with all grants can rerank both seeded and streamed data.
+
 The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
 removes the reader's table permission while a local model fixture is
 answering. The client receives HTTP 403 without the source or answer.

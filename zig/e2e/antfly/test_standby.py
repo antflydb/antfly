@@ -27,6 +27,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zlib
 from contextlib import ExitStack
@@ -2768,7 +2769,55 @@ def test_released_plaintext_standby_verifier_upgrade(
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
-def _seed_context_standby(cluster, monkeypatch, api, projection, *, sources=()):
+def _revoke_during_rerank(api, server, token, query, revoke_source):
+    # Keep the bearer valid. Revoke only its upstream grant after dispatch
+    # and check both the pending request and a new request with the same key.
+    headers = {"Authorization": f"Bearer {token['encoded']}"}
+
+    def rank():
+        return requests.post(
+            api.url + "/tables/outputs/query", headers=headers, json=query, timeout=30
+        )
+
+    admitted = rank()
+    assert admitted.status_code == 200, admitted.text
+    result = admitted.json()["responses"][0]
+    assert result["profile"]["reranker"]["documents_reranked"] > 0
+    changed = threading.Event()
+
+    def revoke():
+        server.before_reply = None
+        revoke_source()
+        changed.set()
+
+    server.before_reply = revoke
+    try:
+        blocked = rank()
+    finally:
+        server.before_reply = None
+    assert changed.is_set(), blocked.text
+    before = server.requests_received
+    for response in (blocked, rank()):
+        assert response.status_code == 403, response.text
+        for marker in (
+            '"hits"',
+            '"total"',
+            '"profile"',
+            '"aggregations"',
+            '"buckets"',
+            '"_highlights"',
+            "seeded",
+            "protected",
+            "moon",
+        ):
+            assert marker not in response.text, response.text
+    assert server.requests_received == before
+    return result
+
+
+def _seed_context_standby(
+    cluster, monkeypatch, api, projection, *, sources=(), revoke_during=None
+):
     # Revoke after a successful read. Both the seed and subsequent replay
     # must respect loss of the inputs grant while outputs remains readable.
     _create_user(
@@ -2784,11 +2833,18 @@ def _seed_context_standby(cluster, monkeypatch, api, projection, *, sources=()):
         assert "_artifacts" in projection(api, "seeded")
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.delete(f"{keys}/{retired['key_id']}")
-    revoked = api.request_raw(
-        "DELETE",
-        "/auth/v1/users/revoked/permissions?resource=inputs&resourceType=table",
-    )
-    assert revoked.status_code == 204, revoked.text
+
+    def revoke_source():
+        revoked = api.request_raw(
+            "DELETE",
+            "/auth/v1/users/revoked/permissions?resource=inputs&resourceType=table",
+        )
+        assert revoked.status_code == 204, revoked.text
+
+    if revoke_during is None:
+        revoke_source()
+    else:
+        revoke_during(inherited, revoke_source)
 
     def check_revoked(client, denied):
         # A deleted key cannot read even the public projection, although
@@ -3031,8 +3087,17 @@ def test_standby_promotion_preserves_context_vectors(
     assert _wait_until(lambda: ready(api, ["seeded"], query=sparse))
     swap(api.s, api.url, "outputs", "semantic", "ha-semantic")
     assert ready(api, ["seeded"], query=alias)
+
+    ranked_facets = {**sparse_rank, "aggregations": facets}
+
+    def revoke_while_ranking(inherited, revoke_source):
+        result = _revoke_during_rerank(
+            api, inference_reranker_server, inherited, ranked_facets, revoke_source
+        )
+        assert result["aggregations"]["owners"]["buckets"], result
+
     identity, check_revoked = _seed_context_standby(
-        cluster, monkeypatch, api, projection
+        cluster, monkeypatch, api, projection, revoke_during=revoke_while_ranking
     )
     publish("streamed", True)
     keys = ("seeded", "streamed")
@@ -3084,7 +3149,7 @@ def test_standby_promotion_preserves_context_vectors(
         _as(client, "both_tables", "both_tables")
         for query in (search, sparse, alias):
             assert ready(client, keys, expected_ids, query=query)
-        for query in (derived_rank, sparse_rank):
+        for query in (derived_rank, sparse_rank, ranked_facets):
             assert_reranked(client, query)
         for query in aggregated:
             result = client.post(path, query)["responses"][0]
@@ -3132,6 +3197,7 @@ def test_standby_promotion_preserves_context_vectors(
             selector_rank,
             derived_rank,
             sparse_rank,
+            ranked_facets,
             search,
             *counts,
             similar,
@@ -3164,7 +3230,7 @@ def test_standby_promotion_preserves_context_vectors(
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
-    ha_cluster, monkeypatch, echo_generator
+    ha_cluster, monkeypatch, echo_generator, inference_reranker_server
 ):
     """Both the ranked corpus and the graph behind its hits survive promotion."""
     from index_alias_qualification import swap
@@ -3269,11 +3335,31 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     bearer(api)
     assert published("seeded")
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    removed = api.request_raw(
-        "DELETE",
-        "/auth/v1/users/lost_notes/permissions?resource=notes&resourceType=table",
+
+    def revoke_notes():
+        removed = api.request_raw(
+            "DELETE",
+            "/auth/v1/users/lost_notes/permissions?resource=notes&resourceType=table",
+        )
+        assert removed.status_code == 204, removed.text
+
+    ranked_alias = {
+        "full_text_index": "live",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "highlight": {"fields": ["statement"]},
+        "reranker": {
+            "provider": "antfly",
+            "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "url": inference_reranker_server.url,
+            "field": "statement",
+        },
+        "profile": True,
+        "limit": 10,
+    }
+    admitted = _revoke_during_rerank(
+        api, inference_reranker_server, token, ranked_alias, revoke_notes
     )
-    assert removed.status_code == 204, removed.text
+    assert admitted["hits"]["hits"][0]["_highlights"]["statement"]
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -3304,6 +3390,18 @@ def test_standby_promotion_preserves_ranked_graph_grants(
             else:
                 assert "versions" not in report.text and "moon" not in report.text
                 assert projection(client, key) == {"body": key}
+        before = inference_reranker_server.requests_received
+        ranked = client.request_raw("POST", "/tables/outputs/query", json=ranked_alias)
+        if status == 200:
+            assert ranked.status_code == 200, ranked.text
+            result = ranked.json()["responses"][0]
+            assert result["profile"]["reranker"]["documents_reranked"] == len(keys)
+            assert inference_reranker_server.requests_received > before
+        else:
+            assert ranked.status_code == 403, ranked.text
+            assert inference_reranker_server.requests_received == before
+            for marker in ("moon", '"_highlights"', '"profile"', '"total"', '"hits"'):
+                assert marker not in ranked.text, ranked.text
         for index in ("lookup", "live"):
             for count in (False, True):
                 query = {
