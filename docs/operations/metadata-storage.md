@@ -95,8 +95,14 @@ Record these fields using the authenticated status of each metadata voter.
 | Field | Required observation |
 |---|---|
 | `before` | Array of `/metadata/v1/status` responses ordered by ascending numeric node ID before stopping the voter. |
-| `cut` | Leader commit index sampled from the remaining quorum before rejoining. It must cover every pre-restart commit index. |
+| `during` | Ordered status array from every surviving voter while the target is stopped. All survivors must have applied the highest pre-restart commit index. |
 | `after` | Same ordered status array after rejoining. Each local `metadata_raft_applied_index` must reach the cut. |
+
+The verifier derives the cut from the highest commit index in `during`.
+A follower sampled after the leader can already have observed a later
+commit. The surviving voters must agree on an available leader and
+term, and retain the full enrolled voter set including the stopped node.
+A scalar commit index alone is insufficient evidence for retirement.
 
 The verifier recomputes the roster fingerprint and checks the cluster,
 node IDs, leader, term, voter count and local applied positions. It rejects

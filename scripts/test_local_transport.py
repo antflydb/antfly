@@ -745,6 +745,20 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     assert calls == [(local.OUT / "bin" / default, focus), (override, focus)]
 
 
+def volume_evidence(case):
+    # Rotation, disconnect and session evidence can precede the volume
+    # marker. Mutate only the property under test, regardless of case order.
+    for properties in case.findall("properties"):
+        for marker in properties.findall("property"):
+            if marker.get("name") in {
+                "encrypted_checkpoint_volume",
+                "encrypted_archive_destination_remount",
+                "encrypted_standby_verifier_remount",
+            }:
+                return properties, marker
+    raise AssertionError("missing volume fixture")
+
+
 @pytest.mark.parametrize(
     "focus",
     [
@@ -762,7 +776,8 @@ def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, f
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
-    suite[0].remove(suite[0].find("properties"))
+    properties, marker = volume_evidence(suite[0])
+    properties.remove(marker)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="encrypted volume evidence"):
         local.verify_results(path, matrix, require_volume=True)
@@ -844,7 +859,8 @@ def test_volume_reports_cannot_mix_platforms(
     matrix = local.FOCUSED[focus]
     path = tmp_path / "results.xml"
     suite = results(path, local.expected_cases(matrix), volume=True)
-    suite[-1].find("properties/property").set("value", unexpected)
+    _, marker = volume_evidence(suite[-1])
+    marker.set("value", unexpected)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="encrypted volume evidence"):
         local.verify_results(

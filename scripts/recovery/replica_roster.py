@@ -135,27 +135,22 @@ def voter_set_fingerprint(voters):
     ).digest()
 
 
-def raft_catalog_caught_up(statuses, voters, incarnation, cut):
-    """Require one stable term, the exact approved membership and local apply on every voter."""
+def raft_catalog_caught_up(statuses, voters, incarnation, cut, *, offline=None):
+    """Require one stable term, the exact approved membership and local apply on every available voter."""
 
-    def valid(value):
-        return type(value) is int and 0 < value < 2**64
-
+    try:
+        available = _catalog_nodes(voters, incarnation, "", offline)
+    except ValueError:
+        return False
     if (
-        not valid(cut)
-        or not isinstance(incarnation, str)
-        or not re.fullmatch("[0-9a-f]{32}", incarnation)
-        or not isinstance(voters, (list, tuple))
-        or not voters
-        or not all(map(valid, voters))
-        or len(set(voters)) != len(voters)
+        not _catalog_id(cut)
         or not isinstance(statuses, (list, tuple))
-        or len(statuses) != len(voters)
+        or len(statuses) != len(available)
     ):
         return False
     fingerprint = voter_set_fingerprint(voters).hex()
     leadership = set()
-    for expected, status in zip(voters, statuses, strict=True):
+    for expected, status in zip(available, statuses, strict=True):
         if not isinstance(status, dict):
             return False
         node = status.get("metadata_raft_local_node_id")
@@ -166,9 +161,9 @@ def raft_catalog_caught_up(statuses, voters, incarnation, cut):
         count = status.get("metadata_raft_voter_count")
         learners = status.get("metadata_raft_learner_count")
         if (
-            not all(map(valid, (node, term, leader, applied, committed, count)))
+            not all(map(_catalog_id, (node, term, leader, applied, committed, count)))
             or node != expected
-            or leader not in voters
+            or leader not in available
             or type(status.get("metadata_group_id")) is not int
             or status.get("metadata_group_id") != RAFT_CATALOG_GROUP
             or status.get("metadata_incarnation") != incarnation

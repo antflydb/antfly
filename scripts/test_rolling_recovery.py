@@ -2173,6 +2173,14 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     for row in after:
         row["metadata_raft_commit_index"] = 61
         row["metadata_raft_applied_index"] = 60
+        row["metadata_raft_term"] = 8
+        row["metadata_raft_leader_id"] = 2
+        row["metadata_raft_role"] = (
+            "leader" if row["metadata_raft_local_node_id"] == 2 else "follower"
+        )
+    during = deepcopy(after[1:])
+    for row in during:
+        row["metadata_raft_commit_index"] = 60
     labels = ["1", "2", "3"]
     groups = {"9223372036854775809": dict(voters=labels, quorum=2)}
     pin = dict(
@@ -2200,7 +2208,7 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
         ready_during=["2", "3"],
         started_at="2026-01-01T00:01:00Z",
         available_keys=["new"],
-        raft_catalog=dict(before=before, cut=60, after=after),
+        raft_catalog=dict(before=before, during=during, after=after),
     )
     if backend == "quepaxa":
         del restart["raft_catalog"]
@@ -2223,7 +2231,7 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     elif fault == "missing":
         del restart["raft_catalog"]
     elif fault == "cut":
-        restart["raft_catalog"]["cut"] = 53
+        during[0]["metadata_raft_applied_index"] = 53
     elif fault == "behind":
         after[0]["metadata_raft_applied_index"] = 59
     elif fault == "term":
@@ -2280,9 +2288,10 @@ def test_catalog_restart_rejects_regression_between_receipts(field):
         row["metadata_raft_applied_index"] = 54
     with pytest.raises(ValueError, match="before restart"):
         require_raft_catalog_restart(
-            {"before": before, "cut": 54, "after": after},
+            {"before": before, "during": after[:2], "after": after},
             cluster,
             nodes,
+            3,
             50,
             previous,
         )
@@ -2409,3 +2418,77 @@ def test_catalog_collection_pins_first_valid_response(fault):
             dict(node=2, incarnation=cluster, generation=""),
             dict(node=3, incarnation=cluster, generation="", index=60),
         ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "scalar",
+        "absent",
+        "duplicate",
+        "wrong_voter",
+        "wrong_leader",
+        "joint",
+        "shrunk",
+        "term",
+        "rollback",
+        "wrong_order",
+        "mixed_term",
+        "behind",
+        "regressed_commit",
+        "later_follower",
+        "bool",
+    ],
+)
+def test_raft_restart_replays_surviving_quorum(fault):
+    from recovery.rolling import require_raft_catalog_restart
+
+    nodes, cluster, before = catalog_sample()
+    during = deepcopy(before[:2])
+    after = deepcopy(before)
+    for row in during + after:
+        row.update(metadata_raft_commit_index=65, metadata_raft_applied_index=64)
+    for row in after:
+        row.update(metadata_raft_commit_index=66, metadata_raft_applied_index=65)
+    evidence = dict(before=before, during=during, after=after)
+    if fault == "scalar":
+        del evidence["during"]
+        evidence["cut"] = 65
+    elif fault == "absent":
+        during.pop()
+    elif fault == "duplicate":
+        during[1] = during[0]
+    elif fault == "wrong_voter":
+        during[1]["metadata_raft_local_node_id"] = 3
+    elif fault == "wrong_leader":
+        for row in during:
+            row.update(metadata_raft_leader_id=3, metadata_raft_role="follower")
+    elif fault == "joint":
+        during[1]["metadata_raft_joint_consensus"] = True
+    elif fault == "shrunk":
+        for row in during:
+            row["metadata_raft_voter_count"] = 2
+    elif fault == "term":
+        for row in during:
+            row["metadata_raft_term"] = 6
+    elif fault == "rollback":
+        for row in during:
+            row["metadata_raft_term"] = 8
+    elif fault == "wrong_order":
+        during.reverse()
+    elif fault == "mixed_term":
+        during[1]["metadata_raft_term"] = 8
+    elif fault == "behind":
+        after[2]["metadata_raft_applied_index"] = 64
+    elif fault == "later_follower":
+        during[1]["metadata_raft_commit_index"] = 66
+    elif fault == "regressed_commit":
+        during[1]["metadata_raft_commit_index"] = 67
+    elif fault == "bool":
+        during[1]["metadata_raft_applied_index"] = True
+    if fault:
+        with pytest.raises(ValueError, match="Raft catalog"):
+            require_raft_catalog_restart(evidence, cluster, nodes, 3, 50)
+    else:
+        assert require_raft_catalog_restart(evidence, cluster, nodes, 3, 50) == 65

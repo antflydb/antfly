@@ -11713,6 +11713,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
     from recovery.replica_directories import raft_catalog_stores
     from recovery.replica_roster import raft_catalog_caught_up
     from recovery.rolling import (
+        raft_catalog_outage_cut,
         require_raft_catalog_restart,
         require_quepaxa_catalog_restart,
     )
@@ -11785,6 +11786,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
 
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
+            prior_after = None
             assert cut
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
@@ -11835,7 +11837,25 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     assert db.execute(query).fetchall() == [(amount, marker)]
                 previous = cut
                 if raft:
-                    cut = wait_until(position, timeout_s=30)
+
+                    def sample_survivors():
+                        statuses = cluster.metadata_statuses()
+                        assert statuses[index] is None
+                        samples = statuses[:index] + statuses[index + 1 :]
+                        try:
+                            position_now = raft_catalog_outage_cut(
+                                before, samples, incarnation, [1, 2, 3], node
+                            )
+                        except ValueError:
+                            return None
+                        if position_now > previous:
+                            return samples, position_now
+
+                    observed = wait_until(sample_survivors, timeout_s=30)
+                    assert observed, _metadata_status_observations(
+                        cluster.last_metadata_statuses
+                    )
+                    during, cut = observed
                 else:
                     during = _quepaxa_catalog_samples(
                         cluster, incarnation, offline=node
@@ -11880,12 +11900,18 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     assert after, _metadata_status_observations(
                         cluster.last_metadata_statuses
                     )
-                    require_raft_catalog_restart(
-                        {"before": before, "cut": cut, "after": after},
-                        incarnation,
-                        [1, 2, 3],
-                        previous,
+                    assert (
+                        require_raft_catalog_restart(
+                            {"before": before, "during": during, "after": after},
+                            incarnation,
+                            [1, 2, 3],
+                            node,
+                            previous,
+                            prior_after,
+                        )
+                        == cut
                     )
+                    prior_after = after
                 else:
                     after = _quepaxa_catalog_samples(cluster, incarnation, cut=cut)
                     prior_prefix = require_quepaxa_catalog_restart(

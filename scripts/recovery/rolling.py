@@ -720,21 +720,46 @@ def _catalog_progress(previous, current):
     )
 
 
+def raft_catalog_outage_cut(before, during, incarnation, nodes, node):
+    """Cover every commit observed under the surviving leadership."""
+    if node is None or not raft_catalog_caught_up(
+        during,
+        nodes,
+        incarnation,
+        max(row["metadata_raft_commit_index"] for row in before),
+        offline=node,
+    ):
+        raise ValueError("missing Raft catalog quorum during restart")
+    survivors = [row for row in before if row["metadata_raft_local_node_id"] != node]
+    if not _catalog_progress(survivors, during):
+        raise ValueError("Raft catalog regressed during restart")
+    # A follower sampled later can already report a newer commit. Require
+    # every rejoined voter to cover it too, regardless of response order.
+    return max(row["metadata_raft_commit_index"] for row in during)
+
+
 def require_raft_catalog_restart(
-    evidence, incarnation, nodes, previous_cut, previous_after=None
+    evidence, incarnation, nodes, node, previous_cut, previous_after=None
 ):
     """Replay the stable metadata membership and applied progress around a restart."""
-    if not isinstance(evidence, dict) or evidence.keys() != {"before", "cut", "after"}:
+    if not isinstance(evidence, dict) or evidence.keys() != {
+        "before",
+        "during",
+        "after",
+    }:
         raise ValueError("missing Raft catalog restart observations")
-    before, cut, after = evidence["before"], evidence["cut"], evidence["after"]
+    before, during, after = evidence["before"], evidence["during"], evidence["after"]
     if not raft_catalog_caught_up(before, nodes, incarnation, previous_cut) or (
         previous_after is not None and not _catalog_progress(previous_after, before)
     ):
         raise ValueError("Raft catalog was not caught up before restart")
+    cut = raft_catalog_outage_cut(before, during, incarnation, nodes, node)
     if (
         not raft_catalog_caught_up(after, nodes, incarnation, cut)
-        or cut < max(row["metadata_raft_commit_index"] for row in before)
         or not _catalog_progress(before, after)
+        or not _catalog_progress(
+            during, [row for row in after if row["metadata_raft_local_node_id"] != node]
+        )
     ):
         raise ValueError("Raft catalog did not apply the restart cut")
     return cut
@@ -930,6 +955,7 @@ def check_rolling_recovery(
                     restart["raft_catalog"],
                     cluster,
                     catalog_nodes,
+                    planned_node(planned[cluster, voter]),
                     catalog_cut,
                     catalog_after,
                 )
