@@ -49,7 +49,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
-	var hidden bool
+	var hidden, interrupted bool
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey, changedEvent string
 	var commits int
@@ -118,6 +118,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if producer == correctedUnits && pending != nil && current > generation {
 				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
+			}
+			if interrupted && producer == artifact {
+				const warning = `"provenance":{"extraction_warning":"private; region_recovery=InferenceCapacityUnavailable; region_calls=0",`
+				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(warning), 1))
 			}
 			if hidden && producer == correctedUnits {
 				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655}}`
@@ -313,9 +317,15 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	check("regressed")
 	var issues []literalIssue
 	if _, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues); err != nil ||
-		len(issues) != 2 || issues[0] != (literalIssue{"pdf", 3, generation, "literal_regression"}) || issues[1].Reason != reason || commits != 0 {
+		len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 3, Generation: generation, Reason: "literal_regression"}) || issues[1].Reason != reason || commits != 0 {
 		t.Fatalf("unsafe diagnostic traversal: %v %+v", err, issues)
 	}
+	interrupted, reason, issues = true, "footer_only", nil
+	if _, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues); err != nil ||
+		len(issues) != 2 || issues[0].Reason != "literal_regression" || issues[1].Reason != reason || issues[1].Interruption != "InferenceCapacityUnavailable" || commits != 0 {
+		t.Fatalf("missing interruption or lost regression: %v %+v", err, issues)
+	}
+	interrupted = false
 	text, reason = baseline, "partial_review"
 
 	request(route+"1", nil, 400)

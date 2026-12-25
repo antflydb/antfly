@@ -150,17 +150,12 @@ func (g reviewGeometry) retainedReading() *retainedReading {
 }
 
 type reviewGeometry struct {
-	Quality   string `json:"ocr_output_quality"`
-	Width     int    `json:"ocr_rendered_width"`
-	Height    int    `json:"ocr_rendered_height"`
-	Grounding string `json:"grounded_page_json"`
-	Recovery  struct {
-		Calls     int
-		Route     string
-		Outcome   string
-		ModelHash string `json:"configured_model_sha256"`
-	} `json:"ocr_recovery"`
-	Method string `json:"method"`
+	Quality   string          `json:"ocr_output_quality"`
+	Width     int             `json:"ocr_rendered_width"`
+	Height    int             `json:"ocr_rendered_height"`
+	Grounding string          `json:"grounded_page_json"`
+	Recovery  recoveryReceipt `json:"ocr_recovery"`
+	Method    string          `json:"method"`
 }
 
 type pageGeometry struct {

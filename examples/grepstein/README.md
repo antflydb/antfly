@@ -1475,6 +1475,13 @@ summary with the publication hash means traversal finished. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
 
+A quality issue can also carry a `recovery_interruption` code, even when
+the manifest reports zero failed OCR pages. Check reader readiness and
+pending work first. Preview `selection=needs_review` with the exact key
+and reason before retrying. The hint describes an earlier interruption.
+Only Antfly can decide whether the current page is still eligible.
+Recheck the new generation against both baselines before review.
+
 The preserved stage always compares the candidate to both frozen readings.
 `v2_compared_pages` counts pages checked against v2. A difference can
 be a missing term, a repeated term, a changed cell or a change in reading

@@ -40,11 +40,12 @@ func (r correctionReceipt) valid() bool {
 }
 
 type reviewProof struct {
-	Suggestions *reviewCandidates
-	Retained    *retainedReading
-	Comparison  string             `json:"comparison_sha256,omitempty"`
-	Change      string             `json:"change,omitempty"`
-	Correction  *correctionReceipt `json:"-"`
+	Interruption string `json:"-"`
+	Suggestions  *reviewCandidates
+	Retained     *retainedReading
+	Comparison   string             `json:"comparison_sha256,omitempty"`
+	Change       string             `json:"change,omitempty"`
+	Correction   *correctionReceipt `json:"-"`
 }
 type pageVerification struct {
 	Fingerprint string `json:"source_fingerprint,omitempty"`
