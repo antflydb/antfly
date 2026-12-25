@@ -12006,10 +12006,12 @@ pub const Node = struct {
         var max_tokens = try validateReadMaxTokens(request.max_tokens);
         const inline_source_cap = readInlineSourceByteCap(self);
         var inline_source_bytes: usize = 0;
+        var inline_images: usize = 0;
         for (request.images) |url| {
             inline_source_bytes = try addReadInlineSourceBytes(inline_source_bytes, url, inline_source_cap);
+            if (data_uri_mod.hasScheme(url)) inline_images += 1;
         }
-        const admission = readRequestAdmission(self, request.images.len, inline_source_bytes, max_tokens);
+        const admission = readRequestAdmission(self, request.images.len, inline_source_bytes, inline_images, max_tokens);
         var request_slot = try ReadRequestSlot.acquire(self, &control);
         defer request_slot.deinit();
         try self.reserveAdmissionUnits(admission.units);
@@ -24972,9 +24974,13 @@ pub const Node = struct {
         const cfg = readers_api.Config{ .provider = .apple, .recognition_level = body.recognition_level, .recognition_languages = body.recognition_languages, .uses_language_correction = body.uses_language_correction };
         cfg.validate() catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Invalid OCR recognition options" });
         var source_bytes: usize = 0;
-        for (body.images) |item| source_bytes = addReadInlineSourceBytes(source_bytes, item.url, readInlineSourceByteCap(self)) catch
-            return ctx.status(413).json(.{ .@"error" = "BATCH_TOO_LARGE", .message = "Inline image sources exceed server capacity" });
-        const admission = readRequestAdmission(self, body.images.len, source_bytes, null);
+        var inline_images: usize = 0;
+        for (body.images) |item| {
+            source_bytes = addReadInlineSourceBytes(source_bytes, item.url, readInlineSourceByteCap(self)) catch
+                return ctx.status(413).json(.{ .@"error" = "BATCH_TOO_LARGE", .message = "Inline image sources exceed server capacity" });
+            if (data_uri_mod.hasScheme(item.url)) inline_images += 1;
+        }
+        const admission = readRequestAdmission(self, body.images.len, source_bytes, inline_images, null);
         if (try self.acquireSlotUnits(ctx, admission.units)) |response| return response;
         defer self.releaseSlotUnits(admission.units);
         const limits = self.config.generation_budget_overrides.apply(self.defaultGenerationLimits(.cpu));
@@ -26786,7 +26792,9 @@ pub const Node = struct {
         }
         const inline_source_cap = readInlineSourceByteCap(self);
         var inline_source_bytes: usize = 0;
+        var inline_images: usize = 0;
         for ((body.images orelse @as([]const api.ImageURL, &.{})), attachment_indexes) |image, attachment_index| {
+            if (attachment_index != null or data_uri_mod.hasScheme(image.url)) inline_images += 1;
             if (attachment_index) |index| {
                 inline_source_bytes = std.math.add(usize, inline_source_bytes, attachments[index].data.len) catch
                     return ctx.status(413).json(.{
@@ -26806,7 +26814,7 @@ pub const Node = struct {
                     });
             }
         }
-        const admission = readRequestAdmission(self, (body.images orelse @as([]const api.ImageURL, &.{})).len, inline_source_bytes, max_tokens);
+        const admission = readRequestAdmission(self, (body.images orelse @as([]const api.ImageURL, &.{})).len, inline_source_bytes, inline_images, max_tokens);
         // Keep the response allowance separate from the image decode budget.
         const initial_units = if (hosted_reader != null) admission.units +| hosted_ocr_initial_response_units else admission.units;
         if (try self.acquireSlotUnits(ctx, initial_units)) |resp| return resp;
@@ -39505,6 +39513,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         32,
         null,
         0,
+        0,
     );
     try std.testing.expectEqual(default_max_read_batch_bytes, batch.byte_cap);
     try std.testing.expectEqual(default_max_read_batch_bytes, batch.resident_byte_cap);
@@ -39516,6 +39525,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         default_max_request_media_bytes,
         32,
         null,
+        0,
         0,
     );
     try std.testing.expectEqual(default_max_request_media_bytes, single.byte_cap);
@@ -39529,6 +39539,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         4,
         null,
         0,
+        0,
     );
     try std.testing.expectEqual(2 * read_admission_bytes_per_unit, small_capacity.byte_cap);
     try std.testing.expectEqual(2 * read_admission_bytes_per_unit, small_capacity.resident_byte_cap);
@@ -39541,6 +39552,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         32,
         null,
         0,
+        0,
     );
     try std.testing.expectEqual(16 * read_admission_bytes_per_unit, overflow.byte_cap);
     var admission = inference_admission_mod.InferenceAdmission.init(32);
@@ -39552,9 +39564,9 @@ test "read admission reserves default batch bytes and image pressure without ove
         single.decoded_pixel_cap,
     );
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), small_capacity.decoded_pixel_cap);
-    const dimension_limited = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, 2048, 0);
+    const dimension_limited = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, 2048, 0, 0);
     try std.testing.expectEqual(@as(usize, 2 * 2048 * 2048), dimension_limited.decoded_pixel_cap);
-    const unlimited_admission = readRequestAdmissionForLimits(max_read_batch_images, default_max_read_batch_bytes, default_max_request_media_bytes, 0, null, 0);
+    const unlimited_admission = readRequestAdmissionForLimits(max_read_batch_images, default_max_read_batch_bytes, default_max_request_media_bytes, 0, null, 0, 0);
     try std.testing.expectEqual(default_max_read_decoded_working_bytes / read_decoded_working_bytes_per_pixel, unlimited_admission.decoded_pixel_cap);
 
     const boundary = readRequestAdmissionForLimits(
@@ -39564,6 +39576,7 @@ test "read admission reserves default batch bytes and image pressure without ove
         4,
         null,
         read_admission_bytes_per_unit,
+        0,
     );
     try std.testing.expectEqual(2 * read_admission_bytes_per_unit, boundary.resident_byte_cap);
     try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), boundary.decoded_pixel_cap);
@@ -39583,12 +39596,30 @@ test "resident encoded image admission does not reserve a second download copy" 
         8,
         null,
         encoded_bytes,
+        0,
     );
 
     try std.testing.expectEqual(encoded_bytes, resident.byte_cap);
     try std.testing.expectEqual(encoded_bytes, resident.resident_byte_cap);
     try std.testing.expect(url_shaped.resident_byte_cap > resident.resident_byte_cap);
     try std.testing.expect(resident.decoded_pixel_cap > url_shaped.decoded_pixel_cap);
+}
+
+test "an inline read page reserves no download and decodes up to the image pixel limit" {
+    // A 4,800 x 6,400 page sent as a 3,073,000-byte data URI at the default
+    // 32 work units. Reserving a 100 MiB download beside it left 26.8 Mpx.
+    const page_pixels: usize = 4800 * 6400;
+    const source_bytes: usize = 3_073_000;
+    const as_remote = readRequestAdmissionForLimits(1, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 0);
+    const inline_page = readRequestAdmissionForLimits(1, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 1);
+    try std.testing.expect(as_remote.decoded_pixel_cap < page_pixels);
+    try std.testing.expectEqual(source_bytes, inline_page.byte_cap);
+    try std.testing.expectEqual(2 * source_bytes, inline_page.resident_byte_cap);
+    try std.testing.expect(inline_page.decoded_pixel_cap >= page_pixels);
+    // A request with one inline page and one remote page still reserves the
+    // remote page's download.
+    const mixed = readRequestAdmissionForLimits(2, default_max_read_batch_bytes, default_max_request_media_bytes, 32, null, source_bytes, 1);
+    try std.testing.expectEqual(source_bytes + default_max_request_media_bytes, mixed.byte_cap);
 }
 
 test "remote and inline media reserve distinct resident peaks before download" {
@@ -41347,7 +41378,7 @@ test "Qwen3-VL direct read rejects insufficient generation capacity before fetch
         .images = &.{"data:image/png;base64,bm90LWFuLWltYWdl"},
         .inline_content_trust = .trusted_internal,
     };
-    try std.testing.expectEqual(@as(usize, 1), readRequestAdmission(&node, 1, request.images[0].len, null).units);
+    try std.testing.expectEqual(@as(usize, 1), readRequestAdmission(&node, 1, request.images[0].len, 1, null).units);
     {
         // Admission clamps a request to total capacity. Hold a competing slot
         // so the read's initial unit fits but its generation expansion cannot.
@@ -50270,12 +50301,22 @@ fn readRequestAdmissionForLimits(
     max_concurrent_units: usize,
     max_image_dimension: ?u32,
     inline_source_bytes: usize,
+    // Images whose encoded bytes arrive inline (data URIs and attachments).
+    // Each decodes to at most its source bytes, so it reserves no download.
+    inline_image_count: usize,
 ) ReadRequestAdmission {
     const capacity_bytes = if (max_concurrent_units == 0)
         configured_batch_byte_cap
     else
         std.math.mul(usize, max_concurrent_units, read_admission_bytes_per_unit) catch std.math.maxInt(usize);
-    const aggregate_image_cap = std.math.mul(usize, image_count, configured_per_image_byte_cap) catch std.math.maxInt(usize);
+    const remote_image_cap = std.math.mul(usize, image_count -| inline_image_count, configured_per_image_byte_cap) catch std.math.maxInt(usize);
+    // A data-URI page used to reserve a whole download beside its inline
+    // source, which took 100 MiB from its decode budget: a 30.7 Mpx page
+    // under the 32 Mi pixel image limit answered 413 IMAGE_BATCH_TOO_LARGE.
+    const aggregate_image_cap = if (inline_image_count == 0)
+        remote_image_cap
+    else
+        std.math.add(usize, remote_image_cap, inline_source_bytes) catch std.math.maxInt(usize);
     // Leave bounded admission capacity for decoded image working memory.
     // Consuming the whole envelope with a worst-case encoded reservation gives
     // every image a zero-pixel ceiling before its real dimensions are known.
@@ -50355,6 +50396,7 @@ fn readRequestAdmission(
     self: *const Node,
     image_count: usize,
     inline_source_bytes: usize,
+    inline_image_count: usize,
     max_tokens: ?usize,
 ) ReadRequestAdmission {
     const security = effectiveRequestContentSecurity(self);
@@ -50368,6 +50410,7 @@ fn readRequestAdmission(
         self.inference_admission.capacity,
         security.max_image_dimension,
         inline_source_bytes,
+        inline_image_count,
     );
     admission.units = @max(admission.units, estimateReadAdmissionUnits(image_count, max_tokens));
     return admission;
@@ -59565,7 +59608,7 @@ test "reader media budget admits a full scan independently of single request con
         .content_security = .{ .max_image_dimension = 2048, .max_download_size_bytes = 12 * 1024 * 1024 },
     });
     defer node.deinit();
-    const admission = readRequestAdmission(&node, 1, 0, 1024);
+    const admission = readRequestAdmission(&node, 1, 0, 0, 1024);
     try std.testing.expect(admission.decoded_pixel_cap >= 2048 * 2048);
     try node.inference_admission.acquireRequestSlot();
     defer node.inference_admission.releaseRequestSlot();
