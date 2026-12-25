@@ -4259,24 +4259,45 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertIn("desc.enrolled_file_idorelsereturn", verify)
         self.assertNotIn(".enrolled_file_id=", verify)
 
-    def test_offline_rewrap_uses_shared_native_command(self):
+    def test_recovery_commands_use_shared_native_verifiers(self):
         scripts = ROOT.parents[1] / "scripts"
         paths = [*scripts.glob("*.py"), *(scripts / "recovery").rglob("*.py")]
-        commands = []
+        owners = {
+            "rewrap-directory-primary": "recovery/envelope_rotation.py",
+            "verify-manifest": "recovery/repository.py",
+        }
+        commands = {command: [] for command in owners}
+        consumers = set()
         for path in paths:
             if path.name.startswith("test_"):
                 continue
             source = path.read_text()
-            if "rewrap-directory-primary" not in source:
+            if not any(
+                name in source for name in (*owners, "verify_native_repository")
+            ):
                 continue
+            relative = path.relative_to(scripts).as_posix()
+            calls = set()
             for node in ast.walk(ast.parse(source)):
-                if (
-                    isinstance(node, ast.Constant)
-                    and isinstance(node.value, str)
-                    and "rewrap-directory-primary" in node.value
-                ):
-                    commands.append(path.relative_to(scripts).as_posix())
-        self.assertEqual(commands, ["recovery/envelope_rotation.py"])
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for command in owners:
+                        if command in node.value:
+                            commands[command].append(relative)
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        calls.add(node.func.id)
+                    elif isinstance(node.func, ast.Attribute):
+                        calls.add(node.func.attr)
+            if "verify_native_repository" in calls:
+                consumers.add(relative)
+                with self.subTest(consumer=relative):
+                    self.assertTrue({"native_authorities", "pin_executable"} <= calls)
+        for command, owner in owners.items():
+            with self.subTest(command=command):
+                self.assertEqual(commands[command], [owner])
+        self.assertTrue(
+            {"stage_native_recovery.py", "verify_retained_backup_keys.py"} <= consumers
+        )
 
     def test_offline_rewrap_logged_stores_share_locked_reconciliation(self):
         scripts = ROOT.parents[1] / "scripts"
