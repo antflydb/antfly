@@ -1409,6 +1409,9 @@ pub const Detail = enum(c_int) {
     row_policy_topology_unsupported = 1277,
     address_unavailable = 1278,
     unsupported_raft_batch_protocol_version = 1279,
+    invalid_azure_url = 1280,
+    azure_connection_not_found_or_out_of_scope = 1281,
+    ambiguous_azure_connection = 1282,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1547,6 +1550,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
         error.AmbiguousGcsConnection => status(.invalid_argument, .ambiguous_gcs_connection),
+        error.InvalidAzureUrl => status(.invalid_argument, .invalid_azure_url),
+        error.AzureConnectionNotFoundOrOutOfScope => status(.forbidden, .azure_connection_not_found_or_out_of_scope),
+        error.AmbiguousAzureConnection => status(.invalid_argument, .ambiguous_azure_connection),
         error.InvalidConnectionCredentials => status(.invalid_argument, .invalid_connection_credentials),
         error.InvalidDocumentSource => status(.invalid_argument, .invalid_document_source),
         error.UnsupportedDocumentFormat => status(.invalid_argument, .unsupported_document_format),
@@ -2997,6 +3003,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
         .ambiguous_gcs_connection => "AmbiguousGcsConnection",
+        .invalid_azure_url => "InvalidAzureUrl",
+        .azure_connection_not_found_or_out_of_scope => "AzureConnectionNotFoundOrOutOfScope",
+        .ambiguous_azure_connection => "AmbiguousAzureConnection",
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
@@ -4801,7 +4810,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }

@@ -5493,7 +5493,7 @@ pub const ApiHttpServer = struct {
                 const namespace = try std.fmt.allocPrint(alloc, "{s}/document-jobs", .{configured.implementation.prefix});
                 alloc.free(configured.implementation.prefix);
                 configured.implementation.prefix = namespace;
-                configured.implementation.shared_namespace = configured.opened.s3_client != null or configured.opened.gcs_client != null;
+                configured.implementation.shared_namespace = configured.opened.s3_client != null or configured.opened.gcs_client != null or configured.opened.azure_client != null;
                 const locator = configured.locator;
                 const identity = try std.json.Stringify.valueAlloc(alloc, .{ .protocol = locator.protocol, .bucket = locator.bucket, .prefix = namespace, .root = locator.root, .tls = locator.tls }, .{});
                 defer alloc.free(identity);
