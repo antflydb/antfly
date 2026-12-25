@@ -6023,10 +6023,11 @@ test "a routed-expert Gemma request at its context limit is charged a layer at a
     const f16_grown = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 4_000, 896, .split_swa_ring);
     try std.testing.expect(int4.kv_bytes != 0 and f16_grown.kv_bytes > served.kv_bytes);
     // CUDA has no ring: a request this short keeps every row it writes, each
-    // layer at its own geometry, and full history is the pool's widest row.
+    // layer at its own geometry at the request's page-aligned length (4,364
+    // tokens are 4,368 rows), and full history is the pool's widest row.
     const cuda_ring = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
     const cuda_full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .full_history);
-    try std.testing.expectEqual(@as(usize, 5 * 4_400 * 4_096 + 25 * 4_400 * 8_192), cuda_ring.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 5 * 4_368 * 4_096 + 25 * 4_368 * 8_192), cuda_ring.kv_bytes);
     try std.testing.expectEqual(@as(usize, 30 * 4_368 * 16_384), cuda_full.kv_bytes);
 }
 
