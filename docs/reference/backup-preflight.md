@@ -875,8 +875,30 @@ published files. Include the reference, manifest, seal, attestation and
 all selected blobs once. For multiple generations, use each generation's
 members separately. Compare with the staging output before approving
 the pin. Runtime files created by an opener are outside that publication.
-Discard an interrupted staging directory and start with a new one.
 The command leaves keyrings and verifier policy outside the repository.
+
+For bounded transfers, add `--max-copy-bytes N` with a positive byte
+count. Each invocation copies at most N new blob bytes. Metadata and
+verification reads are outside this budget. Exit 3 with `status: pending`
+reports the current inventory ref and `copied_blob_bytes` for this call.
+No refs are published while pending.
+
+If staging stops before completion, repeat the command with `--resume`
+and the same approved inventory digest, ordered references, reference
+file path and destination. Keep the original snapshot mounted read-only.
+Use a private directory owned by the recovery identity on a filesystem
+that supports directory locking, directory sync and atomic rename. Keep
+other writers and repository openers out of the workspace.
+
+The staging marker identifies the interrupted selection. It grants no
+trust in the copied bytes. The command copies missing blob tails, checks
+metadata against the source and reauthenticates every staged object and
+signature. It rejects unexpected entries, links and mismatched metadata.
+If publication was interrupted after the refs rename and the marker is
+still present, retrying verifies the published files in place. If the
+marker is gone and you lost the success report, or the staged bytes fail
+verification, start in a new directory. Never use the presence of refs
+alone as a recovery receipt.
 
 For the drill, configure a fresh cluster with the historical verifier,
 the archive recovery keys and a fresh destination primary policy. Restore

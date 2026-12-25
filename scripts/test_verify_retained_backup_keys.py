@@ -5682,6 +5682,16 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "case",
     [
+        "bounded_copy",
+        "invalid_budget",
+        "resume_partial",
+        "resume_corrupt",
+        "resume_extra",
+        "resume_link",
+        "resume_alias",
+        "resume_wrong_plan",
+        "resume_busy",
+        "resume_published",
         "published",
         "retained_ref",
         "stale_inventory",
@@ -5775,7 +5785,8 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
 
     def verify(command, timeout):
         assert timeout > 0
-        assert not (dest / "refs/daily").exists()
+        if case != "resume_published":
+            assert not (dest / "refs/daily").exists()
         if command[3] == "verify-manifest":
             assert (
                 command[command.index("--manifest") + 1] == dest / "manifests" / digest
@@ -5808,26 +5819,107 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         (root / "manifests" / digest).write_bytes(b"{}")
     if case == "stale_inventory":
         inventory.write_bytes(inventory.read_bytes() + b" ")
-    status = staging.main(
-        [
-            str(inventory),
-            "--inventory-sha256",
-            pin,
-            "--ref",
-            "daily:1",
-            "--destination",
-            str(dest),
-            "--antfly",
-            "antfly",
-            "--manifest-openssl-library",
-            "libcrypto",
-            "--native-catalog-keyring",
-            str(tmp_path / "catalog"),
-            "--archive-keyring",
-            str(tmp_path / "shards"),
-            *extra,
-        ]
-    )
+    arguments = [
+        str(inventory),
+        "--inventory-sha256",
+        pin,
+        "--ref",
+        "daily:1",
+        "--destination",
+        str(dest),
+        "--antfly",
+        "antfly",
+        "--manifest-openssl-library",
+        "libcrypto",
+        "--native-catalog-keyring",
+        str(tmp_path / "catalog"),
+        "--archive-keyring",
+        str(tmp_path / "shards"),
+        *extra,
+    ]
+    if case == "invalid_budget":
+        arguments.extend(["--max-copy-bytes", "0"])
+    if case == "bounded_copy":
+        total = sum(path.stat().st_size for path in reports)
+        arguments.extend(["--max-copy-bytes", "4"])
+        for copied in range(4, total, 4):
+            assert staging.main(arguments) == 3
+            progress = json.loads(capsys.readouterr().out)
+            assert progress == dict(
+                version=1,
+                status="pending",
+                ref="daily:1",
+                inventory_sha256=pin,
+                copied_blob_bytes=4,
+            )
+            assert not (dest / "refs").exists()
+            assert (
+                sum(p.stat().st_size for p in (dest / "blobs/sha256").iterdir())
+                == copied
+            )
+            if copied == 4:
+                arguments.append("--resume")
+        case = "published"
+    if case.startswith("resume_"):
+        import os
+        from recovery import staging as workspace
+
+        def stop(*args):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            if case == "resume_published":
+                sync = workspace.sync_directory
+
+                def stop_after_rename(path):
+                    if (dest / "refs").exists():
+                        raise OSError("sync interrupted")
+                    sync(path)
+
+                patch.setattr(workspace, "sync_directory", stop_after_rename)
+                assert staging.main(arguments) == 2
+                assert (dest / "refs/daily").read_bytes() == original
+                capsys.readouterr()
+            else:
+                patch.setattr(staging, "verify_native_repository", stop)
+                with pytest.raises(KeyboardInterrupt):
+                    staging.main(arguments)
+                assert not (dest / "refs").exists()
+        arguments.append("--resume")
+        blob = next((dest / "blobs/sha256").iterdir())
+        inode = blob.stat().st_ino
+        data = blob.read_bytes()
+        if case == "resume_partial":
+            blob.write_bytes(data[:2])
+            (dest / "refs.pending/daily").write_bytes(original[:8])
+        elif case == "resume_corrupt":
+            blob.write_bytes(b"x" * len(data))
+        elif case == "resume_extra":
+            (dest / "refs.pending/other").write_bytes(original)
+        elif case == "resume_link":
+            blob.unlink()
+            blob.symlink_to(root / "blobs/sha256" / blob.name)
+        elif case == "resume_alias":
+            os.link(blob, tmp_path / "alias")
+        elif case == "resume_wrong_plan":
+            arguments.extend(["--reference-file", str(ref)])
+        elif case == "resume_busy":
+            import fcntl
+
+            fd = os.open(dest, os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                assert staging.main(arguments) == 2
+                assert not (dest / "refs").exists()
+                capsys.readouterr()
+            finally:
+                os.close(fd)
+    status = staging.main(arguments)
+    if case in ("resume_partial", "resume_published", "resume_busy"):
+        assert blob.stat().st_ino == inode
+        assert blob.read_bytes() == data
+        assert not list(dest.glob(".antfly-stage-*"))
+        case = "published"
     console = capsys.readouterr()
     if case in ("published", "retained_ref", "profile"):
         assert status == 0, console.err
@@ -5853,7 +5945,10 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         assert status == 2
         assert not console.out
         assert str(tmp_path) not in console.err
-        if case == "existing":
+        if case.startswith("resume_"):
+            assert dest.is_dir()
+            assert not (dest / "refs").exists()
+        elif case == "existing":
             assert (dest / "preserve").read_text() == "keep"
         else:
             assert not dest.exists()

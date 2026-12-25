@@ -1,0 +1,176 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Private, restartable workspace for native recovery publication."""
+
+import fcntl
+import os
+import shutil
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class NativeStage:
+    def __init__(self, root, plan, resume, limit):
+        if limit is not None and limit <= 0:
+            raise ValueError("expected positive copy budget")
+        self.limit = limit
+        self.copied = 0
+        self.root = root
+        self.marker = root / (".antfly-stage-v1-" + plan)
+        self.resume = resume
+        self.directories = {}
+        self.files = set()
+
+    def check(self, path, kind):
+        info = path.lstat()
+        if (
+            not kind(info.st_mode)
+            or info.st_dev != self.device
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe staging path")
+        return info
+
+    @contextmanager
+    def locked(self):
+        if not self.resume:
+            self.root.mkdir(mode=0o700)
+        fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            self.device = info.st_dev
+            self.directories[self.root] = info.st_ino
+            if self.check(self.root, stat.S_ISDIR).st_ino != info.st_ino:
+                raise ValueError("staging directory replaced")
+            if not self.resume:
+                self.marker.mkdir(mode=0o700)
+                sync_directory(self.root)
+                sync_directory(self.root.parent)
+            self.directories[self.marker] = self.check(self.marker, stat.S_ISDIR).st_ino
+            self.published = (self.root / "refs").exists()
+            self.refs = Path("refs" if self.published else "refs.pending")
+            try:
+                yield
+            except Exception:
+                if (
+                    not self.resume
+                    and not (self.root / "refs").exists()
+                    and os.path.samestat(info, self.root.lstat())
+                ):
+                    shutil.rmtree(self.root)
+                raise
+        finally:
+            os.close(fd)
+
+    def directory(self, path):
+        if path in self.directories:
+            return
+        self.directory(path.parent)
+        if not self.published:
+            path.mkdir(mode=0o700, exist_ok=self.resume)
+        self.directories[path] = self.check(path, stat.S_ISDIR).st_ino
+
+    @contextmanager
+    def output(self, relative, size):
+        path = self.root / relative
+        self.directory(path.parent)
+        if path in self.files:
+            raise ValueError("duplicate staged path")
+        self.files.add(path)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            info = self.check(path, stat.S_ISREG)
+        except FileNotFoundError:
+            if self.published:
+                raise
+            fd = os.open(path, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            if (
+                not self.resume
+                or info.st_nlink != 1
+                or info.st_size > size
+                or (self.published and info.st_size != size)
+            ):
+                raise ValueError("invalid staged file")
+            fd = os.open(path, flags | (os.O_RDONLY if self.published else os.O_RDWR))
+        with os.fdopen(fd, "rb" if self.published else "r+b") as stream:
+            if not os.path.samestat(os.fstat(fd), self.check(path, stat.S_ISREG)):
+                raise ValueError("staged file replaced")
+            yield stream
+            if not self.published:
+                stream.flush()
+                os.fsync(fd)
+
+    def metadata(self, relative, data):
+        with self.output(relative, len(data)) as stream:
+            prefix = stream.read(len(data) + 1)
+            if not data.startswith(prefix):
+                raise ValueError("staged metadata differs")
+            if len(prefix) < len(data):
+                stream.write(data[len(prefix) :])
+        return self.root / relative
+
+    def blob(self, relative, reader, size):
+        # The repository verifier authenticates the whole file, including
+        # the reused prefix, before any reference becomes visible.
+        with self.output(relative, size) as stream:
+            offset = stream.seek(0, os.SEEK_END)
+            reader.seek(offset)
+            end = size
+            if self.limit is not None:
+                end = min(end, offset + self.limit - self.copied)
+            while offset < end:
+                chunk = reader.read(min(end - offset, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("short object")
+                stream.write(chunk)
+                offset += len(chunk)
+                self.copied += len(chunk)
+        return offset == size
+
+    def sync(self):
+        for path in reversed(self.directories):
+            sync_directory(path)
+
+    def publish(self, validate):
+        # Compare actual names, including their spelling on case-folding
+        # volumes. Never publish extra refs from an interrupted workspace.
+        self.sync()
+        entries = set()
+        for path, inode in self.directories.items():
+            if self.check(path, stat.S_ISDIR).st_ino != inode:
+                raise ValueError("staging directory changed")
+            entries.update(path.iterdir())
+        if entries != (self.files | set(self.directories)) - {self.root}:
+            raise ValueError("unexpected staged entries")
+        if not validate():
+            raise ValueError("recovery inputs changed")
+        if not self.published:
+            (self.root / self.refs).rename(self.root / "refs")
+            sync_directory(self.root)
+        self.marker.rmdir()
+        sync_directory(self.root)

@@ -1033,22 +1033,43 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     )
                 )
 
-            def stage_generations(destination, names):
-                staged = subprocess.run(
-                    [
-                        sys.executable,
-                        script.with_name("stage_native_recovery.py"),
-                        inventory,
-                        "--inventory-sha256",
-                        hashlib.sha256(inventory.read_bytes()).hexdigest(),
-                        *(arg for name in names for arg in ("--ref", name)),
-                        "--destination",
-                        destination,
-                        *recovery_options,
-                    ],
-                    capture_output=True,
-                    timeout=45,
-                )
+            def stage_generations(destination, names, *, interrupt=False):
+                command = [
+                    sys.executable,
+                    script.with_name("stage_native_recovery.py"),
+                    inventory,
+                    "--inventory-sha256",
+                    hashlib.sha256(inventory.read_bytes()).hexdigest(),
+                    *(arg for name in names for arg in ("--ref", name)),
+                    "--destination",
+                    destination,
+                    *recovery_options,
+                ]
+                if interrupt:
+                    # Exit after the first copy without running cleanup handlers.
+                    stopped = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import os, sys; "
+                            "sys.path.insert(0, os.path.dirname(sys.argv.pop(1))); "
+                            "import stage_native_recovery as staging; "
+                            "staging.verify_native_repository = lambda *args: os._exit(73); "
+                            "sys.exit(staging.main())",
+                            *command[1:],
+                        ],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                    assert stopped.returncode == 73, stopped.stderr
+                    assert not (destination / "refs").exists()
+                    copied = next((destination / "blobs/sha256").iterdir())
+                    before = copied.stat()
+                    command.append("--resume")
+                staged = subprocess.run(command, capture_output=True, timeout=45)
+                if interrupt:
+                    assert copied.stat().st_ino == before.st_ino
+                    assert copied.stat().st_mtime_ns == before.st_mtime_ns
                 assert staged.returncode == 0, staged.stderr
                 result = json.loads(staged.stdout)
                 assert result["status"] == "staged"
@@ -1074,7 +1095,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             # independent repository and audit all distinct retained bytes.
             pin_repository()
             retained = tmp_path / "retained"
-            stage_generations(retained, generations)
+            stage_generations(retained, generations, interrupt=True)
             repository = retained
             pin_repository()
             audit = subprocess.run(

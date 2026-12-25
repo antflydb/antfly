@@ -20,7 +20,6 @@ import argparse
 import hashlib
 import json
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from recovery.authority import (
     pin_file,
     read_pinned,
 )
+from recovery.staging import NativeStage
 from recovery.native import generation_digest
 from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, recovery_generation
@@ -120,36 +120,36 @@ def stage(args):
             {"catalog_keyring", "shard_keyring", "policy"},
         )
     destination = args.destination.absolute()
-    destination.mkdir(mode=0o700)
-    try:
-        for name in (
-            "manifests",
-            "seals",
-            "blobs/sha256",
-            "signatures.pending",
-            "refs.pending",
-        ):
-            (destination / name).mkdir(parents=True)
+    plan = hashlib.sha256(
+        canonical(
+            [
+                args.inventory_sha256,
+                refs,
+                str(args.reference_file.absolute()) if args.reference_file else None,
+            ]
+        )
+    ).hexdigest()
+    workspace = NativeStage(destination, plan, args.resume, args.max_copy_bytes)
+    with workspace.locked():
         copied, blob_reports = set(), {}
-        results = [
-            stage_generation(
-                args, copies[ref], destination, observed, copied, blob_reports
+        results = []
+        for ref in refs:
+            result = stage_generation(
+                args, copies[ref], workspace, observed, copied, blob_reports
             )
-            for ref in refs
-        ]
-        if not current_generations(observed):
-            raise ValueError("recovery inputs changed")
-        for result in results:
-            digest = result["manifest_sha256"]
-            attestation = destination / attestation_path(
-                result["manifest_policy_generation"], digest
-            )
-            attestation.parent.mkdir(parents=True, exist_ok=True)
-            (destination / "signatures.pending" / digest).rename(attestation)
-        (destination / "signatures.pending").rmdir()
-        # Publish the whole set in one directory rename. No restore can
-        # resolve an earlier ref while a later signature is still pending.
-        (destination / "refs.pending").rename(destination / "refs")
+            if result is None:
+                workspace.sync()
+                if not current_generations(observed):
+                    raise ValueError("recovery inputs changed")
+                return {
+                    "version": 1,
+                    "status": "pending",
+                    "inventory_sha256": args.inventory_sha256,
+                    "ref": ref,
+                    "copied_blob_bytes": workspace.copied,
+                }
+            results.append(result)
+        workspace.publish(lambda: current_generations(observed))
         if len(results) == 1:
             return results[0]
         return {
@@ -159,12 +159,10 @@ def stage(args):
             "blob_count": len(copied),
             "generations": results,
         }
-    except BaseException:
-        shutil.rmtree(destination)
-        raise
 
 
-def stage_generation(args, copy, destination, observed, copied, blob_reports):
+def stage_generation(args, copy, workspace, observed, copied, blob_reports):
+    destination = workspace.root
     if "recovery_profile" in copy:
         if copy["recovery_profile"] not in args.native_profiles:
             raise ValueError("missing recovery profile")
@@ -183,18 +181,14 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
     signature = read_pinned(
         args.inventory.parent / copy["signature_set"], observed, 65536
     )
-    # Exclusive creation also catches backup IDs that collide on the
-    # destination filesystem, including case-insensitive volumes.
-    unpublished = destination / "refs.pending" / manifest["backup_id"]
-    with unpublished.open("xb") as writer:
-        writer.write(ref)
+    unpublished = workspace.metadata(workspace.refs / manifest["backup_id"], ref)
     observed.append(recovery_generation(unpublished))
-    (destination / "manifests" / digest).write_bytes(encoded)
-    staged_seal = destination / "seals" / digest
-    staged_seal.write_bytes(seal)
+    workspace.metadata(Path("manifests") / digest, encoded)
+    staged_seal = workspace.metadata(Path("seals") / digest, seal)
     observed.append(recovery_generation(staged_seal))
-    pending = destination / "signatures.pending" / digest
-    pending.write_bytes(signature)
+    signature_path = workspace.metadata(
+        attestation_path(copy["manifest_trust"]["generation"], digest), signature
+    )
     for obj in objects:
         relative = Path("blobs/sha256") / obj["content_sha256"]
         source = root / relative
@@ -208,22 +202,15 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
         if relative in copied:
             continue
         copied.add(relative)
-        with (
-            open_pinned(pins) as (reader, _),
-            (destination / relative).open("xb") as writer,
-        ):
-            remaining = size
-            while remaining:
-                chunk = reader.read(min(remaining, 1024 * 1024))
-                if not chunk:
-                    raise ValueError("short object")
-                writer.write(chunk)
-                remaining -= len(chunk)
+        with open_pinned(pins) as (reader, _):
+            complete = workspace.blob(relative, reader, size)
+        if not complete:
+            return None
     # Reuse the retirement verifier on the destination, including the
     # trusted policy, both signatures and every authenticated AFE stream.
     verified = {}
     report = verify_native_repository(
-        {**copy, "signature_set": str(pending)},
+        {**copy, "signature_set": str(signature_path)},
         args,
         destination,
         verified,
@@ -267,6 +254,11 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Revalidate and continue an interrupted private staging directory",
+    )
     parser.add_argument("--inventory-sha256", required=True)
     parser.add_argument(
         "--ref",
@@ -286,6 +278,11 @@ def main(argv=None):
     parser.add_argument(
         "--timeout", type=int, default=900, help="Authentication timeout in seconds"
     )
+    parser.add_argument(
+        "--max-copy-bytes",
+        type=int,
+        help="Stop after copying this many new blob bytes and return pending (exit 3)",
+    )
     parser.add_argument("--max-input-bytes", type=int)
     parser.add_argument("--max-expanded-bytes", type=int)
     parser.set_defaults(retiring_keys=())
@@ -295,7 +292,7 @@ def main(argv=None):
         print("Native recovery staging unverified", file=sys.stderr)
         return 2
     print(json.dumps(report, sort_keys=True))
-    return 0
+    return 3 if report["status"] == "pending" else 0
 
 
 if __name__ == "__main__":
