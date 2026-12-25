@@ -49,10 +49,12 @@ case $kind in
     # GGUF directory has no tokenizer.json. The loader refuses artifacts
     # outside the model root (symlinks out of it), so serve a sibling
     # directory in the store of hard links: the GGUF and the safetensors
-    # snapshot's tokenizer files, no copies.
+    # snapshot's tokenizer files, no copies. Text only: with the vision
+    # projector beside it the directory resolves to the projector's
+    # architecture (`clip`).
     if [ ! -e "$store/$om/tokenizer.json" ]; then
       served=$om-served; mkdir -p "$store/$served"
-      for f in "$store/$om"/*.gguf "$store/$om/model_manifest.json" \
+      for f in "$store/$om"/text-*.gguf "$store/$om/model_manifest.json" \
         "$store/google/diffusiongemma-26B-A4B-it/tokenizer.json" "$store/google/diffusiongemma-26B-A4B-it/tokenizer_config.json"; do
         [ -e "$store/$served/$(basename "$f")" ] || ln "$f" "$store/$served/$(basename "$f")"
       done

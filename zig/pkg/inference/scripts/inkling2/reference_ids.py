@@ -75,7 +75,11 @@ if model == "llama":
     )
     ref = answer["tokens"]
     tops = [
-        {str(t["id"]): t["logprob"] for t in step.get("top_probs", [])}
+        # llama-server names the list top_logprobs (top_probs before).
+        {
+            str(t["id"]): t["logprob"]
+            for t in step.get("top_logprobs") or step.get("top_probs") or []
+        }
         for step in answer.get("completion_probabilities", [])
     ]
 else:
