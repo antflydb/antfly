@@ -78,6 +78,7 @@ pub const Client = struct {
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
     group_id: u64 = 0,
+    telemetry_statement_id: u64 = 0,
 
     fn create(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !*Client {
         // Table names are escaped at the path boundary, not interpolated raw.
@@ -167,6 +168,7 @@ pub const Client = struct {
         proof: sc.Proof,
         pinned: bool = false,
         published_supported: bool = false,
+        local_pin_supported: bool = false,
         placement_supported: bool = false,
         background_supported: bool = false,
         scope_pending: bool = false,
@@ -214,6 +216,8 @@ pub const Client = struct {
             value.scope_pending = reserve_scope;
             value.graph_keys_supported = parsed.value.sequence & rpc.ranked_graph_keys_capability != 0;
             value.published_supported = parsed.value.sequence & rpc.ranked_published_capability != 0;
+            const required = rpc.ranked_local_pin_capability | rpc.ranked_window_capability | rpc.ranked_published_capability;
+            value.local_pin_supported = !reserve_scope and (parsed.value.sequence & required) == required;
             value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
             value.window_capability = parsed.value.sequence & rpc.ranked_window_capability;
             value.background_supported = (parsed.value.sequence & rpc.ranked_background_capability) != 0;
@@ -225,11 +229,27 @@ pub const Client = struct {
             const short: *Client = @ptrCast(@alignCast(fence.ptr));
             const c = self.client;
             if (!std.mem.eql(u8, c.uri, short.uri) or !std.mem.eql(u8, c.route, short.route) or c.schema_version != short.schema_version) return error.RetainedReadScopeChanged;
+            try self.requestPin(.{ .operation = .ranked_pin, .sequence = self.window_capability, .schema_version = c.schema_version, .token = c.token, .ranked_capture = short.token });
+        }
+
+        pub fn pinPublished(self: *@This()) !void {
+            if (!self.local_pin_supported or self.pinned or self.scope_pending) return error.RetainedReadSequenceMismatch;
+            const c = self.client;
+            var request = rpc.Request{ .operation = .ranked_pin, .sequence = self.window_capability | rpc.ranked_local_pin_capability, .schema_version = c.schema_version, .token = c.token, .connection = c.connection };
+            const remaining = c.rpcDeadline(request) -| time.monotonicNs();
+            if (remaining == 0) return error.DeadlineExceeded;
+            request.lease_ms = @intCast(@min(5000, @max(1, remaining / std.time.ns_per_ms)));
+            try self.requestPin(request);
+        }
+
+        fn requestPin(self: *@This(), request: rpc.Request) !void {
+            const c = self.client;
             errdefer c.poisoned.store(true, .release);
-            var response = try self.invoke(c.alloc, .{ .operation = .ranked_pin, .sequence = self.window_capability, .schema_version = c.schema_version, .token = c.token, .ranked_capture = short.token });
+            var response = try self.invoke(c.alloc, request);
             defer response.deinit(c.alloc);
             var parsed = try std.json.parseFromSlice(rpc.Response, c.alloc, response.body, .{});
             defer parsed.deinit();
+            if (parsed.value.sequence != (request.sequence & rpc.ranked_local_pin_capability)) return error.InvalidRetainedReadResponse;
             const revision = parsed.value.ranked_revision orelse return error.InvalidRetainedReadResponse;
             if (revision.read_revision > revision.target_revision or (revision.read_revision < revision.target_revision and revision.publication == null)) return error.CatalogGenerationChanged;
             if (c.schema_version != 0 and revision.schema_version != c.schema_version) return error.SchemaVersionChanged;
@@ -488,13 +508,20 @@ pub const Client = struct {
         defer a.free(body);
         if (body.len > rpc.max_request_bytes) return error.InvalidRetainedReadQuery;
         var timeout_buffer: [16]u8 = undefined;
-        var header_storage: [5]http.RequestHeader = undefined;
+        var header_storage: [6]http.RequestHeader = undefined;
         header_storage[0..3].* = .{
             .{ .name = "accept", .value = @import("retained_read_page.zig").media_type },
             .{ .name = metadata.catalog_route_fence_header, .value = self.route },
             .{ .name = metadata.catalog_route_deadline_ms_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout}) },
         };
         var header_count: usize = 3;
+        // Correlation only. Never include credentials, handles or route
+        // claims in the diagnostic context or use it to select a reader.
+        var diagnostic: [20]u8 = undefined;
+        if (self.telemetry_statement_id != 0) {
+            header_storage[header_count] = .{ .name = "x-antfly-statement-id", .value = try std.fmt.bufPrint(&diagnostic, "{d}", .{self.telemetry_statement_id}) };
+            header_count += 1;
+        }
         const authority = @import("antfly_local_sources").common_relation_owner_authority;
         const owned_grant = if (self.native_descriptor) |descriptor| grant: {
             if (descriptor.kind != .temporary) break :grant null;

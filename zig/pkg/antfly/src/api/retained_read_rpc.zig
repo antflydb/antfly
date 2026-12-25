@@ -231,6 +231,40 @@ pub const ranked_window_capability: u64 = 4;
 pub const ranked_scope_capability: u64 = 8;
 pub const ranked_graph_keys_capability: u64 = 16;
 pub const ranked_published_capability: u64 = 32;
+// Only independent logical cuts can release the fence before the reply.
+pub const ranked_local_pin_capability: u64 = 64;
+
+fn localPublishedPin(input: Request) !bool {
+    if (input.operation == .ranked_pin and input.sequence & ranked_local_pin_capability != 0) {
+        if (input.sequence != (ranked_window_capability | ranked_local_pin_capability) or
+            input.ranked_capture != null or input.connection == 0) return error.InvalidRetainedReadQuery;
+        if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
+        return true;
+    }
+    if ((input.operation == .ranked_pin) != (input.ranked_capture != null)) return error.InvalidRetainedReadQuery;
+    return false;
+}
+
+test "retained read client search cohort disambiguates published pins from exported fences" {
+    var request = Request{ .operation = .ranked_pin, .connection = 1, .schema_version = 5, .sequence = ranked_local_pin_capability | ranked_window_capability };
+    try std.testing.expect(try localPublishedPin(request));
+    request.lease_ms = 5001;
+    try std.testing.expectError(error.InvalidRetainedReadLease, localPublishedPin(request));
+    request.lease_ms = 1;
+    request.connection = 0;
+    try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
+    request.connection = 1;
+    request.sequence = ranked_local_pin_capability;
+    try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
+    request.sequence |= ranked_window_capability;
+    request.ranked_capture = .{ .incarnation = 1, .sequence = 2, .slot = 3 };
+    try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
+    request.sequence = ranked_window_capability;
+    try std.testing.expect(!try localPublishedPin(request));
+    request.ranked_capture = null;
+    try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
+}
+
 pub const GraphDecisions = struct {
     token: registry.Token,
     allowed: []const bool,
@@ -241,7 +275,7 @@ fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevisio
     // using only its physical revision, even when every replica is current.
     if (revision.visibility_window != null and capabilities & ranked_window_capability == 0)
         return error.RetainedReadScopeChanged;
-    return encode(alloc, .{ .ranked_revision = revision });
+    return encode(alloc, .{ .ranked_revision = revision, .sequence = capabilities & ranked_local_pin_capability });
 }
 
 test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
@@ -311,10 +345,10 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
     if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
     // Reuse the existing body slot to preserve the strict legacy wire shape.
     // A null background body requests the pinned analyzer recipe.
+    const local_pin = try localPublishedPin(input);
     if ((input.operation != .ranked_background and (input.operation == .ranked_prepare) != (input.ranked_body != null)) or
         (input.operation == .ranked_bind_scope) != (input.ranked_scope != null) or
         (input.operation == .ranked_graph_keys) != (input.ranked_graph_keys != null) or
-        (input.operation == .ranked_pin) != (input.ranked_capture != null) or
         (input.operation == .ranked_stats) != (input.ranked_component != null) or
         (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
@@ -402,7 +436,8 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer owner.registry.close(token, scope) catch {};
             const graph_keys: u64 = if (input.sequence == ranked_scope_capability) ranked_graph_keys_capability else 0;
             const published: u64 = if (owner.source.remote_published_prefix) ranked_published_capability else 0;
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys | published });
+            const local: u64 = if (published != 0 and owner.source.remote_statement_fences_safe and input.sequence == 0) ranked_local_pin_capability else 0;
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys | published | local });
         },
         .ranked_graph_keys => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
@@ -416,7 +451,10 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
         },
         .ranked_pin => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
-            const revision = try owner.pinRanked(scope, token, input.ranked_capture.?);
+            const revision = if (local_pin)
+                try owner.pinPublished(scope, token, input.connection, deadline)
+            else
+                try owner.pinRanked(scope, token, input.ranked_capture.?);
             errdefer owner.registry.close(token, scope) catch {};
             return rankedReply(alloc, revision, input.sequence);
         },

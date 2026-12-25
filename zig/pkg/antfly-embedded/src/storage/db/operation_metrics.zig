@@ -1,0 +1,110 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+
+/// One observation per completed operation, including failed work. These
+/// are process totals. Identities and per-shard details belong in traces.
+pub const Operation = enum { query, ranked_execution, write, recovery, replay, flush, compaction, statement_admission, temporal_scan, scheduler_wait, shard_execution, retained_rpc };
+
+const names = @typeInfo(Operation).@"enum".field_names;
+const bounds_ms = [_]u64{ 1, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2500, 5000, 10000, 30000 };
+const seconds = [_][]const u8{ "0.001", "0.005", "0.01", "0.02", "0.05", "0.1", "0.2", "0.25", "0.5", "1", "2.5", "5", "10", "30", "+Inf" };
+const Counter = std.atomic.Value(u64);
+
+const Histogram = struct {
+    // Disjoint buckets keep the write path to one atomic bucket increment.
+    buckets: [bounds_ms.len + 1]Counter = @splat(.init(0)),
+    wall_ns: Counter = .init(0),
+    failures: Counter = .init(0),
+
+    fn observe(self: *Histogram, ns: u64, failed: bool) void {
+        const index = for (bounds_ms, 0..) |ms, i| {
+            if (ns <= ms * std.time.ns_per_ms) break i;
+        } else bounds_ms.len;
+        _ = self.wall_ns.fetchAdd(ns, .monotonic);
+        if (failed) _ = self.failures.fetchAdd(1, .monotonic);
+        _ = self.buckets[index].fetchAdd(1, .monotonic);
+    }
+};
+
+const Collection = [names.len]Histogram;
+const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v1", Collection, @splat(.{}), false);
+
+pub fn record(op: Operation, wall_ns: u64, failed: bool) void {
+    Operations.get()[@backingInt(op)].observe(wall_ns, failed);
+}
+
+const Scanned = @import("operation_state.zig").shared("antfly_operation_scanned_v1", Counter, .init(0), false);
+
+pub fn scanned(rows: u64) void {
+    _ = Scanned.get().fetchAdd(rows, .monotonic);
+}
+
+pub fn writePrometheus(writer: *std.Io.Writer) !void {
+    try writeCollection(writer, Operations.get());
+    try writer.print("# HELP antfly_temporal_rows_scanned_total Physical document rows visited by exact histogram scans including failed scans.\n# TYPE antfly_temporal_rows_scanned_total counter\nantfly_temporal_rows_scanned_total {d}\n", .{Scanned.get().load(.monotonic)});
+    try writer.print("# HELP antfly_flight_dropped_total Recorder events discarded under contention.\n# TYPE antfly_flight_dropped_total counter\nantfly_flight_dropped_total {d}\n", .{@import("flight.zig").recorder().dropped.load(.monotonic)});
+}
+
+fn writeCollection(writer: *std.Io.Writer, collection: *const Collection) !void {
+    try writer.writeAll(
+        "# HELP antfly_operation_duration_seconds Wall time of completed operations including failures.\n" ++
+            "# TYPE antfly_operation_duration_seconds histogram\n",
+    );
+    for (collection, names) |*hist, name| {
+        // Derive _count from the same samples as +Inf even if a writer
+        // races the scrape. Sum and failures are independent observations.
+        var count: u64 = 0;
+        for (&hist.buckets, seconds) |*bucket, le| {
+            count +%= bucket.load(.monotonic);
+            try writer.print("antfly_operation_duration_seconds_bucket{{operation=\"{s}\",le=\"{s}\"}} {d}\n", .{ name, le, count });
+        }
+        const ns = hist.wall_ns.load(.monotonic);
+        try writer.print("antfly_operation_duration_seconds_sum{{operation=\"{s}\"}} {d}.{d:0>9}\n", .{ name, ns / std.time.ns_per_s, ns % std.time.ns_per_s });
+        try writer.print("antfly_operation_duration_seconds_count{{operation=\"{s}\"}} {d}\n", .{ name, count });
+    }
+    try writer.writeAll(
+        "# HELP antfly_operation_failures_total Operations ending in failure.\n" ++
+            "# TYPE antfly_operation_failures_total counter\n",
+    );
+    for (collection, names) |*hist, name| {
+        try writer.print("antfly_operation_failures_total{{operation=\"{s}\"}} {d}\n", .{ name, hist.failures.load(.monotonic) });
+    }
+}
+
+test "operation metrics bound series and export cumulative durations including failures" {
+    var collection: Collection = @splat(.{});
+    const query = &collection[@backingInt(Operation.query)];
+    query.observe(20 * std.time.ns_per_ms, false);
+    query.observe(20 * std.time.ns_per_ms + 1, true);
+    query.observe(31 * std.time.ns_per_s, false);
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try writeCollection(&output.writer, &collection);
+    const text = output.written();
+    try std.testing.expectEqual(names.len * seconds.len, std.mem.count(u8, text, "antfly_operation_duration_seconds_bucket{"));
+    for ([_][]const u8{
+        "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.01\"} 0\n",
+        "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.02\"} 1\n",
+        "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"0.05\"} 2\n",
+        "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"30\"} 2\n",
+        "antfly_operation_duration_seconds_bucket{operation=\"query\",le=\"+Inf\"} 3\n",
+        "antfly_operation_duration_seconds_count{operation=\"query\"} 3\n",
+        "antfly_operation_duration_seconds_sum{operation=\"query\"} 31.040000001\n",
+        "antfly_operation_failures_total{operation=\"query\"} 1\n",
+        "antfly_operation_failures_total{operation=\"compaction\"} 0\n",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, text, line) != null);
+}

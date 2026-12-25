@@ -5842,6 +5842,12 @@ pub const AntflyApiHandler = struct {
         var principal: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
         const runtime = self.api_server.retainedReadRuntime() catch return textResponse(ctx, 503, "retained read owner unavailable");
+        var rpc_span = query_contract.operation_trace.Span.begin(.retained_rpc);
+        rpc_span.shard = route.route.group_id;
+        if (ctx.header("x-antfly-statement-id")) |raw| {
+            if (raw.len <= 20) rpc_span.statement_id = std.fmt.parseInt(u64, raw, 10) catch 0;
+        }
+        defer rpc_span.finish(null);
         const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
             .principal = principal,
             .authorization_revision = 1,
@@ -5850,6 +5856,7 @@ pub const AntflyApiHandler = struct {
             .topology_revision = route.topology_epoch,
             .schema_version = parsed.value.schema_version,
         }, params.table_name, parsed.value) catch |err| {
+            rpc_span.failure = err;
             if (parsed.value.operation == .normalize or parsed.value.operation == .graph_page)
                 return textResponse(ctx, rpc.normalizationFailureHttpStatus(err), @errorName(err));
             return textResponse(ctx, rpc.errorStatus(err), @errorName(err));

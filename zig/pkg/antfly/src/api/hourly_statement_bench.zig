@@ -130,8 +130,8 @@ pub fn run(comptime Runner: type, n: usize) !void {
                 for (0..11) |sample| {
                     var arena = std.heap.ArenaAllocator.init(a);
                     defer arena.deinit();
-                    var readers: [16]struct { value: Measured } = undefined;
-                    for (pins.readers, 0..) |*reader, j| readers[j] = .{ .value = .{ .pin = &reader.value } };
+                    var readers: [16]struct { value: Measured, proof: struct { group_id: u64 } } = undefined;
+                    for (pins.readers, 0..) |*reader, j| readers[j] = .{ .value = .{ .pin = &reader.value }, .proof = .{ .group_id = reader.proof.group_id } };
                     const before = writer.commits.load(.acquire);
                     const clock = try Clock.now();
                     const parts = try Runner.fold(arena.allocator(), parsed.req, readers[0..n], &io);

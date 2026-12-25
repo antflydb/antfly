@@ -276,6 +276,15 @@ fn follower(driver: anytype, first: Probe, ordinal: usize, action: Action) !Prob
 /// A failure at any send leaves a prefix of durable results. Restart
 /// from storage, including when the receiver applied a lost message.
 pub fn resumeDecision(driver: anytype, hint: Probe, retry_cut: u64) !void {
+    var telemetry = @import("antfly_local_sources").api_query_contract.operation_trace.Span.begin(.recovery);
+    defer telemetry.finish(null);
+    return resumeDecisionInner(driver, hint, retry_cut) catch |failure| {
+        telemetry.failure = failure;
+        return failure;
+    };
+}
+
+fn resumeDecisionInner(driver: anytype, hint: Probe, retry_cut: u64) !void {
     try hint.validate(hint.groups[0]);
     if (hint.ordinal != 0 or (hint.phase != .aborted and hint.phase != .committed)) return error.InvalidTimelineDecision;
     var first = try coordinator(driver, hint);

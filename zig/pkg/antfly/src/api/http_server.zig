@@ -18088,6 +18088,21 @@ pub const ApiHttpServer = struct {
         req: db_mod.types.BatchRequest,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteBatchError!void {
+        var telemetry = query_contract.operation_trace.Span.begin(.write);
+        defer telemetry.finish(null);
+        return executePublicTableBatchInner(ptr, alloc, table_name, req, request) catch |failure| {
+            telemetry.failure = failure;
+            return failure;
+        };
+    }
+
+    fn executePublicTableBatchInner(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        request: api_operation.RequestContext,
+    ) public_table_http.TableApi.ExecuteBatchError!void {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         // This is the public serving role. Private/source commands use their
         // own qualified ingress and cannot acquire ordinary authority here.
@@ -18511,6 +18526,27 @@ pub const ApiHttpServer = struct {
     }
 
     fn executePublicTableQueryDispatchWithReadinessRetry(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_reads.TableReadSource,
+        table_name: []const u8,
+        body: []const u8,
+        row_filter_json: ?[]const u8,
+        authenticated_identity: ?AuthenticatedIdentity,
+        cancellation: ?CancellationToken,
+        response_label: ?[]const u8,
+        bound_join: ?*const distributed_join.ParsedSupportedJoinRequest,
+        catalog_resolver: ?*CatalogQueryResolver,
+    ) !query_api.QueryResponse {
+        var telemetry = query_contract.operation_trace.Span.begin(.query);
+        defer telemetry.finish(null);
+        return executePublicTableQueryDispatchWithReadinessRetryInner(self, alloc, source, table_name, body, row_filter_json, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver) catch |failure| {
+            telemetry.failure = failure;
+            return failure;
+        };
+    }
+
+    fn executePublicTableQueryDispatchWithReadinessRetryInner(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
         source: table_reads.TableReadSource,

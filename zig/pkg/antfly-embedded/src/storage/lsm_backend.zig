@@ -2949,6 +2949,7 @@ pub const Backend = struct {
     }
 
     pub fn recordBackendLockWait(self: *Backend, wait_ns: u64) void {
+        @import("db/operation_trace.zig").lockWait(wait_ns);
         _ = self.backend_lock_waits.fetchAdd(1, .monotonic);
         _ = self.backend_lock_wait_ns.fetchAdd(wait_ns, .monotonic);
         atomicMaxCounter(&self.backend_lock_max_wait_ns, wait_ns);
@@ -7185,6 +7186,7 @@ pub const Backend = struct {
     }
 
     pub fn recordFlushWriteStats(self: *Backend, input_entries: usize, output_runs: []const Run, elapsed_ns: u64) void {
+        @import("db/operation_trace.zig").maintenance(.flush, elapsed_ns);
         self.write_stats.flushes += 1;
         self.write_stats.flush_input_entries += input_entries;
         self.write_stats.flush_ns += elapsed_ns;
@@ -7202,6 +7204,7 @@ pub const Backend = struct {
     }
 
     pub fn recordCompactionWriteStats(self: *Backend, input_bytes: u64, output_runs: []const Run, elapsed_ns: u64) void {
+        @import("db/operation_trace.zig").maintenance(.compaction, elapsed_ns);
         var output_bytes: u64 = 0;
         self.write_stats.compactions +|= 1;
         self.write_stats.compaction_input_bytes +|= input_bytes;
@@ -7223,6 +7226,7 @@ pub const Backend = struct {
     }
 
     pub fn recordPreparedCompactionWriteStats(self: *Backend, input_bytes: u64, output_bytes: u64, files: u64, file_bytes: u64, compression: lsm_table_file.CompressionStats, elapsed_ns: u64) void {
+        @import("db/operation_trace.zig").maintenance(.compaction, elapsed_ns);
         self.write_stats.compactions +|= 1;
         self.write_stats.compaction_input_bytes +|= input_bytes;
         self.write_stats.compaction_output_bytes +|= output_bytes;

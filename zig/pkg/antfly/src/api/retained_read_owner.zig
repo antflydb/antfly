@@ -180,6 +180,25 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.read != null) return error.RetainedReadSequenceMismatch;
+        return self.pinWithCapture(scope, &lease, value, capture_token);
+    }
+
+    // Keep the existing native capture and ranked lease lifetimes. Only
+    // the immutable reader can outlive this call, even on a lost reply.
+    pub fn pinPublished(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, deadline: u64) !RankedRevision {
+        if (!self.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
+        const route = self.source.route_fence orelse return error.CatalogRouteFenceRequired;
+        var lease = try self.registry.borrow(token, scope, .ranked, time.monotonicNs());
+        defer lease.deinit();
+        const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
+        if (value.connection != connection) return error.RetainedReadScopeChanged;
+        if (value.read != null or value.scope_pending) return error.RetainedReadSequenceMismatch;
+        const short = try self.captureRankedMode(scope, connection, route, value.table, deadline, true, true) orelse return error.Backpressured;
+        defer self.registry.close(short, scope) catch {};
+        return self.pinWithCapture(scope, &lease, value, short);
+    }
+
+    fn pinWithCapture(self: Owner, scope: registry_mod.Scope, lease: *const registry_mod.Registry.Borrow, value: *Ranked, capture_token: registry_mod.Token) !RankedRevision {
         var short = try self.registry.borrow(capture_token, scope, .capture, time.monotonicNs());
         defer short.deinit();
         const captured: *Capture = @ptrCast(@alignCast(short.resource.ptr));
@@ -1018,11 +1037,34 @@ fn consumerTests() type {
                 const published = (try Client.capturePublished(a, transport, "http://peer", "rows", active_route, 5, null)).?;
                 defer published.deinit();
                 try published.validate();
+                try std.testing.expect(negotiated.local_pin_supported);
+                const released = fixture.captures_closed;
+                try std.testing.expectError(error.RetainedReadScopeChanged, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection ^ 1, deadline));
                 try std.testing.expectEqual(1, fixture.published_captures);
+                // A failed pin must release the short fence immediately.
+                {
+                    var borrowed = try registry.borrow(negotiated.client.token, scope, .ranked, time.monotonicNs());
+                    const state: *Owner.Ranked = @ptrCast(@alignCast(borrowed.resource.ptr));
+                    const limit = state.budget.limit;
+                    state.budget.limit = state.budget.live;
+                    borrowed.deinit();
+                    try std.testing.expectError(error.RetainedReadAdmissionExceeded, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection, deadline));
+                    try std.testing.expectEqual(released + 1, fixture.captures_closed);
+                    var retry = try registry.borrow(negotiated.client.token, scope, .ranked, time.monotonicNs());
+                    defer retry.deinit();
+                    const ready: *Owner.Ranked = @ptrCast(@alignCast(retry.resource.ptr));
+                    try std.testing.expect(ready.read == null);
+                    ready.budget.limit = limit;
+                }
+                try negotiated.pinPublished();
+                try std.testing.expectEqual(released + 2, fixture.captures_closed);
+                try std.testing.expectEqual(3, fixture.published_captures);
+                try negotiated.validateCurrent();
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, negotiated.pinPublished());
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.captureSnapshot(scope, restricted, 8, deadline));
                 try std.testing.expectError(error.InvalidRetainedReadQuery, owner.open(scope, restricted, 8, "", "", .{}, deadline));
             }
-            try std.testing.expectEqual(3, fixture.ranked_closed);
+            try std.testing.expectEqual(4, fixture.ranked_closed);
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {

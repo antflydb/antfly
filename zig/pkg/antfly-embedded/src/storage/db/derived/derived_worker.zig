@@ -254,7 +254,12 @@ pub fn catchUpIndexWithOptions(
     apply_fn: ApplyFn,
     options: CatchUpOptions,
 ) !CatchUpStats {
-    return try catchUpIndexFromReplaySource(alloc, replay_source, index_ref, from_sequence, apply_ctx, apply_fn, options);
+    var telemetry = @import("../operation_trace.zig").Span.begin(.replay);
+    defer telemetry.finish(null);
+    return catchUpIndexFromReplaySource(alloc, replay_source, index_ref, from_sequence, apply_ctx, apply_fn, options) catch |failure| {
+        telemetry.failure = failure;
+        return failure;
+    };
 }
 
 fn catchUpIndexFromReplaySource(

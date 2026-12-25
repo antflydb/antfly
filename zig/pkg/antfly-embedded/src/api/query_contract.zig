@@ -464,6 +464,8 @@ pub fn queryHitsTotalValueToU32(total: metadata_openapi.QueryHitsTotal) !u32 {
     return std.math.cast(u32, total.value) orelse error.InvalidQueryRequest;
 }
 
+pub const operation_trace = @import("../storage/db/operation_trace.zig");
+
 pub const QueryResponseMeta = struct {
     /// Owned by the coordinator result. Each group's revisions are local.
     pub const ShardRead = struct {
@@ -688,6 +690,7 @@ pub const QueryResponseMeta = struct {
         lookup_doc_key_hits: u32 = 0,
     };
 
+    execution_stats: ?operation_trace.Execution = null,
     evaluation_json: ?[]u8 = null,
     took_ms: i64 = 0,
     /// Borrowed execution fence; response encoding copies it before return.
@@ -3714,6 +3717,7 @@ test "api query contract published consistency reports independent shard revisio
     // It can exceed JSON numeric precision and every local sequence.
     meta.statement_lineage = @as([16]u8, @splat(4));
 
+    meta.execution_stats = .{ .shards = 2, .slowest_shard = 17, .worker_cpu_ns = 40 };
     meta.statement_read_time = (@as(u128, 1) << 96) + 37;
     for ([_]bool{ false, true }) |profile| {
         var response = try encodeQueryResponses(a, "docs", .{ .profile = profile, .index_name = "notes" }, meta, result);
@@ -3736,8 +3740,14 @@ test "api query contract published consistency reports independent shard revisio
         try std.testing.expectError(error.InvalidQueryRequest, encodeQueryResponses(a, "docs", resumed, meta, result));
 
         if (profile) {
+            const execution = entry.get("profile").?.object.get("execution_stats").?.object;
+            try std.testing.expectEqual(17, execution.get("slowest_shard").?.integer);
+            try std.testing.expectEqual(40, execution.get("worker_cpu_ns").?.integer);
             try std.testing.expectEqualStrings("79228162514264337593543950373", entry.get("profile").?.object.get("statement_read_time").?.string);
-        } else try std.testing.expect(std.mem.indexOf(u8, response.json, "statement_read_time") == null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, response.json, "statement_read_time") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.json, "execution_stats") == null);
+        }
     }
     meta.statement_lineage = null;
 
@@ -8213,6 +8223,12 @@ fn buildProfileValue(
     if (result.document_authority_version != 0) try parsed.value.object.put(alloc, "document_authority_version", .{ .integer = result.document_authority_version });
     if (meta.aggregation_execution) |execution| try parsed.value.object.put(alloc, "aggregation_execution", .{ .string = execution });
     if (req.profile) {
+        if (meta.execution_stats) |stats| {
+            const encoded_stats = try std.json.Stringify.valueAlloc(alloc, stats, .{});
+            defer alloc.free(encoded_stats);
+            const stats_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, encoded_stats, .{ .allocate = .alloc_always });
+            try parsed.value.object.put(alloc, "execution_stats", stats_value);
+        }
         if (meta.statement_read_time) |instant| {
             try parsed.value.object.put(alloc, "statement_read_time", .{ .string = try std.fmt.allocPrint(alloc, "{d}", .{instant}) });
         }

@@ -403,6 +403,8 @@ pub const CaptureQueue = struct {
         interval_repins: usize = 0,
         last_busy_group: u64 = 0,
 
+        slowest_wave_shard: ?u64 = null,
+        slowest_wave_ns: u64 = 0,
         phase_start: ?u64 = null,
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
 
@@ -685,6 +687,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         var batch: [4]Slot = @splat(.{});
         const slots = batch[0 .. end - start];
         var group: std.Io.Group = .init;
+        const wave_start = if (profile) time.monotonicNs() else 0;
         for (slots, participants[start..end], readers[start..end]) |*slot, part, *dest|
             group.async(pool.io, Slot.run, .{ slot, part, dest, opts, pool.memory.allocator(), profile });
         // Even a cancelled join must drain and account for every successful
@@ -720,6 +723,11 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         if (profile) {
             const turn = opts.capture_turn.?;
             const last = &slots[last_finished].turn;
+            const elapsed = slots[last_finished].finished -| wave_start;
+            if (elapsed > turn.slowest_wave_ns) {
+                turn.slowest_wave_shard = participants[start + last_finished].group_id;
+                turn.slowest_wave_ns = elapsed;
+            }
             for (&turn.phase_ns, last.phase_ns) |*ns, value| ns.* +|= value;
             turn.capture_wait_ns +|= last.capture_wait_ns;
             turn.alignment_wait_ns +|= last.alignment_wait_ns;
@@ -861,6 +869,9 @@ pub fn Participant(comptime Pin: type) type {
         // Only local owners that check routing on capture and prove the
         // frozen prefix again at validation can retry without re-admission.
         recapturable: bool = false,
+        // Return null only when the peer has not negotiated owner-local
+        // capture. An ambiguous pin must unwind this preparation.
+        pin_published: ?*const fn (*anyopaque) anyerror!?Reader(Pin) = null,
         validate_interval: ?*const fn (*Pin, u64) anyerror!void = null,
         capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
         pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
@@ -873,6 +884,7 @@ pub fn Cohort(comptime Pin: type) type {
         readers: []Reader(Pin),
         parallel: ?*ParallelCapture = null,
         revision_domain: ?[16]u8 = null,
+        admission: ?@import("antfly_local_sources").api_query_contract.operation_trace.Admission = null,
         catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,
         /// Every phase must see the entire original cover exactly once.
@@ -1616,6 +1628,16 @@ fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), 
     var pinned: ?Reader(Pin) = null;
     errdefer if (pinned) |*entry| entry.value.deinit();
     if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
+    if (!defer_proof and opts.required_lineage != null and opts.companion == null) {
+        if (part.pin_published) |capture| {
+            if (try capture(part.ctx)) |entry| {
+                pinned = entry;
+                try pinned.?.proof.check(opts, part.group_id);
+                try opts.check();
+                return pinned.?;
+            }
+        }
+    }
     const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
     var held = true;
     defer if (held) fence.release_fn(fence.ptr);
@@ -3111,6 +3133,25 @@ test "retained read client search cohort drains timeline siblings on failed admi
         var left = Fixture.Owner{ .state = &first, .id = 10 };
         var right = Fixture.Owner{ .state = &second, .id = 4 };
         var parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+        // An independently pinned remote sibling must unwind on
+        // incompatible windows and failed sibling admission, exactly like
+        // a local reader. Exporting a short fence here would be a bug.
+        parts[1].pin_published = struct {
+            fn pin(ptr: *anyopaque) !?Reader(Fixture.Pin) {
+                const a_inner = std.testing.allocator;
+                const fence = (try Fixture.Owner.capture(ptr, a_inner)).?;
+                defer fence.release_fn(fence.ptr);
+                var entry = try Fixture.Owner.pin(ptr, a_inner, fence);
+                try fence.validate_fn(fence.ptr);
+                entry.remote = true;
+                return entry;
+            }
+        }.pin;
+        parts[1].capture = struct {
+            fn reject(_: *anyopaque, _: std.mem.Allocator) !?Fence {
+                return error.UnexpectedExportedFence;
+            }
+        }.reject;
         if (trial == 0 or trial == 3) parts[0].admit = struct {
             fn reject(_: *anyopaque) !void {
                 return error.ReadUnavailable;

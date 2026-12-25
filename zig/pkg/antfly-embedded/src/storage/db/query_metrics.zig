@@ -401,6 +401,8 @@ fn sortMetricLabelsFromProfile(profile: types.SortProfile) SortMetricLabels {
 }
 
 pub fn writePrometheus(writer: *std.Io.Writer) !void {
+    @import("flight.zig").logReadyIncident();
+    try @import("operation_metrics.zig").writePrometheus(writer);
     default_mutex.lock();
     defer default_mutex.unlock();
     try default_collector.writePrometheus(writer);

@@ -1115,6 +1115,98 @@ def fold_records(lines, trace_duration_ms):
         yield match["id"], row
 
 
+def check_operation_logs(path, table_name, shards):
+    # This fixture uses threshold zero to make the checks independent of
+    # host speed. Do not print raw logs when a redaction check fails.
+    seen = Counter()
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            pos = line.find('{"event":"slow_operation"')
+            if pos < 0:
+                continue
+            encoded = line[pos:]
+            if any(marker in encoded for marker in (table_name, "2026-12-", "Bearer ")):
+                raise AssertionError("sensitive fixture value in execution telemetry")
+            record = json.loads(encoded)
+            kind = record["operation"]
+            assert record["inclusive_wall_ns"] >= record["wall_ns"] >= 0
+            assert record["thread_cpu_ns"] is None or record["thread_cpu_ns"] >= 0
+            if kind == "ranked_execution":
+                execution = record["execution"]
+                assert execution["shards"] == shards
+                assert execution["statement_id"] == record["statement_id"] > 0
+            if kind == "temporal_scan":
+                assert record["rows_scanned"] >= 0
+            seen[kind] += 1
+    assert {"query", "statement_admission", "ranked_execution", "temporal_scan"} <= set(
+        seen
+    )
+
+
+def execution_timings(result):
+    # Never forward arbitrary profile keys or strings from a server.
+    profile = result.get("profile", {}).get("execution_stats")
+    if not isinstance(profile, dict):
+        return {}
+    fields = {
+        key: profile[key]
+        for key in (
+            "shards",
+            "before_execution_ns",
+            "execution_ns",
+            "worker_calls",
+            "measured_calls",
+            "worker_cpu_ns",
+            "inline_cpu_ns",
+            "worker_backend_lock_wait_ns",
+            "max_submit_to_start_ns",
+            "slowest_shard",
+            "slowest_worker_ns",
+            "slowest_cpu_ns",
+            "slowest_submit_to_start_ns",
+            "slowest_backend_lock_wait_ns",
+        )
+        if type(profile.get(key)) is int and 0 <= profile[key] <= 2**64 - 1
+    }
+    admission = profile.get("admission")
+    if isinstance(admission, dict):
+        for key in (
+            "elapsed_ns",
+            "attempts",
+            "route_ns",
+            "admit_ns",
+            "fence_ns",
+            "pin_ns",
+            "validate_ns",
+            "visibility_ns",
+            "replay_ns",
+            "capture_backoff_ns",
+            "alignment_backoff_ns",
+            "retry_sleep_ns",
+            "slowest_wave_shard",
+            "slowest_wave_ns",
+        ):
+            if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:
+                fields["admission_" + key] = admission[key]
+    return fields
+
+
+def test_execution_timings_omit_query_data_and_unmeasured_cpu():
+    assert not execution_timings({})
+    stats = {
+        "slowest_shard": 17,
+        "slowest_cpu_ns": None,
+        "worker_calls": "secret",
+        "extra": "literal",
+        "slowest_worker_ns": 9000,
+        "max_submit_to_start_ns": -1,
+    }
+    assert execution_timings({"profile": {"execution_stats": stats}}) == {
+        "slowest_shard": 17,
+        "slowest_worker_ns": 9000,
+    }
+
+
 def fold_profile(lines, *, trace_duration_ms):
     """Keep the slowest whole fold together. CPU summed over workers can exceed wall."""
     bins = defaultdict(Counter)
@@ -1774,6 +1866,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         observed_times=None,
         minimum=None,
         writing=False,
+        diagnostics=None,
     ):
         if tagged and compound:
             keys = "hx"
@@ -1917,6 +2010,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 desired = {hours[2 * batch + int(key == "x")]: n}
             errors.extend(histogram_errors(key, buckets, desired))
         route = result.get("profile", {}).get("aggregation_execution")
+        if diagnostics is not None:
+            diagnostics.update(execution_timings(result))
         if compound:
             if not str(route).startswith("scan"):
                 errors.append(f"unexpected_{route}")
@@ -1960,8 +2055,13 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
         accelerated, scanned = {}, {}
         initial_times = []
+        accelerated_stats, scan_stats = {}, {}
         indexed = read(
-            api.s, restrict=True, proof=accelerated, observed_times=initial_times
+            api.s,
+            restrict=True,
+            proof=accelerated,
+            observed_times=initial_times,
+            diagnostics=accelerated_stats,
         )
         assert indexed == ("materialized_temporal",), indexed
         bounded_read = read(api.s, restrict=True, minimum=accelerated)
@@ -1980,11 +2080,93 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             restrict=True,
             compound=True,
             proof=scanned,
+            diagnostics=scan_stats,
             minimum=accelerated,
             offset=1,
         )
         assert successful(exact), exact
         assert len(scanned) == shards + 1 and same_versions(scanned, accelerated)
+        if os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1":
+            for stats in (accelerated_stats, scan_stats):
+                print("hourly diagnostics", stats, flush=True)
+                assert stats["shards"] == shards
+                assert stats["worker_calls"] >= shards
+                assert stats["slowest_shard"] > 0
+                assert stats["execution_ns"] >= stats["slowest_worker_ns"]
+                assert stats["worker_cpu_ns"] >= stats["inline_cpu_ns"]
+                assert stats["admission_attempts"] >= 1
+                assert stats["admission_elapsed_ns"] > 0
+            if os.getenv("ANTFLY_HOURLY_CLI") == "1":
+                assert qualified and api._server
+                plan = hourly_query(hours, "h", 0, True, False)
+                result = subprocess.run(
+                    [
+                        os.environ["ANTFLY_BIN"],
+                        "--no-agent",
+                        "--output",
+                        "json",
+                        "query",
+                        "--table",
+                        name,
+                        "--explain",
+                        "--analyze",
+                        "--limit",
+                        "0",
+                        "--query",
+                        json.dumps(plan["query"]),
+                        "--aggregations",
+                        json.dumps(plan["aggregations"]),
+                    ],
+                    env={**os.environ, "ANTFLY_URL": api._server.url},
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+                response = json.loads(result.stdout)["responses"][0]
+                assert execution_timings(response)["shards"] == shards
+                assert response["profile"]["aggregation_execution"] == indexed[0]
+            if os.getenv("ANTFLY_SLOW_OPERATION_MS") == "0":
+                check_operation_logs(api._server.data_log_path, name, shards)
+            # The health listener serves a snapshot refreshed every five
+            # seconds. Wait for a new scrape without repeating the queries.
+            deadline = time.monotonic() + 15
+            while True:
+                metrics = requests.get(
+                    api._server.health_url + "/metrics",
+                    timeout=10,
+                    allow_redirects=False,
+                )
+                metrics.raise_for_status()
+                observed = {
+                    kind: int(count)
+                    for kind, count in re.findall(
+                        r'^antfly_operation_duration_seconds_count\{operation="(\w+)"\} ([0-9]+)$',
+                        metrics.text,
+                        re.MULTILINE,
+                    )
+                }
+                scanned_rows = re.search(
+                    r"^antfly_temporal_rows_scanned_total ([0-9]+)$",
+                    metrics.text,
+                    re.MULTILINE,
+                )
+                required = (
+                    "query",
+                    "ranked_execution",
+                    "statement_admission",
+                    "scheduler_wait",
+                    "shard_execution",
+                    "temporal_scan",
+                )
+                if (
+                    scanned_rows
+                    and int(scanned_rows[1]) > 0
+                    and all(observed.get(k, 0) > 0 for k in required)
+                ):
+                    print("hourly operation counts", observed, flush=True)
+                    break
+                assert time.monotonic() < deadline, observed
+                time.sleep(0.5)
         if mode == "empty_ranges":
             unbounded = read(api.s, restrict=False)
             assert successful(unbounded), unbounded
@@ -2106,8 +2288,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                         mark = path.stat()
                     except OSError:
                         pass
+                diagnostics = {}
                 outcome = read(
                     session,
+                    diagnostics=diagnostics,
                     writing=True,
                     compound=exact or (tagged and index % 2 == 1),
                 )
@@ -2137,7 +2321,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
-                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed}",
+                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed} timings={diagnostics}",
                         flush=True,
                     )
                 if stop.is_set():

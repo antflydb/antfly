@@ -3671,6 +3671,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         published_admission: bool = false,
+        telemetry_statement_id: u64 = 0,
         admission_deadline_ns: ?u64,
         descriptors: ?table_read_source.StatementDescriptors = null,
         prepared_remote: ?Client.Ranked = null,
@@ -3703,7 +3704,7 @@ pub const ProvisionedTableReadSource = struct {
                 self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             const can_certify = recapturable and self.catalog_fence.route.execution == .replicated and self.graph_indexes.len == 0 and
                 self.source.read_safety_barrier.vtable.certify_completed_prefix != null;
-            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
         fn deinit(self: *@This()) void {
@@ -3734,6 +3735,7 @@ pub const ProvisionedTableReadSource = struct {
                         try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation)
                     else
                         try Client.Ranked.prepareForScope(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation);
+                    self.prepared_remote.?.client.telemetry_statement_id = self.telemetry_statement_id;
                     // Preparation negotiates capabilities and holds no reader.
                     // Older owners still need quorum admission before capture.
                     if (self.consistency != .stale and !self.publishedRemote()) try Client.admit(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns);
@@ -3761,6 +3763,21 @@ pub const ProvisionedTableReadSource = struct {
         }
         fn validate(raw: *anyopaque) !void {
             try Client.validateRankedAdmission(get(raw).held.?);
+        }
+
+        fn pinPublished(raw: *anyopaque) !?sc.Reader(RoutedRankedPin) {
+            const self = get(raw);
+            if (!self.publishedRemote()) return null;
+            const remote = &self.prepared_remote.?;
+            if (!remote.local_pin_supported) return null;
+            try remote.pinPublished();
+            const entry = sc.Reader(RoutedRankedPin){
+                .proof = remote.proof,
+                .remote = true,
+                .value = .{ .request = self.request.*, .graph = null, .owner = .{ .remote = remote.* } },
+            };
+            self.prepared_remote = null;
+            return entry;
         }
 
         fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: sc.Fence) !sc.Reader(RoutedRankedPin) {
@@ -3843,6 +3860,7 @@ pub const ProvisionedTableReadSource = struct {
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
         const start = platform_time.monotonicNs();
+        var retry_sleep_ns: u64 = 0;
         var busy_captures: usize = 0;
         var turn = CaptureQueue.Turn{ .table = table };
         // Only a legacy physical cut needs a table-wide quiescent gap.
@@ -3881,6 +3899,8 @@ pub const ProvisionedTableReadSource = struct {
                 try checkQueryDeadline(req);
                 const remaining = deadline -| platform_time.monotonicNs();
                 if (remaining == 0) return error.Timeout;
+                const sleep_started = platform_time.monotonicNs();
+                defer retry_sleep_ns +|= platform_time.monotonicNs() -| sleep_started;
                 budget.sleepNs(@min(remaining, std.time.ns_per_ms)) catch |err| {
                     try checkQueryDeadline(req);
                     return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
@@ -3890,7 +3910,7 @@ pub const ProvisionedTableReadSource = struct {
             const attempt_start = platform_time.monotonicNs();
             turn.enter(.route, 0);
             attempts += 1;
-            if (profile) turn.phase_start = attempt_start;
+            turn.phase_start = attempt_start;
             var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
                 turn.stopPhase();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
@@ -3944,6 +3964,8 @@ pub const ProvisionedTableReadSource = struct {
                     }
                     break :blk std.time.ns_per_ms + jitter.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
                 } else delay;
+                const sleep_started = platform_time.monotonicNs();
+                defer retry_sleep_ns +|= platform_time.monotonicNs() -| sleep_started;
                 budget.sleepNs(@min(wait, remaining)) catch |wait_err| {
                     try checkQueryDeadline(req);
                     return if (wait_err == error.CatalogRoutingSnapshotTimeout) exhausted else wait_err;
@@ -3960,6 +3982,24 @@ pub const ProvisionedTableReadSource = struct {
             // Coverage is an execution choice. A lagging accelerator must
             // never discard a valid statement and force new admission.
             // The reducer can use exact rows on these same pins.
+            const acquired = if (local) &candidate.pins else &candidate;
+            const phases = turn.phase_ns;
+            acquired.admission = .{
+                .elapsed_ns = platform_time.monotonicNs() -| start,
+                .attempts = attempts,
+                .route_ns = phases[0],
+                .admit_ns = phases[1],
+                .fence_ns = phases[2],
+                .pin_ns = phases[3],
+                .validate_ns = phases[4],
+                .visibility_ns = phases[5],
+                .replay_ns = phases[6],
+                .capture_backoff_ns = turn.capture_wait_ns,
+                .alignment_backoff_ns = turn.alignment_wait_ns,
+                .retry_sleep_ns = retry_sleep_ns,
+                .slowest_wave_shard = turn.slowest_wave_shard,
+                .slowest_wave_ns = turn.slowest_wave_ns,
+            };
             return candidate;
         }
     }
@@ -4037,7 +4077,7 @@ pub const ProvisionedTableReadSource = struct {
                 if (router) |r| if (r.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
             }
-            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .consistency = consistency, .admission_deadline_ns = admission_deadline };
+            state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .telemetry_statement_id = prepared.telemetry_statement_id, .consistency = consistency, .admission_deadline_ns = admission_deadline };
             ready += 1;
             if (route == .remote) {
                 // A local-only capability must never issue remote tokens.
@@ -4232,6 +4272,7 @@ pub const ProvisionedTableReadSource = struct {
         ranked_frontier: ?*@import("search_cohort.zig").Frontier = null,
         allow_recovery: bool = false,
         published_admission: bool = false,
+        telemetry_statement_id: u64 = 0,
         relation_owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
         alloc: std.mem.Allocator,
         routes: []table_catalog.CatalogGroupRoute,
@@ -6563,10 +6604,15 @@ pub const ProvisionedTableReadSource = struct {
         const prepared = if (comptime hosted) &borrowed else span;
         // Decide on the original request. The shard planner removes minimums
         // and rewrites at_least to published after assigning the floor to us.
+        prepared.telemetry_statement_id = start_ns;
         prepared.published_admission = !joining and ordinaryPublication(req, consistency);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
+        var admission_span = query_contract.operation_trace.Span.begin(.statement_admission);
+        admission_span.statement_id = start_ns;
         var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
+            admission_span.failure = err;
+            admission_span.finish(null);
             // The join owns the catalog outside the primary query. A retry
             // inside this session would reuse the rejected right-hand cut.
             if (joining and err == error.TopologyChanged) {
@@ -6575,6 +6621,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             return err;
         };
+        admission_span.finish(null);
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
@@ -6654,7 +6701,12 @@ pub const ProvisionedTableReadSource = struct {
         const ranked = try statementWindow(statementProjectionInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
-        var merged = executeRankedStatement(start_ns, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
+        var telemetry = query_contract.operation_trace.Span.begin(.ranked_execution);
+        var stats = query_contract.operation_trace.Execution{ .statement_id = start_ns, .admission = pins.admission, .shards = groups.len, .before_execution_ns = self.monotonicNs() -| start_ns };
+        defer telemetry.finish(stats);
+
+        var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
+            telemetry.failure = failure;
             statementFailure("execution", failure);
             return failure;
         };
@@ -6691,10 +6743,13 @@ pub const ProvisionedTableReadSource = struct {
             meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse return error.IndexRebuilding).lineage;
             meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
         }
+        stats.execution_ns = platform_time.monotonicNs() -| telemetry.start_ns;
+        meta.execution_stats = stats;
         var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
         return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate }) catch |failure| {
+            telemetry.failure = failure;
             statementFailure("delivery", failure);
             return failure;
         };
@@ -12421,7 +12476,9 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
 // payload or releasing any lease, including on cancellation.
 // Trace only the synchronous portion of each worker. The CPU clock must
 // start and stop on that worker, including when async runs inline.
-const TemporalWork = if (trace_statement_phases) struct {
+const StatementTrace = struct { id: u64 = 0, stats: ?*query_contract.operation_trace.Execution = null };
+const TemporalWork = struct {
+    backend_ns: u64 = 0,
     submitter: std.Thread.Id = undefined,
     submitted: u64 = 0,
     same_thread: bool = false,
@@ -12430,21 +12487,23 @@ const TemporalWork = if (trace_statement_phases) struct {
     cpu: ?u64 = null,
 
     fn finish(self: *@This(), begin: ?u64) void {
+        self.backend_ns = query_contract.operation_trace.lockWaitTotal() -% self.backend_ns;
         self.elapsed = platform_time.monotonicNs() -| self.start;
         if (begin) |first| self.cpu = (platform_time.threadCpuNs() orelse return) -| first;
     }
-} else void;
+};
 
-fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
+fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
     const Slot = struct {
         arena: std.heap.ArenaAllocator,
-        trace: TemporalWork = if (trace_statement_phases) .{} else {},
+        trace: TemporalWork = .{},
         data: []const u8 = "",
         failure: ?anyerror = null,
         fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
-            const record = trace_statement_phases and slot.trace.start != 0;
+            const record = slot.trace.start != 0;
             const begin = if (record) platform_time.threadCpuNs() else null;
             if (record) {
+                slot.trace.backend_ns = query_contract.operation_trace.lockWaitTotal();
                 slot.trace.start = platform_time.monotonicNs();
                 slot.trace.same_thread = std.Thread.getCurrentId() == slot.trace.submitter;
             }
@@ -12455,7 +12514,8 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
             };
         }
     };
-    const timed = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
+    const verbose = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
+    const timed = verbose or statement_id.stats != null;
     const started = if (timed) platform_time.monotonicNs() else 0;
     var worker_cpu: u64 = 0;
     var measured: usize = 0;
@@ -12466,9 +12526,9 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
     var same_thread_wall: u64 = 0;
     var max_worker: u64 = 0;
     var finished: usize = 0;
-    defer if (timed) {
+    defer if (verbose) {
         const elapsed = platform_time.monotonicNs() -| started;
-        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id });
+        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id.id });
     };
     const plan = planFanout(.query, io_impl, readers.len);
     const payloads = try a.alloc([]const u8, readers.len);
@@ -12496,7 +12556,11 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
         }
         if (plan.parallel) try group.await(io_impl.?.io());
         if (timed) {
-            for (slots) |slot| {
+            for (slots, readers[start..end]) |slot, entry| {
+                if (statement_id.stats) |stats| {
+                    query_contract.operation_trace.worker(statement_id.id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
+                    stats.observe(entry.proof.group_id, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.trace.same_thread, slot.trace.backend_ns);
+                }
                 if (slot.failure == null) finished += 1;
                 max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
                 max_worker = @max(max_worker, slot.trace.elapsed);
@@ -12530,7 +12594,7 @@ const PinnedHistogram = struct {
     histograms: []const []const struct { instant: i128, count: u64 },
 };
 
-fn pinnedExactHistograms(statement_id: u64, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo) ![]PinnedHistogram {
+fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo) ![]PinnedHistogram {
     const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = req.aggregations_json }, .{});
     const data = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, body, io_impl);
     const parts = try a.alloc(PinnedHistogram, readers.len);
@@ -12557,7 +12621,7 @@ fn pinnedExactHistograms(statement_id: u64, a: std.mem.Allocator, req: db_mod.ty
 // Run contiguous uncovered ranges through the same bounded native fanout.
 // Never copy a pin or start a second statement. If the route lacks range
 // proofs, the single all-owner pushdown retains its ordered-key check.
-fn exactHistogramCoverage(statement_id: u64, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo, covered: bool) ![]?PinnedHistogram {
+fn exactHistogramCoverage(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo, covered: bool) ![]?PinnedHistogram {
     const parts = try a.alloc(?PinnedHistogram, readers.len);
     @memset(parts, null);
     var first: usize = 0;
@@ -12577,7 +12641,7 @@ fn exactHistogramCoverage(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
 
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
-fn reducePinnedTemporal(statement_id: u64, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
+fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     // A mixed-coverage query can fold one shard at a time. Retire its
     // wire payloads and parsed partials before visiting the next owner.
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
@@ -12637,7 +12701,7 @@ fn reducePinnedTemporal(statement_id: u64, io_impl: ?FanoutIo, alloc: std.mem.Al
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(statement_id: u64, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Additivity depends on output shape, independently of whether the
@@ -12842,7 +12906,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     // private until every participant has authorized the completed result.
     var pending = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
     errdefer pending.deinit(alloc);
-    var result = try executeRankedStatement(0, null, alloc, group_ids, req, ranked, &pending, requested_limit, null);
+    var result = try executeRankedStatement(.{}, null, alloc, group_ids, req, ranked, &pending, requested_limit, null);
     errdefer result.deinit();
     try validateStatementDelivery(try ranked.orderedReaders(group_ids), req);
     out.shard_count = pending.shard_count;
@@ -12863,7 +12927,7 @@ fn validateStatementDelivery(readers: anytype, req: db_mod.types.SearchRequest) 
     try checkQueryDeadline(req);
 }
 
-fn executeRankedStatement(statement_id: u64, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
+fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
@@ -36626,14 +36690,14 @@ fn implementationTests() type {
                     return std.json.Stringify.valueAlloc(a, .{ .total = 1, .first_hex = self.key, .last_hex = self.key, .projection = null, .histograms = .{.{.{ .instant = 0, .count = 1 }}} }, .{});
                 }
             };
-            const Reader = struct { value: Pin, proof: struct { projection_ready: ?bool } };
+            const Reader = struct { value: Pin, proof: struct { projection_ready: ?bool, group_id: u64 = 1 } };
             var readers: [5]Reader = undefined;
             for (&readers, [_][]const u8{ "01", "02", "03", "04", "05" }, [_]?bool{ true, false, null, true, false }) |*reader, key, ready|
                 reader.* = .{ .value = .{ .key = key }, .proof = .{ .projection_ready = ready } };
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             var transfer = local_query_contract.TemporalTransferBudget{ .remaining_cells = 3 };
-            const parts = try exactHistogramCoverage(0, arena.allocator(), .{}, &readers, &transfer, null, true);
+            const parts = try exactHistogramCoverage(.{}, arena.allocator(), .{}, &readers, &transfer, null, true);
             for (readers, parts) |reader, part| {
                 const scan = reader.proof.projection_ready != true;
                 try std.testing.expectEqual(@as(usize, @intFromBool(scan)), reader.value.scans);
@@ -36641,7 +36705,7 @@ fn implementationTests() type {
                 if (part) |value| try std.testing.expectEqualStrings(reader.value.key, value.first_hex);
             }
             try std.testing.expectEqual(0, transfer.remaining_cells);
-            try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(0, arena.allocator(), .{}, &readers, &transfer, null, true));
+            try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, arena.allocator(), .{}, &readers, &transfer, null, true));
         }
 
         test "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" {
@@ -36704,7 +36768,7 @@ fn implementationTests() type {
             const Runner = struct {
                 pub fn fold(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, io: *std.Io.Threaded) ![]PinnedHistogram {
                     var transfer = local_query_contract.TemporalTransferBudget{};
-                    return pinnedExactHistograms(0, a, req, readers, &transfer, FanoutIo.fromThreaded(io));
+                    return pinnedExactHistograms(.{}, a, req, readers, &transfer, FanoutIo.fromThreaded(io));
                 }
             };
             for ([_]usize{ 1, 16 }) |n| try @import("hourly_statement_bench.zig").run(Runner, n);
@@ -36745,14 +36809,14 @@ fn implementationTests() type {
                     return 7;
                 }
             };
-            var readers = [_]struct { value: Pin, proof: struct { target_revision: u64 } }{.{ .value = .{}, .proof = .{ .target_revision = 7 } }};
+            var readers = [_]struct { value: Pin, proof: struct { target_revision: u64, group_id: u64 = 21 } }{.{ .value = .{}, .proof = .{ .target_revision = 7 } }};
             var request = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer request.deinit();
             const a = request.allocator();
             var meta = query_api.QueryResponseMeta{};
             defer meta.deinit(a);
             var budget = local_query_contract.TemporalTransferBudget{};
-            var result = try reducePinnedTemporal(0, null, a, .{}, &.{21}, &readers, &budget, &meta);
+            var result = try reducePinnedTemporal(.{}, null, a, .{}, &.{21}, &readers, &budget, &meta);
             defer result.deinit();
             try std.testing.expect(request.queryCapacity() < 64 * 1024);
             try std.testing.expectEqualStrings("h", meta.aggregation_results[0].name);

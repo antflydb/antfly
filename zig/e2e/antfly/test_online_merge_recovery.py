@@ -431,6 +431,26 @@ class OwnerLinkFault:
                 label = path.rsplit("/", 1)[-1]
                 if label == "restore-owner":
                     label += ":" + str(body.get("action"))
+                elif label == "retained-read":
+                    # Distinguish exported fences from owner-local pins
+                    # without logging tokens, user queries or arbitrary labels.
+                    if operation in (
+                        "admit",
+                        "capture",
+                        "ranked_prepare",
+                        "ranked_fence",
+                        "ranked_pin",
+                        "validate",
+                        "ranked_validate",
+                        "ranked_temporal",
+                        "ranked_search",
+                        "close",
+                    ):
+                        label += ":" + operation
+                        if operation == "ranked_pin" and not body.get("ranked_capture"):
+                            label += ":local"
+                    else:
+                        label += ":other"
                 elif label == "online-merge-io":
                     label += ":" + next(iter(operation), "unknown")
                 label = label[:128]
@@ -1003,6 +1023,13 @@ def test_owner_link_timings_are_bounded_and_group_requests_by_operation():
             response,
         )
     assert fault.owner_timings == {"restore-owner:import_page": (100, 25.0, 0.25)}
+    pin = {"_fault_path": "/internal/retained-read", "operation": "ranked_pin"}
+    fault.observe_response(0, pin, response)
+    fault.observe_response(0, {**pin, "ranked_capture": {"slot": 1}}, response)
+    fault.observe_response(0, {**pin, "operation": "private-text"}, response)
+    for suffix in ("ranked_pin:local", "ranked_pin", "other"):
+        assert fault.owner_timings[f"retained-read:{suffix}"] == (1, 0.25, 0.25)
+    assert "private-text" not in str(fault.owner_timings)
     for operation in range(100):
         fault.observe_response(0, {"_fault_path": f"/internal/{operation}"}, response)
     assert len(fault.owner_timings) <= 33

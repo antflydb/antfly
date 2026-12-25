@@ -2021,7 +2021,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     hourly_run.has_side_effects = true;
     b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
 
-    const ranked_cohort_filters = &.{ "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
+    const ranked_cohort_filters = &.{ "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
         .root_module = write_implementation_module,

@@ -64740,6 +64740,7 @@ pub const DB = struct {
                 fold: ?*aggregations_mod.ExactDateHistograms,
                 batch: ?Batch,
                 total: u32 = 0,
+                visited: u64 = 0,
                 limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
                 alloc: Allocator,
@@ -64845,6 +64846,7 @@ pub const DB = struct {
                 }
                 fn visit(raw: ?*anyopaque, key: []const u8, physical: []const u8) !docstore_mod.DocStore.ScanAction {
                     const collector: *@This() = @ptrCast(@alignCast(raw.?));
+                    collector.visited +|= 1;
                     if (collector.input_bytes +| key.len +| physical.len > 256 * 1024) try collector.flush();
                     const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(collector.pending.allocator(), key)) orelse return .@"continue";
                     const view = &collector.pin.reader;
@@ -64887,9 +64889,25 @@ pub const DB = struct {
             }
             const lower = try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.start);
             const upper = if (statement.owner_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.end) else "";
-            try reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit);
-            try collector.flush();
-            try statement.validateCurrent();
+            // Physical row counts stay in process telemetry. They may
+            // include rows excluded by the caller's document policy.
+            var scan_span = if (histograms != null) @import("operation_trace.zig").Span.begin(.temporal_scan) else null;
+            defer if (scan_span) |*span| {
+                span.rows = collector.visited;
+                span.finish(null);
+            };
+            reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit) catch |failure| {
+                if (scan_span) |*span| span.failure = failure;
+                return failure;
+            };
+            collector.flush() catch |failure| {
+                if (scan_span) |*span| span.failure = failure;
+                return failure;
+            };
+            statement.validateCurrent() catch |failure| {
+                if (scan_span) |*span| span.failure = failure;
+                return failure;
+            };
             return .{ .request = req, .result = .{ .alloc = a, .hits = try collector.hits.toOwnedSlice(a), .total_hits = collector.total, .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
         }
 

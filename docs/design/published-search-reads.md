@@ -8,6 +8,70 @@ together and independently qualify the release branch. Check a release gate only
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
+### Native diagnostics before performance tuning
+
+- [ ] At the default 1 s threshold, capture every slow query and record
+  the internal cause of every 503 and 504. Cover writes, recovery,
+  replay, flush and compaction. Never emit literals, documents or credentials.
+- [ ] Correlate distributed operations through trace context and optional
+  OpenTelemetry export. Expose the same statistics in profiles, CLI
+  explain-analyze and logs. Identify the critical path including admission,
+  queueing, storage, CPU, remote execution and merge across all engines.
+- [ ] Export bounded Prometheus series for execution, admission, transaction
+  age, consensus, LSM, publication, resources and scheduling. No per-query,
+  table, tenant, user or shard labels.
+- [ ] Demonstrate bounded continuous CPU and off-CPU profiling plus
+  pre-trigger and post-trigger history through injected stalls. Verify
+  safe incident retrieval, rearming, redaction and disabled overhead.
+  Cloud dashboard work is excluded.
+
+For temporal fanout, each worker samples its own thread clock and backend
+mutex waits. Combine results after joining the wave. Inline worker CPU
+overlaps the caller's CPU. Remote calls measure local CPU and include
+transport in elapsed time. Missing CPU samples stay unknown. The largest
+submission-to-completion interval identifies a slow shard but does not
+by itself establish the critical path of multiple waves. Never infer
+I/O or scheduler waits by subtracting CPU time from elapsed time.
+
+#### Reading main diagnostics
+
+Use `antfly query --table docs --text example --explain --analyze` to
+execute with `profile: true`. The CLI returns the server profile. Both
+flags are required. There is no plan-only mode. For pinned ranked queries
+inspect `profile.execution_stats`. Durations are nanoseconds. Admission
+includes route discovery, fencing, pinning and alignment retries.
+`before_execution_ns` includes admission. Worker sums overlap and may
+exceed wall time. Submission-to-start includes executor dispatch. The
+backend lock measurement covers instrumented LSM mutex acquisition only.
+
+`ANTFLY_SLOW_OPERATION_MS` sets the logging threshold in libc builds
+(default 1000). Slow and failed instrumented operations emit JSON with
+operation kind, elapsed time, thread CPU where available and error name.
+Ranked execution reports both span wall time and wall time including
+preparation. Match the process-local statement ID and coordinator to
+correlate admission, ranked work, temporal workers and post-prepare owner
+RPCs. The ID is diagnostic only, is not globally unique and carries no
+authorization. Values from different monotonic clocks cannot be ordered
+across machines.
+
+Scrape the health listener's `/metrics` after its refresh interval. Check
+`antfly_operation_duration_seconds`, `antfly_operation_failures_total`,
+`antfly_temporal_rows_scanned_total` and `antfly_flight_dropped_total`.
+Physical rows include discarded candidates and failed scans. They stay
+out of user profiles. The native collector uses a shared accessor across
+separately linked ELF and Mach-O modules. Other formats have module-local
+counters until linked collector support is qualified.
+
+Set `ANTFLY_LOG_FLIGHT_RECORDER=1` on a server with metrics refresh to
+emit bounded incidents to its local execution log. Five-second events
+can freeze up to 96 events including the trigger and collect 32 more.
+The next refresh after the tail fills or 30 seconds elapse copies the
+incident and rearms the recorder. Reassemble chunks by process, incident
+and first event offset. Concurrent reporters can drop samples. A restart
+loses undrained events. Raw incidents are never part of the metrics
+response. The recorder samples completed events and cannot by itself
+explain a permanently blocked thread.
+
 ### Fresh distributed cutover
 
 The release targets fresh Raft and QuePaxa clusters. There are no known
@@ -292,6 +356,25 @@ requested confirmation cannot prove a published capture. Losing a mount
 or term invalidates the proof. Local mutex contention can delay a check
 only within the remaining statement budget.
 
+For an independent timeline read, negotiate owner-local pinning during
+ranked preparation. The owner authenticates the prepared token, checks
+the original connection and acquires a short published fence. It captures
+a ranked reader against the prepared query's budget, validates both
+leases and releases the fence before encoding the response. A lost
+response may retain the bounded reader until cleanup or expiry. It cannot
+retain a mutation fence across network delivery. The reply must confirm
+the negotiated mode. The coordinator validates the returned proof and
+intersects all visibility windows before execution. Authorization and
+placement checks at delivery remain mandatory.
+
+Keep the exported fence protocol for physical overlap, companions, graph
+bindings and peers lacking owner-local pin support. An ambiguous failure
+after dispatch must close the preparation. Never downgrade or replay
+that pin against the same token. Test cleanup on budget exhaustion,
+connection mismatch, cancellation, incompatible windows and sibling
+failure. In the disjoint workload, distinguish owner-local pins from
+exported fences using bounded operation counters.
+
 Raft binds the first successful published capture on a mount to the
 local leader term. The existing applied-read tracker owns a reference to
 that observation. Steady-state captures sample completed application and
@@ -406,6 +489,11 @@ Qualification must still include contention for storage and peer RPCs.
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Native execution telemetry before Azure merge | Run 1734 passed 154 Zig tests including the recorder, profile opt-in, metrics and retained reads. Run 1738 rebuilt the CLI for aggregation-only queries. Run 1740 verified CLI profiles, Prometheus worker and scan samples, positive physical row counts and JSON logs at threshold zero. Four and sixteen shards returned 253 and 512 correct reads across 40 replacements. All 44 decisions retired | Main functional checks only |
+| Intermittent recovery | Runs 1736 and 1739 still observed one and two unavailable internal recovery reads respectively. Run 1737 aborted and retired a QuePaxa orphan after 59 exact reads via separate fence and pin calls. This does not qualify the single-RPC path or explain the prior 504 | Open |
+| Cross-module telemetry | Runs 1729–1730 showed zero query counts despite completed execution. Run 1732 observed both query and ranked counters after sharing collectors. The four-shard and sixteen-shard fixtures verified 246 and 580 reads with 40 total replacements and 44 retirements. No public failures. One unavailable coordinator recovery read | Intermediate main build only |
+| Full #2164 before owner-local pinning | Run 1722 on the stripped debug server from `fa1f78b3a5` verified 29,236 reads, 1,200 replacements and 1,224 retirements. Zero public failures. Twenty temporary recovery reads failed across coordinator (4), resolution (15) and retirement (1) | Correctness pass only |
+| Tail latency in run 1722 | Materialized p99 849 ms, forced exact p99 16,423 ms and maximum 23,698 ms, batch p99 3,078 ms on a busy host. Cause unproven | Diagnostics required |
 | Retirement and cancellation on `fa1f78b3a5` | Run 1717 passed 82 tests including 15 probes for 16 owners. Run 1718 passed 90 tests covering shared routes and Raft safety barriers. Run 1719 built the stripped fresh server in 86 steps | Main component pass |
 | QuePaxa coordinator replacement | Run 1720 passed commit, proposal and lost acknowledgement. A read returned HTTP 504 during orphaned prepare. Run 1721 retired the orphan after 49 exact reads, with a maximum retained-read RPC of 3.18 s. Require a cause and regression before qualification | Open |
 | Timeout evidence | Three Python checks passed including a missing owner log. Keep the original failure, HTTP category and bounded per-owner admission and recovery counters without printing response bodies | Fixture pass |

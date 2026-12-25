@@ -1,0 +1,297 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Bounded process-local operation history. Record one event per span,
+//! never one per row. Only pass internally generated numeric identifiers.
+//! No query data, pointers to a request, strings or heap ownership escape.
+//!
+//! Call recorder().record(event, severe) on completion. The caller decides
+//! severity from its threshold/error policy. Records are in acceptance
+//! order, since different workers may report end times out of order.
+//! Use a caller-owned Snapshot, check snapshot() before reading items(),
+//! and releaseIncident(snapshot.trigger_id) after preserving the incident.
+//! A consumer may release early if there are no more operations.
+
+const std = @import("std");
+
+pub const capacity = 128;
+pub const post_trigger = 32;
+
+pub const Operation = enum {
+    query,
+    write,
+    statement_admission,
+    lock_wait,
+    lock_hold,
+    scheduler_wait,
+    storage_admission,
+    storage_publish,
+    wal_sync,
+    flush,
+    compaction,
+    consensus_apply,
+    transaction_resolution,
+    index_replay,
+    generation_retirement,
+    temporal_scan,
+    temporal_materialized,
+    shard_execution,
+    merge,
+};
+
+pub const Outcome = enum { ok, cancelled, timeout, unavailable, failed };
+
+pub const Event = struct {
+    op: Operation,
+    end_ns: u64,
+    wall_ns: u64,
+    /// Thread CPU duration, if measured on the same thread at both ends.
+    cpu_ns: ?u64 = null,
+    trace_id: u64 = 0,
+    shard: u64 = 0,
+    rows: u64 = 0,
+    outcome: Outcome = .ok,
+};
+
+pub const View = enum { recent, incident };
+
+pub const Snapshot = struct {
+    entries: [capacity]Event = undefined,
+    count: usize = 0,
+    /// Zero for .recent. For .incident, pass this to releaseIncident.
+    trigger_id: u64 = 0,
+    trigger_index: ?usize = null,
+    remaining: usize = 0,
+    /// Cumulative dropped writes modulo 2^32. Ring eviction is separate.
+    dropped: u32 = 0,
+
+    pub fn items(self: *const Snapshot) []const Event {
+        return self.entries[0..self.count];
+    }
+};
+
+const Ring = struct {
+    entries: [capacity]Event = undefined,
+    next: usize = 0,
+    count: usize = 0,
+
+    fn append(self: *Ring, event: Event) void {
+        self.entries[self.next] = event;
+        self.next = (self.next + 1) % capacity;
+        self.count = @min(capacity, self.count + 1);
+    }
+
+    fn copyLatest(self: *const Ring, dest: []Event) void {
+        std.debug.assert(dest.len <= self.count);
+        const first = (self.next + capacity - dest.len) % capacity;
+        const n = @min(dest.len, capacity - first);
+        @memcpy(dest[0..n], self.entries[first..][0..n]);
+        @memcpy(dest[n..], self.entries[0 .. dest.len - n]);
+    }
+};
+
+pub const Recorder = struct {
+    // A try-only guard avoids torn payloads, even if a writer is preempted.
+    // No operation waits for a reader, allocator, logging or export.
+    busy: std.atomic.Value(bool) = .init(false),
+    dropped: std.atomic.Value(u32) = .init(0),
+    current: Ring = .{},
+    incident: Snapshot = .{},
+    generation: u64 = 0,
+
+    fn enter(self: *Recorder) bool {
+        return self.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
+    }
+
+    fn leave(self: *Recorder) void {
+        self.busy.store(false, .release);
+    }
+
+    pub fn record(self: *Recorder, event: Event, severe: bool) bool {
+        if (!self.enter()) {
+            _ = self.dropped.fetchAdd(1, .monotonic);
+            return false;
+        }
+        defer self.leave();
+        self.current.append(event);
+        const saved = &self.incident;
+        if (saved.trigger_id == 0 and severe) {
+            // First severe event wins. Reserve tail space even if the
+            // rolling ring already wrapped. Later triggers cannot evict it.
+            self.generation +%= 1;
+            if (self.generation == 0) self.generation = 1;
+            saved.trigger_id = self.generation;
+            saved.count = @min(self.current.count, capacity - post_trigger);
+            self.current.copyLatest(saved.entries[0..saved.count]);
+            saved.trigger_index = saved.count - 1;
+            saved.remaining = post_trigger;
+        } else if (saved.remaining > 0) {
+            saved.entries[saved.count] = event;
+            saved.count += 1;
+            saved.remaining -= 1;
+        }
+        return true;
+    }
+
+    /// False means busy or no incident. Serialize only items(), after
+    /// return. Unused array elements are never part of an exported view.
+    pub fn snapshot(self: *Recorder, view: View, out: *Snapshot) bool {
+        if (!self.enter()) return false;
+        defer self.leave();
+        switch (view) {
+            .recent => {
+                out.trigger_id = 0;
+                out.trigger_index = null;
+                out.remaining = 0;
+                out.count = self.current.count;
+                self.current.copyLatest(out.entries[0..out.count]);
+            },
+            .incident => {
+                const saved = &self.incident;
+                if (saved.trigger_id == 0) return false;
+                out.trigger_id = saved.trigger_id;
+                out.trigger_index = saved.trigger_index;
+                out.remaining = saved.remaining;
+                out.count = saved.count;
+                @memcpy(out.entries[0..out.count], saved.items());
+            },
+        }
+        out.dropped = self.dropped.load(.monotonic);
+        return true;
+    }
+
+    // Copy and rearm atomically. A late consumer cannot clear a newer
+    // incident. On a quiet server allow a partial tail after 30 seconds.
+    fn takeReady(self: *Recorder, now: u64, out: *Snapshot) bool {
+        if (!self.enter()) return false;
+        defer self.leave();
+        const saved = &self.incident;
+        const trigger = saved.trigger_index orelse return false;
+        if (saved.remaining != 0 and now -| saved.entries[trigger].end_ns < 30 * std.time.ns_per_s) return false;
+        out.* = saved.*;
+        out.dropped = self.dropped.load(.monotonic);
+        saved.* = .{};
+        return true;
+    }
+
+    pub fn releaseIncident(self: *Recorder, trigger_id: u64) bool {
+        if (trigger_id == 0 or !self.enter()) return false;
+        defer self.leave();
+        if (trigger_id != self.incident.trigger_id) return false;
+        self.incident.trigger_id = 0;
+        self.incident.remaining = 0;
+        self.incident.count = 0;
+        self.incident.trigger_index = null;
+        return true;
+    }
+};
+
+pub fn recorder() *Recorder {
+    return @import("operation_state.zig").shared("antfly_operation_flight_v1", Recorder, .{}, false).get();
+}
+
+test "flight recorder preserves preceding and following operations across wraps" {
+    var r = Recorder{};
+    var out = Snapshot{};
+    try std.testing.expect(@sizeOf(Recorder) <= 20 * 1024);
+    try std.testing.expect(!r.snapshot(.incident, &out));
+    try std.testing.expect(r.snapshot(.recent, &out));
+    try std.testing.expectEqual(0, out.items().len);
+
+    const trigger = capacity + 10;
+    for (0..capacity * 3) |i| {
+        try std.testing.expect(r.record(.{ .op = .wal_sync, .end_ns = i, .wall_ns = 2 }, i >= trigger));
+    }
+    try std.testing.expect(r.snapshot(.incident, &out));
+    try std.testing.expectEqual(capacity, out.count);
+    try std.testing.expectEqual(0, out.remaining);
+    try std.testing.expectEqual(trigger, out.items()[out.trigger_index.?].end_ns);
+    for (out.items(), 0..) |event, i| {
+        try std.testing.expectEqual(trigger + 1 + post_trigger - capacity + i, event.end_ns);
+    }
+    const first_id = out.trigger_id;
+    try std.testing.expect(r.snapshot(.recent, &out));
+    try std.testing.expectEqual(capacity * 2, out.items()[0].end_ns);
+    try std.testing.expect(out.trigger_index == null);
+    try std.testing.expect(r.releaseIncident(first_id));
+    try std.testing.expect(!r.snapshot(.incident, &out));
+    try std.testing.expect(r.record(.{ .op = .query, .end_ns = 900, .wall_ns = 5, .outcome = .timeout }, true));
+    try std.testing.expect(!r.releaseIncident(first_id));
+    try std.testing.expect(r.snapshot(.incident, &out));
+    try std.testing.expectEqual(post_trigger, out.remaining);
+    try std.testing.expectEqual(Outcome.timeout, out.items()[out.trigger_index.?].outcome);
+}
+
+test "flight recorder drops contended writes and never waits for snapshots" {
+    var r = Recorder{};
+    var out = Snapshot{};
+    const event = Event{ .op = .index_replay, .end_ns = 10, .wall_ns = 7 };
+    try std.testing.expect(r.enter());
+    try std.testing.expect(!r.record(event, true));
+    try std.testing.expect(!r.snapshot(.recent, &out));
+    r.leave();
+    try std.testing.expect(!r.snapshot(.incident, &out));
+    try std.testing.expect(r.record(event, true));
+    try std.testing.expect(r.snapshot(.incident, &out));
+    try std.testing.expectEqual(1, out.count);
+    try std.testing.expectEqual(1, out.dropped);
+    try std.testing.expectEqual(0, out.trigger_index.?);
+    try std.testing.expect(out.items()[0].cpu_ns == null);
+    try std.testing.expect(r.releaseIncident(out.trigger_id));
+}
+
+// Called by the metrics refresh task, never the storage worker. Keep
+// records out of the public metrics response. Chunk at event boundaries.
+pub fn logReadyIncident() void {
+    if (comptime !@import("builtin").link_libc) return;
+    const enabled = std.c.getenv("ANTFLY_LOG_FLIGHT_RECORDER") orelse return;
+    if (!std.mem.eql(u8, std.mem.span(enabled), "1")) return;
+    var copy: Snapshot = undefined;
+    if (!recorder().takeReady(@import("antfly_platform").time.monotonicNs(), &copy)) return;
+    var first: usize = 0;
+    while (first < copy.count) : (first += 8) {
+        var buf: [4096]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buf);
+        std.json.Stringify.value(.{
+            .event = "flight_recorder",
+            .incident = copy.trigger_id,
+            .trigger_index = copy.trigger_index,
+            .first = first,
+            .total = copy.count,
+            .dropped_total = copy.dropped,
+            .events = copy.items()[first..@min(first + 8, copy.count)],
+        }, .{}, &out) catch return;
+        std.log.scoped(.execution).warn("{s}", .{out.buffered()});
+    }
+}
+
+test "flight recorder drains a quiet incident once and rearms for the next stall" {
+    var r = Recorder{};
+    var copy: Snapshot = undefined;
+    const e = Event{ .op = .lock_wait, .end_ns = 11, .wall_ns = 9 };
+    try std.testing.expect(r.record(e, true));
+    try std.testing.expect(!r.takeReady(10, &copy));
+    try std.testing.expect(!r.takeReady(11 + 29 * std.time.ns_per_s, &copy));
+    try std.testing.expect(r.takeReady(11 + 30 * std.time.ns_per_s, &copy));
+    try std.testing.expectEqual(1, copy.items().len);
+    try std.testing.expect(!r.takeReady(std.math.maxInt(u64), &copy));
+    try std.testing.expect(r.record(e, true));
+    for (0..post_trigger) |_| try std.testing.expect(r.record(e, false));
+    try std.testing.expect(r.takeReady(12, &copy));
+    try std.testing.expectEqual(2, copy.trigger_id);
+    // Draining an incident does not clear the rolling pre-trigger history.
+    try std.testing.expectEqual(1, copy.trigger_index.?);
+    try std.testing.expectEqual(2 + post_trigger, copy.count);
+}

@@ -1379,7 +1379,10 @@ class StatefulAntflyServer:
             ) = self.port_reservations.reserve_many(3)
             self.data_ports = (self.port, self.data_raft_port)
             self.health_port = None
-            if os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1":
+            if (
+                os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1"
+                or os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1"
+            ):
                 self.health_port = self.port_reservations.reserve()
                 self.data_ports += (self.health_port,)
                 self.health_url = f"http://{host}:{self.health_port}"
