@@ -1659,6 +1659,7 @@ pub const DurableSessionStore = struct {
         /// One independent observation. Never combine separate calls to
         /// reconstruct a coherent multi-key read or a conditional write.
         pub fn getOwned(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, key: []const u8) !?[]u8 {
+            try context.ensureActive();
             if (self.vtable.get_owned) |get|
                 return Boundary.call("get_owned", self.boundary_dispatch, get, .{ self.ptr, alloc, context, key });
             var txn = try self.read(alloc, context);
@@ -2286,6 +2287,17 @@ pub const DurableSessionStore = struct {
         defer self.alloc.free(key);
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
+            // This lookup decodes a single session. Admission and lease
+            // checks still open one consistent snapshot for all their keys.
+            if (self.routing_access) |access| {
+                const result = access.getOwned(self.alloc, context orelse .{}, key) catch |err| {
+                    if (retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+                const raw = result orelse return null;
+                defer self.alloc.free(raw);
+                return try self.decodeDurableSessionForOwner(alloc, id, raw, recovery_owner);
+            }
             var txn = if (context) |routing| try self.beginRoutingRead(store, routing) else try store.beginRead();
             defer txn.abort();
             const raw = txn.get(key) catch |err| {

@@ -486,6 +486,14 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
     const guard = try registry.mutation(a, id, 7);
     registry.durable_scope = .cluster_shared;
+    const before_lookup = fixture.reads;
+    const quorum_before_lookup = fixture.quorum_gets;
+    const info = (try registry.readInfo(id)).?;
+    try std.testing.expectEqual(@as(u64, 7), info.version.owner);
+    try std.testing.expectEqual(before_lookup + 1, fixture.reads);
+    try std.testing.expectEqual(quorum_before_lookup + 1, fixture.quorum_gets);
+    try std.testing.expectError(error.DeadlineExceeded, access.getOwned(a, .{ .deadline_ns = 0 }, "receipt"));
+    try std.testing.expectEqual(before_lookup + 1, fixture.reads);
     const before_renewal = fixture.proposals;
     fixture.competitor = &second.store;
     try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
@@ -578,9 +586,10 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.SessionLeaseLost, before_delete.get("receipt"));
     // A lagging projection cannot use the newer quorum bytes when the
     // proof history for the original cut has already expired.
+    const before_lag = fixture.quorum_gets;
     fixture.lag_once = true;
     try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
-    try std.testing.expectEqual(@as(usize, 4), fixture.quorum_gets);
+    try std.testing.expectEqual(before_lag + 1, fixture.quorum_gets);
 
     // Lose the cut during the guarded BEGIN read, before a compare is sent.
     // The original revision remains mandatory and only one proposal escapes.
