@@ -5981,6 +5981,9 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if path.is_file()
         }
         assert len(published) == 6
+        assert report["reference_revision"] == dict(
+            generation=2, updated_at_unix_ns=123
+        )
         assert report["generation_sha256"] == staging.generation_digest(published)
         assert (dest / "refs/daily").read_bytes() == original
         assert (dest / "attestations/v1/2a" / digest).read_bytes() == b"signed"

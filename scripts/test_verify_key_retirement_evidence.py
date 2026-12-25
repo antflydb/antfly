@@ -12978,6 +12978,13 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
         "policy",
         "ref",
         "seal",
+        "ref_revision",
+        "ref_timestamp",
+        "ref_generation_type",
+        "ref_missing_revision",
+        "ref_length",
+        "seal_count",
+        "seal_length",
         "manifest",
         "signature",
         "same_generation_new_signers",
@@ -13025,9 +13032,20 @@ def test_complete_signed_native_generation_on_gcs(
         path.read_bytes()
     ).hexdigest()
     wrappers = []
+    seal = (
+        '{"schema_version":1,"manifest_sha256":"' + manifest + '",'
+        '"blob_count":2,"representation":"portable"}'
+    ).encode()
+    if fault == "seal_count":
+        seal = seal.replace(b'"blob_count":2', b'"blob_count":3')
+    reference = (
+        '{"schema_version":1,"backup_id":"example-backup","manifest_sha256":"'
+        + manifest
+        + '","generation":1,"updated_at_unix_ns":-12}'
+    ).encode()
     files = {
-        "refs/example-backup": "12" * 32,
-        "seals/" + manifest: "13" * 32,
+        "refs/example-backup": hashlib.sha256(reference).hexdigest(),
+        "seals/" + manifest: hashlib.sha256(seal).hexdigest(),
         "manifests/" + manifest: manifest,
         "attestations/v1/2a/" + manifest: "14" * 32,
     }
@@ -13078,10 +13096,15 @@ def test_complete_signed_native_generation_on_gcs(
     members = native["objects"] = {
         name: dict(template, sha256=digest) for name, digest in files.items()
     }
+    members["refs/example-backup"]["size_bytes"] = len(reference) + (
+        fault == "ref_length"
+    )
+    members["seals/" + manifest]["size_bytes"] = len(seal) + (fault == "seal_length")
     staged = dict(
         version=1,
         status="staged",
         ref="daily",
+        reference_revision=dict(generation=1, updated_at_unix_ns=-12),
         backup_id=native["backup_id"],
         inventory_sha256=owner["inventory_sha256"],
         manifest_sha256=manifest,
@@ -13090,7 +13113,15 @@ def test_complete_signed_native_generation_on_gcs(
         generation_sha256=generation_digest(members),
         manifest_trust=dict(manifest_trust(), generation=42),
     )
-    if fault == "backup":
+    if fault == "ref_revision":
+        staged["reference_revision"]["generation"] = 2
+    elif fault == "ref_timestamp":
+        staged["reference_revision"]["updated_at_unix_ns"] = 12
+    elif fault == "ref_generation_type":
+        staged["reference_revision"]["generation"] = True
+    elif fault == "ref_missing_revision":
+        del staged["reference_revision"]
+    elif fault == "backup":
         native["backup_id"] = "unrelated"
     elif fault == "role":
         wrappers[1]["role"] = "catalog"
@@ -13124,12 +13155,15 @@ def test_complete_signed_native_generation_on_gcs(
         staged["generation_sha256"] = generation_digest(members)
     check.update(
         native_objects=len(members),
-        native_bytes=124 * len(members),
+        native_bytes=sum(member["size_bytes"] for member in members.values()),
         objects_without_kms_key=len(members),
     )
     obj, download = audit["copies"]
     prefix = obj["name"].removesuffix("manifest.json")
-    audit["copies"] = [dict(obj, name=prefix + name) for name in members] + [download]
+    audit["copies"] = [
+        dict(obj, name=prefix + name, size_bytes=member["size_bytes"])
+        for name, member in members.items()
+    ] + [download]
     report = staged
     if fault and fault.startswith("batch"):
         # Both manifests use the exact same two blobs. Only the second

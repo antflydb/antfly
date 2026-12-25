@@ -82,6 +82,45 @@ def validate_directory_control(report, kind, digest, envelope_digest):
         raise ValueError("directory control differs from physical owner")
 
 
+def publication_reference(backup_id, manifest_sha256, revision):
+    """Encode the repository ref exactly as published, including its revision."""
+    generation = revision["generation"]
+    updated = revision["updated_at_unix_ns"]
+    if (
+        revision.keys() != {"generation", "updated_at_unix_ns"}
+        or type(generation) is not int
+        or not 0 < generation < 2**64
+        or type(updated) is not int
+        or not -(2**127) <= updated < 2**127
+    ):
+        raise ValueError("invalid publication revision")
+    return json.dumps(
+        dict(
+            schema_version=1,
+            backup_id=backup_id,
+            manifest_sha256=manifest_sha256,
+            generation=generation,
+            updated_at_unix_ns=updated,
+        ),
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+
+
+def publication_seal(manifest_sha256, blob_count):
+    """Reconstruct the exact portable seal from authenticated manifest facts."""
+    return json.dumps(
+        dict(
+            schema_version=1,
+            manifest_sha256=manifest_sha256,
+            blob_count=blob_count,
+            representation="portable",
+        ),
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+
+
 def generation_digest(members):
     """Commit to the exact published paths, lengths and bytes for one generation."""
     digest = hashlib.sha256(b"antfly/native-repository/generation/v1\x00")

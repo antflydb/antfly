@@ -26,7 +26,12 @@ from .retirement_targets import KMS_KEY, NUMBER
 from .authority import pin_file, read_bytes
 from .evidence import timestamp, unique_fields
 from .key_dependency import BACKUP_FORMATS
-from .native import audited_stages, generation_digest
+from .native import (
+    audited_stages,
+    generation_digest,
+    publication_reference,
+    publication_seal,
+)
 from .manifest_trust import attestation_path, match_trust
 
 
@@ -387,8 +392,17 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
                 or wrapper["size_bytes"] != objects[name]["size_bytes"]
             ):
                 raise ValueError("native backup blob differs from signed repository")
+        ref = publication_reference(
+            copy["backup_id"], digest, staged["reference_revision"]
+        )
+        seal = publication_seal(digest, len(copy["wrappers"]))
         if (
             objects.keys() != expected
+            or objects["refs/" + copy["backup_id"]]["size_bytes"] != len(ref)
+            or objects["refs/" + copy["backup_id"]]["sha256"]
+            != hashlib.sha256(ref).hexdigest()
+            or objects["seals/" + digest]["size_bytes"] != len(seal)
+            or objects["seals/" + digest]["sha256"] != hashlib.sha256(seal).hexdigest()
             or objects[attestation]["sha256"] != trust["signature_set_sha256"]
             or objects["manifests/" + digest]["sha256"] != digest
         ):

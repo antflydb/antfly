@@ -30,7 +30,7 @@ from recovery.authority import (
     read_pinned,
 )
 from recovery.staging import NativeStage
-from recovery.native import generation_digest
+from recovery.native import generation_digest, publication_reference, publication_seal
 from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import unique_fields
@@ -57,36 +57,14 @@ def publication(root, digest, manifest, reference, observed):
     ):
         raise ValueError("invalid backup ID")
     seal = read_pinned(root / "seals" / digest, observed, 65536)
-    if seal != canonical(
-        dict(
-            schema_version=1,
-            manifest_sha256=digest,
-            blob_count=len(manifest["blobs"]),
-            representation="portable",
-        )
-    ):
+    if seal != publication_seal(digest, len(manifest["blobs"])):
         raise ValueError("incomplete generation")
     raw = read_pinned(reference or root / "refs" / backup_id, observed, 65536)
     ref = json.loads(raw, object_pairs_hook=unique_fields)
-    generation, updated = ref["generation"], ref["updated_at_unix_ns"]
-    if (
-        type(generation) is not int
-        or not 0 < generation < 2**64
-        or type(updated) is not int
-        or not -(2**127) <= updated < 2**127
-        or raw
-        != canonical(
-            dict(
-                schema_version=1,
-                backup_id=backup_id,
-                manifest_sha256=digest,
-                generation=generation,
-                updated_at_unix_ns=updated,
-            )
-        )
-    ):
+    revision = {key: ref[key] for key in ("generation", "updated_at_unix_ns")}
+    if raw != publication_reference(backup_id, digest, revision):
         raise ValueError("ref does not publish this manifest")
-    return raw, seal
+    return raw, seal, revision
 
 
 def stage(args):
@@ -195,7 +173,9 @@ def copy_generation(args, copy, workspace, observed, copied):
         raise ValueError("manifest changed")
     manifest = json.loads(encoded, object_pairs_hook=unique_fields)
     objects = native_objects(manifest)
-    ref, seal = publication(root, digest, manifest, args.reference_file, observed)
+    ref, seal, revision = publication(
+        root, digest, manifest, args.reference_file, observed
+    )
     signature = read_pinned(
         args.inventory.parent / copy["signature_set"], observed, 65536
     )
@@ -243,11 +223,11 @@ def copy_generation(args, copy, workspace, observed, copied):
             "size_bytes": obj["logical_size_bytes"],
             "sha256": content,
         }
-    return manifest["backup_id"], signature_path, generation_digest(members)
+    return manifest["backup_id"], signature_path, generation_digest(members), revision
 
 
 def verify_generation(args, copy, destination, verified_pins, blob_reports, prepared):
-    backup_id, signature_path, commitment = prepared
+    backup_id, signature_path, commitment, revision = prepared
     # Reuse the retirement verifier on the destination, including the
     # trusted policy, both signatures and every authenticated AFE stream.
     verified = {}
@@ -268,6 +248,7 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
         "inventory_sha256": args.inventory_sha256,
         "manifest_sha256": copy["sha256"],
         "generation_sha256": commitment,
+        "reference_revision": revision,
         "backup_id": backup_id,
         "manifest_policy_generation": report["manifest_policy_generation"],
         "manifest_trust": report["manifest_trust"],

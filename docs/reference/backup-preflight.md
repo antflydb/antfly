@@ -873,7 +873,10 @@ the entire refs directory in one rename after checking every generation.
 Only exit 0 and a JSON status of `staged` qualify the copy for a restore
 attempt. A multi-generation response includes a distinct `blob_count`
 and a `generations` array in request order. Preserve the original JSON
-output. Pass it as `staged` to each call to `recovery.native.drill`.
+output. Each staged generation includes a `reference_revision` with the
+original integer `generation` and `updated_at_unix_ns` from its repository
+ref. Preserve both integers exactly, including nanosecond precision.
+Pass the entire output as `staged` to each call to `recovery.native.drill`.
 The controller selects the row using the approved inventory entry's
 `ref` and records that row with its cold observations. Run one drill
 per inventory reference and keep each set of observations separately.
@@ -2133,9 +2136,13 @@ and the count of distinct blobs across the selection. A pending receipt
 or an ambiguous selection blocks clearance.
 
 The verifier compares the selected generation's published paths and
-bytes against the GCS objects and ZIP. Each additional generation needs
-its own provider comparison for that coverage. A mismatch blocks
-clearance.
+bytes against the GCS objects and ZIP. It reconstructs the reference
+from the audited backup ID, manifest digest and staged reference revision.
+It also reconstructs the portable seal from the manifest digest and
+verified blob count. Both files must match the provider inventory by
+length and SHA-256, even when the overall generation digest agrees.
+A missing revision or a mismatch blocks clearance. Each additional
+generation needs its own provider comparison for that coverage.
 Successful matches appear in `signed_repositories` on the scope and
 under `native_copy.signed_repository` on matching resources.
 Each attributed member row records the comparison receipt in
