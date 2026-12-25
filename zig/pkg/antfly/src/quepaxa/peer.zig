@@ -202,14 +202,18 @@ pub fn Peer(comptime Log: type) type {
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
         transport_mutex: std.Io.Mutex = .init,
-        read_probes: struct {
+        read_probes: ReadProbeBatch = .{},
+        capability_probes: ReadProbeBatch = .{},
+        handoff_archive_mutex: std.Io.Mutex = .init,
+
+        const ReadProbeBatch = struct {
+            required: u64 = 0,
             registered: std.atomic.Value(u64) = .init(0),
             mutex: std.Io.Mutex = .init,
             through: u64 = 0,
             upper: ?u64 = null,
             rounds: u64 = 0,
-        } = .{},
-        handoff_archive_mutex: std.Io.Mutex = .init,
+        };
 
         pub fn executor(self: *Self) http.RequestExecutor {
             return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = supportsConcurrent } };
@@ -1642,20 +1646,20 @@ pub fn Peer(comptime Log: type) type {
             try self.requireProbeQuorum(self.config.decoder_version, &others, .maintenance);
         }
 
-        fn readQuorum(self: *Self) !u64 {
-            if (!self.config.batch_read_probes) return self.readQuorumWithLocal(null, 0, false);
-            const batch = &self.read_probes;
-            var prior = batch.registered.load(.monotonic);
-            while (true) {
-                // Never wrap a ticket back into a previously proven batch.
-                if (prior == std.math.maxInt(u64)) return self.readQuorumWithLocal(null, 0, false);
-                prior = batch.registered.cmpxchgWeak(prior, prior + 1, .seq_cst, .monotonic) orelse break;
-            }
-            const ticket = prior + 1;
+        fn readQuorum(self: *Self, required: u64, all: bool) !u64 {
+            // Activated majorities already batch at the catalog gate, which
+            // also verifies the activation generation. Keep all-voter probes
+            // independent so a missing voter cannot stall ordinary reads.
+            if (!self.config.batch_read_probes or (required != 0 and !all))
+                return self.readQuorumWithLocal(null, required, all);
+            const batch = if (all) &self.capability_probes else &self.read_probes;
+            const unavailable = if (required == 0) error.QuorumUnavailable else error.ReadCapabilityUnavailable;
+            const ticket = @import("read_ticket.zig").register(&batch.registered) orelse
+                return self.readQuorumWithLocal(null, required, all);
             try batch.mutex.lock(self.io);
             defer batch.mutex.unlock(self.io);
             try self.io.checkCancel();
-            if (ticket <= batch.through) return batch.upper orelse error.QuorumUnavailable;
+            if (ticket <= batch.through and batch.required == required) return batch.upper orelse unavailable;
 
             // Close membership BEFORE generating the probe nonce. A read
             // starting during this exchange must wait for a later exchange,
@@ -1664,14 +1668,15 @@ pub fn Peer(comptime Log: type) type {
             // and captures its own snapshot under the replica mutex.
             const through = batch.registered.load(.seq_cst);
             batch.rounds +|= 1;
-            const upper: ?u64 = self.readQuorumWithLocal(null, 0, false) catch |err| switch (err) {
-                error.QuorumUnavailable => null,
+            const upper: ?u64 = self.readQuorumWithLocal(null, required, all) catch |err| blk: {
                 // Cancellation and resource failures belong to the caller.
-                else => return err,
+                if (err != unavailable) return err;
+                break :blk null;
             };
+            batch.required = required;
             batch.upper = upper;
             batch.through = through;
-            return upper orelse error.QuorumUnavailable;
+            return upper orelse unavailable;
         }
 
         // Bind capability evidence to this read, group and configuration.
@@ -1850,7 +1855,7 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
-            const upper = if (required == 0 and !all) try self.readQuorum() else try self.readQuorumWithLocal(null, required, all);
+            const upper = try self.readQuorum(required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);

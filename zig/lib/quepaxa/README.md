@@ -667,7 +667,11 @@ the nonce. Readers arriving during the exchange need a later probe, even
 if the current one succeeds. Each caller retains its own repair budget and
 snapshot capture. A failed quorum supplies no read authority. Cancellation
 of the caller performing the probe leaves the other readers free to retry.
-Frozen prefix validation always issues a separate probe.
+All-voter SQL capability checks use a separate queue and share evidence
+only for identical feature masks. Activated SQL majority reads batch at
+the catalog gate, which also verifies the activation generation. Both
+queues fall back to fresh probes on ticket exhaustion. Frozen prefix
+validation always issues a separate probe.
 
 The [queued read model](../../specs/tla/QuePaxaReadBatch.tla) adds three
 reader tickets to the three-voter, two-slot read model. It permits a

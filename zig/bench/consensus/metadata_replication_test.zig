@@ -1044,6 +1044,14 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+fn waitForReaders(io: std.Io, registered: *const std.atomic.Value(u64), target: u64) !void {
+    const start = std.Io.Clock.now(.awake, io);
+    while (registered.load(.seq_cst) < target) {
+        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -1066,7 +1074,38 @@ test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from
     };
     const required = catalog.sql_cast_and_routine_reads;
     for (&cluster.peers) |*peer| Set.capability(peer, required);
+    const reader = &cluster.peers[0];
+    reader.config.batch_read_probes = true;
     const cut = try mounted.readBarrierWithCapabilities(required);
+    const io = reader.io;
+    const batch = &reader.capability_probes;
+    // Queue both callers before the nonce is issued, independent of the
+    // order in which the mutex wakes them.
+    const unsupported = required << 1;
+    Set.capability(reader, required | unsupported);
+    for ([_][2]u64{ .{ required, required }, .{ required, unsupported }, .{ unsupported, unsupported } }) |masks| {
+        const target = batch.registered.load(.seq_cst) + 2;
+        const before = batch.rounds;
+        batch.mutex.lockUncancelable(io);
+        var locked = true;
+        defer if (locked) batch.mutex.unlock(io);
+        var first = try io.concurrent(Catalog.readBarrierWithCapabilities, .{ &mounted, masks[0] });
+        defer _ = first.cancel(io) catch {};
+        var second = try io.concurrent(Catalog.readBarrierWithCapabilities, .{ &mounted, masks[1] });
+        defer _ = second.cancel(io) catch {};
+        try waitForReaders(io, &batch.registered, target);
+        batch.mutex.unlock(io);
+        locked = false;
+        for (masks, [_]@TypeOf(&first){ &first, &second }) |mask, future| {
+            if (mask == required) {
+                try std.testing.expectEqual(cut, try future.await(io));
+            } else {
+                try std.testing.expectError(error.ReadCapabilityUnavailable, future.await(io));
+            }
+        }
+        try std.testing.expectEqual(before + 1 + @as(u64, @intFromBool(masks[0] != masks[1])), batch.rounds);
+    }
+    Set.capability(reader, required);
     for (&cluster.peers) |*peer| {
         Set.capability(peer, required << 1);
         try std.testing.expectError(error.ReadCapabilityUnavailable, mounted.readBarrierWithCapabilities(required));
@@ -1185,10 +1224,7 @@ test "QuePaxa HTTP ranked barriers do not admit late arrivals or cache failed ro
         defer _ = one.cancel(io) catch {};
         var two = try io.concurrent(Fixture.read, .{ gate, &fixture });
         defer _ = two.cancel(io) catch {};
-        for (0..1000) |_| {
-            if (gate.tickets.load(.monotonic) == 2) break;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
+        try waitForReaders(io, &gate.tickets, 2);
         gate.batch.unlock(io);
         locked = false;
         try std.testing.expectEqual(1, try one.await(io));
@@ -1198,6 +1234,13 @@ test "QuePaxa HTTP ranked barriers do not admit late arrivals or cache failed ro
     try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&fixture));
     fixture.fail = false;
     try std.testing.expectEqual(3, try gate.barrier(&fixture));
+
+    gate.tickets.store(std.math.maxInt(u64) - 1, .seq_cst);
+    try std.testing.expectEqual(4, try gate.barrier(&fixture));
+    fixture.fail = true;
+    try std.testing.expectError(error.ReadCapabilityUnavailable, gate.barrier(&fixture));
+    fixture.fail = false;
+    try std.testing.expectEqual(6, try gate.barrier(&fixture));
 }
 
 test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
