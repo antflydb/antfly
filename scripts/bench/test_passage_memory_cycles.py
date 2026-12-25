@@ -20,6 +20,7 @@ from passage_memory_cycles import (
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
+    cycle_progress,
     effort_sweep,
     exact_matches,
     history_summary,
@@ -61,13 +62,24 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_insert_only_seed_and_progress(self):
+        sample = dict(cycle=0, seed=1, ack_us=10, searchable_us=15)
+        line = "memory_progress " + json.dumps(sample)
+        self.assertEqual(cycle_progress([line], 1, 1), [sample])
+        for bad in ([], [line, line], [line.replace("15", "9")]):
+            with self.assertRaises(ValueError):
+                cycle_progress(bad, 1, 1)
+        with self.assertRaises(ValueError):
+            cycle_progress([line], 1, 0)
+
     def test_effort_sweep_requires_complete_pairs(self):
-        def sample(q, hits=9):
+        def sample(q, hits=9, ids=range(10)):
             return "memory_effort " + json.dumps(
                 dict(
                     query=q,
                     levels=[30, 35, 40, 45, 50],
                     matches=[hits, 7, 8, 9, 10],
+                    ordered=[list(ids)] * 5,
                     us=[q, 2, 3, 4, 5],
                 )
             )
@@ -78,11 +90,14 @@ class MemoryCycles(unittest.TestCase):
         self.assertEqual(report[0]["p95_us"], 18)
         self.assertEqual(report[-1]["effort"], 0.5)
         self.assertEqual(report[-1]["recall_at_10"], 1)
+        different = effort_sweep([sample(0, ids=range(9, -1, -1)), *rows[1:]], 20)
+        self.assertNotEqual(report[0]["ordered_sha256"], different[0]["ordered_sha256"])
         for bad in [
             rows[:-1],
             rows[::-1],
             rows[1:] + rows[:1],
             [sample(0, 11)] + rows[1:],
+            [sample(0, ids=[0] * 10)] + rows[1:],
         ]:
             with self.assertRaises(ValueError):
                 effort_sweep(bad, 20)
@@ -180,6 +195,7 @@ class MemoryCycles(unittest.TestCase):
             for c in (0, 1, 3)
         ]
         self.assertEqual(site_totals(lines, 4)[1]["0x18"]["bytes"], 16)
+        self.assertEqual(site_totals(lines[:1], 1)[0]["0x18"]["bytes"], 16)
         with self.assertRaisesRegex(ValueError, "missing"):
             site_totals(lines[:2], 4)
         with self.assertRaisesRegex(ValueError, "inconsistent"):

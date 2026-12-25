@@ -541,6 +541,7 @@ const Fixture = struct {
     manager: *Manager,
     cache: *Cache,
     rows: usize,
+    seed_offset: usize,
     dense: bool,
     text: bool,
 
@@ -634,7 +635,7 @@ const Fixture = struct {
             for (batch, first..) |*w, id| {
                 const key = try std.fmt.allocPrint(a, "row-{d}", .{id});
                 const body = try std.fmt.allocPrint(a, "synthetic passage {d} variant {d}", .{ id, cycle % 2 });
-                const values = vector(id, cycle);
+                const values = vector(id, self.seed_offset + cycle);
                 const embeddings = if (self.dense) .{ .vec = &values } else null;
                 w.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, .{
                     .body = body,
@@ -720,7 +721,7 @@ const Fixture = struct {
         var reclaimed: u64 = 0;
         for (0..8) |index| {
             const id = index * self.rows / 8;
-            const top = exactTopTen(self.rows, cycle, id);
+            const top = exactTopTen(self.rows, self.seed_offset + cycle, id);
             var first: ?Search = null;
             for (0..2) |pass| {
                 const adaptive = (pass + index + cycle) % 2 != 0;
@@ -754,7 +755,8 @@ const Fixture = struct {
         const levels = [_]u16{ 30, 35, 40, 45, 50 };
         for (0..count) |q| {
             const id = self.rows + q;
-            const truth = exactTopTen(self.rows, cycle, id);
+            const truth = exactTopTen(self.rows, self.seed_offset + cycle, id);
+            var ordered: [levels.len][10]usize = undefined;
             var matched: [levels.len]usize = @splat(0);
             var latency_us: [levels.len]u64 = undefined;
             for (0..levels.len) |turn| {
@@ -762,12 +764,15 @@ const Fixture = struct {
                 const effort = @as(f32, @floatFromInt(levels[i])) / 100;
                 const hits = try self.runQuery(db, cycle, id, effort) orelse return error.NoDenseFixtureHits;
                 latency_us[i] = hits.us;
-                for (hits.rows) |row| {
+                for (hits.rows, 0..) |row, rank| {
                     const r = row orelse return error.IncompleteDenseFixtureHits;
+                    if (r >= self.rows or std.mem.indexOfScalar(usize, ordered[i][0..rank], r) != null)
+                        return error.InvalidDenseFixtureHit;
+                    ordered[i][rank] = r;
                     if (std.mem.indexOfScalar(usize, &truth, r) != null) matched[i] += 1;
                 }
             }
-            std.debug.print("memory_effort {f}\n", .{std.json.fmt(.{ .query = q, .levels = levels, .matches = matched, .us = latency_us }, .{})});
+            std.debug.print("memory_effort {f}\n", .{std.json.fmt(.{ .query = q, .levels = levels, .matches = matched, .us = latency_us, .ordered = ordered }, .{})});
         }
     }
 
@@ -791,7 +796,7 @@ const Fixture = struct {
             try std.testing.expectEqual(cycle, stored.value.revision);
         }
         if (!self.dense) return null;
-        const query = vector(query_id, cycle);
+        const query = vector(query_id, self.seed_offset + cycle);
         // Same request arena and predicate in the control and each treatment.
         // The synthetic allocation counter remains the owner of database state.
         const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
@@ -917,7 +922,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const repeats = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_READ_REPEATS") orelse 0;
     if (repeats > 100000) return error.InvalidFixture;
     const wait = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_IDLE_MS") orelse 0;
-    if (rows < 10 or rows > 1_000_000 or cycles < 2 or cycles > 1000 or wait > 60_000) return error.InvalidFixture;
+    const seed_offset = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_SEED_OFFSET") orelse 0;
+    if (rows < 10 or rows > 1_000_000 or cycles == 0 or cycles > 1000 or wait > 60_000 or
+        seed_offset > std.math.maxInt(u32) - (cycles - 1)) return error.InvalidFixture;
     // Keep allocation policy changes in this fixture. Count backing page
     // requests separately from the database's individual allocations.
     const buckets = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_BUCKETS");
@@ -1004,7 +1011,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
-        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .dense = dense, .text = text };
+        const f: Fixture = .{ .counter = &counter, .manager = &manager, .cache = &cache, .rows = rows, .seed_offset = seed_offset, .dense = dense, .text = text };
         var db = try DB.open(a, path, .{
             .resource_manager = &manager,
             .lsm_cache = &cache,
@@ -1021,9 +1028,18 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             \\{"field":"embedding","dims":128,"metric":"cosine","external":true,"quantization_bits":4}
         });
         for (0..cycles) |cycle| {
+            const started = platform.time.monotonicNs();
             try f.update(&db, cycle);
+            const acknowledged = platform.time.monotonicNs();
             try f.sample(&db, cycle, "ack", null);
             try db.waitForCurrentSyncLevel(.full_index);
+            const searchable = platform.time.monotonicNs();
+            std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
+                .cycle = cycle,
+                .seed = seed_offset + cycle,
+                .ack_us = (acknowledged -| started) / std.time.ns_per_us,
+                .searchable_us = (searchable -| started) / std.time.ns_per_us,
+            }, .{})});
             try f.sample(&db, cycle, "indexed", try f.verify(&db, cycle));
             if (text) try db.forceCompactTextIndexes();
             try db.runUntilIdle();
@@ -1105,7 +1121,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     // Keep exhaustive reference computation out of every measured phase.
     if (dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH")) {
         for (0..cycles) |cycle| {
-            std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, cycle, 0), .{})});
+            std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, seed_offset + cycle, 0), .{})});
         }
     }
 }

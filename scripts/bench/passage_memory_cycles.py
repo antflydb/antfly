@@ -17,6 +17,7 @@
 """Compare isolated fixed-cardinality DB lifetimes in fresh processes."""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -369,7 +370,7 @@ def exact_matches(lines, order, rows):
 
 
 def site_totals(lines, cycles):
-    expected = {0, cycles // 2 - 1, cycles - 1}
+    expected = {0, max(0, cycles // 2 - 1), cycles - 1}
     totals = {}
     for line in lines:
         if "memory_site {" not in line:
@@ -442,6 +443,24 @@ def pressure_counts(samples):
     return {key: max(s[key] for s in rows) for key in keys}
 
 
+def cycle_progress(lines, cycles, seed_offset):
+    progress = [
+        json.loads(line.split("memory_progress ", 1)[1])
+        for line in lines
+        if "memory_progress {" in line
+    ]
+    if len(progress) != cycles:
+        raise ValueError("missing cycle timings, rebuild memory-cycle-bench")
+    for i, row in enumerate(progress):
+        if (
+            row["cycle"] != i
+            or row["seed"] != seed_offset + i
+            or not 0 <= row["ack_us"] <= row["searchable_us"]
+        ):
+            raise ValueError("invalid cycle seed or progress")
+    return progress
+
+
 def effort_sweep(lines, count):
     levels = [30, 35, 40, 45, 50]
     rows = [
@@ -457,6 +476,13 @@ def effort_sweep(lines, count):
             or row["levels"] != levels
             or len(row["matches"]) != len(levels)
             or len(row["us"]) != len(levels)
+            or len(row.get("ordered", [])) != len(levels)
+            or any(
+                len(ids) != 10
+                or not all(type(v) is int and v >= 0 for v in ids)
+                or len(set(ids)) != 10
+                for ids in row["ordered"]
+            )
             or not all(type(v) is int and 0 <= v <= 10 for v in row["matches"])
             or not all(type(v) is int and v >= 0 for v in row["us"])
         ):
@@ -464,10 +490,12 @@ def effort_sweep(lines, count):
     result = []
     for i, level in enumerate(levels):
         us = sorted(row["us"][i] for row in rows)
+        ordered = json.dumps([row["ordered"][i] for row in rows], separators=(",", ":"))
         result.append(
             dict(
                 effort=level / 100,
                 queries=count,
+                ordered_sha256=hashlib.sha256(ordered.encode()).hexdigest(),
                 recall_at_10=sum(row["matches"][i] for row in rows) / (10 * count),
                 median_us=statistics.median(us),
                 p95_us=us[(95 * count - 1) // 100],
@@ -519,6 +547,12 @@ def main():
         help="Use a page-backed per-request arena for lexical search scratch only",
     )
     parser.add_argument("--cycles", type=int, default=8)
+    parser.add_argument(
+        "--seed-offset",
+        type=int,
+        default=0,
+        help="Starting vector and query seed. Use --cycles 1 --seed-offset 1 for the same final vectors as two cycles starting at zero.",
+    )
     parser.add_argument("--idle-ms", type=int, default=3000)
     parser.add_argument(
         "--check-order",
@@ -568,6 +602,8 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 1 <= args.cycles <= 1000 or not 0 <= args.seed_offset <= 2**32 - args.cycles:
+        parser.error("expected 1-1000 cycles with unsigned 32-bit seeds")
     if not 0 <= args.effort_queries <= 512 or (
         args.effort_queries and not args.filtered
     ):
@@ -613,6 +649,7 @@ def main():
             CASES[name],
             ROWS=str(args.rows),
             CYCLES=str(args.cycles),
+            SEED_OFFSET=str(args.seed_offset),
             READ_REPEATS=str(args.read_repeats),
             EFFORT_QUERIES=str(args.effort_queries),
             IDLE_MS=str(args.idle_ms),
@@ -676,6 +713,14 @@ def main():
             args.read_repeats,
             args.isolate_lexical,
         )
+        if (
+            args.seed_offset
+            or args.effort_queries
+            or "memory_progress {" in result.stdout
+        ):
+            summary["progress"] = cycle_progress(
+                result.stdout.splitlines(), args.cycles, args.seed_offset
+            )
         if args.effort_queries:
             summary["effort_sweep"] = effort_sweep(
                 result.stdout.splitlines(), args.effort_queries

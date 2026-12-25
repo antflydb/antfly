@@ -385,6 +385,15 @@ search call in microseconds. Whole-process elapsed time includes exhaustive
 scoring and cannot be used to compare ingestion. Measure post-ingestion
 cold latency separately before doing repeated reads of the same index.
 
+To isolate insert-only construction from updates, repeat the command with
+`--cycles 1 --seed-offset 1`. The final vectors, exhaustive neighbors and
+queries are identical to the two-cycle example. Document revisions reflect
+the actual write history. The progress series measures each cycle through
+acknowledgement and full index synchronization, including the intermediate
+memory sample in the latter. Each effort has a digest of all ordered top-ten
+row IDs. Compare digests across runs with identical inputs to detect ranking
+changes even if the mean recall is the same.
+
 Use `ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1` for single-record placement.
 The stable builder requires two full leaves of distinct additions to
 attach a subtree. A 128-row batch alone cannot meet this threshold with
