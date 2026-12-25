@@ -49,7 +49,7 @@
 # LLAMA_BIN to the Metal build. depth_bench.py then reads memory from
 # `footprint` over the server and its children.
 cmd=$1
-command -v setsid > /dev/null || setsid() { exec "$@"; }
+SETSID=$(command -v setsid)
 name=${2:?name}
 D=${WORK:-$PWD/cuda-reference}/srv
 mkdir -p "$D"
@@ -69,16 +69,16 @@ fi
 port=$3; kind=$4; gguf=$5; shift 5
 LLAMA_BIN=${LLAMA_BIN:-$HOME/ref/llama.cpp-build/bin}
 if [ "$kind" = ours ]; then
-  env "$@" setsid nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 $RUN_ARGS > "$D/$name.log" 2>&1 &
+  env "$@" $SETSID nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 $RUN_ARGS > "$D/$name.log" 2>&1 &
 elif [ "$kind" = vllm ]; then
   mkdir -p "$D/$name.cwd"
   (cd "$D/$name.cwd" || exit 1
   CPATH=${VLLM_CPATH:-$CPATH} HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 \
-    setsid nohup "${VLLM_PY:-$HOME/ref/torch/bin/python}" -I -m vllm.entrypoints.cli.main serve "$gguf" --served-model-name "$name" \
+    $SETSID nohup "${VLLM_PY:-$HOME/ref/torch/bin/python}" -I -m vllm.entrypoints.cli.main serve "$gguf" --served-model-name "$name" \
     --host 127.0.0.1 --port "$port" --max-num-seqs 1 $VLLM_ARGS > "$D/$name.log" 2>&1 &
   echo $! > "$pidfile")
 else
-  LD_LIBRARY_PATH=$LLAMA_BIN setsid nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
+  LD_LIBRARY_PATH=$LLAMA_BIN $SETSID nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
 fi
 [ "$kind" = vllm ] || echo $! > "$pidfile"
 for i in $(seq "${START_WAIT:-180}"); do
