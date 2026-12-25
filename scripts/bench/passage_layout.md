@@ -1089,6 +1089,16 @@ The dense arm also requires eight queries to return the same ten ordered
 IDs after restart. Different builds can construct different trees. The
 diagnostic records anonymous RSS for the server process alongside requested
 bytes from the storage owner. Sampling these counters is asynchronous.
+
+For a shutdown stress run, use `--verify-restart --restarts 6 --unprofiled`
+instead of `--require-attribution`. This omits the allocation probe and the
+12-second sampling delays. Add `--verify-ordinal-scope` to compare the
+initial filtered results to authoritative lookups on each reopen. Each arm
+checks the process exit status after ingestion and after every recovered
+pass, including the last one. A nonzero exit fails the run even if all
+searches matched and Docker successfully completed the stop request.
+Successful recovery from a copy of a failed run is a separate observation.
+
 Here are the idle readings from one Linux arm64 smoke comparison using
 the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
 

@@ -110,6 +110,17 @@ def scoped_reply(reply, group, rows):
     return ids, lookups, hits
 
 
+def checked_stop(docker, container, phase):
+    # Stop is idempotent even for a process that already crashed.
+    docker("stop", "--timeout", "60", container)
+    state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
+    if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
+        raise RuntimeError(
+            f"unclean shutdown after {phase}, exit={state['ExitCode']} "
+            f"oom={state['OOMKilled']}"
+        )
+
+
 def run(args, dense):
     def docker(*parts, **kwargs):
         return subprocess.check_output(
@@ -145,8 +156,7 @@ def run(args, dense):
         "nofile=65536:65536",
         "-e",
         "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD",
-        "-e",
-        "ANTFLY_BENCH_OWNER_ALLOCATIONS=1",
+        *([] if args.unprofiled else ["-e", "ANTFLY_BENCH_OWNER_ALLOCATIONS=1"]),
         *(["-e", "ANTFLY_EXPERIMENT_OWNER_SLABS=1"] if args.owner_slabs else []),
         "-p",
         "127.0.0.1::8080",
@@ -185,7 +195,7 @@ def run(args, dense):
         refresh_ports()
 
         def measure():
-            snap = request("/metrics")
+            snap = {} if args.unprofiled else request("/metrics")
             status = docker("exec", container, "cat", "/proc/1/status")
             snap["anonymous"] = (
                 int(re.search(r"^RssAnon:\s+(\d+) kB$", status, re.MULTILINE)[1]) * 1024
@@ -302,12 +312,14 @@ def run(args, dense):
                 timeline[str(start + 128)] = measure()
         wait_for(ready)
         # Allow the server's normal stats sampler to observe each boundary.
-        time.sleep(12)
+        if not args.unprofiled:
+            time.sleep(12)
         timeline["indexed"] = measure()
         for _ in range(args.polls):
             if not ready():
                 raise ValueError("indexed count changed without a write")
-        time.sleep(12)
+        if not args.unprofiled:
+            time.sleep(12)
         timeline["idle"] = measure()
         if args.verify_restart:
 
@@ -339,18 +351,20 @@ def run(args, dense):
             before = search(True)
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
-            docker("stop", "--timeout", "60", container)
-            if docker("inspect", "--format", "{{.State.ExitCode}}", container) != "0":
-                raise RuntimeError("unclean shutdown")
-            docker("start", container)
-            refresh_ports()
-            wait_for(up)
-            wait_for(ready)
-            if before != search(False):
-                raise ValueError("ordered results changed after restart")
-            # Wait for a fresh sample from the restarted metrics worker.
-            time.sleep(12)
-            timeline["recovered"] = measure()
+            checked_stop(docker, container, "ingestion")
+            for cycle in range(1, args.restarts + 1):
+                docker("start", container)
+                refresh_ports()
+                wait_for(up)
+                wait_for(ready)
+                if before != search(False):
+                    raise ValueError("ordered results changed after restart")
+                if cycle == 1:
+                    # Wait for a fresh sample only when the probe is enabled.
+                    if not args.unprofiled:
+                        time.sleep(12)
+                    timeline["recovered"] = measure()
+                checked_stop(docker, container, f"recovery {cycle}")
         return timeline
     finally:
         docker("rm", "-f", "-v", container)
@@ -365,6 +379,12 @@ def main():
     p.add_argument("--timeout", type=int, default=180)
     p.add_argument("--owner-slabs", action="store_true")
     p.add_argument("--verify-restart", action="store_true")
+    p.add_argument("--restarts", type=int, default=1)
+    p.add_argument(
+        "--unprofiled",
+        action="store_true",
+        help="omit the allocation probe and sampler sleeps during shutdown stress",
+    )
     p.add_argument(
         "--verify-ordinal-scope",
         action="store_true",
@@ -372,6 +392,12 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if not 1 <= args.restarts <= 100 or (
+        args.restarts != 1 and not args.verify_restart
+    ):
+        p.error("--restarts requires --verify-restart and a count from 1 to 100")
+    if args.unprofiled and args.require_attribution:
+        p.error("--unprofiled is incompatible with --require-attribution")
     if args.verify_ordinal_scope and not args.verify_restart:
         p.error("--verify-ordinal-scope requires --verify-restart")
     if not (
@@ -396,6 +422,8 @@ def main():
                     "owner_slabs": args.owner_slabs,
                     "ordinal_scope_checked": dense and args.verify_ordinal_scope,
                     "restart_checked": args.verify_restart,
+                    "clean_restarts": args.restarts if args.verify_restart else 0,
+                    "allocation_probe": not args.unprofiled,
                     "polls": args.polls,
                     "bytes_and_counts": series,
                 }
