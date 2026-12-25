@@ -719,7 +719,9 @@ For a plan with `backup_recovery`, give every revision its own local
 `ref`, including identical copies. Use version 2 recovery receipts with
 the download principal as `recovery_identity`. Restore each mirror after
 both the download report and local audit finish. The dependency manifest
-links each revision to its local receipt through `mirror_ref`.
+records the same verified `backup_recovery` summary on the revision and
+the local copy identified by `mirror_ref`. These entries describe one
+restore of the downloaded bytes. A dependency-only audit omits the summary.
 
 This is an offline check of trusted evidence. The operator must enumerate
 all containers, authenticate the collector, and supply independent listings

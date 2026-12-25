@@ -106,6 +106,52 @@ def test_manifest_receipts_require_one_match_by_location_and_digest():
         index.backup(source, row["sha256"], *proof)
 
 
+def test_unlinked_revision_blocks_only_the_requested_backup_drill():
+    index = RecoveryReceiptIndex()
+    index.register({"resource": {"mirror_ref": "absent"}, "sha256": "ab" * 32})
+    index.require_complete("voter_recovery")
+    with pytest.raises(ValueError, match="unverified backup_recovery"):
+        index.require_complete("backup_recovery")
+
+
+def test_azure_revision_requires_a_distinct_matching_mirror_receipt():
+    digest = "ab" * 32
+    proof = ("backup_recovery", "ff" * 32, "2026-12-15T01:02:03Z")
+    for fault in ("missing", "duplicate", "digest", None):
+        index = RecoveryReceiptIndex()
+        mirrors = []
+        revisions = []
+        for ref in ("daily", "offline"):
+            mirror = {"resource": {"ref": ref, "format": "aflite"}, "sha256": digest}
+            revision = {
+                "resource": {
+                    "mirror_ref": "daily" if fault == "duplicate" else ref,
+                    "revision": ref,
+                },
+                "sha256": "cd" * 32 if fault == "digest" else digest,
+            }
+            index.register(revision)
+            index.register(mirror)
+            mirrors.append(mirror)
+            revisions.append(revision)
+        if fault in ("duplicate", "digest"):
+            with pytest.raises(ValueError, match="distinct matching restore"):
+                index.backup({"ref": "daily"}, digest, *proof)
+            assert all("backup_recovery" not in r for r in mirrors + revisions)
+            continue
+        index.backup({"ref": "daily"}, digest, *proof)
+        assert revisions[0]["backup_recovery"] == mirrors[0]["backup_recovery"]
+        assert "backup_recovery" not in revisions[1]
+        if fault == "missing":
+            with pytest.raises(ValueError, match="unverified backup_recovery"):
+                index.require_complete("backup_recovery")
+            continue
+        index.backup({"ref": "offline"}, digest, *proof, lite_scan={"documents": 2})
+        index.require_complete("backup_recovery")
+        assert revisions[1]["backup_recovery"]["lite_restore"] == {"documents": 2}
+        assert "lite_restore" not in revisions[0]["backup_recovery"]
+
+
 def test_recovery_receipts_cannot_cross_formats_or_drill_types():
     index = RecoveryReceiptIndex()
     digest = "ab" * 32

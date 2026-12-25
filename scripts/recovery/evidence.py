@@ -610,6 +610,9 @@ class RecoveryReceiptIndex:
 
     def __init__(self):
         self.pending = {}
+        # Dependency-only plans may audit multiple identical revisions with
+        # one mirror. A restore drill needs one receipt per revision.
+        self.azure_revisions = {}
 
     @staticmethod
     def identity(source):
@@ -635,6 +638,9 @@ class RecoveryReceiptIndex:
 
     def register(self, row):
         source = row["resource"]
+        if "mirror_ref" in source:
+            self.azure_revisions.setdefault(source["mirror_ref"], []).append(row)
+            return
         kind = self.recovery_kind(source)
         if kind is None:
             return
@@ -646,7 +652,9 @@ class RecoveryReceiptIndex:
 
     def require_complete(self, kind):
         # An older plan need only cover its explicitly requested drills.
-        if self.pending.get(kind):
+        if self.pending.get(kind) or (
+            kind == "backup_recovery" and self.azure_revisions
+        ):
             raise ValueError(f"unverified {kind} manifest resources")
 
     def _take(self, kind, source, digest, *, expected_format=None):
@@ -744,6 +752,10 @@ class RecoveryReceiptIndex:
         managed_restore=None,
         lite_scan=None,
     ):
+        ref = source.get("ref")
+        revisions = self.azure_revisions.get(ref, ())
+        if revisions and (len(revisions) != 1 or revisions[0]["sha256"] != digest):
+            raise ValueError("Azure revision requires a distinct matching restore")
         row = self._take("backup_recovery", source, digest)
         row["backup_recovery"] = {
             "method": method,
@@ -772,4 +784,9 @@ class RecoveryReceiptIndex:
             row["backup_recovery"]["lite_restore"] = {
                 "documents": lite_scan["documents"]
             }
+        if revisions:
+            # Only propagate the sanitized local observation after consuming
+            # its exact receipt. This is one restore of the downloaded copy.
+            revisions[0]["backup_recovery"] = row["backup_recovery"]
+            del self.azure_revisions[ref]
         return row["backup_recovery"]

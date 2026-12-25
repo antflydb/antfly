@@ -17647,6 +17647,7 @@ def test_azure_retirement_dependencies(azure_retention, where):
     assert scope["azure_retention"][0]["report_sha256"] == pin["report_sha256"]
     copies = [row for row in scope["resources"] if "mirror_ref" in row["resource"]]
     assert {row["resource"]["revision"] for row in copies} == {"v1", "v2", "s1"}
+    assert all("backup_recovery" not in row for row in copies)
     target = next(row for row in result["fleet"]["keys"] if row["key"] == AZURE_VERSION)
     assert target["status"] == expected
     if where == "deleted":
@@ -17801,6 +17802,7 @@ def test_azure_retirement_cold_restore(backup_plan, tmp_path, fault):
         for ref, row in linked.items():
             source = next(r for r in resources if r["resource"].get("ref") == ref)
             assert source["backup_recovery"]["lite_restore"]["documents"] == 1
+            assert row["backup_recovery"] == source["backup_recovery"]
             assert row["sha256"] == source["sha256"]
             assert row["components"][:-1] == source["components"]
             assert row["components"][-1]["key_reference"] == AZURE_KEY
@@ -18069,6 +18071,15 @@ def test_azure_retirement_packaged_archive_mirror(tmp_path):
     assert result["status"] == evidence.DEPENDENCY, result
     assert result["fleet"]["backup_recovery"]["status"] == "verified"
     assert result["fleet"]["keys"][0]["dependencies"][0]["revision"] == "v1"
+    resources = manifest_scopes(result)["local"]["resources"]
+    (revision,) = [r for r in resources if r["resource"].get("mirror_ref") == "mirror"]
+    proof = revision["backup_recovery"]
+    assert revision["sha256"] == digest
+    assert (
+        proof["report_sha256"]
+        == hashlib.sha256((tmp_path / "receipt").read_bytes()).hexdigest()
+    )
+    assert proof["lite_restore"] == {"documents": 1}
     # A damaged download must not issue even a partial recovery receipt.
     (tmp_path / "copy.afe").write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
     with pytest.raises(subprocess.CalledProcessError) as failed:
