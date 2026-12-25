@@ -614,6 +614,7 @@ CONTINUITY_BACKENDS = {
 RELAY_CASE = "test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops"
 RELAY_ALLOWED = (
     "valid",
+    "mutual",
     "overlap-old",
     "overlap-new",
     "successor-only",

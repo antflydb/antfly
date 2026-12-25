@@ -527,3 +527,68 @@ def test_instance_cannot_claim_two_builds_across_channels(inputs):
         doc["hops"].append(other)
     with pytest.raises(ValueError, match="conflicting builds"):
         verify(*inputs, NOW)
+
+
+@pytest.fixture
+def mutual_tls(inputs):
+    plan, evidence = inputs
+    pin = {"client_spki_sha256": "a7" * 32}
+    plan["hops"][1]["mutual_tls"] = pin
+    evidence["hops"][1]["mutual_tls"] = {
+        **pin,
+        "client_signature": "ML-DSA-87",
+        "client_verified": True,
+        "client_chain_mldsa87": True,
+        "missing_certificate_rejected": True,
+        "classical_client_signature_rejected": True,
+    }
+    return inputs
+
+
+def test_mutual_tls_qualifies_only_the_pinned_proxy_leg(mutual_tls):
+    plan, evidence = mutual_tls
+    incoming, upstream = verify(plan, evidence, NOW)["verified_hops"]
+    assert "mutual_tls" not in incoming
+    assert upstream["mutual_tls"] == evidence["hops"][1]["mutual_tls"]
+    evidence["hops"][1]["chain_mldsa87"] = False
+    with pytest.raises(ValueError, match="server|authentication"):
+        verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_mutual_tls_cannot_borrow_another_legs_identity(mutual_tls, side):
+    incoming, upstream = mutual_tls[side]["hops"]
+    incoming["mutual_tls"] = upstream.pop("mutual_tls")
+    with pytest.raises(ValueError, match="mutual TLS client"):
+        verify(*mutual_tls, NOW)
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("client_spki_sha256", "aa" * 32),
+        ("client_signature", "Ed25519"),
+        ("client_chain_mldsa87", False),
+        ("client_verified", 1),
+        ("missing_certificate_rejected", False),
+        ("classical_client_signature_rejected", "true"),
+        ("unplanned", True),
+    ],
+)
+def test_server_proof_cannot_replace_client_proof(mutual_tls, field, invalid):
+    proof = mutual_tls[1]["hops"][1]["mutual_tls"]
+    proof[field] = invalid
+    with pytest.raises(ValueError, match="mutual TLS client"):
+        verify(*mutual_tls, NOW)
+    if field != "unplanned":
+        del proof[field]
+        with pytest.raises(ValueError, match="mutual TLS client"):
+            verify(*mutual_tls, NOW)
+
+
+@pytest.mark.parametrize("invalid", [None, "", "A0" * 32, "aa" * 31, []])
+def test_mutual_tls_rejects_matching_invalid_client_pins(mutual_tls, invalid):
+    for document in mutual_tls:
+        document["hops"][1]["mutual_tls"]["client_spki_sha256"] = invalid
+    with pytest.raises(ValueError, match="mutual TLS client"):
+        verify(*mutual_tls, NOW)

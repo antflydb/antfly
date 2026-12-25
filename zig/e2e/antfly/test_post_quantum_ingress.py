@@ -46,7 +46,9 @@ from test_backup_restore import (
 )
 
 
-def _tls_handshake(openssl, ca_cert, port, protocol, group, request="", sigalgs=None):
+def _tls_handshake(
+    openssl, ca_cert, port, protocol, group, request="", sigalgs=None, client_pem=None
+):
     return subprocess.run(
         [
             openssl,
@@ -66,6 +68,11 @@ def _tls_handshake(openssl, ca_cert, port, protocol, group, request="", sigalgs=
             "-CAfile",
             str(ca_cert),
             *(["-sigalgs", sigalgs] if sigalgs else []),
+            *(
+                ["-cert", str(client_pem), "-key", str(client_pem)]
+                if client_pem
+                else []
+            ),
         ],
         input=request,
         capture_output=True,
@@ -1971,6 +1978,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
         # overlap, then change only upstream trust for the retired-leaf probe.
         for case, upstream_pem, trust, accepted in (
             ("valid", pem, ca, True),
+            ("mutual", pem, ca, True),
             ("overlap-old", pem, overlap, True),
             ("overlap-new", new_pem, overlap, True),
             ("successor-only", new_pem, new_ca, True),
@@ -2012,6 +2020,27 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                 else "localhost",
                 "ANTFLY_PQ_UPSTREAM_CA": str(trust),
             }
+            upstream_env.pop("ANTFLY_PQ_CLIENT_CA", None)
+            edge_env.pop("ANTFLY_PQ_UPSTREAM_CLIENT_PEM", None)
+            if case == "mutual":
+                identity = tmp_path / "relay-client"
+                identity.mkdir()
+                client_ca, _, client_pem = _tls_certificate(
+                    identity, openssl, "ML-DSA-87", issuer="Antfly relay client CA"
+                )
+                classical_client = tmp_path / "classical-client"
+                classical_client.mkdir()
+                _, _, rsa_client = _tls_certificate(
+                    classical_client, openssl, "rsa:2048", authority=identity
+                )
+                foreign = tmp_path / "foreign-client"
+                foreign.mkdir()
+                # Same issuer name and algorithm, independent trust root.
+                _, _, foreign_pem = _tls_certificate(
+                    foreign, openssl, "ML-DSA-87", issuer="Antfly relay client CA"
+                )
+                upstream_env["ANTFLY_PQ_CLIENT_CA"] = str(client_ca)
+                edge_env["ANTFLY_PQ_UPSTREAM_CLIENT_PEM"] = str(client_pem)
             if case == "valid":
                 invalid = subprocess.run(
                     [haproxy, "-c", "-f", configs / "antfly-pq-relay.cfg"],
@@ -2072,6 +2101,30 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                         record_property(f"relay_session.{scenario}.{channel}", line)
 
                 check(case, edge_ca, log, accepted)
+                if case == "mutual":
+                    # A TLS 1.3 client can finish checking the server
+                    # before receiving the server's client-auth alert.
+                    for port, protocol in ((api_up, "http/1.1"), (pg_up, "postgresql")):
+                        for credential, alert in (
+                            (None, "alert certificate required"),
+                            (rsa_client, "alert certificate required"),
+                            (foreign_pem, "alert unknown ca"),
+                        ):
+                            rejected = _tls_handshake(
+                                openssl,
+                                ca,
+                                port,
+                                protocol,
+                                group,
+                                request="GET / HTTP/1.0\r\n\r\n",
+                                client_pem=credential,
+                            )
+                            assert "Verification: OK" in rejected.stderr, (
+                                rejected.stderr
+                            )
+                            assert alert in rejected.stderr.lower(), rejected.stderr
+                            assert rejected.returncode and not rejected.stdout
+
                 if case == "valid":
                     _check_relay_minimums(openssl, edge_ca, api, pg)
                     rotation = tmp_path / "edge-rotation"

@@ -229,6 +229,7 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
         "misplaced",
         "channel",
         "front-group",
+        "missing-mutual",
         "back-group",
         "back-tls",
         "back-cipher",
@@ -246,8 +247,10 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
     scenario = (
         "wrong-host" if change in ("disconnect", "data-on-denial") else "edge-drained"
     )
+    if change == "missing-mutual":
+        scenario = "mutual"
     prop = properties.find(f"property[@name='relay_session.{scenario}.{channel}']")
-    if change == "missing":
+    if change in ("missing", "missing-mutual"):
         properties.remove(prop)
     elif change == "duplicate":
         properties.append(prop)
@@ -323,7 +326,7 @@ def test_exact_inventory(tmp_path):
         expected = TIMINGS if matrix is local.SIGNED_SERVER else {}
         cases, metrics = local.verify_results(path, matrix)
         if matrix in (local.SERVER, local.SIGNED_SERVER):
-            assert len(metrics.pop("relay_sessions")) == 14
+            assert len(metrics.pop("relay_sessions")) == 15
         assert (cases, metrics) == (names, expected)
     assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
         local.SDK_RECOVERY
@@ -378,7 +381,7 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     ET.SubElement(properties, "property", name="debug", value="omit this")
     ET.ElementTree(suite).write(path)
     _, measurements = local.verify_results(path, local.SIGNED_SERVER)
-    assert len(measurements.pop("relay_sessions")) == 14
+    assert len(measurements.pop("relay_sessions")) == 15
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
 
@@ -691,7 +694,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         }
     if focus == local.GO_TLS_FOCUS:
         sessions = report["relay_sessions"]
-        assert len(sessions) == 14
+        assert len(sessions) == 15
         for channel in ("api", "pgwire"):
             valid = sessions["overlap-new"][channel]
             assert (

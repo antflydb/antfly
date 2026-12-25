@@ -48,7 +48,13 @@ _GROUPS = {
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _BUILDS = ("client_build_sha256", "server_build_sha256")
 _INSTANCES = ("client_instance_id", "server_instance_id")
-_OPTIONAL_PINS = {"issuer_rotation", "cipher_suite", *_BUILDS, *_INSTANCES}
+_OPTIONAL_PINS = {
+    "issuer_rotation",
+    "cipher_suite",
+    "mutual_tls",
+    *_BUILDS,
+    *_INSTANCES,
+}
 _OBSERVATION = (
     _IDENTITY
     | _OPTIONAL_PINS
@@ -147,6 +153,33 @@ def _verified_endpoints(hop, row, instances):
         if build and instances.setdefault(key, build) != build:
             raise ValueError(f"conflicting builds for {field} on {hop['id']}")
     return pins
+
+
+def _mutual_tls(hop, row):
+    """Qualify the client independently of the server chain on this connection."""
+    if "mutual_tls" not in hop and "mutual_tls" not in row:
+        return {}
+    pin = hop.get("mutual_tls")
+    proof = row.get("mutual_tls")
+    controls = {
+        "client_verified",
+        "client_chain_mldsa87",
+        "missing_certificate_rejected",
+        "classical_client_signature_rejected",
+    }
+    if (
+        not isinstance(pin, dict)
+        or pin.keys() != {"client_spki_sha256"}
+        or not isinstance(pin["client_spki_sha256"], str)
+        or not re.fullmatch("[0-9a-f]{64}", pin["client_spki_sha256"])
+        or not isinstance(proof, dict)
+        or proof.keys() != controls | {"client_spki_sha256", "client_signature"}
+        or proof["client_spki_sha256"] != pin["client_spki_sha256"]
+        or proof["client_signature"] != "ML-DSA-87"
+        or any(proof[key] is not True for key in controls)
+    ):
+        raise ValueError(f"unverified mutual TLS client for {hop['id']}")
+    return {"mutual_tls": dict(proof)}
 
 
 def _issuer_rotation(hop, row, observed):
@@ -315,6 +348,7 @@ def verify(plan, evidence, now=None):
                 "key_exchange": group,
                 **cipher,
                 **_verified_endpoints(hop, row, instances),
+                **_mutual_tls(hop, row),
                 **_issuer_rotation(hop, row, observed),
             }
         )

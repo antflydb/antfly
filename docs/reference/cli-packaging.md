@@ -107,6 +107,38 @@ The client rejects redirects from HTTPS to HTTP.
 A strict client fails if the endpoint cannot negotiate the required group.
 An empty or unrecognized setting fails client initialization.
 
+### Mutual TLS between a relay and the database sidecar
+
+For a deployment using the repository's HAProxy configurations, set
+`ANTFLY_PQ_CLIENT_CA` on the sidecar (`devops/haproxy/antfly-pq.cfg`) to a
+dedicated ML-DSA-87 client CA bundle. Both HTTP and direct TLS pgwire then
+require a trusted client certificate and an ML-DSA-87 client signature.
+Use `ANTFLY_PQ_TLS_GROUP=SecP384r1MLKEM1024` with the strict relay.
+
+On the relay (`devops/haproxy/antfly-pq-relay.cfg`), set
+`ANTFLY_PQ_UPSTREAM_CLIENT_PEM` to the protected PEM file containing the
+relay's ML-DSA-87 client certificate and private key. Keep the upstream
+server CA and hostname checks enabled. Without the sidecar CA setting,
+the sidecar does not request a client certificate. The relay authenticates
+as a service on this leg. Database users still need their own credentials.
+
+To qualify this leg with `python3 -m scripts.recovery.transport`, add
+`mutual_tls` to each applicable plan hop with a single field,
+`client_spki_sha256`, containing the lowercase SHA-256 hex digest of the
+client leaf's DER SubjectPublicKeyInfo. Supply the following fields in
+the corresponding observation's `mutual_tls` object.
+
+| Field | Required evidence |
+| --- | --- |
+| `client_spki_sha256` | The matching key fingerprint observed by the server |
+| `client_signature` | `ML-DSA-87` on the accepted handshake |
+| `client_verified`, `client_chain_mldsa87` | Both true after independent chain verification |
+| `missing_certificate_rejected`, `classical_client_signature_rejected` | Both true after rejection tests on the same listener |
+
+Use the oldest observation time across all controls. The offline verifier
+compares operator-supplied evidence. A hop with no client pin or observations
+makes no mutual TLS claim.
+
 ## Release Flow
 
 1. Push a stable or RC Antfly tag, or manually dispatch the `Nightly request`
