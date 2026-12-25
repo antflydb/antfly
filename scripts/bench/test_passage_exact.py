@@ -16,7 +16,7 @@
 import hashlib
 import unittest
 
-from passage_exact import audit, build
+from passage_exact import audit, audit_replacement, build
 
 
 class ExactTests(unittest.TestCase):
@@ -42,6 +42,40 @@ class ExactTests(unittest.TestCase):
         ]
         self.j = {"q": {"eligible": ["0", "1", "2", "3"]}}
         self.ref = build(self.rows, self.q, self.j, 5, dimension=2, block=2)
+
+    def test_replacement_streams_chunk_ties_and_validates_scopes(self):
+        rows = [dict(r, b=r["a"]) for r in self.rows]
+        rows[2]["page"] = rows[1]["page"]
+        queries = [dict(self.q[0], b=[1, 0])]
+        judgments = {"q": {"eligible": ["0", "1", "3"]}}
+
+        def hit(i, tenant="audit"):
+            return {
+                "_id": hashlib.sha256(
+                    (tenant + "\0" + rows[i]["id"]).encode()
+                ).hexdigest(),
+                "_source": {"page": rows[i]["page"]},
+            }
+
+        def run(hits, count=10):
+            return audit_replacement(
+                iter(rows),
+                queries,
+                judgments,
+                {"arm": [{"id": "q", "hits": hits}]},
+                count,
+                cutoffs=(1, 2),
+                block=2,
+            )["arm"]
+
+        self.assertEqual(run([hit(0), hit(2)])["recall"], {"1": 1.0, "2": 1.0})
+        self.assertEqual(run([hit(1), hit(2)])["recall"], {"1": 0.0, "2": 0.5})
+        self.assertEqual(run([hit(3), hit(0)])["inversions"], 1)
+        for other in (hit(0), hit(4), hit(1, "public"), hit(1, "missing")):
+            with self.assertRaises(ValueError):
+                run([hit(0), other])
+        with self.assertRaises(ValueError):
+            run([hit(0), hit(1)], 11)
 
     def score(self, *ids):
         hits = []

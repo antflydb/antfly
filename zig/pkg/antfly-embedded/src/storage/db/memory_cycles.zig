@@ -748,18 +748,48 @@ const Fixture = struct {
         return self.checkQuery(db, cycle, 0);
     }
 
+    fn effortSweep(self: Fixture, db: anytype, cycle: usize, count: usize) !void {
+        // IDs outside the fixture are independent queries, never self hits.
+        // Rotate which effort sees each new query first to balance cache reuse.
+        const levels = [_]u16{ 30, 35, 40, 45, 50 };
+        for (0..count) |q| {
+            const id = self.rows + q;
+            const truth = exactTopTen(self.rows, cycle, id);
+            var matched: [levels.len]usize = @splat(0);
+            var latency_us: [levels.len]u64 = undefined;
+            for (0..levels.len) |turn| {
+                const i = (turn + q) % levels.len;
+                const effort = @as(f32, @floatFromInt(levels[i])) / 100;
+                const hits = try self.runQuery(db, cycle, id, effort) orelse return error.NoDenseFixtureHits;
+                latency_us[i] = hits.us;
+                for (hits.rows) |row| {
+                    const r = row orelse return error.IncompleteDenseFixtureHits;
+                    if (std.mem.indexOfScalar(usize, &truth, r) != null) matched[i] += 1;
+                }
+            }
+            std.debug.print("memory_effort {f}\n", .{std.json.fmt(.{ .query = q, .levels = levels, .matches = matched, .us = latency_us }, .{})});
+        }
+    }
+
     fn checkQuery(self: Fixture, db: anytype, cycle: usize, query_id: usize) !?Search {
+        return self.runQuery(db, cycle, query_id, null);
+    }
+
+    fn runQuery(self: Fixture, db: anytype, cycle: usize, query_id: usize, effort: ?f32) !?Search {
         const a = self.counter.allocator();
-        try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
         const Expected = struct { revision: usize, page: []const u8 };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         var key_buf: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buf, "row-{d}", .{query_id});
-        var doc = (try db.getDocument(a, key, .{})) orelse return error.MissingUpdatedDocument;
-        defer doc.deinit(a);
-        const stored = try std.json.parseFromSlice(Expected, a, doc.json, opts);
-        defer stored.deinit();
-        try std.testing.expectEqual(cycle, stored.value.revision);
+        const held_out = query_id >= self.rows;
+        if (!held_out) {
+            try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
+            var doc = (try db.getDocument(a, key, .{})) orelse return error.MissingUpdatedDocument;
+            defer doc.deinit(a);
+            const stored = try std.json.parseFromSlice(Expected, a, doc.json, opts);
+            defer stored.deinit();
+            try std.testing.expectEqual(cycle, stored.value.revision);
+        }
         if (!self.dense) return null;
         const query = vector(query_id, cycle);
         // Same request arena and predicate in the control and each treatment.
@@ -775,7 +805,7 @@ const Fixture = struct {
         const previous_selected = execution.passage_selected;
         defer execution.passage_route = previous_route;
         defer execution.passage_selected = previous_selected;
-        const geometry = filtered and (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH") or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"));
+        const geometry = filtered and (effort != null or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH") or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"));
         if (geometry) {
             execution.passage_route = "hbc";
             execution.passage_selected = null;
@@ -787,6 +817,7 @@ const Fixture = struct {
             .primary_text_index_name = if (self.text) "text" else null,
             .limit = 10,
             .dense = .{ .vector = &query, .k = 10 },
+            .search_effort = effort,
             .fields = &.{ "page", "revision" },
             .include_all_fields = false,
         });
@@ -809,6 +840,7 @@ const Fixture = struct {
             search.rows[rank - 1] = id;
             search.scores[rank - 1] = hit.score orelse return error.MissingVectorScore;
         }
+        if (held_out) return search;
         // Record an ANN miss without confusing it with a stale vector.
         // Independently require the current vector at cosine one with an
         // exact ID constraint. Keep this outside the measured search.
@@ -944,6 +976,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const a = counter.allocator();
     const dense = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_VECTOR");
     const text = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_TEXT");
+    const effort_queries = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_EFFORT_QUERIES") orelse 0;
+    if (effort_queries > 512 or (effort_queries != 0 and
+        (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")))) return error.InvalidFixture;
     std.debug.print("memory_config rows={} cycles={} dims={} dense={} text={} wait_ms={}\n", .{ rows, cycles, dims, dense, text, wait });
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
     try initial.emit(&counter);
@@ -1025,6 +1060,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             if (!dense or !text) return error.InvalidFixture;
             try f.fixedReads(&db, cycles - 1, repeats);
         }
+        if (effort_queries != 0) try f.effortSweep(&db, cycles - 1, effort_queries);
         db.close();
         open = false;
         try std.testing.expectEqual(0, manager.ordinal_maps.total.load(.monotonic));
