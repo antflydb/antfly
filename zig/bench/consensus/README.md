@@ -3807,6 +3807,14 @@ Four interleaved trials per load sent 96 independent inserts and 96 independent 
 | QuePaxa with local batching | 1,255.7 | 1,239.1 | 15.9 ms | 18.0 ms |
 | Routed Raft | 1,379.2 | 1,458.0 | 22.0 ms | 26.7 ms |
 
+The current process test checks ordered counter batching before and after
+a cold majority restart. With sixteen clients it requires the 64 increments
+to use fewer than 64 slots and enough slots to respect the configured
+batch width. It checks the counter is exactly 64 on the live proposer and
+again without that proposer. Run both application orders from `zig/` with
+`ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=16 zig build quepaxa-process-test -Dstrip=true`.
+The slot counts below predate ordered counter batching.
+
 The opt-in process test recovered 64 same-key updates and 64 independent inserts from a cold majority running the previous executable. The updates each used their own slot, and the inserts used 17 slots. The `quepaxa-local-batch-recovery-test` target also withholds both follower vote replies for a cohort, kills its proposer, and verifies every row of that cohort from the cold majority. Pass `-- --previous-binary /path/to/quepaxa-test-replica` to exercise cold recovery with an older executable.
 
 The mixed-version rejection test holds four transaction intents during a wave of 64 independent increments. It verifies that the chosen batch reached the durable journal with a certificate, the four conflicting callers received `IntentConflict`, and the other 60 counters advanced exactly once. A separate insert wave verifies that the rejected shared put publishes no retry certificate and returns the shared unknown outcome. A surviving voter applies the commands with the current executable, then reopens its result journal with the older executable during cold recovery. The HTTP checkpoint suite also verifies that a certified rejection survives a crash between result publication and checkpoint publication.
