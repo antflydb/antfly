@@ -92,10 +92,9 @@ pub const SignedReceipt = struct {
         try self.verifyRoot(registered_public_key);
     }
 
-    pub fn verifyEnrolled(self: *const @This(), registered_public_key: [32]u8, pq_public: ?*const PqPublicKey) !void {
-        const public = pq_public orelse return error.InvalidInitialFkRetirementSignature;
+    pub fn verifyEnrolled(self: *const @This(), registered_public_key: [32]u8, public: *const PqPublicKey) !void {
         try self.verifyRoot(registered_public_key);
-        const evidence = (detached.Family.fk_ack.admit(public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature) orelse return error.InvalidInitialFkRetirementSignature;
+        const evidence = detached.Family.fk_ack.require(public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature;
         evidence.verify(&try self.pqMessage(registered_public_key, evidence.keyId())) catch return error.InvalidInitialFkRetirementSignature;
     }
 };
@@ -131,7 +130,8 @@ test "initial FK retirement ACK signature binds ticket, reporter, and physical r
     const receipt = try contract.Receipt.fromUnlinkedIntent(intent, 31);
     var signed = try SignedReceipt.sign(root, receipt);
     try signed.verifyRetainedClassical(root.public_key);
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyEnrolled(root.public_key, null));
+    const enrolled = (try root_signing_identity.MLDSA87.KeyPair.generateDeterministic(@splat(21))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyEnrolled(root.public_key, &enrolled));
     var wrong_root = root;
     wrong_root.root_incarnation += 1;
     try std.testing.expectError(error.InitialFkRetirementRootChanged, SignedReceipt.sign(wrong_root, receipt));
@@ -166,7 +166,8 @@ test "initial FK retirement ACK signature verifies frozen v0.3.12 receipt only f
     const serialized = try std.json.Stringify.valueAlloc(a, record, .{});
     defer a.free(serialized);
     try std.testing.expectEqualStrings(encoded, serialized);
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, record.ack.verifyEnrolled(identity.public_key, null));
+    const enrolled = (try root_signing_identity.MLDSA87.KeyPair.generateDeterministic(@splat(21))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, record.ack.verifyEnrolled(identity.public_key, &enrolled));
     var changed = record.ack;
     changed.receipt.reporter_incarnation += 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, changed.verifyRetainedClassical(identity.public_key));

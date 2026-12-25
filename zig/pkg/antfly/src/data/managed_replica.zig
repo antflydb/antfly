@@ -729,11 +729,11 @@ test "managed table file authenticated reads always countersign and bind purpose
             switch (input) {
                 .managed_file_work_page => |page| {
                     try page.verify();
-                    try page.verifyPq(self.public_key);
+                    try page.verifyPq(self.public_key orelse return error.Forbidden);
                 },
                 .managed_raft_bootstrap_ticket => |ticket| {
                     try ticket.verify(.bootstrap);
-                    try ticket.verifyPq(.bootstrap, self.public_key);
+                    try ticket.verifyPq(.bootstrap, self.public_key orelse return error.Forbidden);
                 },
                 else => return error.Forbidden,
             }
@@ -742,7 +742,6 @@ test "managed table file authenticated reads always countersign and bind purpose
     };
     var source: Fixture = .{};
     const page = try (managed_file.WorkRequest{ .metadata_group = 21, .identity = identity, .reporter = 13 }).sign(root);
-    try std.testing.expectError(error.Forbidden, page.verifyPq(null));
     try std.testing.expectError(error.Forbidden, page.verifyPq(&public));
     const request: CatalogCall = .{ .managed_file_work_page = page };
     try std.testing.expectError(error.BackendRuntimeUnavailable, authenticatedManagedRead(a, null, path, &source, .{}, request));
@@ -760,11 +759,13 @@ test "managed table file authenticated reads always countersign and bind purpose
     try std.testing.expectEqual(4, source.calls);
     var signed_page = page;
     try signed_page.countersign(&pq);
+    const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(81))).public_key.toBytes();
+    try std.testing.expectError(error.Forbidden, signed_page.verifyPq(&other));
     signed_page.limit -= 1;
     try std.testing.expectError(error.Forbidden, signed_page.verifyPq(&public));
-    try std.testing.expectError(error.Forbidden, ticket.verifyPq(.bootstrap, null));
     try std.testing.expectError(error.Forbidden, ticket.verifyPq(.bootstrap, &public));
     try ticket.countersign(.bootstrap, &pq);
+    try std.testing.expectError(error.Forbidden, ticket.verifyPq(.bootstrap, &other));
     try std.testing.expectError(error.Forbidden, ticket.verifyPq(.provision, &public));
     const wire = try std.json.Stringify.valueAlloc(a, ticket, .{});
     defer a.free(wire);

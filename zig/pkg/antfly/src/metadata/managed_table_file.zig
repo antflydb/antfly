@@ -305,8 +305,8 @@ fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIden
     request.mldsa87 = try proofs.Family.read.sign(root, &countersignatureMessage(digest, request.signature, root.key_id));
 }
 
-fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublicKey) !void {
-    const evidence = try proofs.Family.read.require(public orelse return error.Forbidden, &request.mldsa87);
+fn verifyRead(request: anytype, digest: [32]u8, public: *const signing.PqPublicKey) !void {
+    const evidence = try proofs.Family.read.require(public, &request.mldsa87);
     try evidence.verify(&countersignatureMessage(digest, request.signature, evidence.keyId()));
 }
 
@@ -338,7 +338,7 @@ pub const TicketRequest = struct {
         try countersignRead(self, try self.digest(purpose), root);
     }
 
-    pub fn verifyPq(self: *const TicketRequest, purpose: TicketPurpose, public: ?*const signing.PqPublicKey) !void {
+    pub fn verifyPq(self: *const TicketRequest, purpose: TicketPurpose, public: *const signing.PqPublicKey) !void {
         try verifyRead(self, try self.digest(purpose), public);
     }
 
@@ -412,7 +412,7 @@ pub const WorkRequest = struct {
         try countersignRead(self, try self.digest(), root);
     }
 
-    pub fn verifyPq(self: *const WorkRequest, public: ?*const signing.PqPublicKey) !void {
+    pub fn verifyPq(self: *const WorkRequest, public: *const signing.PqPublicKey) !void {
         try verifyRead(self, try self.digest(), public);
     }
 

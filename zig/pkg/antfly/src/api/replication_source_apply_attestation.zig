@@ -109,7 +109,7 @@ pub const Receipt = struct {
     }
 
     pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
-        const evidence = try family.admitSlice(public, self.source_receipt_mldsa87) orelse return error.Forbidden;
+        const evidence = try family.requireSlice(public, self.source_receipt_mldsa87);
         try evidence.verify(&try commitment(self, a));
     }
 
@@ -207,7 +207,7 @@ pub const Acknowledged = struct {
     }
 
     pub fn verifyPq(self: @This(), a: A, public: *const signing.PqPublicKey) !void {
-        const evidence = try family.admitSlice(public, self.source_receipt_mldsa87) orelse return error.Forbidden;
+        const evidence = try family.requireSlice(public, self.source_receipt_mldsa87);
         try evidence.verify(&try commitment(self, a));
     }
 

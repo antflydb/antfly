@@ -93,10 +93,10 @@ pub const SignedPageRequest = struct {
         return group_bytes ++ (try self.digest()) ++ self.signature ++ key_id;
     }
 
-    pub fn verifyEnrolled(self: *const @This(), group: u64, public: ?*const signing.PqPublicKey) !void {
+    pub fn verifyEnrolled(self: *const @This(), group: u64, public: *const signing.PqPublicKey) !void {
         try self.verify();
         try self.page.validate(group);
-        const evidence = (detached.Family.fk_page.admit(public orelse return error.Forbidden, &self.mldsa87) catch return error.Forbidden) orelse return error.Forbidden;
+        const evidence = try detached.Family.fk_page.require(public, &self.mldsa87);
         evidence.verify(&try self.pqMessage(group, evidence.keyId())) catch return error.Forbidden;
     }
 
@@ -143,7 +143,6 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     var hybrid = try SignedPageRequest.sign(identity, 4, .{ .store_id = 2, .root_incarnation = 3, .limit = 1 }, &root, 1, &pq);
     var signed = hybrid;
     signed.mldsa87 = null;
-    try std.testing.expectError(error.Forbidden, signed.verifyEnrolled(1, null));
     try std.testing.expectError(error.Forbidden, signed.verifyEnrolled(1, &public));
     const encoded = try std.json.Stringify.valueAlloc(a, hybrid, .{});
     defer a.free(encoded);
@@ -151,7 +150,6 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     defer decoded.deinit();
     try decoded.value.verifyEnrolled(1, &public);
     try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(2, &public));
-    try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, null));
     const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(13))).public_key.toBytes();
     try std.testing.expectError(error.Forbidden, hybrid.verifyEnrolled(1, &other));
     var spliced = try SignedPageRequest.sign(identity, 5, signed.page, &root, 1, &pq);

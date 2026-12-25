@@ -96,7 +96,7 @@ pub fn validate(
         try signed.verifyRetainedClassical(current.public_key);
         return .already_acked;
     }
-    try signed.verifyEnrolled(current.public_key, current.pq_public_key);
+    try signed.verifyEnrolled(current.public_key, current.pq_public_key orelse return error.InvalidInitialFkRetirementSignature);
     return if (group_work.acked) .already_acked else .newly_acked;
 }
 

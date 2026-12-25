@@ -960,7 +960,7 @@ test "FK retirement worker authenticates the first discovery and never downgrade
 
         pub fn systemCatalog(self: *@This(), alloc: std.mem.Allocator, _: RequestContext, call: anytype) ![]u8 {
             self.calls += 1;
-            try call.fk_initial_retirement_signed_page.verifyEnrolled(1, self.verifier);
+            try call.fk_initial_retirement_signed_page.verifyEnrolled(1, self.verifier orelse return error.Forbidden);
             return std.json.Stringify.valueAlloc(alloc, wire.PageResponse{ .items = &.{}, .ack_pq_key_id = self.reply_pin }, .{});
         }
     };

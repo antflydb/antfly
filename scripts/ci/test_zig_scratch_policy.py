@@ -1306,6 +1306,14 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("public:*constsigning.PqPublicKey", flow)
         self.assertIn("Family.boot.require(public,&self.boot_mldsa87)", flow)
         self.assertIn("tryself.bootMessage(evidence.keyId())", flow)
+        for path, function, family in (
+            ("managed_table_file.zig", "verifyRead", "read"),
+            ("fk_initial_retirement_wire.zig", "verifyEnrolled", "fk_page"),
+            ("fk_initial_retirement_auth.zig", "verifyEnrolled", "fk_ack"),
+        ):
+            check = function_flow((root / path).read_text(), function)
+            self.assertIn("public:*const", check)
+            self.assertIn(f"Family.{family}.require(public,", check)
         stage = function_flow(store, "stageSqlBindingProofTxn")
         self.assertIn("public:*constStoreRootSigning.PqPublicKey", stage)
         self.assertLess(
@@ -1704,7 +1712,7 @@ class HybridProofPolicy(unittest.TestCase):
         )
         reads = (root / "managed_table_file.zig").read_text()
         self.assertIn(
-            "proofs.Family.read.require(publicorelsereturnerror.Forbidden,&request.mldsa87)",
+            "proofs.Family.read.require(public,&request.mldsa87)",
             function_flow(reads, "verifyRead"),
         )
         store = (root / "storage/apply_store.zig").read_text()
@@ -2019,7 +2027,7 @@ class HybridProofPolicy(unittest.TestCase):
             flow[terminal:],
             "if(group_work.ackedandsigned.mldsa87==null){"
             "trysigned.verifyRetainedClassical(current.public_key);return.already_acked;}"
-            "trysigned.verifyEnrolled(current.public_key,current.pq_public_key);"
+            "trysigned.verifyEnrolled(current.public_key,current.pq_public_keyorelsereturnerror.InvalidInitialFkRetirementSignature);"
             "returnif(group_work.acked).already_ackedelse.newly_acked;}",
         )
         store = (root / "storage/apply_store.zig").read_text()
