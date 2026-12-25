@@ -72,7 +72,7 @@ from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 
-from recovery import gcs_native, managed, tenant_backups, voter_rotation
+from recovery import gcs_native, managed, raft_rotation, tenant_backups, voter_rotation
 from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
@@ -465,6 +465,22 @@ def read_plan(raw, base):
                 raise ValueError("invalid local replica envelope register or digest")
             entry["replica_envelopes"] = (base / register).absolute()
             expected = expected | {"replica_envelopes", "replica_envelopes_sha256"}
+        if "raft_snapshot_rotations" in entry:
+            if (
+                plan["version"] < 3
+                or entry.get("audit") != LOCAL
+                or not entry.get("raft_snapshot_transfer_scopes")
+                or not plan.get("require_audit_pins")
+                or entry.get("key_dependency_version") != 1
+                or not plan.get("fleet_retiring_keys")
+            ):
+                raise ValueError(
+                    "snapshot rotations require pinned local fleet evidence"
+                )
+            voter_rotation.validate_pins(
+                entry["raft_snapshot_rotations"], base, rotation_roots
+            )
+            expected = expected | {"raft_snapshot_rotations"}
         if "voter_rotations" in entry:
             if (
                 plan["version"] < 3
@@ -768,6 +784,7 @@ class FleetEvidence:
         self.raft_packages = RaftSnapshotIndex()
         self.directory_owners = {}
         self.rotated_voters = {}
+        self.snapshot_rotations = []
         self.rotation_bindings = voter_rotation.RotationBindings()
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
@@ -2106,6 +2123,12 @@ def match_voter_recovery(
     for scope, (entry, report, scan) in reports.items():
         if entry["audit"] != LOCAL:
             continue
+        if scan.snapshot_rotations:
+            raft_rotation.require_live_roster(
+                scan.snapshot_rotations,
+                planned_by_scope.get(scope, ()),
+                recovery.get("rolling"),
+            )
         if scan.rotated_voters:
             voter_rotation.require_live_roster(
                 scan.rotated_voters,
@@ -2374,7 +2397,10 @@ class EvidenceRoster:
             yield scope["destruction_records"]
         if "replica_envelopes" in scope:
             yield scope["replica_envelopes"]
-        for rotation in scope.get("voter_rotations", ()):
+        for rotation in (
+            *scope.get("voter_rotations", ()),
+            *scope.get("raft_snapshot_rotations", ()),
+        ):
             yield rotation["plan"]
             yield rotation["completion"]
         for directory in scope.get("managed_directories", ()):
@@ -3203,7 +3229,12 @@ def reconcile(
             if "inventory" in entry:
                 replica_members = (
                     []
-                    if "voter_rotations" in entry or "replica_envelopes" in entry
+                    if entry.keys()
+                    & {
+                        "voter_rotations",
+                        "replica_envelopes",
+                        "raft_snapshot_rotations",
+                    }
                     else None
                 )
                 bindings = match_inventory(
@@ -3255,6 +3286,17 @@ def reconcile(
                                 bindings=fleet.rotation_bindings,
                             )
                         )
+                    if "raft_snapshot_rotations" in entry:
+                        fleet.snapshot_rotations = raft_rotation.reconcile(
+                            entry,
+                            replica_members,
+                            report,
+                            lambda pin, field: voter_rotation.rotation_document(
+                                pin, field, lambda path: roster.read(path, sources)
+                            ),
+                            fleet.rotation_bindings.keyrings,
+                        )
+                        result["raft_snapshot_rotations"] = fleet.snapshot_rotations
                     if replica_members is not None:
                         replica_members.clear()
                     if "managed_directories" in entry:
@@ -3483,8 +3525,11 @@ def reconcile(
         used, unknown = retiring.application(
             predecessor
             for _, _, scan in reports.values()
-            for rotation in scan.rotated_voters.values()
-            for predecessor in rotation.predecessors
+            for keys in (
+                *(rotation.predecessors for rotation in scan.rotated_voters.values()),
+                *(rotation["predecessors"] for rotation in scan.snapshot_rotations),
+            )
+            for predecessor in keys
         )
         if used or unknown:
             fleet_result["voter_recovery"] = {
@@ -3522,6 +3567,11 @@ def reconcile(
                     **(
                         {"replica_envelopes_sha256": entry["replica_envelopes_sha256"]}
                         if "replica_envelopes" in entry
+                        else {}
+                    ),
+                    **(
+                        {"raft_snapshot_rotations": scan.snapshot_rotations}
+                        if scan.snapshot_rotations
                         else {}
                     ),
                     **(

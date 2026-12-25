@@ -21,21 +21,22 @@ from pathlib import Path
 
 from collect_raft_snapshot_inventory import collect
 from recovery.authority import pin_executable
-from recovery.envelope_rotation import raft_snapshot_command, read_ring, require
+from recovery.envelope_rotation import (
+    raft_snapshot_command,
+    read_ring,
+    require,
+    verify,
+    storage_controls,
+    authenticate_controls,
+)
 from recovery.evidence import canonical_json_sha256
 from recovery.generations import current_generations
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
+from recovery.raft_rotation import commitment
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
 from recovery.stopped_rotation import approved_plan, main, run_locked
-
-
-def commitment(receipt):
-    # The outer envelope and its length can change when the key ID changes.
-    # Preserve every authenticated cut, frame and nested transfer commitment.
-    wrapper = {"changed", "size_bytes", "sha256", "wrapping_key_id", "key_dependency"}
-    return {k: v for k, v in receipt.items() if k not in wrapper}
 
 
 def reconcile(args, root, fd):
@@ -93,7 +94,27 @@ def reconcile(args, root, fd):
     rows = inventory()
     snapshots = {row["ref"]: row for row in rows if row["format"] == "raft_snapshot"}
     require(snapshots, "expected at least one protected snapshot")
+    wal = root / "raft-log/state-wal"
+    prior_ring = rings["current"]
+    source = verify(
+        cli[-1][0],
+        wal,
+        args.owner,
+        args.wal[0],
+        prior_ring.get("ids", [prior_ring["id"]]),
+    )
+    envelope = next(row for row in rows if row["format"] == "directory_key")
+    require(source["sha256"] == envelope["sha256"], "changed WAL envelope")
+    authenticate_controls(
+        cli[-1][0],
+        wal,
+        args.owner,
+        args.wal[0],
+        source["sha256"],
+        storage_controls(wal, pins, require_logged=True),
+    )
     spec = dict(
+        wal_receipt=source,
         version=1,
         root=str(root),
         device=os.fstat(fd).st_dev,

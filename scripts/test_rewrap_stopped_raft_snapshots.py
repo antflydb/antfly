@@ -49,6 +49,34 @@ def stopped(tmp_path, monkeypatch):
         args.append(str(path))
     writes = []
 
+    def verify(binary, directory, identity, ring, allowed):
+        assert identity == owner and ring.name == "old" and "old" in allowed
+        return dict(
+            format="directory_key",
+            store_id="ba" * 16,
+            index_format="primary",
+            required_wal_cipher="aes256-gcm",
+            envelope_cipher="aes256-gcm",
+            sha256=hashlib.sha256(
+                (directory / "directory.key").read_bytes()
+            ).hexdigest(),
+            wrapping_key_id="old",
+            key_dependency=dict(
+                version=1,
+                role="directory",
+                scope="antfly/directory-primary-key/v1",
+                member=owner,
+                revision=1,
+                key_reference="old",
+                key_version=None,
+                cipher="aes256-gcm",
+                recovery="cold_reopen_and_read",
+            ),
+        )
+
+    monkeypatch.setattr(rotation, "verify", verify)
+    monkeypatch.setattr(rotation, "authenticate_controls", lambda *args: None)
+
     def native(command, timeout):
         _, _, op, path, *rest = command
         assert rest[-6:-2] == [
@@ -223,3 +251,95 @@ def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
     with pytest.raises(ValueError, match="changed during rotation"):
         rotation.run([*args, "--advance", "--batch-size", "2"])
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_voter",
+        "not_rolling",
+        "missing_wal",
+        "wrong_successor",
+        "wrong_store",
+        "unrotated_wal",
+        "missing_name",
+        "changed_frame",
+        "changed_cut",
+        "missing_receipt",
+        "pending",
+        "scope",
+        "stale_plan",
+    ],
+)
+def test_retirement_replays_approved_snapshot_cut(stopped, tmp_path, fault):
+    from copy import deepcopy
+    from recovery import raft_rotation
+
+    root, args, _ = stopped
+    plan = json.loads((tmp_path / "plan").read_bytes())
+    completion = rotation.run([*args, "--advance", "--batch-size", "2"])
+    pin = dict(root=str(root), plan_sha256=args[-1], completion_sha256="cd" * 32)
+    entry = dict(
+        inventory=tmp_path / "inventory",
+        raft_snapshot_transfer_scopes=[plan["transfer_scope"]],
+        raft_snapshot_rotations=[pin],
+    )
+    copies = rotation.collect([(root, plan["owner"], plan["transfer_scope"])])["copies"]
+    wal = next(item["ref"] for item in copies if item["format"] == "directory_key")
+    if fault != "unrotated_wal":
+        next(item for item in copies if item["ref"] == wal)["sha256"] = "bb" * 32
+    receipts = [
+        dict(
+            ref=wal,
+            wrapping_key_id="new",
+            object_id=("cc" if fault == "wrong_store" else "ba") * 16,
+        )
+    ]
+    for name, row in completion["snapshots"].items():
+        receipts.append(dict(deepcopy(row), ref=name))
+    active = "snapshots/state-27-2.snap"
+    if fault == "wrong_successor":
+        receipts[0]["wrapping_key_id"] = "old"
+    elif fault == "missing_name":
+        del completion["snapshots"][active]
+        del plan["snapshots"][active]
+        plan["pending"].remove(active)
+    elif fault == "changed_frame":
+        plan["snapshots"][active]["ciphertext_digest"] = "ed" * 32
+    elif fault == "changed_cut":
+        receipts[1]["index"] += 1
+    elif fault == "missing_receipt":
+        receipts.pop()
+    elif fault == "pending":
+        completion["pending"] = [active]
+    elif fault == "scope":
+        entry["raft_snapshot_transfer_scopes"] = ["aa" * 16]
+    elif fault == "stale_plan":
+        completion["plan_sha256"] = "aa" * 32
+
+    def check():
+        result = raft_rotation.reconcile(
+            entry,
+            copies,
+            dict(copies=receipts),
+            lambda pin, field: deepcopy(plan if field == "plan" else completion),
+            {},
+        )
+        member = dict(
+            data_root_id="af" * 16,
+            voter="3" if fault == "wrong_voter" else "4",
+            stores={} if fault == "missing_wal" else {wal: "new"},
+        )
+        raft_rotation.require_live_roster(
+            result, [member], None if fault == "not_rolling" else {"cluster": {}}
+        )
+        return result
+
+    if fault:
+        with pytest.raises((ValueError, KeyError)):
+            check()
+    else:
+        (observed,) = check()
+        assert observed["predecessors"] == ["old"]
+        assert observed["snapshots"] == sorted(plan["snapshots"])

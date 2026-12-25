@@ -12084,6 +12084,22 @@ Finish the snapshot plan before rotating the WAL directory. Collect fresh
 retirement evidence after both operations. An empty queue only establishes
 completion for the snapshot names on this voter.
 
+Save the last successful JSON output with an empty `pending` list as the
+completion receipt. To reconcile the change, use a version 3 or later
+local fleet scope with pinned reports, `key_dependency_version` set to
+`1`, and `raft_snapshot_transfer_scopes`. Set `raft_snapshot_rotations`
+to an array of records with `root`, `plan`, `plan_sha256`, `completion`
+and `completion_sha256`. Use the absolute node root and pin each document
+by its exact bytes. Include all snapshot names in this scope and keep
+them until the independent audit is complete.
+
+The fleet verifier compares the original WAL store ID with the audited
+successor, checks every retained cut against both approved documents and
+reports the snapshot references in the dependency manifest. An inventory
+can still show a transfer key in use. Retiring a predecessor requires
+rolling recovery of the same voter, including its WAL and snapshot keys.
+A replacement disk or unrelated voter cannot supply that evidence.
+
 Rewrap `raft-log/state-wal` with `storage rewrap-directory-primary`
 separately. Replacing one name leaves other hard links on their original
 key. If interrupted, check every name and finish the rotation before

@@ -76,7 +76,7 @@ def validate_pins(pins, base, seen):
             pin[document] = (base / pin[document]).absolute()
 
 
-def _document(pin, field, read):
+def rotation_document(pin, field, read):
     raw = read(pin[field])
     if hashlib.sha256(raw).hexdigest() != pin[field + "_sha256"]:
         raise ValueError("voter rotation document changed")
@@ -438,8 +438,8 @@ def reconcile(entry, copies, report, read, *, bindings=None):
     consensus_catalog = None
     lineage = DataLineage()
     for pin in entry["voter_rotations"]:
-        plan = _document(pin, "plan", read)
-        final = _document(pin, "completion", read)
+        plan = rotation_document(pin, "plan", read)
+        final = rotation_document(pin, "completion", read)
         if "shards" in plan:
             rotation = consensus_rotation.validate(
                 pin, plan, final, members, receipts, keys, stores, fingerprints

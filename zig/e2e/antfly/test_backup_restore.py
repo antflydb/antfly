@@ -10632,6 +10632,7 @@ def _audit_snapshot_keys(
     *,
     old_paths,
     historical_paths=None,
+    snapshot_rotation=False,
 ):
     roots = [wal.parent.parent for wal, _ in voters]
     result = subprocess.run(
@@ -10727,6 +10728,17 @@ def _audit_snapshot_keys(
         inventory, roots, report, ["test"], expected, transfer_scope=scope
     )
 
+    if snapshot_rotation:
+        _check_voter_fleet(
+            inventory,
+            roots,
+            report,
+            ["test"],
+            2,
+            transfer_scope=scope,
+            snapshot_rotation=True,
+        )
+
     # Audit the WAL and snapshot frames independently after rewrapping.
     algorithms = ("aes256-gcm",)
     segments = []
@@ -10806,7 +10818,13 @@ def _audit_snapshot_keys(
         required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
         assert required == dependencies
         _check_voter_fleet(
-            inventory, roots, report, [key_id], expected, transfer_scope=scope
+            inventory,
+            roots,
+            report,
+            [key_id],
+            expected,
+            transfer_scope=scope,
+            snapshot_rotation=snapshot_rotation,
         )
 
 
@@ -10821,6 +10839,7 @@ def _check_voter_fleet(
     lost_scope=None,
     rotated=False,
     rotation_pins=(),
+    snapshot_rotation=False,
 ):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
@@ -10828,6 +10847,16 @@ def _check_voter_fleet(
     audit_file.write_text(json.dumps(report))
     plan = inventory.parent / f"{inventory.stem}-plan.json"
     rotations = list(rotation_pins)
+    if snapshot_rotation:
+        approved = inventory.parent / "snapshot-plan.json"
+        completed = inventory.parent / "snapshot-completion.json"
+        snapshot_pin = dict(
+            root=str(roots[0]),
+            plan=approved.name,
+            plan_sha256=file_sha256(approved).hex(),
+            completion=completed.name,
+            completion_sha256=file_sha256(completed).hex(),
+        )
     if rotation_pins:
         rotated = True
     elif rotated:
@@ -10862,6 +10891,11 @@ def _check_voter_fleet(
                         "id": "voter",
                         "audit": "retained-backup-keys",
                         **({"voter_rotations": rotations} if rotated else {}),
+                        **(
+                            {"raft_snapshot_rotations": [snapshot_pin]}
+                            if snapshot_rotation
+                            else {}
+                        ),
                         "key_dependency_version": 1,
                         **(
                             {"raft_snapshot_transfer_scopes": [transfer_scope]}
@@ -10898,6 +10932,14 @@ def _check_voter_fleet(
         timeout=30,
     )
     assert fleet.returncode == expected, (fleet.stderr, fleet.stdout)
+    if snapshot_rotation and expected == 2:
+        blocked = json.loads(fleet.stdout)
+        assert (
+            "dependency_manifest" not in blocked
+            and blocked["fleet"]["unverified_scopes"] == []
+        )
+        assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"]
+        return
     if rotated and expected == 2:
         blocked = json.loads(fleet.stdout)
         assert (
@@ -10921,6 +10963,13 @@ def _check_voter_fleet(
         scope["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
     )
     assert scope["report_sha256"] == hashlib.sha256(audit_file.read_bytes()).hexdigest()
+    if snapshot_rotation:
+        (rotation,) = scope["raft_snapshot_rotations"]
+        assert rotation["plan_sha256"] == snapshot_pin["plan_sha256"]
+        assert rotation["predecessors"] == ["test"]
+        assert set(rotation["snapshots"]) == {
+            row["ref"] for row in report["copies"] if row["format"] == "raft_snapshot"
+        }
     if rotated:
         assert {r["plan_sha256"] for r in scope["voter_rotations"]} == {
             r["plan_sha256"] for r in rotations
@@ -11039,7 +11088,8 @@ def _planned_snapshot_rotation(
             receipt["transfer_dependencies"]
             == original["snapshots"][ref]["transfer_dependencies"]
         )
-    historical.unlink()
+    (new.parent / "snapshot-completion.json").write_text(json.dumps(progress))
+    return historical
 
 
 def _rotate_raft_snapshots(
@@ -11080,10 +11130,10 @@ def _rotate_raft_snapshots(
     reference = retained / f"{secrets.token_hex(32)}.snap"
     reference.hardlink_to(active[0])
     if planned:
-        _planned_snapshot_rotation(
+        historical = _planned_snapshot_rotation(
             binary, directory, owner, old, new, transfer, scope, reference
         )
-        return reference
+        return reference, historical
     wrong = new.parent / "wrong-wal.json"
     wrong.touch(mode=0o600)
     wrong.write_text(
@@ -11140,7 +11190,7 @@ def _rotate_raft_snapshots(
                 == before["sha256"]
             )
             _raft_snapshot_command(binary, reference, owner, new, reject=True)
-    return reference
+    return reference, None
 
 
 def _encrypted_frozen_cluster(
@@ -13049,7 +13099,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     )
                 before = _verify_directory_key(binary, wal, owner, old, "test")
                 planned = data_voters == 5 and i == laggards[-1]
-                reference = _rotate_raft_snapshots(
+                reference, historical = _rotate_raft_snapshots(
                     binary,
                     snapshots,
                     owner,
@@ -13102,7 +13152,9 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     == original["transfer_dependencies"]
                 )
                 _raft_snapshot_command(binary, reference, owner, old, reject=True)
-                audit(old_paths=set())
+                audit(old_paths=set(), snapshot_rotation=planned)
+                if historical:
+                    historical.unlink()
                 references[i] = reference
                 _assert_markers_absent(replica, markers)
             with monkeypatch.context() as keys:
