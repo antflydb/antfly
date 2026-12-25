@@ -285,6 +285,53 @@ def test_gcs_media_fences_inventory_across_download(tmp_path, monkeypatch, bound
     assert connection.close.call_count == int(boundary != "before")
 
 
+@pytest.mark.parametrize("fault", ["late", "late_eof", "oversized", "no_eof", None])
+def test_gcs_download_checks_each_read_before_staging(tmp_path, monkeypatch, fault):
+    now = 10
+    monkeypatch.setattr(drills.time, "monotonic", lambda: now)
+    calls = []
+
+    class Media:
+        def read1(self, limit):
+            nonlocal now
+            calls.append(limit)
+            if fault == "late":
+                now = 12
+            if fault == "oversized":
+                return b"x" * (limit + 1)
+            return b"x" * min(limit, 512 * 1024)
+
+        def read(self, size):
+            nonlocal now
+            assert size == 1
+            if fault == "late_eof":
+                now = 12
+            return None if fault == "no_eof" else b""
+
+    class Reader:
+        @contextmanager
+        def media(self, path, selector):
+            yield Media()
+
+    archive = tmp_path / "copy.afe"
+    size = 1024 * 1024 + 1
+
+    def download():
+        gcs.download(Reader(), "object", {}, archive, size, 12)
+
+    if fault:
+        with pytest.raises(gcs.VerificationError):
+            download()
+    else:
+        download()
+    if fault in ("late", "oversized"):
+        assert calls == [1024 * 1024]
+        assert archive.stat().st_size == 0
+    else:
+        assert calls == [1024 * 1024, 512 * 1024 + 1, 1]
+        assert archive.stat().st_size == size
+
+
 def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     tmp_path, capsys, monkeypatch, provider
 ):

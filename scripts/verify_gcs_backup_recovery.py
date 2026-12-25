@@ -27,29 +27,17 @@ from urllib.parse import quote
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
-    remaining_seconds,
 )
 from recovery.gcp import GoogleReader
 from recovery.retirement_targets import KMS_KEY, NUMBER
-from recovery.evidence import audit_timestamp
+from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
 
 def download(reader, path, selector, archive, size, deadline):
     with reader.media(path, selector) as response:
         with archive.open("xb") as sink:
-            remaining = size
-            while remaining:
-                remaining_seconds(deadline)
-                chunk = response.read1(min(remaining, 1024 * 1024))
-                if not chunk:
-                    raise VerificationError(
-                        "GCS media is shorter than the retained archive"
-                    )
+            for chunk in bounded_recovery_chunks(response, size, deadline):
                 sink.write(chunk)
-                remaining -= len(chunk)
-            remaining_seconds(deadline)
-            if response.read(1):
-                raise VerificationError("GCS media exceeds the retained archive size")
 
 
 def verify(args):

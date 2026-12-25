@@ -33,7 +33,7 @@ from recovery.retirement_targets import NUMBER
 from recovery.gcs_native import copy_summary, layout, require
 from recovery.authority import PinnedInventory
 from recovery.evidence import VerificationError, remaining_seconds
-from recovery.evidence import audit_timestamp
+from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
 OBJECT_FIELDS = (
     "bucket,name,generation,metageneration,size,kmsKeyName,customerEncryption"
@@ -58,20 +58,12 @@ def verify_metadata(row, bucket, name, pin):
 
 def checked_chunks(reader, pin, deadline):
     digest = hashlib.sha256()
-    remaining = pin["size_bytes"]
-    # read1 returns after one buffered network read, so a slow object
-    # cannot keep extending the audit merely by delivering smaller chunks.
-    while remaining:
-        remaining_seconds(deadline)
-        chunk = reader.read1(min(remaining, BLOCK))
-        remaining_seconds(deadline)
-        require(chunk and len(chunk) <= remaining)
+    for chunk in bounded_recovery_chunks(
+        reader, pin["size_bytes"], deadline, block_size=BLOCK
+    ):
         digest.update(chunk)
         yield chunk
-        remaining -= len(chunk)
-    remaining_seconds(deadline)
-    require(not reader.read(1) and digest.hexdigest() == pin["sha256"])
-    remaining_seconds(deadline)
+    require(digest.hexdigest() == pin["sha256"])
 
 
 def check_bytes(reader, pin, deadline):

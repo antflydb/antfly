@@ -49,6 +49,34 @@ def remaining_seconds(deadline):
     return remaining
 
 
+def bounded_recovery_chunks(reader, size, deadline, *, block_size=1024 * 1024):
+    """Consume exactly one pinned payload, including the final EOF check."""
+    if (
+        type(size) is not int
+        or size < 0
+        or type(block_size) is not int
+        or block_size <= 0
+    ):
+        raise VerificationError("invalid recovery stream bounds")
+    remaining = size
+    while remaining:
+        limit = min(remaining, block_size)
+        # read1 makes at most one raw read. Reject late data before handing
+        # it to the archive writer, hash function or encrypted ZIP spool.
+        remaining_seconds(deadline)
+        chunk = reader.read1(limit)
+        remaining_seconds(deadline)
+        if not chunk or len(chunk) > limit:
+            raise VerificationError("recovery stream differs from pinned size")
+        remaining -= len(chunk)
+        yield chunk
+    remaining_seconds(deadline)
+    trailing = reader.read(1)
+    remaining_seconds(deadline)
+    if trailing != b"":
+        raise VerificationError("recovery stream exceeds pinned size")
+
+
 def audit_timestamp():
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
