@@ -182,12 +182,7 @@ pub fn Server(comptime voters: usize) type {
                 .http_server = httpx.Server.initWithConfig(a, io, .{
                     .host = admin.host,
                     .port = admin.port,
-                    // Linux Debug registration can nest a retained catalog
-                    // apply inside an HTTP/1 request on a partitioned build.
-                    .handler_thread_stack_size = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
-                        32 * 1024 * 1024
-                    else
-                        std.Thread.SpawnConfig.default_stack_size,
+                    .handler_thread_stack_size = routes.catalog_handler_stack_size,
                 }),
                 .admin_listener = undefined,
                 .peer_listener = undefined,

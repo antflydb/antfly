@@ -61,6 +61,13 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
+/// Linux Debug registration can nest a retained catalog apply inside an
+/// HTTP request. Both consensus backends need the same worker stack.
+pub const catalog_handler_stack_size: usize = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
+    32 * 1024 * 1024
+else
+    std.Thread.SpawnConfig.default_stack_size;
+
 pub const MetadataHttpServerConfig = struct {
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,

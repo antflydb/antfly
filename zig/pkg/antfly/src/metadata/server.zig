@@ -487,6 +487,7 @@ pub const MetadataServer = struct {
             const http_runtime = try alloc.create(httpx.HttpRuntime);
             http_runtime.* = httpx.HttpRuntime.init(alloc, .{
                 .observer_io = http_observer_lease.?.io(),
+                .handler_thread_stack_size = listener_server_config.handler_thread_stack_size,
                 .max_active_h1_requests = listener_server_config.max_connections,
                 .max_active_connections = @as(usize, listener_server_config.max_connections) +| health_server.max_connections,
                 .max_active_requests = @as(usize, listener_server_config.max_request_tasks) +| health_server.max_connections,
@@ -1105,6 +1106,7 @@ fn metadataAdminHttpxConfig(
         .accept_error_backoff_max_ms = cfg.accept_error_backoff_max_ms,
         .reuse_address = cfg.reuse_address,
         .http_runtime = http_runtime,
+        .handler_thread_stack_size = metadata_http_server.catalog_handler_stack_size,
     }).normalized();
 }
 
@@ -1113,6 +1115,7 @@ test "metadata listener resolves connection and request capacities once" {
         .max_connection_threads = 0,
         .max_active_requests = 0,
     }, null);
+    try std.testing.expectEqual(metadata_http_server.catalog_handler_stack_size, config.handler_thread_stack_size);
     try std.testing.expectEqual(@as(u32, 256), config.max_connections);
     try std.testing.expectEqual(@as(u32, 32), config.max_request_tasks);
     try std.testing.expectEqual(@as(u32, 32), config.max_h1_inflight_bodies);
