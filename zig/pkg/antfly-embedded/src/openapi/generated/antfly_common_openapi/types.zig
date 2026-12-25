@@ -102,6 +102,139 @@ pub const AwsCredentialConfig = struct {
     }
 };
 
+pub const AzureBlobExternalIoConfig = struct {
+    protocol: []const u8,
+    /// Storage account name.
+    account: []const u8,
+    /// Blob service endpoint override for sovereign clouds, private endpoints, and emulators. Defaults to https://<account>.blob.core.windows.net.
+    endpoint: ?[]const u8 = null,
+    bucket_provisioning: ?[]const u8 = null,
+    /// Blob container names, without the storage account.
+    buckets: []const []const u8,
+    prefix: ?[]const u8 = null,
+    credentials: ?AzureCredentialConfig = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "protocol", "protocol", false },
+        .{ "account", "account", false },
+        .{ "endpoint", "endpoint", true },
+        .{ "bucket_provisioning", "bucket_provisioning", true },
+        .{ "buckets", "buckets", false },
+        .{ "prefix", "prefix", true },
+        .{ "credentials", "credentials", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("protocol");
+        try jw.write(self.protocol);
+        try jw.objectField("account");
+        try jw.write(self.account);
+        if (self.endpoint) |value| {
+            try jw.objectField("endpoint");
+            try jw.write(value);
+        }
+        if (self.bucket_provisioning) |value| {
+            try jw.objectField("bucket_provisioning");
+            try jw.write(value);
+        }
+        try jw.objectField("buckets");
+        try jw.write(self.buckets);
+        if (self.prefix) |value| {
+            try jw.objectField("prefix");
+            try jw.write(value);
+        }
+        if (self.credentials) |value| {
+            try jw.objectField("credentials");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Azure Blob Storage credential identity. Omitting credentials is the same as source default, which tries the AZURE_STORAGE_KEY and AZURE_STORAGE_SAS_TOKEN environment credentials for the same account, then a client secret, AKS workload identity, and managed identity.
+pub const AzureCredentialConfig = struct {
+    source: []const u8,
+    /// Base64 storage account key or secret reference.
+    account_key: ?[]const u8 = null,
+    /// Shared access signature query string or secret reference.
+    sas_token: ?[]const u8 = null,
+    /// Microsoft Entra tenant. Workload identity falls back to AZURE_TENANT_ID.
+    tenant_id: ?[]const u8 = null,
+    /// Application or user-assigned managed identity client ID.
+    client_id: ?[]const u8 = null,
+    /// Client secret or secret reference.
+    client_secret: ?[]const u8 = null,
+    /// Projected federated token path. Defaults to AZURE_FEDERATED_TOKEN_FILE.
+    token_file: ?[]const u8 = null,
+    /// Microsoft Entra authority, for example https://login.microsoftonline.us/ for Azure Government.
+    authority_host: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "source", "source", true },
+        .{ "account_key", "account_key", true },
+        .{ "sas_token", "sas_token", true },
+        .{ "tenant_id", "tenant_id", true },
+        .{ "client_id", "client_id", true },
+        .{ "client_secret", "client_secret", true },
+        .{ "token_file", "token_file", true },
+        .{ "authority_host", "authority_host", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("source");
+        try jw.write(self.source);
+        if (self.account_key) |value| {
+            try jw.objectField("account_key");
+            try jw.write(value);
+        }
+        if (self.sas_token) |value| {
+            try jw.objectField("sas_token");
+            try jw.write(value);
+        }
+        if (self.tenant_id) |value| {
+            try jw.objectField("tenant_id");
+            try jw.write(value);
+        }
+        if (self.client_id) |value| {
+            try jw.objectField("client_id");
+            try jw.write(value);
+        }
+        if (self.client_secret) |value| {
+            try jw.objectField("client_secret");
+            try jw.write(value);
+        }
+        if (self.token_file) |value| {
+            try jw.objectField("token_file");
+            try jw.write(value);
+        }
+        if (self.authority_host) |value| {
+            try jw.objectField("authority_host");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Operator-owned limits for backup execution.
 pub const BackupConfig = struct {
     /// End-to-end ceiling for one table or cluster backup. Increase this for exceptionally large datasets; cleanup fencing remains independent.
@@ -933,6 +1066,7 @@ pub const DeciderConfig = struct {
 pub const ExternalIoConnectionConfig = union(enum) {
     s3_external_io_config: S3ExternalIoConfig,
     gcs_external_io_config: GcsExternalIoConfig,
+    azure_blob_external_io_config: AzureBlobExternalIoConfig,
     filesystem_external_io_config: FilesystemExternalIoConfig,
     http_external_io_config: HttpExternalIoConfig,
 
@@ -959,6 +1093,9 @@ pub const ExternalIoConnectionConfig = union(enum) {
         }
         if (std.mem.eql(u8, disc_str, "gcs")) {
             return .{ .gcs_external_io_config = try std.json.parseFromSliceLeaky(GcsExternalIoConfig, allocator, input, options) };
+        }
+        if (std.mem.eql(u8, disc_str, "azure_blob")) {
+            return .{ .azure_blob_external_io_config = try std.json.parseFromSliceLeaky(AzureBlobExternalIoConfig, allocator, input, options) };
         }
         if (std.mem.eql(u8, disc_str, "filesystem")) {
             return .{ .filesystem_external_io_config = try std.json.parseFromSliceLeaky(FilesystemExternalIoConfig, allocator, input, options) };
@@ -989,6 +1126,9 @@ pub const ExternalIoConnectionConfig = union(enum) {
         if (std.mem.eql(u8, disc_str, "gcs")) {
             return .{ .gcs_external_io_config = try std.json.parseFromValueLeaky(GcsExternalIoConfig, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "azure_blob")) {
+            return .{ .azure_blob_external_io_config = try std.json.parseFromValueLeaky(AzureBlobExternalIoConfig, allocator, source, options) };
+        }
         if (std.mem.eql(u8, disc_str, "filesystem")) {
             return .{ .filesystem_external_io_config = try std.json.parseFromValueLeaky(FilesystemExternalIoConfig, allocator, source, options) };
         }
@@ -1002,6 +1142,7 @@ pub const ExternalIoConnectionConfig = union(enum) {
         switch (self) {
             .s3_external_io_config => |v| try jw.write(v),
             .gcs_external_io_config => |v| try jw.write(v),
+            .azure_blob_external_io_config => |v| try jw.write(v),
             .filesystem_external_io_config => |v| try jw.write(v),
             .http_external_io_config => |v| try jw.write(v),
         }
@@ -1059,6 +1200,7 @@ pub const ExternalIoConnectionVariant = struct {
 pub const ExternalIoProtocol = enum {
     s3,
     gcs,
+    azure_blob,
     filesystem,
     http,
 
@@ -1066,6 +1208,7 @@ pub const ExternalIoProtocol = enum {
         const s = switch (self) {
             .s3 => "s3",
             .gcs => "gcs",
+            .azure_blob => "azure_blob",
             .filesystem => "filesystem",
             .http => "http",
         };
@@ -1080,6 +1223,7 @@ pub const ExternalIoProtocol = enum {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "s3", .s3 },
             .{ "gcs", .gcs },
+            .{ "azure_blob", .azure_blob },
             .{ "filesystem", .filesystem },
             .{ "http", .http },
         });

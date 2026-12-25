@@ -13,9 +13,9 @@ T = TypeVar("T", bound="LakeCatalogConfig")
 
 @_attrs_define
 class LakeCatalogConfig:
-    """Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional durable head under the
-    table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata
-    URI/version-hint discovery.
+    """Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed uses a conditional durable
+    head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit
+    metadata URI/version-hint discovery.
 
         Attributes:
             type_ (LakeCatalogConfigType):

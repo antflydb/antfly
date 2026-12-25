@@ -20,6 +20,9 @@ pub const RemoteUri = union(enum) {
     file: []u8,
     gcs: BucketPath,
     s3: BucketPath,
+    /// The bucket is a container, or `container@account.host` when the URI
+    /// names its storage account.
+    azure: BucketPath,
 };
 
 pub const BucketPath = struct {
@@ -43,7 +46,17 @@ pub fn parseAlloc(alloc: Allocator, uri: []const u8) !RemoteUri {
     if (std.mem.startsWith(u8, uri, "s3://")) {
         return .{ .s3 = try bucketPathFromS3UriAlloc(alloc, uri) };
     }
+    if (azureLocation(uri) != null) return .{ .azure = try bucketPathFromAzureUriAlloc(alloc, uri) };
     return error.UnsupportedRemoteUri;
+}
+
+/// Return the `authority/path` part of an Azure Blob URI. Hadoop-style schemes
+/// address the same blobs and always name their account in the authority.
+pub fn azureLocation(uri: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "az://", "abfss://", "abfs://", "wasbs://", "wasb://" }) |scheme| {
+        if (std.mem.startsWith(u8, uri, scheme)) return uri[scheme.len..];
+    }
+    return null;
 }
 
 pub fn filePathFromUriAlloc(alloc: Allocator, uri: []const u8) ![]u8 {
@@ -59,6 +72,13 @@ pub fn bucketPathFromGsUriAlloc(alloc: Allocator, uri: []const u8) !BucketPath {
 
 pub fn bucketPathFromS3UriAlloc(alloc: Allocator, uri: []const u8) !BucketPath {
     return try bucketPathFromSchemeAlloc(alloc, uri, "s3://");
+}
+
+pub fn bucketPathFromAzureUriAlloc(alloc: Allocator, uri: []const u8) !BucketPath {
+    const location = azureLocation(uri) orelse return error.UnsupportedRemoteUri;
+    const authority = location[0 .. std.mem.indexOfScalar(u8, location, '/') orelse location.len];
+    if (!std.mem.startsWith(u8, uri, "az://") and std.mem.indexOfScalar(u8, authority, '@') == null) return error.InvalidRemoteUri;
+    return try bucketPathFromSchemeAlloc(alloc, uri, uri[0 .. uri.len - location.len]);
 }
 
 fn bucketPathFromSchemeAlloc(alloc: Allocator, uri: []const u8, prefix: []const u8) !BucketPath {
@@ -103,6 +123,21 @@ test "remote uri parses s3 scheme" {
     try std.testing.expectEqualStrings("manifests/prod", bucket_path.prefix);
 }
 
+test "remote uri keeps the storage account of azure authorities" {
+    const alloc = std.testing.allocator;
+    inline for (&.{
+        .{ "az://lake/tables/events/", "lake" },
+        .{ "abfss://lake@acct.dfs.core.windows.net/tables/events", "lake@acct.dfs.core.windows.net" },
+        .{ "wasbs://lake@acct.blob.core.windows.net/tables/events", "lake@acct.blob.core.windows.net" },
+    }) |case| {
+        var bucket_path = try bucketPathFromAzureUriAlloc(alloc, case[0]);
+        defer bucket_path.deinit(alloc);
+        try std.testing.expectEqualStrings(case[1], bucket_path.bucket);
+        try std.testing.expectEqualStrings("tables/events", bucket_path.prefix);
+    }
+    try std.testing.expectError(error.InvalidRemoteUri, parseAlloc(alloc, "abfss://lake/tables"));
+}
+
 test "remote uri canonicalizes object prefix separators" {
     const alloc = std.testing.allocator;
     inline for (&.{
@@ -128,7 +163,7 @@ test "remote uri parse alloc returns tagged result" {
     switch (parsed) {
         .file => |value| alloc.free(value),
         .gcs => |*value| value.deinit(alloc),
-        .s3 => |*value| value.deinit(alloc),
+        .s3, .azure => |*value| value.deinit(alloc),
     }
 }
 
