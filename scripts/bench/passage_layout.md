@@ -415,6 +415,40 @@ delivery schedules. Compare independent builds as well as repeated
 searches on a single tree. Verify actual attached rows and exact recall
 before comparing times.
 
+### Separating memory release from warming
+
+Use one fixed set of filtered, held-out queries at effort 0.50. This
+example uses glibc on Linux. Run from `zig/` on an idle machine.
+
+```sh
+ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases both purge purge both --cycles 1 --rows 65536 --seed-offset 1 \
+  --filtered --transition-queries 128 --idle-ms 300000 --check-order
+```
+
+The diagnostic repeats the queries immediately after full indexing,
+after consolidation and idle, after intervention or placebo, on a reopened
+database with a fresh manager and cache, and once more on that database.
+Each pass checks projected fields, document order and scores against the
+first pass. The explicit order check also requires the same documents
+across separate builds. A database reopen preserves the process allocator
+and kernel page cache. Measure actual process restart separately.
+
+The `purge` case asks glibc to release unused pages. For the storage-owner
+slab comparison use `--cases slabs slabs_release slabs_release slabs`.
+On musl the intervention releases only idle slab spares. On glibc it
+also requests a libc purge. The summary records whether the libc call
+reported releasing any memory. Neither action revokes live allocations.
+
+Compare the change from the idle pass to the intervention pass against
+the change at the same point in the placebo. Check anonymous bytes across
+that boundary, major and minor faults, process read bytes, first latency,
+and p50/p95/p99. These process counters include background work. Measure
+physical read operations separately on the benchmark device.
+
+### Allocation controls
+
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of
   the two indexes over the same primary keys.
 - `sync` also checkpoints the source-vector WAL through database sync.
