@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import unittest
 
-from passage_linked_owner import SCOPES, ordered_ids, sample, scoped_reply
+from passage_linked_owner import SCOPES, checked_stop, ordered_ids, sample, scoped_reply
 
 
 def metrics():
@@ -44,6 +45,21 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_shutdown_status_is_checked_even_after_a_successful_stop(self):
+        state = {"Status": "exited", "ExitCode": 0, "OOMKilled": False}
+
+        def docker(*args):
+            self.assertEqual(args[-1], "subject")
+            return json.dumps(state) if args[0] == "inspect" else "subject"
+
+        checked_stop(docker, "subject", "ingestion")
+        state["ExitCode"] = 139
+        with self.assertRaisesRegex(RuntimeError, "recovery 2, exit=139 oom=False"):
+            checked_stop(docker, "subject", "recovery 2")
+        state.update(ExitCode=137, OOMKilled=True)
+        with self.assertRaisesRegex(RuntimeError, "exit=137 oom=True"):
+            checked_stop(docker, "subject", "ingestion")
+
     def test_recovery_orders(self):
         def hits(ids):
             return {"hits": {"hits": [{"_id": str(i)} for i in ids]}}
