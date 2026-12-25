@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 
 import pytest
 import requests
+from catalog_mutations import create_catalog_table
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
@@ -209,25 +210,21 @@ class AuthApi:
                 raise_request_error_with_logs(err, self._server)
 
     def create_table(self, table_name: str, payload: dict | None = None):
-        body = payload or {"num_shards": 1}
-        deadline = time.monotonic() + AUTH_SETUP_RETRY_TIMEOUT_SECONDS
-        while True:
+        return self.create_table_at(f"/tables/{table_name}", payload)
+
+    def create_table_at(self, path: str, payload: dict | None = None):
+        with self._request_lock:
             raise_if_server_process_exited(self._server)
             try:
-                with self._request_lock:
-                    response = self.s.post(
-                        f"{self.url}/tables/{table_name}", json=body, timeout=30
-                    )
+                response = create_catalog_table(
+                    self.s,
+                    self._url_for(path),
+                    payload or {"num_shards": 1},
+                    timeout_s=AUTH_SETUP_RETRY_TIMEOUT_SECONDS,
+                )
             except requests.RequestException as err:
-                if time.monotonic() >= deadline:
-                    raise_request_error_with_logs(err, self._server)
-                time.sleep(0.1)
-                continue
-            if response.status_code not in (404, 500, 503):
-                return self._check(response)
-            if time.monotonic() >= deadline:
-                return self._check(response)
-            time.sleep(0.1)
+                raise_request_error_with_logs(err, self._server)
+            return self._check(response)
 
     def batch_write(self, table_name: str, payload: dict):
         return self.post(f"/tables/{table_name}/batch", payload)
@@ -1180,7 +1177,7 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
     for namespace in ("allowed", "secret"):
         api.post(f"/databases/tenant/namespaces/{namespace}", {})
         path = f"/databases/tenant/namespaces/{namespace}/tables/events"
-        api.post(path, {"num_shards": 1})
+        api.create_table_at(path)
         api.post(
             path + "/batch",
             {
@@ -1331,9 +1328,9 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
 def test_system_catalog_exact_star_grant_is_not_global(auth_api):
     api = auth_api
     api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.post("/tables/%21", {"num_shards": 1})
+    api.create_table("%21")
     for name in ("%2A", "other"):
-        api.post("/tables/" + name, {"num_shards": 1})
+        api.create_table(name)
         api.post(
             "/tables/" + name + "/batch",
             {
@@ -1876,7 +1873,7 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     literal = "/tables/notes"
     policy = {"mode": "monitor", "fields": ["absent"]}
     for path in (literal, scoped):
-        api.post(path, {"num_shards": 1})
+        api.create_table_at(path)
         api.post(
             path + "/batch",
             {"inserts": {"doc": {"value": path}}, "sync_level": "full_index"},
@@ -1922,6 +1919,17 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     preview = api.post(path + "/preview", preview_body)
     assert preview["documents"][0]["fields"][0]["findings"] == []
 
+    def wait_for_scan(scan_id):
+        # The worker and scan admission both replace the table definition.
+        # Finish this fixture's prior job before submitting the next change.
+        def completed():
+            progress = api.get(f"{path}/scans/{scan_id}")
+            assert progress["scan_id"] == scan_id
+            assert progress["phase"] not in ("failed", "superseded"), progress
+            return progress["phase"] == "succeeded"
+
+        assert _wait_until(completed), api.get(f"{path}/scans/{scan_id}")
+
     def accepted_scan(response, previous_id=None):
         if response.status_code == 202:
             result = response.json()
@@ -1938,12 +1946,13 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
                     return current
 
             result = _wait_until(newly_committed)
-            assert result is not None, response.text
+            assert result is not None, (response.text, api.get(path))
         assert result["scan_id"] and result["scan_id"] != previous_id
         return result
 
     saved = accepted_scan(api.s.put(api.url + path, json=policy, timeout=30))
     assert saved["policy_version"] == preview["policy_version"]
+    wait_for_scan(saved["scan_id"])
     scan = accepted_scan(
         api.s.post(api.url + path + "/scans", json={"limit": 1}, timeout=30),
         saved["scan_id"],
@@ -1977,10 +1986,11 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
     api.s.headers["Authorization"] = admin
     assert not api.get(literal + "/privacy")["configured"]
     assert api.get(path)["policy_version"] == saved["policy_version"]
-    # The public lifecycle remains terminal across A -> B -> A, even if the
-    # background worker completed the job before either replacement.
+    # The public lifecycle remains terminal across A -> B -> A, including
+    # jobs that completed before the replacement.
     for replacement in ({**policy, "replacement": "mask"}, policy):
         before = api.get(path)
+        wait_for_scan(before["scan_id"])
         response = api.s.put(
             api.url + path,
             json=replacement,
