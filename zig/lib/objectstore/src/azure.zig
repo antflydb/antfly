@@ -1095,7 +1095,7 @@ pub const Client = struct {
                 switch (phase) {
                     'v' => .{ "include", "snapshots,versions,deleted" },
                     'h' => .{ "include", "snapshots" },
-                    's' => .{ "showonly", "deleted" },
+                    's', 'd' => .{ "showonly", "deleted" },
                     else => return error.InvalidContinuationToken,
                 },
             });
@@ -1111,6 +1111,9 @@ pub const Client = struct {
                     marker = "";
                     continue;
                 }
+                // A hierarchical account has no other listing of deleted paths.
+                if (phase == 'd' and marker.len == 0 and (response.status == 400 or response.status == 409))
+                    return error.AzureDeletedListingUnavailable;
                 // Flat accounts reject `showonly`; `deleted` above covered them.
                 if (phase == 's' and marker.len == 0 and (response.status == 400 or response.status == 409))
                     return .{ .entries = try alloc.alloc(types.StoredCopy, 0) };
@@ -1513,7 +1516,7 @@ fn parseStoredCopiesAlloc(alloc: Allocator, xml: []const u8, phase: u8) !types.L
         cursor = blob.end;
         const snapshot = try findElement(blob.inner, "Snapshot", 0);
         const version = try findElement(blob.inner, "VersionId", 0);
-        const kind: types.StoredCopy.Kind = if (phase == 's' or try elementIsTrue(blob.inner, "Deleted"))
+        const kind: types.StoredCopy.Kind = if (phase == 's' or phase == 'd' or try elementIsTrue(blob.inner, "Deleted"))
             .retained
         else if (snapshot != null)
             .snapshot
@@ -1532,10 +1535,11 @@ fn parseStoredCopiesAlloc(alloc: Allocator, xml: []const u8, phase: u8) !types.L
     defer alloc.free(marker);
     const next: ?[]u8 = if (marker.len != 0)
         try std.fmt.allocPrint(alloc, "{c}{s}", .{ phase, marker })
-    else if (phase != 's')
-        try alloc.dupe(u8, "s")
-    else
-        null;
+    else switch (phase) {
+        'v' => try alloc.dupe(u8, "s"),
+        'h' => try alloc.dupe(u8, "d"),
+        else => null,
+    };
     errdefer if (next) |value| alloc.free(value);
     return .{ .entries = try entries.toOwnedSlice(alloc), .next_continuation_token = next };
 }
@@ -2145,6 +2149,18 @@ test "azure purge empties hierarchical namespaces children first" {
         .{ .method = .GET, .url = flat, .status = 200, .response_body = nothing },
         .{ .method = .GET, .url = soft_url, .status = 200, .response_body = copyBody(&.{"<Name>p/d/x</Name>"}, "") },
     }));
+}
+
+test "azure purge needs the deleted listing on hierarchical namespaces" {
+    const rejected: FakeStep = .{ .method = .GET, .url = soft_url, .status = 400, .error_code = "InvalidQueryParameterValue" };
+    try std.testing.expectError(error.AzureDeletedListingUnavailable, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = true },
+        .{ .method = .GET, .url = box_list ++ "&include=snapshots&prefix=p%2F", .status = 200, .response_body = copyBody(&.{}, "") },
+        rejected,
+    }));
+    // A flat account already listed its deleted blobs.
+    try purgeWith(&.{ .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{}, "") }, rejected });
 }
 
 test "azure purge never drops versions from the listing on a guess" {

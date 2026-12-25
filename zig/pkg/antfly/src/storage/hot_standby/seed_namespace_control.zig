@@ -145,7 +145,10 @@ pub fn releasePublish(alloc: Allocator, store: Store, binding: Binding, owner: [
     result.deinit(alloc);
 }
 
-pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []const u8) !DeleteAcquisition {
+/// `writers_stopped` asserts that no publication can still be running, which
+/// only the controller that runs them can know. Deletion then replaces a lease
+/// that a failed publication never released.
+pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []const u8, writers_stopped: bool) !DeleteAcquisition {
     const key = try controlKeyAlloc(alloc, store.prefix);
     errdefer alloc.free(key);
     var current = store.client.getObject(store.bucket, key, .{}) catch |err| switch (err) {
@@ -166,7 +169,7 @@ pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []
     defer parsed.deinit();
     const state = parsed.value;
     try validateState(state);
-    if (state.phase == .publishing) return error.SeedPrefixCleanupWriterActive;
+    if (state.phase == .publishing and !writers_stopped) return error.SeedPrefixCleanupWriterActive;
     if (state.phase == .deleted) {
         if (!sameAuthority(state, binding) or !std.mem.eql(u8, state.owner, owner))
             return error.SeedNamespaceUnavailable;

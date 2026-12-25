@@ -564,3 +564,36 @@ test "storage.hot_standby seed prefix cleanup remembers retention after the buck
     defer control.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, control.body, "retained_until_ms") == null);
 }
+
+test "storage.hot_standby seed prefix cleanup replaces an abandoned publication only when writers are stopped" {
+    const alloc = std.testing.allocator;
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("ha-bucket");
+    const binding = namespace_control.Binding{ .topology_id = "topology-a", .topology_generation = 7 };
+    const control_store = namespace_control.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    const store = cleanup.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    var abandoned = try namespace_control.acquirePublish(alloc, control_store, binding, "generation-failed");
+    defer abandoned.deinit(alloc);
+    var chunk = try client.putObject("ha-bucket", object_prefix ++ "generations/generation-failed/chunk", "x", .{});
+    chunk.deinit(alloc);
+
+    const request = try requestAlloc(alloc);
+    defer freeRequest(alloc, request);
+    try std.testing.expectError(error.SeedPrefixCleanupWriterActive, cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false }));
+    var result = try cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false, .writers_stopped = true });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), result.deleted_objects);
+    // The replaced lease no longer authorizes its writer.
+    try std.testing.expectError(error.SeedNamespaceControlLost, namespace_control.releasePublish(alloc, control_store, binding, "generation-failed", abandoned));
+
+    // Another topology's publication is never taken over.
+    var foreign_memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer foreign_memory.deinit();
+    var foreign = foreign_memory.client();
+    try foreign.makeBucket("ha-bucket");
+    var other = try namespace_control.acquirePublish(alloc, .{ .client = &foreign, .bucket = "ha-bucket", .prefix = object_prefix }, .{ .topology_id = "topology-b", .topology_generation = 7 }, "generation-b");
+    defer other.deinit(alloc);
+    try std.testing.expectError(error.SeedNamespaceUnavailable, cleanup.deleteAll(alloc, .{ .client = &foreign, .bucket = "ha-bucket", .prefix = object_prefix }, request, .{ .writers_stopped = true }));
+}

@@ -307,6 +307,7 @@ const ArtifactFlag = enum {
     prefix_sha256,
     credentials_secret_name,
     delete_all,
+    writers_stopped,
     request_sha256,
 };
 
@@ -319,6 +320,8 @@ const PrefixCleanupOptions = struct {
     prefix_sha256: ?[]const u8 = null,
     credentials_secret_name: ?[]const u8 = null,
     delete_all: bool = false,
+    /// An assertion about this attempt, so not part of the signed request.
+    writers_stopped: bool = false,
     request_sha256: ?[]const u8 = null,
 
     fn finish(self: PrefixCleanupOptions, location: ?[]const u8) !ha.seed_prefix_cleanup.Request {
@@ -597,7 +600,7 @@ fn deleteArtifactPrefix(alloc: std.mem.Allocator, io: std.Io, options: *const Ar
         .client = &opened.client,
         .bucket = opened.bucket,
         .prefix = ha.seed_prefix_cleanup.exactObjectPrefix(request),
-    }, request, .{ .io = io });
+    }, request, .{ .io = io, .writers_stopped = options.cleanup.writers_stopped });
     defer result.deinit(alloc);
     try writeArtifactResult(io, result.receipt_json);
 }
@@ -691,6 +694,7 @@ fn parseArtifactArgs(alloc: std.mem.Allocator, argv: []const []const u8) !Artifa
             .prefix_sha256 => options.cleanup.prefix_sha256 = try artifactValue(argv, &idx),
             .credentials_secret_name => options.cleanup.credentials_secret_name = try artifactValue(argv, &idx),
             .delete_all => options.cleanup.delete_all = true,
+            .writers_stopped => options.cleanup.writers_stopped = true,
             .request_sha256 => options.cleanup.request_sha256 = try artifactValue(argv, &idx),
         }
     }
@@ -733,6 +737,7 @@ fn artifactFlag(raw: []const u8) ?ArtifactFlag {
         .{ "--prefix-sha256", .prefix_sha256 },
         .{ "--credentials-secret-name", .credentials_secret_name },
         .{ "--delete-all", .delete_all },
+        .{ "--writers-stopped", .writers_stopped },
         .{ "--request-sha256", .request_sha256 },
     });
     return names.get(raw);
@@ -755,7 +760,7 @@ fn artifactFlagAllowed(action: ArtifactAction, flag: ArtifactFlag) bool {
         .target_local_node_id, .target_replica_id => action == .activate,
         .retain_generations => action == .prune or action == .gc_source or action == .gc_target,
         .protect_generation => action == .gc_source or action == .gc_target,
-        .operation_id, .retry_token, .instance_id, .prefix_sha256, .credentials_secret_name, .delete_all, .request_sha256 => action == .delete_prefix,
+        .operation_id, .retry_token, .instance_id, .prefix_sha256, .credentials_secret_name, .delete_all, .writers_stopped, .request_sha256 => action == .delete_prefix,
     };
 }
 
@@ -2542,6 +2547,7 @@ test "standby cmd artifact parses exact controller-authorized seed prefix deleti
         "--credentials-secret-name",
         "instance-a-ha-seed-store",
         "--delete-all",
+        "--writers-stopped",
         "--request-sha256",
         "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     });
@@ -2551,6 +2557,7 @@ test "standby cmd artifact parses exact controller-authorized seed prefix deleti
     try std.testing.expectEqualStrings("topology-a", options.cleanup.topology_id.?);
     try std.testing.expectEqual(@as(u64, 7), options.cleanup.topology_generation.?);
     try std.testing.expect(options.cleanup.delete_all);
+    try std.testing.expect(options.cleanup.writers_stopped);
 
     try std.testing.expectError(error.SeedArtifactFlagNotAllowedForAction, parseArtifactArgs(alloc, &.{
         "delete-prefix",

@@ -86,7 +86,9 @@ pub const Options = struct {
     /// and every soft-deleted copy are gone. Tests using an explicitly
     /// non-versioned backend may disable this requirement.
     require_version_purge: bool = true,
-    /// Runs deletions concurrently; the allocator and client must allow it.
+    /// The controller verified that no publication can still be running.
+    writers_stopped: bool = false,
+    /// Runs deletions concurrently; the allocator must allow it.
     io: ?std.Io = null,
     /// Deterministic clock seam for unit tests. Production callers leave null.
     completed_at_override: ?[]const u8 = null,
@@ -140,7 +142,7 @@ pub fn deleteAll(alloc: Allocator, store: Store, request: Request, options: Opti
     }, .{
         .topology_id = request.topology_id,
         .topology_generation = request.topology_generation,
-    }, request.request_sha256);
+    }, request.request_sha256, options.writers_stopped);
     defer acquisition.deinit(alloc);
     switch (acquisition) {
         .complete => |receipt_json| {

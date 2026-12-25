@@ -32,8 +32,8 @@ pub const Options = struct {
     cancellation: ?types.CancellationToken = null,
     /// List current names only, for backends without any object history.
     names_only: bool = false,
-    /// Runs independent deletions concurrently. The allocator, client and
-    /// provider must then be safe for concurrent use.
+    /// Runs independent deletions concurrently when the provider supports it.
+    /// The allocator must then be safe for concurrent use.
     io: ?std.Io = null,
     /// What an earlier attempt passed to `Observer.on_retention`.
     retained_until_ms: u64 = 0,
@@ -142,7 +142,7 @@ fn deleteCopies(arena: Allocator, client: *const client_mod.Client, bucket: []co
         start = index + 1;
     }
     var deletion: Deletion = .{ .client = client, .bucket = bucket, .copies = copies, .groups = leaves.items };
-    try parallel.forEach(&deletion, .{ .alloc = client.allocator, .io = options.io, .count = leaves.items.len, .cancellation = options.cancellation });
+    try parallel.forEach(&deletion, .{ .alloc = client.allocator, .io = if (client.vtable.supports_concurrent_requests) options.io else null, .count = leaves.items.len, .cancellation = options.cancellation });
     // A parent sorts before its children, so reverse order is deepest first.
     std.mem.sort(Group, branches.items, copies, struct {
         fn deeper(all: []const types.StoredCopy, a: Group, b: Group) bool {
@@ -229,6 +229,7 @@ test "purge deletes concurrently with parents after their children" {
         const names = [_][]const u8{ "p/d", "p/d-x", "p/d/e", "p/d/e/1", "p/d/e/2", "p/d/f" };
         deleted: [names.len]std.atomic.Value(bool) = @splat(.init(false)),
         lists: usize = 0,
+        caller: std.Thread.Id = 0,
 
         fn list(ptr: *anyopaque, alloc: Allocator, _: []const u8, _: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -241,6 +242,7 @@ test "purge deletes concurrently with parents after their children" {
         }
         fn delete(ptr: *anyopaque, _: []const u8, copy: types.StoredCopy, _: ?types.CancellationToken) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.caller != 0 and std.Thread.getCurrentId() != self.caller) return error.UnexpectedConcurrency;
             for (names, &self.deleted) |name, *gone| {
                 if (std.mem.eql(u8, name, copy.key)) gone.store(true, .release) else if (std.mem.startsWith(u8, name, copy.key) and name[copy.key.len] == '/' and !gone.load(.acquire)) return error.Conflict;
             }
@@ -258,8 +260,14 @@ test "purge deletes concurrently with parents after their children" {
     vtable.delete_stored_copy = Tree.delete;
     client.vtable = &vtable;
     client.ptr = &tree;
+    vtable.supports_concurrent_requests = true;
     try prefix(a, &client, "bucket", "p/", .{ .io = threaded.io() }, null);
     try std.testing.expectEqual(@as(usize, 2), tree.lists);
+
+    // Other providers see one request at a time, on the caller's thread.
+    tree = .{ .caller = std.Thread.getCurrentId() };
+    vtable.supports_concurrent_requests = false;
+    try prefix(a, &client, "bucket", "p/", .{ .io = threaded.io() }, null);
 }
 
 test "purge remembers soft delete after the provider stops listing it" {
