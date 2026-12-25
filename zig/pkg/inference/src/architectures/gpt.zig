@@ -876,7 +876,8 @@ pub const PlainKvCache = struct {
             // Layers differ in width where a model mixes head sizes.
             const kv_heads: usize = config.effectiveKVHeadsForLayer(model_layer);
             const head_dim: usize = config.effectiveHeadDimForLayer(model_layer);
-            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring })) orelse {
+            const sliding_window: usize = if (config.layerUsesSlidingAttention(model_layer) and !disableSlidingAttentionDebug()) @intCast(config.sliding_window) else 0;
+            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring, .sliding_window = sliding_window })) orelse {
                 for (k[0..made], v[0..made]) |key, value| {
                     cb.free(key);
                     cb.free(value);
@@ -885,7 +886,7 @@ pub const PlainKvCache = struct {
                 allocator.free(v);
                 return null;
             };
-            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring }) catch |err| {
+            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring, .sliding_window = sliding_window }) catch |err| {
                 cb.free(k[made]);
                 return err;
             }) orelse {

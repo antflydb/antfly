@@ -73,7 +73,28 @@ pub fn checkpointPool(dtype: pool.KvDType, config: Config) pool.KvPoolConfig {
     return result;
 }
 
-pub const Route = enum { standard, metal_whole_model };
+pub const Route = enum { standard, metal_whole_model, cuda_device };
+
+/// CUDA keeps only the window's rows of a sliding layer for a request that
+/// owns its KV alone and never reads or shares its history: no prompt cache,
+/// compaction, speculation or draft. The rows it keeps are exact, so sampled
+/// and grammar requests qualify.
+pub fn cudaWindowEnabled() bool {
+    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_WINDOW", true);
+}
+
+/// A model whose sliding layers sit beside global ones. Unlike the Metal
+/// ring this needs no per-layer embedding: A4B qualifies.
+pub fn cudaWindowConfig(config: Config) bool {
+    return config.family == .gemma and config.sliding_window > 0 and config.hasMixedSlidingAndGlobalAttentionLayers();
+}
+
+pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    return dtype == .f16 and cudaWindowConfig(config) and
+        !request.prompt_cache and !request.compaction and !request.speculation and !request.draft and
+        !slidingTrimForced() and cudaWindowEnabled();
+}
 
 /// Task policy supplies request eligibility; execution owns the physical choice.
 pub fn capacityPolicy(route: Route, split_ring_eligible: bool) CapacityPolicy {
@@ -163,7 +184,44 @@ pub fn splitRingEligible(config: Config, request: Request, dtype: pool.KvDType, 
 
 pub fn routeCapacityPolicy(route: Route, config: Config, request: Request, dtype: pool.KvDType, sampled_qualified: bool) CapacityPolicy {
     if (route == .standard) return .full_history;
+    if (route == .cuda_device) return if (cudaWindowEligible(config, request, dtype)) .split_swa_ring else .full_history;
     return capacityPolicy(route, splitRingEligible(config, request, dtype, sampled_qualified));
+}
+
+test "a CUDA request that owns its KV alone keeps a sliding layer's window, whatever its sampling" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    if (slidingTrimForced() or !cudaWindowEnabled()) return error.SkipZigTest;
+    const config = Config{
+        .family = .gemma,
+        .hidden_size = 1536,
+        .num_hidden_layers = 35,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 1,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .vocab_size = 1,
+        .sliding_window = 512,
+        .sliding_window_pattern = 5,
+        .ple_hidden_size = 256,
+        .position_encoding = .rope,
+    };
+    const sampled = Request{ .pure_greedy = false, .grammar = true, .prompt_cache = false, .compaction = false, .speculation = false, .draft = false };
+    try std.testing.expectEqual(CapacityPolicy.split_swa_ring, routeCapacityPolicy(.cuda_device, config, sampled, .f16, false));
+    // Readers and sharers of history keep it, and so do the other layouts.
+    inline for (.{ "prompt_cache", "compaction", "speculation", "draft" }) |field| {
+        var request = sampled;
+        @field(request, field) = true;
+        try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.cuda_device, config, request, .f16, false));
+    }
+    try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.cuda_device, config, sampled, .int8, false));
+    try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.standard, config, sampled, .f16, false));
+    var global_only = config;
+    global_only.sliding_window = 0;
+    try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.cuda_device, global_only, sampled, .f16, false));
+    var no_ple = config;
+    no_ple.ple_hidden_size = 0;
+    try std.testing.expect(!no_ple.supportsSplitSwaGlobalKvRing());
+    try std.testing.expectEqual(CapacityPolicy.split_swa_ring, routeCapacityPolicy(.cuda_device, no_ple, sampled, .f16, false));
 }
 
 pub fn selectedPeakBytes(config: Config, dtype: pool.KvDType, gpu_oracle: bool) !usize {

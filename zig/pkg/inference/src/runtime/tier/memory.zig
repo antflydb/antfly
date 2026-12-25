@@ -4219,10 +4219,28 @@ fn estimateGptGenerationWithVerification(
     if (pool_kv_heads == 0 or pool_head_dim == 0) return error.InvalidModelConfig;
     const kv_pair_bytes = kv_dtype.bytesForTokenPairChecked(pool_kv_heads, pool_head_dim) catch
         return error.ResourceLimitExceeded;
+    // CUDA device rows have each layer's own width, a global layer is
+    // reserved once at the request's page-aligned length, and a sliding layer
+    // keeps the rows `deviceWindowStoreTokens` gives.
+    const window_cuda_kv = kv_capacity_policy == .split_swa_ring and
+        backend == .cuda and kv_dtype == .f16 and
+        config.family == .gemma and config.sliding_window > 0 and config.hasMixedSlidingAndGlobalAttentionLayers();
     var kv_bytes: usize = 0;
     for (0..@as(usize, @intCast(config.num_hidden_layers))) |layer| {
         if (config.layerSharesKv(layer)) continue;
         if (config.usesCompactQwen35Kv() and config.layerUsesQwen35LinearAttention(layer)) continue;
+        if (window_cuda_kv) {
+            const layer_pair_bytes = kv_dtype.bytesForTokenPairChecked(config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer)) catch
+                return error.ResourceLimitExceeded;
+            const layer_tokens = if (config.layerUsesSlidingAttention(layer))
+                storage_runtime.deviceWindowStoreTokens(config.sliding_window, generationMaxInflightTokens(prefill_chunk_size), page_aligned_tokens) catch
+                    return error.ResourceLimitExceeded
+            else
+                page_aligned_tokens;
+            kv_bytes = std.math.add(usize, kv_bytes, std.math.mul(usize, layer_tokens, layer_pair_bytes) catch return error.ResourceLimitExceeded) catch
+                return error.ResourceLimitExceeded;
+            continue;
+        }
         var layer_capacity_tokens = if (backend == .metal) metal_capacity_tokens else page_aligned_tokens;
         var layer_pair_bytes = kv_pair_bytes;
         // The split route's slots are sized a layer at a time: each holds its
@@ -6044,6 +6062,40 @@ test "the scratch cap on unified memory follows the pool" {
     }
     try std.testing.expect(small.scratch_limit_bytes >= mib(384));
     try std.testing.expect(small.scratch_limit_bytes <= small.combined_limit_bytes);
+}
+
+test "a CUDA window estimate budgets each layer's own rows and fits a 262,144-token request in 8 GiB" {
+    const cfg = gpt_mod.Config{
+        .family = .gemma,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .vocab_size = 1,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .position_encoding = .rope,
+    };
+    // Full history at the packed pool's widest row: 30 x 16,384 B a token.
+    const full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 262_080, 64, 2048, .full_history);
+    try std.testing.expectEqual(@as(usize, 30 * 16_384 * 262_144), full.kv_bytes);
+    try std.testing.expect(full.kv_bytes > gib(8));
+    // Five global layers of 2 x 512 for the whole request, and 25 sliding
+    // layers of 8 x 256 for a 1,024-token window, one 2,048-row write and
+    // 1,024 rows of decode headroom.
+    const windowed = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 262_080, 64, 2048, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, 5 * 4096 * 262_144 + 25 * 8192 * (1040 + 2048 + 1024)), windowed.kv_bytes);
+    try std.testing.expect(windowed.kv_bytes < gib(8));
+    // A request shorter than the store keeps every row it writes.
+    const short = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 31, 64, 2048, .split_swa_ring);
+    try std.testing.expectEqual(@as(usize, (5 * 4096 + 25 * 8192) * 96), short.kv_bytes);
+    // The policy is CUDA's F16 device layout only.
+    const int8 = try estimateGptGenerationForKvPolicy(.cuda, .int8, cfg, 262_080, 64, 2048, .split_swa_ring);
+    const int8_full = try estimateGptGenerationForKvPolicy(.cuda, .int8, cfg, 262_080, 64, 2048, .full_history);
+    try std.testing.expectEqual(int8_full.kv_bytes, int8.kv_bytes);
 }
 
 test "generation budget downshifts target and draft together" {

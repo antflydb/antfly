@@ -54,7 +54,7 @@ D = (
 )
 os.makedirs(out, exist_ok=True)
 LC = shared_prompts.LONG
-N = 64
+N = int(os.environ.get("NEW_TOKENS", "64"))
 TOPK = 50
 prompts = [
     ("short", "Write a detailed 500 word essay about the history of Paris."),

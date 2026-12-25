@@ -1481,6 +1481,9 @@ pub const RuntimeStats = struct {
     device_kv_fail_read: usize = 0,
     device_kv_fail_shape: usize = 0,
     device_kv_paged_block_table_uploads: usize = 0,
+    device_kv_window_allocations: usize = 0,
+    device_kv_window_moves: usize = 0,
+    device_kv_window_materializations: usize = 0,
     device_kv_paged_block_table_bytes: usize = 0,
     device_kv_paged_identity_attention_reads: usize = 0,
     batched_decode_passes: usize = 0,
@@ -3482,7 +3485,7 @@ pub const CudaCompute = struct {
         for (layer_indices) |index| {
             const key = try device.layerKey(sequence, index);
             const layer = device.layers.getPtr(key) orelse return null;
-            if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or layer.k.ptr == 0 or layer.v.ptr == 0) return null;
+            if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or layer.k.ptr == 0 or layer.v.ptr == 0 or layer.windowed()) return null;
             capacity = @min(capacity, layer.capacity_tokens);
             words[count..][0..3].* = .{ layer.k.ptr, layer.v.ptr, layer.capacity_tokens };
             count += 3;
@@ -10193,11 +10196,31 @@ const CudaKvLayer = struct {
     block_table_valid: bool = false,
     block_table_identity: bool = false,
     position_offset: usize = 0,
+    /// A sliding layer of one exclusive sequence may keep only the rows its
+    /// window can still read. `window_k`/`window_v` own those rows, and `k`/`v`
+    /// are borrowed views whose row zero lies `window_base_tokens` rows below
+    /// the store, so a token's row is still its index under the identity
+    /// block table and every kernel takes the same arguments as for a
+    /// full-history layer. Rows below the base are not backed by memory.
+    window_k: buffer_mod.DeviceBuffer = .{},
+    window_v: buffer_mod.DeviceBuffer = .{},
+    window_tokens: usize = 0,
+    window_base_tokens: usize = 0,
+    window_store_tokens: usize = 0,
+    window_sequence: kv_storage_runtime.SequenceId = 0,
+
+    fn windowed(self: *const CudaKvLayer) bool {
+        return self.window_tokens != 0;
+    }
 
     pub fn deinit(self: *CudaKvLayer, compute: *CudaCompute) void {
         self.deinitWithBoundary(compute, null);
     }
     fn deinitWithBoundary(self: *CudaKvLayer, compute: *CudaCompute, cleanup: ?*const @import("../../execution/retirement_sink.zig").Epoch) void {
+        if (self.windowed()) {
+            self.k = self.window_k;
+            self.v = self.window_v;
+        }
         const buffers = [_]*buffer_mod.DeviceBuffer{ &self.k, &self.v, &self.block_table };
         for (buffers, 0..) |buffer, index| {
             if (self.capacity_owners[index]) |owner| {
@@ -10703,6 +10726,165 @@ pub const CudaKvDeviceStorage = struct {
         self.compute.stats.device_kv_paged_block_table_bytes += block_table_bytes;
     }
 
+    fn windowView(store: buffer_mod.DeviceBuffer, base_tokens: usize, store_tokens: usize, row_bytes: usize) !buffer_mod.DeviceBuffer {
+        const below = try checkedMul(base_tokens, row_bytes);
+        if (store.ptr <= below) return error.InvalidPagedKvState;
+        return .{
+            .ptr = store.ptr - @as(u64, @intCast(below)),
+            .len = try checkedMul(try checkedAdd(base_tokens, store_tokens), row_bytes),
+            .borrowed = true,
+            .allocation_purpose = .kv_state,
+        };
+    }
+
+    /// Move `bytes` at `source_offset` of `store` down to offset zero. The
+    /// copies are stream-ordered and each reads only bytes no earlier one wrote.
+    fn windowMoveDown(self: *CudaKvDeviceStorage, store: buffer_mod.DeviceBuffer, source_offset: usize, bytes: usize) !void {
+        if (bytes == 0 or source_offset == 0) return;
+        var done: usize = 0;
+        while (done < bytes) {
+            const piece = @min(source_offset, bytes - done);
+            const target = buffer_mod.DeviceBuffer{ .ptr = store.ptr + done, .len = piece, .borrowed = true, .allocation_purpose = .kv_state };
+            const source = buffer_mod.DeviceBuffer{ .ptr = store.ptr + source_offset + done, .len = piece, .borrowed = true, .allocation_purpose = .kv_state };
+            try target.copyFromDevice(&self.compute.ctx, source, piece);
+            done += piece;
+        }
+    }
+
+    /// Give a windowed layer back its full-history layout: another sequence
+    /// is about to address rows by its own blocks. The owner's window keeps
+    /// its rows; rows below it were never readable by a sliding layer.
+    fn materializeWindowedLayer(self: *CudaKvDeviceStorage, layer: *CudaKvLayer) !void {
+        self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
+        try preparePersistentCudaBufferReallocation(self.compute);
+        const live = @min(layer.token_count -| layer.window_base_tokens, layer.window_store_tokens);
+        // A released owner left no rows: keep the store's size, not its span.
+        const capacity = if (live == 0) layer.window_store_tokens else layer.capacity_tokens;
+        if (live == 0) layer.window_base_tokens = 0;
+        const k_bytes = try checkedMul(capacity, layer.key_row_bytes);
+        const v_bytes = try checkedMul(capacity, layer.value_row_bytes);
+        try self.retired_growth.ensureUnusedCapacity(self.allocator, 2);
+        var new_k = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, k_bytes, .kv_state);
+        errdefer new_k.free(&self.compute.ctx);
+        var new_v = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, v_bytes, .kv_state);
+        errdefer new_v.free(&self.compute.ctx);
+        self.compute.noteDeviceBytes(try checkedAdd(k_bytes, v_bytes));
+        const k_at = try new_k.borrowRange(try checkedMul(layer.window_base_tokens, layer.key_row_bytes), try checkedMul(live, layer.key_row_bytes));
+        const v_at = try new_v.borrowRange(try checkedMul(layer.window_base_tokens, layer.value_row_bytes), try checkedMul(live, layer.value_row_bytes));
+        try k_at.copyFromDevice(&self.compute.ctx, layer.window_k, k_at.len);
+        try v_at.copyFromDevice(&self.compute.ctx, layer.window_v, v_at.len);
+        self.retired_growth.appendAssumeCapacity(layer.window_k);
+        self.retired_growth.appendAssumeCapacity(layer.window_v);
+        layer.k = new_k;
+        layer.v = new_v;
+        layer.window_k = .{};
+        layer.window_v = .{};
+        layer.window_tokens = 0;
+        layer.window_base_tokens = 0;
+        layer.window_store_tokens = 0;
+        layer.capacity_tokens = capacity;
+        self.compute.stats.device_kv_window_materializations += 1;
+    }
+
+    fn anyWindowedLayer(self: *const CudaKvDeviceStorage) bool {
+        var it = self.layers.valueIterator();
+        while (it.next()) |layer| if (layer.windowed()) return true;
+        return false;
+    }
+
+    fn materializeWindowedLayers(self: *CudaKvDeviceStorage) !void {
+        var it = self.layers.valueIterator();
+        while (it.next()) |layer| if (layer.windowed()) try self.materializeWindowedLayer(layer);
+    }
+
+    /// Decide and maintain the windowed layout for this write. Returns true
+    /// when the layer is windowed and already covers the write's rows.
+    fn prepareWindowedLayer(self: *CudaKvDeviceStorage, layer: *CudaKvLayer, write: kv_storage_runtime.KvSuffixWrite) !bool {
+        if (write.suffix_token_count > write.total_token_count) return error.InvalidKvShape;
+        const start = write.total_token_count - write.suffix_token_count;
+        const identity = if (write.logical_blocks) |blocks| blk: {
+            const needed = try neededBlockCount(write.total_token_count, write.page_size_tokens);
+            break :blk needed != 0 and blocks.len >= needed and blockTableIsIdentity(blocks, needed);
+        } else false;
+        const requested = write.allow_swa_ring and write.max_inflight_tokens != 0 and write.sliding_window != 0 and
+            self.dtype == .f16 and layer.compressed_format != null and self.cold_bank == null and self.match_binding == null and
+            layer.capacity_owners[0] == null and layer.capacity_owners[1] == null and !write.sequence_owned_global and identity;
+        if (layer.windowed()) {
+            const continues = layer.window_sequence == write.sequence_id and start != 0;
+            if (continues) {
+                // The owner's later writes keep the layout whatever route made them.
+                if (!identity) return error.InvalidPagedKvState;
+            } else if (!(start == 0 and requested)) {
+                try self.materializeWindowedLayer(layer);
+                return false;
+            }
+        } else if (!(start == 0 and requested)) return false;
+
+        const window = if (start == 0) write.sliding_window else layer.window_tokens;
+        const keep_from = std.mem.alignBackward(usize, start -| (window + 1), 16);
+        const end_limit = @max(write.device_capacity_limit_tokens, self.forcedCapacityTokens(write.logical_blocks.?, write.page_size_tokens) orelse 0);
+        if (layer.windowed() and start != 0) {
+            // A rewrite below the kept rows would need history that is gone.
+            if (start -| (window + 1) < layer.window_base_tokens) return error.CudaKvWindowHistoryDropped;
+            if (write.total_token_count <= layer.window_base_tokens + layer.window_store_tokens) return true;
+        }
+        const was_windowed = layer.windowed();
+        const old_base = if (was_windowed and start != 0) layer.window_base_tokens else keep_from;
+        const new_base = if (start == 0) 0 else @max(keep_from, old_base);
+        const live = if (was_windowed and start != 0) start - new_base else 0;
+        const need = std.mem.alignForward(usize, write.total_token_count - new_base, 16);
+        const remaining_limit = if (end_limit > new_base) end_limit - new_base else 0;
+        const want = try kv_storage_runtime.deviceWindowStoreTokens(window, @max(write.suffix_token_count, write.max_inflight_tokens), remaining_limit);
+        const store_tokens = @max(@max(need, want), if (was_windowed) layer.window_store_tokens else 0);
+
+        self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
+        try preparePersistentCudaBufferReallocation(self.compute);
+        const move_rows = new_base - old_base;
+        const in_place = was_windowed and store_tokens == layer.window_store_tokens and
+            (live == 0 or (move_rows != 0 and live / move_rows < 64));
+        if (in_place) {
+            try self.windowMoveDown(layer.window_k, try checkedMul(move_rows, layer.key_row_bytes), try checkedMul(live, layer.key_row_bytes));
+            try self.windowMoveDown(layer.window_v, try checkedMul(move_rows, layer.value_row_bytes), try checkedMul(live, layer.value_row_bytes));
+            self.compute.stats.device_kv_window_moves += 1;
+        } else {
+            const k_bytes = try checkedMul(store_tokens, layer.key_row_bytes);
+            const v_bytes = try checkedMul(store_tokens, layer.value_row_bytes);
+            try self.retired_growth.ensureUnusedCapacity(self.allocator, 2);
+            var new_k = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, k_bytes, .kv_state);
+            errdefer new_k.free(&self.compute.ctx);
+            var new_v = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, v_bytes, .kv_state);
+            errdefer new_v.free(&self.compute.ctx);
+            self.compute.noteDeviceBytes(try checkedAdd(k_bytes, v_bytes));
+            if (was_windowed) {
+                if (live != 0) {
+                    const k_from = try layer.window_k.borrowRange(try checkedMul(move_rows, layer.key_row_bytes), try checkedMul(live, layer.key_row_bytes));
+                    const v_from = try layer.window_v.borrowRange(try checkedMul(move_rows, layer.value_row_bytes), try checkedMul(live, layer.value_row_bytes));
+                    try new_k.copyFromDevice(&self.compute.ctx, k_from, k_from.len);
+                    try new_v.copyFromDevice(&self.compute.ctx, v_from, v_from.len);
+                }
+                self.retired_growth.appendAssumeCapacity(layer.window_k);
+                self.retired_growth.appendAssumeCapacity(layer.window_v);
+            } else if (layer.capacity_tokens != 0) {
+                // A full-history layer of an earlier request: its rows are dead.
+                self.retired_growth.appendAssumeCapacity(layer.k);
+                self.retired_growth.appendAssumeCapacity(layer.v);
+            }
+            layer.window_k = new_k;
+            layer.window_v = new_v;
+            self.compute.stats.device_kv_window_allocations += 1;
+            if (!was_windowed) std.log.info("cuda_kv_window layer={d} window={d} store_tokens={d} row_bytes={d}", .{ write.layer_index, window, store_tokens, layer.key_row_bytes + layer.value_row_bytes });
+        }
+        layer.window_tokens = window;
+        layer.window_sequence = write.sequence_id;
+        layer.window_base_tokens = new_base;
+        layer.window_store_tokens = store_tokens;
+        layer.k = try windowView(layer.window_k, new_base, store_tokens, layer.key_row_bytes);
+        layer.v = try windowView(layer.window_v, new_base, store_tokens, layer.value_row_bytes);
+        layer.capacity_tokens = try checkedAdd(new_base, store_tokens);
+        if (start == 0) layer.token_count = 0;
+        return true;
+    }
+
     fn ensureLayer(self: *CudaKvDeviceStorage, write: kv_storage_runtime.KvSuffixWrite) !*CudaKvLayer {
         const codec = try CudaKvCodec.select(self.dtype, write.num_kv_heads, write.head_dim);
         const row_width = codec.row_width;
@@ -10753,7 +10935,8 @@ pub const CudaKvDeviceStorage = struct {
         // Per-sequence reservation limits are passed to each table upload.
         // The global compressed layer may serve unequal peer reservations.
 
-        const required_capacity = if (compressed_format != null and write.logical_blocks != null and write.page_size_tokens != 0) blk: {
+        const window_layer = try self.prepareWindowedLayer(layer, write);
+        const required_capacity = if (window_layer) layer.capacity_tokens else if (compressed_format != null and write.logical_blocks != null and write.page_size_tokens != 0) blk: {
             const logical_blocks = write.logical_blocks.?;
             const upload_blocks = try plannedBlockTableUploadCount(@max(write.total_token_count, write.device_capacity_tokens), write.page_size_tokens, logical_blocks, self.forcedCapacityTokens(logical_blocks, write.page_size_tokens));
             break :blk try physicalCapacityTokens(logical_blocks, upload_blocks, write.page_size_tokens);
@@ -10769,7 +10952,7 @@ pub const CudaKvDeviceStorage = struct {
             try std.math.add(usize, write.total_token_count, 256)
         else
             write.total_token_count;
-        if (capacity_limit) |limit| if (required_capacity > limit) return error.InvalidPagedKvState;
+        if (capacity_limit) |limit| if (!window_layer and required_capacity > limit) return error.InvalidPagedKvState;
         if (self.cold_bank != null and layer.capacity_tokens < required_capacity) return error.ColdKvStorageChanged;
         if (layer.capacity_tokens < required_capacity) {
             if (layer.capacity_owners[0] != null or layer.capacity_owners[1] != null) return error.DeviceKvCapacityAdmissionRequired;
@@ -11008,6 +11191,11 @@ pub const CudaKvDeviceStorage = struct {
             self.allocator.destroy(binding);
             self.match_binding = null;
         };
+        // A windowed layer outlives its owner as an empty store.
+        var windows = self.layers.valueIterator();
+        while (windows.next()) |layer| if (layer.windowed() and layer.window_sequence == sequence_id) {
+            layer.token_count = 0;
+        };
         // Global physical pages are reused by the logical pool's bounded
         // free list. No layer/map metadata or physical buffer is retired per page.
         if (self.cold_bank) |bank| {
@@ -11090,6 +11278,7 @@ pub const CudaKvDeviceStorage = struct {
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.SharedKvWriteUnsupported;
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
         try request.validate();
+        try self.materializeWindowedLayers();
         const format = cudaPagedKvFormat(self.dtype) orelse return error.SharedKvWriteUnsupported;
         if (self.match_binding != null or self.layers.count() != request.layers) return error.SharedKvWriteUnsupported;
         if (self.compute.debug_cuda_graph_capture_active or self.compute.ctx.debug_graph_capture_active or try self.compute.ctx.streamCaptureActive()) return error.SharedKvCopyDuringCapture;
@@ -11145,6 +11334,7 @@ pub const CudaKvDeviceStorage = struct {
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.DeviceKvCapacityUnsupported;
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
         const capacity = kv_storage_runtime.device_capacity;
+        try self.materializeWindowedLayers();
         const format = cudaPagedKvFormat(self.dtype) orelse return error.DeviceKvCapacityUnsupported;
         if (self.match_binding != null or minimum_tokens == 0 or page == 0 or layers.len == 0 or layers.len > 256 or self.layers.count() != layers.len) return error.DeviceKvCapacityUnsupported;
         if (self.compute.debug_cuda_graph_capture_active or self.compute.ctx.debug_graph_capture_active or try self.compute.ctx.streamCaptureActive()) return error.SharedKvCopyDuringCapture;
@@ -11273,6 +11463,8 @@ pub const CudaKvDeviceStorage = struct {
         if (source_hook.vtable != &hook_vtable or source_hook.ctx == ctx) return error.InvalidDeviceKvClone;
         const match_source: *CudaKvDeviceStorage = @ptrCast(@alignCast(source_hook.ctx));
         if (destination.match_binding != null or match_source.match_binding != null) return error.UnsupportedAttentionMatchRoute;
+        // A windowed layer no longer holds the prefix a clone copies.
+        if (match_source.anyWindowedLayer()) return error.DeviceKvCloneUnsupported;
         const source: *const CudaKvDeviceStorage = @ptrCast(@alignCast(source_hook.ctx));
         if (source.compute != destination.compute or source.dtype != destination.dtype or
             (source.dtype != .f16 and source.dtype != .f32) or destination.layers.count() != 0 or
@@ -11358,6 +11550,7 @@ pub const CudaKvDeviceStorage = struct {
     ) !void {
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
         if (self.match_binding != null) return error.UnsupportedAttentionMatchRoute;
+        if (self.anyWindowedLayer()) return error.UnsupportedKvSnapshotLayout;
         if ((self.dtype != .f16 and self.dtype != .f32) or self.compute.ctx.debug_graph_capture_active or
             self.compute.debug_cuda_graph_capture_active) return error.UnsupportedKvSnapshotLayout;
         if (range.count == 0 or range.start > range.logical_length or range.count > range.logical_length - range.start or
@@ -24152,7 +24345,7 @@ fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: 
     if (values == null or !binding.samePlace(values.?) or binding.request.plane != .keys or values.?.request.plane != .values) return error.InvalidShape;
     const request = binding.request;
     if (request.kv_storage) |storage| if (storage.device_write_hook != null)
-        return appendDeviceKvRows(self, storage, binding.kvView(), request.layer_index, row + rows, 0, rows, k, v, request.kv_heads, request.head_dim);
+        return appendDeviceKvRows(self, storage, binding.kvView(), request.layer_index, row + rows, 0, rows, k, v, request.kv_heads, request.head_dim, request.sliding_window);
     const host_k = try downloadAlloc(self, tensorFromCt(k));
     defer self.allocator.free(host_k);
     const host_v = try downloadAlloc(self, tensorFromCt(v));
@@ -33767,7 +33960,7 @@ fn gqaPagedAttentionInto(
 
     const scalar_graph = self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null;
     const destination = if (scalar_graph) try self.bounded_decode_graph.bindLayerOutput(.attention, 1, q_hidden) else row_destination;
-    if (destination) |assigned| for ([_]buffer_mod.DeviceBuffer{ q_tensor.buffer, layer.k, layer.v, layer.block_table }) |source| {
+    if (destination) |assigned| for ([_]buffer_mod.DeviceBuffer{ q_tensor.buffer, if (layer.windowed()) layer.window_k else layer.k, if (layer.windowed()) layer.window_v else layer.v, layer.block_table }) |source| {
         if (CudaCompute.stageBufferOverlap(assigned, source)) return error.InvalidAssignedAlias;
     };
     var output = try OwnedF32Output.fromOwnedShapeDestination(self, try dupeShape(self.allocator, q_tensor.shape), q_count, q_count * @sizeOf(f32), destination);
@@ -34083,6 +34276,9 @@ pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, len
         .position_offset = 0,
         .num_kv_heads = @intCast(request.kv_heads),
         .head_dim = @intCast(request.head_dim),
+        .sliding_window = request.sliding_window,
+        .max_inflight_tokens = request.max_inflight_tokens,
+        .allow_swa_ring = cudaKvWindowGranted(storage, request.allow_swa_ring, request.max_inflight_tokens, request.sliding_window, 0),
     }, source, source);
     const layer = owner.layers.getPtr(try owner.layerKey(request.sequence_id, request.layer_index)) orelse return error.InvalidPagedKvState;
     return .{
@@ -34099,9 +34295,21 @@ pub fn uploadPlanStepScalars(self: *CudaCompute, bank: buffer_mod.DeviceBuffer, 
     if (!(try copyFromPinnedScalarUploadRing(self, bank, bytes))) try bank.copyFromHost(&self.ctx, bytes);
 }
 
+/// A sliding layer may keep only its window when its sequence asked for it,
+/// is alone in the storage and addresses rows from position zero: the F16
+/// layer is shared by every sequence of the pool, and a second one needs
+/// the full-history layout back.
+fn cudaKvWindowGranted(storage: *const kv_storage_runtime.KvStorageRuntime, allow: bool, max_inflight_tokens: usize, sliding_window: usize, position_offset: usize) bool {
+    if (!allow or max_inflight_tokens == 0 or sliding_window == 0 or position_offset != 0) return false;
+    if (storage.storage.config.sliding_window_size != null) return false;
+    var active: usize = 0;
+    for (storage.sequences.items) |sequence| active += @intFromBool(sequence.active);
+    return active == 1;
+}
+
 // The cache owner receives the complete new suffix even when only the last
 // query will be consumed. The same copy/quantization and COW path serves both.
-fn appendDeviceKvRows(self: *CudaCompute, storage: *kv_storage_runtime.KvStorageRuntime, kv: ops.KvCacheView, layer: usize, kv_rows: usize, offset: usize, suffix_rows: usize, k_ct: CT, v_ct: CT, num_kv_heads: usize, head_dim: usize) !void {
+fn appendDeviceKvRows(self: *CudaCompute, storage: *kv_storage_runtime.KvStorageRuntime, kv: ops.KvCacheView, layer: usize, kv_rows: usize, offset: usize, suffix_rows: usize, k_ct: CT, v_ct: CT, num_kv_heads: usize, head_dim: usize, sliding_window: usize) !void {
     const k_tensor = tensorFromCt(k_ct);
     const v_tensor = tensorFromCt(v_ct);
     try ensureF32(k_tensor);
@@ -34119,6 +34327,9 @@ fn appendDeviceKvRows(self: *CudaCompute, storage: *kv_storage_runtime.KvStorage
             .position_offset = offset,
             .num_kv_heads = @intCast(num_kv_heads),
             .head_dim = @intCast(head_dim),
+            .sliding_window = sliding_window,
+            .max_inflight_tokens = kv.max_inflight_tokens,
+            .allow_swa_ring = cudaKvWindowGranted(storage, kv.allow_swa_ring, kv.max_inflight_tokens, sliding_window, offset),
         },
         .{ .handle = @ptrFromInt(k_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
         .{ .handle = @ptrFromInt(v_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
@@ -34168,7 +34379,7 @@ pub fn supportsTerminalPagedQueries(cb: *const ops.ComputeBackend, views: []cons
 
 pub fn appendTerminalPagedKv(cb: *const ops.ComputeBackend, view: ops.KvBatchView, layer: usize, k: CT, v: CT, heads: usize, dim: usize) !void {
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    try appendDeviceKvRows(self, view.kv_storage.?, view.kv_cache, layer, view.per_item_kv_len.?, view.per_item_kv_position_offset.?, view.per_item_query_len.?, k, v, heads, dim);
+    try appendDeviceKvRows(self, view.kv_storage.?, view.kv_cache, layer, view.per_item_kv_len.?, view.per_item_kv_position_offset.?, view.per_item_query_len.?, k, v, heads, dim, 0);
 }
 
 pub fn readTerminalPagedQueries(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, item: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
@@ -34246,7 +34457,7 @@ fn gqaPagedAttentionWithDeviceKv(
     }
 
     if (!attention.skip_kv_write)
-        try appendDeviceKvRows(self, storage, kv, attention.layer_index, attention.kv_sequence_len, attention.kv_position_offset, attention.query_sequence_len, k_ct, v_ct, num_kv_heads, head_dim);
+        try appendDeviceKvRows(self, storage, kv, attention.layer_index, attention.kv_sequence_len, attention.kv_position_offset, attention.query_sequence_len, k_ct, v_ct, num_kv_heads, head_dim, attention.sliding_window);
 
     if (compressed_format) |expected_format| {
         const paged = hook.pagedLayerKvDevice(.{
@@ -34590,7 +34801,7 @@ pub const VerifiedPairPages = struct {
         const row_bytes = kv_width * @sizeOf(u16);
         if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or
             layer.row_width != kv_width or layer.key_row_bytes != row_bytes or layer.value_row_bytes != row_bytes or
-            layer.page_size_tokens != page_size or layer.position_offset != 0 or
+            layer.page_size_tokens != page_size or layer.position_offset != 0 or layer.windowed() or
             layer.capacity_tokens > std.math.maxInt(u32) / kv_width) return null;
         const bytes = checkedMul(layer.capacity_tokens, row_bytes) catch return null;
         buffer_mod.validateRegions(2, .{ layer.k, layer.v }, .{ bytes, bytes }, .{ @alignOf(u16), @alignOf(u16) }, 0) catch return null;
@@ -39928,6 +40139,109 @@ test "CUDA prefill KV reservation preserves allocations and page table through a
     storage.releaseSequenceStorage(0);
     try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
     try std.testing.expectEqual(baseline, compute.ctx.device_allocations.snapshot().physical_live);
+}
+
+test "CUDA sliding layer keeps its window's rows as the sequence grows and returns to full history for a second sequence" {
+    if (!platform.env.getenvBool("ANTFLY_TEST_CUDA_REPEAT")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    var storage: CudaKvDeviceStorage = .{ .allocator = a, .compute = &compute, .dtype = .f16 };
+    defer storage.deinit();
+    const window: usize = 64;
+    const chunk: usize = 32;
+    const row_bytes: usize = 16 * @sizeOf(u16);
+    var blocks: [512]u32 = undefined;
+    for (&blocks, 0..) |*block, index| block.* = @intCast(index);
+    var write = kv_storage_runtime.KvSuffixWrite{
+        .sequence_id = 0,
+        .layer_index = 0,
+        .total_token_count = 0,
+        .suffix_token_count = chunk,
+        .position_offset = 0,
+        .num_kv_heads = 1,
+        .head_dim = 16,
+        .sliding_window = window,
+        .max_inflight_tokens = chunk,
+        .allow_swa_ring = true,
+        .logical_blocks = &blocks,
+        .page_size_tokens = 16,
+    };
+    const store_tokens = try kv_storage_runtime.deviceWindowStoreTokens(window, chunk, 0);
+    const before = compute.ctx.device_allocations.snapshot().live;
+    var rows: [chunk * 16]u16 = undefined;
+    var total: usize = 0;
+    var first_pointers: [2]u64 = .{ 0, 0 };
+    while (total < 4096) : (total += chunk) {
+        write.total_token_count = total + chunk;
+        const layer = try storage.ensureLayer(write);
+        try std.testing.expect(layer.windowed());
+        try std.testing.expectEqual(store_tokens, layer.window_store_tokens);
+        try std.testing.expectEqual(layer.window_base_tokens + store_tokens, layer.capacity_tokens);
+        try std.testing.expect(layer.window_base_tokens % 16 == 0 and layer.window_base_tokens + window <= total + 1 or layer.window_base_tokens == 0);
+        try std.testing.expect(total + chunk <= layer.capacity_tokens);
+        if (total == 0) first_pointers = .{ layer.window_k.ptr, layer.window_v.ptr };
+        // One store for the request: later chunks move rows inside it.
+        try std.testing.expectEqual(first_pointers, .{ layer.window_k.ptr, layer.window_v.ptr });
+        for (0..chunk) |row| @memset(rows[row * 16 ..][0..16], @intCast(total + row));
+        for ([_]buffer_mod.DeviceBuffer{ layer.k, layer.v }, 0..) |plane, which| {
+            if (which == 1) for (&rows) |*value| {
+                value.* +%= 0x8000;
+            };
+            const target = buffer_mod.DeviceBuffer{ .ptr = plane.ptr + total * row_bytes, .len = chunk * row_bytes, .borrowed = true };
+            try target.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&rows));
+        }
+        layer.token_count = total + chunk;
+    }
+    try compute.ctx.synchronize();
+    const layer = storage.layers.getPtr(try storage.layerKey(0, 0)).?;
+    // K and V stores of the window, a write and the headroom; not 4,096 rows.
+    const allocated = compute.ctx.device_allocations.snapshot().live - before;
+    try std.testing.expect(allocated >= 2 * store_tokens * row_bytes and allocated < 2 * (store_tokens + 128) * row_bytes + 16384);
+    try std.testing.expectEqual(@as(usize, 1), compute.stats.device_kv_window_allocations);
+    try std.testing.expect(compute.stats.device_kv_window_moves >= 2);
+    try std.testing.expect(layer.window_base_tokens > 0);
+    var kept: [(window + chunk) * 16]u16 = undefined;
+    for ([_]buffer_mod.DeviceBuffer{ layer.k, layer.v }, [_]u16{ 0, 0x8000 }) |plane, bias| {
+        const source = buffer_mod.DeviceBuffer{ .ptr = plane.ptr + (total - window - chunk) * row_bytes, .len = kept.len * @sizeOf(u16), .borrowed = true };
+        try source.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&kept));
+        for (0..window + chunk) |row| for (kept[row * 16 ..][0..16]) |value|
+            try std.testing.expectEqual(@as(u16, @intCast(total - window - chunk + row)) +% bias, value);
+    }
+    // The owner's writes keep the layout whichever route makes them, and a
+    // rewrite below the kept rows is refused instead of reading rows that are gone.
+    write.allow_swa_ring = false;
+    write.sliding_window = 0;
+    write.suffix_token_count = 1;
+    write.total_token_count = total + 1;
+    try std.testing.expect((try storage.ensureLayer(write)).windowed());
+    write.total_token_count = layer.window_base_tokens;
+    try std.testing.expectError(error.CudaKvWindowHistoryDropped, storage.ensureLayer(write));
+    // A second sequence addresses rows by its own blocks: the layer takes the
+    // full-history layout back with the owner's window intact.
+    const base = layer.window_base_tokens;
+    write.sequence_id = 1;
+    write.total_token_count = 16;
+    write.suffix_token_count = 16;
+    const full = try storage.ensureLayer(write);
+    try compute.ctx.synchronize();
+    try std.testing.expect(!full.windowed());
+    try std.testing.expectEqual(@as(usize, 1), compute.stats.device_kv_window_materializations);
+    try std.testing.expect(full.capacity_tokens >= base + store_tokens and !full.k.borrowed);
+    const source = buffer_mod.DeviceBuffer{ .ptr = full.k.ptr + (total - window - chunk) * row_bytes, .len = kept.len * @sizeOf(u16), .borrowed = true };
+    try source.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&kept));
+    for (0..window + chunk) |row| for (kept[row * 16 ..][0..16]) |value|
+        try std.testing.expectEqual(@as(u16, @intCast(total - window - chunk + row)), value);
+    // A fresh exclusive request windows the layer again.
+    write.sequence_id = 0;
+    write.allow_swa_ring = true;
+    write.sliding_window = window;
+    write.total_token_count = chunk;
+    write.suffix_token_count = chunk;
+    const again = try storage.ensureLayer(write);
+    try std.testing.expect(again.windowed() and again.window_base_tokens == 0);
+    storage.releaseSequenceStorage(0);
+    try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
 }
 
 test "attention match CUDA authoritative snapshot batches large half and float reads" {

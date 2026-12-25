@@ -1066,8 +1066,18 @@ pub const Runtime = struct {
     }
 
     pub fn prepareChunkWindow(self: *Runtime, request: PromptRequest, chunk_rows: usize) void {
-        self.state.configureKvMaxInflightTokens(inflightRows(chunk_rows, request.speculative_k), self.forward.context.cb.kind() == .metal and
-            request.prefilled_tokens == 0 and decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified));
+        const context = self.forward.context;
+        const allow = switch (context.cb.kind()) {
+            .metal => decoder_storage.ringRequestEligible(request.route.storage, request.sampled_ring_qualified),
+            // The device storage keeps a sliding layer's window only.
+            .cuda => !request.selected_kv and !request.checkpoint and !request.has_draft and !request.has_prompt_cache and
+                decoder_storage.cudaWindowEligible(context.gpt_config.*, request.route.storage, context.kv_dtype orelse .f32),
+            else => false,
+        };
+        // The state starts from the Metal ring's model predicate, which
+        // leaves out models the CUDA window serves.
+        if (allow and context.cb.kind() == .cuda and self.state.total_tokens == 0) self.state.allow_swa_ring = true;
+        self.state.configureKvMaxInflightTokens(inflightRows(chunk_rows, request.speculative_k), allow and request.prefilled_tokens == 0);
     }
 
     /// Post-forward selected-KV maintenance is shared by eager and scheduled
@@ -1419,19 +1429,32 @@ pub const Runtime = struct {
     pub fn preparePromptState(self: *Runtime, request: PromptStateRequest) !void {
         const config = self.forward.context.gpt_config.*;
         const cb = self.forward.context.cb;
-        if (request.fresh_cuda_capacity and cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and
+        if (cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and
             !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
             !request.speculation_requested and request.prefilled_tokens == 0 and self.state.total_tokens == 0 and
             self.state.sequence_id == null and self.state.isPaged() and self.state.kvSlidingWindowTokens() == null and
             self.state.cudaPagedKvReplayCapacityTokens() == null and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RESERVE_PREFILL_KV", true))
         {
-            if (decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768)) |capacity| {
+            if (if (request.fresh_cuda_capacity) decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768) else null) |capacity| {
                 var execution_scope = try self.setup_execution.acquireScope();
                 defer if (execution_scope) |*scope| scope.deinit();
                 const limit = std.mem.alignForward(usize, request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)), 16);
                 try self.state.reserveFreshCudaKvCapacity(capacity, limit);
                 std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, capacity });
+            } else if (request.generated_tokens > 0 and decoder_storage.cudaWindowConfig(config) and
+                decoder_storage.cudaWindowEnabled() and !decoder_storage.slidingTrimForced())
+            {
+                // Admission budgets a global layer once at the request's
+                // length; growing it by doubling keeps every retired plane
+                // until the sequence is released.
+                var execution_scope = try self.setup_execution.acquireScope();
+                defer if (execution_scope) |*scope| scope.deinit();
+                const limit = std.mem.alignForward(usize, request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)), 16);
+                if (limit <= config.max_position_embeddings) {
+                    try self.state.reserveFreshCudaKvCapacity(limit, limit);
+                    std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, limit });
+                }
             }
         }
         try self.resetRecurrentPrompt();

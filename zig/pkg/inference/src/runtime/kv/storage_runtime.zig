@@ -245,6 +245,29 @@ pub const DeviceKvRef = struct {
     byte_len: usize,
 };
 
+/// Rows a backend keeps for one sliding layer whose device storage holds only
+/// the rows its window can still read: the window with one page of slack
+/// below it, the largest suffix one write appends, and `headroom` further
+/// rows so a short decode never moves the store. `end_limit_tokens` is the
+/// request's known last token, zero when unknown. Admission and the CUDA
+/// device storage share this number.
+pub fn deviceWindowStoreTokens(window: usize, max_suffix_tokens: usize, end_limit_tokens: usize) !usize {
+    const keep = std.mem.alignForward(usize, try std.math.add(usize, window, 16), 16);
+    const suffix = std.mem.alignForward(usize, @max(max_suffix_tokens, 1), 16);
+    const want = try std.math.add(usize, try std.math.add(usize, keep, suffix), device_window_decode_headroom_tokens);
+    if (end_limit_tokens == 0) return want;
+    return @min(want, std.mem.alignForward(usize, end_limit_tokens, 16));
+}
+pub const device_window_decode_headroom_tokens: usize = 1024;
+
+test "a device window store holds the window, one write and decode headroom, bounded by the request" {
+    try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 0));
+    try std.testing.expectEqual(@as(usize, 528 + 16 + 1024), try deviceWindowStoreTokens(512, 1, 0));
+    try std.testing.expectEqual(@as(usize, 96), try deviceWindowStoreTokens(512, 31, 95));
+    try std.testing.expectEqual(@as(usize, 1040 + 2048 + 1024), try deviceWindowStoreTokens(1024, 2048, 262144));
+    try std.testing.expectError(error.Overflow, deviceWindowStoreTokens(std.math.maxInt(usize) - 8, 1, 0));
+}
+
 pub const KvSuffixWrite = struct {
     sequence_id: SequenceId,
     layer_index: usize,

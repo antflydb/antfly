@@ -2642,6 +2642,9 @@ pub const PagedKvViewRequest = struct {
     /// must ask for the ring its prefill made.
     max_inflight_tokens: usize = 0,
     allow_swa_ring: bool = false,
+    /// The layer's sliding window, zero for a global layer. A backend that
+    /// keeps only the window's rows needs it on writes made through the view.
+    sliding_window: usize = 0,
 };
 
 pub const ComputeBackend = struct {
