@@ -57,6 +57,7 @@ from test_context_sources import (  # noqa: F401 - pytest fixtures
     _enrichment,
     _statement,
     _statement_containing,
+    _statement_from_row,
     echo_generator,
 )
 
@@ -4021,12 +4022,29 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     # The two generated documents can publish on different shards.
     # Wait only during setup, before exercising immediate grant changes.
-    for key, expected in (("origin", "classified comet"), ("fact", "public")):
-        assert _wait_until(
-            lambda key=key, expected=expected: (
-                expected in (_statement(api, "edge_outputs", key, "brief") or "")
+    def await_statement(key, expected):
+        observed = {}
+
+        def published():
+            response = api.request_raw(
+                "GET",
+                f"/tables/edge_outputs/documents/{key}?fields=_artifacts.brief",
+                timeout=10,
             )
-        ), key
+            observed["http_status"] = response.status_code
+            if response.status_code in (404, 503):
+                return False
+            response.raise_for_status()
+            statement = _statement_from_row(response.json(), "brief")
+            observed["statement_present"] = statement is not None
+            return expected in (statement or "")
+
+        if not _wait_until(published):
+            progress = _projection_status(api, "edge_outputs", "brief_search")
+            pytest.fail(f"graph setup {key} did not converge: {observed}, {progress}")
+
+    await_statement("origin", "classified comet")
+    await_statement("fact", "public")
     visible()
 
     # The same owner can alternate keys on a warm connection. A key
@@ -5711,12 +5729,18 @@ def test_generated_chunk_replay_after_skipped_backfill(
 
     def caught_up(produced):
         response = api.request_raw("GET", path)
+        observed["http_status"] = response.status_code
         if response.status_code == 503:
             return False
         response.raise_for_status()
         status = response.json()["status"]
         coverage = status.get("coverage") or {}
         publication = status.get("publication") or {}
+        observed["publication"] = {
+            key: publication[key]
+            for key in ("complete", "target_vectors", "searchable_vectors")
+            if type(publication.get(key)) in (int, bool)
+        }
         for key in (
             "source_total",
             "produced",
@@ -5746,11 +5770,20 @@ def test_generated_chunk_replay_after_skipped_backfill(
             and (status["total_indexed"] > 0) == bool(produced)
         )
 
+    def replay_failure(phase):
+        return {
+            "phase": phase,
+            "last_observation": observed,
+            "projection": _projection_status(api, "history", "semantic"),
+        }
+
     for cold in (False, True):
         if cold:
             api.restart()
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-        assert _wait_until(lambda: caught_up(0), timeout=60), str(observed)
+        assert _wait_until(lambda: caught_up(0), timeout=60), replay_failure(
+            "restart" if cold else "initial backfill"
+        )
     body = secrets.token_hex(16)
     api.markers.add(body.encode())
     api.batch_write(
@@ -5760,7 +5793,9 @@ def test_generated_chunk_replay_after_skipped_backfill(
             "sync_level": "write",
         },
     )
-    assert _wait_until(lambda: caught_up(1), timeout=60), str(observed)
+    assert _wait_until(lambda: caught_up(1), timeout=60), replay_failure(
+        "eligible write"
+    )
 
     result = api.post(
         "/tables/history/query",

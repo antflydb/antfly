@@ -169,6 +169,10 @@ def _statement(api, table: str, key: str, artifact: str) -> str | None:
         row = api.get(f"/tables/{table}/documents/{key}?fields=_artifacts.{artifact}")
     except Exception:  # noqa: BLE001 - polling until the artifact exists
         return None
+    return _statement_from_row(row, artifact)
+
+
+def _statement_from_row(row, artifact: str) -> str | None:
     value = row.get("_artifacts", {}).get(artifact, {}).get("value")
     if isinstance(value, str):
         value = json.loads(value)
