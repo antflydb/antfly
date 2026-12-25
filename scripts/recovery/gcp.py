@@ -32,6 +32,8 @@ def pages(get, path, **params):
     tokens = set()
     while True:
         page = get(path, params)
+        if not isinstance(page, dict):
+            raise ValueError("invalid GCS inventory page")
         items = page.get("items", [])
         if not isinstance(items, list) or any(
             not isinstance(row, dict) for row in items

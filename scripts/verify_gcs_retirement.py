@@ -176,6 +176,10 @@ def audit(get, inventory, retiring, report):
                 break
         if expected and not problems:
             problems.append("generation_changed_during_audit")
+    if not problems:
+        # A retained incarnation of the same bucket has a separate object
+        # namespace. Neither live metadata nor object rechecks enumerate it.
+        check_soft_deleted_buckets()
     if read_bucket() != before:
         problems.append("bucket_changed_during_audit")
     if unresolved_default or any(

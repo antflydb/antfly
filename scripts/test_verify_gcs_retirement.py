@@ -761,3 +761,52 @@ def test_resource_names_do_not_supply_a_key_version():
     assert gcs.kms_dependency(family).key_version is None
     assert gcs.kms_dependency(version).key_reference == family
     assert gcs.key_dependencies(family, {version}) == ([], [version])
+
+
+@pytest.mark.parametrize("change", ["retained", "denied", "malformed", "stable"])
+def test_gcs_rechecks_paginated_deleted_buckets_before_clearance(
+    provider, tmp_path, capsys, monkeypatch, change
+):
+    inventory, _, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    request = gcp.metadata_client("fixture", compute=False)
+    scans = 0
+
+    def get(path, params, *, timeout):
+        nonlocal scans
+        if path != "/storage/v1/b":
+            return request(path, params, timeout=timeout)
+        if "pageToken" not in params:
+            scans += 1
+            return {"nextPageToken": "more"}
+        assert params["pageToken"] == "more"
+        if scans == 2:
+            if change == "denied":
+                raise OSError("listing denied")
+            if change == "malformed":
+                return []
+            if change == "retained":
+                return {
+                    "items": [
+                        dict(name="backup-data", projectNumber="12345", generation="4")
+                    ]
+                }
+        return {"items": []}
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    status, report = run_audit(tmp_path, capsys, inventory, VERSION)
+    assert scans == 2
+    assert len(report["copies"]) == 3
+    if change == "stable":
+        assert status == 0
+        assert report["status"] == "verified_clear"
+    else:
+        assert status == 2
+        assert report["status"] == "unverified"
+        assert report["incomplete_reasons"] == [
+            {
+                "retained": "soft_deleted_bucket_requires_separate_recovery",
+                "denied": "listing denied",
+                "malformed": "invalid GCS inventory page",
+            }[change]
+        ]
