@@ -20,6 +20,7 @@ import sys
 import zlib
 
 import pytest
+from blake3 import blake3
 
 import collect_quepaxa_data_inventory as collector
 from recovery.quepaxa import Shard
@@ -569,7 +570,8 @@ def write_results(node, magic=b"QPC7", layout=b"QRA4", *, shard=SHARDS[1]):
         if magic in (b"QPC3", b"QPC5", b"QPC7")
         else b""
     )
-    cursor = magic + scope + struct.pack("<Q", 20) + b"h" * 32 + claim + bytes(32)
+    cursor = magic + scope + struct.pack("<Q", 20) + b"h" * 32 + claim
+    cursor += blake3(cursor).digest()
     (node / "quepaxa-applied.v1").write_bytes(cursor)
     legacy = magic in (b"QPC2", b"QPC3")
     end = 0
@@ -617,6 +619,7 @@ def test_data_inventory_rejects_inconsistent_archived_journal(tmp_path, fault):
     if fault == "wrong_application":
         data = bytearray(checkpoint.read_bytes())
         data[12] += 1
+        data[-32:] = blake3(data[:-32]).digest()
         checkpoint.write_bytes(data)
     if fault == "missing_prefix":
         archive.unlink()
@@ -633,6 +636,7 @@ def test_data_inventory_rejects_inconsistent_archived_journal(tmp_path, fault):
     if fault == "late_snapshot":
         data = bytearray(checkpoint.read_bytes())
         data[67] = 18
+        data[-32:] = blake3(data[:-32]).digest()
         checkpoint.write_bytes(data)
     if fault == "pending":
         checkpoint.write_bytes(b"QPR2" + checkpoint.read_bytes()[4:])
@@ -818,3 +822,33 @@ def test_initial_successor_wal_owns_its_base_snapshot(tmp_path, monkeypatch, fau
         row["quepaxa_package_sha256"]
         == hashlib.sha256(package.read_bytes()).hexdigest()
     )
+
+
+@pytest.mark.parametrize("fault", ["checksum", "prefix", "selector", "none"])
+def test_matching_checkpoint_indices_require_one_prefix(tmp_path, monkeypatch, fault):
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
+    voters = [replica(tmp_path, 4), replica(tmp_path, 5, "02" * 16)]
+    first = voters[0][1] / "group-13/node-4"
+    write_results(first)
+    second = voters[1][1] / "group-13/node-5"
+    if fault == "selector":
+        second, _ = compact_voter(voters[1], SHARDS[1], b"QWG3")
+    else:
+        write_results(second)
+    if fault == "none":
+        assert collector.collect(SCOPE, [4, 5], SHARDS, voters)["copies"]
+        return
+    cursor = second / "quepaxa-applied.v1"
+    raw = bytearray(cursor.read_bytes())
+    raw[28] ^= 1
+    if fault != "checksum":
+        raw[-32:] = blake3(raw[:-32]).digest()
+    cursor.write_bytes(raw)
+    with pytest.raises(
+        ValueError,
+        match="checksum" if fault == "checksum" else "conflicting QuePaxa log prefix",
+    ):
+        if fault == "selector":
+            collector.collect(SCOPE, [5], SHARDS, voters[1:])
+        else:
+            collector.collect(SCOPE, [5, 4], SHARDS, voters[::-1])

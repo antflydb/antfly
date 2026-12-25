@@ -643,6 +643,13 @@ recovery successful.
 Use `collect_quepaxa_data_inventory.py` with the Python `blake3` package
 installed to capture `quepaxa_generation` and `quepaxa_package_sha256` on
 the WAL inventory row. Pin the inventory independently before rotation.
+The inventory checks each settled application checkpoint’s BLAKE3
+checksum. Within one catalog, checkpoints and selected snapshot or WAL
+anchors at the same group, application, epoch and index must agree on
+the prefix hash. The kind data and volume drills also compare checkpoint
+prefixes across voter observations and require Python `blake3`. These
+checks detect inconsistent copies. Cold recovery still needs to verify
+the prefix against the authenticated log and read the stored rows.
 For an inherited snapshot, the local generation ID, selector digest and
 local cut are null. Both layouts require the snapshot coordinates, scope
 and package digest. Extra downloads and unpublished snapshots block

@@ -29,7 +29,12 @@ from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.evidence import data_root_id
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import checked_groups, data_targets
-from recovery.quepaxa import applied_checkpoint, data_store_count
+from recovery.quepaxa import (
+    CheckpointPrefixes,
+    Shard,
+    applied_checkpoint,
+    data_store_count,
+)
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -43,6 +48,7 @@ class DataDrill(Drill):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
         self.applied_indexes = {}
+        self.checkpoint_prefixes = CheckpointPrefixes()
 
     @property
     def prefixes(self):
@@ -358,6 +364,7 @@ class DataDrill(Drill):
             app, index = applied_checkpoint(cursor, group)
             if index < self.applied_indexes.get((node, group), 0):
                 raise RuntimeError("voter checkpoint regressed")
+            self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
             applications[group] = app
             indexes[node, group] = index
         if applications != getattr(self, "applications", applications):

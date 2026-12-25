@@ -18,6 +18,7 @@ import json
 import subprocess
 
 import pytest
+from blake3 import blake3
 
 from test_kind_receipts import add_receipts
 
@@ -400,6 +401,7 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
     drill = data.DataDrill("unused", "fixture", "fixture")
     drill.groups = (12,)
     index = 5
+    prefix = bytes(32)
     clone = False
     corrupt = False
 
@@ -422,8 +424,9 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
                 + (12).to_bytes(8, "little")
                 + (7).to_bytes(8, "little")
                 + index.to_bytes(8, "little")
-                + bytes(64)
+                + prefix
             )
+            raw += blake3(raw).digest()
         return base64.b64encode(raw)
 
     monkeypatch.setattr(data, "run", read)
@@ -436,6 +439,9 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
             "antfly/data-sessions/v1/" + bytes([node]).hex() * 16,
         ) in stores
 
+    prefix = bytes([1]) * 32
+    with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+        drill.stores(5)
     index = 6
     drill.stores(4)
     index = 5
@@ -453,7 +459,8 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
 def test_settled_checkpoint_accepts_applied_journals(tag):
     from recovery.quepaxa import applied_checkpoint
 
-    raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5)) + bytes(64)
+    raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5)) + bytes(32)
+    raw += blake3(raw).digest()
     assert applied_checkpoint(raw, 12, allow_restored=False) == (7, 5)
     with pytest.raises(ValueError):
         applied_checkpoint(raw + bytes(40), 12)
@@ -465,7 +472,8 @@ def test_settled_checkpoint_requires_completed_snapshot(tag, base):
     from recovery.quepaxa import applied_checkpoint
 
     raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5))
-    raw += bytes(32) + base.to_bytes(8, "big") + bytes(64)
+    raw += bytes(32) + base.to_bytes(8, "big") + bytes(32)
+    raw += blake3(raw).digest()
     if tag.startswith(b"QPC") and base == 5:
         with pytest.raises(ValueError):
             applied_checkpoint(raw, 12, allow_restored=False)
@@ -1841,3 +1849,22 @@ def test_kind_rotation_authenticates_real_controls_across_interruption(tmp_path)
     after = run(resume)
     assert len(rotation_evidence(before, after, 4, targets)) == 2
     assert run(resume) == after
+
+
+@pytest.mark.parametrize("tag", [b"QPC2", b"QPC3", b"QPC4", b"QPC5", b"QPC6", b"QPC7"])
+def test_checkpoint_checksum_covers_position_and_snapshot(tag, monkeypatch):
+    import sys
+    from recovery.quepaxa import applied_checkpoint
+
+    payload = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5)) + bytes(32)
+    if tag in (b"QPC3", b"QPC5", b"QPC7"):
+        payload += (5).to_bytes(8, "big") + bytes(32)
+    raw = payload + blake3(payload).digest()
+    for offset in (20, 28, len(payload) - 1, len(raw) - 1):
+        changed = bytearray(raw)
+        changed[offset] ^= 1
+        with pytest.raises(ValueError, match="checkpoint checksum"):
+            applied_checkpoint(changed, 12)
+    monkeypatch.setitem(sys.modules, "blake3", None)
+    with pytest.raises(ValueError, match="requires blake3"):
+        applied_checkpoint(raw, 12)

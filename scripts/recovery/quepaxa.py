@@ -73,8 +73,8 @@ class Shard:
 def applied_checkpoint(raw, group, *, allow_restored=True):
     """Read placement and progress from a running voter's settled checkpoint.
 
-    The engine authenticates the log prefix and validates the BLAKE3 checksum
-    on reopen. This observation doesn't replace a cold, local read.
+    Check the same BLAKE3 checksum as the engine. Only a cold reopen can
+    also authenticate the recorded prefix against the selected log.
     """
     # Legacy, compact and archived result journals share the cursor layout.
     # Neither QPR1 nor QPR2 is settled, even when its snapshot claim is valid.
@@ -82,6 +82,12 @@ def applied_checkpoint(raw, group, *, allow_restored=True):
     applied = raw[:4] in (b"QPC2", b"QPC4", b"QPC6") and len(raw) == 92
     if not applied and not (allow_restored and restored):
         raise ValueError("expected a settled QuePaxa checkpoint")
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("QuePaxa checkpoint verification requires blake3") from exc
+    if blake3(raw[:-32]).digest() != raw[-32:]:
+        raise ValueError("wrong QuePaxa checkpoint checksum")
     if int.from_bytes(raw[4:12], "little") != group:
         raise ValueError("wrong QuePaxa checkpoint group")
     shard = Shard(group, int.from_bytes(raw[12:20], "little"))
@@ -89,6 +95,17 @@ def applied_checkpoint(raw, group, *, allow_restored=True):
     if restored and not 0 < int.from_bytes(raw[60:68], "big") <= index:
         raise ValueError("invalid QuePaxa snapshot boundary")
     return shard.application, index
+
+
+class CheckpointPrefixes:
+    """Compare observed log prefixes within one catalog incarnation."""
+
+    def __init__(self):
+        self._prefixes = {}
+
+    def observe(self, shard, index, prefix):
+        if self._prefixes.setdefault((shard, index), prefix) != prefix:
+            raise ValueError("conflicting QuePaxa log prefix at the same index")
 
 
 class DataLineage:

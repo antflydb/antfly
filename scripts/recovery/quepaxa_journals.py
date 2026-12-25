@@ -23,7 +23,12 @@ import re
 import stat
 
 from .evidence import file_generation
-from .quepaxa import applied_checkpoint, parse_consensus_owner
+from .quepaxa import (
+    CheckpointPrefixes,
+    Shard,
+    applied_checkpoint,
+    parse_consensus_owner,
+)
 
 SELECTOR_NAME = "quepaxa-voter-wal.v1"
 SNAPSHOT_NAME = "quepaxa-compaction-snapshot.v1"
@@ -212,12 +217,14 @@ def _archive_end(path, generations, cursor):
     return end
 
 
-def check_result_journals(root, generations, targets):
+def check_result_journals(root, generations, targets, *, prefixes=None):
     """Check settled data cursors with their compact or legacy outcome files.
 
     Results are checksummed outcome records with no independent wrapping key.
     Keep them in the stopped disk's generation pin instead of inventing a DEK.
     """
+    if prefixes is None:
+        prefixes = CheckpointPrefixes()
     for target in targets:
         if target.role != "wal":
             continue
@@ -240,6 +247,16 @@ def check_result_journals(root, generations, targets):
             continue
         cursor, _ = _header(checkpoint, generations, 133)
         application, index = applied_checkpoint(cursor, group)
+        if application != app:
+            raise ValueError("wrong QuePaxa checkpoint application")
+        shard = Shard(group, app, epoch)
+        prefixes.observe(shard, index, cursor[28:60])
+        for anchor, prefix in (
+            (selected.cut_index, selected.cut_hash),
+            (selected.snapshot_index, selected.snapshot_hash),
+        ):
+            if anchor is not None:
+                prefixes.observe(shard, anchor, prefix)
         if selected.checkpoint == "successor":
             header, _ = _header(selected.snapshot, generations, 88)
             if (
@@ -249,8 +266,6 @@ def check_result_journals(root, generations, targets):
                 or int.from_bytes(header[16:24], "big") != app
             ):
                 raise ValueError("wrong QuePaxa successor snapshot identity")
-        if application != app:
-            raise ValueError("wrong QuePaxa checkpoint application")
         if selected.checkpoint == "install_snapshot" and (
             len(cursor) != 132
             or int.from_bytes(cursor[60:68], "big") != selected.snapshot_index

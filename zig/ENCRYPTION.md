@@ -19151,8 +19151,8 @@ DOCKER
 kind load docker-image "$image" --name "$CLUSTER"
 uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
-uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
+uv run --no-project --python 3.12 --with blake3 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
+uv run --no-project --python 3.12 --with cryptography --with blake3 python scripts/kind_encrypted_volumes.py \
   --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-volumes.json
 PYTHONPATH=scripts uv run --no-project --python 3.12 python -m recovery.kind \
   kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256" --shards 3

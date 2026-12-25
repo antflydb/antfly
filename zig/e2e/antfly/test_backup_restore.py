@@ -6289,8 +6289,8 @@ def _audit_index_inventory(
                 ]
             )
         else:
-            app = int.from_bytes(
-                (voter / "quepaxa-applied.v1").read_bytes()[12:20], "little"
+            app, _ = applied_checkpoint(
+                (voter / "quepaxa-applied.v1").read_bytes(), group
             )
             command.extend(
                 [
@@ -15929,7 +15929,7 @@ def _check_restored_data_inventory(target, rosters, markers):
                 cursor = (
                     root / f"group-{group}/node-{node}/quepaxa-applied.v1"
                 ).read_bytes()
-                app = int.from_bytes(cursor[12:20], "little")
+                app, _ = applied_checkpoint(cursor, group)
                 command.extend(["--disk-shard", root, str(group), str(app), "1"])
     candidate = json.loads(subprocess.check_output(command, timeout=30))
     expected = {

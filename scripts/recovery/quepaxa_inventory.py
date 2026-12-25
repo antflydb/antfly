@@ -26,7 +26,7 @@ from recovery.quepaxa_journals import (
     require_transfer_coverage,
     resolve_generation,
 )
-from recovery.quepaxa import parse_consensus_owner
+from recovery.quepaxa import CheckpointPrefixes, parse_consensus_owner
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_inventory import collect_stopped
@@ -97,6 +97,7 @@ def collect_replicas(
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
         raise ValueError("expected the 32-character catalog incarnation")
     scope = incarnation.encode().hex()
+    prefixes = CheckpointPrefixes()
 
     def prepare(node, root, options, generations, cache, retained):
         targets = list(derive_targets(node, scope, root, *options))
@@ -123,7 +124,9 @@ def collect_replicas(
         packages.update(g.snapshot for g in selected.values())
         require_transfer_coverage(generations, packages)
         if validate_root is not None:
-            check_result_journals(root, generations, (t for _, t, _ in targets))
+            check_result_journals(
+                root, generations, (t for _, t, _ in targets), prefixes=prefixes
+            )
         if validate_catalog is not None:
             validate_catalog(root, generations, retained=retained)
         history = {}
