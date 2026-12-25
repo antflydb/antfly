@@ -385,7 +385,7 @@ def read_mixed_document(
         try:
             remaining = deadline - time.monotonic()
             assert remaining > 0, (key, count, retries)
-            status, body = json_request(uri, "GET", timeout=remaining)
+            status, body, headers = json_response(uri, "GET", timeout=remaining)
         finally:
             if admission is not None:
                 admission.release()
@@ -411,6 +411,8 @@ def read_mixed_document(
             return True, retries
         if body == REQUEST_DISPATCH_UNAVAILABLE:
             retries["dispatch"] += 1
+        elif body == b"group leader unavailable":
+            retries["group_leader_unavailable"] += 1
         elif cold:
             retries["cold_unavailable"] += 1
         else:
@@ -423,7 +425,11 @@ def read_mixed_document(
                 and problem.get("retryable") is True
             ), (status, problem)
             retries["storage_unavailable"] += 1
-        time.sleep(0.01)
+        # Respect the server's election backoff. All waits count toward
+        # the latency and deadline of this GET, including admission time.
+        retry_after = headers.get("Retry-After", "")
+        delay = max(0.01, int(retry_after)) if retry_after.isdecimal() else 0.01
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
 
 
 def increment_cutover_counter(key):
@@ -1812,6 +1818,9 @@ def measure_public_mixed_rows(
                 "strong_read_retries": sum(read_retries.values()),
                 "strong_read_deadline_retries": read_retries["deadline"],
                 "strong_read_dispatch_retries": read_retries["dispatch"],
+                "strong_read_group_leader_unavailable_retries": read_retries[
+                    "group_leader_unavailable"
+                ],
                 "strong_read_storage_unavailable_retries": read_retries[
                     "storage_unavailable"
                 ],

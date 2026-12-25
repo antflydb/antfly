@@ -384,20 +384,19 @@ class ComparisonTests(unittest.TestCase):
         process.kill.side_effect = killed.set
         endpoints = []
 
-        def send(url, method, payload, timeout):
+        reads = []
+
+        def send(url, method, payload=None, *, timeout):
+            if method == "GET":
+                reads.append(url)
+                return 200, json.dumps({"count": len(reads)}), {}
             endpoints.append(url.split("/")[0])
             if len(endpoints) == 3:
                 self.assertTrue(killed.wait(5))
                 raise ConnectionResetError()
             return 201, b'{"status":"committed","inserted":1}', {}
 
-        with (
-            patch("hosted_catalog_recovery.json_response", side_effect=send),
-            patch(
-                "hosted_catalog_recovery.json_request",
-                side_effect=[(200, json.dumps({"count": i})) for i in range(1, 5)],
-            ) as read,
-        ):
+        with patch("hosted_catalog_recovery.json_response", side_effect=send):
             receipts, timing = measure_public_voter_crash(
                 "writer", ["survivor"], process, 1, 4, indexed=False
             )
@@ -409,7 +408,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([r.acknowledged for r in receipts], [True, True, False, True])
         self.assertIn(
             "/voter-crash-0000-00003?consistency=read_index",
-            read.call_args_list[2].args[0],
+            reads[2],
         )
         self.assertEqual(timing["unacknowledged_visible"], 1)
         self.assertEqual(timing["unacknowledged_missing"], 0)
@@ -417,13 +416,64 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             receipts[2].check_recovery([False, False])
 
+    def test_read_index_election_retries_only_the_same_get_within_budget(self):
+        failure = b"group leader unavailable"
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0, 1]),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                side_effect=[
+                    (503, failure, {"Retry-After": "1"}),
+                    (200, b'{"count":1}', {}),
+                ],
+            ) as get,
+        ):
+            self.assertEqual(
+                assert_mixed_document("peer", "row", 1, False, timeout=2),
+                {"group_leader_unavailable": 1},
+            )
+        sleep.assert_called_once_with(1)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in get.call_args_list], [2, 1]
+        )
+        self.assertEqual(
+            [call.args for call in get.call_args_list],
+            [("peer/db/v1/tables/placed/documents/row?consistency=read_index", "GET")]
+            * 2,
+        )
+        for reply in ((500, failure), (503, b"other failure")):
+            with patch(
+                "hosted_catalog_recovery.json_response", return_value=(*reply, {})
+            ) as get:
+                with self.assertRaises(AssertionError):
+                    assert_mixed_document("peer", "row", 1, False)
+                get.assert_called_once()
+
+    def test_storage_read_backoff_does_not_extend_the_deadline(self):
+        failure = b'{"code":"storage_read_temporarily_unavailable","retryable":true}'
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.1, 0.5]
+            ),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                return_value=(503, failure, {"Retry-After": "1"}),
+            ) as get,
+            self.assertRaises(AssertionError),
+        ):
+            assert_mixed_document("peer", "row", 1, False, timeout=0.5)
+        sleep.assert_called_once_with(0.4)
+        get.assert_called_once()
+
     def test_mixed_reads_return_only_retry_counts(self):
         with patch(
-            "hosted_catalog_recovery.json_request",
+            "hosted_catalog_recovery.json_response",
             side_effect=[
-                (504, b"request deadline exceeded"),
-                (200, b'{"count":1}'),
-                (404, b""),
+                (504, b"request deadline exceeded", {}),
+                (200, b'{"count":1}', {}),
+                (404, b"", {}),
             ],
         ):
             self.assertEqual(
@@ -432,7 +482,9 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(assert_mixed_document("peer", "deleted", None, False), {})
 
     def test_unconfirmed_crash_read_accepts_late_commit_but_checks_payload(self):
-        with patch("hosted_catalog_recovery.json_request", return_value=(404, b"")):
+        with patch(
+            "hosted_catalog_recovery.json_response", return_value=(404, b"", {})
+        ):
             visible, _ = read_mixed_document("peer", "row", 1, True, allow_absent=True)
             self.assertFalse(visible)
             with self.assertRaises(AssertionError):
@@ -444,8 +496,8 @@ class ComparisonTests(unittest.TestCase):
             row.check_recovery([False, True])
         for invalid in ({"count": 2}, {"count": 1, "label": "wrong"}):
             with patch(
-                "hosted_catalog_recovery.json_request",
-                return_value=(200, json.dumps(invalid)),
+                "hosted_catalog_recovery.json_response",
+                return_value=(200, json.dumps(invalid), {}),
             ):
                 with self.assertRaises(AssertionError):
                     read_mixed_document("peer", "row", 1, True, allow_absent=True)
