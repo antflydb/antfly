@@ -47,7 +47,7 @@ The public stateful API exposes:
 - table-scoped backup and restore routes
 - cluster `/backup`, `/restore`, and `/backups` routes
 - manifest handling for table and cluster backup artifacts over `file://`,
-  `s3://`, and `gs://` locations
+  `s3://`, `gs://`, and `az://` (or `abfss://`) locations
 - `gcs://` accepted as a compatibility alias for `gs://`
 
 The remaining gap is not basic route presence; it is full Go-parity
@@ -431,7 +431,7 @@ progress.
 ## Cluster Backup and Restore
 
 `/backup`, `/restore`, and `/backups` are implemented for stateful backups
-over `file://`, `s3://`, and `gs://`:
+over `file://`, `s3://`, `gs://`, and `az://`:
 
 - cluster backup writes a cluster manifest plus per-table manifests under the
   same location
@@ -444,8 +444,8 @@ over `file://`, `s3://`, and `gs://`:
 ## Object Store Backends
 
 Object-store backup locations are supported alongside `file://`, through a
-backend-neutral backup IO seam; `file://` remains the reference path. `s3://`
-and `gs://` (with `gcs://` accepted as a compatibility alias) are implemented
+backend-neutral backup IO seam; `file://` remains the reference path. `s3://`,
+`az://`, and `gs://` (with `gcs://` accepted as a compatibility alias) are implemented
 for both table and cluster backup/restore.
 
 ## E2E Parity Coverage

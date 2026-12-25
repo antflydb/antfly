@@ -849,6 +849,10 @@ tags:
 
       - `s3://bucket/path` - Amazon S3
 
+      - `gs://bucket/path` - Google Cloud Storage
+
+      - `az://container/path` - Azure Blob Storage
+
 
       Restore operations rebuild tables from backup snapshots.
 
@@ -4089,6 +4093,10 @@ paths:
 
         - Amazon S3: `s3://bucket-name/path/to/backup`
 
+        - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+
+        - Azure Blob Storage: `az://container-name/path/to/backup`
+
 
         **Backup Structure:**
 
@@ -4383,6 +4391,10 @@ paths:
             - Local filesystem: `file:///path/to/backup`
 
             - Amazon S3: `s3://bucket-name/path/to/backup`
+
+            - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+
+            - Azure Blob Storage: `az://container-name/path/to/backup`
           schema:
             type: string
           example: s3://mybucket/antfly-backups/
@@ -29224,6 +29236,7 @@ components:
       enum:
         - s3
         - gcs
+        - azure_blob
         - filesystem
         - http
       description: External IO transport protocol.
@@ -35019,6 +35032,8 @@ components:
 
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
 
+            - Azure Blob Storage: `az://container-name/path/to/backup`
+
 
             The backup includes all table data, indexes, and metadata for the specified table.
           example: s3://mybucket/antfly-backups/users-table/2025-01-15
@@ -35162,6 +35177,8 @@ components:
             - Amazon S3: `s3://bucket-name/path/to/backup`
 
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+
+            - Azure Blob Storage: `az://container-name/path/to/backup`
 
 
             The backup includes all table data, indexes, and metadata.
@@ -49782,9 +49799,9 @@ components:
       additionalProperties: false
       required:
         - type
-      description: Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional
-        durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden.
-        Omit to retain explicit metadata URI/version-hint discovery.
+      description: Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed
+        uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets
+        are forbidden. Omit to retain explicit metadata URI/version-hint discovery.
       properties:
         type:
           type: string

@@ -585,6 +585,8 @@ tags:
       Create backups to various storage backends:
       - `file:///path/to/backup` - Local filesystem
       - `s3://bucket/path` - Amazon S3
+      - `gs://bucket/path` - Google Cloud Storage
+      - `az://container/path` - Azure Blob Storage
 
       Restore operations rebuild tables from backup snapshots.
 
@@ -3343,6 +3345,7 @@ components:
       enum:
         - s3
         - gcs
+        - azure_blob
         - filesystem
         - http
       description: External IO transport protocol.
@@ -8327,6 +8330,7 @@ components:
             - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
             - Amazon S3: `s3://bucket-name/path/to/backup`
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+            - Azure Blob Storage: `az://container-name/path/to/backup`
 
             The backup includes all table data, indexes, and metadata for the specified table.
           example: "s3://mybucket/antfly-backups/users-table/2025-01-15"
@@ -8442,6 +8446,7 @@ components:
             - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
             - Amazon S3: `s3://bucket-name/path/to/backup`
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+            - Azure Blob Storage: `az://container-name/path/to/backup`
 
             The backup includes all table data, indexes, and metadata.
           example: "s3://mybucket/antfly-backups/cluster/2025-01-15"
@@ -16151,6 +16156,8 @@ paths:
         **Storage Locations:**
         - Local filesystem: `file:///path/to/backup`
         - Amazon S3: `s3://bucket-name/path/to/backup`
+        - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+        - Azure Blob Storage: `az://container-name/path/to/backup`
 
         **Backup Structure:**
         ```
@@ -16353,6 +16360,8 @@ paths:
             Storage location to search for backups.
             - Local filesystem: `file:///path/to/backup`
             - Amazon S3: `s3://bucket-name/path/to/backup`
+            - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+            - Azure Blob Storage: `az://container-name/path/to/backup`
           schema:
             type: string
           example: "s3://mybucket/antfly-backups/"
