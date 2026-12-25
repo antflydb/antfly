@@ -35,7 +35,7 @@ import {
 } from "./enterprise-evictions.js";
 import { finishPublications, retryPublications, stagePublications } from "./enterprise-mirrors.js";
 import { revokeGrants } from "./enterprise-oauth.js";
-import { childPages, livePages } from "./enterprise-pages.js";
+import { childPages, liveIndexes } from "./enterprise-pages.js";
 import {
   type CollectLogout,
   cacheCandidates,
@@ -43,8 +43,6 @@ import {
   installSessionLogout,
   otherSessionLogout,
   selectedLogout,
-  stageMirror,
-  stageProfile,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -609,6 +607,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     const reportPending = () =>
       ctx.logger.error("Antfly session delivery pending, retry via maintain()");
     type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
+    type Key = { id: string; userId: string; token: string };
+    type WrittenKey = Pick<Key, "id"> | Key;
     type Attempt = {
       users: Set<string>;
       covered: Set<string>;
@@ -639,7 +639,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       await pooled(owners, owners.length, async (owner) => {
         for (const ref of await cacheCandidates(ctx, owner)) evict(attempt, owner, ref.token);
       });
-      type Key = { id: string; userId: string; token: string };
       const pages = childPages<"userId", Key>(
         tx,
         "session",
@@ -687,18 +686,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         // changes collapse to one pass. Session writes and profile refreshes
         // share the encrypted outbox and the same post-publication checks.
         if (attempt.profiles?.size) {
-          const now = new Date();
-          attempt.mirrors ??= new Map();
-          for (const owner of attempt.profiles) {
-            for await (const page of livePages<{ id: string; token: string; expiresAt: Date }>(
-              tx,
-              owner,
-              now,
-              256,
-              ["id", "token", "expiresAt"]
-            )) {
-              for (const row of page) attempt.mirrors.set(row.token, owner);
-            }
+          for await (const indexes of liveIndexes(tx, [...attempt.profiles], new Date())) {
+            for (const [owner, sessions] of indexes)
+              for (const token of sessions.keys()) mirror(attempt, token, owner);
           }
         }
         const publications = attempt.mirrors?.size
@@ -739,12 +729,29 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       return result;
     }
 
+    function mirror(attempt: Attempt, token: string, owner: string) {
+      attempt.mirrors ??= new Map();
+      // Retain the pre-transaction owner for index cleanup. The publisher
+      // discovers the final owner from the committed row.
+      if (!attempt.mirrors.has(token)) attempt.mirrors.set(token, owner);
+    }
+
+    function recordWrite(attempt: Attempt, model: string, row: WrittenKey) {
+      if (model === "user") {
+        if (!row.id) throw conflict;
+        attempt.profiles ??= new Set();
+        attempt.profiles.add(row.id);
+      } else {
+        if (!("token" in row) || !row.token || !row.userId) throw conflict;
+        mirror(attempt, row.token, row.userId);
+      }
+    }
+
     function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
-      type Session = { id: string; userId: string; token: string; expiresAt: Date };
+      type Session = Key & { expiresAt: Date };
       type Update = Parameters<DBAdapter["update"]>[0];
 
-      // Preserve the original update (including application fields). A future
-      // expiry is a renewal and never needs a read or a projection write.
+      // Renewals don't trigger a native logout or a credential generation change.
       function ending(input: Update) {
         const expiry = input.update.expiresAt;
         return (
@@ -752,7 +759,20 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         );
       }
 
-      function mutate<T>(input: Bulk, single: boolean, update?: Update["update"]) {
+      function rekeys(input: Update) {
+        return (
+          cache &&
+          input.model === "session" &&
+          (typeof input.update.token === "string" || typeof input.update.userId === "string")
+        );
+      }
+
+      function mutate<T>(
+        input: Bulk,
+        single: boolean,
+        update?: Update["update"],
+        mode: "end" | "rekey" = "end"
+      ) {
         return run(async (tx, attempt) => {
           const { model, where } = input;
           const outcome: { count: number; row: T | null } = { count: 0, row: null };
@@ -825,6 +845,29 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               ...page,
               select: ["id", "userId", "token", "expiresAt"],
             });
+            if (mode === "rekey" && update) {
+              // Guard the original keys, then reconcile both sides of a
+              // rotation or owner change from the committed database rows.
+              await apply(
+                rows.map((r) => r.id),
+                [
+                  { field: "token", operator: "in", value: rows.map((r) => r.token) },
+                  {
+                    field: "userId",
+                    operator: "in",
+                    value: [...new Set(rows.map((r) => r.userId))],
+                  },
+                ]
+              );
+              for (const row of rows) {
+                mirror(attempt, row.token, row.userId);
+                if (typeof update.token === "string" && update.token !== row.token)
+                  mirror(attempt, update.token, update.userId ?? row.userId);
+              }
+              if (single || rows.length < limit) return outcome;
+              after = rows[rows.length - 1]?.id;
+              continue;
+            }
             // Classify the actual old values once, independently of caller
             // predicates. Retry via rollback if a row crossed the boundary
             // during selection. Housekeeping never revokes a newer login.
@@ -859,8 +902,48 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         return { ...input, update: { ...input.update, antflySessionVersion: nonce() } };
       }
 
+      // updateMany returns only a count. Use the fresh write version to
+      // seek the exact affected keys even when a SET changes the predicate.
+      // One bulk write preserves adapter semantics for disjunctive filters.
+      async function publishBulk(tx: DBTransactionAdapter, attempt: Attempt, input: Update) {
+        const { model, update } = input;
+        const field = model === "user" ? "antflyProfileVersion" : "antflySessionVersion";
+        const count = await tx.updateMany(input);
+        let after: string | undefined;
+        for (let remaining = count; remaining > 0; ) {
+          const rows: WrittenKey[] = await tx.findMany<WrittenKey>({
+            model,
+            select: model === "user" ? ["id"] : ["id", "token", "userId"],
+            where: [
+              { field, value: update[field] },
+              ...(after ? [{ field: "id", operator: "gt" as const, value: after }] : []),
+            ],
+            sortBy: { field: "id", direction: "asc" },
+            limit: Math.min(remaining, 256),
+          });
+          if (!rows.length || rows.length > remaining) throw conflict;
+          for (const row of rows) recordWrite(attempt, model, row);
+          remaining -= rows.length;
+          after = rows[rows.length - 1]?.id;
+        }
+        return count;
+      }
+
       const wrapped: DBTransactionAdapter = {
         ...base,
+        async create<T extends Record<string, unknown>, R = T>(
+          input: Parameters<typeof base.create<T, R>>[0]
+        ) {
+          if (!cache || input.model !== "session") return base.create<T, R>(input);
+          return run(async (tx, attempt) => {
+            const result = await tx.create<T, R>(input);
+            // A caller can request a partial insert result.
+            const session = { ...input.data, ...result } as Partial<Key>;
+            if (!session.token || !session.userId) throw conflict;
+            mirror(attempt, session.token, session.userId);
+            return result;
+          });
+        },
         async delete(input) {
           if (input.model !== "user" && input.model !== "session") return base.delete(input);
           await mutate(input, true);
@@ -875,13 +958,24 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         },
         async update<T>(input: Update) {
           input = versioned(input);
-          if (!ending(input) || !input.where.length) return base.update<T>(input);
-          return (await mutate<T>(input, true, input.update)).row;
+          if (!input.where.length) return base.update<T>(input);
+          if (ending(input)) return (await mutate<T>(input, true, input.update)).row;
+          if (rekeys(input)) return (await mutate<T>(input, true, input.update, "rekey")).row;
+          if (!cache || (input.model !== "session" && input.model !== "user"))
+            return base.update<T>(input);
+          return run(async (tx, attempt) => {
+            const row = await tx.update<T & WrittenKey>(input);
+            if (row) recordWrite(attempt, input.model, row);
+            return row;
+          });
         },
         async updateMany(input) {
           input = versioned(input);
-          if (!ending(input)) return base.updateMany(input);
-          return (await mutate(input, false, input.update)).count;
+          if (ending(input)) return (await mutate(input, false, input.update)).count;
+          if (rekeys(input)) return (await mutate(input, false, input.update, "rekey")).count;
+          if (!cache || (input.model !== "session" && input.model !== "user"))
+            return base.updateMany(input);
+          return run((tx, attempt) => publishBulk(tx, attempt, input));
         },
       };
       return wrapped;
@@ -906,21 +1000,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               for (const token of missing) attempt.missing.add(token);
             }
           };
-          const stage = (token: string, owner: string) => {
-            attempt.mirrors ??= new Map();
-            attempt.mirrors.set(token, owner);
-          };
-          const profile = (owner: string) => {
-            attempt.profiles ??= new Set();
-            attempt.profiles.add(owner);
-          };
-          return fn(
-            Object.assign(scoped, {
-              [collectLogout]: collect,
-              [stageMirror]: stage,
-              [stageProfile]: profile,
-            })
-          );
+          return fn(Object.assign(scoped, { [collectLogout]: collect }));
         }),
     };
     return wrapped;

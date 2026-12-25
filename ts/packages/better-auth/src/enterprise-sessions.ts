@@ -162,8 +162,6 @@ function selectedWhere(where: Predicate, liveOwners?: readonly string[]) {
 // The adapter belongs to a single transaction attempt. Copies made for
 // plugin hooks inherit this symbol without sharing state across retries.
 export const collectLogout = Symbol("antfly.collectLogout");
-export const stageMirror = Symbol("antfly.stageMirror");
-export const stageProfile = Symbol("antfly.stageProfile");
 export type CollectLogout = (removed: Map<string, Set<string>>, missing?: Set<string>) => void;
 
 export async function cacheCandidates(ctx: AuthContext, userId: string) {
@@ -449,10 +447,9 @@ function guardedWrites(
       const storage = await getCurrentDBAdapterAsyncLocalStorage();
       const scope = storage.getStore();
       if (!scope?.isTransactionActive) throw new Error("Session writes require a transaction");
-      const tx: DBTransactionAdapter & { [stageMirror]?: (token: string, owner: string) => void } =
-        scope.adapter;
-      const stage = tx[stageMirror];
-      if (!stage) throw new Error("Session writes require the enterprise transaction adapter");
+      const tx = scope.adapter;
+      if (!(collectLogout in tx))
+        throw new Error("Session writes require the enterprise transaction adapter");
       const pending: PendingWrite = { cache, update: token };
       const adapter: DBTransactionAdapter =
         owner === undefined
@@ -487,11 +484,7 @@ function guardedWrites(
                 return tx.findOne<T>(input);
               },
             };
-      const session = await storage.run({ ...scope, adapter }, () =>
-        sessionWrite.run(pending, work)
-      );
-      if (session) stage(session.token, session.userId);
-      return session;
+      return storage.run({ ...scope, adapter }, () => sessionWrite.run(pending, work));
     });
   return {
     createSession: (...args) =>
@@ -522,17 +515,14 @@ function guardedProfiles(
       const storage = await getCurrentDBAdapterAsyncLocalStorage();
       const scope = storage.getStore();
       if (!scope?.isTransactionActive) throw new Error("Profile writes require a transaction");
-      const tx: DBTransactionAdapter & { [stageProfile]?: (userId: string) => void } =
-        scope.adapter;
-      const stage = tx[stageProfile];
-      if (!stage) throw new Error("Profile writes require the enterprise transaction adapter");
+      if (!(collectLogout in scope.adapter))
+        throw new Error("Profile writes require the enterprise transaction adapter");
       const pendingHooks: Array<() => Promise<void>> = [];
       const user = await storage.run({ ...scope, pendingHooks }, work);
       const refresh = pendingHooks.pop();
       if (!refresh) throw new Error("Unsupported Better Auth profile refresh protocol");
       for (const hook of pendingHooks) scope.pendingHooks.push(hook);
       if (user) {
-        stage(user.id);
         const index = `active-sessions-${user.id}`;
         scope.pendingHooks.push(() => accountRead.run({ cache, index }, refresh));
       }

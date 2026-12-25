@@ -17,8 +17,9 @@ import type { DBTransactionAdapter } from "better-auth";
 
 // Better Auth can sort by only one field. Seek (parent, id) in two stages.
 // An IN query ordered by parent gives complete ranges except for its last
-// owner. Stream dense ranges by ID, never by a global cursor across ranges.
-export async function* childPages<
+// owner. Yield whole pages or a single owner for a dedicated range scan.
+// Each caller chooses the cursor appropriate to its covering index.
+async function* parentRanges<
   Parent extends string,
   Row extends { id: string } & Record<Parent, string>,
 >(
@@ -27,8 +28,9 @@ export async function* childPages<
   parent: Parent,
   ids: string[],
   select: string[],
-  pageSize: number
-): AsyncGenerator<Row[]> {
+  pageSize: number,
+  where: Parameters<DBTransactionAdapter["findMany"]>[0]["where"] = []
+): AsyncGenerator<Row[] | string> {
   const remaining = new Set(ids);
   while (remaining.size) {
     let owner = remaining.values().next().value;
@@ -41,7 +43,7 @@ export async function* childPages<
       const page = await tx.findMany<Row>({
         model,
         select,
-        where: [{ field: parent, operator: "in", value: [...remaining] }],
+        where: [{ field: parent, operator: "in", value: [...remaining] }, ...where],
         sortBy: { field: parent, direction: "asc" },
         limit,
       });
@@ -60,6 +62,26 @@ export async function* childPages<
       }
     }
     remaining.delete(owner);
+    yield owner;
+  }
+}
+
+export async function* childPages<
+  Parent extends string,
+  Row extends { id: string } & Record<Parent, string>,
+>(
+  tx: DBTransactionAdapter,
+  model: string,
+  parent: Parent,
+  ids: string[],
+  select: string[],
+  pageSize: number
+): AsyncGenerator<Row[]> {
+  for await (const owner of parentRanges<Parent, Row>(tx, model, parent, ids, select, pageSize)) {
+    if (typeof owner !== "string") {
+      yield owner;
+      continue;
+    }
     let cursor: string | undefined;
     for (;;) {
       const page: Row[] = await tx.findMany<Row>({
@@ -134,5 +156,46 @@ export async function* livePages<T extends { id: string; expiresAt: Date }>(
       if (tied.length < size) break;
       cursor = tied[tied.length - 1]?.id;
     }
+  }
+}
+
+export type Reference = { token: string; expiresAt: number };
+export type LiveIndex = Map<string, Reference>;
+type LiveKey = { id: string; userId: string; token: string; expiresAt: Date };
+
+// Emit complete indexes, including empty ones. Batch sparse owners in one
+// read and retain at most one dense index while streaming tied expirations.
+export async function* liveIndexes(tx: DBTransactionAdapter, owners: string[], now: Date) {
+  const size = 256;
+  const select = ["id", "userId", "token", "expiresAt"];
+  for (let offset = 0; offset < owners.length; offset += 100) {
+    const pending = new Set(owners.slice(offset, offset + 100));
+    const ranges = parentRanges<"userId", LiveKey>(
+      tx,
+      "session",
+      "userId",
+      [...pending],
+      select,
+      size,
+      [{ field: "expiresAt", operator: "gt", value: now }]
+    );
+    for await (const range of ranges) {
+      const indexes = new Map<string, LiveIndex>();
+      function append(row: LiveKey) {
+        const entries = indexes.get(row.userId) ?? new Map<string, Reference>();
+        entries.set(row.token, { token: row.token, expiresAt: row.expiresAt.getTime() });
+        indexes.set(row.userId, entries);
+      }
+      if (typeof range === "string") {
+        for await (const page of livePages<LiveKey>(tx, range, now, size, select))
+          for (const row of page) append(row);
+      } else {
+        for (const row of range) append(row);
+      }
+      for (const owner of indexes.keys()) pending.delete(owner);
+      if (indexes.size) yield indexes;
+    }
+    if (pending.size)
+      yield new Map<string, LiveIndex>([...pending].map((owner) => [owner, new Map()]));
   }
 }

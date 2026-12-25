@@ -3332,3 +3332,201 @@ it("rolls back profile work, preserves application hooks and retries only commit
   expect({ cached: cached(), pending: pending() }).toEqual({ cached: "latest", pending: 0 });
   expect(observed).toHaveLength(2);
 });
+
+it.each([
+  "update",
+  "updateMany",
+] as const)("publishes direct %s changes and retries only committed rows", async (method) => {
+  const { api, ctx, database, cache, first, bridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const row = await api.createSession(first);
+  const expiry = new Date(row.expiresAt.getTime() + 60000);
+  const jobs = () => database.prepare("select count(*) n from antflySessionCleanup").get()?.n;
+  const profile = (name: string) => ({
+    model: "user",
+    where: [{ field: "name", value: "first" }],
+    update: { name },
+  });
+  const renew = {
+    model: "session",
+    where: [{ field: "expiresAt", value: row.expiresAt }],
+    update: { expiresAt: expiry },
+  };
+  await expect(
+    ctx.adapter.transaction(async (tx) => {
+      await tx[method](profile("rolled back"));
+      await tx[method](renew);
+      throw new Error("rollback");
+    })
+  ).rejects.toThrow("rollback");
+  expect(jobs()).toBe(0);
+  expect((await api.findSession(row.token))?.user.name).toBe("first");
+  await ctx.adapter[method](renew);
+  expect((await api.findSession(row.token))?.session.expiresAt).toEqual(expiry);
+  const set = cache.set.bind(cache);
+  cache.set = (key, value) => {
+    if (key === row.token) throw new Error("unavailable");
+    return set(key, value);
+  };
+  await ctx.adapter.transaction(async (tx) => {
+    await tx[method](profile("committed"));
+    // The filter no longer matches. Do not enqueue a second delivery.
+    await tx[method](profile("no match"));
+    expect(jobs()).toBe(0);
+  });
+  expect(jobs()).toBe(1);
+  cache.set = set;
+  await bridge.maintain();
+  expect((await api.findSession(row.token))?.user.name).toBe("committed");
+  expect(jobs()).toBe(0);
+  await ctx.adapter[method]({
+    model: "user",
+    where: [{ field: "id", value: first }],
+    update: { name: "final" },
+  });
+  expect((await api.findSession(row.token))?.user.name).toBe("final");
+  expect(JSON.parse(cache.get(`active-sessions-${first}`) ?? "[]")).toEqual([
+    { token: row.token, expiresAt: expiry.getTime() },
+  ]);
+});
+
+it("batches cold indexes, replays and profile changes across 100 owners", async () => {
+  const { api, ctx, database, cache, first, bridge, state, provision } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const users = [first];
+  for (let i = 1; i < 100; i++) users.push(await provision(`owner${i}`));
+  database.exec(await readFile("migrations/enterprise-session-indexes.sql", "utf8"));
+  let queries = 0;
+  const prepare = database.prepare.bind(database);
+  database.prepare = (sql) => {
+    if (/^select .*from "session"/i.test(sql)) queries++;
+    return prepare(sql);
+  };
+  const create = () =>
+    runWithTransaction(ctx.adapter, async () => {
+      for (const id of users) await api.createSession(id);
+    });
+  await create();
+  expect(queries).toBe(3); // One live range probe between the two version checks.
+  state.indexUnavailable = true;
+  await create();
+  state.indexUnavailable = false;
+  queries = 0;
+  await bridge.maintain();
+  expect(queries).toBe(3);
+  expect(prepare("select count(*) n from antflySessionCleanup").get()?.n).toBe(0);
+  queries = 0;
+  expect(
+    await ctx.adapter.updateMany({
+      model: "user",
+      where: [{ field: "id", operator: "in", value: users }],
+      update: { name: "shared" },
+    })
+  ).toBe(100);
+  expect(queries).toBe(5); // One key lookup and two pages of verified publications.
+  for (const owner of users) {
+    const refs = JSON.parse(cache.get(`active-sessions-${owner}`) ?? "[]");
+    expect(refs).toHaveLength(2);
+    for (const { token } of refs)
+      expect(JSON.parse(cache.get(token) ?? "{}").user.name).toBe("shared");
+  }
+}, 20000);
+
+it("seeks exact bulk write keys and handles dense tied expirations alongside sparse owners", async () => {
+  const { api, ctx, first, provision, database, cache } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const second = await provision("second");
+  const third = await provision("third");
+  const other = await api.createSession(second);
+  database.exec(await readFile("migrations/enterprise-session-indexes.sql", "utf8"));
+  const expiry = new Date(Date.now() + 3600000);
+  database
+    .prepare(
+      "WITH RECURSIVE x(n) AS (select 1 UNION ALL SELECT n+1 from x WHERE n<550) insert into session(id,token,expiresAt,createdAt,updatedAt,userId) select 'test'||n,'test'||n,?,'2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z',? from x"
+    )
+    .run(expiry.toISOString(), first);
+  const queries: string[] = [];
+  const prepare = database.prepare.bind(database);
+  database.prepare = (sql) => {
+    if (/^select .*where .*"antfly(Session|Profile)Version" =/i.test(sql)) queries.push(sql);
+    return prepare(sql);
+  };
+  expect(
+    await ctx.adapter.updateMany({
+      model: "session",
+      where: [{ field: "userId", value: first }],
+      update: { userAgent: "batch" },
+    })
+  ).toBe(550);
+  expect(
+    await ctx.adapter.updateMany({
+      model: "user",
+      where: [{ field: "id", operator: "in", value: [first, second, third] }],
+      update: { name: "after" },
+    })
+  ).toBe(3);
+  expect(queries).toHaveLength(4);
+  for (const query of queries) {
+    const plan = prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all(...(query.match(/\?/g) ?? []).map(() => 1))
+      .map((r) => r.detail)
+      .join(" ");
+    expect(plan).toMatch(/SEARCH .*antfly_(session|profile)_publication/);
+    expect(plan).not.toMatch(/TEMP B-TREE/);
+  }
+  const refs = JSON.parse(cache.get(`active-sessions-${first}`) ?? "[]");
+  expect(new Set(refs.map((r: { token: string }) => r.token)).size).toBe(550);
+  for (const { token } of refs) {
+    const value = JSON.parse(cache.get(token) ?? "{}");
+    expect(value.session.userAgent).toBe("batch");
+    expect(value.user.name).toBe("after");
+  }
+  expect((await api.findSession(other.token))?.user.name).toBe("after");
+  expect(cache.has(`active-sessions-${third}`)).toBe(false);
+}, 15000);
+
+it("reconciles original and committed keys for direct adapter session writes", async () => {
+  const { api, ctx, cache, first, provision, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const other = await provision("other");
+  const token = secret();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 60000);
+  await ctx.adapter.create({
+    model: "session",
+    data: { token, userId: first, expiresAt, createdAt: now, updatedAt: now },
+    select: ["id"],
+  });
+  expect(cache.has(token)).toBe(true);
+  const replacement = secret();
+  await ctx.adapter.update({
+    model: "session",
+    where: [{ field: "token", value: token }],
+    update: { token: replacement },
+  });
+  expect(cache.has(token)).toBe(false);
+  expect(JSON.parse(cache.get(`active-sessions-${first}`) ?? "[]")).toEqual([
+    { token: replacement, expiresAt: expiresAt.getTime() },
+  ]);
+  await ctx.adapter.updateMany({
+    model: "session",
+    where: [{ field: "userId", value: first }],
+    update: { userId: other },
+  });
+  expect(cache.has(`active-sessions-${first}`)).toBe(false);
+  expect(JSON.parse(cache.get(`active-sessions-${other}`) ?? "[]")).toEqual([
+    { token: replacement, expiresAt: expiresAt.getTime() },
+  ]);
+  expect((await api.findSession(replacement))?.user.id).toBe(other);
+  expect(revoked).toEqual([]);
+});

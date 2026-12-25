@@ -17,10 +17,9 @@ import { randomUUID } from "node:crypto";
 import type { AuthContext } from "@better-auth/core";
 import type { DBTransactionAdapter } from "better-auth";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
-import { livePages } from "./enterprise-pages.js";
+import { type LiveIndex, liveIndexes, type Reference } from "./enterprise-pages.js";
 
 type Cache = NonNullable<AuthContext["secondaryStorage"]>;
-type Reference = { token: string; expiresAt: number };
 const cacheConcurrency = 64;
 
 // Propagate transport failures so unfinished work stays durable. A retry
@@ -174,38 +173,16 @@ export async function editIndexes(
       const changed: string[] = [];
       const fresh: string[] = [];
       const rebuild = replay || attempt > 0;
-      await pooled(pending, pending.length, async (owner) => {
+      const rebuildOwners = new Map<string, Reference[] | null>();
+      async function write(owner: string, refs: Reference[] | null, entries: LiveIndex) {
         try {
-          const edit = edits.get(owner);
-          if (!edit) throw new Error("Missing session index change");
-          const refs = rebuild ? null : await readIndex(cache, owner);
-          const now = Date.now();
-          const merged = new Map<string, Reference>();
-          if (!refs || edit.full) {
-            // Replays may resume between the cache write and the CAS.
-            // Seek directly into the live range, even in preserve mode.
-            for await (const page of livePages<{ id: string; token: string; expiresAt: Date }>(
-              ctx.adapter,
-              owner,
-              new Date(now),
-              256,
-              ["id", "token", "expiresAt"]
-            )) {
-              for (const row of page)
-                merged.set(row.token, { token: row.token, expiresAt: row.expiresAt.getTime() });
-            }
-          } else {
-            for (const ref of refs)
-              if (ref.expiresAt > now && !edit.remove?.has(ref.token)) merged.set(ref.token, ref);
-            for (const ref of edit.add ?? []) if (ref.expiresAt > now) merged.set(ref.token, ref);
-          }
           if (
             refs &&
-            merged.size === refs.length &&
-            refs.every((r) => merged.get(r.token)?.expiresAt === r.expiresAt)
+            entries.size === refs.length &&
+            refs.every((r) => entries.get(r.token)?.expiresAt === r.expiresAt)
           )
             return;
-          const sorted = [...merged.values()].sort((a, b) => a.expiresAt - b.expiresAt);
+          const sorted = [...entries.values()].sort((a, b) => a.expiresAt - b.expiresAt);
           const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? 0) - Date.now()) / 1000);
           if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
           else await cache.delete(`active-sessions-${owner}`);
@@ -213,7 +190,44 @@ export async function editIndexes(
         } catch {
           failed.add(owner);
         }
+      }
+      await pooled(pending, pending.length, async (owner) => {
+        try {
+          const edit = edits.get(owner);
+          if (!edit) throw new Error("Missing session index change");
+          const refs = rebuild ? null : await readIndex(cache, owner);
+          if (!refs || edit.full) {
+            rebuildOwners.set(owner, refs);
+            return;
+          }
+          const now = Date.now();
+          const merged = new Map<string, Reference>();
+          for (const ref of refs)
+            if (ref.expiresAt > now && !edit.remove?.has(ref.token)) merged.set(ref.token, ref);
+          for (const ref of edit.add ?? []) if (ref.expiresAt > now) merged.set(ref.token, ref);
+          await write(owner, refs, merged);
+        } catch {
+          failed.add(owner);
+        }
       });
+      // Replays can resume between the cache write and the CAS. Read live
+      // ranges under the same fence as incremental edits, once per batch.
+      try {
+        for await (const indexes of liveIndexes(
+          ctx.adapter,
+          [...rebuildOwners.keys()],
+          new Date()
+        )) {
+          await pooled(indexes, indexes.size, async ([owner, entries]) => {
+            await write(owner, rebuildOwners.get(owner) ?? null, entries);
+            rebuildOwners.delete(owner);
+          });
+        }
+      } catch {
+        // Still advance the fences for owners already written. Leave only
+        // the unfinished ranges in the durable retry queue.
+        for (const owner of rebuildOwners.keys()) failed.add(owner);
+      }
       pending = [];
       const version = randomUUID();
       if (changed.length) {
