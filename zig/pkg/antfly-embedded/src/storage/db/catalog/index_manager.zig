@@ -32353,7 +32353,7 @@ pub const IndexManager = struct {
             });
         }
 
-        try self.applyDenseItemsWithOptions(entry, items.items, replacement_deletes.items, batch_options, all_vector_ids_new, store_txn, false);
+        try self.applyDenseItemsWithOptions(entry, items.items, replacement_deletes.items, batch_options, all_vector_ids_new, store_txn, .{});
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
     }
 
@@ -33966,10 +33966,13 @@ pub const IndexManager = struct {
             logBenchHbcWrite(self.alloc, "explicit_empty_batch_insert", entry, items.items.items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
         } else {
             if (new_items.items.len > 0) {
-                try self.applyDenseItemsWithOptions(entry, new_items.items, &.{}, batch_options, true, store_txn, attach);
+                try self.applyDenseItemsWithOptions(entry, new_items.items, &.{}, batch_options, true, store_txn, .{
+                    .attach = attach,
+                    .stable = if (replay) |window| window.stable else false,
+                });
             }
             if (existing_items.items.len > 0 or replacement_deletes.items.len > 0) {
-                try self.applyDenseItemsWithOptions(entry, existing_items.items, replacement_deletes.items, batch_options, false, store_txn, false);
+                try self.applyDenseItemsWithOptions(entry, existing_items.items, replacement_deletes.items, batch_options, false, store_txn, .{});
             }
         }
         try self.commitDenseVectorMappingsWithRollback(&store_batch, store_txn, entry, entry.config.name, pending_mappings.items);
@@ -34465,7 +34468,7 @@ pub const IndexManager = struct {
         batch_options: StoreBatchOptions,
         all_vector_ids_new: bool,
     ) !void {
-        try self.applyDenseItemsWithOptions(entry, items, &.{}, batch_options, all_vector_ids_new, null, false);
+        try self.applyDenseItemsWithOptions(entry, items, &.{}, batch_options, all_vector_ids_new, null, .{});
     }
 
     fn applyDenseItemsWithOptions(
@@ -34476,7 +34479,7 @@ pub const IndexManager = struct {
         batch_options: StoreBatchOptions,
         all_vector_ids_new: bool,
         primary_store_txn: ?docstore_mod.DocStore.Batch.BatchTxn,
-        attach: bool,
+        placement: struct { attach: bool = false, stable: bool = false },
     ) !void {
         if (items.len == 0 and deletes.len == 0) return;
         const before_stats = entry.index.stats();
@@ -34528,7 +34531,10 @@ pub const IndexManager = struct {
             return;
         }
         var opts = denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader());
-        opts.append_replay_subtree = attach and deletes.len == 0 and all_vector_ids_new;
+        opts.append_replay_subtree = placement.attach and deletes.len == 0 and all_vector_ids_new;
+        // A checkpoint can make a clean quantized prefix available between
+        // two records. Stable placement must take the same path either way.
+        opts.exact_split_routing = placement.stable;
         try entry.index.batchApplyOptions(items, deletes, opts);
         logBenchHbcWrite(self.alloc, "batch_apply", entry, items.len, batch_options, all_vector_ids_new, before_stats, before_profile, before_lsm_stats, started);
     }

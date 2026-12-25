@@ -395,6 +395,11 @@ row IDs. Compare digests across runs with identical inputs to detect ranking
 changes even if the mean recall is the same.
 
 Use `ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1` for single-record placement.
+This also routes append-only replay splits using exact coordinates. The
+availability of an immutable four-bit prefix depends on checkpoint timing
+and would otherwise change split membership. This can increase vector reads.
+Ordinary ingestion retains four-bit split reuse. Neither policy changes
+the precision of persisted scoring codes or the default search effort.
 The stable builder requires two full leaves of distinct additions to
 attach a subtree. A 128-row batch alone cannot meet this threshold with
 the DB default of 168 rows per leaf. For a separate experiment also set
