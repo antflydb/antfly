@@ -3206,6 +3206,184 @@ What is left, in the order it costs:
   CUDA.
 - These rows want repeating on an idle device.
 
+**The round after.** Four changes, then the rows again (d94c9d5212,
+ReleaseFast; the build before is the second one above). The other
+tenant's share was 0 to 79% and is lower in the deep rows than above, so
+these times are shorter than that table's and compare only within a row.
+
+1. **A4B past 17,400 tokens: served to the window.** Verified cause as
+   above: the estimate charged every layer at the pool's packed geometry
+   for the whole request. A sliding layer of a CUDA request that owns its
+   KV alone now keeps a store of the window's rows on the device (the
+   window, one prefill chunk and 1,024 rows of answer: 2,576 rows on E2B
+   and E4B, 4,112 on A4B) and moves it as the prompt advances; the layer's
+   buffer is a view whose address is the store's less the rows dropped, so
+   the attention kernels take the arguments they took. Admission charges
+   each layer its own width, a global layer the request's length and a
+   sliding layer its store: 6.2 GB for a 262,144-token A4B request, under
+   the workspace's 8 GiB, which is unchanged. A second sequence on the
+   same layer gives it its full history back. A request of at most
+   sixteen windows (8,448 tokens on E2B and E4B, 16,640 on A4B) keeps its
+   history as before. `ANTFLY_INFERENCE_CUDA_KV_WINDOW=0` turns it off.
+2. **A4B's prefill past 4,096 keys.** The 16-head flash instance takes
+   262,144 keys on the GB10, so no chunk falls to `prefill-mma`.
+3. **Prefill attention at depth.** The cause was not the one inferred
+   above. In a standalone build of the template at 63,488 keys, 46% of
+   the kernel's time was the copy of key and value tiles into shared
+   memory, done before each tile's arithmetic. The tiles are now fetched
+   with `cp.async` while the tile before is computed, and the two warps
+   of a query group split the score product. Same bits as the old
+   template in every case tried; 1.6 to 1.75 times faster from 14,336
+   keys on the 8-head and 16-head global shapes, 1.05 at none.
+4. **A4B's decode attention at depth.** Not the 128 chunks: A4B did not
+   take the partitioned kernels at all. Its score-prework route's value
+   consumer walks an eighth of the keys on one warp, 65.9 ms a step at
+   63,515 tokens. The partitioned kernels E2B and E4B use are now A4B's
+   default on the GB10 (`ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT=0`
+   restores the old route).
+
+Prefill s, decode ms a token, request s, device MiB; each cell is the
+build before / this build / llama.cpp:
+
+| Model | Prompt tokens | Prefill | Decode | Request | Device |
+|-------|---------------|---------|--------|---------|--------|
+| E2B | 77 | 0.023 / 0.023 / 0.029 | 7.95 / 7.95 / 8.49 | 0.53 / 0.53 / 0.57 | 1,697 / 1,697 / 2,619 |
+| E2B | 215 | 0.029 / 0.028 / 0.034 | 8.00 / 7.97 / 8.58 | 0.54 / 0.54 / 0.58 | 1,761 / 1,761 / 2,619 |
+| E2B | 813 | 0.049 / 0.044 / 0.064 | 8.02 / 8.00 / 8.73 | 0.56 / 0.56 / 0.62 | 2,002 / 2,002 / 2,623 |
+| E2B | 3,481 | 0.167 / 0.156 / 0.184 | 8.29 / 8.27 / 8.99 | 0.70 / 0.68 / 0.76 | 2,451 / 2,451 / 2,623 |
+| E2B | 7,943 | 0.40 / 0.37 / 0.38 | 8.81 / 8.87 / 9.41 | 0.97 / 0.93 / 0.99 | 2,323 / 2,323 / 2,623 |
+| E2B | 15,901 | 0.95 / 0.81 / 0.84 | 9.67 / 9.71 / 9.83 | 1.57 / 1.43 / 1.47 | 2,615 / 2,475 / 2,623 |
+| E2B | 31,771 | 2.68 / 2.05 / 2.00 | 11.7 / 11.8 / 10.8 | 3.43 / 2.81 / 2.69 | 2,900 / 2,572 / 2,623 |
+| E2B | 63,511 | 8.39 / 5.93 / 5.47 | 15.6 / 15.4 / 12.9 | 9.39 / 6.91 / 6.30 | 3,470 / 2,771 / 2,623 |
+| E2B | 130,901 | 30.5 / 20.1 / 17.6 | 23.6 / 23.4 / 17.2 | 32.0 / 21.6 / 18.7 | 4,911 / 3,421 / 2,623 |
+| E4B | 77 | 0.048 / 0.043 / 0.067 | 14.2 / 14.4 / 14.7 | 0.96 / 0.97 / 1.01 | 3,624 / 3,624 / 5,343 |
+| E4B | 215 | 0.062 / 0.056 / 0.067 | 14.3 / 14.5 / 14.9 | 0.97 / 0.98 / 1.02 | 3,940 / 3,940 / 5,343 |
+| E4B | 813 | 0.151 / 0.139 / 0.150 | 14.3 / 14.4 / 15.1 | 1.06 / 1.06 / 1.11 | 5,145 / 5,145 / 5,345 |
+| E4B | 3,481 | 0.42 / 0.40 / 0.48 | 14.7 / 14.9 / 15.5 | 1.36 / 1.36 / 1.47 | 5,790 / 5,790 / 5,345 |
+| E4B | 7,943 | 0.98 / 0.92 / 1.02 | 15.4 / 15.6 / 16.3 | 1.96 / 1.92 / 2.06 | 4,593 / 4,593 / 5,345 |
+| E4B | 15,901 | 2.17 / 1.96 / 2.13 | 16.7 / 16.8 / 17.2 | 3.24 / 3.04 / 3.23 | 5,220 / 4,698 / 5,345 |
+| E4B | 31,771 | 5.37 / 4.56 / 4.70 | 19.2 / 19.2 / 19.1 | 6.60 / 5.79 / 5.93 | 6,100 / 4,958 / 5,345 |
+| E4B | 63,511 | 14.9 / 11.5 / 11.4 | 24.2 / 24.0 / 23.1 | 16.5 / 13.1 / 12.9 | 7,846 / 5,464 / 5,345 |
+| E4B | 130,901 | 47.9 / 34.4 / 32.1 | 34.5 / 34.0 / 31.3 | 50.1 / 36.6 / 34.1 | 11,846 / 6,831 / 5,345 |
+| A4B | 81 | 0.135 / 0.133 / 0.134 | 11.9 / 12.2 / 12.7 | 0.90 / 0.92 / 0.95 | 15,113 / 15,113 / 19,879 |
+| A4B | 219 | 0.128 / 0.126 / 0.172 | 12.2 / 12.4 / 13.0 | 0.91 / 0.92 / 1.00 | 15,199 / 15,199 / 19,879 |
+| A4B | 817 | 0.216 / 0.212 / 0.454 | 13.4 / 12.8 / 14.6 | 1.07 / 1.03 / 1.39 | 15,487 / 15,487 / 19,881 |
+| A4B | 3,485 | 1.05 / 0.87 / 1.21 | 14.5 / 13.5 / 14.3 | 1.98 / 1.74 / 2.13 | 16,568 / 16,568 / 19,881 |
+| A4B | 7,947 | 7.15 / 2.14 / 2.55 | 14.4 / 14.4 / 14.6 | 8.07 / 3.06 / 3.49 | 17,375 / 17,377 / 19,881 |
+| A4B | 15,905 | 30.7 / 4.58 / 5.25 | 19.3 / 16.0 / 15.8 | 31.9 / 5.60 / 6.26 | 19,096 / 19,100 / 19,881 |
+| A4B | 31,775 | 507 / 10.4 / 11.4 | / 18.2 / 17.6 | / 11.6 / 12.6 | / 17,090 / 19,881 |
+| A4B | 63,515 | / 27.4 / 27.7 | / 23.2 / 20.5 | / 28.9 / 29.0 | / 17,725 / 19,881 |
+| A4B | 130,905 | / 80.5 / 78.1 | / 34.1 / 26.7 | / 82.7 / 79.8 | / 19,074 / 19,881 |
+| A4B | 262,005 | / 259.1 / 237.8 | / 56.0 / 38.8 | / 262.7 / 240.2 | / 21,699 / 19,881 |
+
+Four requests of ours and two of each other arm a row to 3,485 tokens,
+two and one past it. Resident memory is the table above's (2,470, 2,859
+and 648 MiB at the three windows against 3,888, 5,876 and 8,619). The
+device column is a server's peak after the rows before it, which is why
+E4B's falls from 3,481 to 7,943 tokens: each bench started a server.
+Before the partitioned decode kernels (23be14a988), A4B's step was 40.4,
+66.8, 124.4 and 415.3 ms at the last four depths.
+
+What the rows show, and what is still behind:
+
+- **A4B is served to its window**, within 9% of llama.cpp's device
+  memory there and under it to 130,905 tokens. Its whole request is
+  ahead to 63,515 tokens and 1.04 and 1.09 times llama.cpp's at the last
+  two depths.
+- **Prefill**: ahead to 15,901 tokens on all three models and to 63,515
+  on A4B. Behind by 1.03, 1.08 and 1.14 on E2B from 31,771 tokens, by
+  1.01 and 1.07 on E4B from 63,511, and by 1.03 and 1.09 on A4B at the
+  last two depths. What is left of the gap is the global layers' keys:
+  a block still serves one query head.
+- **Decode at depth is not fixed on E2B and E4B**: 1.09, 1.19 and 1.36
+  times llama.cpp's step on E2B from 31,771 tokens, 1.04 and 1.09 on E4B
+  from 63,511. A4B's is 1.04, 1.13, 1.28 and 1.45 from 31,775. A
+  standalone build of the stage-one kernel at 131,072 keys showed the
+  128-chunk bound is not the cause: the kernel reads each key and value
+  row once for every query head of a KV head, in scalar strided loads.
+  Vector loads gave 1.1 to 1.29 times and one block for a KV head's
+  query heads 1.07 to 1.5, neither with the same bits; neither is in.
+- **Device memory at the window** is 1.30 times llama.cpp's on E2B and
+  1.28 on E4B (1.87 and 2.22 before), inside 15% to 63,511 tokens on
+  E2B and E4B. The difference is not the cache (0.8 GB on E2B either
+  way) and was not attributed.
+- **Short rows.** E4B's step read 1.3 to 1.5% longer than the build
+  before from 77 to 7,943 tokens and A4B's 1 to 3% at 81 and 219; both
+  stay ahead of llama.cpp. This build's arm ran first in every one of
+  those pairs, and the first arm of a pair reads longer on this host
+  (the A4B pair below read 9 to 14% apart one way round and level the
+  other), so this is not established as a regression.
+- **An answer longer than the store's 1,024 rows** on a request past
+  sixteen windows is launched step by step, not replayed: a captured
+  step holds the layer's addresses and the store has to move. Moving it
+  at the boundary and capturing again failed (`InvalidCudaState` on the
+  step after), so such a request is not offered replay
+  (`cudaWindowAllowsReplay`). E2B gives the same 2,200 tokens that way as
+  with the window off at 15,893 prompt tokens.
+
+**Outputs** (`validate_llama.py`, 64 greedy tokens, replay on and off,
+and the window off where the request is admitted without it):
+
+| Model | Prompt tokens | Against llama.cpp | Against the build before | First-token top 1, top 5, logit error |
+|-------|---------------|-------------------|--------------------------|----------------------------------------|
+| E2B | 391 | 64 of 64 | | yes, 5 of 5, 0.100 |
+| E2B | 7,935 | same to 57, end-of-turn | same | yes, 5 of 5, 0.133 |
+| E2B | 31,763 | 64 of 64 | same | yes, 5 of 5, 0.128 |
+| E2B | 130,893 | same to 63, end-of-turn | same | yes, 5 of 5, 0.119 |
+| E4B | 391 | differs at 10, margin 0.076 | | yes, 5 of 5, 0.177 |
+| E4B | 7,935 | 64 of 64 | same | yes, 5 of 5, 0.159 |
+| E4B | 31,763 | same to 62, end-of-turn | same | yes, 5 of 5, 0.110 |
+| E4B | 130,893 | differs at 53, margin 0.174 | same | yes, 4 of 5, 0.204 |
+| A4B | 395 | same to 54, end-of-turn | 64 of 64 | yes, 5 of 5, 0.100 |
+| A4B | 3,477 | differs at 47, margin 0.127 | differs at 47 | yes, 5 of 5, 1.634 |
+| A4B | 7,939 | differs at 1, margin 0.520 | differs at 1 | yes, 5 of 5, 0.927 |
+| A4B | 15,897 | differs at 1, margin 0.070 | differs at 1 | yes, 4 of 5, 1.410 |
+| A4B | 31,767 | same to 61, end-of-turn | refused before | yes, 3 of 5, 0.576 |
+| A4B | 63,507 | differs at 14, margin 0.188 | refused before | yes, 5 of 5, 0.521 |
+
+Replay on and off, and the window on and off, give the same 64 tokens
+and the same first-token logits on every row. E2B and E4B are the build
+before's token for token ("same" is from the table above). A4B is not:
+
+- At 3,477 tokens the partitioned decode kernels change token 47; the
+  old route there matches the build before.
+- At 7,939 and 15,897 tokens the second token differs, and with it the
+  sentence: the build before and llama.cpp open one way at 7,939 and the
+  other at 15,897, this build the reverse. The first token and its top
+  five agree. The chunks past 4,096 keys now take the flash kernel where
+  they took `prefill-mma`; with the 16-head flash kernel off
+  (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=0`) the 15,897-token prompt
+  differs from llama.cpp at token 9 instead, and with the window off it
+  is this build's. The 16-head flash kernel was compared bit for bit
+  with its old template, not with `prefill-mma` or a reference past
+  4,096 keys: that comparison is owed before these rows count as
+  validated.
+- E4B's token 53 at 130,893 tokens does not move with any of this: the
+  8-head kernel's bits are the old ones.
+
+**The window on the split-ring predicate** (fccad95a39, ReleaseFast).
+The window's model test was its own (`cudaWindowConfig`: Gemma with
+sliding and global layers). It is now
+`Config.supportsSplitSwaGlobalKvRing`, which the Metal ring uses and
+which takes A4B by its channel protocol since 41a4f1db0d. Against
+d94c9d5212 the ids are the same 64 tokens on ten prompts, replay on and
+off: A4B at 395, 3,477, 7,939 and 31,767 tokens, E2B and E4B at 391,
+7,935 and 31,763. A4B's decode step, three repetitions, this build
+second in each pair:
+
+| Prompt tokens | d94c9d5212 ms | fccad95a39 ms | llama.cpp ms |
+|---------------|---------------|---------------|--------------|
+| 81 | 12.69 | 12.26 | 12.82 |
+| 817 | 13.36 | 13.52 | 13.67 |
+| 3,485 | 13.74 | 13.91 | 14.37 |
+
+With this build first the same rows read 14.25 against 13.01 at 81 and
+16.46 against 14.40 at 3,485: the order, not the build. On CUDA the
+policy named `split_swa_ring` is the window store and no ring, and its
+estimate for a request short enough to keep its history is each layer's
+own rows (A4B at 4,300 tokens: 0.98 GB against 2.15 GB at the pool's
+widest row).
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
