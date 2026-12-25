@@ -42893,7 +42893,9 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
             runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ATTENTION_1X_SPLIT"));
-        runtime->attention_1x_split_min_keys = 256u;
+        // One query row over 32 keys or more: measured on Whisper decode
+        // steps, where the split form is faster from there on.
+        runtime->attention_1x_split_min_keys = 32u;
         {
             const char *min_keys = getenv("ANTFLY_METAL_ATTENTION_1X_SPLIT_MIN_KEYS");
             const long parsed = min_keys != NULL ? strtol(min_keys, NULL, 10) : 0;
@@ -48788,6 +48790,11 @@ enum {
     // attention, whose queries are a decoder's rows and far fewer than its
     // keys, takes them for every row.
     ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MAX_QUERIES = 32,
+    // A block of queries splits its keys from here on. One query row
+    // splits far earlier (`attention_1x_split_min_keys`): the unsplit
+    // one-row kernel walks its keys on two SIMD groups, so a decode step's
+    // self-attention grew with every token it had already written.
+    ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MIN_KEYS = 256,
 };
 
 typedef struct {
@@ -48805,12 +48812,12 @@ static bool antfly_metal_select_short_attention_schedule(antfly_metal_decode_run
     *schedule = (antfly_metal_short_attention_schedule){0};
     if (!runtime->attention_1x_hd64_enabled || dim != 64u || keys > ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS) return true;
     schedule->single_query = queries == 1u && runtime->attention_f32_decode_1x_hd64_pipeline != nil;
-    if (!runtime->attention_1x_split_enabled || keys < runtime->attention_1x_split_min_keys) return true;
-    schedule->split = schedule->single_query;
+    if (!runtime->attention_1x_split_enabled) return true;
+    schedule->split = schedule->single_query && keys >= runtime->attention_1x_split_min_keys;
     // A block of queries uses a distinct partials region per query. The
     // generic kernel walks every key on one thread per query head, which
     // for a long prompt over a full encoder window is most of a prefill.
-    schedule->split_multi = queries > 1u && batch == 1u &&
+    schedule->split_multi = queries > 1u && batch == 1u && keys >= ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MIN_KEYS &&
         (split_every_query || queries <= ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MAX_QUERIES) &&
         runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
         runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil;

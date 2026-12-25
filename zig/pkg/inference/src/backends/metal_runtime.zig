@@ -46158,6 +46158,36 @@ fn testMarkDecodeRuntimeAsFlorence(provider: anytype, runtime: *RawMetalDecodeRu
     defer packed_windows.deinit();
 }
 
+test "metal one-row attention splits its keys from 32 keys on and a block of rows from 256" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    try testMarkDecodeRuntimeAsFlorence(&provider, runtime);
+
+    // The workspace a dense attention asks for is its split partials: 72
+    // floats for every head and chunk of 128 keys, none when it does not split.
+    const heads: u32 = 6;
+    const one_chunk: usize = heads * 72 * @sizeOf(f32);
+    const Case = struct { queries: u32, keys: u32, bytes: usize };
+    for ([_]Case{
+        .{ .queries = 1, .keys = 31, .bytes = 0 },
+        .{ .queries = 1, .keys = 32, .bytes = one_chunk },
+        .{ .queries = 1, .keys = 128, .bytes = one_chunk },
+        .{ .queries = 1, .keys = 129, .bytes = 2 * one_chunk },
+        .{ .queries = 1, .keys = 448, .bytes = 4 * one_chunk },
+        .{ .queries = 4, .keys = 255, .bytes = 0 },
+        .{ .queries = 4, .keys = 256, .bytes = 4 * 2 * one_chunk },
+    }) |case| {
+        const bytes = try denseAttentionWorkspaceBytes(runtime, .{ .kind = .cross, .query_rows = case.queries, .key_rows = case.keys, .num_heads = heads, .head_dim = 64 });
+        try std.testing.expectEqual(case.bytes, bytes);
+    }
+}
+
 test "metal native decoder runtime florence decode 1x attention matches generic device" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
