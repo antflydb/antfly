@@ -7675,6 +7675,7 @@ pub const CudaCompute = struct {
         self.lighton.vision_bf16.deinit(&self.ctx);
         self.lighton.attention_inputs.deinit(&self.ctx);
         self.glide.attention.deinit(&self.ctx);
+        self.glide.flash.deinit(&self.ctx);
         self.glide.delta.deinit(&self.ctx);
         self.glide.activation.deinit(&self.ctx);
         self.lighton.vision_fused.deinit(&self.ctx);
