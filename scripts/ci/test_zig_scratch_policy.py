@@ -464,6 +464,7 @@ def raw_proof_operations(source):
     methods = {
         "verifyPq",
         "verifyPinnedPq",
+        "verifyRetainedClassical",
         "signWithContext",
         "verifyWithContext",
         "signWithPublic",
@@ -473,6 +474,7 @@ def raw_proof_operations(source):
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     skip = -1
+    owner = None
     for i, token in enumerate(ts):
         if i <= skip:
             continue
@@ -483,6 +485,8 @@ def raw_proof_operations(source):
             if ts[body].value == "{":
                 skip = pairs[body]
             continue
+        if token.value == "fn":
+            owner = ts[i + 1].value
         if token.kind == "string" and "/mldsa87/" in token.value:
             yield "domain"
         if token.value not in methods or not i or ts[i - 1].value != ".":
@@ -490,7 +494,10 @@ def raw_proof_operations(source):
         if token.value == "verifyPq" and ts[i + 1].value == "(":
             if argument_count(ts, pairs, i + 1) < 4:
                 continue
-        yield token.value
+        if token.value == "verifyRetainedClassical":
+            yield f"{token.value}:{owner}"
+        else:
+            yield token.value
 
 
 def dependency_report_operations(source):
@@ -1147,7 +1154,14 @@ class HybridProofPolicy(unittest.TestCase):
                 }:
                     continue
                 direct.append((name, op))
-        self.assertEqual(sorted(direct), [])
+        fk = "metadata/fk_initial_retirement_ack.zig"
+        self.assertCountEqual(
+            direct,
+            [
+                (fk, "verifyRetainedClassical:validate"),
+                (fk, "verifyRetainedClassical:testHybridRetirement"),
+            ],
+        )
 
     def test_raft_checkpoint_routes_and_approvals_share_enrollment(self):
         root = ROOT / "antfly/src/raft/transport"
@@ -1927,6 +1941,75 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertNotIn("loadStoreHeaderTxn(", merge)
         self.assertNotIn(
             "native_restore_pq_required_suffix", function_flow(source, "parent")
+        )
+
+    def test_historical_claims_preserve_the_original_physical_identity(self):
+        root = ROOT / "antfly/src/metadata"
+        enrollment = (root / "store_root_enrollment.zig").read_text()
+        # The v0.3.12 claim omits pq_key_id. It still binds every other
+        # identity field, including the original root and classical key.
+        self.assertTrue(
+            function_flow(enrollment, "legacy").endswith(
+                "{varresult=self;result.pq_key_id=null;returnresult;}"
+            )
+        )
+        self.assertTrue(
+            function_flow(enrollment, "matchesClaim").endswith(
+                "{returnstd.meta.eql(self.legacy(),claim.legacy())and"
+                "(claim.pq_key_id==nullorstd.meta.eql(self.pq_key_id,claim.pq_key_id));}"
+            )
+        )
+        self.assertTrue(
+            function_flow(enrollment, "confirmedIdentity").endswith(
+                "{constconfirmed=trydecodeRecord(a,bytes);"
+                "if(!confirmed.matchesClaim(self))returnerror.StoreRootEnrollmentChanged;"
+                "returnconfirmed;}"
+            )
+        )
+        policy = (root / "hybrid_proof.zig").read_text()
+        lookup = function_flow(policy, "lookupEnrollment")
+        self.assertIn(
+            "reader.get(tryenrollment.key(&buf,group,claim.store_id,claim.root_incarnation))",
+            lookup,
+        )
+        self.assertTrue(lookup.endswith("returnclaim.confirmedIdentity(a,raw);}"))
+        self.assertIn(
+            "error.NotFound,error.StoreRootEnrollmentChanged=>returnerror.InvalidCatalogRecord,",
+            function_flow(policy, "retainedEnrollment"),
+        )
+
+    def test_classical_fk_ack_only_observes_existing_terminal_work(self):
+        root = ROOT / "antfly/src/metadata"
+        ack = (root / "fk_initial_retirement_ack.zig").read_text()
+        flow = function_flow(ack, "validate")
+        # The signed v0.3.12 receipt can only observe work already acknowledged
+        # by both indexes. No path from the classical verifier can publish it.
+        terminal = flow.index("if(group_work.ackedandsigned.mldsa87==null){")
+        for check in (
+            "if(!std.meta.eql(group_work,store_work))returnerror.InitialFkRetirementWorkChanged;",
+            "trycontract.requireExactWork(ticket,group_work,metadata_cluster,publication.revision);",
+            "trycontract.requireCurrentReporter(signed.receipt,current.reporter);",
+        ):
+            self.assertLess(flow.index(check), terminal)
+        self.assertEqual(
+            flow[terminal:],
+            "if(group_work.ackedandsigned.mldsa87==null){"
+            "trysigned.verifyRetainedClassical(current.public_key);return.already_acked;}"
+            "trysigned.verifyEnrolled(current.public_key,current.pq_public_key);"
+            "returnif(group_work.acked).already_ackedelse.newly_acked;}",
+        )
+        store = (root / "storage/apply_store.zig").read_text()
+        current = function_flow(store, "initialFkRetirementAckVerifierTxn")
+        self.assertLess(
+            current.index(
+                "requireTopologyActivationTxn(txn,group,ProofPolicy.initial_fk_retirement.version())"
+            ),
+            current.index("self.storeRootEnrollmentTxn(txn,group,identity)"),
+        )
+        self.assertTrue(
+            current.endswith(
+                "return(tryenrolledKeyRowTxn(txn,group,enrolled))orelseerror.StoreRootEnrollmentChanged;}"
+            )
         )
 
     def test_retained_proofs_authenticate_the_original_enrollment(self):
