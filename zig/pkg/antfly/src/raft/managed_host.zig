@@ -1139,6 +1139,15 @@ fn prepareHostDeps(
     raft_returns: []const return_admission.Binding,
     native_raft_returns: []const return_admission.NativeAuthorization,
 ) !PreparedHostDeps {
+    // The projection can enroll before the first WAL opens. Reject a
+    // foreign catalog identity before touching either root.
+    if (wal_replica_state_cfg.wal.directory_keyring) |keys| {
+        if (try @import("../storage/replica_protection.zig").RaftCatalog.parseJournal(keys.owner)) |catalog_owner| {
+            if (storage_only or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
+                cfg.metadata_group_id != catalog_owner.group or cfg.local_node_id != catalog_owner.node)
+                return error.InvalidReplicaEnrollment;
+        }
+    }
     if (native_raft_returns.len != 0) {
         if (!linked_storage or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
             wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or base.runtime_hooks.apply_queue != null or
@@ -2258,6 +2267,22 @@ test "managed host defaults metadata and data apply stores when durable state is
     var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
     var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
+
+    // Each owner is canonical but belongs to a different group or
+    // voter. The host must reject it before consulting the keyring.
+    for ([_][]const u8{ "antfly/metadata-raft/wal/v1/1101/1", "antfly/metadata-raft/wal/v1/1100/2" }) |owner| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, ManagedHost.init(std.testing.allocator, .{
+            .host = .{
+                .local_node_id = 1,
+                .metadata_group_id = 1100,
+                .replica_root_dir = replica_root,
+                .replica_state_backend = .wal,
+            },
+            .wal_replica_state = .{ .wal = .{ .directory_keyring = .{ .owner = owner, .keyring_path = "missing" } } },
+        }, .{
+            .host = .{ .descriptor_factory = factory.iface() },
+        }));
+    }
 
     var managed = try ManagedHost.init(std.testing.allocator, .{
         .host = .{

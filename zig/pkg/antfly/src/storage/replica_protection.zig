@@ -258,6 +258,37 @@ pub const Raft = struct {
     }
 };
 
+/// Catalog journals and their apply projections share a voter identity
+/// and keyring, but each role has its own authenticated directory owner.
+pub const RaftCatalog = struct {
+    group: u64,
+    node: u64,
+
+    pub const Owner = [96]u8;
+    pub const Role = enum { wal, apply };
+    const namespace = "antfly/metadata-raft/";
+
+    pub fn encode(self: RaftCatalog, buffer: []u8, comptime role: Role) ![]const u8 {
+        if (self.group == 0 or self.node == 0) return error.InvalidReplicaEnrollment;
+        return std.fmt.bufPrint(buffer, namespace ++ @tagName(role) ++ "/v1/{d}/{d}", .{ self.group, self.node });
+    }
+
+    /// Only an unrelated namespace may fall through to a non-catalog policy.
+    pub fn parseJournal(owner: []const u8) !?RaftCatalog {
+        if (!std.mem.startsWith(u8, owner, namespace)) return null;
+        const prefix = namespace ++ "wal/v1/";
+        if (!std.mem.startsWith(u8, owner, prefix)) return error.InvalidReplicaEnrollment;
+        var parts = std.mem.splitScalar(u8, owner[prefix.len..], '/');
+        const identity: RaftCatalog = .{
+            .group = std.fmt.parseUnsigned(u64, parts.first(), 10) catch return error.InvalidReplicaEnrollment,
+            .node = std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidReplicaEnrollment, 10) catch return error.InvalidReplicaEnrollment,
+        };
+        var buffer: Owner = undefined;
+        if (!std.mem.eql(u8, owner, try identity.encode(&buffer, .wal))) return error.InvalidReplicaEnrollment;
+        return identity;
+    }
+};
+
 pub const QuePaxa = struct {
     incarnation: [32]u8,
     application: u64,
@@ -361,13 +392,18 @@ pub const Journal = union(enum) {
         inline for (std.meta.tags(QuePaxa.Role)) |role| {
             if (std.mem.startsWith(u8, owner, QuePaxa.namespace(role))) return error.InvalidReplicaEnrollment;
         }
+        if (try RaftCatalog.parseJournal(owner)) |catalog| return validateVoterRoot(root, catalog.group, catalog.node);
         if (!std.mem.startsWith(u8, owner, Raft.namespace)) return;
         const identity = Raft.parse(owner) catch return error.InvalidReplicaEnrollment;
+        try validateVoterRoot(root, identity.group, identity.node);
+    }
+
+    fn validateVoterRoot(root: []const u8, group_id: u64, node_id: u64) !void {
         const parent = std.fs.path.dirname(root) orelse return error.InvalidReplicaEnrollment;
         var group: [32]u8 = undefined;
         var node: [32]u8 = undefined;
-        if (!std.mem.eql(u8, std.fs.path.basename(parent), try std.fmt.bufPrint(&group, "group-{d}", .{identity.group})) or
-            !std.mem.eql(u8, std.fs.path.basename(root), try std.fmt.bufPrint(&node, "node-{d}", .{identity.node})))
+        if (!std.mem.eql(u8, std.fs.path.basename(parent), try std.fmt.bufPrint(&group, "group-{d}", .{group_id})) or
+            !std.mem.eql(u8, std.fs.path.basename(root), try std.fmt.bufPrint(&node, "node-{d}", .{node_id})))
             return error.InvalidReplicaEnrollment;
     }
 
@@ -563,6 +599,27 @@ test "replica protection policy owners share WAL admission and preserve the rota
     try std.testing.expect(options.directory_keyring == null and !options.read_only);
 }
 
+test "replica protection Raft catalog owner round trips without role or voter aliases" {
+    const catalog: RaftCatalog = .{ .group = 9223372036854775809, .node = 3 };
+    var buffer: RaftCatalog.Owner = undefined;
+    const owner = try catalog.encode(&buffer, .wal);
+    try std.testing.expectEqualStrings("antfly/metadata-raft/wal/v1/9223372036854775809/3", owner);
+    const parsed = (try RaftCatalog.parseJournal(owner)).?;
+    try std.testing.expectEqual(catalog, parsed);
+    const projection = try parsed.encode(&buffer, .apply);
+    try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/9223372036854775809/3", projection);
+    try std.testing.expectError(error.InvalidReplicaEnrollment, RaftCatalog.parseJournal(projection));
+    try std.testing.expect(try RaftCatalog.parseJournal("opaque-policy-owner") == null);
+    for ([_][]const u8{
+        "wal/v2/42/3",                   "other/v1/42/3",                  "wal/v1/42",    "wal/v1/42/3/",
+        "wal/v1/0/3",                    "wal/v1/42/0",                    "wal/v1/042/3", "wal/v1/42/03",
+        "wal/v1/18446744073709551616/3", "wal/v1/42/18446744073709551616",
+    }) |suffix| {
+        const invalid = try std.fmt.bufPrint(&buffer, "antfly/metadata-raft/{s}", .{suffix});
+        try std.testing.expectError(error.InvalidReplicaEnrollment, RaftCatalog.parseJournal(invalid));
+    }
+}
+
 test "replica protection reserved WAL owners cannot move between backends or voter roots" {
     const Options = struct {
         directory_keyring: ?struct { owner: []const u8, keyring_path: []const u8, create_if_missing: bool } = null,
@@ -577,11 +634,18 @@ test "replica protection reserved WAL owners cannot move between backends or vot
     var buffer: OwnerBuffer = undefined;
     var options = Options{};
     try journal.bind(&options, &buffer, "ring", .recover);
-    try Journal.validateRaftWriter(&options, root);
-    for ([_][]const u8{ "data/group-41/node-3", "data/group-42/node-4", "group-42/replica-3" }) |bad| {
-        try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, bad));
+    const catalog: RaftCatalog = .{ .group = 42, .node = 3 };
+    var catalog_buffer: RaftCatalog.Owner = undefined;
+    for ([_][]const u8{ options.directory_keyring.?.owner, try catalog.encode(&catalog_buffer, .wal) }) |owner| {
+        options.directory_keyring.?.owner = owner;
+        try Journal.validateRaftWriter(&options, root);
+        for ([_][]const u8{ "data/group-41/node-3", "data/group-42/node-4", "group-42/replica-3" }) |bad| {
+            try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, bad));
+        }
     }
     options.directory_keyring.?.owner = "antfly/data-raft/wal/v1/malformed";
+    try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, root));
+    options.directory_keyring.?.owner = try catalog.encode(&buffer, .apply);
     try std.testing.expectError(error.InvalidReplicaEnrollment, Journal.validateRaftWriter(&options, root));
     options.directory_keyring.?.owner = "opaque-policy-owner";
     try Journal.validateRaftWriter(&options, root);

@@ -3418,8 +3418,13 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         policy = (metadata / "raft_protection.zig").read_text()
         journal = function_flow(policy, "journal")
         self.assertIn("ANTFLY_RAFT_METADATA_KEYRING", journal)
+        self.assertIn("catalog.encode(owner,.wal)", journal)
         self.assertIn(".create_if_missing=provision", journal)
         projection = function_flow(policy, "openProjection")
+        self.assertLess(
+            projection.index("RaftCatalog.parseJournal(keys.owner)"),
+            projection.index("catalog.encode(&owner,.apply)"),
+        )
         self.assertIn(".keyring_path=keys.keyring_path", projection)
         self.assertIn(".create_if_missing=keys.create_if_missing", projection)
 
@@ -3435,6 +3440,12 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         host = function_flow(
             (src / "raft/managed_host.zig").read_text(), "prepareHostDeps"
         )
+        for check in (
+            "RaftCatalog.parseJournal(keys.owner)",
+            "cfg.metadata_group_id!=catalog_owner.group",
+            "cfg.local_node_id!=catalog_owner.node",
+        ):
+            self.assertLess(host.index(check), host.index(".openProjection("))
         self.assertIn(".openProjection(alloc,options,wal_replica_state_cfg)", host)
         self.assertNotIn("metadata_storage.RaftApplyStore.init(", host)
 

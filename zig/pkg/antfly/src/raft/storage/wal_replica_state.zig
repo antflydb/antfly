@@ -2488,6 +2488,10 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         invalid.wal.no_sync = false;
         invalid.wal.directory_keyring.?.owner = "quepaxa-wal/foreign";
         try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
+        // Catalog owners bind stable node IDs. A placement ordinal with
+        // the same number cannot take ownership of a catalog voter.
+        invalid.wal.directory_keyring.?.owner = "antfly/metadata-raft/wal/v1/197/3";
+        try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
         invalid.wal.directory_keyring.?.owner = "";
         try std.testing.expectError(error.InvalidReplicaEnrollment, WalReplicaState.init(a, layout, invalid));
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));

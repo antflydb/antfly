@@ -19,15 +19,16 @@ const std = @import("std");
 const raft = @import("../raft/storage/mod.zig");
 const storage = @import("storage/mod.zig");
 
-pub const Owner = [96]u8;
-const namespace = "antfly/metadata-raft/wal/v1/";
+const RaftCatalog = @import("../storage/replica_protection.zig").RaftCatalog;
+pub const Owner = RaftCatalog.Owner;
 
 /// The provider borrows the owner until shutdown.
 pub fn journal(owner: *Owner, group: u64, node: u64, provision: bool) !raft.WalReplicaStateConfig {
     var cfg: raft.WalReplicaStateConfig = .{};
     if (try @import("../storage/wal_runtime.zig").keyringPath("ANTFLY_RAFT_METADATA_KEYRING")) |path| {
+        const catalog: RaftCatalog = .{ .group = group, .node = node };
         cfg.wal.directory_keyring = .{
-            .owner = try std.fmt.bufPrint(owner, namespace ++ "{d}/{d}", .{ group, node }),
+            .owner = try catalog.encode(owner, .wal),
             .keyring_path = path,
             .create_if_missing = provision,
         };
@@ -41,9 +42,9 @@ pub fn openProjection(a: std.mem.Allocator, options: storage.ApplyStoreConfig, s
     var cfg = options;
     var owner: Owner = undefined;
     if (state.wal.directory_keyring) |keys| {
-        if (std.mem.startsWith(u8, keys.owner, namespace)) {
+        if (try RaftCatalog.parseJournal(keys.owner)) |catalog| {
             cfg.directory_keyring = .{
-                .owner = try std.fmt.bufPrint(&owner, "antfly/metadata-raft/apply/v1/{s}", .{keys.owner[namespace.len..]}),
+                .owner = try catalog.encode(&owner, .apply),
                 .keyring_path = keys.keyring_path,
                 .create_if_missing = keys.create_if_missing,
             };
