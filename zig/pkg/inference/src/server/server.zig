@@ -46832,6 +46832,8 @@ fn embeddingMediaFailure(err: anyerror) ?EmbedDenseInputFailure {
         error.InvalidAudioSamples => .{ .status = 400, .code = "INVALID_AUDIO", .message = "audio samples must be finite" },
         error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput => .{ .status = 400, .code = "INVALID_AUDIO", .message = "unsupported, empty, or corrupt audio input" },
         error.AudioTooLarge => .{ .status = 400, .code = "AUDIO_TOO_LARGE", .message = "audio decoding exceeds the configured memory limit" },
+        // One audio part is at most 30 s. A flat input used to answer 500 and a group 400 INVALID_REQUEST.
+        error.AudioTooLong => .{ .status = 413, .code = "AUDIO_TOO_LONG", .message = "audio exceeds the model duration limit" },
         error.MediaPlaceholderMismatch => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "media placeholders must reference each supplied image or audio part exactly once" },
         error.EmptyEmbeddingInput, error.InvalidImageInput => .{ .status = 400, .code = "INVALID_INPUT", .message = "embedding input must contain nonempty content" },
         error.NonFiniteEmbeddingOutput, error.ZeroEmbeddingOutput => .{ .status = 500, .code = "INVALID_EMBEDDING_OUTPUT", .message = "embedding output is nonfinite or has zero norm" },
@@ -46931,6 +46933,10 @@ test "EmbeddingGemma2 grouped image parse failures keep permanent image errors" 
     try std.testing.expectEqualStrings("INVALID_IMAGE", image.code);
     const audio = groupedEmbeddingInputFailure(error.InvalidAudioSamples).?;
     try std.testing.expectEqualStrings("INVALID_AUDIO", audio.code);
+    inline for (.{ groupedEmbeddingInputFailure(error.AudioTooLong).?, embedDenseInputFailure(error.AudioTooLong) }) |long| {
+        try std.testing.expectEqual(@as(u16, 413), long.status);
+        try std.testing.expectEqualStrings("AUDIO_TOO_LONG", long.code);
+    }
     try std.testing.expect(groupedEmbeddingInputFailure(error.OutOfMemory) == null);
     try std.testing.expect(groupedEmbeddingInputFailure(error.InvalidEmbeddingGroup) == null);
 }
