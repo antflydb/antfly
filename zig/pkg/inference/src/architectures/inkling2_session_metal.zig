@@ -117,11 +117,12 @@ pub const Runtime = struct {
         if (manifest.usesGgufWeights()) {
             var source = try @import("inkling2_gguf.zig").Model.open(a, manifest.gguf_path orelse return error.NoModelFileFound);
             defer source.deinit();
-            return loadFrom(a, &source, manifest.gguf_projector_path);
+            return loadFrom(a, &source, manifest.gguf_projector_path, false);
         }
         var source = try checkpoint.Checkpoint.openFiles(a, manifest.config_path orelse return error.NoModelFileFound, manifest.inkling2_shard_path orelse return error.NoModelFileFound);
         defer source.deinit();
-        const session = try loadCheckpoint(a, &source);
+        const session = try loadFrom(a, @as(*const checkpoint.Checkpoint, &source), null, manifest.inkling2_adapter_config_path == null and
+            !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
         errdefer session.close();
         const self: *Runtime = @ptrCast(@alignCast(session.ptr));
         if (manifest.inkling2_adapter_config_path) |config| {
@@ -132,10 +133,10 @@ pub const Runtime = struct {
     }
 
     pub fn loadCheckpoint(a: std.mem.Allocator, source: *const checkpoint.Checkpoint) !backends.Session {
-        return loadFrom(a, source, null);
+        return loadFrom(a, source, null, !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
     }
 
-    fn loadFrom(a: std.mem.Allocator, source: anytype, projector: ?[]const u8) !backends.Session {
+    fn loadFrom(a: std.mem.Allocator, source: anytype, projector: ?[]const u8, q8_attention: bool) !backends.Session {
         const safetensors = @TypeOf(source) == *const checkpoint.Checkpoint;
         const self = try a.create(Runtime);
         errdefer a.destroy(self);
@@ -149,7 +150,7 @@ pub const Runtime = struct {
         };
         errdefer self.provider.deinitOwned();
         const raw = self.provider.raw_decode_runtime orelse return error.MetalUnavailable;
-        self.model = if (safetensors) try decoder.Decoder.load(a, raw, source) else try decoder.Decoder.loadGguf(a, raw, source);
+        self.model = if (safetensors) try decoder.Decoder.loadServing(a, raw, source, q8_attention) else try decoder.Decoder.loadGguf(a, raw, source);
         errdefer self.model.deinit();
         if (safetensors) {
             self.vision = try vision_model.Vision.load(a, raw, source);

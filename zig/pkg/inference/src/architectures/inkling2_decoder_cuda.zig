@@ -225,7 +225,7 @@ pub const Decoder = struct {
     /// `ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` restores the BF16 checkpoint
     /// bits and their losslessly packed decode copy.
     pub fn servingAttentionPackMode() dense_matvec.PackMode {
-        return if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INKLING2_LOSSLESS_ATTENTION", false)) .lossless_bf16 else .q8_blocks;
+        return if (@import("inkling2_attention_weights.zig").servingKeepsBf16Attention()) .lossless_bf16 else .q8_blocks;
     }
 
     pub fn load(allocator: std.mem.Allocator, ctx: *Context, source: *const checkpoint.Checkpoint, options: LoadOptions) !Decoder {

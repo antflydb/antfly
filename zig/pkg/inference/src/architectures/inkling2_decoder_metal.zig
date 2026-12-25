@@ -94,9 +94,9 @@ pub const Layer = struct {
         return if (self.weights[@backingInt(key)]) |*value| value else unreachable;
     }
 
-    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize, map_experts: bool) !Layer {
+    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize, map_experts: bool, q8_attention: bool) !Layer {
         var at = try switch (source) {
-            .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer),
+            .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer, q8_attention),
             .gguf => |weights| attention.Layer.loadGguf(a, runtime, weights, layer),
         };
         const experts = switch (source) {
@@ -167,19 +167,26 @@ pub const Decoder = struct {
     visits_per_frame: usize = checkpoint.visit_count,
 
     pub fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        var result = try loadFrom(a, runtime, .{ .safetensors = source }, false);
+        return loadServing(a, runtime, source, !@import("inkling2_attention_weights.zig").servingKeepsBf16Attention());
+    }
+
+    /// `q8_attention` keeps the attention projections as Q8 blocks, their
+    /// only resident copy. Adapters were trained against the BF16 bits and
+    /// load without it.
+    pub fn loadServing(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, q8_attention: bool) !Decoder {
+        var result = try loadFrom(a, runtime, .{ .safetensors = source }, false, q8_attention);
         result.useServingSchedules();
         return result;
     }
 
     pub fn loadForTraining(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        var result = try loadFrom(a, runtime, .{ .safetensors = source }, true);
+        var result = try loadFrom(a, runtime, .{ .safetensors = source }, true, false);
         result.useAdapterNumerics();
         return result;
     }
 
     pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
-        var result = try loadFrom(a, runtime, .{ .gguf = source }, false);
+        var result = try loadFrom(a, runtime, .{ .gguf = source }, false, false);
         result.useServingSchedules();
         var device: metal.MetalDeviceInfo = .{};
         if (metal.antfly_metal_device_info_get(&device) == 0) {
@@ -192,7 +199,7 @@ pub const Decoder = struct {
         return result;
     }
 
-    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source, map_experts: bool) !Decoder {
+    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source, map_experts: bool, q8_attention: bool) !Decoder {
         var text = source.textConfig();
         text.model_type = "inkling2_loop_text";
         var result: Decoder = .{
@@ -216,7 +223,7 @@ pub const Decoder = struct {
         var count: usize = 0;
         errdefer for (result.layers[0..count]) |*layer| layer.deinit();
         for (&result.layers, 0..) |*layer, index| {
-            layer.* = try Layer.load(a, runtime, source, index, map_experts);
+            layer.* = try Layer.load(a, runtime, source, index, map_experts, q8_attention);
             count += 1;
             try layer.bindQueryRows(text, &result.controller_queries, index);
         }
