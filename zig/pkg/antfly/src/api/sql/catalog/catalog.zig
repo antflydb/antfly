@@ -1907,6 +1907,28 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     return .{ .catalog_receipt = reply.takeReceipt() };
 }
 
+// A routed read can report ReadUnavailable where the local owner
+// reports StorageReadTemporarilyUnavailable. These errors authorize
+// another status read only after the DDL has committed.
+fn retryActivationRead(err: anyerror) bool {
+    return switch (err) {
+        error.PreparedGenerationChanged,
+        error.TopologyChanged,
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.StorageKernelOwnerUnavailable,
+        error.NotLeader,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.UnknownGroup,
+        error.ReadIndexTimeout,
+        error.MetadataSnapshotUnavailable,
+        error.CatalogRoutingSnapshotTimeout,
+        => true,
+        else => false,
+    };
+}
+
 /// Completion of a live nonunique generation requires every current owner.
 /// The /indexes collector validates schema, comparison identity, complete
 /// range coverage and a second metadata cut; a ready first shard is not proof.
@@ -1922,26 +1944,10 @@ fn awaitIndexActivation(server: *server_mod.ApiHttpServer, context: operation.Re
         if (try activationNow(context) >= observation_deadline) return error.ConstraintActivationPending;
         // Reclaim each observation independently of the result region. Memory
         // does not grow with build duration or number of historical rows.
-        const state = observeIndexActivation(server, reader, bounded, alloc, physical, name, expected_id, receipt.schema_version) catch |err| switch (err) {
-            error.PreparedGenerationChanged,
-            error.TopologyChanged,
-            error.Unavailable,
-            error.StorageReadTemporarilyUnavailable,
-            error.StorageKernelOwnerUnavailable,
-            error.NotLeader,
-            error.GroupLeaderUnavailable,
-            error.LeaderUnavailable,
-            error.UnknownGroup,
-            error.ReadIndexTimeout,
-            error.MetadataSnapshotUnavailable,
-            error.CatalogRoutingSnapshotTimeout,
-            error.IndexNotFound,
-            error.TableNotFound,
-            => {
-                try activationPause(server, bounded);
-                continue;
-            },
-            else => return err,
+        const state = observeIndexActivation(server, reader, bounded, alloc, physical, name, expected_id, receipt.schema_version) catch |err| {
+            if (err != error.Unavailable and err != error.IndexNotFound and err != error.TableNotFound and !retryActivationRead(err)) return err;
+            try activationPause(server, bounded);
+            continue;
         };
         switch (state) {
             .ready => {
@@ -1994,27 +2000,10 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
     while (true) {
         try bounded.ensureActive();
         if (try activationNow(context) >= observation_deadline) return error.ConstraintActivationPending;
-        const bytes = @import("../../relational_constraint_status.zig").collect(alloc, server.source, reader, physical, bounded) catch |err| switch (err) {
-            // The declaration is already durable, but its new owner/route may
-            // not be readable yet. Retry only the observation within the same
-            // deadline; never resubmit the DDL or infer coverage from absence.
-            error.ConstraintActivationPending,
-            error.PreparedGenerationChanged,
-            error.TopologyChanged,
-            error.StorageReadTemporarilyUnavailable,
-            error.StorageKernelOwnerUnavailable,
-            error.NotLeader,
-            error.GroupLeaderUnavailable,
-            error.LeaderUnavailable,
-            error.UnknownGroup,
-            error.ReadIndexTimeout,
-            error.MetadataSnapshotUnavailable,
-            error.CatalogRoutingSnapshotTimeout,
-            => {
-                try activationPause(server, bounded);
-                continue;
-            },
-            else => return err,
+        const bytes = @import("../../relational_constraint_status.zig").collect(alloc, server.source, reader, physical, bounded) catch |err| {
+            if (err != error.ConstraintActivationPending and !retryActivationRead(err)) return err;
+            try activationPause(server, bounded);
+            continue;
         };
         defer alloc.free(bytes);
         var status = try std.json.parseFromSlice(struct { schema_version: u32, state: enum { enforced, validating, invalid }, retirement: ?struct { failure: ?[]const u8 = null } = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
@@ -2138,7 +2127,7 @@ test "SQL catalog DDL readiness retries transient observations without replaying
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
     const alloc = std.testing.allocator;
-    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
+    for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
         var fixture: Fixture = .{ .failure = failure };
         var server = server_mod.ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, null, null);
         defer server.deinit();

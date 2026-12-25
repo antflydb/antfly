@@ -44,6 +44,44 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
 
 
+def test_sql_wait_exposes_last_refusal_without_replaying_unknown(monkeypatch):
+    from unittest.mock import Mock
+
+    import helpers
+
+    cluster = Mock()
+    cluster.debug_logs.return_value = ""
+    session = Mock()
+    response = session.post.return_value
+    response.ok = False
+    response.status_code = 503
+    response.json.return_value = {
+        "code": "53300",
+        "message": "A consistent SQL statement read is temporarily unavailable.",
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    monkeypatch.setattr(helpers, "wait_until", lambda fn, **kwargs: fn() or fn())
+
+    def execute():
+        execute_distributed_sql(
+            cluster,
+            session,
+            "http://example.invalid",
+            "ALTER TABLE t DROP COLUMN c",
+            retry_precommit_read=True,
+        )
+
+    with pytest.raises(AssertionError, match="53300") as failure:
+        execute()
+    assert failure.value.args[0][1]["attempts"] == 2
+    response.status_code = 409
+    response.text = '{"code":"40003","retryable":false}'
+    with pytest.raises(AssertionError, match="40003"):
+        execute()
+    assert session.post.call_count == 3
+
+
 def test_precommit_read_retry_requires_idle_statement_without_receipt():
     message = "A consistent SQL statement read is temporarily unavailable."
     diagnostic = {
