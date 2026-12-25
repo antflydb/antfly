@@ -209,20 +209,33 @@ def _restart_artifact_cluster(api):
         api._server.restart()
 
 
+def _setup_unavailable(response):
+    """Recognize only documented transient envelopes during fixture setup."""
+    if response.status_code != 503:
+        return None
+    body = response.json()
+    if not isinstance(body, dict) or body.get("retryable") is not True:
+        return None
+    for code, message in (
+        ("distributed_query_unavailable", "distributed query unavailable"),
+        (
+            "storage_read_temporarily_unavailable",
+            "storage read temporarily unavailable",
+        ),
+        ("index_rebuilding", "required index is rebuilding"),
+    ):
+        if body == {"code": code, "message": message, "retryable": True}:
+            return code
+    return None
+
+
 def _public_graph_control(read, *, cold):
     # Registration can precede distributed read readiness. Only a cold
     # public control can wait, and only for the exact empty error envelope.
     def probe():
         response = read()
-        if cold and response.status_code == 503:
-            error = response.json()
-            if (
-                error.get("code") == "distributed_query_unavailable"
-                and error.get("retryable") is True
-                and set(error) == {"code", "message", "retryable"}
-                and error["message"] == "distributed query unavailable"
-            ):
-                return None
+        if cold and _setup_unavailable(response) == "distributed_query_unavailable":
+            return None
         assert response.status_code == 200, response.status_code
         return response
 
@@ -330,6 +343,11 @@ def _worker_error_counts(path):
                 )
             else:
                 continue
+            if category == "ArtifactCatalogDrift":
+                if b"enrichment worker failed:" in line:
+                    category = "catalog_drift_worker_stopped"
+                elif b"transient failure, will retry:" in line:
+                    category = "catalog_drift_retry"
             counts[category] = counts.get(category, 0) + 1
     return counts
 
@@ -338,6 +356,7 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
     log = tmp_path / "worker.log"
     log.write_bytes(
         b"warning: enrichment pipeline transient failure, will retry: ArtifactCatalogDrift\n"
+        b"error: enrichment worker failed: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
@@ -346,7 +365,9 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"info: ordered artifact plan mismatch mode=census catalog_matches=true plan_matches=false\n"
     )
     assert _worker_error_counts(log) == {
-        "ArtifactCatalogDrift": 2,
+        "ArtifactCatalogDrift": 1,
+        "catalog_drift_retry": 1,
+        "catalog_drift_worker_stopped": 1,
         "ArtifactDependencyFailed": 1,
         "catalog_mismatch": 1,
         "plan_mismatch": 1,
@@ -4063,14 +4084,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                 timeout=10,
             )
             observed["http_status"] = response.status_code
-            if response.status_code in (404, 503):
+            if response.status_code == 404:
                 return False
+            if response.status_code == 503:
+                reason = _setup_unavailable(response)
+                if reason:
+                    observed[reason] = observed.get(reason, 0) + 1
+                    return False
             response.raise_for_status()
             statement = _statement_from_row(response.json(), "brief")
             observed["statement_present"] = statement is not None
             return expected in (statement or "")
 
         if not _wait_until(published):
+            observed["generator_inputs"] = len(echo_generator.inputs)
+            observed["generator_errors"] = len(echo_generator.errors)
             progress = _projection_status(api, "edge_outputs", "brief_search")
             pytest.fail(f"graph setup {key} did not converge: {observed}, {progress}")
 
@@ -4868,7 +4896,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             assert _wait_until(
                 _statement_containing(ingress, "answers", "doc:a", "brief", marker)
             )
-        readiness = {"rebuilding": 0, "empty": 0}
+        readiness = {"empty": 0}
 
         def published():
             response = ingress.request_raw(
@@ -4877,11 +4905,11 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
                 json={k: v for k, v in query.items() if k != "table"},
                 timeout=15,
             )
-            if (
-                response.status_code == 503
-                and response.json().get("code") == "index_rebuilding"
-            ):
-                readiness["rebuilding"] += 1
+            # This is the admin's pre-grant publication check. The reader's
+            # revocation checks below never retry a protected response.
+            reason = _setup_unavailable(response)
+            if reason:
+                readiness[reason] = readiness.get(reason, 0) + 1
                 return None
             response.raise_for_status()
             hits = response.json()["responses"][0]["hits"]["hits"]
