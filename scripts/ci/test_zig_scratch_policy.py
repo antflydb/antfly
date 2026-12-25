@@ -402,6 +402,63 @@ def primitive_proof_operations(source, *, signing=False):
             yield owner, kind
 
 
+def argument_count(ts, pairs, opening):
+    """Count Zig call arguments, ignoring nested commas and a trailing comma."""
+    end = pairs[opening]
+    j = opening + 1
+    count = int(j < end)
+    while j < end:
+        if ts[j].value in ("(", "[", "{"):
+            j = pairs[j]
+        elif ts[j].value == "," and j + 1 < end:
+            count += 1
+        j += 1
+    return count
+
+
+def root_signing_calls(source):
+    """Review use of a loaded classical identity even without key construction."""
+    if "sign" not in source or not re.search(r"\bsign\b(?!\s*\.)", source):
+        return
+    ts = policy_tokens(source)
+    pairs = delimiter_pairs(ts)
+    skip = -1
+    owner = None
+    # Zig permits both identity.sign(message) and State.sign(identity, message).
+    # Track State aliases within the file, including forward references.
+    states = {"State"}
+    aliases = []
+    calls = []
+    for i, token in enumerate(ts):
+        if i <= skip:
+            continue
+        if token.value == "test":
+            body = i + 1
+            if ts[body].kind == "string":
+                body += 1
+            if ts[body].value == "{":
+                skip = pairs[body]
+            continue
+        if token.value == "fn":
+            owner = ts[i + 1].value
+        if token.value == "const":
+            target = namespace_alias_target(ts, pairs, i)
+            if target is not None:
+                aliases.append((ts[i + 1].value, ts[target].value))
+        if token.value != "sign" or i < 2 or ts[i - 1].value != ".":
+            continue
+        arity = argument_count(ts, pairs, i + 1) if ts[i + 1].value == "(" else None
+        calls.append((owner, ts[i - 2].value, arity))
+    while True:
+        before = len(states)
+        states.update(name for name, target in aliases if target in states)
+        if len(states) == before:
+            break
+    for owner, receiver, arity in calls:
+        if arity == 1 or receiver in states:
+            yield owner, receiver
+
+
 def raw_proof_operations(source):
     """Distinguish the four-argument primitive from receipt.verifyPq methods."""
     methods = {
@@ -431,16 +488,7 @@ def raw_proof_operations(source):
         if token.value not in methods or not i or ts[i - 1].value != ".":
             continue
         if token.value == "verifyPq" and ts[i + 1].value == "(":
-            end = pairs[i + 1]
-            j = i + 2
-            commas = 0
-            while j < end:
-                if ts[j].value in ("(", "[", "{"):
-                    j = pairs[j]
-                elif ts[j].value == "," and j + 1 < end:
-                    commas += 1
-                j += 1
-            if commas < 3:
+            if argument_count(ts, pairs, i + 1) < 4:
                 continue
         yield token.value
 
@@ -576,6 +624,122 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(
             list(primitive_proof_operations(source, signing=True)),
             [("sign", "mldsa65"), ("sign", "mldsa44"), ("sign", "mldsa87")],
+        )
+
+    def test_loaded_root_signing_calls(self):
+        source = """
+            const Alias: type = Identity;
+            const Identity = @import("root_signing_identity.zig").State;
+            test "fixture" { _ = try root.sign(&digest); }
+            fn issue() !void {
+                _ = try self.root.sign(&hash(a, b),);
+                _ = try @field(key, "sign")(.{a, b});
+                _ = try Alias.sign(key, message);
+                const issueFn = Identity.sign;
+                _ = try pq.sign(message, domain);
+                _ = .sign;
+            }
+        """
+        self.assertEqual(
+            list(root_signing_calls(source)),
+            [("issue", name) for name in ("root", "key", "Alias", "Identity")],
+        )
+
+    def test_loaded_root_signer_inventory(self):
+        # Counting primitive KeyPair references alone misses new proof issuance
+        # via an existing signing identity. Include every one-argument sign
+        # call regardless of receiver type, including delegated signers.
+        actual = [
+            (path.relative_to(ROOT).as_posix(), owner, receiver)
+            for path in ROOT.glob("*/src/**/*.zig")
+            for owner, receiver in root_signing_calls(path.read_text())
+        ]
+        server = "antfly/src/"
+        meta = server + "metadata/"
+        lifecycle = meta + "sql/relation_lifecycle/"
+        transport = server + "raft/transport/"
+        reviewed = {
+            "antfly-embedded/src/storage/db/relational/schema_change/schema_root_contract.zig": [
+                ("signQualified", "root")
+            ],
+            server + "api/kernel_owner_source.zig": [("attestRelationBoot", "request")],
+            server + "api/relational_fk_generation_publication.zig": [
+                ("signNative", "root")
+            ],
+            server + "data/managed_replica.zig": [
+                ("managedFileWorkRequest", "request")
+            ],
+            server + "data/runtime.zig": [("approveCheckpointActivation", "ed")],
+            meta + "managed_replica_cohort.zig": [("sign", "root")],
+            meta + "store_root_attestation.zig": [("sign", "root")],
+            meta + "fk_initial_retirement_wire.zig": [("sign", "root")],
+            meta + "detached_proof.zig": [("sign", "root")],
+            meta + "managed_table_file.zig": [
+                ("offer", "root"),
+                ("sign", "root"),
+                ("sign", "root"),
+            ],
+            meta + "standalone_native_owner.zig": [
+                ("sign", "root"),
+                ("signHybrid", "result"),
+            ],
+            meta + "native_primary_readiness.zig": [("sign", "root")],
+            meta + "replication_initialization_attestation.zig": [("signRoot", "root")],
+            meta + "owner_root_attestation.zig": [("signRoot", "root")],
+            meta + "store_root_enrollment.zig": [
+                ("signWithReplacement", "legacy"),
+                ("signWithReplacement", "root"),
+            ],
+            meta + "fk_initial_retirement_auth.zig": [("signRoot", "root")],
+            meta + "schema_validation/source_outbox.zig": [("save", "root")],
+            lifecycle + "attestation.zig": [("sign", "root"), ("signHybrid", "next")],
+            lifecycle + "boot_wire.zig": [("sign", "root")],
+            transport + "managed_cohort.zig": [
+                (owner, "signer")
+                for owner in (
+                    "acceptOpen",
+                    "requestCheckpointActivation",
+                    "acceptRotationReadiness",
+                    "requestRotationReadiness",
+                    "acceptRowActivation",
+                    "establish",
+                    "collectRowActivation",
+                    "collectRowActivation",
+                    "deliver",
+                )
+            ],
+            transport + "managed_snapshot_peer.zig": [
+                ("respond", "root"),
+                ("respond", "root"),
+                ("negotiateProof", "root"),
+                ("negotiateProof", "root"),
+                ("negotiateProof", "root"),
+            ],
+            # Out-of-line fixtures also run through the scanner.
+            meta + "storage/apply_store.zig": [("testSchemaRootAdoption", "root")],
+            meta + "schema_validation/ledger.zig": [
+                ("adoptionRequest", ")"),
+                ("nativeAdoptionRequestForHeader", ")"),
+            ],
+            lifecycle + "restore_terminal.zig": [
+                ("testTerminalReopen", "replacement"),
+                ("testTerminalReopen", "last"),
+                ("get", "before"),
+                ("get", "before"),
+                ("get", "other"),
+            ],
+            lifecycle + "target_images.zig": [
+                ("testArchiveAcceptance", receiver)
+                for receiver in ("adopted", "later", "reused", "invalid")
+            ],
+        }
+        self.assertCountEqual(
+            actual,
+            [
+                (path, owner, receiver)
+                for path, calls in reviewed.items()
+                for owner, receiver in calls
+            ],
         )
 
     def test_primitive_signer_inventory(self):
@@ -943,6 +1107,10 @@ class HybridProofPolicy(unittest.TestCase):
                 # The existing primitive signer inventory covers all of pkg.
                 if tree != ROOT:
                     observed.extend(
+                        (name, owner, "sign:" + receiver)
+                        for owner, receiver in root_signing_calls(source)
+                    )
+                    observed.extend(
                         (name, owner, "sign:" + kind)
                         for owner, kind in primitive_proof_operations(
                             source, signing=True
@@ -956,6 +1124,11 @@ class HybridProofPolicy(unittest.TestCase):
             [
                 (tls, "verifyMldsa87", "mldsa87"),
                 (tls, "verifyEd25519", "ed25519"),
+                # Conditional cursors use a scoped HMAC. The tile operation
+                # is the numeric sign function.
+                ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self"),
+                ("lib/objectstore/src/conditional_root.zig", "replace", "sign:self"),
+                ("lib/tile/src/vmath.zig", "erfF64", "sign:math"),
             ],
         )
 
