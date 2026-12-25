@@ -80,3 +80,38 @@ def test_live_sampling_cpu_and_waiting():
     assert any(s["states"].get("waiting") for s in samples)
     if sys.platform == "darwin":
         assert all(s["runqueue_ns"] is None for s in samples)
+
+
+def test_incident_sampler_freezes_first_stall_with_bounded_tail(tmp_path):
+    from profile_execution import IncidentTrigger
+
+    path = tmp_path / "execution.log"
+    slow = b'{"event":"slow_operation","wall_ns":2,"inclusive_wall_ns":50,"query":"secret"}\n'
+    path.write_bytes(slow)
+
+    class Fixture:
+        n = 0
+
+        def identity(self):
+            return 77
+
+        def threads(self):
+            self.n += 1
+            with path.open("ab") as out:
+                if self.n == 1:
+                    out.write(b"x" * 9000 + slow)
+                if self.n == 4:
+                    out.write(slow[:-2])
+                if self.n == 5:
+                    out.write(slow[-2:] + slow)
+            yield 42, ("waiting", self.n, None)
+
+    with path.open("rb") as stream:
+        fixture = Fixture()
+        history = list(
+            capture(fixture, 10, 0, 4, trigger=IncidentTrigger(stream, 50), after=2)
+        )
+    assert fixture.n == 7
+    assert len(history) == 4
+    assert [i for i, s in enumerate(history) if s.get("incident_observed")] == [1]
+    assert "secret" not in json.dumps(history)

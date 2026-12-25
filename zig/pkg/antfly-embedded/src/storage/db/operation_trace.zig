@@ -267,15 +267,22 @@ pub const Span = struct {
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {
-        self.emit(execution, null);
+        self.emit(execution, null, true);
     }
 
     pub fn finishAdmission(self: Span, admission: ?Admission) void {
         if (admission) |stats| metrics.recordRetries(stats);
-        self.emit(null, admission);
+        self.emit(null, admission, true);
     }
 
-    fn emit(self: Span, execution: ?Execution, admission: ?Admission) void {
+    /// Checkpointed consensus holds the peer lock during durable application.
+    /// Only update counters and the try-only recorder in this critical section.
+    pub fn finishLockedApply(self: Span) void {
+        std.debug.assert(self.op == .consensus_apply and self.apply_index != null);
+        self.emit(null, null, false);
+    }
+
+    fn emit(self: Span, execution: ?Execution, admission: ?Admission, comptime allow_log: bool) void {
         const end = time.monotonicNs();
         const elapsed = end -| self.start_ns;
         const cpu: ?u64 = if (self.thread == std.Thread.getCurrentId() and self.cpu != null)
@@ -290,14 +297,15 @@ pub const Span = struct {
         if (self.queued_ns) |queued| metrics.record(.consensus_queue, queued, false);
         const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed +| (self.queued_ns orelse 0);
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
-        const slow = inclusive >= threshold();
+
         metrics.recordCpu(self.op, cpu);
         _ = flight.recorder().record(.{
             .op = switch (self.op) {
                 .statement_admission => .statement_admission,
                 .temporal_scan => .temporal_scan,
                 .scheduler_wait => .scheduler_wait,
-                .consensus_apply, .consensus_projection => .consensus_apply,
+                .consensus_apply => .consensus_apply,
+                .consensus_projection => .consensus_projection,
                 .consensus_queue => .scheduler_wait,
                 .retained_rpc => .retained_rpc,
                 .retained_rpc_client => .retained_rpc_client,
@@ -314,10 +322,12 @@ pub const Span = struct {
             .wall_ns = elapsed,
             .trace_id = statement,
             .shard = self.shard,
-            .rows = self.rows orelse 0,
+            .rows_or_index = self.apply_index orelse self.rows orelse 0,
             .cpu_ns = cpu,
             .outcome = if (self.failure != null) .failed else .ok,
         }, inclusive >= 5 * std.time.ns_per_s);
+        if (!allow_log) return;
+        const slow = inclusive >= threshold();
         if (!slow and self.failure == null) return;
         var buf: [4096]u8 = undefined;
         const line = encodeOperation(&buf, .{

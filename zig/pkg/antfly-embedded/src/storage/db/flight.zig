@@ -52,6 +52,7 @@ pub const Operation = enum {
     retained_rpc_client,
     shard_execution,
     merge,
+    consensus_projection,
 };
 
 pub const Outcome = enum { ok, cancelled, timeout, unavailable, failed };
@@ -66,8 +67,25 @@ pub const Event = struct {
     // stride at 72 bytes on 64-bit hosts to retain the full incident window.
     trace_id: u128 align(8) = 0,
     shard: u64 = 0,
-    rows: u64 = 0,
+    // The operation discriminates this slot. Sharing it keeps 128 entries
+    // in both the rolling and incident windows within the 20 KiB budget.
+    rows_or_index: u64 = 0,
     outcome: Outcome = .ok,
+
+    pub fn jsonStringify(self: Event, writer: anytype) !void {
+        const applied = self.op == .consensus_apply or self.op == .consensus_projection;
+        try writer.write(.{
+            .op = self.op,
+            .end_ns = self.end_ns,
+            .wall_ns = self.wall_ns,
+            .cpu_ns = self.cpu_ns,
+            .trace_id = self.trace_id,
+            .shard = self.shard,
+            .rows = if (applied) null else self.rows_or_index,
+            .apply_index = if (applied) self.rows_or_index else null,
+            .outcome = self.outcome,
+        });
+    }
 };
 
 pub const View = enum { recent, incident };
@@ -204,7 +222,7 @@ pub const Recorder = struct {
 };
 
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v4", Recorder, .{}, false).get();
+    return @import("operation_state.zig").shared("antfly_operation_flight_v5", Recorder, .{}, false).get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {
@@ -310,4 +328,20 @@ test "flight recorder drains a quiet incident once and rearms for the next stall
     // Draining an incident does not clear the rolling pre-trigger history.
     try std.testing.expectEqual(1, copy.trigger_index.?);
     try std.testing.expectEqual(2 + post_trigger, copy.count);
+}
+
+test "flight recorder exports the durable position separately from row counts" {
+    var buf: [512]u8 = undefined;
+    for ([_]Operation{ .consensus_apply, .consensus_projection, .temporal_scan }) |op| {
+        var out = std.Io.Writer.fixed(&buf);
+        try std.json.Stringify.value(Event{ .op = op, .wall_ns = 10, .end_ns = 20, .rows_or_index = std.math.maxInt(u64) }, .{}, &out);
+        const decoded = try std.json.parseFromSlice(struct {
+            rows: ?u64,
+            apply_index: ?u64,
+        }, std.testing.allocator, out.buffered(), .{ .ignore_unknown_fields = true });
+        defer decoded.deinit();
+        const scan = op == .temporal_scan;
+        try std.testing.expectEqual(if (scan) @as(?u64, std.math.maxInt(u64)) else null, decoded.value.rows);
+        try std.testing.expectEqual(if (!scan) @as(?u64, std.math.maxInt(u64)) else null, decoded.value.apply_index);
+    }
 }

@@ -1447,6 +1447,16 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 defer first.deinit(a);
                 try std.testing.expectEqual(@as(u16, 201), first.status);
                 try std.testing.expectEqual(before + 1, try sink.appliedIndex(cfg.group));
+                const flight = @import("antfly_local_sources").api_query_contract.operation_trace.flight;
+                var recent: flight.Snapshot = undefined;
+                try std.testing.expect(flight.recorder().snapshot(.recent, &recent));
+                for (recent.items()) |sample| {
+                    if (sample.op != .consensus_apply or sample.shard != cfg.group or sample.rows_or_index != gate.index) continue;
+                    if (sample.wall_ns < 9 * std.time.ns_per_s) continue;
+                    try std.testing.expectEqual(flight.Outcome.ok, sample.outcome);
+                    if (sample.cpu_ns) |cpu| try std.testing.expect(cpu < sample.wall_ns / 2);
+                    break;
+                } else return error.MissingParkedApplySample;
             }
             const after = before + if (pass == 0) @as(u64, 1) else 0;
             var replay = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment });
@@ -3616,7 +3626,15 @@ const QuePaxaWorkHandoff = struct {
         }
         try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, current_mount));
         try std.testing.expectEqualDeep(next, (try voter_wal.Generation.read(io, replica_dir)).?);
+        const flight = @import("antfly_local_sources").api_query_contract.operation_trace.flight;
+        const started_ns = @import("antfly_platform").time.monotonicNs();
         try lagging.replica.peer.applyThrough(pending.index, &lagging.replica.checkpoint, 1);
+        var history: flight.Snapshot = undefined;
+        try std.testing.expect(flight.recorder().snapshot(.recent, &history));
+        for (history.items()) |sample| {
+            if (sample.op == .consensus_apply and sample.end_ns >= started_ns and
+                sample.shard == group and sample.rows_or_index == pending.index and sample.outcome == .ok) break;
+        } else return error.MissingCheckpointApplySample;
         try std.testing.expectEqual(pending.index, try lagging.replica.appliedIndex());
         try std.testing.expect(lagging.host.compactionNeedsReconciliation(group, current_mount));
     }

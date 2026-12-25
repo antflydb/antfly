@@ -19,9 +19,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 from threading import Barrier, Event, Lock
 
 import pytest
@@ -1192,8 +1195,13 @@ def test_slow_operation_summary_keeps_measurements_together():
 
 
 def test_queued_worker_dominates_shorter_inclusive_operation():
-    base = dict(event="slow_operation", operation="consensus_apply")
-    delayed = dict(wall_ns=1, queued_ns=100, inclusive_wall_ns=101, apply_index=7)
+    base = {"event": "slow_operation", "operation": "consensus_apply"}
+    delayed = {
+        "wall_ns": 1,
+        "queued_ns": 100,
+        "inclusive_wall_ns": 101,
+        "apply_index": 7,
+    }
     rows = [
         json.dumps(dict(base, **delayed)),
         json.dumps(dict(base, wall_ns=80, inclusive_wall_ns=85, apply_index=9)),
@@ -2890,6 +2898,49 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         )
 
 
+@contextmanager
+def sample_parked_worker(server):
+    if os.getenv("ANTFLY_LOG_FLIGHT_RECORDER") != "1" or sys.platform not in (
+        "darwin",
+        "linux",
+    ):
+        yield
+        return
+    # This process belongs to the disposable local fixture. Preserve only
+    # thread-state summaries surrounding the first ten-second stall.
+    sampler = Path(__file__).resolve().parents[3] / "scripts" / "profile_execution.py"
+    with subprocess.Popen(
+        [
+            sys.executable,
+            str(sampler),
+            str(server.data_proc.pid),
+            "--incident-log",
+            str(server.data_log_path),
+            "--trigger-ms",
+            "9000",
+            "--capacity",
+            "64",
+            "--after",
+            "4",
+            "--seconds",
+            "60",
+        ],
+        stdout=subprocess.PIPE,
+    ) as child:
+        try:
+            yield
+            output, _ = child.communicate(timeout=10)
+            assert child.returncode == 0
+            samples = [json.loads(row) for row in output.splitlines()]
+            assert 5 < len(samples) <= 64
+            assert samples[-5].get("incident_observed")
+            assert any(s["thread_cpu_ns"] is not None for s in samples)
+            assert any(s["states"].get("waiting") for s in samples)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+
+
 @pytest.mark.skipif(
     os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
@@ -2969,7 +3020,11 @@ def test_ordered_storage_managed_isolation(stateful_api):
             timeout=40,
         )
 
-    with api._server.data_log_path.open("rb") as trace, ThreadPoolExecutor(1) as pool:
+    with (
+        sample_parked_worker(api._server),
+        api._server.data_log_path.open("rb") as trace,
+        ThreadPoolExecutor(1) as pool,
+    ):
         trace.seek(0, 2)
         pending = pool.submit(write)
         deadline = time.monotonic() + 25
@@ -3071,7 +3126,8 @@ def parked_worker_recorded(evidence, operation, group, position):
             captured.update(
                 (sample["end_ns"], sample["wall_ns"])
                 for sample in event["events"]
-                if sample["op"] == "consensus_apply"
+                if sample["op"] == operation
+                and sample.get("apply_index") == position
                 and sample.get("shard") == group
                 and sample["wall_ns"] >= 9_000_000_000
             )

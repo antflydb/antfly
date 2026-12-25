@@ -122,6 +122,15 @@ time. A timeout can precede the worker completion record. An unavailable
 backlog sample means the diagnostic could not acquire the driver
 immediately. It does not imply an empty queue.
 
+QuePaxa records each entry application and each retry of a pending
+checkpoint completion under the peer lock. Both contribute to
+`consensus_apply`. They update counters and the flight recorder only.
+Formatting and log I/O stay outside the peer lock. No executor queue
+delay is inferred on that synchronous path. Recorder entries distinguish
+projection from apply and expose the unsigned position as `apply_index`.
+The operation selects whether one numeric field stores a row count or
+a position, keeping both recorder windows within 20 KiB.
+
 For acquisition, the slowest wave reports the last worker's shard,
 queue delay, backend wait, backoff and thread CPU where available.
 Capture failure counters distinguish routing, admission, fencing,
@@ -153,6 +162,18 @@ Linux reports runnable delay when scheduler accounting is available.
 macOS reports null for this metric. State counts include idle workers.
 This sampler cannot identify a blocked call stack or charge a wait to a
 specific request. Run performance controls without sampling.
+
+To preserve samples around a slow operation use
+`python3 scripts/profile_execution.py PID --seconds 600 --incident-log data.log --trigger-ms 5000 --after 32`.
+Use the local execution log for that process. Sampling starts at the end
+of the open file and ignores old records. The first qualifying completed
+slow operation marks the observation where it was noticed. The sampler
+retains up to 32 subsequent samples in the same bounded history and
+exits. The marker can lag completion due to logging or polling delays.
+No marker means the sampler reached its duration or the process ended
+before it observed a match. The file must remain open without rotation.
+Events below the server log threshold cannot trigger the sampler.
+Oversized lines are skipped. Log contents never appear in sampler output.
 
 #### Incremental diagnostics comparison on main
 
@@ -243,7 +264,16 @@ separately from the fixture's correctness checks.
   histograms. The first attempt lacked a metrics listener and could
   not drain the incident. The fixture now enables one for the recorder.
   Run 1777 passed the one- and two-shard deadline cases.
-- [ ] Repeat isolation on QuePaxa and demonstrate bounded profiling
+- [x] Run 1780 passed 195 tests across 144 steps including the mounted
+  QuePaxa durable position check, replica restart and the 20 KiB bound.
+  Runs 1781 and 1782 matched Raft commit and projection events to
+  the correct index, timestamp and group, with pre- and post-trigger
+  process samples captured for both.
+- [x] Run 1784 passed all 33 mounted QuePaxa tests. While the real
+  increment waited ten seconds before application, a sibling wrote and
+  completed its read barrier. Verified the original group's slow apply
+  duration, outcome, position and low thread CPU when available.
+- [ ] Demonstrate bounded profiling
   overhead under identical load. These Raft checks exercise a sleeping
   worker, not the cause of the intermittent release timeout.
 
@@ -275,6 +305,23 @@ separately from the fixture's correctness checks.
   alignment. All 192,909 reacquisitions were disjoint windows. None
   were attributed to missing windows, physical replay or a requested
   floor. A competing compiler invalidated the timing comparison.
+- [ ] At a fixed 100 ms minimum reader period, run 1778 on `9c9af56d4b`
+  completed 4,481 correct reads and 1,200 replacements with no compiler
+  overlap. Admission, materialized, exact and confirmed commit p99 were
+  214, 221.5, 487.7 and 196.9 ms. Two recovery reads were unavailable.
+  Run 1779 on `02928bd926` completed 6,269 correct reads. Another compiler
+  overlapped 29 samples, excluding this run from performance comparisons.
+  A write measured 1,547 ms wall and 6.2 ms calling thread CPU with zero
+  instrumented backend wait. This cannot identify the cause of the delay.
+- [ ] Run 1783 completed the fixed-period pair with 1778. No compiler
+  overlap. On `02928bd926`, 6,705 correct reads (32.86/s) and 1,200
+  replacements. Two unavailable recovery reads. The four p99s were
+  200.5, 227.4, 527.2 and 704 ms. A 1,034 ms admission included 723 ms
+  of alignment backoff with 154 disjoint repins and no physical lag.
+  A 2,190 ms write used 10.4 ms calling thread CPU. Write tail latency
+  regressed versus the 196.9 ms control. These are two consistency
+  builds with different scheduling and trace plumbing, not upstream
+  baselines. Isolate those variables before attributing causation.
 - [ ] Verify query-to-scan identity across retries, failure-side admission
   details, client and owner spans, metadata metrics and removal of the
   extra scheduling floor between slices of one sweep.

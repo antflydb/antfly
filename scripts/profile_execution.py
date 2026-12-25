@@ -126,8 +126,49 @@ def summarize(previous, current):
     }
 
 
-def capture(source, seconds, period_ms, capacity):
+class IncidentTrigger:
+    """Tail a local execution log, retaining no log text or request data."""
+
+    def __init__(self, stream, threshold_ns):
+        self.stream = stream
+        stream.seek(0, os.SEEK_END)
+        self.threshold_ns = threshold_ns
+        self.skipping = False
+
+    def poll(self):
+        # Limit bytes examined per observation even if writers outpace us.
+        for _ in range(32):
+            offset = self.stream.tell()
+            line = self.stream.readline(8192)
+            if not line:
+                return False
+            if not line.endswith(b"\n"):
+                if len(line) == 8192:
+                    self.skipping = True
+                    continue
+                self.stream.seek(offset)
+                return False
+            if self.skipping:
+                self.skipping = False
+                continue
+            pos = line.find(b'{"event":"slow_operation"')
+            if pos < 0:
+                continue
+            try:
+                record = json.loads(line[pos:])
+            except (ValueError, RecursionError):
+                continue
+            duration = record.get("inclusive_wall_ns", record.get("wall_ns"))
+            if type(duration) is int and self.threshold_ns <= duration < 2**64:
+                return True
+        return False
+
+
+def capture(source, seconds, period_ms, capacity, *, trigger=None, after=0):
     identity = source.identity()
+    if not 0 <= after < capacity:
+        raise ValueError("post-trigger samples must fit in the history")
+    tail = None
     history = deque(maxlen=capacity)
     previous = {}
     started = last = time.monotonic_ns()
@@ -151,6 +192,13 @@ def capture(source, seconds, period_ms, capacity):
                 **summarize(previous, current),
             }
         )
+        if tail is not None:
+            tail -= 1
+        elif trigger is not None and trigger.poll():
+            history[-1]["incident_observed"] = True
+            tail = after
+        if tail == 0:
+            break
         previous, last = current, now
         remaining = seconds - (now - started) / 1e9
         if remaining <= 0:
@@ -165,7 +213,23 @@ def main():
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--period-ms", type=int, default=100)
     parser.add_argument("--capacity", type=int, default=1200)
+    parser.add_argument(
+        "--incident-log",
+        type=Path,
+        help="watch appended slow operations in a local Antfly log",
+    )
+    parser.add_argument("--trigger-ms", type=int, default=5000)
+    parser.add_argument(
+        "--after", type=int, help="samples to keep after the first slow event"
+    )
     args = parser.parse_args()
+    if args.after is not None and args.incident_log is None:
+        parser.error("--after requires --incident-log")
+    after = min(32, args.capacity // 4) if args.after is None else args.after
+    if not 0 <= after < args.capacity or args.trigger_ms <= 0:
+        parser.error(
+            "require a positive trigger and a post-trigger window smaller than capacity"
+        )
     if not 0 < args.pid < 2**31 or not 0 < args.seconds <= 86400:
         parser.error("provide a positive PID and duration of at most one day")
     if not 20 <= args.period_ms <= 60000 or not 1 <= args.capacity <= 10000:
@@ -173,9 +237,24 @@ def main():
     source = {"linux": Linux, "darwin": Darwin}.get(sys.platform)
     if source is None:
         parser.error("requires Linux or macOS")
-    for sample in capture(
-        source(args.pid), args.seconds, args.period_ms, args.capacity
-    ):
+    stream = None
+    try:
+        trigger = None
+        if args.incident_log:
+            stream = args.incident_log.open("rb")
+            trigger = IncidentTrigger(stream, args.trigger_ms * 1_000_000)
+        history = capture(
+            source(args.pid),
+            args.seconds,
+            args.period_ms,
+            args.capacity,
+            trigger=trigger,
+            after=after,
+        )
+    finally:
+        if stream is not None:
+            stream.close()
+    for sample in history:
         print(json.dumps(sample))
 
 

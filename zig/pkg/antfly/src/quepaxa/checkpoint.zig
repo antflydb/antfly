@@ -620,9 +620,20 @@ pub const CheckpointedApply = struct {
             self.machine.isApplyRetryable(self.group, err));
     }
 
+    fn beginApplySpan(self: *const CheckpointedApply, index: u64) @import("antfly_local_sources").api_query_contract.operation_trace.Span {
+        const Span = @import("antfly_local_sources").api_query_contract.operation_trace.Span;
+        var span = Span.begin(.consensus_apply);
+        span.shard = self.group;
+        span.apply_index = index;
+        return span;
+    }
+
     /// Invoked under the peer's apply lock. Keep the old cursor until
     /// every durable output for this entry has been published.
     pub fn applyEntry(self: *CheckpointedApply, entry: anytype) !void {
+        var span = self.beginApplySpan(entry.slot.index);
+        defer span.finishLockedApply();
+        errdefer span.failure = error.CheckpointApplyFailed;
         const before = try self.appliedIndex(entry.slot.group);
         if (entry.slot.index != try std.math.add(u64, before, 1)) return error.NoncontiguousApplication;
         var completion: PendingCompletion = .{ .index = entry.slot.index, .hash = entry.extendPrefix(self.hash) };
@@ -658,6 +669,9 @@ pub const CheckpointedApply = struct {
     pub fn resumeCompletion(self: *CheckpointedApply, log: anytype) !bool {
         if (self.uncertain) return error.ApplicationRecoveryRequired;
         const completion = if (self.pending_completion) |*pending| pending else return false;
+        var span = self.beginApplySpan(completion.index);
+        defer span.finishLockedApply();
+        errdefer span.failure = error.CheckpointApplyFailed;
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         if (log.config.group != self.group or log.config.application != self.application or
