@@ -5957,6 +5957,8 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
 @pytest.mark.parametrize(
     "case",
     [
+        "bounded_set",
+        "bounded_changed",
         "shared",
         "separate_keys",
         "changed_first_ref",
@@ -5986,6 +5988,20 @@ def test_stage_native_set_publishes_only_complete_selection(
     manifest = json.loads((root / "manifests" / first["sha256"]).read_bytes())
     if case != "same_backup_id":
         manifest["backup_id"] = "weekly"
+    if case.startswith("bounded_"):
+        # One shared catalog and two distinct shard archives. Only the
+        # second shard should need source reads during the second batch.
+        data = b"shard-5.afe"
+        new_digest = hashlib.sha256(data).hexdigest()
+        obj = manifest["objects"][1]
+        old_path = root / "blobs/sha256" / obj["content_sha256"]
+        new_path = old_path.with_name(new_digest)
+        new_path.write_bytes(data)
+        reports[new_path] = dict(reports[old_path], sha256=new_digest)
+        obj["content_sha256"] = new_digest
+        manifest["blobs"][1].update(
+            content_sha256=new_digest, storage_sha256=new_digest
+        )
     encoded = json.dumps(manifest).encode()
     digest = hashlib.sha256(encoded).hexdigest()
     second = dict(
@@ -6027,7 +6043,7 @@ def test_stage_native_set_publishes_only_complete_selection(
                 dict(
                     schema_version=1,
                     manifest_sha256=item["sha256"],
-                    blob_count=len(reports),
+                    blob_count=len(manifest["blobs"]),
                     representation="portable",
                 )
             )
@@ -6106,8 +6122,36 @@ def test_stage_native_set_publishes_only_complete_selection(
         )
     if case == "ambiguous_reference":
         args.extend(["--reference-file", str(root / "refs/daily")])
+    if case.startswith("bounded_"):
+        budget = sum(path.stat().st_size for path in reports) - 1
+        assert staging.main([*args, "--max-copy-bytes", str(budget)]) == 3
+        progress = json.loads(capsys.readouterr().out)
+        assert progress["ref"] == second["ref"]
+        assert progress["copied_blob_bytes"] == budget
+        assert not verified and not scans
+        assert not (dest / "refs").exists()
+        if case == "bounded_changed":
+            (dest / "refs.pending/daily").write_bytes(b"changed")
+            assert staging.main([*args, "--resume"]) == 2
+            assert not (dest / "refs").exists()
+            assert not verified and not scans
+            return
+        from recovery import staging as workspace
+
+        source_reads = []
+        original_open = workspace.open_pinned
+
+        def track_open(pins):
+            source_reads.append(pins[0][0])
+            return original_open(pins)
+
+        monkeypatch.setattr(workspace, "open_pinned", track_open)
+        args.extend(["--resume", "--max-copy-bytes", "1"])
+        case = "shared"
     status = staging.main(args)
     output = capsys.readouterr()
+    if "--resume" in args:
+        assert source_reads == [new_path]
     if case not in ("shared", "separate_keys"):
         assert status == 2 and not output.out and not dest.exists()
         if case == "mixed_repository_ids":

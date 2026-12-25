@@ -1046,7 +1046,25 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     *recovery_options,
                 ]
                 if interrupt:
-                    # Exit after the first copy without running cleanup handlers.
+                    # Pause one byte short of the final distinct object. Then
+                    # stop after copying that byte without running cleanup.
+                    objects = {
+                        obj["content_sha256"]: obj["logical_size_bytes"]
+                        for name in names
+                        for obj in generations[name][1]["objects"]
+                    }
+                    budget = sum(objects.values()) - 1
+                    pending = subprocess.run(
+                        [*command, "--max-copy-bytes", str(budget)],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                    assert pending.returncode == 3, pending.stderr
+                    progress = json.loads(pending.stdout)
+                    assert progress["status"] == "pending"
+                    assert progress["copied_blob_bytes"] == budget
+                    assert not (destination / "refs").exists()
+                    command.append("--resume")
                     stopped = subprocess.run(
                         [
                             sys.executable,
@@ -1065,7 +1083,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     assert not (destination / "refs").exists()
                     copied = next((destination / "blobs/sha256").iterdir())
                     before = copied.stat()
-                    command.append("--resume")
                 staged = subprocess.run(command, capture_output=True, timeout=45)
                 if interrupt:
                     assert copied.stat().st_ino == before.st_ino

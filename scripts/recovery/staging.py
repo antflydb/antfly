@@ -22,6 +22,8 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+from .authority import open_pinned
+
 
 def sync_directory(path):
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -134,22 +136,24 @@ class NativeStage:
                 stream.write(data[len(prefix) :])
         return self.root / relative
 
-    def blob(self, relative, reader, size):
+    def blob(self, relative, pins, size):
         # The repository verifier authenticates the whole file, including
         # the reused prefix, before any reference becomes visible.
         with self.output(relative, size) as stream:
             offset = stream.seek(0, os.SEEK_END)
-            reader.seek(offset)
             end = size
             if self.limit is not None:
                 end = min(end, offset + self.limit - self.copied)
-            while offset < end:
-                chunk = reader.read(min(end - offset, 1024 * 1024))
-                if not chunk:
-                    raise ValueError("short object")
-                stream.write(chunk)
-                offset += len(chunk)
-                self.copied += len(chunk)
+            if offset < end:
+                with open_pinned(pins) as (reader, _):
+                    reader.seek(offset)
+                    while offset < end:
+                        chunk = reader.read(min(end - offset, 1024 * 1024))
+                        if not chunk:
+                            raise ValueError("short object")
+                        stream.write(chunk)
+                        offset += len(chunk)
+                        self.copied += len(chunk)
         return offset == size
 
     def sync(self):
@@ -160,13 +164,23 @@ class NativeStage:
         # Compare actual names, including their spelling on case-folding
         # volumes. Never publish extra refs from an interrupted workspace.
         self.sync()
-        entries = set()
+        # Consume the expected roster as we enumerate it, without building
+        # a second full tree or retaining unexpected entries in memory.
+        directories = set(self.directories) - {self.root}
         for path, inode in self.directories.items():
             if self.check(path, stat.S_ISDIR).st_ino != inode:
                 raise ValueError("staging directory changed")
-            entries.update(path.iterdir())
-        if entries != (self.files | set(self.directories)) - {self.root}:
-            raise ValueError("unexpected staged entries")
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    child = path / entry.name
+                    if child in directories:
+                        directories.remove(child)
+                    elif child in self.files:
+                        self.files.remove(child)
+                    else:
+                        raise ValueError("unexpected staged entry")
+        if self.files or directories:
+            raise ValueError("missing staged entries")
         if not validate():
             raise ValueError("recovery inputs changed")
         if not self.published:

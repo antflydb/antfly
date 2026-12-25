@@ -25,7 +25,6 @@ from pathlib import Path
 
 from recovery.authority import (
     load_recovery_profiles,
-    open_pinned,
     pin_file,
     read_pinned,
 )
@@ -131,12 +130,10 @@ def stage(args):
     ).hexdigest()
     workspace = NativeStage(destination, plan, args.resume, args.max_copy_bytes)
     with workspace.locked():
-        copied, blob_reports = set(), {}
-        results = []
+        copied = {}
+        prepared = []
         for ref in refs:
-            result = stage_generation(
-                args, copies[ref], workspace, observed, copied, blob_reports
-            )
+            result = copy_generation(args, copies[ref], workspace, observed, copied)
             if result is None:
                 workspace.sync()
                 if not current_generations(observed):
@@ -148,8 +145,20 @@ def stage(args):
                     "ref": ref,
                     "copied_blob_bytes": workspace.copied,
                 }
-            results.append(result)
-        workspace.publish(lambda: current_generations(observed))
+            prepared.append(result)
+        # No trust survives a restart. Authenticate only when the full set
+        # is present, so pending batches never rescan earlier archives.
+        verified_pins = set()
+        blob_reports = {}
+        results = [
+            verify_generation(
+                args, copies[ref], destination, verified_pins, blob_reports, item
+            )
+            for ref, item in zip(refs, prepared, strict=True)
+        ]
+        workspace.publish(
+            lambda: current_generations(observed) and current_generations(verified_pins)
+        )
         if len(results) == 1:
             return results[0]
         return {
@@ -161,8 +170,7 @@ def stage(args):
         }
 
 
-def stage_generation(args, copy, workspace, observed, copied, blob_reports):
-    destination = workspace.root
+def copy_generation(args, copy, workspace, observed, copied):
     if "recovery_profile" in copy:
         if copy["recovery_profile"] not in args.native_profiles:
             raise ValueError("missing recovery profile")
@@ -189,42 +197,30 @@ def stage_generation(args, copy, workspace, observed, copied, blob_reports):
     signature_path = workspace.metadata(
         attestation_path(copy["manifest_trust"]["generation"], digest), signature
     )
+    observed.append(recovery_generation(signature_path))
     for obj in objects:
         relative = Path("blobs/sha256") / obj["content_sha256"]
+        size = obj["logical_size_bytes"]
+        if relative in copied:
+            if copied[relative] != size:
+                raise ValueError("conflicting shared blob sizes")
+            continue
         source = root / relative
         pins = pin_file(source)
         observed.extend(pins)
-        size = obj["logical_size_bytes"]
-        if type(size) is not int or size <= 0 or pins[0][1][2] != size:
+        if pins[0][1][2] != size:
             raise ValueError("invalid object length")
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
-        if relative in copied:
-            continue
-        copied.add(relative)
-        with open_pinned(pins) as (reader, _):
-            complete = workspace.blob(relative, reader, size)
-        if not complete:
+        copied[relative] = size
+        if not workspace.blob(relative, pins, size):
             return None
-    # Reuse the retirement verifier on the destination, including the
-    # trusted policy, both signatures and every authenticated AFE stream.
-    verified = {}
-    report = verify_native_repository(
-        {**copy, "signature_set": str(signature_path)},
-        args,
-        destination,
-        verified,
-        blob_reports,
-    )
-    if report["status"] != "verified":
-        raise ValueError("unverified recovery inputs")
-    observed.extend(verified[copy["ref"]])
-    # Use the verified blob digests. Shared shards need no additional reads.
-    policy = report["manifest_policy_generation"]
+    # Keep only the commitment and identity between passes. Release the
+    # decoded manifest and member map before processing another generation.
     publication_files = {
         "refs/" + manifest["backup_id"]: ref,
         "seals/" + digest: seal,
-        attestation_path(policy, digest): signature,
+        str(signature_path.relative_to(workspace.root)): signature,
     }
     members = {
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
@@ -237,14 +233,32 @@ def stage_generation(args, copy, workspace, observed, copied, blob_reports):
             "size_bytes": obj["logical_size_bytes"],
             "sha256": content,
         }
+    return manifest["backup_id"], signature_path, generation_digest(members)
+
+
+def verify_generation(args, copy, destination, verified_pins, blob_reports, prepared):
+    backup_id, signature_path, commitment = prepared
+    # Reuse the retirement verifier on the destination, including the
+    # trusted policy, both signatures and every authenticated AFE stream.
+    verified = {}
+    report = verify_native_repository(
+        {**copy, "signature_set": str(signature_path)},
+        args,
+        destination,
+        verified,
+        blob_reports,
+    )
+    if report["status"] != "verified":
+        raise ValueError("unverified recovery inputs")
+    verified_pins.update(verified[copy["ref"]])
     return {
         "version": 1,
         "status": "staged",
         "ref": copy["ref"],
         "inventory_sha256": args.inventory_sha256,
-        "manifest_sha256": digest,
-        "generation_sha256": generation_digest(members),
-        "backup_id": manifest["backup_id"],
+        "manifest_sha256": copy["sha256"],
+        "generation_sha256": commitment,
+        "backup_id": backup_id,
         "manifest_policy_generation": report["manifest_policy_generation"],
         "manifest_trust": report["manifest_trust"],
         "verified_object_count": report["verified_object_count"],

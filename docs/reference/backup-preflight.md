@@ -881,7 +881,12 @@ For bounded transfers, add `--max-copy-bytes N` with a positive byte
 count. Each invocation copies at most N new blob bytes. Metadata and
 verification reads are outside this budget. Exit 3 with `status: pending`
 reports the current inventory ref and `copied_blob_bytes` for this call.
-No refs are published while pending.
+No refs are published while pending. Staging verifies signatures and
+archive contents only once all selected blobs have been copied. A pending
+result therefore supplies no evidence of successful authentication.
+Resuming checks the source metadata again and opens only the source
+blobs with missing bytes. The final invocation needs enough time to
+verify the complete staged selection.
 
 If staging stops before completion, repeat the command with `--resume`
 and the same approved inventory digest, ordered references, reference
