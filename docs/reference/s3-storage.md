@@ -117,9 +117,11 @@ private CA rules. Configure each provider independently.
 | Azure Blob Storage | `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_BLOB_TLS_CA_FILE` |
 
 For example, set `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require
-HTTPS for both the storage API and the upload endpoint. A resumable
-upload initiated over HTTPS also requires an HTTPS session URL. These
-settings apply to object data requests. Qualify credential issuance,
+HTTPS for both the storage API and the upload endpoint. For resumable uploads,
+the session URL must use the upload endpoint’s scheme, host and effective
+port. A proxy must return a session URL on that same origin. Antfly rejects
+a different origin before sending any chunks or cancellation requests.
+These settings apply to object data requests. Qualify credential issuance,
 KMS, external proxies and operator tools separately.
 
 ### Token issuer TLS

@@ -626,6 +626,19 @@ pub const JsonApiClient = struct {
         const url = location orelse return error.MissingResumableUploadLocation;
         if (std.ascii.startsWithIgnoreCase(initial, "https://") and
             !std.ascii.startsWithIgnoreCase(url, "https://")) return error.TlsKeyExchangePolicyMismatch;
+        // Chunk writes and cancellation reuse the original authorization.
+        // Bind both to the upload origin, even when a different host would
+        // satisfy the same TLS minimum. Keep the opaque session query intact.
+        const source = std.Uri.parse(initial) catch return error.InvalidArgument;
+        const session = std.Uri.parse(url) catch return error.InvalidArgument;
+        const https = std.ascii.eqlIgnoreCase(source.scheme, "https");
+        const default_port: u16 = if (https) 443 else 80;
+        if ((!https and !std.ascii.eqlIgnoreCase(source.scheme, "http")) or
+            !std.ascii.eqlIgnoreCase(source.scheme, session.scheme) or
+            session.user != null or session.password != null or session.fragment != null or
+            source.port orelse default_port != session.port orelse default_port or
+            !std.ascii.eqlIgnoreCase((source.host orelse return error.InvalidArgument).percent_encoded, (session.host orelse return error.InvalidArgument).percent_encoded))
+            return error.InvalidArgument;
         return url;
     }
 
@@ -2087,7 +2100,7 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
         calls: usize = 0,
         mutate: ?std.Io.File = null,
         aborted: bool = false,
-        location: []const u8 = "https://upload.example/session-1",
+        location: []const u8 = "https://storage.googleapis.com/session-1",
 
         fn request(
             ctx: ?*anyopaque,
@@ -2121,7 +2134,7 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
                         break :blk .{ .status = 204, .body = try request_alloc.alloc(u8, 0) };
                     }
                     try std.testing.expectEqual(HttpMethod.PUT, method);
-                    try std.testing.expectEqualStrings("https://upload.example/session-1", url);
+                    try std.testing.expectEqualStrings("https://storage.googleapis.com/session-1", url);
                     try std.testing.expectEqualStrings("resumable-payload", body.?);
                     break :blk .{
                         .status = 200,
@@ -2152,6 +2165,24 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
     state.calls = 0;
     try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, gcs_client.putObjectWithSha256Metadata(alloc, "bucket", "backup/segment", "payload", .{}, &@as([64]u8, @splat('a'))));
     try std.testing.expectEqual(1, state.calls);
+
+    for ([_][]const u8{
+        "https://upload.example/session-1",
+        "https://storage.googleapis.com:8443/session-1",
+        "https://user@storage.googleapis.com/session-1",
+        "https://storage.googleapis.com/session-1#fragment",
+        "/session-1",
+    }) |location| {
+        const failure = if (location[0] == '/') error.TlsKeyExchangePolicyMismatch else error.InvalidArgument;
+        state = .{ .location = location };
+        try std.testing.expectError(failure, gcs_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0));
+        try std.testing.expectEqual(1, state.calls);
+        state.calls = 0;
+        try std.testing.expectError(failure, gcs_client.putObjectWithSha256Metadata(alloc, "bucket", "backup/segment", "payload", .{}, &@as([64]u8, @splat('a'))));
+        try std.testing.expectEqual(1, state.calls);
+    }
+    const continuation = "https://STORAGE.googleapis.com:443/session?upload_id=a%2Fb";
+    try std.testing.expectEqualStrings(continuation, try JsonApiClient.resumableSessionUrl(cfg.upload_endpoint, continuation));
 
     const writable = try std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_write });
     defer writable.close(io);
@@ -2531,11 +2562,11 @@ test "json api client persists informational caller SHA-256 metadata" {
                 try std.testing.expect(std.mem.indexOf(u8, url, "uploadType=resumable") != null);
                 try std.testing.expect(std.mem.indexOf(u8, body.?, "\"antfly_sha256\":\"" ++ checksum ++ "\"") != null);
                 try std.testing.expectEqualStrings("application/json", content_type.?);
-                return try transportResponseAlloc(request_alloc, 200, "", null, null, "https://upload.example/session");
+                return try transportResponseAlloc(request_alloc, 200, "", null, null, "https://storage.googleapis.com/session");
             }
             try std.testing.expectEqual(@as(usize, 2), self.calls);
             try std.testing.expectEqual(HttpMethod.PUT, method);
-            try std.testing.expectEqualStrings("https://upload.example/session", url);
+            try std.testing.expectEqualStrings("https://storage.googleapis.com/session", url);
             try expectHeader(headers, "Content-Range", "bytes 0-4/5");
             try std.testing.expectEqualStrings("hello", body.?);
             return try transportResponseAlloc(

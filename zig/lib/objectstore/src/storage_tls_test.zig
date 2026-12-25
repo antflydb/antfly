@@ -63,19 +63,32 @@ fn fixtureAuth(comptime azure: bool, endpoint: []const u8, ca: []const u8) !(if 
 }
 
 fn checkAuthorization(info: httpx.testing_mod.RequestInfo) !void {
-    const expected = if (std.mem.startsWith(u8, info.path, "/storage/")) "Bearer google-fixture" else "Bearer azure-fixture";
+    const expected = if (std.mem.startsWith(u8, info.path, "/storage/") or std.mem.startsWith(u8, info.path, "/upload/")) "Bearer google-fixture" else "Bearer azure-fixture";
     try std.testing.expectEqualStrings(expected, info.header("Authorization") orelse return error.TestUnexpectedResult);
+}
+
+fn checkPublication(info: httpx.testing_mod.RequestInfo) !void {
+    try checkAuthorization(info);
+    try std.testing.expectEqualStrings("archive-bytes", info.body);
+    if (info.method == .PUT) {
+        try std.testing.expectEqualStrings("*", info.header("If-None-Match") orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("BlockBlob", info.header("x-ms-blob-type") orelse return error.TestUnexpectedResult);
+    } else {
+        try std.testing.expectEqualStrings("uploadType=media&name=archive&ifGenerationMatch=0", info.query);
+    }
 }
 
 fn serveRequests(server: *httpx.testing_mod.TestServer, count: usize) !void {
     for (0..count) |_| try server.handleOne();
 }
 
-test "GCS and Azure Blob read through a strict hybrid TLS proxy" {
+test "GCS and Azure Blob publish and read through a strict hybrid TLS proxy" {
     const proxy = @import("antfly_platform").env.getenvSlice("ANTFLY_S3_TEST_TLS_PROXY") orelse return error.SkipZigTest;
     try httpx.testing_mod.exerciseStrictTlsProxy(proxy, &.{
         .{ .method = .POST, .path = "/token", .respond = .{ .body = "{\"access_token\":\"google-fixture\",\"expires_in\":3600}" } },
         .{ .method = .POST, .path = "/tenant/oauth2/v2.0/token", .respond = .{ .body = "{\"access_token\":\"azure-fixture\",\"expires_in\":3600}" } },
+        .{ .method = .POST, .path = "/upload/storage/v1/b/bucket/o", .assert_request = checkPublication, .respond = .{ .body = "{\"bucket\":\"bucket\",\"name\":\"archive\",\"generation\":\"7\",\"size\":\"13\"}" } },
+        .{ .method = .PUT, .path = "/bucket/archive", .assert_request = checkPublication, .respond = .{ .status = 201, .headers = &.{.{ .name = "x-ms-version-id", .value = "azure-version" }} } },
         .{ .path = "/storage/v1/b/bucket/o/archive", .assert_request = checkAuthorization, .respond = .{ .body = "gcs" } },
         .{ .path = "/bucket/archive", .assert_request = checkAuthorization, .respond = .{ .body = "azure" } },
     }, checkStorage);
@@ -131,8 +144,18 @@ fn checkStorage(server: *httpx.testing_mod.TestServer, endpoint: []const u8, ca:
         var client = provider.client();
         defer client.deinit();
         try std.testing.expectEqual(httpx.tls.KeyExchangePolicy.require_mlkem1024_mldsa87, provider.owned_httpx.?.client.config.tls_key_exchange);
-        var serving = try io.concurrent(serveRequests, .{ server, @as(usize, if (reject) 1 else 2) });
+        var serving = try io.concurrent(serveRequests, .{ server, @as(usize, if (reject) 1 else 3) });
         defer _ = serving.cancel(io) catch {};
+        const publication = client.putObject("bucket", "archive", "archive-bytes", .{ .if_none_match = true });
+        if (publication) |value| {
+            var receipt = value;
+            defer receipt.deinit(alloc);
+            try std.testing.expect(!reject);
+            try std.testing.expectEqualStrings(if (azure) "azure-version" else "7", receipt.version_id orelse return error.TestUnexpectedResult);
+        } else |err| {
+            if (!reject or (err != error.TlsAlert and err != error.TlsAuthenticationPolicyMismatch)) return err;
+            try std.testing.expect(event.handshake == null);
+        }
         const result = client.getObject("bucket", "archive", .{ .skip_metadata_probe = true });
         if (reject) {
             if (result) |unexpected| {

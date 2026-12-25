@@ -31,7 +31,9 @@ are opt-in via environment variables.
 
 From the `zig` directory, use the loopback proxy with disposable test
 certificates. Google and Azure clients exchange synthetic credentials and
-use the issued bearer tokens to read fixture bytes. The native AWS client
+use the issued bearer tokens for create-only writes and reads. The proxy
+checks the payload and preconditions, and the client checks the returned
+generation or version ID. The native AWS client
 exchanges a fixture web identity for temporary STS credentials. Both the issuer and the
 storage connection require ML-KEM-1024 and ML-DSA-87. Each independently
 rejects classical exchange, ML-KEM-768 and a classical server key.
