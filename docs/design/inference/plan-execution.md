@@ -7180,12 +7180,10 @@ GB10's 1899x ports are in use by other jobs.
 
 ### Not done
 
-- Inkling 2 decode behind its fastest reference: CUDA at 136 tokens (24.1
-  against llama.cpp's 22.0 ms), 3,859 (28.8 against 24.7), 132k (46.3
-  against 41.5) and 510k (117 against vLLM's 84, not re-measured), and Metal
-  at 136 tokens (32.0 against 27.7). CUDA prefill under 8,192 tokens and
-  Metal prefill are fixed (see Inkling 2 Mini prefill and decode against its
-  references).
+- Inkling 2 decode: CUDA is level with llama.cpp at 136 and 3,859 tokens
+  and behind it at 35k and 132k; Metal at 136 tokens is within 1% of
+  llama.cpp's recorded row (see Inkling 2 Mini decode and memory against
+  its references).
 - Decider attention past 8,192 keys and DiffusionGemma's server and depth:
   see Decider and DiffusionGemma at depth on the GB10, and its Not done.
 - Inkling 2 at 1,048,576 tokens,
@@ -7410,21 +7408,236 @@ were back-pressured, not timed).
 
 ### Not done
 
-- Metal decode at 136 tokens: 32.0 against llama.cpp's 27.7 ms, GPU-bound
-  across about 1,400 dispatches a token. Candidates: fewer, wider
-  dispatches for the one-threadgroup residual mixes and gated residuals,
-  and the BF16 bytes above.
-- CUDA decode behind llama.cpp at 136, 3,859 and 132,634 tokens (BF16
-  attention weights; global decode attention at about 200 GB/s) and behind
-  vLLM at 510k (not re-measured this round).
-- CUDA device memory: 23.2 GB at 3,859 tokens (6% over llama.cpp) and
-  27.2 GB at 132k (25% over, unchanged). After each request the device
-  returns to 21.4 GB, so the excess is the request's KV and its 2,304-row
-  workspace; about 1.5 GB of the gap to llama.cpp is BF16 against Q8_0 dense
-  weights (inferred from the shapes).
-- Metal token ids against llama.cpp were not re-run: the GGUF was deleted
-  from wolfspider for disk, and its 17 GB would leave about 16 GB free there.
-  Metal was scored against vLLM instead.
+Superseded by Inkling 2 Mini decode and memory against its references,
+2026-12-25 (below).
+
+## Inkling 2 Mini decode and memory against its references, 2026-12-25
+
+The previous section left Inkling 2 Mini decode behind its fastest
+reference on CUDA at 136, 3,859 and 132,634 tokens and on Metal at 136
+tokens, and CUDA memory 6% (3,859) and 25% (132k) over llama.cpp. This
+round changed three things: the attention projections are stored as Q8
+blocks (one resident copy) on both backends and the Metal vocabulary head
+too; CUDA decode attention shares each key across its three query heads
+from 256 keys and replays from the window instead of 8,192 tokens; and the
+residual depth mixes reduce all sources behind one barrier. "Measured"
+means timed or traced on the named host in this round; "inferred" means
+derived from those measurements.
+
+In short (measured, same session as the references): CUDA decode is
+level with llama.cpp at 136 and 3,859 tokens (21.3 against 21.4 and 22.9
+against 22.9 ms) and ahead of vLLM everywhere, and still behind llama.cpp
+at 35k (27.5 against 27.1) and 132k (42.7 against 41.7). Metal decode at
+136 tokens went from 32.0 to 27.9 ms against llama.cpp's recorded 27.7.
+CUDA device memory fell 1.5 GB and is now under llama.cpp to 35k and 18%
+over at 132k.
+
+### Attention projections as Q8 blocks, one copy
+
+Cause (measured on the GB10, synthetic weights, twelve rotating copies so
+nothing stays in L2): the lossless packed BF16 decode copy of the
+2304×8,600 input projections streams in 137.9 µs and the 3,072×2,304
+output projection in 48.9 µs, both at about 216 GB/s. CUDA also kept the
+checkpoint's BF16 bits resident for cuBLAS prefill, so each attention
+weight was held twice (about 3.5 bytes a weight).
+
+Fix: `dense_bf16_matvec` gains the Q8 block format (`q8_blocks`): 32 INT8
+codes per F16 scale, the scale being the block's absolute maximum over 127
+rounded to F16 and each code the weight over that rounded scale, rounded to
+nearest even and clamped to ±127 (GGUF Q8_0 storage; llama.cpp's file keeps
+these tensors as Q8_0). The same packet order as the BF16 matvec, with the
+two 16-byte halves of each block in separate planes so every warp load is
+contiguous; BF16 activations against the codes in four F32 accumulators,
+scaled once per block. Entries: `antfly_pack_interleaved_q8_block_matvec_tiles`,
+`antfly_dense_interleaved_q8_block_matvec_bf16_{2304,3072}`, the segmented
+and two-to-four-row batch forms, and `antfly_restore_q8_block_tiles_bf16`,
+which writes the BF16 products of code and scale row-major for the
+prefill GEMMs into a 54 MB model-owned scratch. Serving packs the
+projections once and frees the checkpoint bits (`Layer.raw_released`);
+training and adapter loads keep BF16. The same blocks, computed by
+`inkling2_attention_weights.quantizeQ8Blocks`, feed Metal's existing GGUF
+Q8_0 projection programs (`interleaved_q8_0`) for the attention
+projections and, on Metal only, the vocabulary head (CUDA's head keeps its
+exact BF16 refinement over the Q4 shortlist). Global layers' dynamic tap
+projections are Q8 on Metal (packed with the others) and BF16 on CUDA.
+`ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` restores the BF16 storage on both
+backends; `ANTFLY_INKLING2_METAL_BF16_HEAD=1` keeps Metal's head BF16.
+
+Microbenchmark (measured, same harness): input projections 137.9 → 97.6 µs,
+output projection 48.9 → 34.3 µs, both still at about 216–219 GB/s, about
+2.6 ms a token over 48 visits (inferred). Restore cost (inferred from the
+prefill rows): about 15 ms a 2,304-row chunk.
+
+### CUDA decode attention below 8,192 tokens
+
+Cause (measured, the same harness with the GB10 paged layout, eight
+visits): below 4,096 keys eager decode used `parallel_chunks`, one block
+per query head, which reads each key three times; between the window and
+8,192 tokens decode did not replay at all. At 3,859 keys the per-head
+program takes 2.32 ms for the eight global visits and 0.82 ms per eight
+sliding visits; the shared program (one block per KV head) takes 1.41 and
+0.46 ms, with bit-identical partials (compared byte for byte at 136 to
+8,000 keys). It is level at 136 keys and twice as fast from 512.
+
+Fixes: eager decode takes the shared program from 256 keys
+(`sharedDecodePosition`), and the rolling replay graph is captured from the
+window (1,024) instead of 8,192, since the shared program takes any key
+tile. The global entry also overlaps loads with the serial value pass: nine
+loader warps fill one 48-key tile while the three head warps consume the
+previous one (`page16_pipelined_decode`, lib/tile
+`decode_attention_online.zig`). Same scores, weights and ascending-key
+value sums: partials bit-identical at every size tested. Measured on
+contiguous pages: 1.41 → 1.32 ms at 3,859 keys, 5.36 → 5.23 at 35k,
+19.6 → 19.0 at 132k (221 → 228 GB/s), 83.3 → 80.2 ms at 510k; on scattered
+page tables the old program fell to 54–112 GB/s and the new one held
+174–227. Splitting the 132k range 64 to 192 ways measured no change: the
+kernel is at the GB10's streaming rate.
+
+### Residual depth mixes
+
+The serving mix (Metal `antfly_residual_mix_bf16`, CUDA `residual_weights`
+behind `antfly_mix_residual_blocks_rms_bf16` and three siblings) reduced
+each source's dot and square with two four-warp reductions and their
+barriers in turn. They now accumulate every source per thread first and
+publish all warp partials behind one barrier; each value keeps
+`antfly_block_sum4`'s order. CUDA outputs were compared against the
+previous PTX on the GB10: bit-identical for one to eight sources with and
+without the added row (32 configurations). Effect on decode (measured on
+the M4 Max): 29.1 → 28.1 ms at 136 tokens in one session, but a later
+session measured the same binary state at 29.1, so the gain is within
+session noise (about 1 ms); on CUDA no change was visible.
+
+### Results
+
+CUDA, the GB10 (glowworm), release build of this branch, one session
+(`ours-q8`, then `ours-bf16` = the same binary with
+`ANTFLY_INKLING2_LOSSLESS_ATTENTION=1`, then llama.cpp v1.2.0 with
+`-c 140000`, then vLLM 0.35.0 at `--gpu-memory-utilization 0.4`), 64
+greedy tokens, medians of three warm requests (one at 132k for llama.cpp),
+no other tenant:
+
+| Prompt tokens | Decode ms a token: previous section → ours / BF16 rollback / vLLM / llama.cpp | Prefill ms: ours / BF16 rollback / vLLM / llama.cpp |
+| ---: | --- | --- |
+| 136 | 24.1 → **21.3** / 24.5 / 25.9 / 21.4 | 199 / 184 / 204 / 321 |
+| 3,859 | 28.8 → **22.9** / 26.2 / 27.2 / 22.9 | 1,133 / 1,130 / 1,374 / 3,118 |
+| 35,224 | 30.6 → 27.5 / – / 31.4 / **27.1** | 10,509 / – / 12,934 / 33,040 |
+| 132,634 | 46.3 → 42.7 / – / 44.5 / **41.7** | 49,879 / – / 61,686 / 243,827 |
+
+The BF16 rollback isolates the projections: Q8 blocks save 3.2 ms a token
+at 136 and 3.3 at 3,859; the attention and replay change saves 2.6 ms at
+3,859 (28.8 → 26.2 with BF16 projections). llama.cpp measured faster today
+than in the previous section (22.0 → 21.4, 24.7 → 22.9, 31.1 → 27.1, 41.5
+→ 41.7), so the 136 and 3,859 rows are a tie within 0.5%, not a lead. The
+Q8 restore costs prefill about 15 ms a chunk (184 → 199 ms at 136 tokens),
+which leaves 136-token prefill level with vLLM's 204.
+
+Device memory, MiB (measured: nvidia-smi for ours and llama.cpp; vLLM's
+from its startup log, see below):
+
+| Prompt tokens | Ours: previous → now (idle 21,430 → 19,929) | llama.cpp (`-c 140000`, KV preallocated) | vLLM (inferred, weights + non-torch + activations + committed KV) |
+| ---: | --- | --- | --- |
+| 136 | 21,544 → **20,042** | 21,813 | about 23,000 |
+| 3,859 | 23,169 → **21,676** | 21,823 | about 23,100 |
+| 35,224 | 24,158 → 22,663 | **21,823** | about 25,000 |
+| 132,634 | 27,208 → 25,711 | **21,823** | about 28,500 |
+
+vLLM preallocates its KV pool (`nvidia-smi` shows 45,830–46,480 MiB at
+0.4 utilization), so that number is not its need. Its startup log
+(measured) gives 17.64 GiB for the weights, 19.61 GiB consumed by weights
+and non-torch memory, 0.49 GiB peak activation and 0.06 GiB of CUDA graphs
+in the profile, and 2.31 GiB kept for transient activations after warmup;
+its pool is 26.55 GiB for 459,521 tokens. The table adds 2.31 GiB to 20.16
+and the committed KV implied by the highest "GPU KV cache usage" its
+logger printed during each row (about 17% at 35k, 20% at 132k); that
+counter covers its hybrid block pool and was sampled every 10 s, so the
+vLLM column is an estimate. The smallest `gpu_memory_utilization` that
+serves each row was not searched.
+
+At 132k ours is 18% over llama.cpp. The request adds 5.8 GB to the idle
+19.9 GB: 4.35 GB of global KV (eight global visits × 4 KiB a token), the
+sliding KV and the 2,304-row prefill workspace (about 1.4 GB, inferred).
+Of the idle gap to llama.cpp's fixed part (about 17 GB, inferred from its
+KV growth of 34 KiB a token), 607 MiB is the vision tower llama.cpp's text
+server does not load (measured from the checkpoint header); BF16
+embedding table (880 MiB) and the lossless head plus its Q4 shortlist
+(about 1.1 GB, inferred from the shapes) are the rest.
+
+Metal, the M4 Max (wolfspider), release builds of this branch, three warm
+requests per depth (llama.cpp is the previous sections' recorded row; its
+GGUF is not on wolfspider):
+
+| Prompt tokens | Decode ms a token: previous → Q8 attention → + mixes → + Q8 head / llama.cpp (recorded) | Prefill ms / llama.cpp | Device MiB / llama.cpp footprint + resident |
+| ---: | --- | --- | --- |
+| 136 | 32.0 → 29.1 → 28.1 → **27.9** / 27.7 | **340** / 487 | 18,435 / 18,369 |
+| 3,859 | 34.6 → 31.7 → 30.9 → **30.5** / 43.5 | **8,588** / 9,915 | 18,435 / 21,720 |
+| 35,224 | 37.7 → – → 35.8 → **33.6** / 98.1 | **101,765** / 133,225 | 20,483 / 23,472 |
+
+With `ANTFLY_INKLING2_LOSSLESS_ATTENTION=1` the Q8-attention binary decoded
+in 32.0 and 34.6 ms (the previous section's numbers), and with
+`ANTFLY_INKLING2_METAL_BF16_HEAD=1` the final binary decoded in 29.1 and
+31.8 ms in the same session as its Q8-head row. Decode at 136 tokens is
+within 1% of llama.cpp's recorded 27.7 and not shown ahead; the recorded
+row is from another session. Footprint is reported in 1 GiB steps.
+
+The laptop (also an M4 Max) was offered for a same-session llama.cpp
+row. It was loaded by other sessions: llama.cpp decoded in 31–38 ms at 136
+tokens there (27.7 on wolfspider) and ours was refused by live-memory
+admission (27.1 GB available less the 9.66 GB reserve against 20.5 GB
+requested), so no laptop row is used.
+
+Agreement (measured): vLLM on the GB10 scored the last 64-token
+continuation at each depth teacher-forced, with the exact prompt each
+request answered. At 136 tokens Metal's request runs past the end of the
+message at position 56, so 56 positions are compared there.
+
+| Prompt tokens | Backend | vLLM argmax | Positions that are not (gap, nats) |
+| ---: | --- | ---: | --- |
+| 136 | CUDA | 58 / 61 | 10 (0.212), 17 (0.089), 35 (0.231) |
+| 136 | Metal | 54 / 56 | 30 (0.007), 33 (0.437) |
+| 3,859 | CUDA | 63 / 64 | 0 (0.104) |
+| 3,859 | Metal | 61 / 64 | 0 (0.104), 52 (0.071), 57 (0.100) |
+| 35,224 | CUDA | 63 / 64 | 55 (0.143) |
+| 35,224 | Metal | 64 / 64 | none |
+| 132,634 | CUDA | 60 / 63 | 29 (0.680), 36 (0.222), 39 (0.249) |
+
+Every position that is not vLLM's argmax is within 0.7 nats of it (0.55 in
+the previous section with BF16 projections).
+
+Tests: `CUDA Q8 block attention projections restore, project, segment and
+batch` (synthetic: restore equals a host Q8 reference bit for bit, the
+matvec is within BF16 publication of an f64 sum over the products, sliced,
+segmented and batched forms equal the one-row form);
+`CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the
+BF16 logits` (released checkpoint: raw bits released, more than 1 GiB less
+resident, winners equal to BF16's outside BF16 margins under 0.25, prefill
+against decode); `paged relative decode shares each key across its query
+heads from 256 keys and replays it past the window`; `Inkling Q8 attention
+blocks take an F16 scale and clamp codes to 127`; and `Inkling Metal
+grouped decoder projections match separate released weights` now runs Q8
+and BF16 storage. The initial-replay test now expects every step past the
+window to replay.
+
+### Not done
+
+- CUDA decode at 35k and 132k: 27.5 against 27.1 and 42.7 against 41.7
+  ms (measured). Global decode attention alone runs at the streaming rate
+  in isolation (19.0 ms for eight visits at 132k, measured), and
+  llama.cpp's depth slope (20.3 ms from 136 to 132k) is close to it;
+  ours rises 21.4 ms, so about 1 ms a token at depth is not attributed
+  (no synchronized profile at 132k this round). At 136 and 3,859 tokens
+  CUDA is level with llama.cpp, not ahead. The routed NVFP4 expert
+  projections are the largest remaining share at short depth (about
+  10.4 ms a token at about 163 GB/s in the previous section's profile,
+  inferred), against about 216 GB/s for the projection and attention
+  streams.
+- CUDA device memory 18% over llama.cpp at 132k (above). Candidates:
+  loading the vision tower on first use (607 MiB), the request's 2,304-row
+  prefill workspace, and the BF16 embedding table.
+- Metal decode at 136 tokens: 27.9 against llama.cpp's recorded 27.7,
+  not re-measured in the same session; the laptop was too loaded.
+- Inkling 2 at 510k on CUDA was not re-measured (ours, vLLM); the global
+  attention microbenchmark suggests about 3 ms a token less than before.
+- Metal token ids against llama.cpp were not re-run on a usable host.
 
 ## Decider and DiffusionGemma at depth on the GB10, 2026-12-25
 
