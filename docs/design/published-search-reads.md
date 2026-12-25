@@ -331,7 +331,13 @@ fails, preserve the known commit result without inventing a floor.
 A recovered floor never authorizes skipping foreground delivery.
 
 If a leader cannot validate or schedule the handoff, continue delivery
-in the foreground. Never abort or replay the mutation after commit.
+in the foreground. Require durable follower acknowledgements for that
+delivery. A bare proposal cannot prove that a participant applied the
+decision. A verified receipt arriving after the handoff deadline still
+establishes the minimum revision, but cannot defer delivery. Propagate
+request cancellation through peer lookup and consensus waits. Recovery
+owns any remaining durable decision after the request exits.
+Never abort or replay the mutation after commit.
 Preserve stronger guarantees for `write`, `query` and `full_index`.
 Stable sessions, restores and externally owned decisions retain their
 completion protocols. Qualify decision delivery separately from the
@@ -350,8 +356,11 @@ two slots must rebalance them. Each accepted job records its executor
 for joining. Both executors use the same owner shutdown, cancellation
 and cleanup protocol.
 
-Start the resolution deadline at submission. A hash collision, capacity
-rejection or expired job cannot remove the durable work. A later owner
+Start the resolution deadline at submission. Compare the exact coordinator
+group and transaction ID in a bounded 64-slot table. Hold its lock only
+for duplicate detection and slot reservation. Unrelated IDs that hash to
+the same slot must progress independently. A capacity rejection or expired
+job cannot remove the durable work. A later owner
 can rediscover it. Under pressure a proposal that cannot hand off must
 continue ordinary delivery. This reserve isolates scheduling only.
 Qualification must still include contention for storage and peer RPCs.
@@ -379,10 +388,13 @@ Qualification must still include contention for storage and peer RPCs.
   targets, not measurements. Reject any mixed batch, wrong bucket,
   unauthorized result, avoidable timeout or avoidable 503.
 
-#### Main qualification at `9d32331573` including `d5a7983e95`
+#### Main qualification after upstream `38e1af4a47`
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Independent resolution scheduling | Run 1695 verified that distinct transactions with colliding scheduler hashes can both progress, with exact duplicate suppression | Main component pass |
+| Canceled and late decision reads | Run 1696 passed 89 tests and 143 build steps. Cancellation removed the registered Raft waiter. A late receipt retained the original floor without deferring delivery | Main component pass |
+| Lost handoff response with healthy followers | Run 1697 dropped one successful receipt while background follower delivery was disabled. Raft returned 201, every frontend verified the new hour at the returned minimum and both decisions retired | Main cluster pass |
 | Pinned storage cancellation and cold sort admission | Run 1687 passed 192 tests | Main targeted pass |
 | Verified commit floor independent of worker acceptance | Run 1690 passed 102 build steps and 82 tests, including failed readback and recovered floor | Main targeted pass |
 | Raft proposal, per-write minimum and crash recovery | Run 1691 passed both fixtures, 21 live decisions retired, zero pending. The 20 rotations measured 154 ms proposal p99 and 147 ms minimum-read p99 | Small debug fixture |
@@ -444,9 +456,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1679 passed 19,954 reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
-| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
-| Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1694 passed 27,801 reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
+| No avoidable search failures | 1694 had zero public failures and 32 internal unavailable recovery reads. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
+| Bounded readers with writer progress | 1694 retired 1,224 decisions and overlapped up to 14 commits with one scan. Run 1521 measured peak combined RSS of 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the

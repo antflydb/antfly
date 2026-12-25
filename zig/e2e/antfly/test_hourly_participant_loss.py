@@ -121,13 +121,26 @@ def test_hourly_committed_participant_loss(
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_remote_proposal(request, owner_link_fault, tmp_path, monkeypatch):
+    remote_proposal(request, owner_link_fault, tmp_path, monkeypatch, "remote")
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "fresh",
+    reason="requires the fresh distributed timeline binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
+def test_hourly_lost_receipt_proposal(request, owner_link_fault, tmp_path, monkeypatch):
+    remote_proposal(request, owner_link_fault, tmp_path, monkeypatch, "lost_receipt")
+
+
+def remote_proposal(request, owner_link_fault, tmp_path, monkeypatch, cut):
+    if not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"):
+        pytest.skip("requires a timeline table")
     marker = tmp_path / "hold-remote-proposal"
     monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
     cluster = request.getfixturevalue("debt_cluster")
     try:
-        exercise_participant_loss(
-            cluster, owner_link_fault, cut="remote", marker=marker
-        )
+        exercise_participant_loss(cluster, owner_link_fault, cut=cut, marker=marker)
     finally:
         marker.unlink(missing_ok=True)
 
@@ -244,7 +257,7 @@ def exercise_participant_loss(
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
     config, table, query = hourly_fixture(name)
-    if disjoint or cut == "remote":
+    if disjoint or cut in ("remote", "lost_receipt"):
         config["num_shards"] = 2
     urls = [url + table for url in cluster.data_api_urls]
     keys = ["a", "m", "z", "愛", "\x07", "ѐ"]
@@ -342,7 +355,7 @@ def exercise_participant_loss(
                 for index in range(len(urls)):
                     assert verify(index, first) >= baseline
                 return
-            if cut == "remote":
+            if cut in ("remote", "lost_receipt"):
                 leaders = {
                     int(cluster.wait_for_group_leader(group)["leader_store_id"])
                     for group in groups
@@ -365,6 +378,24 @@ def exercise_participant_loss(
                         observed.append(body["groups"])
                     original(body)
 
+                original_block = owner_link_fault.block
+                original_drop = owner_link_fault.drop_reply
+                dropped = []
+
+                def lose_receipt(index, body):
+                    if (
+                        body.get("_fault_path", "").endswith("/txn-status")
+                        and "coordinator" in body
+                    ):
+                        dropped.append(index)
+                        return True
+                    return original_drop(index, body)
+
+                if cut == "lost_receipt":
+                    # Lose only the receipt. Leave foreground resolution healthy
+                    # and decline background follower delivery through verification.
+                    owner_link_fault.block = lambda index, body: False
+                    owner_link_fault.drop_reply = lose_receipt
                 owner_link_fault.observe_request = observe
                 marker.touch(exist_ok=False)
                 try:
@@ -376,6 +407,27 @@ def exercise_participant_loss(
                         },
                         timeout=30,
                     )
+                    if cut == "lost_receipt":
+                        assert len(dropped) == len(observed) == 1, (dropped, observed)
+                        assert set(observed[0]) == groups
+                        assert reply.status_code == 201, reply.text[:512]
+                        receipt = reply.json()
+                        assert receipt["status"] == "committed"
+                        token = receipt["revision_token"]
+                        assert token.startswith("rev3_")
+                        for index in range(len(urls)):
+                            assert verify(index, second, token) > baseline
+                        events = gate.terminals()
+                        commits = {tag for tag, phase in events if phase == b"commit"}
+                        assert len(commits) == 2
+                        assert wait_until(
+                            lambda: all(
+                                (tag, b"retire") in gate.terminals() for tag in commits
+                            ),
+                            timeout_s=30,
+                            interval_s=0.25,
+                        ), gate.terminals()
+                        return
                     assert reply.status_code == 202, (reply.status_code, observed)
                     assert len(observed) == 1 and set(observed[0]) == groups, observed
                     receipt = reply.json()
@@ -396,6 +448,8 @@ def exercise_participant_loss(
                     cluster.data_procs[origin].wait(timeout=10)
                 finally:
                     owner_link_fault.observe_request = original
+                    owner_link_fault.drop_reply = original_drop
+                    owner_link_fault.block = original_block
                     owner_link_fault.heal()
                     marker.unlink(missing_ok=True)
                 assert wait_until(

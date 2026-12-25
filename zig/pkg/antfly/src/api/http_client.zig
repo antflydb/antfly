@@ -5572,9 +5572,12 @@ pub const ApiHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
         timeout_ms: u32,
+        cancellation: db_mod.types.CancellationToken,
     ) !QueryResponse {
         if (self.internal_service == null) return error.Unauthorized;
-        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .participant);
+        try cancellation.check();
+        var control = http_common.RequestCancellation.fromToken(cancellation);
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, .participant, &control);
     }
 
     pub const statement_handoff_version = "handoff-1";
@@ -5588,6 +5591,8 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
     }
 
+    const TxnControlOperation = enum { status, participant, handoff, install };
+
     fn fetchGroupTxnControl(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -5595,7 +5600,20 @@ pub const ApiHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
         timeout_ms: ?u32,
-        operation: enum { status, participant, handoff, install },
+        operation: TxnControlOperation,
+    ) !QueryResponse {
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, operation, null);
+    }
+
+    fn fetchGroupTxnControlWithCancellation(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        operation: TxnControlOperation,
+        cancellation: ?*http_common.RequestCancellation,
     ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
@@ -5639,6 +5657,7 @@ pub const ApiHttpClient = struct {
             .headers = headers,
             .max_response_bytes = if (operation == .install) txn_contract.max_split_install_reply_bytes else null,
             .timeout_ms = timeout_ms,
+            .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {

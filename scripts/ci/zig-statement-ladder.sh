@@ -224,6 +224,7 @@ unset ANTFLY_HOURLY_CRASH_DECISION
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done
     run_case 'test_hourly_remote_proposal[transaction_resolve]' remote-proposal test_hourly_participant_loss
+    run_case 'test_hourly_lost_receipt_proposal[transaction_resolve]' lost-receipt-proposal test_hourly_participant_loss
     run_case 'test_hourly_committed_participant_loss[transaction_resolve]' participant-loss test_hourly_participant_loss
     for split in \
         'activated_raft_split[distributed]' 'activated_raft_split[individual]' \
