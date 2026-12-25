@@ -31182,23 +31182,30 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     if (current.status != .accepted and current.status != .recovered and current.status != .needs_review) return null;
     if (current.status == .needs_review and (current.reasons.len == 0 or
         !(std.mem.eql(u8, current.reasons[0], "footer_only") or std.mem.eql(u8, current.reasons[0], "garbled_text") or std.mem.eql(u8, current.reasons[0], "uncovered_text_regions")))) return null;
-    // A terminal error on an optional alternate (e.g. invalid grounding)
-    // must not destroy the prior reading. Keep the failed receipt and force
-    // review. Interrupted alternates still need their primary and crop cursor
-    // intact for an explicit, bounded retry.
-    const failed_alternate = if (next.ocr_recovery) |attempt| failed: {
-        if (attempt.outcome != .failed) break :failed false;
+    // Only an accepted alternate or a saved review suggestion can clear
+    // the alternate's failure state. In particular, a conflicting stamp
+    // is rejected before it enters the candidate text. A literal comparison
+    // alone would miss that disagreement. Keep terminal evidence visible
+    // and leave interrupted reads available for an explicit bounded retry.
+    const alternate_needs_review = if (next.ocr_recovery) |attempt| check: {
+        switch (attempt.outcome) {
+            .recovered, .review => break :check false,
+            .rejected, .partial => break :check true,
+            .failed => {},
+        }
         const warning = next.extraction_warning orelse return null;
         const diagnostic = doc.RecoveryDiagnostic.parse(warning) orelse return null;
+        // A terminal preflight after a previous invocation retains the last
+        // real receipt, whose count belongs to the earlier attempt.
+        if (diagnostic.terminalSkip()) break :check true;
         if (attempt.calls == 0 or diagnostic.calls != attempt.calls or
             (attempt.route != .detected and attempt.route != .quality_retry) or doc.retryRegion(warning, attempt.calls) != null) return null;
-        break :failed true;
-    } else if (doc.RecoveryDiagnostic.parse(next.extraction_warning orelse "")) |diagnostic| failed: {
-        // A preflight interruption has no receipt. As with review selection,
-        // leave the primary available for retry. Never infer completion from
-        // a missing receipt during a rolling upgrade.
+        break :check true;
+    } else if (doc.RecoveryDiagnostic.parse(next.extraction_warning orelse "")) |diagnostic| check: {
+        // A preflight interruption has no receipt. Never infer completion
+        // from a missing receipt during a rolling upgrade.
         if (!diagnostic.terminalSkip()) return null;
-        break :failed true;
+        break :check true;
     } else false;
     // If neither reading subsumes the other a person must resolve the
     // disagreement. Never claim that a longer or older reading is verified.
@@ -31206,7 +31213,7 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     // Migration has no published candidate yet. On review, even a disputed
     // fallback must not remove terms already searchable on this producer.
     if (selection == .review and !covers_candidate) return null;
-    const disputed = failed_alternate or projected or !covers_candidate;
+    const disputed = alternate_needs_review or projected or !covers_candidate;
     const base = prior.ocr_output_quality.?;
     if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.OcrEvidenceRegression;
     const provenance = try std.json.Stringify.valueAlloc(a, .{
@@ -62854,6 +62861,27 @@ test "content aware OCR retains a verified literal without contaminating groundi
     prior.source_sha256 = null;
     try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
     prior.source_sha256 = @constCast(&digest);
+    // A crop can disagree even when the published footer matches the
+    // frozen page. The conflict is in the receipt, not the primary text.
+    var rejected = candidate;
+    rejected.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .rejected);
+    rejected.extraction_warning = @constCast("; region_recovery=reference_mismatch; region_calls=1");
+    for ([_]LiteralSelection{ .migration, .review }) |mode| {
+        const disputed = (try retainLiteral(a, mode, prior, rejected, "units", 7, "fp", digest)).?;
+        try std.testing.expectEqualStrings(prior.text, disputed.text);
+        try std.testing.expectEqualDeep(rejected.ocr_recovery, disputed.ocr_recovery);
+        try std.testing.expect(doc.pageTasks(disputed).?.ocr == .partial);
+        try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(disputed).reasons[0]);
+        try std.testing.expect(doc.pageQuality(disputed).reviewReason(disputed, 2) == null);
+    }
+    rejected.ocr_recovery.?.outcome = .partial;
+    const partial = (try retainLiteral(a, .review, prior, rejected, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(partial).?.ocr == .partial);
+    rejected.ocr_recovery.?.outcome = .failed;
+    rejected.extraction_warning = @constCast("; region_recovery=unsupported_geometry; region_calls=0");
+    const terminal_retry = (try retainLiteral(a, .review, prior, rejected, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(terminal_retry).?.ocr == .partial);
+    try std.testing.expectEqualDeep(rejected.ocr_recovery, terminal_retry.ocr_recovery);
     const chosen = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
     try std.testing.expectEqualStrings(prior.text, chosen.text);
     try std.testing.expectEqualStrings("old", chosen.reader_model.?);
