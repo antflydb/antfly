@@ -218,6 +218,8 @@ fn sourcePrefix(uri: []const u8) ?[]const u8 {
         uri["s3://".len..]
     else if (std.mem.startsWith(u8, uri, "gs://"))
         uri["gs://".len..]
+    else if (@import("../remote_uri.zig").azureLocation(uri)) |location|
+        location
     else if (std.mem.startsWith(u8, uri, "file://"))
         return std.mem.trim(u8, uri["file://".len..], "/")
     else

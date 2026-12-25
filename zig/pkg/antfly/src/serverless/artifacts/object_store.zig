@@ -50,6 +50,7 @@ pub const ObjectStore = struct {
     client: objectstore.Client,
     fs_client: ?*objectstore.FilesystemClient = null,
     gcs_client: ?*objectstore.Gcs.JsonApiClient = null,
+    azure_client: ?*objectstore.Azure.Client = null,
     s3_client: ?*objectstore.S3.Client = null,
     owns_client: bool = true,
     read_only: bool = false,
@@ -87,7 +88,7 @@ pub const ObjectStore = struct {
         defer switch (parsed) {
             .file => |value| alloc.free(value),
             .gcs => |*value| value.deinit(alloc),
-            .s3 => |*value| value.deinit(alloc),
+            .s3, .azure => |*value| value.deinit(alloc),
         };
 
         return switch (parsed) {
@@ -98,6 +99,7 @@ pub const ObjectStore = struct {
             },
             .gcs => |value| try initGcsUri(alloc, value.bucket, value.prefix),
             .s3 => |value| try initS3UriWithOptions(alloc, value.bucket, value.prefix, s3_options),
+            .azure => |value| try initAzureUri(alloc, value.bucket, value.prefix),
         };
     }
 
@@ -155,6 +157,28 @@ pub const ObjectStore = struct {
             .gcs_client = gcs,
             .bucket = owned_bucket,
             .prefix = owned_prefix,
+        };
+    }
+
+    pub fn initAzureUri(alloc: std.mem.Allocator, bucket: []const u8, prefix: []const u8) !ObjectStore {
+        const azure = try alloc.create(objectstore.Azure.Client);
+        errdefer alloc.destroy(azure);
+        azure.* = blk: {
+            var cfg = try objectstore.Azure.configFromEnvAlloc(alloc, bucket, null, null);
+            errdefer cfg.deinit(alloc);
+            break :blk try objectstore.Azure.Client.init(alloc, cfg);
+        };
+        var owned_client = azure.client();
+        errdefer azure.deinit();
+        if (!(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
+        return .{
+            .alloc = alloc,
+            .client = owned_client,
+            .azure_client = azure,
+            .bucket = owned_bucket,
+            .prefix = try alloc.dupe(u8, prefix),
         };
     }
 
@@ -260,6 +284,7 @@ pub const ObjectStore = struct {
         if (self.owns_client) self.client.deinit();
         if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| self.alloc.destroy(fs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.azure_client) |azure| self.alloc.destroy(azure);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.s3_client) |s3| self.alloc.destroy(s3);
         self.alloc.free(self.bucket);
         self.alloc.free(self.prefix);
@@ -297,7 +322,7 @@ pub const ObjectStore = struct {
     }
     pub fn artifactStore(self: *ObjectStore) artifact_store.ArtifactStore {
         return .{
-            .shared_across_owners = self.shared_namespace or self.s3_client != null or self.gcs_client != null,
+            .shared_across_owners = self.shared_namespace or self.s3_client != null or self.gcs_client != null or self.azure_client != null,
             .namespace_identity = self.namespace_identity,
             .allocator = self.alloc,
             .ptr = self,
@@ -1705,6 +1730,38 @@ test "external lake global frontier unversioned S3-compatible GC uses names thro
     try store.delete(&id);
     try std.testing.expectEqual(@as(usize, 1), state.lists);
     try std.testing.expectEqual(@as(usize, 1), state.deletes);
+}
+
+test "external lake execution long provider error pages are not corrupt artifacts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const httpx = @import("httpx");
+    const checksum = try sha256StringWithCancellationAlloc(a, "payload", .none);
+    defer a.free(checksum);
+    const id = try makeArtifactIdAlloc(a, checksum);
+    defer a.free(id);
+    const key = try keyForArtifactIdAlloc(a, "", id);
+    defer a.free(key);
+    const encoded = try httpx.uri.encode(a, key);
+    defer a.free(encoded);
+    const path = try std.fmt.allocPrint(a, "/storage/v1/b/bucket/o/{s}", .{encoded});
+    defer a.free(path);
+    const page = @as([8192]u8, @splat('e'));
+    var server = try httpx.testing_mod.TestServer.start(a, io, &.{.{ .path = path, .respond = .{ .status = 503, .body = &page } }});
+    defer server.deinit();
+    var serving = try io.concurrent(httpx.testing_mod.TestServer.handleOne, .{&server});
+    defer _ = serving.cancel(io) catch {};
+    var json = try objectstore.Gcs.JsonApiClient.init(a, .{
+        .endpoint = try std.fmt.allocPrint(a, "{s}/storage/v1", .{server.baseUrl()}),
+        .upload_endpoint = try std.fmt.allocPrint(a, "{s}/upload/storage/v1", .{server.baseUrl()}),
+        .io = io,
+        .http_client_config = .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 } },
+    });
+    var client = json.client();
+    defer client.deinit();
+    var backend = try ObjectStore.initWithClientOptions(a, client, "bucket", "", .{ .skip_bucket_probe = true });
+    defer backend.deinit();
+    try std.testing.expectError(error.RemoteUnavailable, backend.getBoundedAllocWithCancellation(a, id, 7, .none));
 }
 
 test "external lake execution GCS ambiguous creates authenticate existing content after retry" {

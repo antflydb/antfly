@@ -42,11 +42,11 @@ const Backend = struct {
         var uri = try local.serverless_remote_uri.parseAlloc(a, binding.source_uri);
         defer switch (uri) {
             .file => |value| a.free(value),
-            inline .s3, .gcs => |*value| value.deinit(a),
+            inline .s3, .gcs, .azure => |*value| value.deinit(a),
         };
         const location = switch (uri) {
             .file => return error.SqlExecutionUnauthorized,
-            inline .s3, .gcs => |value| value,
+            inline .s3, .gcs, .azure => |value| value,
         };
         for (self.config.source_buckets) |allowed| {
             if (std.mem.eql(u8, allowed, location.bucket)) return Opened.initWithExistingClient(a, self.client, location.bucket, location.prefix);

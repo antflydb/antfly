@@ -649,7 +649,7 @@ pub const ForeignKeyTiming = enum {
     }
 };
 
-/// Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery.
+/// Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery.
 pub const LakeCatalogConfig = struct {
     type: []const u8,
     /// Required for rest. Named external_io/http connection with lake_catalog_read and, for commits, lake_catalog_write capabilities.

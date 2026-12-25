@@ -17,6 +17,8 @@ const std = @import("std");
 const credential_identity = @import("antfly_credentials");
 const platform = @import("antfly_platform");
 const httpx = @import("httpx");
+const tokens = @import("tokens.zig");
+const AccessToken = tokens.AccessToken;
 
 const Allocator = std.mem.Allocator;
 const asn1_der = std.crypto.Certificate.der;
@@ -289,6 +291,31 @@ pub const Config = struct {
         self.* = undefined;
     }
 
+    /// Digest of everything that decides which token these credentials yield.
+    fn digest(self: Config) tokens.SharedTokens.Key {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        tokens.updateField(&hasher, @tagName(self.credentials));
+        switch (self.credentials) {
+            inline else => |value| inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+                const field = @field(value, name);
+                switch (@TypeOf(field)) {
+                    []u8 => tokens.updateField(&hasher, field),
+                    ?[]u8 => {
+                        hasher.update(&.{@intFromBool(field != null)});
+                        tokens.updateField(&hasher, field orelse "");
+                    },
+                    []HeaderPair => {
+                        hasher.update(std.mem.asBytes(&field.len));
+                        for (field) |pair| for (pair) |part| tokens.updateField(&hasher, part);
+                    },
+                    else => @compileError("unhashed credential field " ++ name),
+                }
+            },
+        }
+        tokens.updateField(&hasher, self.scope);
+        return hasher.finalResult();
+    }
+
     pub fn projectId(self: Config) ?[]const u8 {
         return switch (self.credentials) {
             .service_account => |account| account.project_id,
@@ -308,9 +335,9 @@ pub const CachedTokenSource = struct {
     io: ?std.Io,
     /// Filesystem authority for ADC and external-account subject-token files.
     filesystem_io: ?std.Io,
-    mutex: std.atomic.Mutex = .unlocked,
-    cached_token: ?AccessToken = null,
-    refreshing: bool = false,
+    /// Process-wide slot after `shareToken`; `own` is used without one.
+    shared: ?*tokens.TokenSlot = null,
+    own: tokens.TokenSlot,
 
     pub fn init(alloc: Allocator, cfg: Config) !CachedTokenSource {
         return try initWithAuthorities(alloc, cfg, null, null);
@@ -343,6 +370,7 @@ pub const CachedTokenSource = struct {
             .owned_httpx = transport,
             .owned_filesystem_io = owned_filesystem_io,
             .io = transport.client.io,
+            .own = .{ .alloc = alloc },
             .filesystem_io = filesystem_io orelse if (owned_filesystem_io) |owned| owned.io() else transport.client.io,
         };
     }
@@ -362,6 +390,7 @@ pub const CachedTokenSource = struct {
             .owned_filesystem_io = null,
             .io = null,
             .filesystem_io = null,
+            .own = .{ .alloc = alloc },
         };
     }
 
@@ -374,7 +403,8 @@ pub const CachedTokenSource = struct {
             owned.deinit();
             self.alloc.destroy(owned);
         }
-        if (self.cached_token) |*token| token.deinit(self.alloc);
+        if (self.shared) |shared| tokens.process.release(shared);
+        self.own.clear();
         self.cfg.deinit(self.alloc);
         self.* = undefined;
     }
@@ -393,60 +423,69 @@ pub const CachedTokenSource = struct {
         return self.accessTokenAllocWithControl(alloc, .{});
     }
 
-    fn lockForRequest(self: *CachedTokenSource, control: RequestControl) !void {
-        while (!self.mutex.tryLock()) try control.waitForRefresh(self.io);
+    /// Reuse the token of any other source in this process with the same
+    /// credentials and scope. For clients that live only as long as one
+    /// operation; call before the first token request.
+    pub fn shareToken(self: *CachedTokenSource) void {
+        self.shareTokenIn(&tokens.process);
     }
 
-    fn lockForCleanup(self: *CachedTokenSource) void {
-        while (!self.mutex.tryLock()) platform.time.yieldNow();
+    fn shareTokenIn(self: *CachedTokenSource, table: *tokens.SharedTokens) void {
+        std.debug.assert(self.shared == null and self.own.cached == null);
+        self.shared = table.acquire(self.cfg.digest());
     }
 
-    fn finishRefresh(self: *CachedTokenSource) void {
-        self.lockForCleanup();
-        self.refreshing = false;
-        self.mutex.unlock();
+    fn lockForRequest(self: *CachedTokenSource, slot: *tokens.TokenSlot, control: RequestControl) !void {
+        while (!slot.mutex.tryLock()) try control.waitForRefresh(self.io);
+    }
+
+    fn finishRefresh(slot: *tokens.TokenSlot) void {
+        slot.lock();
+        slot.refreshing = false;
+        slot.mutex.unlock();
     }
 
     pub fn accessTokenAllocWithControl(self: *CachedTokenSource, alloc: Allocator, control: RequestControl) ![]u8 {
+        const slot = self.shared orelse &self.own;
         while (true) {
             try control.check();
-            try self.lockForRequest(control);
+            try self.lockForRequest(slot, control);
             const now = nowSeconds();
-            if (self.cached_token) |token| {
-                if (token.expires_at_s > now + 30 or (self.refreshing and token.expires_at_s > now)) {
+            if (slot.cached) |token| {
+                if (token.expires_at_s > now + 30 or (slot.refreshing and token.expires_at_s > now)) {
                     const result = alloc.dupe(u8, token.value) catch |err| {
-                        self.mutex.unlock();
+                        slot.mutex.unlock();
                         return err;
                     };
-                    self.mutex.unlock();
+                    slot.mutex.unlock();
                     errdefer alloc.free(result);
                     try control.check();
                     return result;
                 }
             }
-            if (self.refreshing) {
-                self.mutex.unlock();
+            if (slot.refreshing) {
+                slot.mutex.unlock();
                 try control.waitForRefresh(self.io);
                 continue;
             }
-            self.refreshing = true;
-            self.mutex.unlock();
+            slot.refreshing = true;
+            slot.mutex.unlock();
             break;
         }
         // One caller refreshes while followers can still borrow a valid token.
-        defer self.finishRefresh();
-        var minted = self.mintTokenAlloc(self.alloc, nowSeconds(), control) catch |err| {
+        defer finishRefresh(slot);
+        var minted = self.mintTokenAlloc(slot.alloc, nowSeconds(), control) catch |err| {
             try control.check();
             if (err == error.Cancelled or err == error.Canceled) return err;
-            self.lockForCleanup();
-            const fallback: ?[]u8 = if (self.cached_token) |token| blk: {
+            slot.lock();
+            const fallback: ?[]u8 = if (slot.cached) |token| blk: {
                 if (token.expires_at_s <= nowSeconds()) break :blk null;
                 break :blk alloc.dupe(u8, token.value) catch |allocation_error| {
-                    self.mutex.unlock();
+                    slot.mutex.unlock();
                     return allocation_error;
                 };
             } else null;
-            self.mutex.unlock();
+            slot.mutex.unlock();
             if (fallback) |result| {
                 errdefer alloc.free(result);
                 try control.check();
@@ -454,16 +493,16 @@ pub const CachedTokenSource = struct {
             }
             return err;
         };
-        errdefer minted.deinit(self.alloc);
+        errdefer minted.deinit(slot.alloc);
         try control.check();
         // Allocate and validate the caller's copy before publishing the cache.
         const result = try alloc.dupe(u8, minted.value);
         errdefer alloc.free(result);
-        try self.lockForRequest(control);
-        defer self.mutex.unlock();
+        try self.lockForRequest(slot, control);
+        defer slot.mutex.unlock();
         try control.check();
-        if (self.cached_token) |*existing| existing.deinit(self.alloc);
-        self.cached_token = minted;
+        if (slot.cached) |*existing| existing.deinit(slot.alloc);
+        slot.cached = minted;
         return result;
     }
 
@@ -819,16 +858,6 @@ test "google credential discovery elects one loader per path and scope" {
     const retried = try manager.tokenSource(path, default_scope);
     try std.testing.expectEqual(retried, try manager.tokenSource(path, default_scope));
 }
-
-const AccessToken = struct {
-    value: []u8,
-    expires_at_s: u64,
-
-    pub fn deinit(self: *AccessToken, alloc: Allocator) void {
-        alloc.free(self.value);
-        self.* = undefined;
-    }
-};
 
 const ServiceAccountJson = struct {
     type: ?[]const u8 = null,
@@ -1478,14 +1507,14 @@ test "google auth token source exchanges and caches access token" {
     }
     try std.testing.expectEqual(@as(usize, 1), state.calls);
 
-    source.cached_token.?.expires_at_s = nowSeconds() + 10;
+    source.own.cached.?.expires_at_s = nowSeconds() + 10;
     state.fail = true;
     const fallback = try source.authorizationValueAlloc(alloc);
     defer alloc.free(fallback);
     try std.testing.expectEqualStrings("Bearer token-123", fallback);
     try std.testing.expectEqual(@as(usize, 2), state.calls);
 
-    source.cached_token.?.expires_at_s = 0;
+    source.own.cached.?.expires_at_s = 0;
     try std.testing.expectError(error.TokenEndpointUnavailable, source.authorizationValueAlloc(alloc));
     try std.testing.expectEqual(@as(usize, 3), state.calls);
 }
@@ -1638,8 +1667,8 @@ test "google auth cancellation interrupts refresh queueing without touching its 
     const cfg = try configFromJsonAlloc(alloc, "{\"type\":\"authorized_user\",\"client_id\":\"client\",\"client_secret\":\"secret\",\"refresh_token\":\"refresh\"}", default_scope);
     var source = try CachedTokenSource.initWithIo(alloc, cfg, std.testing.io);
     defer source.deinit();
-    try std.testing.expect(source.mutex.tryLock());
-    defer source.mutex.unlock();
+    try std.testing.expect(source.own.mutex.tryLock());
+    defer source.own.mutex.unlock();
     const Probe = struct {
         checks: std.atomic.Value(usize) = .init(0),
         fn cancelled(raw: *const anyopaque) bool {
@@ -1651,10 +1680,10 @@ test "google auth cancellation interrupts refresh queueing without touching its 
     try std.testing.expectError(error.Cancelled, source.accessTokenAllocWithControl(alloc, .{
         .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.cancelled },
     }));
-    try std.testing.expect(!source.mutex.tryLock());
+    try std.testing.expect(!source.own.mutex.tryLock());
     try std.testing.expectError(error.Timeout, source.accessTokenAllocWithControl(alloc, RequestControl.fromTimeout(2, null)));
-    try std.testing.expect(!source.mutex.tryLock());
-    try std.testing.expect(source.cached_token == null);
+    try std.testing.expect(!source.own.mutex.tryLock());
+    try std.testing.expect(source.own.cached == null);
 
     var manager = CredentialManager.init(alloc, std.testing.io);
     defer manager.deinit();
@@ -1689,7 +1718,7 @@ test "google auth federation preserves one budget and never masks cancellation w
     var probe = Probe{};
     var source = CachedTokenSource.initWithRequestFn(alloc, cfg, &probe, Probe.request);
     defer source.deinit();
-    source.cached_token = .{ .value = try alloc.dupe(u8, "still-valid"), .expires_at_s = nowSeconds() + 10 };
+    source.own.cached = .{ .value = try alloc.dupe(u8, "still-valid"), .expires_at_s = nowSeconds() + 10 };
     const control = RequestControl.fromTimeout(10_000, httpx.CancellationToken.fromAtomic(&probe.cancelled));
     probe.deadline_ns = control.deadline_ns;
     // Cancellation at each exchange must stop the chain, free its response,
@@ -1700,9 +1729,9 @@ test "google auth federation preserves one budget and never masks cancellation w
         probe.cancelled.store(false, .release);
         try std.testing.expectError(error.Cancelled, source.accessTokenAllocWithControl(alloc, control));
         try std.testing.expectEqual(stage, probe.calls);
-        try std.testing.expectEqualStrings("still-valid", source.cached_token.?.value);
-        try std.testing.expect(source.mutex.tryLock());
-        source.mutex.unlock();
+        try std.testing.expectEqualStrings("still-valid", source.own.cached.?.value);
+        try std.testing.expect(source.own.mutex.tryLock());
+        source.own.mutex.unlock();
     }
     probe.calls = 0;
     probe.cancel_at = 0;
@@ -1726,7 +1755,7 @@ test "google auth cache publishes tokens only after caller allocation succeeds" 
             defer source.deinit();
             const token = try source.accessTokenAllocWithControl(alloc, .{});
             defer alloc.free(token);
-            try std.testing.expectEqualStrings("refreshed", source.cached_token.?.value);
+            try std.testing.expectEqualStrings("refreshed", source.own.cached.?.value);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
@@ -1767,16 +1796,16 @@ test "google auth refresh followers use valid tokens and await expired ones" {
     var source = CachedTokenSource.initWithRequestFn(alloc, cfg, &gate, Gate.request);
     defer source.deinit();
     source.io = io;
-    source.cached_token = .{ .value = try alloc.dupe(u8, "previous"), .expires_at_s = nowSeconds() + 20 };
+    source.own.cached = .{ .value = try alloc.dupe(u8, "previous"), .expires_at_s = nowSeconds() + 20 };
     var owner = try io.concurrent(CachedTokenSource.accessTokenAlloc, .{ &source, alloc });
     defer if (owner.cancel(io)) |token| alloc.free(token) else |_| {};
     try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
     const previous = try source.accessTokenAllocWithControl(alloc, RequestControl.fromTimeout(1000, null));
     defer alloc.free(previous);
     try std.testing.expectEqualStrings("previous", previous);
-    source.lockForCleanup();
-    source.cached_token.?.expires_at_s = 0;
-    source.mutex.unlock();
+    source.own.lock();
+    source.own.cached.?.expires_at_s = 0;
+    source.own.mutex.unlock();
     try std.testing.expectError(error.Timeout, source.accessTokenAllocWithControl(alloc, RequestControl.fromTimeout(5, null)));
     var follower = try io.concurrent(CachedTokenSource.accessTokenAlloc, .{ &source, alloc });
     defer if (follower.cancel(io)) |token| alloc.free(token) else |_| {};
@@ -1813,4 +1842,50 @@ test "google credential file discovery checks the request after local parsing" {
     gate.calls = 0;
     try std.testing.expectError(error.Cancelled, configFromFileAllocWithIoAndControl(a, path, default_scope, io, control));
     try std.testing.expectError(error.Timeout, projectIdFromFileAllocWithIoAndControl(a, path, io, .{ .deadline_ns = 0 }));
+}
+
+test "sources with the same credentials and scope share one token" {
+    const alloc = std.testing.allocator;
+    const Endpoint = struct {
+        calls: usize = 0,
+        fn request(raw: ?*anyopaque, a: Allocator, _: HttpMethod, _: []const u8, _: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, _: RequestControl) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return .{ .status = 200, .body = try std.fmt.allocPrint(a, "{{\"access_token\":\"token-{d}\",\"expires_in\":3600}}", .{self.calls}) };
+        }
+        fn config(refresh_token: []const u8, scope: []const u8) !Config {
+            return .{
+                .credentials = .{ .authorized_user = .{
+                    .client_id = try alloc.dupe(u8, "client"),
+                    .client_secret = try alloc.dupe(u8, "secret"),
+                    .refresh_token = try alloc.dupe(u8, refresh_token),
+                    .token_uri = try alloc.dupe(u8, "https://oauth2.example/token"),
+                } },
+                .scope = try alloc.dupe(u8, scope),
+            };
+        }
+    };
+    var table: tokens.SharedTokens = .{};
+    defer table.deinit();
+    var endpoint: Endpoint = .{};
+    const cases = [_]struct { refresh: []const u8, scope: []const u8, token: []const u8 }{
+        .{ .refresh = "one", .scope = "read", .token = "token-1" },
+        .{ .refresh = "one", .scope = "read", .token = "token-1" },
+        .{ .refresh = "one", .scope = "write", .token = "token-2" },
+        .{ .refresh = "two", .scope = "read", .token = "token-3" },
+        .{ .refresh = "one", .scope = "read", .token = "token-1" },
+    };
+    for (cases) |case| {
+        var source = CachedTokenSource.initWithRequestFn(alloc, try Endpoint.config(case.refresh, case.scope), &endpoint, Endpoint.request);
+        source.shareTokenIn(&table);
+        defer {
+            table.release(source.shared.?);
+            source.shared = null;
+            source.deinit();
+        }
+        const token = try source.accessTokenAlloc(alloc);
+        defer alloc.free(token);
+        try std.testing.expectEqualStrings(case.token, token);
+    }
+    try std.testing.expectEqual(@as(usize, 3), endpoint.calls);
 }

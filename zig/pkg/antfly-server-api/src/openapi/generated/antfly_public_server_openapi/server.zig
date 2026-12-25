@@ -303,7 +303,7 @@ pub fn parseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json
 }
 
 pub const ListBackupsParams = struct {
-    /// Storage location to search for backups. - Local filesystem: `file:///path/to/backup` - Amazon S3: `s3://bucket-name/path/to/backup`
+    /// Storage location to search for backups. - Local filesystem: `file:///path/to/backup` - Amazon S3: `s3://bucket-name/path/to/backup` - Google Cloud Storage: `gs://bucket-name/path/to/backup` - Azure Blob Storage: `az://container-name/path/to/backup`
     location: []const u8,
     /// Named `external_io` connection authorized for reading this backup location.
     connection: []const u8,

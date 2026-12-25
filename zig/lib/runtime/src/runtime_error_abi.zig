@@ -1409,28 +1409,31 @@ pub const Detail = enum(c_int) {
     row_policy_topology_unsupported = 1277,
     address_unavailable = 1278,
     unsupported_raft_batch_protocol_version = 1279,
-    incompatible_timeline = 1280,
-    invalid_timeline_owner = 1281,
-    duplicate_timeline_baseline = 1282,
-    duplicate_timeline_vote = 1283,
-    invalid_timeline_position = 1284,
-    missing_timeline_baseline = 1285,
-    missing_timeline_clock = 1286,
-    missing_timeline_decision = 1287,
-    missing_timeline_vote = 1288,
-    stale_timeline_assignment = 1289,
-    stale_timeline_close = 1290,
-    timeline_decision_required = 1291,
-    timeline_sealed = 1292,
-    retained_read_sequence_mismatch = 1293,
-    invalid_timeline_baseline = 1294,
-    invalid_timeline_decision = 1295,
-    invalid_timeline_record = 1296,
-    unsupported_timeline_effect = 1297,
-    timeline_capacity_exceeded = 1298,
-    timeline_drain_required = 1299,
-    statement_floor_pending = 1300,
-    join_worker_owned_locally = 1301,
+    invalid_azure_url = 1280,
+    azure_connection_not_found_or_out_of_scope = 1281,
+    ambiguous_azure_connection = 1282,
+    incompatible_timeline = 1283,
+    invalid_timeline_owner = 1284,
+    duplicate_timeline_baseline = 1285,
+    duplicate_timeline_vote = 1286,
+    invalid_timeline_position = 1287,
+    missing_timeline_baseline = 1288,
+    missing_timeline_clock = 1289,
+    missing_timeline_decision = 1290,
+    missing_timeline_vote = 1291,
+    stale_timeline_assignment = 1292,
+    stale_timeline_close = 1293,
+    timeline_decision_required = 1294,
+    timeline_sealed = 1295,
+    retained_read_sequence_mismatch = 1296,
+    invalid_timeline_baseline = 1297,
+    invalid_timeline_decision = 1298,
+    invalid_timeline_record = 1299,
+    unsupported_timeline_effect = 1300,
+    timeline_capacity_exceeded = 1301,
+    timeline_drain_required = 1302,
+    statement_floor_pending = 1303,
+    join_worker_owned_locally = 1304,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1569,6 +1572,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
         error.AmbiguousGcsConnection => status(.invalid_argument, .ambiguous_gcs_connection),
+        error.InvalidAzureUrl => status(.invalid_argument, .invalid_azure_url),
+        error.AzureConnectionNotFoundOrOutOfScope => status(.forbidden, .azure_connection_not_found_or_out_of_scope),
+        error.AmbiguousAzureConnection => status(.invalid_argument, .ambiguous_azure_connection),
         error.InvalidConnectionCredentials => status(.invalid_argument, .invalid_connection_credentials),
         error.InvalidDocumentSource => status(.invalid_argument, .invalid_document_source),
         error.UnsupportedDocumentFormat => status(.invalid_argument, .unsupported_document_format),
@@ -3041,6 +3047,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
         .ambiguous_gcs_connection => "AmbiguousGcsConnection",
+        .invalid_azure_url => "InvalidAzureUrl",
+        .azure_connection_not_found_or_out_of_scope => "AzureConnectionNotFoundOrOutOfScope",
+        .ambiguous_azure_connection => "AmbiguousAzureConnection",
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
@@ -4867,7 +4876,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }

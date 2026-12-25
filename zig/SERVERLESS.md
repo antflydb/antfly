@@ -689,6 +689,8 @@ Each URI may currently use one of these schemes:
 - `file://...`
 - `s3://bucket/prefix`
 - `gs://bucket/prefix`
+- `az://container/prefix`
+- `abfss://container@account.dfs.core.windows.net/prefix`
 
 The listener is configured with:
 
@@ -813,6 +815,18 @@ Optional GCS settings:
 The first fully automated path is service-account auth. That now lives in
 `go/pkg/antfly/lib/objectstore/go/pkg/antfly/src/google_auth.zig` and is specific to the GCS objectstore
 integration rather than a generic repo-wide OAuth framework.
+
+For `az://...`, the storage account comes from `AZURE_STORAGE_ACCOUNT` or
+`AZURE_STORAGE_CONNECTION_STRING`; `abfss://...` names it in the URI. Auth is
+resolved in this order:
+
+1. `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_KEY`, or
+   `AZURE_STORAGE_SAS_TOKEN` for the same account
+2. `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` or
+   `AZURE_FEDERATED_TOKEN_FILE`
+3. managed identity
+
+`AZURE_STORAGE_BLOB_ENDPOINT` overrides the service endpoint.
 
 ### Runtime Examples
 
@@ -1145,6 +1159,7 @@ Cloud object store:
 
 - `s3://...` for S3, MinIO, or Cloudflare R2 through the S3-compatible layer
 - `gs://...` for GCS JSON API
+- `az://...` or `abfss://...` for Azure Blob Storage
 
 ### Suggested CRDs
 

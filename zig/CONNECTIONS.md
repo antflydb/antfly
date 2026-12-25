@@ -453,6 +453,7 @@ Common protocols:
 
 - `s3`
 - `gcs`
+- `azure_blob`
 - `filesystem`
 - `http`
 
@@ -485,8 +486,8 @@ authorization and are never sourced from the secret store.
 
 Live probes use bounded fanout on the server's shared `std.Io` runtime.
 Backup, restore, and probe clients receive separate network and filesystem
-authorities: S3/GCS requests and credential refresh borrow `apiNetworkIo()`,
-while local repository paths, filesystem probes, Google credential files, and
+authorities: S3/GCS/Azure requests and credential refresh borrow `apiNetworkIo()`,
+while local repository paths, filesystem probes, Google credential files, Azure federated token files, and
 AWS profile/web-identity/container token files use `apiFilesystemIo()`.
 Remote clients retain their network authority at construction; choosing an I/O
 runtime later cannot replace that captured transport. Embedded callers that

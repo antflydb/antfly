@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const tokens = @import("tokens.zig");
 pub const auth = @import("auth.zig");
 
 pub const default_scope = auth.default_scope;
@@ -53,4 +54,5 @@ test "google module compiles" {
     _ = Config;
     _ = CachedTokenSource;
     _ = CredentialManager;
+    _ = tokens;
 }

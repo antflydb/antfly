@@ -1124,13 +1124,16 @@ pub const Status = enum(u32) {
     schema_in_use = 1170,
     sql_array_subscript_error = 1171,
     sql_invalid_text_representation = 1172,
-    missing_timeline_baseline = 1173,
-    incompatible_timeline = 1174,
-    invalid_timeline_owner = 1175,
-    invalid_timeline_position = 1176,
-    invalid_timeline_record = 1177,
-    invalid_timeline_baseline = 1178,
-    capacity_unavailable = 1179,
+    invalid_azure_url = 1173,
+    azure_connection_not_found_or_out_of_scope = 1174,
+    ambiguous_azure_connection = 1175,
+    missing_timeline_baseline = 1176,
+    incompatible_timeline = 1177,
+    invalid_timeline_owner = 1178,
+    invalid_timeline_position = 1179,
+    invalid_timeline_record = 1180,
+    invalid_timeline_baseline = 1181,
+    capacity_unavailable = 1182,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

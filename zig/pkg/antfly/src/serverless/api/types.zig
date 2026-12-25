@@ -646,6 +646,7 @@ pub const RuntimeStorageBackend = enum {
     file,
     s3,
     gs,
+    az,
 };
 
 pub const RuntimeStorageTarget = struct {

@@ -849,6 +849,7 @@ components:
       enum:
         - s3
         - gcs
+        - azure_blob
         - filesystem
         - http
       description: External IO transport protocol.
@@ -1088,6 +1089,7 @@ components:
       oneOf:
         - $ref: "#/components/schemas/S3ExternalIoConfig"
         - $ref: "#/components/schemas/GcsExternalIoConfig"
+        - $ref: "#/components/schemas/AzureBlobExternalIoConfig"
         - $ref: "#/components/schemas/FilesystemExternalIoConfig"
         - $ref: "#/components/schemas/HttpExternalIoConfig"
       discriminator:
@@ -1095,6 +1097,7 @@ components:
         mapping:
           s3: "#/components/schemas/S3ExternalIoConfig"
           gcs: "#/components/schemas/GcsExternalIoConfig"
+          azure_blob: "#/components/schemas/AzureBlobExternalIoConfig"
           filesystem: "#/components/schemas/FilesystemExternalIoConfig"
           http: "#/components/schemas/HttpExternalIoConfig"
     S3ExternalIoConfig:
@@ -1143,6 +1146,27 @@ components:
           items: { type: string, minLength: 3, maxLength: 63 }
         prefix: { type: string }
         credentials: { $ref: "#/components/schemas/GcsCredentialConfig" }
+    AzureBlobExternalIoConfig:
+      type: object
+      additionalProperties: false
+      required: [protocol, account, buckets]
+      properties:
+        protocol: { type: string, enum: [azure_blob] }
+        account: { type: string, minLength: 3, maxLength: 24, pattern: "^[a-z0-9]+$", description: Storage account name. }
+        endpoint: { type: string, description: "Blob service endpoint override for sovereign clouds, private endpoints, and emulators. Defaults to https://<account>.blob.core.windows.net." }
+        bucket_provisioning:
+          type: string
+          enum: [require_existing, create_if_missing]
+          default: require_existing
+        buckets:
+          type: array
+          description: Blob container names, without the storage account.
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          items: { type: string, minLength: 3, maxLength: 63 }
+        prefix: { type: string }
+        credentials: { $ref: "#/components/schemas/AzureCredentialConfig" }
     FilesystemExternalIoConfig:
       type: object
       additionalProperties: false
@@ -1189,6 +1213,89 @@ components:
         service_account_json: { type: string, description: Service-account JSON or secret reference. }
         credentials_path: { type: string }
         scope: { type: string }
+    AzureCredentialConfig:
+      type: object
+      additionalProperties: false
+      required: [source]
+      description: >-
+        Azure Blob Storage credential identity. Omitting credentials is the
+        same as source default, which tries the AZURE_STORAGE_KEY and
+        AZURE_STORAGE_SAS_TOKEN environment credentials for the same account,
+        then a client secret, AKS workload identity, and managed identity.
+      oneOf:
+        - title: Default Azure credential chain
+          properties:
+            source: { type: string, enum: [default] }
+          not:
+            anyOf:
+              - required: [account_key]
+              - required: [sas_token]
+              - required: [tenant_id]
+              - required: [client_id]
+              - required: [client_secret]
+              - required: [token_file]
+              - required: [authority_host]
+        - title: Storage account shared key
+          required: [account_key]
+          properties:
+            source: { type: string, enum: [shared_key] }
+          not:
+            anyOf:
+              - required: [sas_token]
+              - required: [tenant_id]
+              - required: [client_id]
+              - required: [client_secret]
+              - required: [token_file]
+              - required: [authority_host]
+        - title: Shared access signature
+          required: [sas_token]
+          properties:
+            source: { type: string, enum: [sas] }
+          not:
+            anyOf:
+              - required: [account_key]
+              - required: [tenant_id]
+              - required: [client_id]
+              - required: [client_secret]
+              - required: [token_file]
+              - required: [authority_host]
+        - title: Service principal client secret
+          required: [tenant_id, client_id, client_secret]
+          properties:
+            source: { type: string, enum: [client_secret] }
+          not:
+            anyOf:
+              - required: [account_key]
+              - required: [sas_token]
+              - required: [token_file]
+        - title: Workload identity
+          properties:
+            source: { type: string, enum: [workload_identity] }
+          not:
+            anyOf:
+              - required: [account_key]
+              - required: [sas_token]
+              - required: [client_secret]
+        - title: Managed identity
+          properties:
+            source: { type: string, enum: [managed_identity] }
+          not:
+            anyOf:
+              - required: [account_key]
+              - required: [sas_token]
+              - required: [tenant_id]
+              - required: [client_secret]
+              - required: [token_file]
+              - required: [authority_host]
+      properties:
+        source: { type: string, enum: [default, shared_key, sas, client_secret, workload_identity, managed_identity] }
+        account_key: { type: string, description: Base64 storage account key or secret reference. }
+        sas_token: { type: string, description: Shared access signature query string or secret reference. }
+        tenant_id: { type: string, description: Microsoft Entra tenant. Workload identity falls back to AZURE_TENANT_ID. }
+        client_id: { type: string, description: Application or user-assigned managed identity client ID. }
+        client_secret: { type: string, description: Client secret or secret reference. }
+        token_file: { type: string, description: Projected federated token path. Defaults to AZURE_FEDERATED_TOKEN_FILE. }
+        authority_host: { type: string, description: "Microsoft Entra authority, for example https://login.microsoftonline.us/ for Azure Government." }
     AwsCredentialConfig:
       type: object
       additionalProperties: false

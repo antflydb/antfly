@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
         .max_per_host = 5,
         .idle_timeout_ms = 60_000,
         .max_requests_per_connection = 1000,
-    }, {});
+    }, .{});
     defer pool.deinit();
 
     std.debug.print("Pool Configuration:\n", .{});

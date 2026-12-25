@@ -2,6 +2,7 @@ from enum import StrEnum
 
 
 class ExternalIoProtocol(StrEnum):
+    AZURE_BLOB = "azure_blob"
     FILESYSTEM = "filesystem"
     GCS = "gcs"
     HTTP = "http"

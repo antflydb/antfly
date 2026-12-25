@@ -411,6 +411,22 @@ pub const JsonApiClient = struct {
         };
     }
 
+    /// Bound the next operation of a client kept across operations. Requires an
+    /// owned transport with no request in flight.
+    pub fn rearm(self: *JsonApiClient, timeout_ms: u64, deadline_ns: ?u64, body_allocator: ?Allocator) void {
+        self.cfg.request_timeout_ms = timeout_ms;
+        self.cfg.request_deadline_ns = deadline_ns;
+        const transport = self.owned_httpx.?;
+        transport.deadline_ns = deadline_ns;
+        transport.client.config.http1_response_body_allocator = body_allocator;
+        transport.client.config.timeouts = .{
+            .connect_ms = timeout_ms,
+            .read_ms = timeout_ms,
+            .write_ms = timeout_ms,
+            .request_ms = timeout_ms,
+        };
+    }
+
     pub fn deinit(self: *JsonApiClient) void {
         if (self.owned_httpx) |transport| {
             transport.deinit();
@@ -1194,9 +1210,15 @@ pub const JsonApiClient = struct {
         return self.providerTime(alloc, bucket, token);
     }
 
+    fn erasedRequestIo(raw: *anyopaque) ?std.Io {
+        const self: *JsonApiClient = @ptrCast(@alignCast(raw));
+        return self.operationIo();
+    }
+
     const parallel_vtable: client_mod.Client.VTable = blk: {
         var result = vtable;
         result.supports_concurrent_requests = true;
+        result.request_io = erasedRequestIo;
         break :blk result;
     };
     const vtable: client_mod.Client.VTable = .{
@@ -1435,6 +1457,7 @@ pub fn clientConfigForCredentialsAlloc(
                 filesystem_io,
             );
             auth_owned = false;
+            source.shareToken();
             var source_owned = true;
             errdefer if (source_owned) source.deinit();
             var value = try jsonApiClientConfigAlloc(alloc);
@@ -1506,6 +1529,7 @@ pub fn jsonApiClientConfigFromEnvWithAuthoritiesAlloc(
             network_io,
             filesystem_io,
         );
+        source.shareToken();
         cfg.auth = .{ .google_token_source = source };
     }
 
@@ -2125,7 +2149,8 @@ test "json api bounded HTTP reads preserve provider errors and success ceilings"
         .{ .status = 404, .bytes = 352, .expected = error.FileNotFound },
         .{ .status = 403, .bytes = 352, .expected = error.AccessDenied },
         .{ .status = 503, .bytes = 352, .expected = error.RemoteUnavailable },
-        .{ .status = 404, .bytes = 4097, .expected = error.ResponseTooLarge },
+        .{ .status = 404, .bytes = 4097, .expected = error.FileNotFound },
+        .{ .status = 503, .bytes = 4097, .expected = error.RemoteUnavailable },
         .{ .status = 200, .bytes = 2, .expected = error.ResponseTooLarge },
     }) |case| {
         const payload = @as([4097]u8, @splat('e'));

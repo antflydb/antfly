@@ -16,8 +16,12 @@
 const std = @import("std");
 const operation_metrics = @import("operation_metrics.zig");
 
-const Allocator = std.mem.Allocator;
+const parallel = @import("parallel.zig");
+const transfer = @import("transfer.zig");
 const types = @import("types.zig");
+
+const Allocator = std.mem.Allocator;
+
 /// Charge the entire request round trip (rounded upward), conservatively
 /// covering the unknown point during that request when Date was sampled.
 fn providerTimeAfterTransfer(observed_ms: u64, started_ns: u64) ?u64 {
@@ -27,7 +31,6 @@ fn providerTimeAfterTransfer(observed_ms: u64, started_ns: u64) ?u64 {
     return std.math.add(u64, observed_ms, elapsed_ms) catch null;
 }
 
-const file_transfer_chunk_bytes: u64 = 8 * 1024 * 1024;
 const fallback_upload_limit_bytes: u64 = 64 * 1024 * 1024;
 const max_list_page_keys: u32 = 10_000;
 
@@ -41,6 +44,8 @@ pub const Client = struct {
         /// allocator and each result allocator are also concurrency-safe.
         /// Custom transports and in-memory implementations opt in explicitly.
         supports_concurrent_requests: bool = false,
+        /// The runtime that this client's requests run on.
+        request_io: ?*const fn (*anyopaque) ?std.Io = null,
         supports_guarded_put: bool = false,
         put_at_revision: ?*const fn (*anyopaque, Allocator, []const u8, []const u8, []const u8, types.ObjectRevision, types.PutOptions) anyerror!types.PutResult = null,
         delete_at_revision: ?*const fn (*anyopaque, []const u8, []const u8, types.ObjectRevision, types.DeleteOptions) anyerror!void = null,
@@ -74,6 +79,14 @@ pub const Client = struct {
         list_objects: *const fn (*anyopaque, Allocator, []const u8, types.ListOptions) anyerror!types.ListResult,
         list_object_versions: ?*const fn (*anyopaque, Allocator, []const u8, types.ListObjectVersionsOptions) anyerror!types.ListObjectVersionsResult = null,
     };
+
+    /// The runtime for overlapping requests, or null when requests must be sent
+    /// one at a time.
+    pub fn fanOutIo(self: *const Client) ?std.Io {
+        if (!self.vtable.supports_concurrent_requests) return null;
+        const request_io = self.vtable.request_io orelse return null;
+        return request_io(self.ptr);
+    }
 
     /// Availability of version operations, independently of bucket versioning
     /// state. Permission/transport errors never authorize name-only deletion.
@@ -346,6 +359,14 @@ pub const Client = struct {
         try writeFileAtomically(io, dest_path, object.body);
     }
 
+    /// Like `getFileWithIo` for an object whose size and ETag are already known,
+    /// for example from a listing. Fails if the object has changed since.
+    pub fn getFileVersionWithIo(self: *Client, io: std.Io, bucket: []const u8, key: []const u8, dest_path: []const u8, size: u64, etag: []const u8, cancellation: ?types.CancellationToken) !void {
+        if (self.vtable.get_file_with_options != null or self.vtable.get_file != null)
+            return self.getWholeFileWithIo(io, bucket, key, dest_path, cancellation);
+        return self.downloadFile(io, .{ .store = self, .io = io, .bucket = bucket, .key = key, .size = size, .etag = etag }, dest_path, cancellation);
+    }
+
     fn getWholeFileWithIo(
         self: *Client,
         io: std.Io,
@@ -363,35 +384,67 @@ pub const Client = struct {
         }
         var meta = try self.statObjectWithOptions(bucket, key, .{ .cancellation = cancellation });
         defer meta.deinit(self.allocator);
+        try self.downloadFile(io, .{
+            .store = self,
+            .io = io,
+            .bucket = bucket,
+            .key = key,
+            .size = meta.content_length,
+            .etag = meta.etag,
+            .version = meta.version_id,
+        }, dest_path, cancellation);
+    }
+
+    fn downloadFile(self: *Client, io: std.Io, source: FileDownload, dest_path: []const u8, cancellation: ?types.CancellationToken) !void {
+        if (cancellation) |token| try token.check();
         try ensureParentDir(io, dest_path);
         const tmp_path = try tempPathAlloc(dest_path, io);
         defer std.heap.page_allocator.free(tmp_path);
         errdefer deleteFilePath(io, tmp_path) catch {};
 
         {
-            var file = try createFilePath(io, tmp_path);
-            defer file.close(io);
-            var buffer: [4096]u8 = undefined;
-            var writer = file.writer(io, &buffer);
-            var offset: u64 = 0;
-            while (offset < meta.content_length) {
-                const length = @min(file_transfer_chunk_bytes, meta.content_length - offset);
-                var part = try self.getObject(bucket, key, .{
-                    .range = .{ .offset = offset, .length = length },
-                    .if_match_etag = meta.etag,
-                    .max_response_bytes = @intCast(length),
-                    .cancellation = cancellation,
-                });
-                defer part.deinit(self.allocator);
-                if (part.body.len != length) return error.ShortObjectRead;
-                try writer.interface.writeAll(part.body);
-                offset += length;
-            }
-            try writer.end();
+            var download = source;
+            download.file = try createFilePath(io, tmp_path);
+            defer download.file.close(io);
+            try parallel.forEach(&download, .{
+                .alloc = self.allocator,
+                .io = self.fanOutIo(),
+                .count = std.math.cast(usize, std.math.divCeil(u64, download.size, transfer.download_part_bytes) catch unreachable) orelse return error.ObjectTooLarge,
+                .cancellation = cancellation,
+            });
         }
         if (cancellation) |token| try token.check();
         try renameFilePath(io, tmp_path, dest_path);
     }
+
+    const FileDownload = struct {
+        store: *Client,
+        io: std.Io,
+        file: std.Io.File = undefined,
+        bucket: []const u8,
+        key: []const u8,
+        size: u64,
+        etag: ?[]const u8,
+        version: ?[]const u8 = null,
+
+        pub fn run(self: *const FileDownload, index: usize, _: []u8, cancellation: ?types.CancellationToken) !void {
+            const offset = index * transfer.download_part_bytes;
+            const length = @min(transfer.download_part_bytes, self.size - offset);
+            var part = try self.store.getObject(self.bucket, self.key, .{
+                .range = .{ .offset = offset, .length = length },
+                .if_match_etag = self.etag,
+                .skip_metadata_probe = true,
+                .max_response_bytes = @intCast(length),
+                .cancellation = cancellation,
+            });
+            defer part.deinit(self.store.allocator);
+            if (self.version) |expected| if (part.metadata.version_id) |actual| {
+                if (!std.mem.eql(u8, expected, actual)) return error.PreconditionFailed;
+            };
+            if (part.body.len != length) return error.ShortObjectRead;
+            try self.file.writePositionalAll(self.io, part.body, offset);
+        }
+    };
 
     pub fn getObjectAttributes(self: *Client, bucket: []const u8, key: []const u8) !types.ObjectAttributes {
         const operation = operation_metrics.runtime.start(.attributes);
@@ -697,4 +750,56 @@ test "object read batches preserve misses and release every allocation on fallba
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "every provider downloads file ranges in parallel with one request each" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/nested/copy", .{tmp.sub_path});
+    defer alloc.free(path);
+    const size = 2 * transfer.download_part_bytes + 5;
+
+    inline for (.{ @import("s3.zig").Client, @import("gcs.zig").JsonApiClient, @import("azure.zig").Client }, 0..) |Provider, index| {
+        var server: @import("test_support.zig").UploadServer = try .init(io);
+        defer server.deinit();
+        server.await_overlap = true;
+        try server.start();
+        const endpoint = try server.endpointAlloc(alloc, if (index == 0) "" else "http://");
+        var provider = switch (index) {
+            0 => try Provider.init(alloc, .{ .addressing_style = .path, .io = io, .credentials = .{
+                .endpoint = endpoint,
+                .use_ssl = false,
+                .access_key_id = try alloc.dupe(u8, "id"),
+                .secret_access_key = try alloc.dupe(u8, "key"),
+                .region = try alloc.dupe(u8, "us-east-1"),
+            } }),
+            1 => blk: {
+                defer alloc.free(endpoint);
+                break :blk try Provider.init(alloc, try @import("gcs.zig").clientConfigForCredentialsAlloc(alloc, .{
+                    .source = .bearer_token,
+                    .bearer_token = @constCast("token"),
+                }, null, endpoint, null, io, io));
+            },
+            else => blk: {
+                defer alloc.free(endpoint);
+                break :blk try Provider.init(alloc, try @import("azure.zig").configAlloc(alloc, .{
+                    .source = .sas,
+                    .sas_token = @constCast("sv=1&sig=a"),
+                }, "acct", endpoint, null, io, io));
+            },
+        };
+        defer provider.deinit();
+        var store = provider.client();
+        try store.getFileVersionWithIo(io, "bucket", "key", path, size, "v1", null);
+        const body = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited);
+        defer alloc.free(body);
+        try std.testing.expectEqual(size, body.len);
+        for (body, 0..) |byte, at| if (byte != at >> 20) return error.TestUnexpectedResult;
+        try std.testing.expectEqual(3, server.reads.load(.monotonic));
+        try std.testing.expect(server.peak.load(.monotonic) > 1);
+    }
 }

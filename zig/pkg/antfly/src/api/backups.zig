@@ -1927,6 +1927,8 @@ const RemoteBackupStore = @import("antfly_local_sources").api_local_backups.Remo
 
 pub const gcsConfigForConnection = @import("antfly_local_sources").api_local_backups.gcsConfigForConnection;
 
+pub const azureConfigForConnection = @import("antfly_local_sources").api_local_backups.azureConfigForConnection;
+
 const S3SecretOverrides = @import("antfly_local_sources").api_local_backups.S3SecretOverrides;
 
 const loadS3SecretOverrides = @import("antfly_local_sources").api_local_backups.loadS3SecretOverrides;
@@ -2190,6 +2192,10 @@ pub fn backupLocationErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingSecretAccessKey => "missing S3-compatible secret; set AWS_SECRET_ACCESS_KEY for s3:// backups",
         error.MissingServiceAccount => "missing GCS auth; set GCS_BEARER_TOKEN, GOOGLE_OAUTH_ACCESS_TOKEN, GOOGLE_SERVICE_ACCOUNT_JSON, or GOOGLE_APPLICATION_CREDENTIALS for gs:// backups",
         error.MissingProjectId => "missing GCS project id; set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT for gs:// backups",
+        error.MissingAzureAccount => "missing Azure storage account; set AZURE_STORAGE_ACCOUNT for az:// backups or name it as abfss://container@account.dfs.core.windows.net/path",
+        error.AzureAccountMismatch => "backup location names a different Azure storage account than its credentials",
+        error.InvalidAzureLocation, error.InvalidAzureContainer, error.InvalidAzureAccount => "invalid Azure Blob location; expected az://container/path or abfss://container@account.dfs.core.windows.net/path",
+        error.InvalidAzureCredentials, error.InvalidAzureConnectionString, error.InvalidAzureEndpoint => "invalid Azure Blob credentials or endpoint configuration",
         error.ConnectionConfigUnavailable => "named backup connection is unavailable on this server",
         error.ConnectionNotFound => "backup connection was not found",
         error.ConnectionKindMismatch, error.ConnectionProtocolMismatch => "backup connection protocol does not match the location",
@@ -11870,95 +11876,160 @@ pub const copyFileFromLocationUsingIo = @import("antfly_local_sources").api_loca
 /// generation manifest before admitting any corpus-sized bytes.
 pub const readFileFromLocationUsingIoLimited = @import("antfly_local_sources").api_local_backups.readFileFromLocationUsingIoLimited;
 
-/// Copies exactly one manifest-declared artifact directly into an unpublished
-/// generation. Size and digest are checked against the bytes written, and a
-/// remote object's immutable identity is pinned across bounded range reads.
-/// A bounded transfer primitive shared by restartable materializers. The
-/// caller owns the returned bytes and pins the final file digest from the
-/// authenticated manifest; provider ETags additionally fence each range read.
-pub fn readFileRangeFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, relative_path: []const u8, expected_size: u64, offset: u64, maximum: usize, cancellation: CancellationToken) ![]u8 {
+pub const RangeRead = struct {
+    relative_path: []const u8,
+    /// The size of the whole file. Any other size fails the read.
+    file_size: u64,
+    offset: u64,
+    length: u64,
+};
+
+/// Calls `context.consume(index, bytes)` for every range, in order and never
+/// concurrently, but possibly from another thread. Object stores fetch several
+/// ranges at a time. The caller checks the bytes against a digest, so nothing
+/// pins the version of a remote object.
+pub fn readRangesFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, ranges: []const RangeRead, cancellation: CancellationToken, context: anytype) !void {
     try cancellation.check();
-    try validateArtifactRelativePath(relative_path);
-    if (offset > expected_size or maximum == 0 or maximum > 8 * 1024 * 1024) return error.InvalidBackupRange;
-    const wanted: usize = @intCast(@min(expected_size - offset, maximum));
-    if (wanted == 0) return alloc.alloc(u8, 0);
+    for (ranges) |range| {
+        try validateArtifactRelativePath(range.relative_path);
+        if (range.offset > range.file_size or range.length > range.file_size - range.offset or range.length > backup_integrity_read_chunk_bytes) return error.InvalidBackupRange;
+    }
     switch (location.*) {
-        .file => |root| {
-            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, relative_path });
-            defer alloc.free(path);
-            const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-                error.FileNotFound => return error.BackupArtifactMissing,
-                else => return err,
-            };
-            defer file.close(io);
-            if ((try file.stat(io)).size != expected_size) return error.SourceFileChanged;
-            const result = try alloc.alloc(u8, wanted);
-            errdefer alloc.free(result);
-            if (try file.readPositionalAll(io, result, offset) != wanted) return error.SourceFileChanged;
+        .file => |root| for (ranges, 0..) |range, index| {
+            const bytes = try alloc.alloc(u8, @intCast(range.length));
+            defer alloc.free(bytes);
+            if (bytes.len > 0) {
+                const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, range.relative_path });
+                defer alloc.free(path);
+                const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.BackupArtifactMissing,
+                    else => return err,
+                };
+                defer file.close(io);
+                if ((try file.stat(io)).size != range.file_size) return error.SourceFileChanged;
+                if (try file.readPositionalAll(io, bytes, range.offset) != bytes.len) return error.SourceFileChanged;
+            }
             try cancellation.check();
-            return result;
+            try context.consume(index, bytes);
         },
         .remote => |*store| {
-            const key = try store.keyAlloc(alloc, relative_path);
-            defer alloc.free(key);
-            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const reads = try arena.allocator().alloc(object_storage.ordered_reads.Read, ranges.len);
+            for (reads, ranges) |*read, range| read.* = .{
+                .key = try store.keyAlloc(arena.allocator(), range.relative_path),
+                .object_size = range.file_size,
+                .offset = range.offset,
+                .length = range.length,
+            };
+            object_storage.ordered_reads.forEach(
+                &store.client,
+                store.bucket,
+                reads,
+                object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
+                context,
+            ) catch |err| switch (err) {
                 error.FileNotFound => return error.BackupArtifactMissing,
+                error.PreconditionFailed, error.ShortObjectRead => return error.SourceFileChanged,
                 else => return err,
             };
-            defer metadata.deinit(alloc);
-            if (metadata.content_length != expected_size) return error.SourceFileChanged;
-            const etag = metadata.etag orelse return error.RestoreArtifactIdentityMissing;
-            var result = store.client.getObject(store.bucket, key, .{
-                .range = .{ .offset = offset, .length = wanted },
-                .if_match_etag = etag,
-                .skip_metadata_probe = true,
-                .max_response_bytes = wanted,
-                .cancellation = object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
-            }) catch |err| switch (err) {
-                error.FileNotFound => return error.BackupArtifactMissing,
-                error.PreconditionFailed => return error.SourceFileChanged,
-                else => return err,
-            };
-            defer result.deinit(alloc);
-            if (result.body.len != wanted) return error.SourceFileChanged;
-            return alloc.dupe(u8, result.body);
         },
     }
 }
 
-test "staged restore range reads classify missing repository artifacts" {
+const TestRangeSink = struct {
+    bytes: [16]u8 = undefined,
+    len: usize = 0,
+
+    pub fn consume(self: *TestRangeSink, _: usize, bytes: []const u8) !void {
+        @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+};
+
+test "staged restore range reads classify missing and changed repository artifacts" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "present.afb", .data = "0123456789" });
     var local: BackupLocation = .{ .file = root };
-    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
-        alloc,
-        io,
-        &local,
-        "missing.afb",
-        1,
-        0,
-        1,
-        .none,
-    ));
 
     var memory = object_storage.MemoryObjectStorage.init(alloc);
     defer memory.deinit();
     var remote: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
     defer remote.deinit(alloc);
-    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
-        alloc,
-        io,
-        &remote,
-        "missing.afb",
-        1,
-        0,
-        1,
-        .none,
-    ));
+    try remote.remote.client.makeBucket("bucket");
+    var stored = try remote.remote.client.putObject("bucket", "backups/present.afb", "0123456789", .{});
+    stored.deinit(alloc);
+
+    for ([_]*BackupLocation{ &local, &remote }) |location| {
+        var sink: TestRangeSink = .{};
+        try readRangesFromLocationUsingIo(alloc, io, location, &.{
+            .{ .relative_path = "present.afb", .file_size = 10, .offset = 2, .length = 3 },
+            .{ .relative_path = "empty.afb", .file_size = 0, .offset = 0, .length = 0 },
+            .{ .relative_path = "present.afb", .file_size = 10, .offset = 5, .length = 5 },
+        }, .none, &sink);
+        try std.testing.expectEqualStrings("23456789", sink.bytes[0..sink.len]);
+        const cases = [_]struct { RangeRead, anyerror }{
+            .{ .{ .relative_path = "missing.afb", .file_size = 1, .offset = 0, .length = 1 }, error.BackupArtifactMissing },
+            .{ .{ .relative_path = "present.afb", .file_size = 11, .offset = 0, .length = 4 }, error.SourceFileChanged },
+            .{ .{ .relative_path = "present.afb", .file_size = 20, .offset = 12, .length = 4 }, error.SourceFileChanged },
+            .{ .{ .relative_path = "present.afb", .file_size = 10, .offset = 8, .length = 4 }, error.InvalidBackupRange },
+            .{ .{ .relative_path = "../present.afb", .file_size = 10, .offset = 0, .length = 4 }, error.InvalidBackupArtifactPath },
+        };
+        for (cases) |case| {
+            sink = .{};
+            try std.testing.expectError(case[1], readRangesFromLocationUsingIo(alloc, io, location, &.{case[0]}, .none, &sink));
+            try std.testing.expectEqual(0, sink.len);
+        }
+    }
+}
+
+test "backup reads keep the status of a long provider error page" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const page = @as([8192]u8, @splat('e'));
+    const path = "daily-metadata.json";
+    const object = "/storage/v1/b/bucket/o/backups%2F" ++ path;
+    for ([_]u16{ 404, 503 }) |status| {
+        var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = object, .respond = .{ .status = status, .body = &page } }});
+        defer server.deinit();
+        const Task = struct {
+            fn serve(target: *httpx.testing_mod.TestServer) std.Io.Cancelable!void {
+                while (true) target.handleOne() catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    else => {},
+                };
+            }
+        };
+        var serving = try io.concurrent(Task.serve, .{&server});
+        defer _ = serving.cancel(io) catch {};
+        var gcs = try object_storage.Gcs.JsonApiClient.init(alloc, .{
+            .endpoint = try std.fmt.allocPrint(alloc, "{s}/storage/v1", .{server.baseUrl()}),
+            .upload_endpoint = try std.fmt.allocPrint(alloc, "{s}/upload/storage/v1", .{server.baseUrl()}),
+            .io = io,
+            .http_client_config = .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 } },
+        });
+        var client = gcs.client();
+        defer client.deinit();
+        var location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, client, "bucket", "backups") };
+        defer location.deinit(alloc);
+
+        const expected: anyerror = if (status == 404) error.FileNotFound else error.RemoteUnavailable;
+        try std.testing.expectError(expected, readFileFromLocationUsingIoLimited(alloc, io, &location, path, 16));
+        try std.testing.expectError(expected, copyFileFromLocationVerifiedUsingIo(alloc, io, &location, path, "unused", 4, &@as([64]u8, @splat('0')), .none));
+        var sink: TestRangeSink = .{};
+        try std.testing.expectError(
+            if (status == 404) error.BackupArtifactMissing else error.RemoteUnavailable,
+            readRangesFromLocationUsingIo(alloc, io, &location, &.{.{ .relative_path = path, .file_size = 4, .offset = 0, .length = 4 }}, .none, &sink),
+        );
+        const exists = tableManifestRecordExistsForReconciliationWithCancellation(alloc, io, &location, "daily", .none);
+        if (status == 404) try std.testing.expect(!try exists) else try std.testing.expectError(error.RemoteUnavailable, exists);
+        try std.testing.expectEqual(4, server.routeHitCount(0));
+    }
 }
 
 pub const copyFileFromLocationVerifiedUsingIo = @import("antfly_local_sources").api_local_backups.copyFileFromLocationVerifiedUsingIo;
@@ -18708,6 +18779,196 @@ test "backup connections enforce capability bucket and segment bounded prefix" {
     try std.testing.expectError(error.ConnectionCapabilityDenied, authorizedObjectConnection(&config, "archive", .s3, "prod-archive", "tenant-a/backups/daily", "objects.delete"));
     try std.testing.expectError(error.ConnectionBucketDenied, authorizedObjectConnection(&config, "archive", .s3, "other", "tenant-a/backups/daily", "backup.write"));
     try std.testing.expectError(error.ConnectionPrefixDenied, authorizedObjectConnection(&config, "archive", .s3, "prod-archive", "tenant-a/backups-evil", "backup.write"));
+}
+
+test "remote backup prefix deletion runs in parallel within its operation budget" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        io: std.Io,
+        remaining: [10]std.atomic.Value(bool) = @splat(.init(true)),
+        active: std.atomic.Value(usize) = .init(0),
+        peak: std.atomic.Value(usize) = .init(0),
+        deletes: std.atomic.Value(usize) = .init(0),
+        missing: ?usize = null,
+        denied: ?usize = null,
+
+        fn list(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, opts: object_storage.ListOptions) !object_storage.ListResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var entries: std.ArrayList(object_storage.ListEntry) = .empty;
+            for (&self.remaining, 0..) |*present, index| if (present.load(.acquire) and entries.items.len < opts.max_keys) {
+                try entries.append(a, .{ .key = try std.fmt.allocPrint(a, "{s}{d}", .{ opts.prefix, index }), .size = 1 });
+            };
+            return .{ .entries = try entries.toOwnedSlice(a) };
+        }
+
+        fn delete(raw: *anyopaque, _: []const u8, key: []const u8, _: object_storage.DeleteOptions) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.peak.fetchMax(self.active.fetchAdd(1, .monotonic) + 1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            _ = self.deletes.fetchAdd(1, .monotonic);
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+            const index: usize = key[key.len - 1] - '0';
+            if (self.denied == index) return error.AccessDenied;
+            self.remaining[index].store(false, .release);
+            if (self.missing == index) return error.FileNotFound;
+        }
+
+        fn left(self: *const @This()) usize {
+            var count: usize = 0;
+            for (&self.remaining) |*present| count += @intFromBool(present.load(.acquire));
+            return count;
+        }
+    };
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var concurrent = memory.client().vtable.*;
+    concurrent.list_objects = Fake.list;
+    concurrent.delete_object = Fake.delete;
+    concurrent.supports_concurrent_requests = true;
+    var sequential = concurrent;
+    sequential.supports_concurrent_requests = false;
+
+    for ([_]*const object_storage.ObjectStorage.VTable{ &concurrent, &sequential }) |vtable| {
+        // Two listings and ten deletes, one of them already gone.
+        var fake: Fake = .{ .io = threaded.io(), .missing = 3 };
+        var store = try RemoteBackupStore.initWithClient(alloc, .{ .allocator = alloc, .ptr = &fake, .vtable = vtable }, "bucket", "backups");
+        defer store.deinit();
+        var budget: usize = 20;
+        try store.deletePrefix(alloc, "attempt", &budget);
+        try std.testing.expectEqual(0, fake.left());
+        try std.testing.expectEqual(8, budget);
+        try std.testing.expectEqual(vtable.supports_concurrent_requests, fake.peak.load(.monotonic) > 1);
+
+        // One listing and four deletes use up the budget exactly.
+        fake = .{ .io = threaded.io() };
+        budget = 5;
+        try std.testing.expectError(error.BackupCleanupBudgetExceeded, store.deletePrefix(alloc, "attempt", &budget));
+        try std.testing.expectEqual(6, fake.left());
+        try std.testing.expectEqual(0, budget);
+
+        // A failure is reported after charging every attempted delete.
+        fake = .{ .io = threaded.io(), .denied = 2 };
+        budget = 20;
+        try std.testing.expectError(error.AccessDenied, store.deletePrefix(alloc, "attempt", &budget));
+        try std.testing.expectEqual(19 - fake.deletes.load(.monotonic), budget);
+        try std.testing.expect(fake.deletes.load(.monotonic) < 10);
+    }
+}
+
+test "remote backup directories transfer and verify files in parallel" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        io: std.Io,
+        memory: object_storage.ObjectStorage,
+        mutex: std.Io.Mutex = .init,
+        active: std.atomic.Value(usize) = .init(0),
+        peak: std.atomic.Value(usize) = .init(0),
+        denied: ?[]const u8 = null,
+
+        fn enter(self: *@This(), key: []const u8) !void {
+            _ = self.peak.fetchMax(self.active.fetchAdd(1, .monotonic) + 1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+            if (self.denied) |suffix| if (std.mem.endsWith(u8, key, suffix)) return error.AccessDenied;
+            try self.mutex.lock(self.io);
+        }
+
+        fn requestIo(raw: *anyopaque) ?std.Io {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.io;
+        }
+
+        fn bucketExists(_: *anyopaque, _: []const u8, _: object_storage.BucketOptions) !bool {
+            return true;
+        }
+
+        fn put(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, key: []const u8, body: []const u8, opts: object_storage.PutOptions) !object_storage.PutResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.enter(key);
+            defer self.mutex.unlock(self.io);
+            return self.memory.vtable.put_object(self.memory.ptr, a, bucket, key, body, opts);
+        }
+
+        fn get(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, key: []const u8, opts: object_storage.GetOptions) !object_storage.GetResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.enter(key);
+            defer self.mutex.unlock(self.io);
+            return self.memory.vtable.get_object(self.memory.ptr, a, bucket, key, opts);
+        }
+
+        fn list(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, opts: object_storage.ListOptions) !object_storage.ListResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.memory.vtable.list_objects(self.memory.ptr, a, bucket, opts);
+        }
+    };
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "source/nested");
+    var expected = std.crypto.hash.sha2.Sha256.init(.{});
+    var name_buffer: [32]u8 = undefined;
+    var body_buffer: [32]u8 = undefined;
+    for (0..12) |index| {
+        // In key order, with an empty file among them.
+        const name = try std.fmt.bufPrint(&name_buffer, "nested/{d:0>2}", .{index});
+        const body = if (index == 4) "" else try std.fmt.bufPrint(&body_buffer, "body {d}", .{index});
+        var source = try tmp.dir.openDir(io, "source", .{});
+        defer source.close(io);
+        try source.writeFile(io, .{ .sub_path = name, .data = body });
+        hashArtifactBytes(&expected, name);
+        hashArtifactU64(&expected, body.len);
+        expected.update(body);
+    }
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var backing = memory.client();
+    try backing.makeBucket("bucket");
+    var vtable = backing.vtable.*;
+    vtable.supports_concurrent_requests = true;
+    vtable.request_io = Fake.requestIo;
+    vtable.bucket_exists = Fake.bucketExists;
+    vtable.put_object = Fake.put;
+    vtable.get_object = Fake.get;
+    vtable.list_objects = Fake.list;
+    var fake: Fake = .{ .io = io, .memory = backing };
+    var store = try RemoteBackupStore.initWithClient(alloc, .{ .allocator = alloc, .ptr = &fake, .vtable = &vtable }, "bucket", "backups");
+    defer store.deinit();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const source_path = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(source_path);
+    const restored_path = try std.fmt.allocPrint(alloc, "{s}/restored", .{root});
+    defer alloc.free(restored_path);
+
+    try store.uploadDirectoryRecursive(alloc, io, source_path, "snap", .none);
+    try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
+
+    var actual = std.crypto.hash.sha2.Sha256.init(.{});
+    const scan = try store.scanNativeArtifact(alloc, "backups/snap/", &actual, null);
+    try std.testing.expectEqual(12, scan.file_count);
+    try std.testing.expectEqualSlices(u8, &expected.finalResult(), &actual.finalResult());
+    try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
+
+    // Pages are smaller than the directory.
+    try store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", restored_path, 5, .none);
+    try std.testing.expect(fake.peak.load(.monotonic) > 1);
+    for (0..12) |index| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/nested/{d:0>2}", .{ restored_path, index });
+        defer alloc.free(path);
+        const body = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(32));
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(if (index == 4) "" else try std.fmt.bufPrint(&body_buffer, "body {d}", .{index}), body);
+    }
+
+    fake.denied = "nested/07";
+    try std.testing.expectError(error.AccessDenied, store.uploadDirectoryRecursive(alloc, io, source_path, "again", .none));
+    try std.testing.expectError(error.AccessDenied, store.scanNativeArtifact(alloc, "backups/snap/", &actual, null));
+    try std.testing.expectError(error.AccessDenied, store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", restored_path, 100, .none));
 }
 
 test "remote backup connection retains network io instead of filesystem io" {

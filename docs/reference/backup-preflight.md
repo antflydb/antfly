@@ -190,7 +190,7 @@ and source references follow the shared runtime parser. Unsupported
 helper syntax, opaque output in interpreted positions, and custom loaders are
 reported as `dependency_uninspectable`. This deliberately does not claim to
 interpret all Handlebars programs. The supported media schemes (`http`, `https`,
-`file`, `data` and `s3`) are shared with the runtime transport. Unsupported schemes, including `gs` and
+`file`, `data`, `s3`, `gs`, `az` and `abfss`) are shared with the runtime transport. Unsupported schemes, including
 `gcs`, and structured locators are `source_unresolved`; destination attestations
 cannot enable an unsupported transport. S3 authority and object-key structure
 use the downloader's shared offline validator. Complete references need both;

@@ -902,7 +902,10 @@ pub const H2Connection = struct {
                                 status = std.fmt.parseInt(u16, h.value, 10) catch break :error_limit;
                             }
                             if (status) |code| {
-                                if (code >= 400 and code < 600) stream.max_data_size = limit;
+                                if (code >= 400 and code < 600) {
+                                    stream.max_data_size = limit;
+                                    stream.error_limit_selected = true;
+                                }
                             }
                         }
                     }
@@ -3580,6 +3583,7 @@ test "H2 error envelopes select their bounded limit before DATA allocation" {
         } else {
             try std.testing.expectEqual(error.StreamDataOverflow, stream.stream_error.?);
             try std.testing.expectEqual(@as(usize, 0), stream.data_buf.items.len);
+            try std.testing.expectEqual(std.mem.eql(u8, case.encoded_status, "\x8d") and case.error_limit != null, stream.error_limit_selected);
         }
     }
 }

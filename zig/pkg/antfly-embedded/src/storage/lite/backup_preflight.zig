@@ -1191,7 +1191,7 @@ pub const Inspector = struct {
         const source_scheme = @import("antfly_scraping").contentScheme(scheme.scheme) catch
             return self.locator(prefix[0 .. colon + 1], doc, field);
         switch (source_scheme) {
-            .http, .https, .s3, .gs => {},
+            .http, .https, .s3, .gs, .az, .abfss => {},
             .file, .data => unreachable, // Classified above.
         }
         if (!std.mem.startsWith(u8, prefix[colon + 1 ..], "//")) return;
@@ -1316,6 +1316,24 @@ pub const Inspector = struct {
                     return;
                 };
                 const origin = try std.fmt.allocPrint(a, "gs://{s}", .{location.bucket});
+                try self.report.add(self.options, .connection, origin, doc, field, 0);
+            },
+            .az, .abfss => {
+                const candidate = if (complete) text else blk: {
+                    var probe = try std.Uri.parse(text);
+                    if (!path_complete and probe.path.percent_encoded.len <= 1)
+                        probe.path = .{ .percent_encoded = "/__preflight__" };
+                    break :blk try std.fmt.allocPrint(a, "{f}", .{probe});
+                };
+                const location = @import("antfly_scraping").parseAzureLocationAlloc(a, candidate) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    try self.report.add(self.options, .source_unresolved, "invalid_azure_uri", doc, field, 0);
+                    return;
+                };
+                const origin = if (location.account != null)
+                    try std.fmt.allocPrint(a, "abfss://{s}@{s}", .{ location.container, host })
+                else
+                    try std.fmt.allocPrint(a, "az://{s}", .{location.container});
                 try self.report.add(self.options, .connection, origin, doc, field, 0);
             },
             .file, .data => unreachable, // Classified before retrieval inspection.
@@ -3343,7 +3361,7 @@ test "backup preflight GCS sources require bucket evidence and retain runtime lo
         try std.testing.expect(std.mem.indexOf(u8, json, value) == null);
 }
 
-test "backup preflight GCS templates defer only open locator components" {
+test "backup preflight object templates defer only open locator components" {
     const a = std.testing.allocator;
     const Case = struct { text: []const u8, connection: u64, unresolved: u64 };
     for ([_]Case{
@@ -3359,6 +3377,12 @@ test "backup preflight GCS templates defer only open locator components" {
         .{ .text = "gs://bucket:443/{{key}}", .connection = 0, .unresolved = 1 },
         .{ .text = "gs://Bucket/{{key}}", .connection = 0, .unresolved = 1 },
         .{ .text = "gs://{{bucket}}/key", .connection = 0, .unresolved = 0 },
+        .{ .text = "az://container/{{key}}", .connection = 1, .unresolved = 0 },
+        .{ .text = "abfss://container@acct.dfs.core.windows.net/{{key}}", .connection = 1, .unresolved = 0 },
+        .{ .text = "az://container/", .connection = 0, .unresolved = 1 },
+        .{ .text = "az://container/key?{{query}}", .connection = 0, .unresolved = 1 },
+        .{ .text = "az://Container/{{key}}", .connection = 0, .unresolved = 1 },
+        .{ .text = "abfss://container@acct.dfs.evil.test/{{key}}", .connection = 0, .unresolved = 1 },
     }) |case| {
         var report: Report = .{ .allocator = a };
         defer report.deinit();
@@ -3370,6 +3394,8 @@ test "backup preflight GCS templates defer only open locator components" {
         try std.testing.expectEqual(case.connection, count(report, .connection));
         try std.testing.expectEqual(case.unresolved, count(report, .source_unresolved));
         try std.testing.expectEqual(@as(u64, 0), count(report, .source_local));
+        if (std.mem.startsWith(u8, case.text, "abfss://"))
+            try std.testing.expectEqual(@as(u64, 0), count(report, .source_expiring));
         try std.testing.expectEqual(case.unresolved == 0, report.analysis_complete);
     }
 }
