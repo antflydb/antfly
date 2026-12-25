@@ -63592,7 +63592,7 @@ pub const DB = struct {
                 }
                 const body_alloc = scratch.allocator();
                 defer _ = scratch.reset(.retain_capacity);
-                const rows = try loadStoredSearchDocumentsManyAt(db, body_alloc, keys[0..group.len], null, pinned);
+                const rows = try loadStoredSearchDocumentsManyAt(db, body_alloc, keys[0..group.len], &req, null, pinned);
 
                 if (builtin.is_test) {
                     if (test_numeric_batches) |*count| count.* += 1;
@@ -63736,7 +63736,7 @@ pub const DB = struct {
                         if (internal_keys.isInternalUserKey(hit.id) or hit.source_table != null) return error.UnsupportedQueryRequest;
                         keys[i] = hit.id;
                     }
-                    const rows = try loadStoredSearchDocumentsManyAt(self.db, a, keys[0..hits.len], null, .{ .txn = &self.txn, .schema = self.schema });
+                    const rows = try loadStoredSearchDocumentsManyAt(self.db, a, keys[0..hits.len], &request, null, .{ .txn = &self.txn, .schema = self.schema });
                     defer freeOptionalOwnedBytes(a, rows);
                     try db_query_search.attachPreparedHighlights(a, &prepared, hits, rows);
                     remaining = remaining[hits.len..];
@@ -64056,7 +64056,7 @@ pub const DB = struct {
                     if ((ordinal != null) == deleted[i]) return null;
                 }
                 try statement.validateCurrent();
-                const docs = loadStoredSearchDocumentsManyAt(view.db, working, keys, null, .{ .txn = &view.txn, .schema = view.schema }) catch |err| {
+                const docs = loadStoredSearchDocumentsManyAt(view.db, working, keys, &req, null, .{ .txn = &view.txn, .schema = view.schema }) catch |err| {
                     if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) return null;
                     return err;
                 };
@@ -64812,7 +64812,7 @@ pub const DB = struct {
                             if (policy.prepared.policy.mode != .monitor) return error.DenseSnapshotNeedsPrimary;
                         }
                         break :blk collector.bodies[0..included];
-                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, null, .{ .txn = &view.txn, .schema = view.schema });
+                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = &view.txn, .schema = view.schema });
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
                         const temp = collector.scratch.allocator();
@@ -66213,7 +66213,7 @@ pub const DB = struct {
                     if (internal_keys.isInternalUserKey(hit.id)) return error.UnsupportedQueryRequest;
                     doc_key.* = hit.id;
                 }
-                const bodies = try loadStoredSearchDocumentsManyAt(self.db, a, keys, null, .{
+                const bodies = try loadStoredSearchDocumentsManyAt(self.db, a, keys, &req, null, .{
                     .txn = try self.snapshot.documentReadTxn(),
                     .schema = self.schema_view,
                 });
@@ -66653,7 +66653,7 @@ pub const DB = struct {
             if (aggregations_mod.NumericMetric.supports(aggregates)) {
                 try TextStatement.reduceNumeric(self, .{ .txn = txn, .schema = schema }, stamped, aggregates, keys.keys(), &result);
             } else {
-                const bodies = try loadStoredSearchDocumentsManyAt(self, a, keys.keys(), null, .{ .txn = txn, .schema = schema });
+                const bodies = try loadStoredSearchDocumentsManyAt(self, a, keys.keys(), &stamped, null, .{ .txn = txn, .schema = schema });
                 var rows = try TextStatement.windowRows(a, stamped, keys.keys(), bodies, generation);
                 defer rows.deinit();
                 try TextStatement.reduce(self, aggregates, stamped, rows, .{ .identity_read_generation = generation }, &result);
@@ -69953,7 +69953,7 @@ pub const DB = struct {
             );
         };
         const direct = !req.defer_stored_projection and RelationalProjectionPlan.supports(req.fields, req.include_all_fields);
-        const loaded = try loadStoredSearchDocumentsManyAt(self, alloc, keys, if (direct) &req else null, pinned_read);
+        const loaded = try loadStoredSearchDocumentsManyAt(self, alloc, keys, &req, if (direct) &req else null, pinned_read);
         if (direct or req.defer_stored_projection or !db_query_projection.shouldProjectSearchStored(req)) return loaded;
         errdefer freeOptionalOwnedBytes(alloc, loaded);
 
@@ -70464,13 +70464,14 @@ fn loadStoredSearchDocumentsMany(
     keys: []const []const u8,
     direct_projection: ?*const types.SearchRequest,
 ) ![]?[]u8 {
-    return loadStoredSearchDocumentsManyAt(self, alloc, keys, direct_projection, null);
+    return loadStoredSearchDocumentsManyAt(self, alloc, keys, direct_projection, direct_projection, null);
 }
 
 fn loadStoredSearchDocumentsManyAt(
     self: *DB,
     alloc: Allocator,
     keys: []const []const u8,
+    search_request: ?*const types.SearchRequest,
     direct_projection: ?*const types.SearchRequest,
     pinned_read: ?PinnedSearchRead,
 ) ![]?[]u8 {
@@ -70720,7 +70721,11 @@ fn loadStoredSearchDocumentsManyAt(
         defer trace.end(previous);
         // Bound only the primary batch. Projection and user-visible
         // materialization cannot hold a device permit.
-        var permit = try resource_manager_mod.StorageIo.acquireFor(self.async_context.resource_manager, resource_manager_mod.StorageIo.current, self.backend_runtime.io());
+        // Parallel reductions start with empty thread-local controls. A pinned
+        // row fetch still belongs to its statement even without projection.
+        const StorageIo = resource_manager_mod.StorageIo;
+        const control = if (search_request) |req| StorageIo.Request.forHydration(req) else StorageIo.request;
+        var permit = try StorageIo.acquireControlled(self.async_context.resource_manager, StorageIo.current, self.backend_runtime.io(), control);
         defer permit.release();
         try txn.getManySorted(read_keys, read_values);
     }

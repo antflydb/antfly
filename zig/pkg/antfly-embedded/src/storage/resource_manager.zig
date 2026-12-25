@@ -1144,6 +1144,13 @@ pub const StorageIo = struct {
             return result;
         }
 
+        pub fn forHydration(req: anytype) Request {
+            var result = fromSearch(req);
+            if (result.cancel == null) result.cancel = request.cancel;
+            if (request.deadline_ns) |outer| result.deadline_ns = @min(outer, result.deadline_ns orelse outer);
+            return result;
+        }
+
         fn expired(raw: *const anyopaque) bool {
             const req: *const Request = @ptrCast(@alignCast(raw));
             if (req.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return true;
@@ -1405,8 +1412,19 @@ test "storage io reservations cancel queued search and return racing permits" {
     var held: [6]StorageIo.Lease = undefined;
     for (&held) |*lease| lease.* = try StorageIo.acquireControlled(&manager, .interactive, null, .{});
     defer for (&held) |*lease| lease.release();
+    // A fanout worker has no inherited search scope. Its statement
+    // cancellation must remove the waiter while all slots are still held.
+    const Token = struct {
+        ptr: ?*const anyopaque,
+        is_cancelled_fn: ?*const fn (*const anyopaque) bool,
+    };
+    const hydration = StorageIo.Request.forHydration(.{
+        .execution_deadline_ns = null,
+        .cancellation = @as(?Token, .{ .ptr = &probe, .is_cancelled_fn = Probe.stop }),
+    });
+    try std.testing.expect(hydration.cancel != null);
     probe.calls = 0;
-    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, control));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, hydration));
     try std.testing.expectEqual(0, lane.queued);
     try std.testing.expectEqual(6, lane.active);
     try std.testing.expect(!manager.storage_io.readPressure());

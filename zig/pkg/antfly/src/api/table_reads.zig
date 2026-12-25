@@ -6719,10 +6719,7 @@ pub const ProvisionedTableReadSource = struct {
         var routed_source = self.*;
         routed_source.catalog = routing_session.catalog();
         const routed = &routed_source;
-        const defer_barrier = consistency == .read_index and ordinaryPublication(req, consistency) and
-            routed.local_read_source != null and routed.local_read_source.?.remote_statement_fences_safe and
-            routed.read_safety_barrier.vtable.published_prefix != null and
-            (try routing_session.tableRoutingView(table_name, routed.catalog.budget(queryRoutingDeadline(routed.catalog, req)))).timeline_installed;
+        const defer_barrier = try canDeferStatementBarrier(routed, &routing_session, table_name, req, consistency);
         var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, if (defer_barrier) .stale else consistency, readPreparationKindForQuery(req));
         defer prepared.deinit();
         const group_ids = prepared.group_ids;
@@ -7064,7 +7061,8 @@ pub const ProvisionedTableReadSource = struct {
             var routed_source = self.*;
             routed_source.catalog = routing_session.catalog();
             const routed = &routed_source;
-            var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, consistency, readPreparationKindForQuery(req));
+            const local_consistency = try preflightAdmission(routed, &routing_session, table_name, req, consistency, max_work);
+            var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, local_consistency, readPreparationKindForQuery(req));
             defer prepared.deinit();
             const group_ids = prepared.group_ids;
             if (group_ids.len == 0) return null;
@@ -9889,10 +9887,13 @@ pub const HostedProvisionedTableReadSource = struct {
         if (group_ids.len == 0) return null;
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
         try validateResolvedDocFilterForGroups(alloc, self.catalog, table_name, group_ids, req);
+        // Keep leader selection and remote protocol unchanged. Only a local
+        // owner with a native published prefix can skip its warmup barrier.
+        const local_consistency = try preflightAdmission(self, &routing_session, table_name, req, consistency, max_work);
         const plan = planFanout(.preflight, self.io_impl, group_ids.len);
         recordFanoutPlan(.preflight, plan);
         if (plan.parallel) {
-            return try preflightHostedGroupsParallel(self, alloc, self.io_impl.?.io(), plan.width, group_ids, table_name, req, consistency, max_work);
+            return try preflightHostedGroupsParallel(self, alloc, self.io_impl.?.io(), plan.width, group_ids, table_name, req, consistency, local_consistency, max_work);
         }
         if (plan.reason == .no_io and group_ids.len > 1) recordParallelFanoutFallback(.preflight);
 
@@ -9907,7 +9908,7 @@ pub const HostedProvisionedTableReadSource = struct {
             try checkQueryDeadline(req);
             switch (route) {
                 .local => {
-                    const summary = (try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).preflightQueryGroupLocal(alloc, group_id, table_name, req, consistency, max_work)) orelse return null;
+                    const summary = (try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).preflightQueryGroupLocal(alloc, group_id, table_name, req, local_consistency, max_work)) orelse return null;
                     if (first_summary == null) {
                         first_summary = summary;
                     } else {
@@ -11747,6 +11748,22 @@ fn validateRequiredIdentityGenerations(
 // Every participating owner supplies the full bounded domain once.
 // A reducer needing another data source cannot use this path.
 /// ReadIndex still admits each owner and determines its current target.
+fn canDeferStatementBarrier(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !bool {
+    return consistency == .read_index and ordinaryPublication(req, consistency) and
+        source.local_read_source != null and source.local_read_source.?.remote_statement_fences_safe and
+        source.read_safety_barrier.vtable.published_prefix != null and
+        (try session.tableRoutingView(table_name, source.catalog.budget(queryRoutingDeadline(source.catalog, req)))).timeline_installed;
+}
+
+fn publishedWarmup(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) bool {
+    return max_work == 0 and req.prefer_published_statement and consistency == .read_index and ordinaryPublication(req, consistency);
+}
+
+fn preflightAdmission(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !raft_mod.ReadConsistency {
+    if (!publishedWarmup(req, consistency, max_work)) return consistency;
+    return if (try canDeferStatementBarrier(source, session, table_name, req, consistency)) .stale else consistency;
+}
+
 /// An explicit published query can use a proven earlier set. An implicit
 /// linearizable request, scalar minimum or retained cut keeps its barrier.
 /// A vector floor is checked against every acquired reader before use.
@@ -11754,6 +11771,17 @@ fn ordinaryPublication(req: db_mod.types.SearchRequest, consistency: raft_mod.Re
     if (req.read_mode == .at_least or req.hasDistributedFloor() or req.minimum_revision_token != null or
         req.search_after.len != 0 or req.search_before.len != 0) return false;
     return permitsPublishedCut(req, if (req.prefer_published_statement and consistency == .read_index) .stale else consistency);
+}
+
+test "retained read client search cohort cold sort only defers ordinary published warmup" {
+    const expect = std.testing.expect;
+    const probe = db_mod.types.SearchRequest{ .prefer_published_statement = true };
+    try expect(publishedWarmup(probe, .read_index, 0));
+    try expect(!publishedWarmup(.{}, .read_index, 0));
+    try expect(!publishedWarmup(probe, .read_index, 1));
+    try expect(!publishedWarmup(probe, .leader_lease, 0));
+    try expect(!publishedWarmup(.{ .prefer_published_statement = true, .read_mode = .snapshot }, .read_index, 0));
+    try expect(!publishedWarmup(.{ .prefer_published_statement = true, .minimum_revision_token = "floor" }, .read_index, 0));
 }
 
 test "retained read client search cohort published admission only relaxes the public default on ordinary requests" {
@@ -13268,6 +13296,7 @@ fn preflightHostedGroupsParallel(
     table_name: []const u8,
     req: db_mod.types.SearchRequest,
     consistency: raft_mod.ReadConsistency,
+    local_consistency: raft_mod.ReadConsistency,
     max_work: u32,
 ) !?db_mod.RuntimePreflightSummary {
     const start_ns = platform_time.monotonicNs();
@@ -13325,7 +13354,7 @@ fn preflightHostedGroupsParallel(
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
-            group.async(io, Fiber.run, .{ self, &slots[i], routes[i], group_id, table_name, &req, consistency, max_work });
+            group.async(io, Fiber.run, .{ self, &slots[i], routes[i], group_id, table_name, &req, local_consistency, max_work });
         }
         try group.await(io);
         try checkQueryDeadline(req);

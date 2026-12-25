@@ -12893,10 +12893,14 @@ pub const ApiHttpServer = struct {
                 // handle yet. Let the normal preflight retry protocol prepare
                 // it without making GET /tables perform cold index loading,
                 // then re-read the physical coverage used by sort admission.
+                // This probe only opens a handle. The statement still acquires
+                // and validates its own reader after sort admission.
+                var probe = query_req;
+                probe.prefer_published_statement = probe.read_mode == null or probe.read_mode == .published;
                 var summary = (try source.preflightQuery(
                     self.alloc,
                     table_name,
-                    query_req,
+                    probe,
                     .read_index,
                     0,
                 )) orelse return error.StorageReadTemporarilyUnavailable;
