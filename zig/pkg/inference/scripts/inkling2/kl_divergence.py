@@ -28,6 +28,7 @@ log-probabilities in float64:
   write-llama BASE OUT.kld     the base as a llama.cpp base-logits file, for
                                `llama-perplexity --kl-divergence`
   vllm BASE VLLM.npz           base against vLLM prompt_logprobs (top-k)
+  vllm-llama LLAMA.kld VLLM.npz  a llama.cpp base-logits file against vLLM
 
 Two position sets are reported: "half" (positions context/2 .. context-2 of
 each chunk, predicting the second half; llama.cpp's set, 255 a chunk at 512)
@@ -282,16 +283,69 @@ def compare_vllm(base, path, label):
     return result
 
 
+def compare_vllm_llama(llama_path, vllm_path, label):
+    """vLLM's top k against a llama.cpp base-logits file, second half only."""
+    n_ctx, n_vocab, n_chunk, tokens, data = read_llama(llama_path)
+    z = np.load(vllm_path)
+    ids, lps, actual = z["topk_ids"], z["topk_logprobs"], z["actual_logprobs"]
+    chunks = min(n_chunk, ids.shape[0])
+    if not np.array_equal(
+        z["tokens"][:chunks], tokens.reshape(n_chunk, n_ctx)[:chunks]
+    ):
+        raise SystemExit("vLLM ran different tokens")
+    first = n_ctx // 2
+    same, nll_ref, nll_test, kl_lb = [], [], [], []
+    for c in range(chunks):
+        lp = llama_logprobs(data[c], n_vocab)
+        rows = slice(first, n_ctx - 1)
+        targets = tokens[c * n_ctx + first + 1 : (c + 1) * n_ctx]
+        top_ids = ids[c, rows].astype(np.int64)
+        top_lp = lps[c, rows].astype(np.float64)
+        same.append((lp.argmax(axis=1) == top_ids[:, 0]).astype(np.float64))
+        nll_ref.append(-actual[c, rows].astype(np.float64))
+        nll_test.append(-lp[np.arange(len(targets)), targets])
+        p = np.exp(top_lp)
+        q_lp = np.take_along_axis(lp, top_ids, axis=1)
+        p_rest = np.clip(1 - p.sum(axis=1), 1e-300, None)
+        q_rest = np.clip(1 - np.exp(q_lp).sum(axis=1), 1e-300, None)
+        kl_lb.append(
+            (p * (top_lp - q_lp)).sum(axis=1) + p_rest * np.log(p_rest / q_rest)
+        )
+    same, nll_ref, nll_test, kl_lb = map(
+        np.concatenate, (same, nll_ref, nll_test, kl_lb)
+    )
+    return {
+        "label": label,
+        "k": int(ids.shape[-1]),
+        "half": {
+            "positions": int(len(same)),
+            "same_top": float(same.mean()),
+            "ppl_vllm": float(np.exp(nll_ref.mean())),
+            "ppl_llama": float(np.exp(nll_test.mean())),
+            "kl_topk_lower_bound_mean": float(kl_lb.mean()),
+            "kl_topk_lower_bound_p99": float(np.percentile(kl_lb, 99)),
+        },
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("mode", choices=["compare", "llama", "write-llama", "vllm"])
+    parser.add_argument(
+        "mode", choices=["compare", "llama", "write-llama", "vllm", "vllm-llama"]
+    )
     parser.add_argument("base")
     parser.add_argument("other")
     parser.add_argument("--label", default="")
     parser.add_argument("--block", type=int, default=64)
     args = parser.parse_args()
+    if args.mode == "vllm-llama":
+        json.dump(
+            compare_vllm_llama(args.base, args.other, args.label), sys.stdout, indent=1
+        )
+        print()
+        return
     base = Dump(args.base)
     if args.mode == "compare":
         result = compare(base, Dump(args.other), args.label, args.block)
