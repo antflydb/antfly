@@ -178,6 +178,56 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		return segmentWithKey(key, raw, entries...)
 	}
 	digest := func(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+	t.Run("merge admission requires the exact output", func(t *testing.T) {
+		raw := base(2, original)
+		seg := segment(raw)
+		pins := TenantSegmentPins{BaseSHA256: digest(raw), SegmentSHA256: digest(seg)}
+		var first, second bytes.Buffer
+		prepare := func(w io.Writer, p TenantSegmentPins) (*TenantSnapshotMerge, error) {
+			return PrepareTenantSnapshotRestore(ctx, w, bytes.NewReader(raw), bytes.NewReader(seg), "t0", "docs", key, key, key, dir, p)
+		}
+		wrong := pins
+		wrong.SegmentSHA256 = digest(raw)
+		if handle, err := prepare(&first, wrong); err == nil || handle != nil || first.Len() != 0 {
+			t.Fatal("created merge handle with stale segment")
+		}
+		handle, err := prepare(&first, pins)
+		if err != nil || handle.output != digest(first.Bytes()) || handle.pins != pins {
+			t.Fatal("incorrect merge provenance", err)
+		}
+		if _, err := prepare(&second, pins); err != nil {
+			t.Fatal(err)
+		}
+		reopen := func(data []byte, pin string, inputs TenantSegmentPins) (*TenantSnapshotMerge, error) {
+			return ReopenTenantSnapshotRestore(ctx, bytes.NewReader(data), bytes.NewReader(raw), bytes.NewReader(seg), "t0", "docs", key, key, key, dir, inputs, pin)
+		}
+		output := handle.OutputSHA256()
+		if recovered, err := reopen(first.Bytes(), output, pins); err != nil || *recovered != *handle {
+			t.Fatal("failed to recover exact merge", err)
+		}
+		unrelated := base(2, changed)
+		for _, test := range []struct {
+			data   []byte
+			pin    string
+			inputs TenantSegmentPins
+		}{
+			{unrelated, digest(unrelated), pins},
+			{second.Bytes(), output, pins},
+			{first.Bytes(), output, wrong},
+			{first.Bytes(), "", pins},
+			{first.Bytes()[:first.Len()-1], output, pins},
+		} {
+			if m, err := reopen(test.data, test.pin, test.inputs); err == nil || m != nil {
+				t.Fatal("reopened an unrelated or incomplete merge")
+			}
+		}
+		for _, input := range []*TenantSnapshotMerge{nil, {}, handle} {
+			n, admission, err := input.Restore(ctx, new(AntflyClient), bytes.NewReader(second.Bytes()), "dest", key)
+			if n != 0 || admission != nil || err != errTenantBackup {
+				t.Fatal("admitted another encryption of the same output", n, admission, err)
+			}
+		}
+	})
 	t.Run("verified dependency inventory", func(t *testing.T) {
 		raw := base(2, original)
 		next := bytes.Repeat([]byte{27}, 32)
@@ -356,6 +406,11 @@ func TestTenantSnapshotSegments(t *testing.T) {
 		if err != nil || merged.rows != 15001 || merged.cursor != cursor {
 			t.Fatal("merged output", err)
 		}
+		recovered, err := ReopenTenantSnapshotRestore(ctx, bytes.NewReader(out.Bytes()), bytes.NewReader(raw), bytes.NewReader(seg), "t0", "docs", key, key, replacement, dir, pins, merged.archive)
+		if err != nil || recovered.end != cursor || recovered.OutputSHA256() != merged.archive {
+			t.Fatal("recover encrypted delta runs", err)
+		}
+		checkEmpty()
 		var rotated bytes.Buffer
 		rekeyed, err := RekeyTenantSnapshot(ctx, &rotated, bytes.NewReader(out.Bytes()), "t0", "docs", replacement, key, merged.archive)
 		if err != nil || rekeyed != cursor {

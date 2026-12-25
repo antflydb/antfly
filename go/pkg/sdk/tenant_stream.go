@@ -366,7 +366,7 @@ func RekeyTenantSnapshot(ctx context.Context, dst io.Writer, r io.ReadSeeker, te
 // the first destination request. Resume with the identical file. Keep the
 // destination private until the caller verifies the returned row count.
 func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte) (int, error) {
-	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, "")
+	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, "", nil)
 }
 
 // RestoreTenantSnapshotPinned also requires the lowercase SHA-256 hex digest
@@ -377,10 +377,38 @@ func (c *AntflyClient) RestoreTenantSnapshotPinned(ctx context.Context, r io.Rea
 	if !validPublicationDigest(sourceSHA256) {
 		return 0, errTenantBackup
 	}
-	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, sourceSHA256)
+	return c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, sourceSHA256, nil)
 }
 
-func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte, sourceSHA256 string) (int, error) {
+// TenantRestoreAdmission identifies the authenticated input consumed by a
+// completed restore. Marshal it as the restore callback result for the tenant
+// recovery controller. The controller independently verifies cold reads.
+type TenantRestoreAdmission struct {
+	Members struct {
+		Base    string `json:"base"`
+		Segment string `json:"segment,omitempty"`
+	} `json:"members"`
+	EndAfter uint64 `json:"end_after"`
+}
+
+// RestoreTenantSnapshotWithAdmission requires the same immutable input and
+// trusted SHA-256 pin as RestoreTenantSnapshotPinned. It returns the confirmed
+// row count even on interruption. Only a complete second pass and matching
+// destination checkpoint produce an admission. EndAfter is the source cursor,
+// independent of the number of destination pages.
+func (c *AntflyClient) RestoreTenantSnapshotWithAdmission(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte, sourceSHA256 string) (int, *TenantRestoreAdmission, error) {
+	if !validPublicationDigest(sourceSHA256) {
+		return 0, nil, errTenantBackup
+	}
+	var admission TenantRestoreAdmission
+	rows, err := c.restoreTenantSnapshot(ctx, r, tenant, source, table, key, sourceSHA256, &admission)
+	if err != nil {
+		return rows, nil, err
+	}
+	return rows, &admission, nil
+}
+
+func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeker, tenant, source, table string, key []byte, sourceSHA256 string, admission *TenantRestoreAdmission) (int, error) {
 	if r == nil || !tenantIdentifier.MatchString(source) || !tenantIdentifier.MatchString(table) {
 		return 0, errTenantBackup
 	}
@@ -437,6 +465,10 @@ func (c *AntflyClient) restoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 	}
 	if restored.archive != s.archive || progress.Rows != s.rows {
 		return progress.Rows, errTenantDelivery
+	}
+	if admission != nil {
+		admission.Members.Base = restored.archive
+		admission.EndAfter = restored.cursor.After
 	}
 	return progress.Rows, nil
 }

@@ -49,10 +49,18 @@ func snapshotSegmentBase(ctx context.Context, r io.Reader, aead cipher.AEAD, ten
 		return nil, tenantSnapshot{}, "", err
 	}
 	meta := tenantSnapshot{Version: 1, TenantID: tenant, TenantColumn: info.column, Source: source, Cursor: info.cursor}
-	if err := encoder.Encode(meta); err != nil {
+	checksum, err := tenantLogicalDigest(hash, encoder, meta)
+	if err != nil {
 		return nil, tenantSnapshot{}, "", err
 	}
-	return info, meta, "stream/1/" + hex.EncodeToString(hash.Sum(nil)), nil
+	return info, meta, checksum, nil
+}
+
+func tenantLogicalDigest(h hash.Hash, encoder *json.Encoder, meta tenantSnapshot) (string, error) {
+	if err := encoder.Encode(meta); err != nil {
+		return "", err
+	}
+	return "stream/1/" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // WriteTenantSnapshotSegment verifies an encrypted WriteTenantSnapshot
@@ -140,6 +148,104 @@ func ApplyTenantSnapshotSegmentPinned(ctx context.Context, dst io.Writer, base i
 	return applyTenantSnapshotSegment(ctx, dst, base, segment, tenant, source, baseKey, segmentKey, destinationKey, scratchDir, &pins)
 }
 
+// TenantSnapshotMerge binds two verified inputs to one exact encrypted
+// output. It contains no key material. Keep it with the immutable output
+// while retrying an incremental restore in this process.
+type TenantSnapshotMerge struct {
+	tenant, source, output string
+	pins                   TenantSegmentPins
+	end                    TenantLogCursor
+}
+
+// PrepareTenantSnapshotRestore applies a pinned base and increment with
+// the same bounded scratch and publication rules as ApplyTenantSnapshotSegmentPinned.
+// Hashing the output during the merge avoids an extra read. Flush and
+// close dst successfully before passing the resulting file to Restore.
+func PrepareTenantSnapshotRestore(ctx context.Context, dst io.Writer, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey, destinationKey []byte, scratchDir string, pins TenantSegmentPins) (*TenantSnapshotMerge, error) {
+	if dst == nil {
+		return nil, errTenantBackup
+	}
+	digest := sha256.New()
+	end, err := ApplyTenantSnapshotSegmentPinned(ctx, io.MultiWriter(dst, digest), base, segment, tenant, source, baseKey, segmentKey, destinationKey, scratchDir, pins)
+	if err != nil {
+		return nil, err
+	}
+	return &TenantSnapshotMerge{
+		tenant: tenant, source: source, output: hex.EncodeToString(digest.Sum(nil)),
+		pins: pins, end: end,
+	}, nil
+}
+
+// OutputSHA256 is the pin to store in the trusted recovery plan after
+// durable publication of the encrypted merge, before the first restore.
+func (m *TenantSnapshotMerge) OutputSHA256() string { return m.output }
+
+// ReopenTenantSnapshotRestore reconstructs a lost merge handle without
+// rewriting the ciphertext bound to a destination checkpoint. It verifies
+// all three approved files, replaying the original inputs into the same
+// ordered logical digest used by tenant increments. It uses bounded memory
+// and encrypted scratch, and makes no destination requests. Supply segment
+// and merged positioned at the beginning. Keep all inputs immutable.
+func ReopenTenantSnapshotRestore(ctx context.Context, merged io.Reader, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey, destinationKey []byte, scratchDir string, pins TenantSegmentPins, outputSHA256 string) (*TenantSnapshotMerge, error) {
+	if merged == nil || base == nil || segment == nil || !validPublicationDigest(outputSHA256) || !validPublicationDigest(pins.BaseSHA256) || !validPublicationDigest(pins.SegmentSHA256) {
+		return nil, errTenantBackup
+	}
+	aead, err := tenantBackupCipher(destinationKey)
+	if err != nil {
+		return nil, err
+	}
+	info, meta, want, err := snapshotSegmentBase(ctx, merged, aead, tenant, source)
+	if err != nil {
+		return nil, err
+	}
+	if info.archive != outputSHA256 {
+		return nil, errTenantBackup
+	}
+	h := sha256.New()
+	encoder := json.NewEncoder(h)
+	err = replayTenantMerge(ctx, base, segment, tenant, source, baseKey, segmentKey, scratchDir, &pins,
+		func(column string, end TenantLogCursor) error {
+			if column != meta.TenantColumn || end != meta.Cursor {
+				return errTenantBackup
+			}
+			return nil
+		},
+		func(_ context.Context, k string, v json.RawMessage) error {
+			return encoder.Encode(tenantDelta{k, v})
+		})
+	if err != nil {
+		return nil, err
+	}
+	got, err := tenantLogicalDigest(h, encoder, meta)
+	if err != nil {
+		return nil, err
+	}
+	if got != want {
+		return nil, errTenantBackup
+	}
+	return &TenantSnapshotMerge{tenant: tenant, source: source, output: info.archive, pins: pins, end: meta.Cursor}, nil
+}
+
+// Restore checks the exact merged ciphertext before contacting the
+// destination. Only the output key is required. Retry with the same file
+// and merge handle after interruption. A complete restore admits the
+// original two inputs for the recovery controller's independent cold drill.
+func (m *TenantSnapshotMerge) Restore(ctx context.Context, c *AntflyClient, merged io.ReadSeeker, table string, key []byte) (int, *TenantRestoreAdmission, error) {
+	if m == nil || c == nil || m.output == "" {
+		return 0, nil, errTenantBackup
+	}
+	n, admission, err := c.RestoreTenantSnapshotWithAdmission(ctx, merged, m.tenant, m.source, table, key, m.output)
+	if err != nil {
+		return n, nil, err
+	}
+	if admission.EndAfter != m.end.After {
+		return n, nil, errTenantDelivery
+	}
+	admission.Members.Base = m.pins.BaseSHA256
+	admission.Members.Segment = m.pins.SegmentSHA256
+	return n, admission, nil
+}
+
 // Consumers must keep emitted entries private until both pins and EOF pass.
 func verifyTenantIncrement(ctx context.Context, base, segment io.Reader, aead, segmentCipher cipher.AEAD, tenant, source string, pins *TenantSegmentPins, emit func(*TenantLogEntry) error) (*tenantStreamInfo, TenantLogCursor, error) {
 	var zero TenantLogCursor
@@ -181,16 +287,35 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	if err != nil {
 		return zero, err
 	}
-	segmentCipher, err := tenantBackupCipher(segmentKey)
+	var out *tenantSnapshotPageWriter
+	err = replayTenantMerge(ctx, base, segment, tenant, source, baseKey, segmentKey, scratchDir, pins,
+		func(column string, end TenantLogCursor) error {
+			var err error
+			out, err = newTenantSnapshotPageWriter(dst, outputCipher, source, tenant, column, end)
+			return err
+		},
+		func(ctx context.Context, k string, v json.RawMessage) error { return out.put(ctx, k, v) })
 	if err != nil {
 		return zero, err
+	}
+	return out.finish(ctx)
+}
+
+type tenantRowSink func(context.Context, string, json.RawMessage) error
+
+// Both publication and restart verification consume the same ordered merge.
+// Keep emitted data private until the second base digest and scratch cleanup pass.
+func replayTenantMerge(ctx context.Context, base io.ReadSeeker, segment io.Reader, tenant, source string, baseKey, segmentKey []byte, scratchDir string, pins *TenantSegmentPins, begin func(string, TenantLogCursor) error, put tenantRowSink) error {
+	segmentCipher, err := tenantBackupCipher(segmentKey)
+	if err != nil {
+		return err
 	}
 	aead, err := tenantBackupCipher(baseKey)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	if _, err := base.Seek(0, io.SeekStart); err != nil {
-		return zero, err
+		return err
 	}
 	changes := tenantDeltas{dir: scratchDir}
 	defer changes.close()
@@ -198,40 +323,39 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 		return changes.add(ctx, e)
 	})
 	if err != nil {
-		return zero, err
+		return err
 	}
 	run, err := changes.finish(ctx)
 	if err != nil {
-		return zero, err
+		return err
 	}
 	if _, err := base.Seek(0, io.SeekStart); err != nil {
-		return zero, err
+		return err
 	}
-	out, err := newTenantSnapshotPageWriter(dst, outputCipher, source, tenant, info.column, end)
-	if err != nil {
-		return zero, err
+	if err := begin(info.column, end); err != nil {
+		return err
 	}
 	checked, err := readTenantSnapshot(ctx, base, aead, tenant, source, info.header, func(_ int, p *TenantExportPage) error {
 		for _, k := range slices.Sorted(maps.Keys(p.Rows)) {
-			if err := run.mergeBase(ctx, out, k, p.Rows[k]); err != nil {
+			if err := run.mergeBase(ctx, put, k, p.Rows[k]); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return zero, err
+		return err
 	}
 	if checked.archive != info.archive {
-		return zero, errTenantBackup
+		return errTenantBackup
 	}
-	if err := run.mergeBase(ctx, out, "", nil); err != nil {
-		return zero, err
+	if err := run.mergeBase(ctx, put, "", nil); err != nil {
+		return err
 	}
 	if err := changes.close(); err != nil {
-		return zero, err
+		return err
 	}
-	return out.finish(ctx)
+	return nil
 }
 
 func newTenantSnapshotPageWriter(dst io.Writer, aead cipher.AEAD, source, tenant, column string, end TenantLogCursor) (*tenantSnapshotPageWriter, error) {
@@ -353,13 +477,13 @@ func (w *tenantSnapshotPageWriter) put(ctx context.Context, k string, v json.Raw
 // Emit changes up to each base key. An equal key consumes that original
 // row even if the latest change was a deletion. The empty key drains
 // remaining changes after the last authenticated page.
-func (r *tenantRun) mergeBase(ctx context.Context, out *tenantSnapshotPageWriter, k string, doc json.RawMessage) error {
+func (r *tenantRun) mergeBase(ctx context.Context, put tenantRowSink, k string, doc json.RawMessage) error {
 	for r.row.Key != "" && (k == "" || r.row.Key <= k) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if r.row.Doc != nil {
-			if err := out.put(ctx, r.row.Key, r.row.Doc); err != nil {
+			if err := put(ctx, r.row.Key, r.row.Doc); err != nil {
 				return err
 			}
 		}
@@ -372,7 +496,7 @@ func (r *tenantRun) mergeBase(ctx context.Context, out *tenantSnapshotPageWriter
 		}
 	}
 	if k != "" {
-		return out.put(ctx, k, doc)
+		return put(ctx, k, doc)
 	}
 	return nil
 }
