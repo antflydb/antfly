@@ -367,3 +367,147 @@ def test_sibling_observations_survive_until_local_audit_finishes(voter, change):
     if change in ("orphan", "delete", "link"):
         with pytest.raises(ValueError):
             table_sibling_snapshot(table)
+
+
+def test_decoder_envelope_needs_its_own_audit(voter):
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    _, group, collect = voter
+    table = group / "table-db"
+    empty, _ = table_sibling_snapshot(table)
+    scope = bytes(range(32))
+    decoder = group / f"table-db.restore-source-{scope.hex()}"
+    decoder.mkdir()
+    active = decoder / "restore-source.scope"
+    released = decoder / "restore-source.released"
+    key = decoder / "directory.key"
+    key.write_bytes(b"archived key")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.write_bytes(scope[::-1])
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.write_bytes(scope)
+    digest, generations = table_sibling_snapshot(table)
+    assert digest != empty and active in generations
+    with pytest.raises(ValueError):
+        collect()
+    key.write_bytes(b"another key")
+    assert table_sibling_snapshot(table)[0] != digest
+    key.unlink()
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    released.write_bytes(scope)
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.unlink()
+    assert table_sibling_snapshot(table)[0] == empty
+    key.write_bytes(b"orphan")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+
+
+def test_spool_materialization_requires_one_committed_key(voter):
+    from recovery.retained_inventory import (
+        table_sibling_snapshot,
+        restore_spool_inventory,
+    )
+
+    _, group, _ = voter
+    table = group / "table-db"
+    scope = bytes(range(32))
+    spool = group / f"table-db.restore-source-{scope.hex()}.materializing"
+    spool.mkdir()
+    key = spool / "source.spool.key"
+    pending = spool / "source.spool.key.next"
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    key.write_bytes(b"committed")
+    _, pins = table_sibling_snapshot(table)
+    assert restore_spool_inventory(pins) == {table: {scope.hex(): key}}
+    pending.write_bytes(b"pending")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    pending.unlink()
+    released = spool / "restore-source.released"
+    released.write_bytes(scope)
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    key.unlink()
+    assert not restore_spool_inventory(table_sibling_snapshot(table)[1])
+    released.write_bytes(scope[::-1])
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+
+
+def test_spool_retirement_is_independent_of_the_live_directory():
+    from recovery.retained_dependencies import local_dependencies
+
+    proof = dict(format="restore_spool_key", sha256="b" * 64, wrapping_key_id="earlier")
+    row = dict(
+        format="directory_key",
+        wrapping_key_id="current",
+        restore_spools={"a" * 64: proof},
+    )
+    assert local_dependencies(row, False)[0] == {"current", "earlier"}
+    proof["sha256"] = "invalid"
+    with pytest.raises(ValueError):
+        local_dependencies(row, False)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+def test_spool_evidence_must_match_the_physical_key(voter, narrow):
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        table_sibling_snapshot,
+    )
+    from verify_retained_backup_keys import reconcile_directory_envelopes
+
+    _, group, _ = voter
+    table = group / "table-db"
+    scope = "a" * 64
+    spool = group / f"table-db.restore-source-{scope}.materializing"
+    spool.mkdir()
+    (spool / "source.spool.key").write_bytes(b"committed")
+    root = table if narrow else group
+    copy = dict(
+        ref="primary", format="directory_key", path=str(table / "directory.key")
+    )
+    snapshot = directory_envelope_members(root)
+    siblings = {table: table_sibling_snapshot(table)} if narrow else {}
+    for spools in ({}, {scope: {"sha256": "0" * 64}}):
+        (coverage,) = reconcile_directory_envelopes(
+            {root: snapshot},
+            [copy],
+            [dict(status="verified_other_key", restore_spools=spools)],
+            group,
+            siblings=siblings,
+        )
+        assert coverage["reason"] == "incomplete_restore_spool_inventory"
+
+
+@pytest.mark.parametrize("missing", ["directory.key", "source.spool.key"])
+def test_restart_pins_restore_sources_until_observation(voter, missing):
+    from recovery.generations import current_generations
+    from recovery.restart_files import _check_table_group
+
+    _, group, _ = voter
+    scope = bytes(range(32))
+    cache = group / f"table-db.restore-source-{scope.hex()}"
+    cache.mkdir()
+    (cache / "restore-source.scope").write_bytes(scope)
+    work = cache.with_name(cache.name + ".materializing")
+    work.mkdir()
+    decoder = cache / "directory.key"
+    spool = work / "source.spool.key"
+    decoder.write_bytes(b"archived")
+    spool.write_bytes(b"active")
+    files = {*group.rglob("directory.key"), spool}
+    observed = set()
+    _check_table_group(group, files, observed)
+    assert current_generations(observed)
+    changed = decoder if missing == decoder.name else spool
+    with pytest.raises(ValueError, match="unlisted restart decoder or spool"):
+        _check_table_group(group, files - {changed}, set())
+    changed.write_bytes(b"different")
+    assert not current_generations(observed)

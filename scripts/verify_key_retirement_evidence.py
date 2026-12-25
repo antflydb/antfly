@@ -2159,6 +2159,8 @@ def match_voter_recovery(
         scan.raft_packages.validate(
             scope, scan.directory_paths, entry["inventory"].parent, snapshot_locations
         )
+    decoder_pins = {}
+    voter_decoders = {}
     retained_count = 0
     for scope, refs in retained.items():
         selected = string_set(refs)
@@ -2173,6 +2175,17 @@ def match_voter_recovery(
                 ("antfly/data-raft/wal/", "quepaxa-wal/", "quepaxa-metadata/")
             ):
                 raise ValueError("retained consensus store lacks directory coverage")
+        for ref in selected:
+            path = reports[scope][0]["inventory"].parent / scan.directory_paths[ref]
+            match = re.fullmatch(
+                r"table-db\.restore-source-([0-9a-f]{64})", path.parent.name
+            )
+            if match and ref in indexes[scope]:
+                group = path.parent.parent
+                pins = decoder_pins.setdefault(group, {})
+                if match[1] in pins:
+                    raise ValueError("duplicate retained restore decoder")
+                pins[match[1]] = indexes[scope][ref]["expected_sha256"]
         remaining[scope] -= selected
         retained_count += len(selected)
 
@@ -2216,6 +2229,15 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
+            directory = (entry["inventory"].parent / scan.directory_paths[ref]).parent
+            if (
+                rolling
+                and live_table_root(directory)
+                and directory.parent in decoder_pins
+            ):
+                # Decoder files are retained under the archived owner. Restart
+                # pins their contents without mounting the retired archive key.
+                voter_decoders[scope, ref] = decoder_pins[directory.parent]
             if rolling and (packages := scan.raft_packages.by_wal.get(ref)):
                 # An outer-only audit cannot plan a restart.
                 if not entry.get("raft_snapshot_transfer_scopes"):
@@ -2277,6 +2299,7 @@ def match_voter_recovery(
             planned,
             indexes,
             history=history,
+            decoder_pins=voter_decoders,
             raft_packages=raft_packages,
             snapshot_pins=snapshot_pins,
         )

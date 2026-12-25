@@ -528,10 +528,13 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
     )
     pin = scope["inventory_sha256"] = write(inventory, {"version": 1, "copies": [row]})
     report_path = inventory.parent / "primary.json"
-    group = dict(group_id=7, row_count=3, rows_sha256="aa" * 32)
+    group = dict(
+        group_id=7, row_count=3, rows_sha256="aa" * 32, successor_sha256="bc" * 32
+    )
     probe = scope["probes"]["one"] = dict(
         destination_key="successor",
         rows_sha256=rows_digest([group]),
+        successor_rows_sha256=rows_digest([dict(row_count=4, rows_sha256="bc" * 32)]),
         row_count=group["row_count"],
         voter_rosters=[["4", "5", "6"]],
         report=report_path.name,
@@ -541,6 +544,12 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
             voter=voter,
             before_process=f"old-{voter}",
             after_process=f"new-{voter}",
+            successor_process=f"final-{voter}",
+            successor_envelope_sha256=voter * 64,
+            written_count=4,
+            successor_count=4,
+            written_sha256="bc" * 32,
+            successor_sha256="bc" * 32,
             envelope_sha256=voter * 64,
             reopened_envelope_sha256=voter * 64,
             wrapping_key_id=probe["destination_key"],
@@ -631,7 +640,9 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
             # The same two pinned copies succeed with independent envelopes.
             for voter in group["voters"]:
                 voter.update(
-                    envelope_sha256="c" * 64, reopened_envelope_sha256="c" * 64
+                    envelope_sha256="c" * 64,
+                    reopened_envelope_sha256="c" * 64,
+                    successor_envelope_sha256="c" * 64,
                 )
             scope["probes"]["two"]["report_sha256"] = write(
                 other, dict(report, ref="two")

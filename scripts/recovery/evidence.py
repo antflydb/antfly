@@ -501,7 +501,14 @@ def _quepaxa_snapshot_uses(copy):
 
 
 def voter_key_index(
-    pins, planned, audited, *, history=None, raft_packages=None, snapshot_pins=None
+    pins,
+    planned,
+    audited,
+    *,
+    history=None,
+    raft_packages=None,
+    snapshot_pins=None,
+    decoder_pins=None,
 ):
     """Link live and retained on-disk wrapping keys to each restart.
 
@@ -538,6 +545,12 @@ def voter_key_index(
                 }
                 if retained:
                     use["retained"] = True
+                if decoders := (decoder_pins or {}).get((scope, ref)):
+                    use["decoder_pins"] = decoders
+                for scope_id, proof in sorted(copy.get("restore_spools", {}).items()):
+                    uses.setdefault(proof["wrapping_key_id"], []).append(
+                        dict(use, restore_scope=scope_id, spool_sha256=proof["sha256"])
+                    )
                 # Attach rotation authority once to the WAL use. Nested key
                 # uses already identify that WAL by scope and reference.
                 pin = (snapshot_pins or {}).get((scope, ref))

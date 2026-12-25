@@ -37,6 +37,12 @@ def probe():
         "destination_key": "new",
         "row_count": 257,
         "rows_sha256": digest,
+        "successor_rows_sha256": rows_digest(
+            [
+                dict(row_count=258, rows_sha256="33" * 32),
+                dict(row_count=1, rows_sha256="11" * 32),
+            ]
+        ),
         "voter_rosters": [["a", "b"], ["a", "b"]],
     }
 
@@ -52,6 +58,7 @@ def proof(probe):
         "destination_groups": [
             {
                 "group_id": group,
+                "successor_sha256": str(group) * 64,
                 "row_count": count,
                 "rows_sha256": digest,
                 "voters": [
@@ -59,6 +66,12 @@ def proof(probe):
                         "voter": name,
                         "before_process": "old-" + name,
                         "after_process": "new-" + name,
+                        "successor_process": "final-" + name,
+                        "successor_envelope_sha256": f"{group}{name}" * 32,
+                        "written_count": count + 1,
+                        "successor_count": count + 1,
+                        "written_sha256": str(group) * 64,
+                        "successor_sha256": str(group) * 64,
                         "envelope_sha256": f"{group}{name}" * 32,
                         "reopened_envelope_sha256": f"{group}{name}" * 32,
                         "wrapping_key_id": "new",
@@ -94,6 +107,7 @@ def test_scopes_and_cold_restart(proof, probe):
         "destination_groups": [3, 1],
         "row_count": 257,
         "verified_voter_count": 2,
+        "verified_write_count": 2,
     }
 
 
@@ -118,6 +132,7 @@ def test_invalid_scopes(scopes):
     "bad",
     [
         {"destination_key": " "},
+        {"successor_rows_sha256": "0" * 64},
         {"rows_sha256": "AA" * 32},
         {"rows_sha256": "0" * 64},
         {"row_count": True},
@@ -181,6 +196,14 @@ def test_invalid_restore(proof, probe, bad):
         {"before_process": "old-a"},
         {"after_process": "new-a"},
         {"after_process": "old-a"},
+        {"successor_process": "new-b"},
+        {"successor_process": "old-a"},
+        {"successor_process": "final-a"},
+        {"successor_envelope_sha256": "ff" * 32},
+        {"written_count": 257},
+        {"successor_count": 257},
+        {"written_sha256": "ab" * 32},
+        {"successor_sha256": "ab" * 32},
         {"after_process": "old-b"},
         {"before_process": None},
         {"after_process": " "},
@@ -240,6 +263,9 @@ def test_invalid_group(proof, probe, bad):
         {"reopened_envelope_sha256": "ab" * 32},
         {"before_count": False},
         {"after_count": 0.0},
+        {"written_count": True},
+        {"successor_count": 1.0},
+        {"successor_process": "other"},
     ],
 )
 def test_cross_group_observations(proof, probe, bad):
@@ -264,6 +290,9 @@ def test_group_order_and_empty_table(proof, probe):
     probe["voter_rosters"].pop()
     proof["rows_sha256"] = probe["rows_sha256"] = rows_digest(groups)
     proof["row_count"] = probe["row_count"] = 0
+    probe["successor_rows_sha256"] = rows_digest(
+        [dict(row_count=1, rows_sha256="11" * 32)]
+    )
     assert verify_primary_restore(proof, probe, [1, 2])["row_count"] == 0
 
 
@@ -307,7 +336,12 @@ def test_distinct_voter_sets_share_one_cold_restart(probe, proof):
     # Only voter b hosts both ranges.
     probe["voter_rosters"][1] = ["b", "c"]
     replacement = proof["destination_groups"][1]["voters"][0]
-    replacement.update(voter="c", before_process="old-c", after_process="new-c")
+    replacement.update(
+        voter="c",
+        before_process="old-c",
+        after_process="new-c",
+        successor_process="final-c",
+    )
     assert verify_primary_restore(proof, probe, [1, 2])["verified_voter_count"] == 3
     replacement["after_process"] = "old-a"
     with pytest.raises(ValueError, match="reused"):
@@ -331,7 +365,11 @@ def test_empty_group_digest_must_match_count():
 def test_envelope_reservations_are_atomic_across_multiple_ranges(probe, proof):
     first, last = proof["destination_groups"]
     # Voters of a single restored group may use the same physical envelope.
-    for field in ("envelope_sha256", "reopened_envelope_sha256"):
+    for field in (
+        "envelope_sha256",
+        "reopened_envelope_sha256",
+        "successor_envelope_sha256",
+    ):
         first["voters"][1][field] = first["voters"][0][field]
     retained = last["voters"][1]["envelope_sha256"]
     reserved = {retained}
@@ -339,7 +377,9 @@ def test_envelope_reservations_are_atomic_across_multiple_ranges(probe, proof):
         verify_primary_restore(proof, probe, [1, 2], reserved)
     assert reserved == {retained}
     last["voters"][1].update(
-        envelope_sha256="ff" * 32, reopened_envelope_sha256="ff" * 32
+        envelope_sha256="ff" * 32,
+        reopened_envelope_sha256="ff" * 32,
+        successor_envelope_sha256="ff" * 32,
     )
     verify_primary_restore(proof, probe, [1, 2], reserved)
     assert reserved == {
@@ -350,3 +390,14 @@ def test_envelope_reservations_are_atomic_across_multiple_ranges(probe, proof):
     }
     with pytest.raises(ValueError, match="reused native primary restore envelope"):
         verify_primary_restore(proof, probe, [1, 2], reserved)
+
+
+def test_successor_requires_independent_pin_even_with_unanimous_voters(proof, probe):
+    group = proof["destination_groups"][1]
+    group["successor_sha256"] = "ea" * 32
+    for voter in group["voters"]:
+        voter.update(written_sha256="ea" * 32, successor_sha256="ea" * 32)
+    reserved = set()
+    with pytest.raises(ValueError, match="successor scans"):
+        verify_primary_restore(proof, probe, [1, 2], reserved)
+    assert not reserved

@@ -808,6 +808,18 @@ must be in the retained list even if its wrapping key matches a live
 voter's. Include its [sealed history replay evidence](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 in the local audit.
 
+When a native restore leaves a decoder in `table-db.restore-source-<scope>`,
+audit its `directory.key` separately using the archived primary owner
+and historical recovery profile. Include the decoder in the retained
+directories and its directory in the audit roots. The live table audit
+pins the decoder scope and envelope. The fleet audit reconciles that pin
+against the independently verified copy. For a sibling `.materializing`
+directory, the verifier authenticates `source.spool.key` using the live
+primary owner, restore scope and live recovery profile. Include every
+required wrapping key in that profile. The resulting `restore_spools`
+entries count independently toward retirement. A released directory must
+have a matching scope tombstone and no remaining key.
+
 The verifier rejects missing, duplicate, unknown or overlapping classifications.
 It checks root coverage even in scopes without live voters. A successful
 `fleet.voter_recovery` reports the number of recovered live stores in
@@ -1402,7 +1414,7 @@ completion through verification within the plan window.
 ##### Native primary cold restore evidence
 
 For each retained `native_primary_afe`, pin the destination wrapping key,
-expected row count, ordered row digest and destination voter rosters under
+expected row count, original and post-write row digests and destination voter rosters under
 `backup_recovery.native_primary_probes`, indexed by scope ID and inventory
 reference. This format requires a version 2 recovery report. A version 1
 report or a row containing only the three success flags cannot qualify it.
@@ -1416,6 +1428,7 @@ report or a row containing only the three success flags cannot qualify it.
         "destination_key": "quepaxa-drill",
         "row_count": 33,
         "rows_sha256": "<SHA-256 of the ordered group inventories>",
+        "successor_rows_sha256": "<SHA-256 of the ordered inventories after insertion>",
         "voter_rosters": [["4", "5", "6"]]
       }
     }
@@ -1431,6 +1444,12 @@ repository from the recovery environment, and leave only the replacement
 key in the destination keyring. Verify each stopped directory envelope
 against its owner and record its SHA-256 and actual wrapping key ID.
 Restart all voters and repeat each local scan.
+
+On the isolated destination, insert one new, independently planned row
+in each range, including every initially empty range. Keep the source
+keys and repository offline. Scan every range on every assigned voter,
+restart all data voters again, and repeat the scans and envelope checks.
+Keep placement and range boundaries stable throughout the drill.
 
 Use [group_inventory and rows_digest](../../scripts/recovery/native_primary.py)
 to calculate both the independent pin and the observations. Supply
@@ -1452,7 +1471,9 @@ range and verify its envelope. Obtain the assignments from the approved
 destination placement inventory before collecting scan results. Deriving
 them from the receipt would make an omitted replica invisible.
 
-In the local drill plan, use the same four probe fields plus `report`
+Compute `successor_rows_sha256` from the source rows plus the planned
+insertions in that same range order before running the drill. In the
+local drill plan, use the same five probe fields plus `report`
 and `report_sha256` for the controller observation file. The file has
 `version` 1, `recovery_identity`, `scope_id`, `inventory_sha256`, `ref`,
 `sha256` of the retained ciphertext, `recovered_at` in UTC, and
@@ -1462,19 +1483,25 @@ and `report_sha256` for the controller observation file. The file has
 - `source_groups` lists all audited source group IDs.
 - `destination_key`, `row_count` and `rows_sha256` must match the independent plan.
 - `destination_groups` contains one record per range with `group_id`,
-  `row_count`, `rows_sha256` and `voters`. Group IDs are positive integers.
+  `row_count`, `rows_sha256`, `successor_sha256` and `voters`. The successor
+  digest covers the complete range after insertion. Group IDs are positive integers.
 - Each group's `voters` contains one record per pinned voter with `voter`,
   `before_process`, `after_process`, `envelope_sha256`,
   `reopened_envelope_sha256`, `wrapping_key_id`,
-  `before_count`, `after_count`, `before_sha256` and `after_sha256`.
-  Process identities must distinguish hosts and restarts. A voter must
-  report the same process pair for every group it hosts.
+  `before_count`, `after_count`, `before_sha256` and `after_sha256` for
+  the original restore and first restart. Record `written_count` and
+  `written_sha256` after the insert. After the second restart, record
+  `successor_process`, `successor_envelope_sha256`, `successor_count`
+  and `successor_sha256`. Both post-write counts must equal the original
+  count plus one and both scans must match the planned range digest.
+  Process identities must distinguish hosts and restarts. Each voter
+  must report the same three process identities for every group it hosts.
 
 Authenticate the directory key with only the replacement keyring while
 the voter is stopped. After the voter reopens and completes its range scan,
 authenticate the serving primary again with the same owner and keyring.
-Record both envelope digests, including for empty ranges. If the digests
-differ or either observation is missing, repeat the drill with a stable
+Record all three envelope digests, including for initially empty ranges.
+If the digests differ or any observation is missing, repeat the drill with a stable
 generation before retiring any key.
 
 The local verifier replays the pinned observations offline. The fleet
@@ -1488,7 +1515,7 @@ Use a non-retiring replacement key that can be distinguished from the
 archive and its primary keys. For a rotation within one Cloud KMS key
 family, supply explicit, distinct versions. An unresolved project alias
 or missing version cannot prove separation. The manifest keeps the job ID, source and destination groups,
-row count and verified voter count. The controller remains responsible
+original row count, verified voter count and verified write count. The controller remains responsible
 for the cold restart and scans.
 
 ##### Signed native repository recovery

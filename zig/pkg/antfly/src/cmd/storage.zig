@@ -328,6 +328,18 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    if (std.mem.eql(u8, kind, "verify-restore-spool-key")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const hex = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null or owner.len == 0 or hex.len != 64) return error.InvalidArguments;
+        var scope: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&scope, hex) catch return error.InvalidArguments;
+        const report = try @import("../api/restore_spool.zig").verifyEnvelope(init.gpa, init.io, path, owner, scope, keyring);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
     const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
     const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
@@ -949,6 +961,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage archive-checkpoint-verifiers <metadata-checkpoint> <archive-out> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage verify-checkpoint-verifiers <checkpoint> <archive> <trusted-checkpoint-sha256>\n", .{});
     std.debug.print("Usage: antfly storage restore-checkpoint-verifiers <incomplete-checkpoint> <archive> <checkpoint-out> <trusted-checkpoint-sha256>\n", .{});
+    std.debug.print("Usage: antfly storage verify-restore-spool-key <source.spool.key> <primary-owner> <scope-hex> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring> [--table-id N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});

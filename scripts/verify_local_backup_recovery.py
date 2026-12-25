@@ -49,7 +49,7 @@ from recovery.drills import (
 from recovery.evidence import timestamp
 from recovery.key_dependency import BACKUP_FORMATS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.native import read_observations, verify_native
-from recovery.native_primary import verify_primary_restore
+from recovery.native_primary import PRIMARY_PROBE_FIELDS, verify_primary_restore
 from recovery.generations import (
     current_generations,
     recovery_generation,
@@ -212,7 +212,7 @@ def verify_primary_observation(
     report, probe, *, identity, scope_id, digest, copy, reserved_envelopes
 ):
     """Bind the controller's cold reads to this exact local archive inventory."""
-    pins = {"destination_key", "rows_sha256", "row_count", "voter_rosters"}
+    pins = PRIMARY_PROBE_FIELDS
     require_fields(probe, pins | {"report", "report_sha256"})
     expected = {
         "version": 1,

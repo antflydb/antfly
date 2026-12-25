@@ -694,6 +694,54 @@ def retained_table_envelopes(backend, root_id, groups, generations):
     return dict(sorted(result.items()))
 
 
+def restore_spool_inventory(generations):
+    """Require a committed key for each unfinished protected materialization."""
+    pending = {path for path in generations if path.name.startswith("source.spool.key")}
+    tables = {}
+    for path in generations:
+        match = re.fullmatch(
+            r"table-db\.restore-source-([0-9a-f]{64})\.materializing", path.name
+        )
+        if not match:
+            continue
+        released = path / "restore-source.released"
+        key = path / "source.spool.key"
+        if released in generations:
+            if key in generations or pin_inventory_file(
+                released, generations[released], {}
+            )[0] != bytes.fromhex(match[1]):
+                raise ValueError("invalid released restore spool")
+        elif key in generations:
+            pending.remove(key)
+            tables.setdefault(path.parent / "table-db", {})[match[1]] = key
+        else:
+            raise ValueError("missing restore spool key")
+    if pending:
+        raise ValueError("unaccounted restore spool key")
+    return tables
+
+
+def restore_source_envelopes(group, generations):
+    """Bind decoder caches to their physical scopes, never to the live owner."""
+    for path in generations:
+        if path.parent != group:
+            continue
+        match = re.fullmatch(r"table-db\.restore-source-([0-9a-f]{64})", path.name)
+        if not match:
+            continue
+        active = path / "restore-source.scope"
+        released = path / "restore-source.released"
+        if (active in generations) == (released in generations):
+            raise ValueError("ambiguous restore source state")
+        marker = active if active in generations else released
+        if pin_inventory_file(marker, generations[marker], {})[0] != bytes.fromhex(
+            match[1]
+        ):
+            raise ValueError("invalid restore source scope")
+        if marker == active:
+            yield path / "directory.key"
+
+
 def table_sibling_snapshot(table):
     """Bind a narrow live primary audit to separate imports and staged cuts."""
     group = table.parent
@@ -701,6 +749,9 @@ def table_sibling_snapshot(table):
         group, table_group=True, siblings_only=True
     )
     expected = {path for _, _, _, path in _retained_table_roles({group}, generations)}
+    expected.update(restore_source_envelopes(group, generations))
+    if restore_spool_inventory(generations).keys() - {table}:
+        raise ValueError("unexpected nested restore spool")
     if envelopes != expected or not required <= envelopes:
         raise ValueError("incomplete table sibling coverage")
     cache = {}
@@ -783,6 +834,8 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
+                    or item.name.startswith("source.spool.key")
+                    or item.name in ("restore-source.scope", "restore-source.released")
                     or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
                     or transfer_member(item.name)
                     or (

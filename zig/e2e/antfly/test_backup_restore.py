@@ -14316,6 +14316,24 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 retirement_roots.extend(
                     [session_directory[0].resolve(), stores[1][0].resolve()]
                 )
+                for decoder in sorted(
+                    stores[1][0].parent.glob("table-db.restore-source-*")
+                ):
+                    key = decoder / "directory.key"
+                    if not key.exists():
+                        continue
+                    assert key.read_bytes() == archived_envelope
+                    proof = verify_key(
+                        decoder, archive_owner, primary_ring, "table-original"
+                    )
+                    record_directory_key(
+                        f"retained-decoder-{node}-{decoder.name}",
+                        decoder,
+                        archive_owner,
+                        "historical",
+                        proof["sha256"],
+                    )
+                    retirement_roots.append(decoder.resolve())
                 for path, directory_owner in stores:
                     receipt = verify_key(
                         path, directory_owner, next_primary_ring, "table-next"
@@ -14471,19 +14489,51 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 def audit(copies, expected_exit):
                     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
                     result = subprocess.run(command, capture_output=True, timeout=30)
+                    report = json.loads(result.stdout) if result.stdout else {}
                     assert result.returncode == expected_exit, (
                         result.returncode,
-                        json.loads(result.stdout).get("directory_envelope_coverage")
-                        if result.stdout
-                        else None,
+                        report.get("reason"),
+                        [
+                            (row.get("ref", row.get("path")), row.get("reason"))
+                            for field in ("copies", "directory_envelope_coverage")
+                            for row in report.get(field, [])
+                            if row.get("status") == "unverified"
+                        ],
                         result.stderr,
                     )
-                    return json.loads(result.stdout)
+                    return report
 
                 full_report = report = audit(retirement_copies, 1)
-                _assert_independent_journals(
-                    retirement_copies, {row["ref"]: row for row in report["copies"]}
-                )
+                receipts = {row["ref"]: row for row in report["copies"]}
+                _assert_independent_journals(retirement_copies, receipts)
+                for node, stores in live_stores.items():
+                    ref = f"voter-{node}-table-db"
+                    table_dir, owner = stores[ref]
+                    for scope, spool in receipts[ref].get("restore_spools", {}).items():
+                        key = (
+                            table_dir.parent
+                            / f"table-db.restore-source-{scope}.materializing"
+                            / "source.spool.key"
+                        )
+                        assert spool["wrapping_key_id"] == "table-next"
+                        assert spool["sha256"] == file_sha256(key).hex()
+                        other = f"{int(scope, 16) ^ 1:064x}"
+                        rejected = subprocess.run(
+                            [
+                                binary,
+                                "storage",
+                                "verify-restore-spool-key",
+                                key,
+                                owner,
+                                other,
+                                next_primary_ring,
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        assert rejected.returncode == 1 and not rejected.stdout, (
+                            rejected.stderr
+                        )
                 assert {
                     entry["ref"]
                     for entry in report["copies"]
@@ -14496,7 +14546,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert [
                     (root["status"], root["envelope_count"])
                     for root in report["directory_envelope_coverage"]
-                ] == [("verified", 1), *[("verified", 1), ("verified", 2)] * 3]
+                ] == [
+                    ("verified", 2 if path.name == "table-db" else 1)
+                    for path in retirement_roots
+                ]
                 for store, control in (
                     ("table-db", "wal/index"),
                     ("api-transaction-sessions", "wal.protection"),
@@ -14527,9 +14580,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     ],
                     2,
                 )
-                assert report["directory_envelope_coverage"][-1][
-                    "unlisted_envelopes"
-                ] == ["change_journal/directory.key"]
+                assert [
+                    row["unlisted_envelopes"]
+                    for row in report["directory_envelope_coverage"]
+                    if row.get("unlisted_envelopes")
+                ] == [["change_journal/directory.key"]]
             for index in range(3):
                 cluster.restart_crashed_node(metadata=False, index=index)
             for api_url in cluster.data_api_urls:
@@ -14557,6 +14612,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 from recovery.native_primary import group_inventory, rows_digest
 
                 expected = group_inventory(sorted(documents.items()))
+                inserts = {"recovery-write": {"body": secrets.token_hex(32)}}
+                successor = group_inventory(sorted((documents | inserts).items()))
                 _scan_restored_rows(cluster, restored_topology, documents, expected)
                 _check_voter_retirement(
                     cluster,
@@ -14572,6 +14629,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     documents=documents,
                     expected=expected,
                     rows_sha256=rows_digest([expected]),
+                    successor_rows_sha256=rows_digest([successor]),
                     row_count=expected["row_count"],
                     recover_archive=partial(
                         _recover_retained_native,
@@ -14583,6 +14641,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         table,
                         documents,
                         [expected],
+                        inserts=inserts,
+                        relational=storage_mode == "relational",
                         verify_recovery=verify_recovery,
                     ),
                 )
@@ -14753,6 +14813,14 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         ranges = _range_inventories(cluster, topology, documents)
         expected = [inventory for _, inventory in ranges]
         assert [item["row_count"] for item in expected] == [11, middle_rows, 11]
+        inserts = {
+            prefix + ":recovery": {
+                "title": secrets.token_hex(24),
+                "content": secrets.token_hex(48),
+            }
+            for prefix in ("0", "8", "z")
+        }
+        successors = _range_inventories(cluster, topology, documents | inserts)
         # Placement alone can precede a voter opening its encrypted primary.
         # Confirm each assigned voter serves the empty range before starting
         # the cross-shard transaction, including the unpopulated middle range.
@@ -14811,6 +14879,7 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         "destination_key": "quepaxa-drill",
         "row_count": len(documents),
         "rows_sha256": rows_digest(expected),
+        "successor_rows_sha256": rows_digest([item for _, item in successors]),
     }
 
     def pin(rosters):
@@ -14831,6 +14900,7 @@ def test_quepaxa_native_archive_multi_roster_retirement(
             expected,
             archived,
             data_voters=6,
+            inserts=inserts,
             pin_rosters=pin,
             verify_recovery=verify_recovery,
         ),
@@ -14975,6 +15045,7 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
         "envelope_sha256"
     ]
     voter["reopened_envelope_sha256"] = voter["envelope_sha256"]
+    voter["successor_envelope_sha256"] = voter["envelope_sha256"]
     receipts.write_text(json.dumps(reused))
     plan["backup_recovery"]["sha256"] = file_sha256(receipts).hex()
     rejected = verify(2)
@@ -14998,6 +15069,7 @@ def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
     (resource,) = output["dependency_manifest"]["scopes"][0]["resources"]
     evidence = resource["backup_recovery"]["native_primary_restore"]
     assert evidence["verified_voter_count"] == 6
+    assert evidence["verified_write_count"] == 3
     assert evidence["row_count"] == probe["row_count"]
     assert evidence["destination_groups"] == [
         group["group_id"]
@@ -15074,6 +15146,8 @@ def _recover_retained_native(
     expected_ranges,
     archived,
     *,
+    inserts,
+    relational=False,
     data_voters=3,
     pin_rosters=None,
     verify_recovery=None,
@@ -15183,7 +15257,7 @@ def _recover_retained_native(
                 [[str(node) for node in sorted(rosters[group])] for group, _ in ranges]
             )
 
-        def scan():
+        def scan(documents, ranges):
             populated = {group for group, item in ranges if item["row_count"]}
             _assert_group_local_rows(
                 target, (topology[0], populated), documents, rosters=rosters
@@ -15201,7 +15275,7 @@ def _recover_retained_native(
                 for group, expected in ranges
             }
 
-        original = scan()
+        original = scan(documents, ranges)
         before = [str(process.pid) for process in target.data_procs]
         opened = {}
         primary_paths = {}
@@ -15251,7 +15325,7 @@ def _recover_retained_native(
             target.debug_logs()
         )
         assert _restore_rosters(target, topology[1], 3) == rosters
-        reopened = scan()
+        reopened = scan(documents, ranges)
         # Confirm the same enrolled envelope still protects each serving
         # primary after replay, including ranges with no rows to hydrate.
         serving = {}
@@ -15260,15 +15334,64 @@ def _recover_retained_native(
                 binary, path, owner, ring, active["id"]
             )
             assert serving[pair] == opened[pair], pair
+        # Exercise a write on every restored range with only the new key.
+        assert not inserts.keys() & documents.keys()
+        updated = documents | inserts
+        successors = _range_inventories(target, topology, updated)
+        for (group, old), (next_group, new) in zip(ranges, successors, strict=True):
+            assert group == next_group and new["row_count"] == old["row_count"] + 1
+        detached = [str(process.pid) for process in target.data_procs]
+        with requests.Session() as session:
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            if relational:
+                url = f"{target.data_api_urls[0]}/tables/{table}"
+                schema = _check_response(session.get(url, timeout=10))["schema"]
+                response = session.post(
+                    url + "/rows/mutate",
+                    json={
+                        "schema_version": schema["version"],
+                        "mutations": [
+                            {"key": key, "expected_version": "0", "row": fields}
+                            for key, fields in inserts.items()
+                        ],
+                        "sync_level": "write",
+                    },
+                    timeout=30,
+                )
+                assert response.status_code == 201, response.text
+            else:
+                _batch_cluster_docs_when_writable(
+                    target, session, table, inserts=inserts, observation_timeout_s=90
+                )
+        written = scan(updated, successors)
+        assert detached == [str(process.pid) for process in target.data_procs]
+        target.restart_cold_majority(metadata=False, voters=range(data_voters))
+        assert wait_until(lambda: placements() == topology, timeout_s=90), (
+            target.debug_logs()
+        )
+        assert _restore_rosters(target, topology[1], 3) == rosters
+        final = scan(updated, successors)
+        envelopes = {}
+        for pair, (path, owner) in primary_paths.items():
+            envelope = _verify_directory_key(binary, path, owner, ring, active["id"])
+            assert envelope == opened[pair], pair
+            envelopes[pair] = envelope["sha256"]
         destination_groups = [
             {
                 "group_id": group,
                 **expected,
+                "successor_sha256": successor["rows_sha256"],
                 "voters": [
                     {
                         "voter": str(node),
                         "before_process": prior,
-                        "after_process": str(process.pid),
+                        "after_process": cold,
+                        "successor_process": str(process.pid),
+                        "successor_envelope_sha256": envelopes[group, node],
+                        "written_count": written[group][node]["row_count"],
+                        "written_sha256": written[group][node]["rows_sha256"],
+                        "successor_count": final[group][node]["row_count"],
+                        "successor_sha256": final[group][node]["rows_sha256"],
                         "envelope_sha256": opened[group, node]["sha256"],
                         "reopened_envelope_sha256": serving[group, node]["sha256"],
                         "wrapping_key_id": opened[group, node]["wrapping_key_id"],
@@ -15277,13 +15400,19 @@ def _recover_retained_native(
                         "after_count": reopened[group][node]["row_count"],
                         "after_sha256": reopened[group][node]["rows_sha256"],
                     }
-                    for node, prior, process in zip(
-                        target.data_node_ids, before, target.data_procs, strict=True
+                    for node, prior, cold, process in zip(
+                        target.data_node_ids,
+                        before,
+                        detached,
+                        target.data_procs,
+                        strict=True,
                     )
                     if node in rosters[group]
                 ],
             }
-            for group, expected in ranges
+            for (group, expected), (_, successor) in zip(
+                ranges, successors, strict=True
+            )
         ]
         return {
             "native_primary_restore": {
@@ -15323,6 +15452,7 @@ def _check_voter_retirement(
     expected,
     recover_archive,
     rows_sha256,
+    successor_rows_sha256,
     row_count,
 ):
     # Act as the operator after verifying a cold quorum and direct local reads.
@@ -15402,7 +15532,14 @@ def _check_voter_retirement(
         "fleet_retiring_keys": ["table-original", "inspection"],
         "voter_recovery": {
             "roster": roster,
-            "retained_directories": {"tables": ["retained-primary"]},
+            "retained_directories": {
+                "tables": [
+                    row["ref"]
+                    for row in copies
+                    if row["format"] == "directory_key"
+                    and row["ref"].startswith("retained-")
+                ]
+            },
             "path": recovery.name,
             "sha256": hashlib.sha256(recovery.read_bytes()).hexdigest(),
         },
@@ -15443,10 +15580,13 @@ def _check_voter_retirement(
                 ],
                 "row_count": row_count,
                 "verified_voter_count": len(cluster.data_node_ids),
+                "verified_write_count": 1,
             }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
         assert fleet["voter_recovery"]["store_count"] == 9
-        assert fleet["voter_recovery"]["retained_directory_count"] == 1
+        assert fleet["voter_recovery"]["retained_directory_count"] == len(
+            settings["voter_recovery"]["retained_directories"]["tables"]
+        )
         decisions = {item["key"]: item for item in fleet["keys"]}
         assert decisions["inspection"]["dependencies"] == []
         assert [
@@ -15469,6 +15609,7 @@ def _check_voter_retirement(
     probe = {
         "destination_key": "quepaxa-drill",
         "rows_sha256": rows_sha256,
+        "successor_rows_sha256": successor_rows_sha256,
         "row_count": row_count,
         "voter_rosters": [[str(node) for node in cluster.data_node_ids]],
     }

@@ -59,11 +59,7 @@ fn snapshotRecord(source: Source) backups.ShardSnapshot {
 fn restoreSpoolKey(target: *db.DB, scope: staging.Scope, owner: *[64]u8) ?@import("antfly_local_sources").common_directory_key.Managed {
     const primary = target.core.primary_store_owner.lsmBackend() orelse return null;
     const mounted = primary.directoryKeyForRead() orelse return null;
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly/restore-portable-decoder/v1\x00");
-    hash.update(&scope.digest());
-    hash.update(mounted.owner);
-    owner.* = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    owner.* = @import("../api/restore_spool.zig").ownerForScope(scope.digest(), mounted.owner);
     return .{
         .io = mounted.io,
         .provider = mounted.provider,

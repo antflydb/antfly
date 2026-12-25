@@ -16,6 +16,7 @@
 """Recheck the physical inputs of a verified rolling checkpoint before stopping a voter."""
 
 import hashlib
+import re
 import stat
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from .quepaxa_journals import (
     transfer_member,
 )
 from .replica_directories import replica_table_path, replica_wal_path
-from .retained_inventory import inventory
+from .retained_inventory import inventory, table_sibling_snapshot
 
 
 def _check_raft_directory(directory, files, observed, *, retained=False):
@@ -69,6 +70,7 @@ def _check_quepaxa_group(directory, roots, observed):
 def _check_table_group(group, files, observed):
     """Check enrollment boundaries without walking index pages or WAL segments."""
     pending = [group]
+    checked_sources = False
     while pending:
         directory = pending.pop()
         info = directory.lstat()
@@ -111,7 +113,27 @@ def _check_table_group(group, files, observed):
             # Generation exchange leaves locks and an empty cleanup
             # directory behind. A pending cleanup can still retire a cut.
             prefix, sep, suffix = name.rpartition(".antfly-generation")
-            if sep and prefix and replica_table_path(directory / prefix)[1]:
+            decoder = directory == group and re.fullmatch(
+                r"table-db\.restore-source-[0-9a-f]{64}(?:\.materializing)?",
+                prefix if sep else name,
+            )
+            if decoder and not sep:
+                if not checked_sources:
+                    _, pins = table_sibling_snapshot(group / "table-db")
+                    for member in pins:
+                        if (
+                            member.name in ("source.spool.key", "directory.key")
+                            and member not in files
+                        ):
+                            raise ValueError("unlisted restart decoder or spool")
+                    observed.update(pins.items())
+                    checked_sources = True
+                continue
+            if (
+                sep
+                and prefix
+                and (decoder or replica_table_path(directory / prefix)[1])
+            ):
                 info = path.lstat()
                 if suffix in (".lock", "-prepare.lock") and stat.S_ISREG(info.st_mode):
                     continue
@@ -206,6 +228,28 @@ class RestartFiles:
                 path = base / item["path"]
                 expect(path, item["sha256"])
                 directory = path.parent
+                if "decoder_pins" in use or "restore_scope" in use:
+                    if directory.name != "table-db":
+                        raise ValueError("invalid restore source primary")
+                    for scope, digest in use.get("decoder_pins", {}).items():
+                        if not re.fullmatch("[0-9a-f]{64}", scope):
+                            raise ValueError("invalid decoder scope")
+                        expect(
+                            directory.with_name(f"table-db.restore-source-{scope}")
+                            / "directory.key",
+                            digest,
+                        )
+                    if "restore_scope" in use:
+                        scope = use["restore_scope"]
+                        if not re.fullmatch("[0-9a-f]{64}", scope):
+                            raise ValueError("invalid spool scope")
+                        expect(
+                            directory.with_name(
+                                f"table-db.restore-source-{scope}.materializing"
+                            )
+                            / "source.spool.key",
+                            use["spool_sha256"],
+                        )
                 if wal := replica_wal_path(directory):
                     table_groups.add(
                         directory.parents[2 if wal["raft"] or wal["generation"] else 1]

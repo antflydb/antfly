@@ -27,11 +27,21 @@ def _count(value):
     return type(value) is int and 0 <= value < 2**64
 
 
+PRIMARY_PROBE_FIELDS = {
+    "destination_key",
+    "rows_sha256",
+    "row_count",
+    "voter_rosters",
+    "successor_rows_sha256",
+}
+
+
 def _rosters(probe):
     if (
         not isinstance(probe, dict)
-        or probe.keys()
-        != {"destination_key", "rows_sha256", "row_count", "voter_rosters"}
+        or probe.keys() != PRIMARY_PROBE_FIELDS
+        or not valid_source_pin(probe["successor_rows_sha256"])
+        or probe["successor_rows_sha256"] == probe["rows_sha256"]
         or not _count(probe["row_count"])
         or not valid_name(probe["destination_key"])
         or not valid_source_pin(probe["rows_sha256"])
@@ -139,8 +149,10 @@ def rows_digest(groups):
 
 def _verify_group(group, roster, key, envelopes):
     if (
-        group.keys() != {"group_id", "row_count", "rows_sha256", "voters"}
+        group.keys()
+        != {"group_id", "row_count", "rows_sha256", "voters", "successor_sha256"}
         or not _group_id(group["group_id"])
+        or group["successor_sha256"] == group["rows_sha256"]
         or not isinstance(group["voters"], list)
         or len(group["voters"]) != len(roster)
     ):
@@ -154,6 +166,12 @@ def _verify_group(group, roster, key, envelopes):
                 "voter",
                 "before_process",
                 "after_process",
+                "successor_process",
+                "successor_envelope_sha256",
+                "written_count",
+                "written_sha256",
+                "successor_count",
+                "successor_sha256",
                 "envelope_sha256",
                 "reopened_envelope_sha256",
                 "wrapping_key_id",
@@ -170,6 +188,14 @@ def _verify_group(group, roster, key, envelopes):
             or member["wrapping_key_id"] != key
             or not valid_name(member["before_process"])
             or not valid_name(member["after_process"])
+            or not valid_name(member["successor_process"])
+            or member["successor_envelope_sha256"] != member["envelope_sha256"]
+            or any(
+                not _count(member[phase + "_count"])
+                or member[phase + "_count"] != group["row_count"] + 1
+                or member[phase + "_sha256"] != group["successor_sha256"]
+                for phase in ("written", "successor")
+            )
             or not _count(member["before_count"])
             or not _count(member["after_count"])
             or member["before_count"] != group["row_count"]
@@ -183,12 +209,16 @@ def _verify_group(group, roster, key, envelopes):
             != group["group_id"]
         ):
             raise ValueError("native primary envelope reused across groups")
-        pairs[member["voter"]] = member["before_process"], member["after_process"]
+        pairs[member["voter"]] = (
+            member["before_process"],
+            member["after_process"],
+            member["successor_process"],
+        )
     return pairs
 
 
 def verify_primary_restore(proof, probe, groups, reserved_envelopes=None):
-    """Bind all voter scans to the pinned inventory across one cold restart."""
+    """Bind all voter scans to the pinned inventory across two cold restarts and one insertion per range."""
     rosters = _rosters(probe)
     source_groups = _source_groups(groups)
     if (
@@ -219,6 +249,7 @@ def verify_primary_restore(proof, probe, groups, reserved_envelopes=None):
         raise ValueError("native primary restore differs from inventory or probe")
 
     processes = {}
+    successors = []
     destinations = []
     envelopes = {}
     for group, roster in zip(proof["destination_groups"], rosters, strict=True):
@@ -227,7 +258,14 @@ def verify_primary_restore(proof, probe, groups, reserved_envelopes=None):
             if processes.setdefault(voter, pair) != pair:
                 raise ValueError("native primary voter processes changed across groups")
         destinations.append(group["group_id"])
-    if len({pid for pair in processes.values() for pid in pair}) != 2 * len(processes):
+        successors.append(
+            dict(
+                row_count=group["row_count"] + 1, rows_sha256=group["successor_sha256"]
+            )
+        )
+    if rows_digest(successors) != probe["successor_rows_sha256"]:
+        raise ValueError("native primary successor scans differ from approved rows")
+    if len({pid for pair in processes.values() for pid in pair}) != 3 * len(processes):
         raise ValueError("reused native primary voter process")
     if len(set(destinations)) != len(destinations):
         raise ValueError("duplicate native primary destination group")
@@ -245,5 +283,6 @@ def verify_primary_restore(proof, probe, groups, reserved_envelopes=None):
         "source_groups": sorted(source_groups),
         "destination_groups": destinations,
         "verified_voter_count": len(processes),
+        "verified_write_count": len(successors),
         "row_count": proof["row_count"],
     }

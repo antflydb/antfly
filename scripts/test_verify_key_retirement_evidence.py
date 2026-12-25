@@ -4390,11 +4390,18 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
                 group_id=1,
                 row_count=33,
                 rows_sha256="ab" * 32,
+                successor_sha256="eb" * 32,
                 voters=[
                     dict(
                         voter="a",
                         before_process="prior",
                         after_process="next",
+                        successor_process="final",
+                        successor_envelope_sha256=("dd" if not index else "ee") * 32,
+                        written_count=34,
+                        successor_count=34,
+                        written_sha256="eb" * 32,
+                        successor_sha256="eb" * 32,
                         envelope_sha256=("dd" if not index else "ee") * 32,
                         reopened_envelope_sha256=("dd" if not index else "ee") * 32,
                         wrapping_key_id=dest,
@@ -4409,11 +4416,18 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
         pins[ref] = dict(
             destination_key=dest,
             rows_sha256=rows_digest(groups),
+            successor_rows_sha256=rows_digest(
+                [dict(row_count=34, rows_sha256="eb" * 32)]
+            ),
             row_count=33,
             voter_rosters=[["a"]],
         )
         row["native_primary_restore"] = dict(
-            **{k: v for k, v in pins[ref].items() if k != "voter_rosters"},
+            **{
+                k: v
+                for k, v in pins[ref].items()
+                if k not in ("voter_rosters", "successor_rows_sha256")
+            },
             job_id="9",
             source_groups=[7],
             destination_groups=groups,
@@ -4436,7 +4450,9 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
         del proof["destination_groups"][0]["voters"][0]["reopened_envelope_sha256"]
     elif fault == "old_envelope":
         proof["destination_groups"][0]["voters"][0].update(
-            envelope_sha256="cd34" * 16, reopened_envelope_sha256="cd34" * 16
+            envelope_sha256="cd34" * 16,
+            reopened_envelope_sha256="cd34" * 16,
+            successor_envelope_sha256="cd34" * 16,
         )
     elif fault in ("live_envelope", "retained_envelope"):
         ref = "live-1" if fault == "live_envelope" else "generation"
@@ -4444,7 +4460,9 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
             copy["expected_sha256"] for copy in local["copies"] if copy["ref"] == ref
         )
         proof["destination_groups"][0]["voters"][0].update(
-            envelope_sha256=digest, reopened_envelope_sha256=digest
+            envelope_sha256=digest,
+            reopened_envelope_sha256=digest,
+            successor_envelope_sha256=digest,
         )
     elif fault == "reused_drill":
         second["native_primary_restore"] = first["native_primary_restore"]
@@ -4489,6 +4507,7 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
                 destination_groups=[1],
                 row_count=33,
                 verified_voter_count=1,
+                verified_write_count=1,
             )
         ]
         * 2

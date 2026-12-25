@@ -150,6 +150,7 @@ from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     directory_envelope_members,
+    restore_spool_inventory,
     table_sibling_snapshot,
     inventory,
     match_history_pin,
@@ -1438,6 +1439,33 @@ def verify(copy, args, verified_sources, blob_reports=None):
             )
             source = report
             object_id, key = source["store_id"], source["wrapping_key_id"]
+            table = Path(os.path.abspath(source_path)).parent
+            if table in getattr(args, "spool_pins", {}):
+                keys, pins = args.spool_pins[table]
+                spools = {}
+                for scope, path in sorted(keys.items()):
+                    digest = pin_inventory_file(path, pins[path], {})[1]
+                    proof = native_report(
+                        [
+                            args.antfly,
+                            "storage",
+                            "verify-restore-spool-key",
+                            path,
+                            copy["owner"],
+                            scope,
+                            keyring,
+                        ],
+                        deadline - time.monotonic(),
+                    )
+                    if (
+                        proof["format"] != "restore_spool_key"
+                        or proof["sha256"] != digest
+                    ):
+                        raise ValueError("restore spool identity mismatch")
+                    spools[scope] = proof
+                    observed.append((path, pins[path]))
+                if spools:
+                    compaction["restore_spools"] = spools
         elif fmt == "aflite":
             if (
                 report["completeness"]["scan_complete"] is not True
@@ -1732,6 +1760,31 @@ def reconcile_directory_envelopes(
         envelopes, required, generations, snapshot_files = snapshot
         members = scopes[root]
         receipts = [by_ref[item["ref"]] for item in members]
+        try:
+            spool_inventory = (
+                siblings[root][1] if live_table_root(root) else generations
+            )
+            for table, keys in restore_spool_inventory(spool_inventory).items():
+                if (
+                    not live_table_root(table)
+                    or table / "directory.key" not in envelopes
+                ):
+                    raise ValueError("restore spool without live primary")
+                rows = declared.get(table / "directory.key", ())
+                if len(rows) != 1:
+                    raise ValueError("ambiguous restore spool owner")
+                observed = rows[0][1].get("restore_spools", {})
+                for scope, path in keys.items():
+                    if (
+                        observed.get(scope, {}).get("sha256")
+                        != pin_inventory_file(path, spool_inventory[path], {})[1]
+                    ):
+                        raise ValueError("unverified restore spool")
+        except (ValueError, OSError, RuntimeError):
+            report.update(
+                status="unverified", reason="incomplete_restore_spool_inventory"
+            )
+            continue
         try:
             check_quepaxa_coverage(generations, members, inventory_dir)
         except (ValueError, OSError, RuntimeError):
@@ -2055,6 +2108,16 @@ def main(argv=None):
             return 2
         args.antfly = str(cli_pins[-1][0])
     args.authority_pins = pin_recovery_authorities(copies, args, cli_pins)
+    args.spool_pins = {}
+    for root, snapshot in directory_snapshots.items():
+        if snapshot is None:
+            continue
+        pins = siblings[root][1] if live_table_root(root) else snapshot[2]
+        try:
+            for table, keys in restore_spool_inventory(pins).items():
+                args.spool_pins[table] = keys, pins
+        except (ValueError, OSError, RuntimeError):
+            directory_snapshots[root] = None
     verified_sources = {}
     blob_reports = {}
     results = [

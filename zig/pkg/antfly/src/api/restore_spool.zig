@@ -39,6 +39,31 @@ const Buffer = struct {
     plain: [block_bytes]u8 = undefined,
 };
 
+pub fn ownerForScope(digest: [32]u8, primary_owner: []const u8) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/restore-portable-decoder/v1\x00");
+    hash.update(&digest);
+    hash.update(primary_owner);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// Read-only retirement audit. Never create a missing spool or key.
+pub fn verifyEnvelope(alloc: std.mem.Allocator, io: std.Io, path: []const u8, primary_owner: []const u8, scope: [32]u8, keyring: []const u8) ![]u8 {
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
+    const owner = ownerForScope(scope, primary_owner);
+    const bytes = try native.readFileAlloc(alloc, io, path, max_key_bytes);
+    defer alloc.free(bytes);
+    var cipher = try unpack(alloc, ring.provider(), .{ .scope = key_domain, .key = &owner, .revision = 1 }, bytes);
+    defer cipher.deinit();
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "restore_spool_key",
+        .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
+        .wrapping_key_id = (try record.decode(bytes)).key_id,
+    }, .{});
+}
+
 /// Open the wrapping-key-backed cipher before opening its authenticated work
 /// file. A missing envelope for an existing file is a recovery error.
 pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8, managed: local.common_directory_key.Managed) !Cipher {

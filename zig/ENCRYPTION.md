@@ -251,8 +251,25 @@ For each `native_primary_afe`, the [fleet verifier](../docs/reference/s3-storage
 requires a version 2 backup recovery receipt, independent per-range voter rosters,
 row count and digest, and a replacement key distinct from the archived wrapping
 keys and the fleet retirement targets. Run the cold restore on an isolated
-cluster. The local receipt issuer checks the pinned controller report
-offline and rejects a destination envelope shared across restore jobs.
+cluster. Pin the expected inventory after one new row per range, including
+empty ranges. After disconnecting the archive and historical keys, write
+those rows and verify the full inventory on every voter both before and
+after a second cold restart. The local receipt issuer checks the pinned
+controller report offline and rejects a destination envelope shared across
+restore jobs.
+
+A retained native restore decoder still depends on the archived wrapping
+key. Audit its envelope under the archived owner. The live table audit
+authenticates the progress spool key against the restore scope and primary
+owner. The restart plan pins both files and requires the spool wrapping
+key. A retained decoder blocks retirement independently of the live voter.
+
+Stripped Debug CLI `d220767eb95c` passed the local encrypted APFS QuePaxa
+document and relational rotation drills and both six-voter native archive
+drills. The latter exercised populated ranges and an empty middle range.
+Every restored range accepted a new row with only the replacement key
+available and retained it through the second cold restart.
+
 Fleet replay also checks each destination against the source envelopes
 of every audited native primary archive. A Cloud KMS family reference or
 a possible project alias that leaves the source and replacement keys
