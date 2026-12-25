@@ -176,6 +176,7 @@ def _check_pending(progress, member):
         valid = (
             receipt["phase"] in ("staged", "complete")
             and receipt["file_id"] == progress["pending_file_id"]
+            and receipt["staged_file_sha256"] == progress["pending_file_sha256"]
             and receipt["rows"] == progress["pending_rows"]
         )
     else:
@@ -353,7 +354,13 @@ def run(argv=None):
                         if receipt is None
                         else {
                             key: receipt[key]
-                            for key in ("phase", "rows", "file_id", "cancelled_version")
+                            for key in (
+                                "phase",
+                                "rows",
+                                "file_id",
+                                "staged_file_sha256",
+                                "cancelled_version",
+                            )
                             if key in receipt
                         },
                     )
@@ -487,6 +494,7 @@ def run(argv=None):
                 updated["pending_rows"] = step["rows"]
                 if kind == "migrate":
                     updated["pending_file_id"] = step["file_id"]
+                    updated["pending_file_sha256"] = step["staged_file_sha256"]
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None
             saved = checkpoint.save(updated, before_publish=check_inputs)

@@ -15004,8 +15004,15 @@ can change that receipt. At each resumed migration or rotation step, the
 coordinator requires a receipt for every earlier member and none for later
 members. It pins those file identities until publication. Only the current
 member can advance ahead of the fleet cursor after a lost reply.
-A pending migration pins the staged file ID and exact row count. A
-pending rotation pins the minimum acknowledged row count, including on
+A pending migration pins the staged file ID, exact row count and SHA-256
+of the encrypted file. Each member records the authenticated catalog digest
+as `staged_file_sha256`. The fleet cursor stores `pending_file_sha256`
+until publication. Resuming a staged import compares the catalog digest
+with the checkpoint before native publication verifies the file bytes.
+A completed receipt preserves the staging digest as historical evidence.
+Later writes can change the active file. A retry after a lost publication
+reply checks the published file ID without requiring the plaintext source.
+A pending rotation pins the minimum acknowledged row count, including on
 cancellation. Resumption authenticates earlier members and checks their
 terminal phase. Pending checkpoints from PR builds without these pins
 are unsupported. Preserve the state for reconciliation before starting

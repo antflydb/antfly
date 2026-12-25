@@ -333,6 +333,10 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
 
     staged = step(migration)
     assert staged["phase"] == "staged" and staged["rows"] == 5
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert staged["staged_file_sha256"] == job["file_sha256"]
     source.unlink()
     from recovery import lifecycle
 
@@ -348,7 +352,7 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="lost reply"):
             step(migration)
     assert step(migration)["phase"] == "complete"
-    assert step(migration)["file_id"] == staged["file_id"]
+    assert step(migration) == dict(staged, phase="complete")
     from recovery import managed
 
     # An abandoned partial successor must not remain a permanent blocker
@@ -707,6 +711,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         {"rows": 0.0},
         {"file_sha256": None},
         {"file_sha256": "ab"},
+        {"file_sha256": "aa" * 32},
     ],
 )
 def test_migration_resume_requires_verified_native_stage(tmp_path, change):
@@ -731,8 +736,16 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
         file_generations=[dict(role="active", presence="file")]
     )
     verified = dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    # A native return without a matching authenticated catalog reservation
+    # must leave the durable intent retryable, never advance it to staged.
+    db.pending_plaintext_migrations.return_value = [dict(verified, file_sha256=None)]
+    with pytest.raises(ValueError, match="digest"):
+        advance(db, plan, cursor, operator_secret=secret)
+    assert json.loads(cursor.read_bytes())["phase"] == "planned"
     db.pending_plaintext_migrations.return_value = [verified]
-    assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "staged"
+    staged = advance(db, plan, cursor, operator_secret=secret)
+    assert staged["phase"] == "staged"
+    assert staged["staged_file_sha256"] == verified["file_sha256"]
     original = cursor.read_bytes()
     db.migrate_plaintext_table.reset_mock()
     db.pending_plaintext_migrations.return_value = [dict(verified, **change)]
@@ -832,6 +845,8 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
     state["phase"] = "complete"
     if kind != "retire":
         state.update(file_id=file_id, rows=42)
+    if kind == "migrate":
+        state.update(staged_file_sha256="ef" * 32)
     path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
     path.chmod(0o600)
     original = path.stat()
@@ -1166,6 +1181,7 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     resumed = migrate()
     assert resumed["cursor"] == 1
     assert resumed["step"]["file_id"] == first_stage["file_id"]
+    assert resumed["step"]["staged_file_sha256"] == first_stage["staged_file_sha256"]
     first = state / "members" / "0.json"
     saved = first.read_bytes()
     first.unlink()
@@ -1179,7 +1195,9 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert not (state / "members" / "1.json").exists()
     later.write_bytes(original)
     assert migrate("--dry-run")["cursor"] == 1
-    staged = migrate()["step"]
+    pending = migrate()
+    staged = pending["step"]
+    assert pending["pending_file_sha256"] == staged["staged_file_sha256"]
     assert staged["phase"] == "staged"
     assert staged["rows"] == (1025 if relational else 1)
     later.unlink()
@@ -1724,11 +1742,18 @@ def test_fleet_migration_resume_checks_staged_file_and_rows(phase):
     import managed_fleet
 
     member = Mock(plan={"operation": "migrate"})
-    progress = dict(pending_file_id="ab" * 16, pending_rows=0)
-    receipt = dict(phase=phase, file_id="ab" * 16, rows=0)
+    progress = dict(
+        pending_file_id="ab" * 16, pending_rows=0, pending_file_sha256="cd" * 32
+    )
+    receipt = dict(phase=phase, file_id="ab" * 16, rows=0, staged_file_sha256="cd" * 32)
     member.progress.return_value = receipt
     managed_fleet._check_pending(progress, member)
-    for conflict in (dict(file_id="ff" * 16), dict(rows=1), dict(phase="planned")):
+    for conflict in (
+        dict(file_id="ff" * 16),
+        dict(rows=1),
+        dict(phase="planned"),
+        dict(staged_file_sha256="ff" * 32),
+    ):
         member.progress.return_value = dict(receipt, **conflict)
         with pytest.raises(ValueError, match="checkpoint regressed"):
             managed_fleet._check_pending(progress, member)
@@ -2249,6 +2274,8 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
     complete = dict(initial, phase="complete")
     if operation in ("migrate", "rotate"):
         complete.update(file_id=file_id, rows=6)
+    if operation == "migrate":
+        complete.update(staged_file_sha256="ac" * 32)
     publish(complete)
 
     def inspect(**kwargs):
@@ -2704,6 +2731,14 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
     db.migrate_plaintext_table.return_value = dict(
         source_sha256=plan["source_sha256"], file_id="cc" * 16, rows=2
     )
+    db.pending_plaintext_migrations.return_value = [
+        dict(
+            db.migrate_plaintext_table.return_value,
+            table="docs",
+            state="verified",
+            file_sha256="ef" * 32,
+        )
+    ]
     result = advance(db, plan, path, operator_secret=secret)
     assert result["plan_sha256"] == approved["plan_sha256"]
     assert db.migrate_plaintext_table.call_args.args[1] == {
@@ -2734,11 +2769,20 @@ def test_member_cannot_skip_or_reverse_durable_intent(operation, phase, target):
         )
 
 
-@pytest.mark.parametrize("change", [dict(file_id="cc" * 16), dict(rows=1)])
+@pytest.mark.parametrize(
+    "change",
+    [dict(file_id="cc" * 16), dict(rows=1), dict(staged_file_sha256="ab" * 32)],
+)
 def test_staged_migration_must_preserve_file_and_count(change):
     from recovery import lifecycle
 
-    staged = dict(operation="migrate", phase="staged", file_id="bb" * 16, rows=0)
+    staged = dict(
+        operation="migrate",
+        phase="staged",
+        file_id="bb" * 16,
+        rows=0,
+        staged_file_sha256="cd" * 32,
+    )
     complete = dict(staged, phase="complete")
     lifecycle._validate_transition(staged, complete)
     with pytest.raises(ValueError, match="changed"):
@@ -2789,7 +2833,7 @@ def test_managed_verify_rechecks_receipt_without_progress(
             source="source.lite",
             source_sha256="00" * 32,
         )
-        progress = dict(file_id=active, rows=1)
+        progress = dict(file_id=active, rows=1, staged_file_sha256="ef" * 32)
     else:
         plan = dict(
             operation=kind,
@@ -3190,6 +3234,16 @@ def test_migration_pins_table_mounts_for_entire_invocation(
         return dict(rows=1, file_id="ab" * 16, source_sha256=digest)
 
     af.open.side_effect = open_store
+    db.pending_plaintext_migrations.return_value = [
+        dict(
+            table="docs",
+            state="verified",
+            file_sha256="ef" * 32,
+            rows=1,
+            file_id="ab" * 16,
+            source_sha256=digest,
+        )
+    ]
     db.migrate_plaintext_table.side_effect = stage
     if fault == "create":
         result = call()

@@ -136,7 +136,8 @@ def _validate_member(state, initial):
     extras = set(state) - set(initial)
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
-        valid = extras == {"file_id", "rows"}
+        valid = extras == {"file_id", "rows", "staged_file_sha256"}
+        _hex(state.get("staged_file_sha256"), 64)
     elif kind == "rotate":
         if phase == "copying":
             valid = extras == {"rows"}
@@ -186,7 +187,8 @@ def _validate_fleet(progress, initial, kind, count):
         ):
             raise ValueError("invalid pending fleet checkpoint")
         if kind == "migrate":
-            fields.add("pending_file_id")
+            fields.update(("pending_file_id", "pending_file_sha256"))
+            _hex(progress.get("pending_file_sha256"), 64)
             _hex(progress.get("pending_file_id"), 32)
     if phase == "cancelled":
         fields.add("cancelled_member")
@@ -277,7 +279,11 @@ def _validate_transition(previous, progress):
             )
         return
     if phase == "staged":
-        _require(progress["file_id"] == previous["file_id"], "staged file changed")
+        _require(
+            progress["file_id"] == previous["file_id"]
+            and progress["staged_file_sha256"] == previous["staged_file_sha256"],
+            "staged file changed",
+        )
     if phase == "copying" and target in {"copying", "complete"}:
         minimum = previous["rows"] + int(target == "copying")
         _require(progress["rows"] >= minimum, "rotation progress regressed")
@@ -573,31 +579,38 @@ def _active(table, expected, secret, *, include_history=False):
     return keys, files, history or {}
 
 
+def _verified_stage_digest(db, plan, receipt, secret):
+    # The native catalog authenticates this digest along with the reservation.
+    # Reading it needs neither the plaintext source nor a second file scan.
+    jobs = [
+        job
+        for job in db.pending_plaintext_migrations(operator_secret=secret)
+        if job["table"] == plan["table"]
+    ]
+    _require(len(jobs) == 1, "migration reservation changed")
+    job = jobs[0]
+    _require(
+        job.get("state") == "verified"
+        and job.get("file_id") == receipt["file_id"]
+        and job.get("source_sha256") == plan["source_sha256"]
+        and type(job.get("rows")) is int
+        and job["rows"] == receipt["rows"],
+        "migration reservation changed",
+    )
+    return _hex(job.get("file_sha256"), 64)
+
+
 def _migrate(db, plan, state, secret, check):
     name = plan["table"]
     table = db.protected_table(name)
     stage = state["phase"] == "planned"
     if stage or name not in db.list_tables():
         if not stage:
-            jobs = [
-                job
-                for job in db.pending_plaintext_migrations(operator_secret=secret)
-                if job["table"] == name
-            ]
-            _require(len(jobs) == 1, "migration reservation changed")
-            job = jobs[0]
-            # A copying reservation also reports zero rows. A staged retry
-            # must publish the verified file, never resume plaintext import.
             _require(
-                job.get("state") == "verified"
-                and job.get("file_id") == state["file_id"]
-                and job.get("source_sha256") == plan["source_sha256"]
-                and type(job.get("rows")) is int
-                and job["rows"] == state["rows"],
-                "migration reservation changed",
+                _verified_stage_digest(db, plan, state, secret)
+                == state["staged_file_sha256"],
+                "staged file digest changed",
             )
-            # Native publication authenticates the bytes against this digest.
-            _hex(job.get("file_sha256"), 64)
         # Opening a table and enumerating reservations may both block.
         # A changed checkpoint or authority must stop publication itself.
         check()
@@ -617,7 +630,14 @@ def _migrate(db, plan, state, secret, check):
         )
         file_id = _hex(receipt["file_id"], 32)
         if stage:
-            return dict(state, phase="staged", file_id=file_id, rows=receipt["rows"])
+            check()
+            return dict(
+                state,
+                phase="staged",
+                file_id=file_id,
+                rows=receipt["rows"],
+                staged_file_sha256=_verified_stage_digest(db, plan, receipt, secret),
+            )
         _require(
             state["file_id"] == file_id and state["rows"] == receipt["rows"],
             "migration receipt changed",
