@@ -48,6 +48,9 @@ pub const RuntimeConfig = struct {
     snapshot_transport_completion_timeout_ms: u64 = 10 * 60_000,
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
+    /// Let synchronous groups use the storage worker for checkpoint and
+    /// reclamation I/O. Ready persistence and acknowledgement stay synchronous.
+    async_maintenance: bool = false,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -1607,7 +1610,7 @@ pub const MultiRaft = struct {
             self.scheduler.deferReady(group_id);
             return heartbeats.len != 0 or reads_progressed;
         }
-        if (grp.asyncStorageWrites() and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
+        if ((grp.asyncStorageWrites() or self.cfg.async_maintenance) and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
             if (self.hooks.group_storage) |storage| if (storage.vtable.begin_maintenance) |begin| {
                 var admission = self.persistenceAdmission(group_id);
                 if (try begin(storage.ptr, group_id, &admission, self.persistence_wake)) |operation| {

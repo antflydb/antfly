@@ -582,6 +582,10 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // accidental unbounded clone can exhaust the process.
     cfg.max_single_outbound_ready_bytes = data_raft_max_single_ready_bytes;
     cfg.max_single_apply_ready_bytes = data_raft_max_single_ready_bytes;
+    // Folding the retained log and truncating its prefix can span an
+    // election timeout. Keep the progress lock available for heartbeats
+    // and durable-prefix ReadIndex while those operations are in flight.
+    cfg.async_maintenance = true;
     cfg.max_pending_snapshot_bytes = data_raft_max_snapshot_transfer_bytes;
     // Chunked snapshot transport is bounded and durable, but mixed-version
     // groups cannot safely compact until every member advertises protocol v2.
@@ -55116,6 +55120,7 @@ fn consumerTests() type {
             _ = DataServer;
             _ = GroupLeadershipSource;
             const runtime_cfg = dataRaftRuntimeConfig();
+            try std.testing.expect(runtime_cfg.async_maintenance);
             try std.testing.expectEqual(data_raft_max_single_ready_bytes, runtime_cfg.max_single_outbound_ready_bytes);
             try std.testing.expectEqual(data_raft_max_single_ready_bytes, runtime_cfg.max_single_apply_ready_bytes);
             try std.testing.expect(runtime_cfg.max_single_outbound_ready_bytes != std.math.maxInt(usize));

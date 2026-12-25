@@ -3553,15 +3553,20 @@ test "multi raft completed append keeps heartbeats live while apply admission is
 }
 
 test "multi raft idle checkpoint admission is bounded and durable-prefix reads complete while I/O is held" {
+    try checkIdleCheckpoint(true);
+    try checkIdleCheckpoint(false);
+}
+
+fn checkIdleCheckpoint(async_writes: bool) !void {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
     var storage = StorageRecorder{ .alloc = std.testing.allocator, .async_begin = true };
     defer storage.deinit();
     try storage.registerStore(22, &store);
     var apply = ApplyRecorder{ .alloc = std.testing.allocator };
-    var host = runtime.MultiRaft.init(std.testing.allocator, .{}, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{ .async_maintenance = !async_writes }, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
     defer host.deinit();
-    try addSingleNodeGroup(&host, 22, &store, true);
+    try addSingleNodeGroup(&host, 22, &store, async_writes);
     try host.campaignGroup(22);
     _ = try drainGroup(&host, 22);
     const previous_reads = apply.applied_read_states;
@@ -3580,9 +3585,24 @@ test "multi raft idle checkpoint admission is bounded and durable-prefix reads c
     _ = try host.processReady(22);
     try std.testing.expectEqual(previous_reads + 1, apply.applied_read_states);
     try std.testing.expectEqual(@as(usize, 1), host.pending_persistence.count());
+    // The independent heartbeat/read path cannot publish a later proposal
+    // or its read proof before the WAL worker releases the durable prefix.
+    // Restore normal admission for the independent Ready after the
+    // deliberately undersized checkpoint permit has been consumed.
+    host.cfg.max_single_persistence_bytes = 64 << 20;
+    const durable_index = try store.storage().lastIndex();
+    try host.propose(22, "during-checkpoint");
+    try host.readIndex(22, "after-proposal");
+    _ = try host.processReady(22);
+    try std.testing.expectEqual(durable_index, try store.storage().lastIndex());
+    try std.testing.expectEqual(durable_index, apply.last_applied_index);
+    try std.testing.expectEqual(previous_reads + 1, apply.applied_read_states);
     storage.release_persistence = true;
     _ = try drainGroup(&host, 22);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
+    try std.testing.expectEqual(durable_index + 1, try store.storage().lastIndex());
+    try std.testing.expectEqual(durable_index + 1, apply.last_applied_index);
+    try std.testing.expectEqual(previous_reads + 2, apply.applied_read_states);
 }
 
 test "multi raft election waits for its own durable term and vote without restarting under slow I/O" {
