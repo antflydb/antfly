@@ -2162,13 +2162,28 @@ def catalog_sample():
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "missing", "cut", "behind", "term", "voters", "cluster", "opaque"]
+    "fault",
+    [
+        None,
+        "missing",
+        "cut",
+        "behind",
+        "term",
+        "voters",
+        "cluster",
+        "opaque",
+        "zero_incarnation",
+        "invalid_generation",
+    ],
 )
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     from recovery.rolling import check_rolling_recovery, timestamp
 
     nodes, cluster, before = catalog_sample()
+    if fault == "zero_incarnation":
+        cluster = "0" * 32
+    pending = fault in {"zero_incarnation", "invalid_generation"}
     after = deepcopy(before)
     for row in after:
         row["metadata_raft_commit_index"] = 61
@@ -2249,7 +2264,9 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
             {cluster: pin},
             {},
             planned,
-            {
+            {}
+            if pending
+            else {
                 (cluster, "1"): dict(
                     scope_id="1", restart=restart, recovered_at="2026-01-01T00:02:00Z"
                 )
@@ -2261,11 +2278,15 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
             audited_stores={key: row["stores"] for key, row in planned.items()},
             raft_catalogs={cluster: set(labels)} if backend == "raft" else None,
             quepaxa_catalogs={cluster: set(labels)} if backend == "quepaxa" else None,
-            catalog_generations={cluster: ""},
+            catalog_generations={
+                cluster: "not-enrolled" if fault == "invalid_generation" else ""
+            },
             progress=True,
         )
 
-    if fault:
+    if fault == "invalid_generation" and backend == "raft":
+        assert check()["steps"][cluster]["voter"] == "1"
+    elif fault:
         with pytest.raises(ValueError, match="catalog|missing restart evidence"):
             check()
     else:

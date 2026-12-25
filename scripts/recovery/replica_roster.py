@@ -139,7 +139,7 @@ def raft_catalog_caught_up(statuses, voters, incarnation, cut, *, offline=None):
     """Require one stable term, the exact approved membership and local apply on every available voter."""
 
     try:
-        available = _catalog_nodes(voters, incarnation, "", offline)
+        available = catalog_observers(voters, incarnation, "", offline)
     except ValueError:
         return False
     if (
@@ -186,7 +186,8 @@ def _catalog_id(n):
     return type(n) is int and 0 < n < 2**64
 
 
-def _catalog_nodes(voters, incarnation, generation, offline):
+def catalog_observers(voters, incarnation, generation, offline=None):
+    """Validate enrollment before permitting an outage or accepting observations."""
     if (
         not isinstance(voters, (list, tuple))
         or len(voters) < 3
@@ -206,7 +207,7 @@ def _catalog_nodes(voters, incarnation, generation, offline):
         )
         or list(voters) != sorted(voters)
     ):
-        raise ValueError("invalid QuePaxa catalog roster")
+        raise ValueError("invalid catalog roster")
     return [n for n in voters if n != offline]
 
 
@@ -255,7 +256,7 @@ def collect_quepaxa_catalog_cut(
     authentication and bounded retries. Validate the first reply before using
     its position in another request.
     """
-    nodes = _catalog_nodes(voters, incarnation, generation, offline)
+    nodes = catalog_observers(voters, incarnation, generation, offline)
     if index is not None and not _catalog_id(index):
         raise ValueError("invalid requested QuePaxa catalog index")
     samples = []
@@ -278,7 +279,7 @@ def collect_quepaxa_catalog_cut(
 def quepaxa_catalog_cut(samples, voters, incarnation, generation, *, offline=None):
     """Match a quorum read on each available voter to one committed prefix."""
 
-    expected = _catalog_nodes(voters, incarnation, generation, offline)
+    expected = catalog_observers(voters, incarnation, generation, offline)
     if not isinstance(samples, list) or len(samples) != len(expected):
         raise ValueError("incomplete QuePaxa catalog observations")
     cuts = {

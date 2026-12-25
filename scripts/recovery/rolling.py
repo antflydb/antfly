@@ -32,6 +32,7 @@ from recovery.generations import current_generations
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
+    catalog_observers,
     raft_catalog_caught_up,
     quepaxa_catalog_cut,
     check_committed_placements,
@@ -896,11 +897,15 @@ def check_rolling_recovery(
                     f"{catalog_name} catalog requires numeric voter identities"
                 )
             catalog_nodes.sort()
+            generation = ""
             if quepaxa:
                 if not catalog_generations or cluster not in catalog_generations:
                     raise ValueError("missing QuePaxa generation binding")
                 generation = catalog_generations[cluster]
                 previous_prefix = None
+            # Empty restart prefixes still authorize the next outage. Reject
+            # impossible observations before the operator stops a voter.
+            catalog_observers(catalog_nodes, cluster, generation)
         live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0][0]
         group_count += len(pin["groups"])
