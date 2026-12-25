@@ -64,6 +64,36 @@ key received eight temporary refusals over 8009 ms starting 3844 ms before
 the crash. Those blocks stopped early and are excluded from the medians.
 The failures occurred during live verification, before cold recovery.
 
+#### Checkpoint and disconnect regressions
+
+Repeating the workload with stripped Debug servers exposed two separate
+failures. Cutting a peer upload short could free uninitialized groups in
+the Raft decoder. The decoder now releases only completed groups and the
+HTTP listener discards short bodies. A second failure exhausted the read
+deadline while both survivors reclaimed the WAL prefix. In a sampled run
+(`paired-1268`), a 3,075 ms truncate overlapped the outage. Samples traced
+the work through the LSM flush into Snappy encoding of the folded image.
+
+At `b17c42bd77`, Raft data groups run checkpoint I/O through the bounded
+storage worker. Reads can advance only through the durable prefix. Raft
+WAL runs default to raw blocks, which can cost additional disk space.
+The application store keeps its own compression policy. The snapshot
+publication suite checks both directions of the WAL codec change.
+
+Two more blocks (`paired-1272` and `paired-1273`) passed all eight trials
+with the original eight-second read limit. Both used stripped Debug binary
+`8fc0882f6eaa6a59e2e7f417a3fa6a0a45f12389d4a43c863a582dc20bf95e48`.
+The two cold voters checked each document. Each key counts once.
+
+| Engine | Acknowledged and recovered | Unconfirmed and present | Unconfirmed and absent |
+| --- | ---: | ---: | ---: |
+| Raft | 738/738 | 11 | 19 |
+| QuePaxa | 733/733 | 4 | 31 |
+
+These runs check correctness on a shared host. The sample identifies one
+cause of stalls in Debug. The earlier release failures need independent
+verification on an optimized build.
+
 ### Matched release trials at `43e2621c17`
 
 On December 25, 2026 all 24 trials passed cold verification using the
