@@ -22383,6 +22383,8 @@ pub const DataServer = struct {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version);
         }
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.multi_literal_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_multi_literal_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.retained_literal_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_retained_literal_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
@@ -39854,6 +39856,19 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try std.testing.expect(onlineMergeRaftBatchHasArtifactBarrier(accepted));
         accepted.artifact_catalog.?.binding.semantic_digest = @splat(0);
         try std.testing.expect(!onlineMergeRaftBatchHasArtifactBarrier(accepted));
+    }
+
+    test "scalar window retirement ordered catalog requires the all-member protocol" {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+        var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+            .namespace = @splat(1),
+            .catalogs = .{},
+            .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+        } };
+        try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+        try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     }
 
     test "grouped source protocol negotiates coexisting graph envelope features" {
@@ -80019,19 +80034,6 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
-}
-
-test "scalar window retirement ordered catalog requires the all-member protocol" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
-    } };
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
-    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
 const SourcePlanHttpFixture = struct {

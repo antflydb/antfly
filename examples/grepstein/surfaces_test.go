@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -622,6 +623,25 @@ func TestDiscoveryIncludesPreviouslyAcceptedInvisibleText(t *testing.T) {
 	}
 }
 
+func TestDiscoveryReportsInterruptedRecovery(t *testing.T) {
+	prov := map[string]any{"method": "pdf_text", "ocr_attempted": true, "quality": map[string]any{"status": "needs_review"}, "extraction_warning": "; region_recovery=ReadRequestTimeout; region_calls=0"}
+	if discoveredInterruption(prov) != "ReadRequestTimeout" {
+		t.Fatal("missed preflight")
+	}
+	prov["extraction_warning"] = "; region_recovery=InferenceCapacityUnavailable; region_calls=1"
+	if discoveredInterruption(prov) != "" {
+		t.Fatal("inferred a missing receipt")
+	}
+	prov["ocr_recovery"] = map[string]any{"route": "quality_retry", "outcome": "failed", "calls": float64(1), "configured_model_sha256": strings.Repeat("a", 64)}
+	if discoveredInterruption(prov) != "InferenceCapacityUnavailable" {
+		t.Fatal("missed interrupted call")
+	}
+	prov["method"] = "ocr_retained"
+	if discoveredInterruption(prov) != "" {
+		t.Fatal("offered a retry for retained text")
+	}
+}
+
 func TestPrivateReviewCrop(t *testing.T) {
 	receipt := map[string]any{"route": "photo", "outcome": "review"}
 	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}
@@ -640,30 +660,37 @@ func TestPrivateReviewCrop(t *testing.T) {
 }
 
 func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
-	for _, count := range []int{100, 101, -1} {
+	for _, count := range []int{100, 101, -1, -2} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(b), "match_all") {
 				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
 				return
 			}
-			if count < 0 {
+			if count == -1 {
 				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
 				return
 			}
 			var req struct {
-				Limit int
-				After []string `json:"search_after"`
+				Limit    int
+				After    []string `json:"search_after"`
+				Snapshot string   `json:"remote_snapshot"`
 			}
 			if json.Unmarshal(b, &req) != nil || req.Limit < 1 || req.Limit > 100 {
 				http.Error(w, "invalid hierarchy limit", 400)
 				return
 			}
 			if req.Limit == 1 {
-				if len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
+				if count == -2 {
+					t.Error("continued without a retained snapshot")
+					http.Error(w, "no snapshot", 400)
+					return
+				}
+				if req.Snapshot != "pin" || len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
 					t.Error("invalid continuation", req.After)
 				}
-				servePDFUnits(w, "source", []int{101}[:count-100])
+				hits := []any{map[string]string{"_id": "page:101"}}[:count-100]
+				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": "pin", "hits": map[string]any{"hits": hits}}}})
 				return
 			}
 			hits := make([]any, 100)
@@ -671,7 +698,11 @@ func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T
 				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}}
 			}
 			hits[0].(map[string]any)["_source"] = map[string]any{"provenance": map[string]any{"page_number": 1, "quality": map[string]any{"version": 1, "status": "accepted"}, "tasks": map[string]string{"ocr": "partial"}}}
-			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":`)
+			snapshot := "pin"
+			if count == -2 {
+				snapshot = ""
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":`, snapshot)
 			json.NewEncoder(w).Encode(hits)
 			fmt.Fprint(w, `}}]}`)
 		}))
@@ -968,5 +999,153 @@ func TestOpenQualifiedReviewPage(t *testing.T) {
 		if _, err := o.execute(t.Context(), cmd, false); err == nil {
 			t.Fatal("accepted original page", n)
 		}
+	}
+}
+
+func TestDiscoveryRechecksRetainedAlternatePrivately(t *testing.T) {
+	for _, tc := range []struct {
+		suggestion string
+		disputed   bool
+	}{{"Weekends only\nAB12345678", true}, {"Weekdays only\nAB12345678", false}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "match_all") {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			frame, literal := "", ""
+			if strings.Contains(string(body), "provenance.grounded_page_json") {
+				frame = fmt.Sprintf(`{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":%q,"box":[0,0,500,900]}]}`, tc.suggestion)
+				literal = "Weekdays only\nAB12345678"
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_source":{"text":%q,"provenance":{
+                "page_number":1,"method":"ocr_retained","ocr_attempted":true,"ocr_used":true,
+                "tasks":{"ocr":"completed"},"quality":{"status":"accepted","version":1},
+                "ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,
+                "ocr_recovery":{"route":"quality_retry","outcome":"review","calls":1,"configured_model_sha256":%q}
+            }}}]}}]}`, literal, frame, reviewHash([]byte("alternate")))
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}}
+		p, _ := selectPipeline("v3_preserved")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		b, _ := json.Marshal(result)
+		if err != nil || strings.Contains(string(b), "AB12345678") || strings.Contains(string(b), "grounded_page_json") ||
+			strings.Contains(string(b), "literal_disagreement") != tc.disputed || strings.Contains(string(b), `"needs_review":1`) != tc.disputed {
+			t.Fatal(err, string(b))
+		}
+	}
+}
+
+func TestDiscoverySplitsLargeAlternateEvidence(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Limit    int
+				Fields   []string
+				After    []string `json:"search_after"`
+				Snapshot string   `json:"remote_snapshot"`
+			}
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				t.Error("bad request")
+				return
+			}
+			if req.Limit == 4 {
+				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+				return
+			}
+			grounding := strings.Contains(strings.Join(req.Fields, ","), "grounded_page_json")
+			if r.Header.Get("Prefer") != "retained-snapshot" || (grounding || req.After != nil) && req.Snapshot != "cut" {
+				t.Error("unpinned discovery", req)
+			}
+			snapshot := "cut"
+			n := req.Limit
+			switch {
+			case req.After != nil:
+				if grounding || req.Limit != 50 || len(req.After) != 2 || req.After[0] != "pos50" || req.After[1] != "page:50" {
+					t.Error("bad continuation", req)
+				}
+				if changed {
+					snapshot = "changed"
+				}
+				n = 1
+			case grounding && req.Limit == 100:
+				fmt.Fprint(w, `{"responses":[{"status":413}]}`)
+				return
+			case grounding && req.Limit != 50 || !grounding && req.Limit != 100:
+				t.Error("unexpected evidence window", req)
+				return
+			}
+			hits := make([]any, n)
+			for i := range hits {
+				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}, "_source": map[string]any{"provenance": map[string]any{"quality": map[string]any{"version": 1, "status": "accepted"}}}}
+			}
+			if req.After == nil {
+				src := map[string]any{"provenance": map[string]any{
+					"method": "ocr_retained", "page_number": 1, "tasks": map[string]string{"ocr": "completed"},
+					"quality": map[string]any{"version": 1, "status": "accepted"}, "ocr_recovery": map[string]any{"outcome": "review"},
+				}}
+				if grounding {
+					src["text"] = "private transcript"
+					object(src["provenance"])["grounded_page_json"] = "private invalid receipt"
+				}
+				hits[0].(map[string]any)["_source"] = src
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":`, snapshot)
+			json.NewEncoder(w).Encode(hits)
+			fmt.Fprint(w, `}}]}`)
+		}))
+		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
+		p, _ := selectPipeline("v3_preserved")
+		result, err := o.discover(t.Context(), p, "")
+		srv.Close()
+		if changed {
+			if err == nil || !strings.Contains(err.Error(), "snapshot changed") || result != nil {
+				t.Fatal("mixed inventory", err, result)
+			}
+			continue
+		}
+		b, _ := json.Marshal(result)
+		if err != nil || strings.Contains(string(b), "private") || !strings.Contains(string(b), `"accepted":50`) || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), `"ocr":"partial"`) {
+			t.Fatal(err, string(b))
+		}
+	}
+}
+
+func TestDiscoveryDropsPrivatePayloadBetweenWindows(t *testing.T) {
+	for _, corrected := range []bool{false, true} {
+		big := strings.Repeat("private", 65536)
+		call := 0
+		units, err := inventoryUnits(map[string]any{"fields": []string{"provenance.ocr_output_quality"}}, corrected, func(body map[string]any) ([]map[string]any, error) {
+			if body["limit"].(int) > 1 {
+				return nil, errCorpusResponseTooLarge
+			}
+			call++
+			if call > 2 {
+				return nil, nil
+			}
+			prov := map[string]any{"ocr_output_quality": big, "native_text_diagnostics": big, "grounded_page_json": big, "review_crop": "untrusted"}
+			if call == 2 {
+				prov["ocr_output_quality"] = `{"pdf_evidence":{"reader_output":"LABEL","review_crop":true}}`
+				prov["ocr_recovery"] = map[string]any{"route": "photo", "outcome": "review"}
+			}
+			return []map[string]any{{"_sort": []any{"pos", fmt.Sprint(call)}, "_source": map[string]any{"text": big, "provenance": prov}}}, nil
+		})
+		raw, _ := json.Marshal(units)
+		if err != nil || len(units) != 2 || len(raw) > 1024 || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("untrusted")) || !bytes.Contains(raw, []byte("LABEL")) {
+			t.Fatal(err, len(units), len(raw))
+		}
+	}
+}
+
+func TestDiscoveryRejectsRepeatedContinuation(t *testing.T) {
+	_, err := inventoryUnits(map[string]any{"fields": []string{"text"}}, true, func(body map[string]any) ([]map[string]any, error) {
+		if body["limit"].(int) > 1 {
+			return nil, errCorpusResponseTooLarge
+		}
+		return []map[string]any{{"_sort": []any{"position", "page:1"}}}, nil
+	})
+	if err == nil {
+		t.Fatal("counted the same page repeatedly")
 	}
 }
