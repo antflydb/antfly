@@ -135,11 +135,11 @@ def tenant_cluster(request, monkeypatch):
 @e2e_resource("antfly_process")
 def recovery_cluster(request, monkeypatch):
     # The source has to be completely gone before starting the destination.
-    return lambda: _tenant_cluster(request, monkeypatch)
+    return lambda **options: _tenant_cluster(request, monkeypatch, **options)
 
 
 @contextmanager
-def _tenant_cluster(request, monkeypatch, *, encrypted_root=None):
+def _tenant_cluster(request, monkeypatch, *, encrypted_root=None, protected_work=None):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     mode = getattr(request, "param", None)
     if isinstance(mode, dict):
@@ -183,7 +183,7 @@ def _tenant_cluster(request, monkeypatch, *, encrypted_root=None):
     elif mode == "raft-protected":
         from test_backup_restore import _encrypted_frozen_cluster
 
-        work = request.getfixturevalue("tmp_path").resolve()
+        work = protected_work or request.getfixturevalue("tmp_path").resolve()
         cluster, _ = _encrypted_frozen_cluster(
             binary, monkeypatch, work, cluster_type=TenantCluster
         )
@@ -191,7 +191,7 @@ def _tenant_cluster(request, monkeypatch, *, encrypted_root=None):
         # Always use private fixture keys, including on hosts with default rings.
         from test_backup_restore import _quepaxa_session_keys
 
-        work = request.getfixturevalue("tmp_path").resolve()
+        work = protected_work or request.getfixturevalue("tmp_path").resolve()
         _quepaxa_session_keys(monkeypatch, work)
         cluster = TenantCluster(
             binary, backend="quepaxa", root_parent=work, protect_quepaxa_replica=True
@@ -5936,6 +5936,52 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+@pytest.mark.parametrize(
+    "recovery_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_tenant_streamed_snapshot(recovery_cluster, tmp_path):
+    from recovery_files import (
+        assert_no_cleartext,
+        assert_voter_no_cleartext,
+        embedded_markers,
+    )
+
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    prefix = "private-" + secrets.token_hex(16)
+    markers = [
+        *embedded_markers(prefix.encode()),
+        b"added-128",
+        _native_key("t0", "a8").encode(),
+    ]
+    stages = iter(("source", "target"))
+
+    @contextmanager
+    def protected_cluster():
+        # Open the destination with fresh local keys. Only the portable
+        # stream and its separately supplied key cross between deployments.
+        work = tmp_path / next(stages)
+        work.mkdir(mode=0o700)
+        with recovery_cluster(protected_work=work) as cluster:
+            yield cluster
+            cluster.assert_processes_alive()
+            for group in (cluster.data_procs, cluster.metadata_procs):
+                stop_processes(group, grace_s=35)
+                assert all(p.returncode in (0, -15) for p in group)
+            for node in cluster.data_node_ids:
+                assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+            assert_no_cleartext(archive, markers)
+
+    cold = _check_tenant_streamed_snapshot(protected_cluster, archive, prefix=prefix)
+    assert cold["readback_rows"] == 138
+    assert cold["restarted_processes"] == 6
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
@@ -6318,10 +6364,12 @@ def _check_retained_tenant_backups(root, reports):
             (c["role"], c["key_reference"], c["key_version"], c["member"])
             for row in scan.resources
             for c in row["components"]
-        ]
+        ], scan.tenant_chains["rotated"]
 
 
-def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None):
+def _check_tenant_streamed_snapshot(
+    recovery_cluster, tmp_path, *, offline=None, prefix=""
+):
     def fresh_key():
         return base64.b64encode(secrets.token_bytes(32)).decode()
 
@@ -6348,6 +6396,7 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
             delivery=True,
             recovery=True,
             rows_per_tenant=9,
+            label_fn=lambda tenant, i: prefix + row_label(tenant, i),
             transaction_limits={"statements": 129, "tables": 1},
         )[0]
         password = secrets.token_urlsafe(24)
@@ -6404,7 +6453,7 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
         )
         reports["rotated.json"] = digest("rotated.json")
         labels = [f"added-{i:03d}" for i in range(129)]
-        labels.extend(row_label("t0", i) for i in range(9))
+        labels.extend(prefix + row_label("t0", i) for i in range(9))
 
         def verify_rows():
             denied = sql("SELECT label FROM tenant_docs", expected=403)
@@ -6415,14 +6464,33 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
             )
             assert result["rows"] == [[label] for label in labels]
             target.assert_processes_alive()
-            return len(result["rows"])
+            return result["rows"]
+
+        with pytest.MonkeyPatch.context() as env:
+            env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+            from recovery import tenant_restore
+
+        def voters():
+            return {
+                f"{role}-{i}": str(proc.pid)
+                for role, group in (
+                    ("data", target.data_procs),
+                    ("metadata", target.metadata_procs),
+                )
+                for i, proc in enumerate(group)
+            }
+
+        probe = dict(
+            voters=sorted(voters()),
+            **tenant_restore.row_summary([[label] for label in labels]),
+        )
 
         def ready():
             return target.fully_replicated_topology("tenant_restore", shard_count=1)
 
         topology = wait_until(ready, timeout_s=90)
         assert topology and topology[0] == target.table_ids["tenant_restore"]
-        verify_rows()
+        before = tenant_restore.observe_rows(voters, verify_rows)
         # Drop every running owner and catalog at the same cut. No source
         # process, restore request or grant reissue can repair the readback.
         processes = [*target.data_procs, *target.metadata_procs]
@@ -6433,24 +6501,48 @@ def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, *, offline=None)
         if offline is not None:
             target.remount_stopped_volume(offline)
         target.restart_crashed_nodes(metadata=True, indices=range(3))
-        assert target.metadata_stable_leader_id(timeout_s=45)
+        if target.backend == "quepaxa":
+            # Check the recovered catalog through each ingress. QuePaxa
+            # does not expose the stable Raft leader used below.
+            def recovered(index):
+                snapshot = _recovery_snapshot(target, index)
+                return snapshot and any(
+                    int(table["table_id"]) == int(topology[0])
+                    for table in snapshot["tables"]
+                )
+
+            for index in range(3):
+                assert wait_until(lambda: recovered(index), timeout_s=45)
+        else:
+            assert target.metadata_stable_leader_id(timeout_s=45)
         target.restart_crashed_nodes(metadata=False, indices=range(3))
         assert wait_until(target.all_data_nodes_registered, timeout_s=60)
         assert wait_until(ready, timeout_s=90) == topology
         # Verify all retained generations after the destination remount,
         # using report digests saved outside the volume before the crash.
-        members = _check_retained_tenant_backups(tmp_path, reports)
+        members, chain = _check_retained_tenant_backups(tmp_path, reports)
         assert members == [
             ("base", "fixture", "1", pins["BaseSHA256"]),
             ("segment", "fixture", "2", pins["SegmentSHA256"]),
             ("base", "fixture", "3", merged_digest),
             ("base", "fixture", "4", rotated_digest),
         ]
+        after = tenant_restore.observe_rows(voters, verify_rows)
+        summary = tenant_restore.verify_restore(
+            dict(
+                members={"base": rotated_digest},
+                end_after=2,
+                before=before,
+                after=after,
+            ),
+            chain,
+            probe,
+        )
         return dict(
             inventory_members=len(members),
             restarted_processes=len(processes),
             remounts=int(offline is not None),
-            readback_rows=verify_rows(),
+            readback_rows=summary["row_count"],
             source_status=403,
         )
 

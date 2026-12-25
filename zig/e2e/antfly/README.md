@@ -330,8 +330,16 @@ ANTFLY_TENANT_SDK_PROBE="$PWD/../../zig-out/bin/tenant-sdk-probe" \
   test_tenant_failover.py -k 'streamed_snapshot or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
 ```
 
-The stream check transfers a snapshot and log to a fresh deployment. The
-operator cases reopen an older image with the same node identities and
+The stream check transfers a snapshot and log to a fresh deployment.
+It merges and rekeys the chain, restores the rotated snapshot, restarts
+all six processes and checks the ordered row digest and source denial
+again. The protected Raft and QuePaxa cases use independent source and
+destination keyrings. They scan stopped data voters and archive files for
+known plaintext markers. These cases exercise engine encryption. To test
+filesystem remounts separately, run `test_encrypted_tenant_streamed_snapshot`
+with `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on an encrypted-volume test host.
+
+The operator cases reopen an older image with the same node identities and
 require current grants before serving tenant rows. Both use the original
 replication backend. The rolling case verifies a cursor issued before the
 first process restart against a write made after the final restart.
