@@ -39719,6 +39719,19 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try std.testing.expect(!onlineMergeRaftBatchHasArtifactBarrier(accepted));
     }
 
+    test "scalar window retirement ordered catalog requires the all-member protocol" {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+        var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+            .namespace = @splat(1),
+            .catalogs = .{},
+            .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+        } };
+        try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+        try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    }
+
     test "grouped source protocol negotiates coexisting graph envelope features" {
         const protocol = @import("../common/data_raft_protocol.zig");
         var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
@@ -42037,10 +42050,15 @@ const RemoteMetadataSource = struct {
         comptime callFn: anytype,
         ctx: anytype,
     ) !T {
-        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .forwardable);
+        return self.withMetadataMutationApiClientControlled(T, callFn, ctx, null, .{});
     }
 
-    const MetadataMutationRouting = enum { forwardable, direct };
+    const MetadataMutationDelivery = struct {
+        routing: enum { forwardable, direct } = .forwardable,
+        // Catalog-aware callers fence definition changes on all exits.
+        // Other callers need a conservative fence on a lost reply.
+        invalidation: enum { on_unknown, caller_managed } = .on_unknown,
+    };
 
     fn withMetadataMutationApiClientControlled(
         self: *RemoteMetadataSource,
@@ -42048,15 +42066,12 @@ const RemoteMetadataSource = struct {
         comptime callFn: anytype,
         ctx: anytype,
         request: ?antfly.public_api.operation.RequestContext,
-        routing: MetadataMutationRouting,
+        delivery: MetadataMutationDelivery,
     ) !T {
-        var deadline_ns = self.awakeNs() +|
-            @as(u64, antfly.public_api.raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
+        const max_ns = @as(u64, antfly.public_api.raft_mutation_forwarding.max_remaining_ms) * std.time.ns_per_ms;
+        const now = self.awakeNs();
+        const deadline_ns = if (request) |control| try requestDeadlineOnClock(control, now, max_ns) else now +| max_ns;
         var signal = if (request) |control| antfly.raft.transport.http_common.RequestCancellation.fromToken(control.cancellation) else antfly.raft.transport.http_common.RequestCancellation{};
-        if (request) |control| {
-            const normalized = try control.platformDeadline();
-            if (normalized.deadline_ns) |deadline| deadline_ns = @min(deadline_ns, self.awakeNs() +| (deadline -| @import("antfly_platform").time.monotonicNs()));
-        }
         var mutation_driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(deadline_ns);
         var replay_proof_error: anyerror = error.NotLeader;
         var last_pre_admission_err: anyerror = error.MissingMetadataApi;
@@ -42111,7 +42126,7 @@ const RemoteMetadataSource = struct {
                 &metadata_client,
                 leader_index,
                 &mutation_driver,
-                routing,
+                delivery,
                 ctx,
             ) catch |err| {
                 if (!remoteMetadataMutationRetryable(err)) return err;
@@ -42139,7 +42154,7 @@ const RemoteMetadataSource = struct {
                 &metadata_client,
                 index,
                 &mutation_driver,
-                routing,
+                delivery,
                 ctx,
             ) catch |err| {
                 if (!remoteMetadataMutationRetryable(err)) return err;
@@ -42197,7 +42212,7 @@ const RemoteMetadataSource = struct {
         metadata_client: *antfly.metadata_http_client.MetadataHttpClient,
         index: usize,
         mutation_driver: *antfly.public_api.raft_mutation_forwarding.AbsoluteDriver,
-        routing: MetadataMutationRouting,
+        delivery: MetadataMutationDelivery,
         ctx: anytype,
     ) !T {
         if (mutation_driver.forwards_remaining == 0)
@@ -42206,7 +42221,7 @@ const RemoteMetadataSource = struct {
             self.awakeNs(),
             50 * std.time.ns_per_ms,
         ) orelse return error.NotLeader;
-        if (routing == .direct) {
+        if (delivery.routing == .direct) {
             // Direct owner RPCs use the same absolute deadline, but a peer
             // may not forward them. An explicit rejection can try the next
             // configured endpoint without consuming a forwarding hop.
@@ -42222,16 +42237,16 @@ const RemoteMetadataSource = struct {
         ) catch |err| {
             // A lost response can follow a committed write. Fence both
             // cached snapshots and refreshes begun before this observation.
-            if (@as(anyerror, err) == error.MetadataMutationOutcomeUnknown) self.invalidateCache();
+            if (delivery.invalidation == .on_unknown and @as(anyerror, err) == error.MetadataMutationOutcomeUnknown) self.invalidateCache();
             // The executor proved that no peer observed the child context, so
             // preserve its hop and the single campaign privilege for the next
             // configured endpoint. Every other result crossed the process
             // boundary and consumes the delivery.
-            if (routing == .forwardable and err != error.RaftMutationRequestNotSent)
+            if (delivery.routing == .forwardable and err != error.RaftMutationRequestNotSent)
                 mutation_driver.recordDelivered(forwarding);
             return err;
         };
-        if (routing == .forwardable) mutation_driver.recordDelivered(forwarding);
+        if (delivery.routing == .forwardable) mutation_driver.recordDelivered(forwarding);
         return result;
     }
 
@@ -44458,7 +44473,10 @@ const RemoteMetadataSource = struct {
                 }
                 return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
             }
-        }.call, .{ .alloc = alloc, .request = request, .input = input }, if (direct_owner or input == .transaction_session_compare) request else null, if (direct_owner) .direct else .forwardable) catch |err| {
+        }.call, .{ .alloc = alloc, .request = request, .input = input }, request, .{
+            .routing = if (direct_owner) .direct else .forwardable,
+            .invalidation = .caller_managed,
+        }) catch |err| {
             // Discovery can exhaust capacity before sending the mutation.
             // NotLeader here also proves non-admission: the forwarding client
             // requires an explicit owner response or proof of non-delivery.
@@ -44502,7 +44520,7 @@ const RemoteMetadataSource = struct {
                 defer result.deinit(client.alloc);
                 return result.cloneMutation(ctx.a);
             }
-        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .direct);
+        }.call, .{ .a = a, .table = table, .body = body, .if_match = if_match, .scan = scan, .request = request }, request, .{ .routing = .direct, .invalidation = .caller_managed });
     }
 
     fn remoteReplaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
@@ -44632,7 +44650,7 @@ const RemoteMetadataSource = struct {
                 return callFn(source, &scoped, uri, context);
             }
         };
-        return self.withMetadataMutationApiClientControlled(T, Adapter.call, ctx, null, .direct);
+        return self.withMetadataMutationApiClientControlled(T, Adapter.call, ctx, null, .{ .routing = .direct });
     }
 
     fn remoteRestoreTable(
@@ -67795,12 +67813,12 @@ fn consumerTests() type {
                 clock.io(),
             );
             defer source.deinit();
-            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct);
+            try source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct });
             try std.testing.expectEqual(@as(usize, 3), direct.calls);
 
             source.noteMetadataAuthoritySuccess(0);
             direct = .{ .unknown_on_second = true };
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .direct));
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.withMetadataMutationApiClientControlled(void, Direct.deliver, &direct, null, .{ .routing = .direct }));
             try std.testing.expectEqual(@as(usize, 2), direct.calls);
         }
 
@@ -67874,7 +67892,7 @@ fn consumerTests() type {
             };
             var client = source.metadataClient(std.testing.allocator);
             var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(source.awakeNs() +| std.time.ns_per_s);
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.deliverMetadataMutation(void, LostReply.call, &client, 2, &driver, .direct, {}));
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.deliverMetadataMutation(void, LostReply.call, &client, 2, &driver, .{ .routing = .direct }, {}));
             try std.testing.expect(source.cached_head == null);
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
             try std.testing.expectEqual(@as(usize, 2), source.metadataAuthorityOrder().first);
@@ -68009,6 +68027,36 @@ fn consumerTests() type {
             );
         }
 
+        test "remote metadata deadline cancels sequence discovery before mutation delivery" {
+            const Fake = struct {
+                canceled: std.atomic.Value(bool) = .init(false),
+                calls: usize = 0,
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expectEqual(.GET, request.method);
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, @import("../metadata/http_routes.zig").Routes.runtime_topology));
+                    // Two discovery endpoints plus a reserved delivery share.
+                    try std.testing.expect(request.timeout_ms.? > 0 and request.timeout_ms.? <= 300);
+                    const signal = request.cancellation orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(!signal.isCancelled());
+                    self.canceled.store(true, .release);
+                    try std.testing.expect(signal.isCancelled());
+                    return error.Cancelled;
+                }
+            };
+            var fake: Fake = .{};
+            const alloc = std.testing.allocator;
+            var source = try RemoteMetadataSource.initWithRequestExecutors(alloc, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+            defer source.deinit();
+            try std.testing.expectError(error.Canceled, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{
+                .setting_admin = true,
+                .deadline_ns = platform_time.monotonicNs() + 900 * std.time.ns_per_ms,
+                .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&fake.canceled),
+            }, .sql_sequence_prepare));
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        }
+
         test "remote metadata neutral counter delivery preserves catalog cut and definition ambiguity invalidates it" {
             const alloc = std.testing.allocator;
             const Http = antfly.common.http;
@@ -68088,16 +68136,19 @@ fn consumerTests() type {
             try std.testing.expect(source.cached_snapshot != null);
             _ = try source.acceptLinearizableSnapshot(try cloneAdminSnapshotOwned(alloc, snapshot), ticket);
             try std.testing.expectEqual(before, source.snapshot_fence_generation);
+            // The counter journal cannot change routing, even if its
+            // acknowledgement is lost. Never retry that ambiguous mutation.
+            fake.ambiguous = true;
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, counter));
+            try std.testing.expectEqual(@as(usize, 2), fake.posts);
+            try std.testing.expectEqual(before, source.snapshot_fence_generation);
+            try std.testing.expectEqual(ticket.invalidation_generation, source.snapshot_invalidation_generation);
+            try std.testing.expect(source.cached_snapshot != null);
             // A real definition writer still invalidates even when its reply
             // is lost. It must not be automatically replayed as a read.
-            fake.ambiguous = true;
             const definition: calls.Call = .{ .sql_sequence_mutate = .{ .admission = .{ .nonce = @splat(1), .head = 0 }, .target = .{ .table = "counter" }, .namespace_id = 2, .incarnation = @splat(7), .operation = .{ .create = .{ .options = .{} } } } };
-            const rejected = RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, definition);
-            if (rejected) |bytes| {
-                alloc.free(bytes);
-                return error.TestUnexpectedResult;
-            } else |_| {}
-            try std.testing.expectEqual(@as(usize, 2), fake.posts);
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, RemoteMetadataSource.remoteSystemCatalog(&source, alloc, .{ .setting_admin = true }, definition));
+            try std.testing.expectEqual(@as(usize, 3), fake.posts);
             try std.testing.expectEqual(before + 1, source.snapshot_fence_generation);
             try std.testing.expectEqual(ticket.invalidation_generation + 1, source.snapshot_invalidation_generation);
             try std.testing.expect(source.cached_snapshot == null);
@@ -79812,19 +79863,6 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
-}
-
-test "scalar window retirement ordered catalog requires the all-member protocol" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
-    } };
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
-    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
 const SourcePlanHttpFixture = struct {
