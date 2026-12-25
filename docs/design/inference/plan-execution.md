@@ -3384,6 +3384,128 @@ estimate for a request short enough to keep its history is each layer's
 own rows (A4B at 4,300 tokens: 0.98 GB against 2.15 GB at the pool's
 widest row).
 
+**Closing the round** (915d6fe4dd; the ReleaseFast binary is
+fccad95a39's, whose runtime code this tree has).
+
+- **The ring timing is settled: no change.** The two builds and
+  llama.cpp in one session, three rounds in the order fccad95a39,
+  d94c9d5212, llama.cpp, d94c9d5212, fccad95a39, so each build ran first
+  and last; six requests of each build and three of llama.cpp a row. The
+  other tenant held 3 to 65% of the GPU during our requests and 14 to 75%
+  during llama.cpp's.
+
+  | Prompt tokens | Prefill ms | Decode ms a token | Request ms |
+  |---------------|------------|-------------------|------------|
+  | 81 | 134.0 / 134.0 / 130.2 | 12.41 / 12.41 / 12.85 | 928 / 934 / 962 |
+  | 219 | 126.6 / 126.8 / 170.3 | 12.50 / 12.58 / 13.32 | 927 / 937 / 1,023 |
+  | 817 | 213.7 / 215.0 / 405.5 | 12.86 / 12.78 / 13.86 | 1,036 / 1,033 / 1,293 |
+  | 3,485 | 897 / 951 / 1,228 | 13.74 / 13.55 / 14.57 | 1,796 / 1,813 / 2,160 |
+
+  Each cell is d94c9d5212 / fccad95a39 / llama.cpp. The decode steps are
+  within 0.6% either way and both builds are ahead of llama.cpp on every
+  row. The 6% prefill difference at 3,485 tokens has the sign the other
+  way in the run above (1,147 against 1,012 ms), so it is the host, not
+  the build.
+- **The 16-head flash kernel past 4,096 keys is validated.** The owed
+  comparison, in a standalone build of the template (its flash entry and
+  its own scalar F32 reference entry, the same source the runtime
+  compiles) on the GB10: A4B's two geometries at the last chunk of each
+  bench depth, over shuffled pages, against the scalar entry and a host
+  F64 reference on six rows of every head. Maximum absolute error against
+  F64:
+
+  | Keys | Sliding layer (8 KV heads, width 256) | Global layer (2 KV heads, width 512) |
+  |------|---------------------------------------|---------------------------------------|
+  | 2,048 | 3.0e-6 | 1.5e-3 |
+  | 4,096 | 6.2e-6 | 1.0e-3 |
+  | 7,947 | 4.0e-6 | 7.4e-4 |
+  | 15,905 | 3.7e-6 | 4.0e-4 |
+  | 31,775 | 7.3e-6 | 4.7e-4 |
+  | 63,515 | 5.0e-6 | 3.1e-4 |
+  | 65,536 (a full 2,048-row chunk) | 5.5e-6 | 7.5e-4 |
+  | 130,905 | 3.4e-6 | 2.4e-4 |
+  | 262,005 | 3.9e-6 | 1.1e-4 |
+
+  The error does not grow past the old 4,096-key bound; the global
+  layer's is the F16 rounding of the tile probabilities and shrinks as
+  the softmax spreads over more keys. The scalar entry is within 7.3e-5
+  of F64 throughout and no output is nonfinite. So the second-token
+  differences at 7,939 and 15,897 tokens above are near-ties moved by a
+  kernel of the same accuracy, not a fault past 4,096 keys.
+- **A4B's ids at its last two depths** (fccad95a39, 64 greedy tokens,
+  replay on and off): at 130,897 and 261,997 prompt tokens the same as
+  llama.cpp to token 58 and then end-of-turn, replay on and off the same
+  64 tokens and logits; first-token top 1 agrees, top 5 is 5 of 5, logit
+  error 0.178 and 1.075. With the rows above A4B's ids are validated at
+  every depth from 395 to 261,997 tokens (no base row past 15,897: the
+  build before refused them).
+- **A test fixed.** The cherry-picked routed-expert estimate test
+  expected a short CUDA request to be charged 4,400 rows a layer (the
+  Metal global layer's two pages of slack); the CUDA estimate charges the
+  page-aligned length, 4,368 rows for 4,364 tokens, which is what the
+  storage reserves. The other two failures of the unfiltered run on
+  fccad95a39 (the 262,144-token window estimate read full history, and
+  the window policy test read `full_history`) were the routed-expert
+  layout without its channel protocol in those tests; 76b117088c gave it
+  to them. The unfiltered CUDA suite on 915d6fe4dd (`zig build
+  test-embeddinggemma2`, Debug, GB10): 10,759 selected, 9,343 passed,
+  1,414 skipped, 2 failed, both the known host failures outside this
+  work ("Native tiled paged prefill selects strict F32 or a smaller
+  workspace when required", "Native aligned source F32 linear borrows
+  weights with unchanged blocked output"). The kernel images are the
+  ones 2f7f98c8e4 re-bound; this round changed none.
+- **Decode at depth: two schedules tried, neither in.** The step's growth
+  past the window is the global layers' decode attention: at 262,005
+  tokens A4B's five global layers take 8.4 ms each (42 of the 56 ms
+  step) and llama.cpp's whole depth cost is 26 ms. The split kernel runs
+  a block per query head, so every key and value row is read once per
+  query head of its KV head (eight times on A4B and E2B), and reaches
+  128 GB/s; E4B's four heads a KV head reach 190. In a standalone harness
+  against the current kernel and a host F64 reference (stage one, 128
+  chunks, shuffled pages; the mean of 30 launches under the GPU lock,
+  the other tenant's share not recorded, so compare within a row):
+
+  | Shape | Current ms | Grouped tensor-core ms | Warp per head ms |
+  |-------|------------|------------------------|------------------|
+  | A4B global, 262,005 keys | 8.40 | 7.48 (1.12x) | 16.25 |
+  | A4B global, 130,905 | 4.22 | 3.65 (1.15x) | 8.02 |
+  | A4B global, 3,485 | 0.077 | 0.033 (2.35x) | 0.197 |
+  | E2B global, 130,901 | 2.24 | 1.87 (1.20x) | 4.11 |
+  | E2B global, 801 | 0.021 | 0.023 (0.91x) | 0.193 |
+  | E4B global, 130,901 | 2.83 | 3.48 (0.81x) | 3.29 |
+  | A4B sliding, 262,005 | 0.014 | 0.012 (1.20x) | 0.017 |
+
+  The grouped schedule is a block per KV head and chunk with the query
+  heads as the rows of an `m16n8k16` product (F16 queries and
+  probabilities, error 1e-4 to 9e-4 against F64 where the current kernel
+  is under 1e-6); it reads each row once but tops out at 145 GB/s, with
+  three barriers a 64-key tile and the value rows gathered two bytes at a
+  time, and loses on E4B. More chunks (256 to 1,024) moved neither kernel
+  by more than 3%. The warp-per-head schedule (each warp one query head,
+  the rows shared through L1) keeps the current bits' accuracy but its
+  serial per-key chain halves the throughput. Neither went into the
+  image; the grouped schedule with its device test and selection is kept
+  on the local tag `wip-group-mma-decode`. Beating llama.cpp here needs
+  the grouped read at the current kernel's efficiency, about 210 GB/s:
+  staged K and V tiles (`cp.async`, `ldmatrix.trans`) and fewer
+  barriers.
+
+What is still not done, in the order it costs:
+
+- **Decode at depth** stays 1.09 to 1.45 times llama.cpp's step past
+  31,771 tokens (table above); the cause and the shape of the fix are the
+  bullet above.
+- **Prefill at depth** stays 1.03 to 1.14 times llama.cpp's past 31,771
+  tokens on E2B and past 63,511 on E4B and A4B: the flash block serves one
+  query head, the same re-read as decode.
+- **Device memory at the window** stays 1.30 and 1.28 times llama.cpp's
+  on E2B and E4B, not attributed.
+- **An answer past 1,024 rows** on a request longer than sixteen windows
+  is launched step by step, not replayed.
+- The deep rows of the table above are d94c9d5212's; fccad95a39 takes the
+  same models through the same window, and its ids match on the ten
+  prompts checked, but its deep rows were not timed again.
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
