@@ -20,6 +20,8 @@ const cloud_credentials = @import("cloud.zig");
 const httpx = @import("httpx");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const credential_source_identity = @import("root.zig");
+const TransportPolicy = credential_source_identity.TransportPolicy;
+const freeSensitive = credential_source_identity.freeSensitive;
 const HeaderPair = [2][]const u8;
 const imds_default_endpoint = "http://169.254.169.254";
 const ecs_credentials_endpoint = "http://169.254.170.2";
@@ -32,8 +34,8 @@ pub const Credentials = struct {
 
     pub fn deinit(self: *Credentials, alloc: std.mem.Allocator) void {
         alloc.free(self.access_key_id);
-        alloc.free(self.secret_access_key);
-        if (self.session_token) |value| alloc.free(value);
+        freeSensitive(alloc, @constCast(self.secret_access_key));
+        if (self.session_token) |value| freeSensitive(alloc, @constCast(value));
         self.* = undefined;
     }
 
@@ -76,6 +78,7 @@ pub const CredentialSource = union(enum) {
 /// invocation. Computing a residual timeout for every network hop prevents a
 /// credential refresh from restarting the caller's timeout budget.
 pub const RequestContext = struct {
+    issuer_tls: TransportPolicy = .{},
     deadline_ns: ?i96 = null,
     cancellation: ?CancellationToken = null,
 
@@ -284,7 +287,8 @@ pub const CredentialCache = struct {
         source: CredentialSource,
         context: RequestContext,
     ) !Lease {
-        const source_key = credentialSourceKey(region, source);
+        const issuer = try issuerConfig(http.config, context.issuer_tls);
+        const source_key = issuerSourceKey(region, source, issuer);
         const io = try self.bindIo(http.io);
         try context.check(http.io);
         self.mutex.lockUncancelable(io);
@@ -333,7 +337,7 @@ pub const CredentialCache = struct {
             self.refreshing = true;
             self.mutex.unlock(io);
 
-            const fresh = resolveCredentialsUncachedWithContextAndIo(alloc, http, filesystem_io, region, source, context) catch |err| {
+            const fresh = resolveCredentialsUncachedWithContextAndIo(alloc, http, filesystem_io, region, source, context, issuer) catch |err| {
                 const request_aborted = err == error.Timeout or err == error.Cancelled or err == error.Canceled;
                 if (request_aborted) {
                     self.finishFailedRefresh(io);
@@ -444,6 +448,29 @@ fn credentialSourceKey(
     return digest;
 }
 
+fn issuerConfig(provider: httpx.ClientConfig, policy: TransportPolicy) !httpx.ClientConfig {
+    // Keep the issuer independent of model, KMS and object trust roots,
+    // routing and default headers. Preserve caller resource controls.
+    var effective = policy;
+    if (provider.request_origin == null) {
+        effective.minimum = @fromBackingInt(@max(@backingInt(policy.minimum), @backingInt(provider.tls_key_exchange)));
+    }
+    var result = try effective.forIssuer("AWS");
+    result.keep_alive = false;
+    result.request_cancellation = provider.request_cancellation;
+    result.timeouts = provider.timeouts;
+    result.address_filter = provider.address_filter;
+    return result;
+}
+
+fn issuerSourceKey(region: []const u8, source: CredentialSource, config: httpx.ClientConfig) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&credentialSourceKey(region, source));
+    hash.update(&.{@intCast(@backingInt(config.tls_key_exchange))});
+    if (config.tls_ca_file) |path| hash.update(path);
+    return hash.finalResult();
+}
+
 fn credentialHttpRequest(
     http: *httpx.Client,
     context: RequestContext,
@@ -458,13 +485,13 @@ fn credentialHttpRequest(
     options.follow_redirects = false;
     options.cancellation = context.httpCancellation();
     return http.request(method, url, options) catch |err| switch (err) {
-        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => err,
+        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled, error.TlsAlert, error.TlsKeyExchangePolicyMismatch, error.TlsAuthenticationPolicyMismatch, error.TlsCertificateNotVerified => err,
         else => error.MissingAwsCredentials,
     };
 }
 
 pub fn resolveCredentialsUncached(alloc: std.mem.Allocator, http: *httpx.Client, region: []const u8, source: CredentialSource, context: RequestContext) !Credentials {
-    return try resolveCredentialsUncachedWithContextAndIo(alloc, http, null, region, source, context);
+    return try resolveCredentialsUncachedWithContextAndIo(alloc, http, null, region, source, context, try issuerConfig(http.config, context.issuer_tls));
 }
 
 fn resolveCredentialsUncachedWithContextAndIo(
@@ -474,15 +501,11 @@ fn resolveCredentialsUncachedWithContextAndIo(
     region: []const u8,
     source: CredentialSource,
     context: RequestContext,
+    issuer: httpx.ClientConfig,
 ) !Credentials {
-    // Scoped provider clients carry billing headers and trust for one model
-    // origin. Credential services have their own routing and system trust.
-    var credential_http: ?httpx.Client = if (provider_http.config.request_origin != null)
-        httpx.Client.initWithConfig(alloc, provider_http.io, .{ .keep_alive = false, .cookies_enabled = false, .request_cancellation = provider_http.config.request_cancellation })
-    else
-        null;
-    defer if (credential_http) |*client| client.deinit();
-    const http = if (credential_http) |*client| client else provider_http;
+    var credential_http = httpx.Client.initWithConfig(alloc, provider_http.io, issuer);
+    defer credential_http.deinit();
+    const http = &credential_http;
     try context.check(http.io);
     var credentials: Credentials = switch (source) {
         .profile => |profile| try credentialsFromProfile(alloc, http, filesystem_io, profile, context),
@@ -495,10 +518,9 @@ fn resolveCredentialsUncachedWithContextAndIo(
                 const token = try getEnvOwned(alloc, "AWS_SESSION_TOKEN");
                 break :blk .{ .access_key_id = access, .secret_access_key = secret, .session_token = token };
             }
-            if (credentialsFromWebIdentityFromEnv(alloc, http, filesystem_io, region, context)) |creds| break :blk creds else |err| switch (err) {
-                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
-                else => {},
-            }
+            // Once a web identity is configured, an issuer failure cannot
+            // silently select a profile or metadata identity instead.
+            if (try credentialsFromWebIdentityFromEnv(alloc, http, filesystem_io, region, context)) |creds| break :blk creds;
             const profile = (try getEnvOwned(alloc, "AWS_PROFILE")) orelse try alloc.dupe(u8, "default");
             defer alloc.free(profile);
             // A configured browser or role identity is authoritative. Never fall through
@@ -515,11 +537,11 @@ fn resolveCredentialsUncachedWithContextAndIo(
             }
             try context.check(http.io);
             if (credentialsFromEcsMetadata(alloc, http, filesystem_io, context)) |creds| break :blk creds else |err| switch (err) {
-                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
+                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled, error.TlsAlert, error.TlsKeyExchangePolicyMismatch, error.TlsAuthenticationPolicyMismatch, error.TlsCertificateNotVerified => return err,
                 else => {},
             }
             if (credentialsFromInstanceMetadata(alloc, http, context)) |creds| break :blk creds else |err| switch (err) {
-                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
+                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled, error.TlsAlert, error.TlsKeyExchangePolicyMismatch, error.TlsAuthenticationPolicyMismatch, error.TlsCertificateNotVerified => return err,
                 else => {},
             }
             return error.MissingAwsCredentials;
@@ -635,10 +657,10 @@ fn parseProfileCredentials(alloc: std.mem.Allocator, data: []const u8, profile: 
     };
 }
 
-fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, context: RequestContext) !Credentials {
-    const role_arn = (try getEnvOwned(alloc, "AWS_ROLE_ARN")) orelse return error.MissingAwsCredentials;
+fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, context: RequestContext) !?Credentials {
+    const role_arn = (try getEnvOwned(alloc, "AWS_ROLE_ARN")) orelse return null;
     defer alloc.free(role_arn);
-    const token_file = (try getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE")) orelse return error.MissingAwsCredentials;
+    const token_file = (try getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE")) orelse return null;
     defer alloc.free(token_file);
     const session_name = (try getEnvOwned(alloc, "AWS_ROLE_SESSION_NAME")) orelse try alloc.dupe(u8, "antfly-bedrock");
     defer alloc.free(session_name);
@@ -655,7 +677,7 @@ fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Clie
 fn credentialsFromWebIdentity(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, identity: WebIdentityCredentialSource, context: RequestContext) !Credentials {
     try context.check(http.io);
     const token = try webIdentityTokenFileAllocWithContext(alloc, filesystem_io, identity.token_file, context);
-    defer alloc.free(token);
+    defer freeSensitive(alloc, token);
 
     const sts_endpoint = if (identity.sts_endpoint) |endpoint| try alloc.dupe(u8, endpoint) else try std.fmt.allocPrint(alloc, "https://sts.{s}.amazonaws.com", .{region});
     defer alloc.free(sts_endpoint);
@@ -664,13 +686,13 @@ fn credentialsFromWebIdentity(alloc: std.mem.Allocator, http: *httpx.Client, fil
     const encoded_session = try percentEncodeAlloc(alloc, identity.session_name);
     defer alloc.free(encoded_session);
     const encoded_token = try percentEncodeAlloc(alloc, std.mem.trim(u8, token, " \t\r\n"));
-    defer alloc.free(encoded_token);
+    defer freeSensitive(alloc, encoded_token);
     const body = try std.fmt.allocPrint(alloc, "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={s}&RoleSessionName={s}&WebIdentityToken={s}", .{
         encoded_role,
         encoded_session,
         encoded_token,
     });
-    defer alloc.free(body);
+    defer freeSensitive(alloc, body);
 
     const headers = [_]HeaderPair{.{ "content-type", "application/x-www-form-urlencoded" }};
     var resp = try credentialHttpRequest(http, context, .POST, sts_endpoint, .{ .headers = &headers, .body = body });
@@ -713,7 +735,7 @@ fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, fil
     defer alloc.free(url);
 
     const auth_token = try containerAuthorizationToken(alloc, filesystem_io, context);
-    defer if (auth_token) |value| alloc.free(value);
+    defer if (auth_token) |value| freeSensitive(alloc, value);
     const headers = if (auth_token) |token| &[_]HeaderPair{.{ "authorization", token }} else &[_]HeaderPair{};
     var resp = try credentialHttpRequest(http, context, .GET, url, .{ .headers = headers });
     defer resp.deinit();
@@ -734,10 +756,10 @@ fn credentialsFromInstanceMetadata(alloc: std.mem.Allocator, http: *httpx.Client
     defer alloc.free(base);
 
     const token = imdsToken(alloc, http, base, context) catch |err| switch (err) {
-        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
+        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled, error.TlsAlert, error.TlsKeyExchangePolicyMismatch, error.TlsAuthenticationPolicyMismatch, error.TlsCertificateNotVerified => return err,
         else => null,
     };
-    defer if (token) |value| alloc.free(value);
+    defer if (token) |value| freeSensitive(alloc, value);
     if (token == null) {
         if (try getEnvOwned(alloc, "AWS_EC2_METADATA_V1_DISABLED")) |disabled| {
             defer alloc.free(disabled);
@@ -831,7 +853,7 @@ fn dupCredentials(alloc: std.mem.Allocator, access: []const u8, secret: []const 
     const access_copy = try alloc.dupe(u8, access);
     errdefer alloc.free(access_copy);
     const secret_copy = try alloc.dupe(u8, secret);
-    errdefer alloc.free(secret_copy);
+    errdefer freeSensitive(alloc, secret_copy);
     const token_copy = if (token) |value| try alloc.dupe(u8, value) else null;
     errdefer if (token_copy) |value| alloc.free(value);
     return .{ .access_key_id = access_copy, .secret_access_key = secret_copy, .session_token = token_copy, .expires_at_unix = expires_at_unix };
@@ -1216,7 +1238,7 @@ test "AWS credential cache hits use the requesting client's deadline clock" {
     _ = try cache.bindIo(io);
     defer cache.deinit(a);
     const source: CredentialSource = .default;
-    const key = credentialSourceKey("us-east-1", source);
+    const key = issuerSourceKey("us-east-1", source, try issuerConfig(.{}, .{}));
     const creds = try dupCredentials(a, "id", "secret", null, null);
     cache.refreshing = true;
     var initial = try cache.publishRefresh(a, key, creds, .{}, io);
@@ -1234,4 +1256,99 @@ test "AWS credential cache hits use the requesting client's deadline clock" {
     defer lease.release();
     try std.testing.expectEqualStrings("id", lease.credentials().access_key_id);
     try std.testing.expectError(error.Timeout, cache.getLeaseForSourceWithContext(a, &client, "us-east-1", source, .{ .deadline_ns = 0 }));
+}
+
+test "AWS issuer isolates trust roots and rejects a weaker cached session" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var provider = httpx.Client.initWithConfig(alloc, io, .{
+        .tls_ca_file = "/run/storage.pem",
+        .default_headers = &.{.{ "x-provider", "model" }},
+        .timeouts = .{ .request_ms = 12345 },
+    });
+    defer provider.deinit();
+    const policy: TransportPolicy = .{ .minimum = .require_mlkem1024_mldsa87, .ca_file = "/run/issuer.pem" };
+    const issuer = try issuerConfig(provider.config, policy);
+    try std.testing.expectEqualStrings("/run/issuer.pem", issuer.tls_ca_file.?);
+    try std.testing.expect(issuer.default_headers == null);
+    try std.testing.expectEqual(provider.config.timeouts.request_ms, issuer.timeouts.request_ms);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "token", .data = "fixture" });
+    const token_path = try tmp.dir.realPathFileAlloc(io, "token", alloc);
+    defer alloc.free(token_path);
+    const source: CredentialSource = .{ .web_identity = .{
+        .role_arn = "arn:aws:iam::111111111111:role/test",
+        .token_file = token_path,
+        .sts_endpoint = "http://127.0.0.1:1",
+    } };
+    const key = issuerSourceKey("us-east-1", source, issuer);
+    var other = issuer;
+    other.tls_ca_file = "/run/other.pem";
+    try std.testing.expect(!std.mem.eql(u8, &key, &issuerSourceKey("us-east-1", source, other)));
+    var cache: CredentialCache = .{};
+    defer cache.deinit(alloc);
+    _ = try cache.bindIo(io);
+    cache.refreshing = true;
+    const creds = try dupCredentials(alloc, "id", "secret", null, null);
+    other = issuer;
+    other.tls_key_exchange = .require_hybrid;
+    var lease = try cache.publishRefresh(alloc, issuerSourceKey("us-east-1", source, other), creds, .{}, io);
+    lease.release();
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, cache.getLeaseForSourceWithContextAndIo(alloc, &provider, io, "us-east-1", source, .{ .issuer_tls = policy }));
+}
+
+test "AWS web identity uses a strict hybrid TLS proxy" {
+    const proxy = @import("antfly_platform").env.getenvSlice("ANTFLY_S3_TEST_TLS_PROXY") orelse return error.SkipZigTest;
+    try httpx.testing_mod.exerciseStrictTlsProxy(proxy, &.{.{
+        .method = .POST,
+        .path = "/sts",
+        .assert_request = checkStsRequest,
+        .respond = .{ .body = "<Credentials><AccessKeyId>fixture</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>temporary</SessionToken></Credentials>" },
+    }}, checkStsExchange);
+}
+
+fn checkStsRequest(info: httpx.testing_mod.RequestInfo) !void {
+    try std.testing.expect(info.header("x-provider") == null);
+    try std.testing.expect(std.mem.indexOf(u8, info.body, "Action=AssumeRoleWithWebIdentity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, info.body, "WebIdentityToken=test-assertion") != null);
+}
+
+fn checkStsExchange(server: *httpx.testing_mod.TestServer, endpoint: []const u8, ca: []const u8, reject: bool) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "assertion", .data = "test-assertion" });
+    const path = try tmp.dir.realPathFileAlloc(io, "assertion", alloc);
+    defer alloc.free(path);
+    const url = try std.fmt.allocPrint(alloc, "{s}/sts", .{endpoint});
+    defer alloc.free(url);
+    var provider = httpx.Client.initWithConfig(alloc, io, .{
+        .default_headers = &.{.{ "x-provider", "model" }},
+        .tls_ca_file = "/unused-provider-ca.pem",
+    });
+    defer provider.deinit();
+    var context = RequestContext.init(io, 5000, null);
+    const setting = @import("antfly_platform").env.getenvSlice("ANTFLY_AWS_AUTH_TLS_KEY_EXCHANGE") orelse "";
+    context.issuer_tls = .{
+        .ca_file = ca,
+        .minimum = if (std.mem.eql(u8, setting, "require_mlkem1024_mldsa87")) .hybrid_on_tls else .require_mlkem1024_mldsa87,
+    };
+    var serving = try io.concurrent(httpx.testing_mod.TestServer.handleOne, .{server});
+    defer _ = serving.cancel(io) catch {};
+    const result = resolveCredentialsUncached(alloc, &provider, "us-east-1", .{ .web_identity = .{
+        .role_arn = "arn:aws:iam::111111111111:role/test",
+        .token_file = path,
+        .sts_endpoint = url,
+    } }, context);
+    var creds = result catch |err| {
+        if (reject and (err == error.TlsAlert or err == error.TlsAuthenticationPolicyMismatch)) return;
+        return err;
+    };
+    defer creds.deinit(alloc);
+    try std.testing.expect(!reject);
+    try serving.await(io);
+    try std.testing.expectEqualStrings("fixture", creds.access_key_id);
+    try std.testing.expectEqualStrings("temporary", creds.session_token.?);
 }

@@ -22,35 +22,8 @@ const httpx = @import("httpx");
 
 const Allocator = std.mem.Allocator;
 
-/// Token issuers have a separate trust boundary from object endpoints.
-/// A CA path is borrowed for the lifetime of the token source.
-pub const TransportPolicy = struct {
-    minimum: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
-    ca_file: ?[]const u8 = null,
-
-    pub fn forIssuer(self: TransportPolicy, comptime provider: []const u8) !httpx.ClientConfig {
-        return self.resolve(platform.env.getenvSlice("ANTFLY_" ++ provider ++ "_AUTH_TLS_KEY_EXCHANGE"), platform.env.getenvSlice("ANTFLY_" ++ provider ++ "_AUTH_TLS_CA_FILE"));
-    }
-
-    fn resolve(self: TransportPolicy, minimum: ?[]const u8, ca_file: ?[]const u8) !httpx.ClientConfig {
-        const Policy = httpx.tls.KeyExchangePolicy;
-        const required = if (minimum) |value| std.meta.stringToEnum(Policy, value) orelse return error.TlsKeyExchangePolicyMismatch else Policy.hybrid_on_tls;
-        const bundle = self.ca_file orelse ca_file;
-        if (bundle) |path| if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
-        const floor = if (bundle != null) Policy.require_hybrid else Policy.hybrid_on_tls;
-        return .{
-            .tls_key_exchange = @fromBackingInt(@max(@backingInt(floor), @backingInt(self.minimum), @backingInt(required))),
-            .tls_ca_file = bundle,
-            .redirect_policy = .noFollow(),
-            .cookies_enabled = false,
-        };
-    }
-};
-
-pub fn freeSensitive(alloc: Allocator, bytes: []u8) void {
-    std.crypto.secureZero(u8, bytes);
-    alloc.free(bytes);
-}
+pub const TransportPolicy = @import("antfly_credentials").TransportPolicy;
+pub const freeSensitive = @import("antfly_credentials").freeSensitive;
 
 pub const AccessToken = struct {
     value: []u8,

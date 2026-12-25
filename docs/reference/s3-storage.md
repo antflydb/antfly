@@ -124,12 +124,13 @@ KMS, external proxies and operator tools separately.
 
 ### Token issuer TLS
 
-Native Google and Azure token requests have their own connection pools
+Native AWS, Google and Azure token requests have their own connection pools
 and trust roots. Set the issuer policy independently of the storage policy
 so a private storage gateway cannot establish trust for a login service.
 
 | Issuer | Key exchange minimum | Private CA bundle |
 |---|---|---|
+| AWS STS and metadata | `ANTFLY_AWS_AUTH_TLS_KEY_EXCHANGE` | `ANTFLY_AWS_AUTH_TLS_CA_FILE` |
 | Google credentials | `ANTFLY_GOOGLE_AUTH_TLS_KEY_EXCHANGE` | `ANTFLY_GOOGLE_AUTH_TLS_CA_FILE` |
 | Microsoft Entra ID | `ANTFLY_AZURE_AUTH_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_AUTH_TLS_CA_FILE` |
 
@@ -142,11 +143,18 @@ the caller have no native issuance step.
 
 The default `hybrid_on_tls` allows HTTP metadata services. A strict issuer
 minimum or an absolute private CA path requires verified HTTPS and will
-block HTTP metadata requests, including Azure managed identity and
-Google metadata credentials. Check the workload's credential path before
+block HTTP metadata requests, including EC2 and ECS metadata, Azure
+managed identity and Google metadata credentials. Check the workload's credential path before
 enabling that policy. Restart clients after changing issuer policy or trust
 roots. Shared token caches separate providers and exchange policies.
-Clients with a private issuer CA cache tokens only within their own source.
+Google and Azure clients with a private issuer CA cache tokens only
+within their own source. The AWS cache binds each lease to the issuer
+policy and private CA path.
+
+Set `ANTFLY_AWS_AUTH_TLS_KEY_EXCHANGE` for native discovery used by S3
+and KMS. With both `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`
+configured, an unsuccessful STS exchange stops discovery. External profile
+helpers such as the AWS CLI manage their own transport settings.
 
 ## Credentials
 

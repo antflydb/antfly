@@ -21,6 +21,8 @@
 //! scopes. Durable model/vector provenance must remain credential-free.
 
 const std = @import("std");
+pub const TransportPolicy = @import("issuer_tls.zig").TransportPolicy;
+pub const freeSensitive = @import("issuer_tls.zig").freeSensitive;
 pub const controlled_file = @import("controlled_file.zig");
 
 pub const CredentialSourceIdentity = struct {
