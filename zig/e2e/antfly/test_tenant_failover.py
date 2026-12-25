@@ -4601,7 +4601,7 @@ _TENANT_MEASUREMENT = re.compile(
     r"|(?:export|archive rows=[0-9]+|initial poll=[0-9]+ rows=[0-9]+"
     r"|(?:write|readback) attempt=[0-9]+ rows=[0-9]+"
     r"|recovery attempt=[0-9]+ poll=[0-9]+ rows=[0-9]+)"
-    r" outcome=(?:ok|unavailable|inconsistent|invalid_backup|timeout|canceled|truncated|sql|other)))"
+    r" outcome=(?:ok|unavailable|uncertain|inconsistent|invalid_backup|timeout|canceled|truncated|sql|http_[1-5][0-9]{2}|network|invalid_response|other)))"
 )
 
 
@@ -4764,6 +4764,10 @@ def test_tenant_restore_progress_redaction(monkeypatch, capsys):
         "start attempt=2 stalls=0 confirmed=4160",
         "write attempt=2 rows=4160 outcome=unavailable",
         "observed attempt=2 stalls=1 confirmed=4160",
+        "write attempt=3 rows=4160 outcome=uncertain",
+        "write attempt=4 rows=4160 outcome=http_409",
+        "write attempt=5 rows=4160 outcome=network",
+        "write attempt=6 rows=4160 outcome=invalid_response",
     ]
     public = [prefix + event for event in events]
     public.append(
@@ -4779,6 +4783,8 @@ def test_tenant_restore_progress_redaction(monkeypatch, capsys):
         "private",
         "tenant_large_restore_test.go:234: phase=large-checkpoint committed_rows=4096 log_head=64 last=private",
         prefix + "write attempt=2 rows=4160 outcome=private",
+        prefix + "write attempt=2 rows=4160 outcome=http_409 private",
+        prefix + "write attempt=2 rows=4160 outcome=http_123456",
         prefix + events[0] + " private",
         prefix + "observed attempt=2 stalls=private confirmed=4160",
     ]

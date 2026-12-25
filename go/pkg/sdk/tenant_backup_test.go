@@ -889,6 +889,27 @@ func TestTenantRestoreUnavailableSignal(t *testing.T) {
 	}
 }
 
+func TestTenantMutationOutcomeUnknownSignal(t *testing.T) {
+	const unknown = `{"error":"tenant mutation outcome unknown"}`
+	for _, tc := range []struct {
+		status int
+		body   string
+		match  bool
+	}{
+		{503, unknown, true},
+		{403, unknown, false},
+		{409, unknown, false},
+		{503, `{"error":"tenant mutation outcome unknown","code":"42501"}`, false},
+		{503, `{"error":"tenant mutation outcome unknown"`, false},
+		{503, `{"error":"tenant operation unavailable"}`, false},
+	} {
+		_, err := readSQLBody(&http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, true)
+		if err == nil || errors.Is(err, ErrTenantMutationOutcomeUnknown) != tc.match {
+			t.Fatal(tc, err)
+		}
+	}
+}
+
 // A lost acknowledgement and unavailable checkpoint leave the caller
 // uncertain. A new invocation must read the cursor before sending the suffix.
 func TestTenantRestoreLostPageResponse(t *testing.T) {
@@ -1045,6 +1066,10 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 		want        error
 	}{
 		{"committed", 503, 200, nil, nil},
+		{"uncertain committed", 503, 200, nil, nil},
+		{"uncertain unchanged", 503, 200, func(p *tenantRestoreProgress) { *p = previous }, ErrTenantMutationOutcomeUnknown},
+		{"uncertain denied", 503, 403, nil, nil},
+		{"uncertain wrong scope", 503, 200, func(p *tenantRestoreProgress) { p.Scope = "other" }, errTenantDelivery},
 		{"unchanged", 503, 200, func(p *tenantRestoreProgress) { *p = previous }, ErrTenantOperationUnavailable},
 		{"wrong key", 503, 200, func(p *tenantRestoreProgress) { p.Last = "t/dDA/e" }, errTenantDelivery},
 		{"different archive", 503, 200, func(p *tenantRestoreProgress) { p.Archive = "other" }, errTenantDelivery},
@@ -1082,6 +1107,10 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
+				if calls == 1 && strings.HasPrefix(tc.name, "uncertain ") {
+					_, _ = io.WriteString(w, `{"error":"tenant mutation outcome unknown"}`)
+					return
+				}
 				if status != 200 {
 					_, _ = io.WriteString(w, `{"error":"tenant operation unavailable"}`)
 					return
@@ -1104,7 +1133,7 @@ func TestTenantRestoreReconcilePage(t *testing.T) {
 			if tc.probeStatus == 0 {
 				wantCalls = 1
 			}
-			if tc.want == ErrTenantOperationUnavailable {
+			if tc.want == ErrTenantOperationUnavailable || tc.want == ErrTenantMutationOutcomeUnknown {
 				wantCalls = 5
 			}
 			if calls != wantCalls {

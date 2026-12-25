@@ -25,10 +25,12 @@ import (
 	"flag"
 	"io"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,9 +39,14 @@ import (
 // Keep diagnostics independent of server messages, SQL text and row data.
 func tenantProbeOutcome(err error) string {
 	var sql *SQLExecutionError
+	var httpErr *sqlHTTPError
+	var network net.Error
+	var syntax *json.SyntaxError
 	switch {
 	case err == nil:
 		return "ok"
+	case errors.Is(err, ErrTenantMutationOutcomeUnknown):
+		return "uncertain"
 	case errors.Is(err, ErrTenantOperationUnavailable):
 		return "unavailable"
 	case errors.Is(err, errTenantDelivery):
@@ -52,6 +59,12 @@ func tenantProbeOutcome(err error) string {
 		return "canceled"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return "truncated"
+	case errors.As(err, &httpErr) && httpErr.status >= 100 && httpErr.status <= 599:
+		return "http_" + strconv.Itoa(httpErr.status)
+	case errors.As(err, &network):
+		return "network"
+	case errors.Is(err, errInvalidTenantResult), errors.As(err, &syntax):
+		return "invalid_response"
 	case errors.As(err, &sql):
 		return "sql"
 	default:
@@ -61,7 +74,8 @@ func tenantProbeOutcome(err error) string {
 
 func TestTenantProbeOutcome(t *testing.T) {
 	for err, want := range map[error]string{
-		nil: "ok",
+		nil:                             "ok",
+		ErrTenantMutationOutcomeUnknown: "uncertain",
 		errors.Join(errors.New("private"), ErrTenantOperationUnavailable): "unavailable",
 		errTenantBackup:          "invalid_backup",
 		errTenantDelivery:        "inconsistent",
@@ -69,7 +83,10 @@ func TestTenantProbeOutcome(t *testing.T) {
 		context.Canceled:         "canceled",
 		io.ErrUnexpectedEOF:      "truncated",
 		&SQLExecutionError{Diagnostic: SQLDiagnostic{Message: "private"}}: "sql",
-		errors.New("private"): "other",
+		errors.New("private"):                    "other",
+		&sqlHTTPError{409, "private"}:            "http_409",
+		&net.OpError{Err: errors.New("private")}: "network",
+		errInvalidTenantResult:                   "invalid_response",
 	} {
 		if got := tenantProbeOutcome(err); got != want {
 			t.Fatalf("got %s, want %s", got, want)
@@ -282,7 +299,8 @@ func resumeTenantFixture(t *testing.T, phase string, restore func() (int, error)
 		if err == nil && n == expected {
 			return
 		}
-		if !errors.Is(err, ErrTenantOperationUnavailable) {
+		uncertain := errors.Is(err, ErrTenantMutationOutcomeUnknown)
+		if !uncertain && !errors.Is(err, ErrTenantOperationUnavailable) {
 			t.Fatal("restore stopped", n, tenantProbeOutcome(err))
 		}
 		stalls++
@@ -307,6 +325,11 @@ func resumeTenantFixture(t *testing.T, phase string, restore func() (int, error)
 			}
 			if err != nil || p.Rows < max(n, confirmed) || p.Rows > expected {
 				t.Fatal("invalid checkpoint after unavailable response", p.Rows, tenantProbeOutcome(err))
+			}
+			// An explicitly uncertain commit needs positive evidence.
+			// Never reissue its page just because the window expired.
+			if uncertain && p.Rows == n && !time.Now().Before(until) {
+				t.Fatal("unresolved tenant mutation", n)
 			}
 			if p.Rows > n || !time.Now().Before(until) {
 				if p.Rows > confirmed {
@@ -343,6 +366,31 @@ func TestTenantProbeStalledCheckpoints(t *testing.T) {
 		// third advanced on the first poll, clearing the stall count.
 		if attempts != 4 || time.Since(start) != 12*time.Minute+2*time.Second {
 			t.Fatal(attempts, time.Since(start))
+		}
+	})
+}
+
+func TestTenantProbeUncertainCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts, polls := 0, 0
+		resumeTenantFixture(t, "large-resume", func() (int, error) {
+			attempts++
+			if attempts == 1 {
+				return 4096, ErrTenantMutationOutcomeUnknown
+			}
+			if polls != 2 {
+				t.Fatal("resumed before checkpoint advanced")
+			}
+			return 8193, nil
+		}, func() (tenantRestoreProgress, error) {
+			polls++
+			if polls == 1 {
+				return tenantRestoreProgress{Rows: 4096}, nil
+			}
+			return tenantRestoreProgress{Rows: 4160}, nil
+		}, 4096, 8193)
+		if attempts != 2 {
+			t.Fatal(attempts)
 		}
 	})
 }

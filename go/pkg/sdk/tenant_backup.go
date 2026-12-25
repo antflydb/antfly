@@ -342,6 +342,7 @@ func (p tenantRestoreProgress) validFor(req tenantRestoreRequest, previous tenan
 // read-only checkpoint can lag the decision or itself be unavailable.
 func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req tenantRestoreRequest, previous tenantRestoreProgress) (tenantRestoreProgress, error) {
 	const command = "RESTORE TENANT DOCUMENTS"
+	unresolved := ErrTenantOperationUnavailable
 	if req.After != nil {
 		var next tenantRestoreProgress
 		err := c.tenantWork(ctx, table, command, "restore", req, &next)
@@ -351,7 +352,9 @@ func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req 
 			}
 			return next, nil
 		}
-		if !errors.Is(err, ErrTenantOperationUnavailable) {
+		if errors.Is(err, ErrTenantMutationOutcomeUnknown) {
+			unresolved = ErrTenantMutationOutcomeUnknown
+		} else if !errors.Is(err, ErrTenantOperationUnavailable) {
 			return previous, err
 		}
 	}
@@ -387,7 +390,7 @@ func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req 
 		}
 		return next, nil
 	}
-	return previous, ErrTenantOperationUnavailable
+	return previous, unresolved
 }
 
 // Both restore and migration must reject an oversized row before

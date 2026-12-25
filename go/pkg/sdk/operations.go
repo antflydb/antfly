@@ -755,6 +755,17 @@ func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
 // continuing a restore. Do not replay arbitrary SQL on this signal.
 var ErrTenantOperationUnavailable = errors.New("tenant operation unavailable")
 
+// ErrTenantMutationOutcomeUnknown means the coordinator could not confirm
+// a tenant mutation. Resolve its durable outcome before issuing more writes.
+var ErrTenantMutationOutcomeUnknown = errors.New("tenant mutation outcome unknown")
+
+type sqlHTTPError struct {
+	status  int
+	message string
+}
+
+func (e *sqlHTTPError) Error() string { return e.message }
+
 func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -802,10 +813,13 @@ func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"migration fence unavailable"}`)) {
 			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, errMigrationFenceUnavailable)
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant mutation outcome unknown"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantMutationOutcomeUnknown)
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant operation unavailable"}`)) {
 			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantOperationUnavailable)
 		}
-		return nil, fmt.Errorf("executing SQL: HTTP %d: %s", resp.StatusCode, body)
+		return nil, &sqlHTTPError{resp.StatusCode, fmt.Sprintf("executing SQL: HTTP %d: %s", resp.StatusCode, body)}
 	}
 	body, truncated, err := readLimitedBody(resp.Body, 16<<20)
 	if err != nil {

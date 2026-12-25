@@ -6673,6 +6673,7 @@ fn participantUnavailableConflict(participant: ParticipantTxn, phase: Participan
         .table_name = participant.table_name,
         .key = "",
         .message = "participant unavailable",
+        .participant_unavailable = true,
         .group_id = participant.group_id,
         .phase = phase,
     };
@@ -9904,6 +9905,7 @@ fn consumerTests() type {
                 try std.testing.expect(outcome == .conflict);
                 try std.testing.expectEqual(reason, outcome.conflict.reason.?);
                 try std.testing.expect(!outcome.conflict.retryable);
+                try std.testing.expect(!outcome.conflict.participant_unavailable);
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
             }
@@ -9946,6 +9948,19 @@ fn consumerTests() type {
                     recorder.observed_status = observed_status;
                     try std.testing.expectError(error.AbortDecisionNotDurable, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
                 }
+            }
+            for ([_]anyerror{ error.UnknownGroup, error.RaftBatchWriteOutcomeUnknown, error.ClientShuttingDown, error.IntentConflict, error.VersionConflict }) |failure| {
+                recorder.prepare_failure = failure;
+                recorder.abort_failure = false;
+                recorder.observed_status = .aborted;
+                recorder.resolves.clearRetainingCapacity();
+                const outcome = try executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null);
+                try std.testing.expect(outcome == .conflict);
+                try std.testing.expectEqual(failure != error.IntentConflict and failure != error.VersionConflict, outcome.conflict.participant_unavailable);
+                try std.testing.expectEqual(.prepare, outcome.conflict.phase.?);
+                recorder.abort_failure = true;
+                recorder.observed_status = .pending;
+                try std.testing.expectError(error.AbortDecisionNotDurable, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
             }
             for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.ConstraintActivationInProgress, error.IntegrityTopologyBusy }) |prepare_failure| {
                 recorder.prepare_failure = prepare_failure;
@@ -10250,6 +10265,7 @@ fn consumerTests() type {
             );
             try std.testing.expect(outcome == .conflict);
             try std.testing.expectEqualStrings("participant unavailable", outcome.conflict.message);
+            try std.testing.expect(outcome.conflict.participant_unavailable);
             try std.testing.expectEqualStrings("docs", outcome.conflict.table_name);
             try std.testing.expectEqual(@as(?u64, 7001), outcome.conflict.group_id);
             try std.testing.expectEqual(.begin, outcome.conflict.phase.?);

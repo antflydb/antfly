@@ -371,6 +371,13 @@ then independently checks ordered rows before and after restart.
 The standalone cases require one admitted member. Both reports count
 the four retained members across the three backup generations.
 
+If a restore write returns the tenant endpoint’s explicit unknown-outcome
+response, the SDK checks the durable checkpoint without resending the
+page. It continues only with the expected archive, scope, row count,
+last key and log head. The large fixture stops if an uncertain write
+remains unresolved after its observation window. A 409 or a permission
+error stops the attempt immediately.
+
 The SDK keeps the latest changes in memory up to 4,096 keys or 4 MiB
 of charged data, then spills sorted runs to encrypted scratch. It streams
 the final merge and reuses a single output page across input frames.
