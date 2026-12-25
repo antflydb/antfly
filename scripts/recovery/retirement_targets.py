@@ -18,7 +18,8 @@
 import re
 from collections import defaultdict
 
-from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT
+from recovery import azure_inventory
+from recovery.key_dependency import TENANT_SNAPSHOT, KeyDependency
 from recovery.snapshots import EBS, GCP_DISK, VAULTS
 
 GCS = "gcs-retirement"
@@ -82,9 +83,13 @@ class RetirementTargets:
 
     def __init__(self, targets):
         self.keys = frozenset(targets)
+        self._vault = defaultdict(set)
         self._versions = defaultdict(set)
         self._aliases = defaultdict(set)
         for key in self.keys:
+            vault = azure_inventory.VAULT.fullmatch(key.lower().rstrip("/"))
+            if vault:
+                self._vault[vault[1], vault[2]].add(key)
             parsed = KMS_KEY.fullmatch(key)
             if not parsed:
                 continue
@@ -99,6 +104,11 @@ class RetirementTargets:
 
     def match(self, component):
         """Classify one use identically for an individual audit and a fleet plan."""
+        if component.scope == azure_inventory.SCOPE:
+            family = component.key_reference
+            return self._vault.get((family, None), set()) | self._vault.get(
+                (family, component.key_version), set()
+            ), set()
         if component.scope in (GCS, GCP_DISK, "gcs") or (
             component.scope == TENANT_SNAPSHOT
             and KMS_KEY.fullmatch(component.key_reference)

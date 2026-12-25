@@ -73,7 +73,14 @@ from functools import partial
 from itertools import chain
 from pathlib import Path
 
-from recovery import gcs_native, managed, raft_rotation, tenant_backups, voter_rotation
+from recovery import (
+    azure_inventory,
+    gcs_native,
+    managed,
+    raft_rotation,
+    tenant_backups,
+    voter_rotation,
+)
 from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
@@ -366,6 +373,7 @@ def read_plan(raw, base):
     if start >= end:
         raise ValueError("invalid retirement evidence window")
     ids, paths, scopes = set(), set(), set()
+    azure_containers = set()
     tenant_roots = set()
     managed_paths = set()
     rotation_roots = set()
@@ -507,6 +515,13 @@ def read_plan(raw, base):
                 raise ValueError("managed directories require a local fleet scope")
             expected = expected | {"managed_directories"}
             managed.validate_pins(entry["managed_directories"], base, managed_paths)
+        if "azure_retention" in entry:
+            if entry.get("audit") != LOCAL or "report_sha256" not in expected:
+                raise ValueError("Azure retention requires a pinned local audit")
+            expected = expected | {"azure_retention"}
+            azure_inventory.validate_pins(
+                entry["azure_retention"], base, azure_containers
+            )
         if "tenant_backups" in entry or "tenant_backup_roots" in entry:
             if plan["version"] < 3 or entry.get("audit") != LOCAL:
                 raise ValueError("tenant backups require a pinned local fleet scope")
@@ -777,6 +792,8 @@ class FleetEvidence:
         self.fleet_ciphers = set(fleet_ciphers)
         self.retiring_ciphers = self.fleet_ciphers or set(retiring_ciphers)
         self.cipher_unknown = []
+        self.azure_mirrors = None
+        self.azure_downloads = {}
         self.pending_generations = {}
         self.archive_components = {} if index_archives else None
         self.native_members = []
@@ -1164,6 +1181,12 @@ def local_status(report, scope, keys, ciphers, fleet):
             local_components, copy, ciphers, fleet and fleet.fleet_ciphers
         )
         if fleet:
+            if fleet.azure_mirrors is not None and copy["format"] in (
+                "afe",
+                "aflite",
+                "managed_afe",
+            ):
+                fleet.azure_mirrors[copy["ref"]] = (copy, dependencies)
             fleet.components(
                 dependencies,
                 digest=copy.get("expected_sha256"),
@@ -1419,6 +1442,8 @@ def match_report(entry, report, start, end, now, fleet):
     ):
         raise ValueError("retirement targets differ from plan")
     if mode == LOCAL:
+        if "azure_retention" in entry:
+            fleet.azure_mirrors = {}
         status = local_status(report, scope, keys, ciphers, fleet)
         if not {"inventory", "report_sha256"} <= entry.keys() and any(
             "secondary_index_sha256" in row
@@ -2413,6 +2438,9 @@ class EvidenceRoster:
             yield rotation["completion"]
         for directory in scope.get("managed_directories", ()):
             yield directory["receipt"]
+        for container in scope.get("azure_retention", ()):
+            yield container["inventory"]
+            yield container["report"]
         for backup in scope.get("tenant_backups", ()):
             for field in ("inventory", "base", "segment"):
                 if field in backup:
@@ -2987,10 +3015,23 @@ def match_backup_recovery(
                     "recovery_role_id": entry["scope"]["recovery_role_id"],
                 }
                 digest = copy["sha256"]
+            earliest = completed
+            if entry.get("azure_retention") and copy["ref"] in scan.azure_downloads:
+                downloads = scan.azure_downloads[copy["ref"]]
+                if version != 2 or len(downloads) != 1:
+                    raise ValueError(
+                        "each Azure revision requires a distinct detailed restore"
+                    )
+                principal, downloaded = downloads[0]
+                if principal != recovery["recovery_identity"]:
+                    raise ValueError(
+                        "Azure download principal differs from recovery identity"
+                    )
+                earliest = max(completed, downloaded)
             required[scope_id, tuple(sorted(source.items()))] = (
                 entry["inventory_sha256"],
                 digest,
-                completed,
+                earliest,
                 copy if entry["audit"] == LOCAL else None,
             )
     if not required and not copies and not native and not primary and allow_empty:
@@ -3325,6 +3366,14 @@ def reconcile(
                             entry["inventory"].parent,
                             report,
                         )
+                    if "azure_retention" in entry:
+                        result["azure_retention"] = azure_inventory.reconcile(
+                            entry["azure_retention"],
+                            fleet,
+                            partial(roster.read, sources=sources),
+                            start,
+                            min(end, verification_time()),
+                        )
                     if "tenant_backups" in entry:
                         roots = entry["tenant_backup_roots"]
                         result["tenant_backup_files"] = match_tenant_backups(
@@ -3592,6 +3641,11 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {"azure_retention": results[identity]["azure_retention"]}
+                        if "azure_retention" in entry
+                        else {}
+                    ),
                     **(
                         {"replica_envelopes_sha256": entry["replica_envelopes_sha256"]}
                         if "replica_envelopes" in entry

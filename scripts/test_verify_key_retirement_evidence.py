@@ -16712,3 +16712,355 @@ def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
     assert ("dependency_manifest" in result) == allowed
     if not allowed:
         assert set(result["fleet"]["unverified_scopes"]) == {"local", "remote"}
+
+
+AZURE_KEY = "https://archive.vault.azure.net/keys/storage"
+AZURE_VERSION = AZURE_KEY + "/" + "a" * 32
+
+
+@pytest.fixture
+def azure_retention(inventories, tmp_path):
+    plan, reports, write, now = inventories
+    scope = next(row for row in plan["scopes"] if row["id"] == "local")
+    local = reports["local"]
+    path = tmp_path / scope["inventory"]
+    doc = json.loads(path.read_bytes())
+    digest = "de" * 32
+    doc["copies"].append(
+        {"ref": "mirror", "format": "afe", "path": "mirror.afe", "sha256": digest}
+    )
+    local["copies"].append(
+        {
+            "ref": "mirror",
+            "format": "afe",
+            "expected_sha256": digest,
+            "size_bytes": 128,
+            "object_id": "ef" * 16,
+            "wrapping_key_id": "active",
+            "status": "verified_other_key",
+        }
+    )
+    path.write_text(json.dumps(doc))
+    scope["inventory_sha256"] = local["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    plan["require_audit_pins"] = True
+    scope["retiring_keys"].append(AZURE_VERSION)
+    local["retiring_keys"] = [local.pop("retiring_key"), AZURE_VERSION]
+    plan["fleet_retiring_keys"].append(AZURE_VERSION)
+    identity = {
+        "account": "fixturestore",
+        "container": "archive",
+        "audit_principal": "collector",
+        "download_principal": "operator",
+    }
+    pin = dict(**identity, inventory="azure.inventory", report="azure.report")
+    scope["azure_retention"] = [pin]
+    rows = [
+        {
+            "name": "cold/one",
+            "kind": kind,
+            "revision": revision,
+            "current": current,
+            "deleted": deleted,
+            "sha256": digest,
+            "size_bytes": 128,
+        }
+        for kind, revision, current, deleted in (
+            ("version", "v1", False, False),
+            ("version", "v2", True, False),
+            ("snapshot", "s1", False, True),
+        )
+    ]
+    inventory = dict(
+        version=1, **identity, copies=[dict(**r, ref="mirror") for r in rows]
+    )
+    report = dict(
+        version=1,
+        **identity,
+        complete=True,
+        downloads_verified=True,
+        started_at=local["started_at"],
+        completed_at=local["completed_at"],
+        coverage=["current", "versions", "snapshots", "deleted"],
+        account_key="platform",
+        copies=[dict(**r, storage_key="platform") for r in rows],
+    )
+
+    def prepare():
+        for field, data in (("inventory", inventory), ("report", report)):
+            raw = json.dumps(data).encode()
+            (tmp_path / pin[field]).write_bytes(raw)
+            pin[field + "_sha256"] = hashlib.sha256(raw).hexdigest()
+            if field == "inventory":
+                report["inventory_sha256"] = pin["inventory_sha256"]
+        for item in plan["scopes"]:
+            item["report_sha256"] = hashlib.sha256(
+                json.dumps(reports[item["id"]]).encode()
+            ).hexdigest()
+        return write()
+
+    return plan, scope, pin, inventory, report, prepare, now
+
+
+@pytest.mark.parametrize(
+    "where", ["none", "account", "old", "current", "deleted", "other_version"]
+)
+def test_azure_retirement_dependencies(azure_retention, where):
+    _, _, pin, _, report, prepare, now = azure_retention
+    if where == "account":
+        report["account_key"] = AZURE_VERSION
+    elif where == "other_version":
+        report["copies"][0]["storage_key"] = AZURE_KEY + "/" + "b" * 32
+    elif where != "none":
+        report["copies"][["old", "current", "deleted"].index(where)]["storage_key"] = (
+            AZURE_VERSION
+        )
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    expected = (
+        evidence.CLEAR if where in ("none", "other_version") else evidence.DEPENDENCY
+    )
+    assert result["status"] == expected, result["scopes"]
+    scope = manifest_scopes(result)["local"]
+    assert scope["azure_retention"][0]["copy_count"] == 3
+    assert scope["azure_retention"][0]["report_sha256"] == pin["report_sha256"]
+    copies = [row for row in scope["resources"] if "mirror_ref" in row["resource"]]
+    assert {row["resource"]["revision"] for row in copies} == {"v1", "v2", "s1"}
+    target = next(row for row in result["fleet"]["keys"] if row["key"] == AZURE_VERSION)
+    assert target["status"] == expected
+    if where == "deleted":
+        assert target["dependencies"][0]["revision"] == "s1"
+        assert target["dependencies"][0]["deleted"] is True
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omit",
+        "duplicate",
+        "coverage",
+        "stale",
+        "principal",
+        "mirror",
+        "digest",
+        "size",
+        "deleted",
+        "heads",
+        "no_key",
+        "unversioned",
+        "incomplete",
+        "ambiguous",
+        "changed",
+    ],
+)
+def test_azure_retirement_requires_complete_inventory(
+    azure_retention, fault, tmp_path, monkeypatch
+):
+    _, _, pin, inventory, report, prepare, now = azure_retention
+    row = report["copies"][0]
+    if fault == "omit":
+        report["copies"].pop()
+    elif fault == "duplicate":
+        report["copies"].append(row)
+    elif fault == "coverage":
+        report["coverage"].remove("deleted")
+    elif fault == "stale":
+        report["started_at"] = "2001-01-01T00:00:00Z"
+    elif fault == "principal":
+        report["audit_principal"] = "other"
+    elif fault == "mirror":
+        inventory["copies"][0]["ref"] = "generation"
+    elif fault == "digest":
+        row["sha256"] = inventory["copies"][0]["sha256"] = "00" * 32
+    elif fault == "size":
+        row["size_bytes"] = True
+    elif fault == "deleted":
+        report["copies"][-1]["deleted"] = False
+    elif fault == "heads":
+        row["current"] = inventory["copies"][0]["current"] = True
+    elif fault == "no_key":
+        del row["storage_key"]
+    elif fault == "unversioned":
+        row["storage_key"] = AZURE_KEY
+    elif fault == "incomplete":
+        report["complete"] = 1
+    elif fault == "ambiguous":
+        row["kind"] = "blob"
+    elif fault == "changed":
+        change_during_first_scope(
+            monkeypatch, lambda: (tmp_path / pin["report"]).write_text("{}")
+        )
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("fault", [None, "principal", "duplicate", "legacy", "late"])
+def test_azure_retirement_cold_restore(backup_plan, tmp_path, fault):
+    plan, reports, _, recovery, _, publish, now = backup_plan
+    local = reports["local"]
+    entry = next(row for row in plan["scopes"] if row["id"] == "local")
+    mirrors = [row for row in local["copies"] if row["ref"] in ("daily", "offline")]
+    identity = {
+        "account": "fixturestore",
+        "container": "archive",
+        "audit_principal": "collector",
+        "download_principal": "other" if fault == "principal" else "operator",
+    }
+    pin = dict(**identity, inventory="azure.inventory", report="azure.report")
+    entry["azure_retention"] = [pin]
+    inventory = dict(version=1, **identity, copies=[])
+    report = dict(
+        version=1,
+        **identity,
+        complete=True,
+        downloads_verified=True,
+        started_at=local["started_at"],
+        completed_at=local["completed_at"],
+        coverage=["current", "versions", "snapshots", "deleted"],
+        account_key="platform",
+        copies=[],
+    )
+    if fault == "late":
+        report["completed_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for i, mirror in enumerate(mirrors, 1):
+        mirror["size_bytes"] = 128
+        row = {
+            "name": "backup",
+            "kind": "version",
+            "revision": f"v{i}",
+            "current": i == 2,
+            "deleted": False,
+            "sha256": mirror["expected_sha256"],
+            "size_bytes": 128,
+        }
+        inventory["copies"].append(
+            dict(**row, ref="daily" if fault == "duplicate" else mirror["ref"])
+        )
+        report["copies"].append(dict(**row, storage_key=AZURE_VERSION))
+    for field, data in (("inventory", inventory), ("report", report)):
+        raw = json.dumps(data).encode()
+        (tmp_path / pin[field]).write_bytes(raw)
+        pin[field + "_sha256"] = hashlib.sha256(raw).hexdigest()
+        if field == "inventory":
+            report["inventory_sha256"] = pin["inventory_sha256"]
+    plan["require_audit_pins"] = True
+    for item in plan["scopes"]:
+        item["report_sha256"] = hashlib.sha256(
+            json.dumps(reports[item["id"]]).encode()
+        ).hexdigest()
+    if fault != "legacy":
+        plan["backup_recovery"]["report_version"] = recovery["version"] = 2
+        for i, row in enumerate(recovery["copies"][:2], 1):
+            row["lite_scan"] = {
+                "file_id": f"{i:032x}",
+                "sha256": f"{i:064x}",
+                "documents": 1,
+                "cipher": "aes256-gcm",
+                "envelope_cipher": "aes256-gcm",
+                "wrapping_key_id": f"disposable-{i}",
+            }
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, result["scopes"]
+        resources = manifest_scopes(result)["local"]["resources"]
+        linked = {
+            r["resource"]["mirror_ref"]: r
+            for r in resources
+            if "mirror_ref" in r["resource"]
+        }
+        assert set(linked) == {"daily", "offline"}
+        for ref, row in linked.items():
+            source = next(r for r in resources if r["resource"].get("ref") == ref)
+            assert source["backup_recovery"]["lite_restore"]["documents"] == 1
+            assert row["sha256"] == source["sha256"]
+            assert row["components"][:-1] == source["components"]
+            assert row["components"][-1]["key_reference"] == AZURE_KEY
+
+
+@pytest.mark.parametrize(
+    "target", [AZURE_KEY, AZURE_KEY.upper() + "/", AZURE_VERSION.upper()]
+)
+def test_azure_retirement_matches_vault_family_and_normalized_id(
+    azure_retention, target
+):
+    _, _, _, _, report, prepare, now = azure_retention
+    report["copies"][0]["storage_key"] = AZURE_VERSION
+    # The identifier selected by another scope must still match this copy.
+    path = prepare()
+    doc = json.loads(path.read_bytes())
+    doc["fleet_retiring_keys"].append(target)
+    other = next(row for row in doc["scopes"] if row["id"] == "s3")
+    other["retiring_keys"].append(target)
+    audit = path.parent / other["report"]
+    data = json.loads(audit.read_bytes())
+    data["retiring_keys"].append(target)
+    audit.write_text(json.dumps(data))
+    other["report_sha256"] = hashlib.sha256(audit.read_bytes()).hexdigest()
+    path.write_text(json.dumps(doc))
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    match = next(row for row in result["fleet"]["keys"] if row["key"] == target)
+    assert [row["revision"] for row in match["dependencies"]] == ["v1"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["duplicate", "unpinned", "invalid_container", "empty", "wrong_scope"]
+)
+def test_azure_retirement_requires_trusted_pins(azure_retention, fault):
+    _, _, _, _, _, prepare, now = azure_retention
+    path = prepare()
+    plan = json.loads(path.read_bytes())
+    entry = next(row for row in plan["scopes"] if row["id"] == "local")
+    if fault == "duplicate":
+        entry["azure_retention"] *= 2
+    elif fault == "unpinned":
+        del plan["require_audit_pins"]
+        for row in plan["scopes"]:
+            del row["report_sha256"]
+    elif fault == "invalid_container":
+        entry["azure_retention"][0]["container"] = "archive/prefix"
+    elif fault == "empty":
+        entry["azure_retention"] = []
+    elif fault == "wrong_scope":
+        other = next(row for row in plan["scopes"] if row["id"] == "s3")
+        other["azure_retention"] = entry.pop("azure_retention")
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="Azure"):
+        evidence.reconcile(path, lambda: now)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_azure_retirement_account_default_across_containers(azure_retention, conflict):
+    _, _, original, _, _, prepare, now = azure_retention
+    path = prepare()
+    plan = json.loads(path.read_bytes())
+    entry = next(row for row in plan["scopes"] if row["id"] == "local")
+    pin = {**original, "container": "empty"}
+    entry["azure_retention"].append(pin)
+    for field in ("inventory", "report"):
+        document = json.loads((path.parent / original[field]).read_bytes())
+        document.update(container="empty", copies=[])
+        if field == "report":
+            document["inventory_sha256"] = pin["inventory_sha256"]
+            if conflict:
+                document["account_key"] = AZURE_VERSION
+        raw = json.dumps(document).encode()
+        pin[field] = f"other.{field}"
+        pin[field + "_sha256"] = hashlib.sha256(raw).hexdigest()
+        (path.parent / pin[field]).write_bytes(raw)
+    path.write_text(json.dumps(plan))
+    result = evidence.reconcile(path, lambda: now, dependency_manifest=True)
+    if conflict:
+        assert result["status"] == evidence.UNVERIFIED
+        assert result["fleet"]["unverified_scopes"] == ["local"]
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR
+        scopes = manifest_scopes(result)["local"]["azure_retention"]
+        assert [row["copy_count"] for row in scopes] == [3, 0]

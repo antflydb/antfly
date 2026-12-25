@@ -643,6 +643,64 @@ to qualify restoration with `s3-restore` and reconcile the separate
 evidence for native repositories, local replicas, EBS snapshots, and
 other copies before retiring a key.
 
+### Reconciling Azure Blob copies before key retirement
+
+For a dedicated Azure backup container, use a version 3 or later fleet
+plan with `require_audit_pins` enabled. Add an `azure_retention` list to the
+`retained-backup-keys` scope that audits the downloaded archives. Each
+container must appear once across the plan. Include both the application
+keys and the Azure storage keys being retired in the fleet targets and
+the corresponding local audit. The verifier accepts AFE, managed AFE and
+encrypted Lite mirrors.
+
+Each list entry has the following shape. Replace the digest placeholders
+with lowercase SHA-256 values for the exact files, relative to the plan.
+
+```json
+{
+  "account": "fixturestore",
+  "container": "archives",
+  "audit_principal": "listing-identity",
+  "download_principal": "recovery-identity",
+  "inventory": "azure.inventory.json",
+  "inventory_sha256": "<inventory digest>",
+  "report": "azure.report.json",
+  "report_sha256": "<report digest>"
+}
+```
+
+Prepare two independent JSON documents. Both contain integer `version` 1,
+the same four identity fields and a `copies` array. Each row records
+`name`, `kind` (`version` or `snapshot`), the immutable `revision` string,
+boolean `current` and `deleted` flags, positive integer `size_bytes` and
+lowercase ciphertext `sha256`. Include superseded and soft-deleted copies.
+
+* In the inventory, add `ref` to each row to select the corresponding
+  local archive. The verifier checks its audited size and digest and
+  attributes the archive's application keys and ciphers to that revision.
+* In the report, add `storage_key` to each row. At the top level include
+  `inventory_sha256`, `account_key`, UTC `started_at` and `completed_at`,
+  `coverage` equal to `["current", "versions", "snapshots", "deleted"]`,
+  and the booleans `complete` and `downloads_verified`. Set these to true
+  only after finishing the listing and verifying each pinned download
+  under the declared principal. An unreadable retained copy blocks clearance.
+
+Use `platform` for confirmed platform-managed encryption. For customer
+keys supply the full lowercase public Azure Key Vault URI including the
+32-digit hexadecimal version. A retirement target without a version
+matches every observed version of that key. Unknown key versions and
+other vault domains cannot establish clearance with this schema.
+
+For a plan with `backup_recovery`, give every revision its own local
+`ref`, including identical copies. Use version 2 recovery receipts with
+the download principal as `recovery_identity`. Restore each mirror after
+both the download report and local audit finish. The dependency manifest
+links each revision to its local receipt through `mirror_ref`.
+
+This is an offline check of trusted evidence. The operator must enumerate
+all containers, authenticate the collector, and supply independent listings
+and downloads. The verifier does not contact Azure or infer omitted scopes.
+
 ### Reconciling retirement evidence across storage scopes
 
 For upgraded readers, pass `--require-key-descriptors`
@@ -672,7 +730,7 @@ provider resources and any multi-key receipts, before retirement.
 For fleet key retirement, prepare a trusted JSON plan with `version: 3`, a UTC `not_before` and
 `valid_until`, and an explicit `scopes` array. Include every relevant EC2
 account and Region, owned backup vault inventory, Compute Engine project,
-S3 and GCS prefix, and local retention inventory. Keep the planned inventory digests independent of
+S3 and GCS prefix, Azure backup container, and local retention inventory. Keep the planned inventory digests independent of
 the reports. Collect each required report within the window using audit
 commands that emit the audit type, inventory digest and timestamps. Keep
 the files in a trusted evidence location. The verifier rechecks the plan,
