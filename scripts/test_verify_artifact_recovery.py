@@ -194,11 +194,13 @@ def test_cli_failure_omits_private_paths(drill, monkeypatch, capsys):
     assert json.loads(out)["status"] == "unverified"
 
 
-@pytest.mark.parametrize("later", ["cdc", "cdc.keys"])
+@pytest.mark.parametrize(
+    "later", ["cdc", "cdc.keys", "cdc/data", "cdc.json", "mounts.json"]
+)
 def test_replaced_pending_mount_or_ring_rejects_report(
     drill, tmp_path, monkeypatch, later, capsys
 ):
-    _, _, _, run = drill
+    _, _, calls, run = drill
     original = retention.native_report
 
     def replaced(command, timeout):
@@ -213,6 +215,7 @@ def test_replaced_pending_mount_or_ring_rejects_report(
 
     monkeypatch.setattr(retention, "native_report", replaced)
     assert run() == 2
+    assert len(calls) == 1
     assert "copies" not in json.loads(capsys.readouterr().out)
 
 
@@ -294,3 +297,27 @@ def test_artifact_scan_rejects_changed_executable(
         "status": "unverified",
         "reason": "artifact_recovery_failed",
     }
+
+
+def test_pending_member_write_without_directory_change_stops_dispatch(
+    drill, tmp_path, monkeypatch, capsys
+):
+    _, _, calls, run = drill
+    original = retention.native_report
+
+    def write_pending(command, timeout):
+        (tmp_path / "cdc/data").write_bytes(b"5678")
+        return original(command, timeout)
+
+    monkeypatch.setattr(retention, "native_report", write_pending)
+    assert run() == 2
+    assert len(calls) == 1
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+def test_later_oversized_tree_rejected_before_any_scan(drill, tmp_path, capsys):
+    _, _, calls, run = drill
+    (tmp_path / "cdc/data").write_bytes(b"extra")
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)

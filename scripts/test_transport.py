@@ -592,3 +592,31 @@ def test_mutual_tls_rejects_matching_invalid_client_pins(mutual_tls, invalid):
         document["hops"][1]["mutual_tls"]["client_spki_sha256"] = invalid
     with pytest.raises(ValueError, match="mutual TLS client"):
         verify(*mutual_tls, NOW)
+
+
+def test_transport_pins_both_mounts_before_decoding_plan(
+    inputs, tmp_path, monkeypatch, capsys
+):
+    from recovery import transport
+
+    plan, evidence = tmp_path / "plan", tmp_path / "evidence"
+    target = tmp_path / "mounted"
+    plan.write_text(json.dumps(inputs[0]))
+    target.write_text(json.dumps(inputs[1]))
+    evidence.symlink_to(target)
+    monkeypatch.setattr(sys, "argv", ["transport", str(plan), str(evidence)])
+    original = transport.read_bytes
+
+    def replace(pins):
+        if pins[0][0] == plan:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        else:
+            assert [path for path, _ in pins] == [evidence, target]
+        return original(pins)
+
+    monkeypatch.setattr(transport, "read_bytes", replace)
+    assert main() == 1
+    result = capsys.readouterr()
+    assert not result.out and "changed before reading" in result.err

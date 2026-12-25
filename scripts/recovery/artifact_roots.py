@@ -17,7 +17,8 @@
 
 from pathlib import Path
 
-from .generations import current_generations, recovery_generation, root_generation
+from .authority import pin_file
+from .generations import current_generations, root_generation
 from .key_dependency import descriptor_fields
 from .native import native_report
 from .retained_bindings import ROOT_EVIDENCE
@@ -33,14 +34,26 @@ class RootVerificationError(ValueError):
 
 
 def authenticate_artifact_root(
-    copy, args, root, keyring, profile_generation=None, *, independent=False
+    copy,
+    args,
+    root,
+    keyring,
+    profile_generation=None,
+    *,
+    independent=False,
+    expected_tree=None,
+    authorities=(),
 ):
     """Return only authenticated fields and the inputs to recheck before publication."""
-    observed = [recovery_generation(Path(keyring).absolute())]
+    observed = list(pin_file(Path(keyring).absolute()))
     if profile_generation is not None:
         observed.append(profile_generation)
     limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
     generation = root_generation(root.absolute(), limit, independent=independent)
+    if expected_tree is not None and generation != expected_tree:
+        raise RootVerificationError("source_changed")
+    if not current_generations(authorities) or not current_generations(observed):
+        raise RootVerificationError("source_changed")
     observed.append((root.absolute(), generation))
     command = [
         args.antfly,

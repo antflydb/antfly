@@ -22,17 +22,28 @@ import json
 import math
 import subprocess
 from copy import copy as copy_options
+from dataclasses import dataclass
 from pathlib import Path
 
-from recovery.authority import pin_executable
-from recovery.generations import current_generations, recovery_generation
+from recovery.authority import pin_executable, pin_file, read_bytes, read_pinned
+from recovery.generations import current_generations, root_generation
 from recovery.evidence import audit_timestamp, unique_fields
 from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     inventory,
 )
-from recovery.artifact_roots import authenticate_artifact_root
+from recovery.artifact_roots import DEFAULT_ROOT_BYTES, authenticate_artifact_root
 from recovery.evidence import file_generation
+
+
+@dataclass(frozen=True)
+class RestoredRoot:
+    scope_id: str
+    inventory_sha256: str
+    copy: dict
+    root: Path
+    keyring: Path
+    authorities: tuple
 
 
 def require_text(value):
@@ -43,8 +54,7 @@ def require_text(value):
 
 def required_roots(plan, observed):
     base = plan.parent
-    observed.append(recovery_generation(plan))
-    document = json.loads(plan.read_bytes(), object_pairs_hook=unique_fields)
+    document = json.loads(read_pinned(plan, observed), object_pairs_hook=unique_fields)
     if (
         not isinstance(document, dict)
         or document.keys() != {"version", "scopes"}
@@ -55,6 +65,8 @@ def required_roots(plan, observed):
         raise ValueError("invalid recovery inputs")
     mounts = []
     originals = set()
+    common = tuple(observed)
+    inventories = []
     for scope_id, scope in document["scopes"].items():
         require_text(scope_id)
         if (
@@ -64,8 +76,11 @@ def required_roots(plan, observed):
         ):
             raise ValueError("invalid recovery scope")
         path = base / require_text(scope["inventory"])
-        observed.append(recovery_generation(path))
-        raw = path.read_bytes()
+        pins = pin_file(path)
+        observed.extend(pins)
+        inventories.append((scope_id, scope, path, pins))
+    for scope_id, scope, path, pins in inventories:
+        raw = read_bytes(pins)
         digest = hashlib.sha256(raw).hexdigest()
         if digest != scope["inventory_sha256"]:
             raise ValueError("inventory changed")
@@ -83,7 +98,7 @@ def required_roots(plan, observed):
             root = base / require_text(item["path"])
             ring = base / require_text(item["keyring"])
             originals.add((path.parent / copy["path"]).resolve())
-            mounts.append((scope_id, digest, copy, root, ring))
+            mounts.append((scope_id, digest, copy, root, ring, pins))
     if not mounts:
         raise ValueError("no roots to verify")
     # A mirror requires its own restored directory, even with identical bytes.
@@ -96,16 +111,21 @@ def required_roots(plan, observed):
         except (FileNotFoundError, PermissionError):
             continue
         seen.add((info.st_dev, info.st_ino))
-    for _, _, _, root, ring in mounts:
+    prepared = []
+    for scope_id, digest, copy, root, ring, pins in mounts:
         info = root.stat()
         # Pin every mount and keyring before the first native scan. Later
         # mounts must still be the distinct directories checked here.
-        observed.extend(((root, file_generation(info)), recovery_generation(ring)))
+        local = ((root, file_generation(info)), *pin_file(ring))
+        observed.extend(local)
         identity = info.st_dev, info.st_ino
         if root.resolve() in originals or identity in seen:
             raise ValueError("reused recovery mount")
         seen.add(identity)
-    return mounts
+        prepared.append(
+            RestoredRoot(scope_id, digest, copy, root, ring, (*common, *pins, *local))
+        )
+    return prepared
 
 
 def verify(args):
@@ -115,20 +135,30 @@ def verify(args):
     observed = list(cli_pins)
     args.antfly = str(cli_pins[-1][0])
     rows = []
-    for scope_id, digest, copy, root, ring in required_roots(
-        args.plan.absolute(), observed
-    ):
-        if not current_generations(cli_pins):
-            raise ValueError("recovery executable changed")
+    mounts = required_roots(args.plan.absolute(), observed)
+    limit = args.max_input_bytes or DEFAULT_ROOT_BYTES
+    # A write to a nested member need not change the root directory. Pin
+    # every tree before the first scan and revisit only its own tree at
+    # dispatch. Check the complete set again before releasing any receipt.
+    trees = [root_generation(mount.root, limit, independent=True) for mount in mounts]
+    if not current_generations(observed):
+        raise ValueError("inputs changed during preflight")
+    for mount, tree in zip(mounts, trees, strict=True):
         proof, inputs = authenticate_artifact_root(
-            copy, args, root, ring, independent=True
+            mount.copy,
+            args,
+            mount.root,
+            mount.keyring,
+            independent=True,
+            expected_tree=tree,
+            authorities=mount.authorities,
         )
         observed.extend(inputs)
         rows.append(
             {
-                "scope_id": scope_id,
-                "inventory_sha256": digest,
-                "ref": copy["ref"],
+                "scope_id": mount.scope_id,
+                "inventory_sha256": mount.inventory_sha256,
+                "ref": mount.copy["ref"],
                 "recovered_at": audit_timestamp(),
                 "verification": proof,
             }

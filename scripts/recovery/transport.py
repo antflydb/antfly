@@ -29,8 +29,6 @@ paths, or establish that an untested client enforces the same policy.
 import argparse
 import hashlib
 import json
-import os
-import stat
 import re
 import sys
 from collections import defaultdict
@@ -38,7 +36,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .evidence import file_generation, string_set, timestamp, unique_fields
+from .authority import pin_file, read_bytes
+from .evidence import string_set, timestamp, unique_fields
+from .generations import current_generations
 
 _GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
@@ -362,13 +362,8 @@ def verify(plan, evidence, now=None):
     }
 
 
-def _read_input(path, generation):
-    with path.open("rb") as stream:
-        if file_generation(os.fstat(stream.fileno())) != generation:
-            raise ValueError("transport inputs changed before read")
-        raw = stream.read()
-        if file_generation(os.fstat(stream.fileno())) != generation:
-            raise ValueError("transport inputs changed during read")
+def _read_input(pins):
+    raw = read_bytes(pins)
     return json.loads(raw, object_pairs_hook=unique_fields), hashlib.sha256(
         raw
     ).hexdigest()
@@ -380,18 +375,15 @@ def main():
     parser.add_argument("evidence", type=Path)
     args = parser.parse_args()
     try:
-        paths = args.plan, args.evidence
-        files = [path.stat() for path in paths]
-        if not all(stat.S_ISREG(info.st_mode) for info in files):
-            raise ValueError("transport inputs must be regular files")
-        generations = [file_generation(info) for info in files]
-        inventory, plan_digest = _read_input(args.plan, generations[0])
-        observations, evidence_digest = _read_input(args.evidence, generations[1])
+        plan = pin_file(args.plan)
+        evidence = pin_file(args.evidence)
+        inventory, plan_digest = _read_input(plan)
+        observations, evidence_digest = _read_input(evidence)
         started = datetime.now(UTC)
         result = verify(inventory, observations, started)
         result["plan_sha256"] = plan_digest
         result["evidence_sha256"] = evidence_digest
-        if generations != [file_generation(path.stat()) for path in paths]:
+        if not current_generations((*plan, *evidence)):
             raise ValueError("transport inputs changed during verification")
         finished = datetime.now(UTC)
         oldest = timestamp(min(hop["observed_at"] for hop in result["verified_hops"]))
