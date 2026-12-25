@@ -41,6 +41,7 @@ const Source = struct {
     applied: usize = 0,
     prepares: usize = 0,
     observations: usize = 0,
+    unavailable_reads: usize = 0,
     locked: bool = false,
     lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
@@ -139,6 +140,10 @@ const Source = struct {
             .sql_catalog_mutate => |command| @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command),
             .sql_catalog_outcome => |request| blk: {
                 self.observations += 1;
+                if (self.unavailable_reads != 0) {
+                    self.unavailable_reads -= 1;
+                    return error.ReadUnavailable;
+                }
                 if (self.hide) return error.MetadataMutationOutcomeUnknown;
                 break :blk self.store.sqlCatalogOutcome(alloc, group, request);
             },
@@ -218,6 +223,10 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
         defer server.deinit();
         for ([_][]const u8{ "CREATE DATABASE receipt_db", "COMMENT ON DATABASE receipt_db IS 'retained'", "ALTER DATABASE receipt_db RENAME TO renamed_db", "DROP DATABASE renamed_db", "CREATE SCHEMA receipt_ns", "COMMENT ON SCHEMA receipt_ns IS 'retained'", "ALTER SCHEMA receipt_ns RENAME TO renamed_ns", "DROP SCHEMA renamed_ns", "CREATE TABLESPACE receipt_space LOCATION '/tmp/antfly-receipt-space'", "ALTER TABLESPACE receipt_space RENAME TO renamed_space", "DROP TABLESPACE renamed_space" }, 0..) |sql, index| {
             source.lose = .after;
+            // The namespace journal is also used by CREATE TEMP TABLE.
+            const namespace = std.mem.startsWith(u8, sql, "CREATE SCHEMA");
+            const reads = source.observations;
+            if (namespace) source.unavailable_reads = 1;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
             try std.testing.expectEqual(@as(usize, index + 1), source.attempts);
@@ -231,6 +240,7 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
                 continue;
             }
             try std.testing.expectEqual(.committed, receipt.state);
+            if (namespace) try std.testing.expectEqual(reads + 2, source.observations);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);
@@ -263,8 +273,17 @@ test "SQL catalog ordinary connectionless database creation returns a recoverabl
     try std.testing.expectEqual(.unknown, receipt.state);
     try std.testing.expectEqual(@as(usize, 1), source.applied);
 
+    // An unclassified error stops immediately. Persistent read failures
+    // remain unknown after three attempts at the same receipt.
+    try std.testing.expectEqual(@as(usize, 1), source.observations);
     source.hide = false;
-    const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
+    source.unavailable_reads = 4;
+    const recovery = @import("../recovery/catalog_recovery.zig");
+    const unavailable = try recovery.recover(&server, null, .{}, alloc, receipt.recovery_token);
+    try std.testing.expectEqual(.unknown, unavailable.state);
+    try std.testing.expectEqual(@as(usize, 1), source.unavailable_reads);
+    source.unavailable_reads = 0;
+    const observed = try recovery.recover(&server, null, .{}, alloc, receipt.recovery_token);
     try std.testing.expectEqual(.committed, observed.state);
     try std.testing.expectEqual(@as(usize, 1), source.attempts);
 }
