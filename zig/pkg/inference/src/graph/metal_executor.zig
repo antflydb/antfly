@@ -2634,11 +2634,10 @@ fn runtimePrefill(
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
+    // A sequence's known size holds for its first chunk; ring-backed slots
+    // ignore it.
     const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
-        request.seq_len == request.query_seq_len and !request.allow_swa_ring and
-        request.attention_mode == .paged_prefill and request.prepared_rows == null and
-        request.kv_only and !request.force_host_logits and resident_experts.resident_decode_request and
-        gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
+        request.attention_mode == .paged_prefill;
     const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
     if (reserve_prompt_backing)
         metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, request.kv_backing_capacity_hint);

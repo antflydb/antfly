@@ -387,13 +387,26 @@ pub const MetalKvStorage = struct {
         return error.DeviceKvCapacityLayoutChanged;
     }
 
-    /// Only used while a fresh, synchronous resident prompt encodes its first
-    /// chunk. The write path still owns concrete page mapping and layer layout.
+    /// The token count a request is known to reach, held while its first
+    /// chunk encodes. A full-history slot that has to grow in that window
+    /// grows to this count at once, so a long prompt neither copies its
+    /// planes at every growth step nor ends above what it uses. The write
+    /// path still owns concrete page mapping and layer layout.
     pub fn setPrefillBackingCapacity(storage: *storage_runtime.KvStorageRuntime, tokens: usize) void {
         const hook = storage.device_write_hook orelse return;
         if (hook.vtable != &hook_vtable) return;
         const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
-        if (self.format == .f16 and self.cold_bank == null) self.prefill_backing_capacity = tokens;
+        if (self.format == .f16) self.prefill_backing_capacity = tokens;
+    }
+
+    /// Page-aligned capacity for a request whose final token count is
+    /// known, or null when the count does not cover what is required now.
+    /// Two pages of slack hold the page a decode step maps ahead.
+    fn requestBackingCapacity(known_tokens: usize, required_tokens: usize, page_size_tokens: usize) ?usize {
+        if (known_tokens <= required_tokens or page_size_tokens == 0) return null;
+        const pages = std.math.divCeil(usize, known_tokens, page_size_tokens) catch return null;
+        const padded = std.math.add(usize, pages, 2) catch return null;
+        return std.math.mul(usize, padded, page_size_tokens) catch null;
     }
 
     fn reserveSlotCapacity(
@@ -419,7 +432,15 @@ pub const MetalKvStorage = struct {
         if (required_tokens <= current) return;
         if (self.capacity_owners[slot][0] != null or self.capacity_owners[slot][1] != null) return error.DeviceKvCapacityAdmissionRequired;
         self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
-        const target = if (ring_page_count > 0 or envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH"))
+        const exact = ring_page_count > 0 or envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH");
+        if (!exact) if (requestBackingCapacity(self.prefill_backing_capacity, required_tokens, page_size_tokens)) |known| {
+            // A refusal leaves the ordinary growth step below in charge.
+            if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride) == 0) {
+                self.slot_buffer_capacity_tokens[slot] = known;
+                return;
+            }
+        };
+        const target = if (exact)
             required_tokens
         else
             try storage_runtime.geometricKvTokenCapacity(current, required_tokens, page_size_tokens);
@@ -841,16 +862,6 @@ pub const MetalKvStorage = struct {
             else
                 mappedExtent(block_offsets, write.page_size_tokens) catch break :paged -9999;
             const required_tokens = extent.capacity;
-            if (self.prefill_backing_capacity > required_tokens and ring_page_count == 0 and
-                write.total_token_count == write.suffix_token_count and
-                extent.contiguous and block_offsets[0] == 0)
-            reserve: {
-                const pages = std.math.divCeil(usize, self.prefill_backing_capacity, write.page_size_tokens) catch break :reserve;
-                const capacity = std.math.mul(usize, pages, write.page_size_tokens) catch break :reserve;
-                // A decline leaves the ordinary per-layer reservation in
-                // charge. The hint never changes logical page ownership.
-                self.reserveSlotCapacity(slot, capacity, write.page_size_tokens, 0, key_row_bytes, v_row_stride) catch break :reserve;
-            }
             self.reserveSlotCapacity(
                 slot,
                 required_tokens,
@@ -1088,7 +1099,7 @@ pub const MetalKvStorage = struct {
             const keys = info.encoded_key_handle orelse return error.DeviceKvCapacityLayoutChanged;
             const values = info.v_handle orelse return error.DeviceKvCapacityLayoutChanged;
             const current = self.slot_buffer_capacity_tokens[slot];
-            const target = if (minimum_tokens <= current) current else if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH")) minimum_tokens else try storage_runtime.geometricKvTokenCapacity(current, minimum_tokens, page);
+            const target = if (minimum_tokens <= current) current else if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH")) minimum_tokens else requestBackingCapacity(self.prefill_backing_capacity, minimum_tokens, page) orelse try storage_runtime.geometricKvTokenCapacity(current, minimum_tokens, page);
             const value_row = try std.math.mul(usize, info.v_row_stride, if (self.format == .f16) @as(usize, 2) else @as(usize, 4));
             // Reused slots can retain unequal K/V spans. Admit and replace
             // only a plane whose actual visible capacity cannot cover target.
@@ -3569,4 +3580,12 @@ test "Metal cold KV bank prefunds sparse planes failure atomically and reuses ac
     bank_live = false;
     current.finish();
     _ = retirement.poll();
+}
+
+test "a known request size replaces geometric growth with one page-aligned reservation" {
+    try std.testing.expectEqual(@as(?usize, null), MetalKvStorage.requestBackingCapacity(0, 16, 16));
+    try std.testing.expectEqual(@as(?usize, null), MetalKvStorage.requestBackingCapacity(1024, 1024, 16));
+    try std.testing.expectEqual(@as(?usize, null), MetalKvStorage.requestBackingCapacity(1024, 2048, 16));
+    try std.testing.expectEqual(@as(?usize, 127_744 + 64 + 32), MetalKvStorage.requestBackingCapacity(127_744 + 64, 1536, 16));
+    try std.testing.expectEqual(@as(?usize, 3552 + 32), MetalKvStorage.requestBackingCapacity(3547, 896, 16));
 }

@@ -32,6 +32,22 @@ const runtime = @import("../runtime/root.zig");
 const cuda_compute = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
 const BorrowedDecodeStateRuntime = graph_mod.decode_state_runtime.BorrowedDecodeStateRuntime;
 
+/// Token count a sequence is known to reach: its prompt and the generation
+/// that follows, the latter bounded so a large output limit on a short prompt
+/// does not hold planes it may never fill. Past the bound the planes grow as
+/// they always have.
+pub fn knownSequenceTokens(prompt_tokens: usize, output_tokens: usize) usize {
+    return prompt_tokens +| @min(output_tokens, @max(prompt_tokens / 8, 1024));
+}
+
+/// Hold, for the length of a request's first chunk, the token count its
+/// sequence is known to reach, so the Metal full-history planes are sized
+/// once. `tokens == 0` ends the hold. Other backends ignore it.
+pub fn holdKnownSequenceTokens(storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, tokens: usize) void {
+    if (comptime !build_options.enable_metal) return;
+    if (storage) |owner| @import("../backends/metal_kv_storage.zig").MetalKvStorage.setPrefillBackingCapacity(owner, tokens);
+}
+
 fn inflightRows(chunk_rows: usize, speculative_k: u32) usize {
     const speculative_rows = @as(usize, @min(speculative_k, runtime.tier.memory.generation_max_speculative_k)) + 1;
     return @max(chunk_rows, speculative_rows);
@@ -540,6 +556,9 @@ pub const ChunkRequest = struct {
     selection_gpu_oracle: bool = false,
     exact_repeat_probe: bool = false,
     exact_repeat_calls: ?*usize = null,
+    /// Set on a request's first chunk: the token count the sequence is known
+    /// to reach, or 0.
+    kv_backing_tokens: usize = 0,
 };
 pub const ChunkOutcome = union(enum) { complete: Output, retry_chunk_size: usize };
 
@@ -747,6 +766,9 @@ pub const PromptRequest = struct {
     scheduler_chunk_rows: usize,
     speculative_k: u32,
     sampled_ring_qualified: bool,
+    /// Tokens the request may generate after this prompt; sizes the
+    /// full-history KV planes once instead of growing them a chunk at a time.
+    output_tokens: usize = 0,
 
     pub fn compiledOutputIntent(self: PromptRequest, final: bool) Runtime.CompiledChunk.Intent {
         if (!final) return .kv_only;
@@ -829,6 +851,7 @@ pub const PromptPlan = struct {
                 .selection_gpu_oracle = gpu_oracle,
                 .exact_repeat_probe = self.exact_repeat_probe,
                 .exact_repeat_calls = exact_repeat_calls,
+                .kv_backing_tokens = if (attempt.start == 0) knownSequenceTokens(prompt.prompt_tokens, prompt.output_tokens) else 0,
             },
         };
     }
@@ -1307,6 +1330,9 @@ pub const Runtime = struct {
         prepared_rows: ?@import("resident_rows.zig").Rows = null,
         total_sequence_length: usize,
         output: Intent,
+        /// On a request's first chunk, the token count its sequence is known
+        /// to reach; 0 otherwise.
+        kv_backing_tokens: usize = 0,
 
         pub const Intent = enum { kv_only, last_logits, greedy_token };
     };
@@ -1353,7 +1379,7 @@ pub const Runtime = struct {
         var inherited = if (supplied_cleanup == null and cleanup_operation != null) try cleanup_operation.?.retainCleanupEpoch() else null;
         defer if (inherited) |*epoch| epoch.release();
         const cleanup = @import("cleanup_context.zig").Context{ .boundary = supplied_cleanup orelse if (inherited) |*epoch| epoch else null, .operation = cleanup_operation };
-        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .output_intent = switch (request.output) {
+        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .kv_backing_tokens = request.kv_backing_tokens, .output_intent = switch (request.output) {
             .kv_only => .kv_only,
             .last_logits => .last_logits,
             .greedy_token => .greedy_token,
@@ -3287,4 +3313,12 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         @as(usize, 2048),
         idleChunkCeiling(.metal, assistant, 2048),
     );
+}
+
+test "a sequence's known size bounds the generation it reserves for" {
+    try std.testing.expectEqual(@as(usize, 20 + 64), knownSequenceTokens(20, 64));
+    try std.testing.expectEqual(@as(usize, 20 + 1024), knownSequenceTokens(20, 32_768));
+    try std.testing.expectEqual(@as(usize, 127_680 + 64), knownSequenceTokens(127_680, 64));
+    try std.testing.expectEqual(@as(usize, 127_680 + 15_960), knownSequenceTokens(127_680, 100_000));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), knownSequenceTokens(std.math.maxInt(usize), 8));
 }

@@ -6801,13 +6801,12 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    // Larger requests can grow their backing incrementally. The automatic
-    // reservation is bounded by the largest qualified F16 resident request.
-    const requested_capacity = std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0;
+    // The full-history planes are sized once for the prompt and the
+    // generation that follows, instead of growing a chunk at a time.
     const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
         !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", requested_capacity <= 3750 + 512))
-        requested_capacity
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", true))
+        decoder_prefill.knownSequenceTokens(prompt_ids.len, configured_max_tokens)
     else
         0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();

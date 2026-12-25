@@ -861,6 +861,9 @@ pub fn graphForwardCompiledModelOutput(
 pub const CompiledPrefillOptions = struct {
     prepared_rows: ?@import("../execution/resident_rows.zig").Rows = null,
     output_intent: @import("backend_contracts.zig").PrefillOutputIntent = .last_logits,
+    /// On a request's first chunk, the token count its sequence is known to
+    /// reach; 0 otherwise.
+    kv_backing_tokens: usize = 0,
 };
 
 pub fn graphForwardCompiledModelOutputWithInputs(
@@ -894,6 +897,7 @@ pub fn graphForwardCompiledModelOutputWithInputs(
         request.prefill.prepared_rows = options.prepared_rows;
         request.prefill.kv_only = options.output_intent == .kv_only;
         request.prefill.prefer_greedy_token = options.output_intent.isGreedy();
+        request.prefill.kv_backing_capacity_hint = options.kv_backing_tokens;
     }
     switch (request) {
         inline else => |*value| {

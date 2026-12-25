@@ -4854,7 +4854,12 @@ pub const NativeGenerationPipeline = struct {
                 const phase_timer = @import("antfly_readers").pipeline_metrics.start(.prefill);
                 defer phase_timer.finish();
                 var compiled_prefill = self.prefillRuntime(decode_state, null);
-                const output = compiled_prefill.runCompiledChunk(.{ .token_ids = chunk, .total_sequence_length = total_chunk_end, .output = request.compiledOutputIntent(attempt.final) }) catch |err| {
+                const output = compiled_prefill.runCompiledChunk(.{
+                    .token_ids = chunk,
+                    .total_sequence_length = total_chunk_end,
+                    .output = request.compiledOutputIntent(attempt.final),
+                    .kv_backing_tokens = if (attempt.start == 0) decoder_prefill.knownSequenceTokens(seq_len, request.output_tokens) else 0,
+                }) catch |err| {
                     debugGenerationStage("executePrefill whole-model chunk failed chunk_start={d} chunk_end={d} err={s}", .{ attempt.start, attempt.end, @errorName(err) });
                     return err;
                 };
@@ -4930,6 +4935,9 @@ pub const NativeGenerationPipeline = struct {
                 const total_chunk_end = attempt.total_end;
                 const route = prompt_plan.bindChunk(request, &cursor, attempt, prompt_ids, self.execution_lock, select_v1_gpu_oracle, &exact_prefill_calls);
                 const chunk = route.request.token_ids;
+                const known_tokens = if (route.request.kv_backing_tokens > total_chunk_end and self.cb.kind() == .metal) route.request.kv_backing_tokens else 0;
+                if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, known_tokens);
+                defer if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, 0);
                 debugGenerationStage(
                     "executePrefill chunk start processed={d} chunk_len={d} total_chunk_end={d} current_chunk_size={d} output={s} weight_route_hint={s}",
                     .{ attempt.start, chunk.len, total_chunk_end, cursor.current_chunk_size, @tagName(attempt.output_intent), @tagName(planned_chunk.weight_route_hint) },
@@ -5047,6 +5055,7 @@ pub const NativeGenerationPipeline = struct {
             .scheduler_chunk_rows = if (self.scheduler_lease) |lease| lease.prefill_chunk_size else 0,
             .speculative_k = config.speculative_k,
             .sampled_ring_qualified = exact_hybrid_sampled_ring_qualification_override,
+            .output_tokens = @intCast(@max(config.max_tokens, 0)),
         };
     }
 
