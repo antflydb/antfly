@@ -1224,6 +1224,30 @@ showed higher p99. This comparison cannot isolate a speedup. The earlier
 rejection saves encoding work on an already obsolete proposal. It leaves
 the competing writes that cause conflicts in place.
 
+#### Reusing an applied successor during catalog retries, December 24
+
+A local experiment let a losing journaled mutation repeat its preflight
+on a verified, locally applied extension of its original quorum read.
+The final proposal still required an exact prefix match. The change was
+removed because it did not show a clear advantage.
+
+All 16 stripped ReleaseFast trials passed cold verification. Four blocks
+alternated baseline, candidate, candidate, baseline on the shared macOS
+arm64 host. Each used `--profile catalog_concurrent --rounds 2
+--pairs-per-client 25 --cooldown-seconds 20`. The baseline at `38c41e3c7d`
+used SHA-256 `4a7e8793b30217ea4e65eb3dd93026ce97762ab876ca7d7047bf1ac34b41f1e1`.
+The experimental binary used
+`fa3832ac1756f22d09dd74ea45315a5ae7c1b3ae063504933a298675c6d6769f`.
+Local observations are in `results/hosted-journal-extension-local.json`.
+
+Across four QuePaxa trials per build, median catalog creates/s moved
+from 151.3 to 154.6 and median create p99 from 50.1 to 52.3 ms.
+The unchanged Raft control varied from 200.6 to 129.3 creates/s.
+One trial per engine in the second block recorded a pre-admission
+statement read failure and a create p99 above one second. These times
+include the client retry delay. Neither a rejected statement nor a slow
+response by itself establishes where the server spent that time.
+
 #### Sequence admission experiment, December 23–24
 
 The [32 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
