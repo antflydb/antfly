@@ -1704,11 +1704,23 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 response.text if response is not None else None,
                 cluster.debug_logs(),
             )
+            # The declaration has been accepted. Only poll its visibility,
+            # including when a single GET times out during owner startup.
+            deadline = time.monotonic() + 90
             last = None
 
             def visible():
                 nonlocal last
-                observed = session.get(f"{base}/tables/{name}", timeout=5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    observed = session.get(
+                        f"{base}/tables/{name}", timeout=min(5, remaining)
+                    )
+                except (requests.Timeout, requests.ConnectionError) as err:
+                    last = type(err).__name__
+                    return False
                 last = (observed.status_code, observed.text[:256])
                 return observed.status_code == 200
 
