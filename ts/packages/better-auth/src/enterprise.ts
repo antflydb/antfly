@@ -32,11 +32,14 @@ import {
   retryEvictions,
   stageEvictions,
 } from "./enterprise-evictions.js";
+import { revokeGrants } from "./enterprise-oauth.js";
 import {
+  type CollectLogout,
   cacheCandidates,
+  collectLogout,
   installSessionLogout,
   otherSessionLogout,
-  ownsEviction,
+  selectedLogout,
 } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
@@ -574,7 +577,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
   function withSessionLifecycle(ctx: AuthContext): DBAdapter {
     const { adapter, secondaryStorage: cache } = ctx;
-    const preserve = !!ctx.options.session?.preserveSessionInDatabase;
     const reportPending = () =>
       ctx.logger.error("Antfly session delivery pending, retry via maintain()");
     type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
@@ -582,6 +584,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       users: Set<string>;
       hooks?: Array<() => Promise<void>>;
       evictions?: Map<string, Set<string>>;
+      missing?: Set<string>;
     };
     type Run = <T>(work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>) => Promise<T>;
 
@@ -599,13 +602,25 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       const { result, attempt, jobs } = await adapter.transaction(async (tx) => {
         const attempt: Attempt = { users: new Set() };
         const result = await work(tx, attempt);
-        const jobs = attempt.evictions
-          ? await stageEvictions(ctx, tx, o.directory, attempt.evictions)
-          : [];
+        const jobs =
+          attempt.evictions || attempt.missing
+            ? await stageEvictions(
+                ctx,
+                tx,
+                o.directory,
+                attempt.evictions ?? new Map(),
+                attempt.missing
+              )
+            : [];
         return { result, attempt, jobs };
       });
-      const { users, hooks, evictions } = attempt;
-      if (evictions) await finishEvictions(ctx, jobs);
+      const { users, hooks } = attempt;
+      // Let Better Auth finish its account hooks (including its index
+      // maintenance) first. Drain all jobs together before native delivery.
+      if (jobs.length) {
+        if (hooks) hooks.push(() => finishEvictions(ctx, jobs));
+        else await finishEvictions(ctx, jobs);
+      }
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -617,103 +632,127 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     }
 
     function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
-      async function changed(
-        tx: DBTransactionAdapter,
-        users: Set<string>,
-        owner: string,
-        deletingUser: boolean
-      ) {
-        if (deletingUser) await stageDeactivation(tx, owner);
-        else if (!users.has(owner)) await stage(tx, owner, "revoke", false, []);
-        users.add(owner);
+      type Session = { id: string; userId: string; token: string; expiresAt: Date };
+      type Update = Parameters<DBAdapter["update"]>[0];
+      async function revokeOwner(tx: DBTransactionAdapter, attempt: Attempt, owner: string) {
+        if (attempt.users.has(owner)) return;
+        await stage(tx, owner, "revoke", false, []);
+        attempt.users.add(owner);
       }
 
-      function mutateMany(input: Bulk, expiresAt?: Date) {
+      // Preserve the original update (including application fields). A future
+      // expiry is a renewal and never needs a read or a projection write.
+      function ending(input: Update) {
+        const expiry = input.update.expiresAt;
+        return (
+          input.model === "session" && expiry instanceof Date && expiry.getTime() <= Date.now()
+        );
+      }
+
+      function mutate<T>(input: Bulk, single: boolean, update?: Update["update"]) {
         return run(async (tx, attempt) => {
-          const clearing = input.model === "session" && credentialDeletes.has(input.where);
-          if (clearing && !cache) return tx.deleteMany(input);
-          // Removing already-expired physical rows is housekeeping only.
-          const expiredOnly =
-            !expiresAt &&
-            input.model === "session" &&
-            input.where.every((f) => f.connector !== "OR") &&
-            input.where.some(
-              (f) =>
-                f.field === "expiresAt" &&
-                f.operator === "lte" &&
-                f.value instanceof Date &&
-                f.value.getTime() <= Date.now()
-            );
-          const capture = cache && input.model === "session" && !ownsEviction(input.where);
-          if (expiredOnly && !capture) return tx.deleteMany(input);
-          const { users } = attempt;
-          const apply = (where: Bulk["where"]) =>
-            expiresAt
-              ? tx.updateMany({ model: "session", where, update: { expiresAt } })
-              : tx.deleteMany({ model: input.model, where });
-          // Account-wide logout has a known owner even with a live-session filter.
-          const owner = input.where.find(
-            (f) =>
-              f.field === "userId" &&
-              (f.operator ?? "eq") === "eq" &&
-              typeof f.value === "string" &&
-              f.mode !== "insensitive"
-          );
-          if (clearing && typeof owner?.value === "string") {
-            // Include cached orphans. Never rely on this index for the
-            // complete set of database rows removed below.
-            for (const ref of await cacheCandidates(ctx, owner.value))
-              evict(attempt, owner.value, ref.token);
+          const { model, where } = input;
+          const outcome: { count: number; row: T | null } = { count: 0, row: null };
+          const selection = selectedLogout(where);
+          if (selection) {
+            // logout() already checked hooks, collected keys, and guarded the
+            // exact IDs, tokens and live/expired boundary in this transaction.
+            outcome.count = update
+              ? await tx.updateMany({ ...input, update })
+              : await tx.deleteMany(input);
+            if (outcome.count && selection.liveOwner)
+              await revokeOwner(tx, attempt, selection.liveOwner);
+            return outcome;
           }
-          if (
-            input.model === "session" &&
-            !capture &&
-            typeof owner?.value === "string" &&
-            input.where.every((f) => f.connector !== "OR")
-          ) {
-            const count = await apply(input.where);
-            if (count) await changed(tx, users, owner.value, false);
-            return count;
+          const clearing = credentialDeletes.has(where);
+          if (clearing) {
+            if (!cache) {
+              outcome.count = await tx.deleteMany(input);
+              return outcome;
+            }
+            // Only clearSessions creates this predicate and has already
+            // staged the account-wide projection and credential cleanup.
+            const owner = where[0]?.value;
+            if (typeof owner !== "string") throw conflict;
+            for (const ref of await cacheCandidates(ctx, owner)) evict(attempt, owner, ref.token);
           }
 
-          // Better Auth's token-based deleteSessions does not maintain the
-          // per-user index. Collect the tokens alongside the owner IDs in
-          // the same query, including for multi-user transactions.
-          // Guard the selected IDs against concurrent changes. Use keyset
-          // pagination for preserved rows: the new expiry may still satisfy
-          // Better Auth's earlier live-session cutoff.
-          let count = 0;
+          const now = new Date();
+          const limit = single ? 1 : 256;
           let after: string | undefined;
-          for (;;) {
-            const rows = await tx.findMany<{ id: string; userId: string; token: string }>({
-              model: input.model,
-              where: after
-                ? [...input.where, { field: "id", operator: "gt", value: after }]
-                : input.where,
-              select: capture
-                ? ["id", "userId", "token"]
-                : input.model === "session"
-                  ? ["id", "userId"]
-                  : ["id"],
-              limit: 256,
-              sortBy: { field: "id", direction: "asc" },
-            });
-            if (!rows.length) return count;
-            const affected = await apply([
-              ...input.where,
-              { field: "id", operator: "in", value: rows.map((r) => r.id) },
-            ]);
-            if (affected !== rows.length) throw conflict;
-            if (capture) for (const row of rows) evict(attempt, row.userId, row.token);
-            count += affected;
-            if (input.model === "user") {
-              for (const row of rows) await changed(tx, users, row.id, true);
-            } else if (!expiredOnly && !clearing) {
-              for (const user of new Set(rows.map((r) => r.userId)))
-                await changed(tx, users, user, false);
+          async function apply(ids: string[], guard: Bulk["where"] = []) {
+            if (!ids.length) return;
+            const target = {
+              model,
+              where: [...where, ...guard, { field: "id", operator: "in" as const, value: ids }],
+            };
+            if (single) {
+              outcome.row = update
+                ? await tx.update<T>({ ...target, update })
+                : await tx.consumeOne<T>(target);
+              if (outcome.row == null) throw conflict;
+            } else {
+              const n = update
+                ? await tx.updateMany({ ...target, update })
+                : await tx.deleteMany(target);
+              if (n !== ids.length) throw conflict;
             }
-            if (rows.length < 256) return count;
-            if (expiresAt) after = rows[rows.length - 1]?.id;
+            outcome.count += ids.length;
+          }
+
+          for (;;) {
+            const page = {
+              model,
+              where: after
+                ? [...where, { field: "id", operator: "gt" as const, value: after }]
+                : where,
+              limit,
+              sortBy: { field: "id", direction: "asc" as const },
+            };
+            if (model === "user") {
+              const rows = await tx.findMany<{ id: string }>({ ...page, select: ["id"] });
+              // Use the same wrapped transaction for the credential sweep
+              // before the FK cascade can erase session keys. A lost user
+              // predicate rolls back the deactivation and cleanup together.
+              const scoped = wrap(tx, (work) => work(tx, attempt));
+              for (const { id } of rows) {
+                await stageDeactivation(scoped, id);
+                attempt.users.add(id);
+              }
+              await apply(rows.map((r) => r.id));
+              if (single || rows.length < limit) return outcome;
+              after = rows[rows.length - 1]?.id;
+              continue;
+            }
+
+            const rows = await tx.findMany<Session>({
+              ...page,
+              select: clearing ? ["id", "userId", "token"] : ["id", "userId", "token", "expiresAt"],
+            });
+            if (clearing) {
+              await apply(rows.map((r) => r.id));
+            } else {
+              // Classify the actual old values once, independently of caller
+              // predicates. Retry via rollback if a row crossed the boundary
+              // during selection. Housekeeping never revokes a newer login.
+              const live: Session[] = [];
+              const expired: string[] = [];
+              for (const row of rows) {
+                if (row.expiresAt > now) live.push(row);
+                else expired.push(row.id);
+              }
+              if (live.length && ctx.hasPlugin("oauth-provider")) await revokeGrants(tx, live, now);
+              await apply(
+                live.map((r) => r.id),
+                [{ field: "expiresAt", operator: "gt", value: now }]
+              );
+              await apply(expired, [{ field: "expiresAt", operator: "lte", value: now }]);
+              for (const owner of new Set(live.map((r) => r.userId)))
+                await revokeOwner(tx, attempt, owner);
+            }
+            if (cache) for (const row of rows) evict(attempt, row.userId, row.token);
+            if (single || rows.length < limit) return outcome;
+            after = rows[rows.length - 1]?.id;
           }
         });
       }
@@ -722,33 +761,23 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         ...base,
         async delete(input) {
           if (input.model !== "user" && input.model !== "session") return base.delete(input);
-          await run(async (tx, attempt) => {
-            const deleted = await tx.consumeOne<{ id: string; userId: string; token: string }>(
-              input
-            );
-            if (!deleted) return;
-            const user = input.model === "user";
-            if (!user && cache) evict(attempt, deleted.userId, deleted.token);
-            await changed(tx, attempt.users, user ? deleted.id : deleted.userId, user);
-          });
+          await mutate(input, true);
         },
-        deleteMany(input) {
+        async consumeOne<T>(input: Bulk) {
+          if (input.model !== "user" && input.model !== "session") return base.consumeOne<T>(input);
+          return (await mutate<T>(input, true)).row;
+        },
+        async deleteMany(input) {
           if (input.model !== "session" && input.model !== "user") return base.deleteMany(input);
-          return mutateMany(input);
+          return (await mutate(input, false)).count;
         },
-        updateMany(input) {
-          const expiry = input.update.expiresAt;
-          if (
-            preserve &&
-            input.model === "session" &&
-            expiry instanceof Date &&
-            expiry.getTime() <= Date.now() &&
-            Object.keys(input.update).length === 1 &&
-            input.where.some((f) => f.field === "expiresAt" && f.operator === "gt")
-          ) {
-            return mutateMany(input, expiry);
-          }
-          return base.updateMany(input);
+        async update<T>(input: Update) {
+          if (!ending(input) || !input.where.length) return base.update<T>(input);
+          return (await mutate<T>(input, true, input.update)).row;
+        },
+        async updateMany(input) {
+          if (!ending(input)) return base.updateMany(input);
+          return (await mutate(input, false, input.update)).count;
         },
       };
       return wrapped;
@@ -765,7 +794,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             }
             return work(tx, attempt);
           });
-          return fn(scoped);
+          const collect: CollectLogout = (removed, missing) => {
+            for (const [user, tokens] of removed)
+              for (const token of tokens) evict(attempt, user, token);
+            if (missing?.size) {
+              attempt.missing ??= new Set();
+              for (const token of missing) attempt.missing.add(token);
+            }
+          };
+          return fn(Object.assign(scoped, { [collectLogout]: collect }));
         }),
     };
     return wrapped;
@@ -815,7 +852,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         ),
       ];
       retryCleanup = () => retryEvictions(ctx, o.directory);
-      installSessionLogout(ctx, o.directory);
+      installSessionLogout(ctx);
       db = withSessionLifecycle(ctx);
       return { context: { adapter: db } };
     },

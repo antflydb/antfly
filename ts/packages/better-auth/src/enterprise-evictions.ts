@@ -69,6 +69,8 @@ export async function stageEvictions(
   }
   for (const [owner, keys] of removed) {
     for (const token of keys) {
+      // A later logout of the same token may have found no database row.
+      missing?.delete(token);
       batch.push([owner, token]);
       if (batch.length === jobSize) await write();
     }

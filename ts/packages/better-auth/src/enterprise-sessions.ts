@@ -22,12 +22,7 @@ import {
   runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "better-auth";
-import {
-  addEviction,
-  finishEvictions,
-  references,
-  stageEvictions,
-} from "./enterprise-evictions.js";
+import { addEviction, references } from "./enterprise-evictions.js";
 import {
   deferProviderPlanning,
   installProviderPlanning,
@@ -84,17 +79,24 @@ function installAccountCleanup(ctx: AuthContext) {
 // Only the exact predicate constructed for an already enumerated logout
 // owns its eviction. Sharing a transaction or endpoint does not transfer it.
 type Predicate = Parameters<DBTransactionAdapter["deleteMany"]>[0]["where"];
-const selections = new WeakSet<Predicate>();
-export function ownsEviction(where: Predicate) {
-  return selections.has(where);
+const selections = new WeakMap<Predicate, { liveOwner?: string }>();
+export function selectedLogout(where: Predicate) {
+  return selections.get(where);
 }
-function selectedWhere(where: Predicate) {
-  selections.add(where);
+function selectedWhere(where: Predicate, liveOwner?: string) {
+  selections.set(where, { liveOwner });
   return where;
 }
 
+// The adapter belongs to a single transaction attempt. Copies made for
+// plugin hooks inherit this symbol without sharing state across retries.
+export const collectLogout = Symbol("antfly.collectLogout");
+export type CollectLogout = (removed: Map<string, Set<string>>, missing?: Set<string>) => void;
+
 export async function cacheCandidates(ctx: AuthContext, userId: string) {
   if (!ctx.secondaryStorage) return [];
+  // The account logout already took its own snapshot before running user hooks.
+  if (accountRead.getStore()?.index === `active-sessions-${userId}`) return [];
   try {
     return await references(ctx.secondaryStorage, userId);
   } catch {
@@ -163,19 +165,21 @@ async function logoutEvictions(ctx: AuthContext, target: Logout) {
     const candidates = tokens ?? (await cacheCandidates(ctx, userId)).map((ref) => ref.token);
     removed.set(userId, new Set(candidates));
   }
-  const stage = async (tx: DBTransactionAdapter, directory: string) => {
-    const jobs = await stageEvictions(ctx, tx, directory, removed, missing);
-    await queueAfterTransactionHook(() => finishEvictions(ctx, jobs));
-  };
+  function collect(tx: DBTransactionAdapter & { [collectLogout]?: CollectLogout }) {
+    const merge = tx[collectLogout];
+    if (!merge)
+      throw new Error("Antfly session cleanup requires the enterprise transaction adapter");
+    merge(removed, missing);
+  }
   function record(row: Selection, approved: boolean) {
     missing?.delete(row.token);
     if (approved) addEviction(removed, row.userId, row.token);
     else removed.get(row.userId)?.delete(row.token);
   }
-  return { record, stage };
+  return { record, collect };
 }
 
-async function logout(ctx: AuthContext, original: Internal, directory: string, target: Logout) {
+async function logout(ctx: AuthContext, original: Internal, target: Logout) {
   const { adapter, secondaryStorage: cache, options } = ctx;
   const { userId, tokens, deletingUser } = target;
   if (!tokens && !userId) throw new Error("Missing session owner");
@@ -231,12 +235,15 @@ async function logout(ctx: AuthContext, original: Internal, directory: string, t
       }
       if (oauth && approved.size) await revokeGrants(tx, [...approved.values()].flat(), now);
       for (const [owner, selected] of approved) {
-        const where = selectedWhere([
-          live,
-          { field: "userId", value: owner },
-          { field: "id", operator: "in" as const, value: selected.map((s) => s.id) },
-          { field: "token", operator: "in" as const, value: selected.map((s) => s.token) },
-        ]);
+        const where = selectedWhere(
+          [
+            live,
+            { field: "userId", value: owner },
+            { field: "id", operator: "in" as const, value: selected.map((s) => s.id) },
+            { field: "token", operator: "in" as const, value: selected.map((s) => s.token) },
+          ],
+          owner
+        );
         const count = preserve
           ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
           : await tx.deleteMany({ model: "session", where });
@@ -278,16 +285,15 @@ async function logout(ctx: AuthContext, original: Internal, directory: string, t
         }
       }
     };
-    if (deletingUser) await queueAfterTransactionHook(drain);
-    await evictions?.stage(tx, directory);
-    if (!deletingUser) await queueAfterTransactionHook(drain);
+    evictions?.collect(tx);
+    await queueAfterTransactionHook(drain);
   });
 }
 
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
 // initializers have supplied their hooks. Decorate that final instance once,
 // including direct admin calls that never run endpoint middleware.
-export function installSessionLogout(ctx: AuthContext, directory: string) {
+export function installSessionLogout(ctx: AuthContext) {
   installProviderPlanning(ctx);
   installAccountCleanup(ctx);
   const initial = ctx.internalAdapter;
@@ -298,11 +304,11 @@ export function installSessionLogout(ctx: AuthContext, directory: string) {
     set(original: Internal) {
       const internal: Internal = {
         ...original,
-        deleteUser: (userId) => logout(ctx, original, directory, { userId, deletingUser: true }),
-        deleteUserSessions: (userId) => logout(ctx, original, directory, { userId }),
+        deleteUser: (userId) => logout(ctx, original, { userId, deletingUser: true }),
+        deleteUserSessions: (userId) => logout(ctx, original, { userId }),
         deleteSessions: (tokens, userId?: string) =>
-          logout(ctx, original, directory, { userId, tokens: [...new Set(tokens)] }),
-        deleteSession: (token) => logout(ctx, original, directory, { tokens: [token] }),
+          logout(ctx, original, { userId, tokens: [...new Set(tokens)] }),
+        deleteSession: (token) => logout(ctx, original, { tokens: [token] }),
       };
       Object.defineProperty(ctx, "internalAdapter", {
         configurable: true,

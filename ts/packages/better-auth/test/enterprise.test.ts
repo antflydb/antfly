@@ -939,14 +939,16 @@ it("keeps unresolved token cleanup durable through lookup, delete and index fail
   await expect(
     runWithTransaction(ctx.adapter, async () => {
       await api.deleteSession(token);
-      expect(jobs()).toHaveLength(1);
-      expect(String(jobs()[0]?.payload)).not.toContain(token);
+      // The transaction collects keys and persists batches just before commit.
+      expect(jobs()).toHaveLength(0);
+      expect(cache.has(token)).toBe(true);
       throw new Error("rollback");
     })
   ).rejects.toThrow("rollback");
   expect(jobs()).toHaveLength(0);
   await api.deleteSession(token);
   expect(jobs()).toHaveLength(1);
+  expect(String(jobs()[0]?.payload)).not.toContain(token);
   state.lookupUnavailable = false;
   let calls = 0;
   state.onDelete = (key) => {
@@ -1206,7 +1208,8 @@ it.each([
   await expect(
     runWithTransaction(ctx.adapter, async () => {
       await api.deleteSession(token);
-      expect(select.all()).toHaveLength(1);
+      expect(select.all()).toHaveLength(0);
+      expect(cache.has(token)).toBe(true);
       throw new Error("rollback");
     })
   ).rejects.toThrow("rollback");
@@ -1268,11 +1271,10 @@ it("removes expired database sessions on normal getSession without revoking live
     preserve: false,
   });
   const headers = await ctx.test.getAuthHeaders({ userId: first });
-  await ctx.adapter.updateMany({
-    model: "session",
-    where: [{ field: "userId", value: first }],
-    update: { expiresAt: new Date(Date.now() - 60000) },
-  });
+  // Simulate time passing independently of an explicit application logout.
+  database
+    .prepare("UPDATE session SET expiresAt = ? WHERE userId = ?")
+    .run(Date.now() - 60000, first);
   expect(await auth.api.getSession({ headers })).toBeNull();
   expect(database.prepare("SELECT id FROM session").all()).toEqual([]);
   expect(state.before).toEqual([]);
@@ -1283,14 +1285,13 @@ it("removes expired database sessions on normal getSession without revoking live
 it.each(
   storageModes
 )("cleans up expired rows once with secondary=$secondary preserve=$preserve", async (mode) => {
-  const { api, ctx, first, database, revoked, state, cache } = await sessionFixture(mode);
+  const { api, first, database, revoked, state, cache } = await sessionFixture(mode);
   const { token } = await api.createSession(first);
   for (let i = 0; i < 103; i++) await api.createSession(first);
-  await ctx.adapter.updateMany({
-    model: "session",
-    where: [{ field: "userId", value: first }],
-    update: { expiresAt: new Date(Date.now() - 60000) },
-  });
+  // Simulate time passing independently of an explicit application logout.
+  database
+    .prepare("UPDATE session SET expiresAt = ? WHERE userId = ?")
+    .run(Date.now() - 60000, first);
   const count = () => database.prepare("SELECT count(*) AS n FROM session").get()?.n;
   await api.deleteSession(token);
   expect(count()).toBe(mode.preserve ? 104 : 103);
@@ -1300,6 +1301,237 @@ it.each(
   expect(state.before).toEqual([]);
   expect(state.ended).toEqual([]);
   expect(revoked).toEqual([]);
+});
+
+it.each([
+  "delete",
+  "deleteMany",
+  "consumeOne",
+] as const)("captures sessions before raw user %s and rolls back if staging fails", async (operation) => {
+  const { ctx, api, first, provision, state, database, bridge, disabled, revoked, cache } =
+    await sessionFixture({ secondary: true, preserve: false });
+  const ids = operation === "deleteMany" ? [first, await provision("second")] : [first];
+  const tokens: string[] = [];
+  for (const id of ids) {
+    for (let i = 0; i < 2; i++) tokens.push((await api.createSession(id)).token);
+  }
+  // One owner has no index. The other keys still have to come from the database.
+  cache.delete(`active-sessions-${first}`);
+  const remove = () =>
+    ctx.adapter.transaction(async (tx) => {
+      const target = { model: "user", where: [{ field: "id", value: first }] };
+      if (operation === "deleteMany") {
+        expect(
+          await tx.deleteMany({
+            model: "user",
+            where: [{ field: "id", operator: "in", value: ids }],
+          })
+        ).toBe(ids.length);
+      } else if (operation === "consumeOne") {
+        expect((await tx.consumeOne<{ id: string }>(target))?.id).toBe(first);
+      } else await tx.delete(target);
+      expect(tokens.every((token) => cache.has(token))).toBe(true);
+    });
+  database.exec(
+    "CREATE TRIGGER reject_batch BEFORE INSERT ON antflySessionCleanup BEGIN SELECT RAISE(ABORT,'cancelled'); END"
+  );
+  await expect(remove()).rejects.toThrow();
+  database.exec("DROP TRIGGER reject_batch");
+  expect(database.prepare("SELECT id FROM user").all()).toHaveLength(ids.length);
+  expect(database.prepare("SELECT id FROM session").all()).toHaveLength(tokens.length);
+  expect(disabled).toEqual([]);
+  expect(tokens.every((token) => cache.has(token))).toBe(true);
+  state.onDelete = (key) => {
+    if (key === tokens[0]) throw new Error("cache unavailable");
+  };
+  await remove();
+  expect(database.prepare("SELECT id FROM user").all()).toHaveLength(0);
+  expect(database.prepare("SELECT id FROM session").all()).toHaveLength(0);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(1);
+  expect(disabled).toHaveLength(ids.length);
+  expect(revoked).toEqual([]);
+  state.onDelete = undefined;
+  await bridge.maintain();
+  expect(cache.size).toBe(0);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(0);
+});
+
+it.each([
+  "update",
+  "updateMany",
+  "updateSession",
+] as const)("captures live expiry through %s without relying on a filter", async (operation) => {
+  const { ctx, api, first, cache, database, revoked } = await sessionFixture(
+    { secondary: true, preserve: true },
+    true
+  );
+  const session = await api.createSession(first);
+  const kept = await api.createSession(first);
+  database.exec(`INSERT INTO oauthClient (id,clientId,redirectUris) VALUES ('test','app','[]')`);
+  database
+    .prepare(`INSERT INTO oauthAccessToken (id,token,clientId,userId,sessionId,createdAt,expiresAt,scopes)
+    VALUES ('grant',?,'app',?,?,datetime('now'),datetime('now','+1 hour'),'[]')`)
+    .run(secret(), first, session.id);
+  const end = async (cancel: boolean) =>
+    runWithTransaction(ctx.adapter, async () => {
+      const tx = await getCurrentAdapter(ctx.adapter);
+      const update = { expiresAt: new Date(Date.now() - 60000), userAgent: "ended" };
+      const input = { model: "session", where: [{ field: "id", value: session.id }], update };
+      if (operation === "updateSession") await api.updateSession(session.token, update);
+      else if (operation === "updateMany") expect(await tx.updateMany(input)).toBe(1);
+      else expect((await tx.update<{ id: string }>(input))?.id).toBe(session.id);
+      if (cancel) throw new Error("rollback");
+    });
+  const grant = () => database.prepare("SELECT revoked FROM oauthAccessToken").get()?.revoked;
+  await expect(end(true)).rejects.toThrow("rollback");
+  expect(grant()).toBeNull();
+  expect(revoked).toEqual([]);
+  expect(cache.has(session.token)).toBe(true);
+  await end(false);
+  expect(grant()).toBeTruthy();
+  expect(
+    database.prepare("SELECT userAgent FROM session WHERE id=?").get(session.id)?.userAgent
+  ).toBe("ended");
+  expect(cache.has(session.token)).toBe(false);
+  expect(cache.has(kept.token)).toBe(true);
+  expect(revoked).toHaveLength(1);
+  await end(false);
+  expect(revoked).toHaveLength(1);
+});
+
+it.each([
+  "lt",
+  "lte",
+  "delete",
+  "deleteMany",
+] as const)("prunes expired sessions via %s without revoking a subsequent login", async (operation) => {
+  const { ctx, api, first, cache, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const prior = await api.createSession(first);
+  await api.deleteSession(prior.token);
+  const fresh = await api.createSession(first);
+  const target = { model: "session", where: [{ field: "id", value: prior.id }] };
+  if (operation === "delete") await ctx.adapter.delete(target);
+  else if (operation === "deleteMany") expect(await ctx.adapter.deleteMany(target)).toBe(1);
+  else {
+    const expired = await ctx.adapter.findOne<{ expiresAt: Date }>(target);
+    const cutoff = new Date((expired?.expiresAt.getTime() ?? 0) + Number(operation === "lt"));
+    expect(
+      await ctx.adapter.deleteMany({
+        model: "session",
+        where: [{ field: "expiresAt", operator: operation, value: cutoff }],
+      })
+    ).toBe(1);
+  }
+  expect(await ctx.adapter.findOne(target)).toBeNull();
+  expect(cache.has(fresh.token)).toBe(true);
+  expect(revoked).toHaveLength(1);
+});
+
+it("classifies live and expired owners across raw update pages", async () => {
+  const { ctx, api, first, provision, owners, revoked, cache, database } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const live = await api.createSession(first);
+  const other = await provision("expired");
+  const expired = await api.createSession(other);
+  await api.deleteSession(expired.token);
+  database
+    .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+ INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt)
+ SELECT printf('%08d',i),printf('key%08d',i),userId,expiresAt,createdAt,updatedAt FROM n,session
+ WHERE id=CASE WHEN i%2=0 THEN ? ELSE ? END`)
+    .run(live.id, expired.id);
+  expect(
+    await ctx.adapter.updateMany({
+      model: "session",
+      where: [],
+      update: { expiresAt: new Date(Date.now() - 10000), userAgent: "swept" },
+    })
+  ).toBe(514);
+  expect(database.prepare("SELECT COUNT(*) n FROM session WHERE userAgent='swept'").get()?.n).toBe(
+    514
+  );
+  expect(revoked).toEqual([owners.get(other), owners.get(first)]);
+  expect(cache.size).toBe(0);
+});
+
+it("coalesces serial logout and raw deletes into one post-commit eviction batch", async () => {
+  const { api, ctx, state, first, cache, database, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const tokens: string[] = [];
+  for (let i = 0; i < 64; i++) tokens.push((await api.createSession(first)).token);
+  const prepare = database.prepare.bind(database);
+  let jobs = 0,
+    peak = 0,
+    active = 0;
+  database.prepare = (sql) => {
+    if (/^insert into "antflySessionCleanup"/i.test(sql)) jobs++;
+    return prepare(sql);
+  };
+  const deletes: string[] = [];
+  state.cacheGets = 0;
+  state.onDelete = async (key) => {
+    if (key.startsWith("active-sessions-")) return;
+    deletes.push(key);
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+  };
+  await runWithTransaction(ctx.adapter, async () => {
+    const tx = await getCurrentAdapter(ctx.adapter);
+    await tx.delete({ model: "session", where: [{ field: "token", value: tokens[0] ?? "" }] });
+    // A duplicate token now has no physical row. Its owner was already captured.
+    for (const token of tokens) await api.deleteSession(token);
+    expect(deletes).toEqual([]);
+  });
+  expect(jobs).toBe(1);
+  expect(peak).toBe(64);
+  expect(state.cacheGets).toBe(1);
+  expect(deletes.sort()).toEqual(tokens.sort());
+  expect(cache.size).toBe(0);
+  expect(revoked).toHaveLength(1);
+  expect(state.ended).toHaveLength(tokens.length - 1);
+});
+
+it("seeks the owner and ID index across account cleanup pages", async () => {
+  const { api, first, database, bridge } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  database.exec(
+    await readFile(new URL("../migrations/enterprise-session-indexes.sql", import.meta.url), "utf8")
+  );
+  const session = await api.createSession(first);
+  database
+    .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024)
+ INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt)
+ SELECT printf('%08d',i),printf('key%08d',i),userId,expiresAt,createdAt,updatedAt FROM n,session WHERE id=?`)
+    .run(session.id);
+  const prepare = database.prepare.bind(database);
+  const plans: string[] = [];
+  database.prepare = (sql) => {
+    if (/select .*from "session" .*order by/i.test(sql)) {
+      const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+        ...Array(sql.match(/\?/g)?.length ?? 0).fill(1)
+      );
+      plans.push(rows.map((r) => String(r.detail)).join(" "));
+    }
+    return prepare(sql);
+  };
+  await bridge.revoke(first);
+  expect(plans).toHaveLength(5);
+  for (const [i, plan] of plans.entries()) {
+    expect(plan).toContain("antfly_session_owner_page");
+    expect(plan).not.toContain("TEMP B-TREE");
+    if (i) expect(plan).toContain("id>?");
+  }
+  expect(prepare("SELECT count(*) n FROM session").get()?.n).toBe(0);
 });
 
 it("application hooks see their own grant updates even on the provider's exact lookup", async () => {
