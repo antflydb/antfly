@@ -574,13 +574,17 @@ class Drill:
             return self.exercise()
         except Exception:
             subprocess.run(
-                self.kube + ["get", "pods", "-o", "wide"], check=False, timeout=10
+                self.kube + ["get", "pods", "-o", "wide"],
+                check=False,
+                timeout=10,
+                stdout=sys.stderr,
             )
             for node in self.diagnostic_nodes:
                 subprocess.run(
                     self.kube
                     + ["logs", f"voter-{node}", "--all-containers", "--tail=10"],
                     check=False,
+                    stdout=sys.stderr,
                     timeout=10,
                 )
             raise

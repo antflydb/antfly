@@ -379,6 +379,7 @@ class VolumeDrill(DataDrill):
             verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
         self.check_bindings(volumes, "restored")
+        restored = self.capture_data_checkpoints()
         before = len(self.docs)
         self.write(DATA[0])
         restored_writes = len(self.docs) - before
@@ -393,6 +394,9 @@ class VolumeDrill(DataDrill):
             audit="kind-volume-recovery",
             volumes=volumes,
             restored_envelopes=verified,
+            post_restore_placement=self.observe_placement(),
+            restored_checkpoints=restored,
+            post_restore_checkpoints=self.capture_data_checkpoints(),
             post_restore_writes=restored_writes,
             writes=len(self.docs),
         )

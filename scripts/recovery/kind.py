@@ -46,7 +46,13 @@ from recovery.key_dependency import (
     valid_source_pin,
 )
 from recovery.index_controls import WAL_CONTROLS
-from recovery.kind_receipts import checked_controls, data_groups, verify_receipts
+from recovery.kind_receipts import (
+    DataProgress,
+    checked_controls,
+    data_groups,
+    verify_receipts,
+    verify_data_placement,
+)
 from recovery.native import validate_directory_control
 
 
@@ -408,7 +414,10 @@ def _verify_fleet(report, audit):
     catalog = audit == "kind-catalog-rotation"
     volumes = audit == "kind-volume-recovery"
     order = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
-    verify_receipts(report)
+    identity = verify_receipts(report)
+    if not catalog:
+        incarnation, applications = identity
+        progress = DataProgress(applications)
     claims = verify_restarts(report, order)
     cold = report["cold_catalog"]
     if cold["pvc_uids"] != [claims[n] for n in (1, 2, 3)]:
@@ -428,24 +437,40 @@ def _verify_fleet(report, audit):
             if data_groups(check) != groups:
                 raise ValueError("unexpected kind group order")
             _count(check, "local_rows_per_voter", committed * width)
+        if voter in (4, 5, 6):
+            progress.restart(check.get("data_checkpoints"), voter)
+        elif "data_checkpoints" in check:
+            raise ValueError("unexpected catalog restart data checkpoints")
     _count(cold, "tables", 7 if catalog else 1)
     if catalog:
         if report["backend"] != "quepaxa-catalog":
             raise ValueError("unexpected catalog backend")
         _count(report, "catalog_writes", 8)
         return
+    verify_data_placement(report, groups, incarnation)
     for row, voter in zip(report["isolated_reopens"], (4, 5, 6), strict=True):
         _count(row, "voter", voter)
         _count(row, "local_rows", 7 * width)
+        progress.sample(row.get("data_checkpoints"), [voter])
         if row["pvc_uid"] != claims[voter]:
             raise ValueError("isolated recovery PVC changed")
+    progress.after_write(report.get("post_recovery_checkpoints"))
     _count(report, "post_recovery_writes", width)
     _count(report, "writes", (9 if volumes else 8) * width)
     if volumes:
+        progress.sample(report.get("restored_checkpoints"), (4, 5, 6))
+        progress.after_write(report.get("post_restore_checkpoints"))
         _verify_volumes(report, claims)
     elif any(
         field in report
-        for field in ("volumes", "post_restore_writes", "restored_envelopes")
+        for field in (
+            "volumes",
+            "post_restore_writes",
+            "restored_envelopes",
+            "restored_checkpoints",
+            "post_restore_checkpoints",
+            "post_restore_placement",
+        )
     ):
         raise ValueError("unexpected volume recovery evidence")
 

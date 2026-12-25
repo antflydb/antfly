@@ -19154,7 +19154,7 @@ uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --clus
 uv run --no-project --python 3.12 --with blake3 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 --with cryptography --with blake3 python scripts/kind_encrypted_volumes.py \
   --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-volumes.json
-PYTHONPATH=scripts uv run --no-project --python 3.12 python -m recovery.kind \
+PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
   kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256" --shards 3
 ```
 
@@ -19182,13 +19182,55 @@ duplicates across the catalog and data inventory. At cold reopen the drill
 derives each data root from its on-disk checkpoint and compares the owner
 and envelope hash with the rotation receipt. The live drill checks the root
 format version and CRC and rejects replacement or duplication of a root.
-It observes the applied index for each voter and group before rotation
-and again after recovery. A regression, changed application, pending
-snapshot or restored checkpoint behind its snapshot boundary stops the
-drill. The engine validates the checkpoint checksum and log prefix on
-reopen. The volume report also
-links every source PVC to the rolling inventory and requires distinct
-replacement claims, physical volumes and sealed archive digests.
+The data and volume drills save the settled QuePaxa application
+checkpoints for each shard before, during and after each data restart.
+During the outage, both surviving voters must read the new rows locally
+and advance beyond the highest pre-restart index. The returning voter
+must read those rows locally and reach the highest survivor index before
+the next write. Each isolated reopen must preserve the observed progress.
+The volume drill also checks every restored shard before the first write
+on the replacement disks. Each recovery write must advance every replica
+of every shard.
+
+Before issuing the first batch, wait for complete voter reports from all
+three catalogs. A placement intent can precede the first full report. A
+full refresh can take 60 seconds, so the drill allows up to 120 seconds
+for the complete observation and discards partial rounds. The write
+deadline remains 45 seconds. An unknown commit outcome ends the fixture.
+
+At each data restart, the drill requests a linearizable snapshot from
+each catalog replica before stopping the voter, during the outage and
+after rejoin. Each observation must match the original voter identities
+and placement generations. During the outage the drill ignores only the
+stopped voter's cached heartbeat. It checks all placement intents and the
+original voter fingerprint. It repeats the full check after each catalog
+restart, quorum recovery and volume replacement.
+
+The replay command requires Python `blake3` for data and volume reports.
+It checks checkpoint checksums, application IDs against the WAL owners,
+snapshot boundaries, and matching prefix hashes for each observed log
+position. A cold reopen also verifies the prefix against the log. Reports
+from earlier builds without these checkpoints cannot qualify a new run.
+The volume report links every source PVC to the rolling inventory and
+requires distinct replacement claims, physical volumes and sealed
+archive digests.
+
+On Kubernetes v1.37.0, the stripped Debug Linux arm64 binary
+`2c349093904afe18f0d32f2900a9783c55b6b8cb0d2dbf1aa4dd9289d4ee78b4`
+passed the Lite and three-shard volume drills. For each of the nine
+shard observations during the three voter outages, both survivors advanced and the returning voter reached
+their applied index. The drill reopened all three data voters individually,
+restored 48 envelopes onto six replacement volumes and verified one new
+write per shard after volume restore. Replay rejected copies with a
+missing survivor, stale returning cursor, missing placement report, stale
+post-restore checkpoints or a reused volume claim.
+
+| Local drill | SHA-256 of the report that passed offline replay |
+|---|---|
+| Lite | `ca92f517a3b52ce49715a4867396de92e409502992a2e07aeab12a1e6eb417eb` |
+| Three-shard volume recovery | `24d8170007b36b293f64e7ba7141a5780126a6330901cb7911db3eabd5dfe0b9` |
+
+Earlier local runs used the report format current at the time.
 
 The stripped Debug Linux arm64 binary `5215915b6271` passed catalog
 rotation and Lite recovery on a three-node kind cluster. The catalog

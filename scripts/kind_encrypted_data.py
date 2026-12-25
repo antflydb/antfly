@@ -28,7 +28,17 @@ from urllib.parse import quote
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.evidence import data_root_id
 from recovery.kind import main, rotation_scripts
-from recovery.kind_receipts import checked_groups, data_targets
+from recovery.kind_receipts import (
+    DataProgress,
+    checked_groups,
+    data_targets,
+    data_roster,
+)
+from recovery.replica_roster import (
+    VoterReportsPending,
+    placement_digest,
+    stable_catalog_sample,
+)
 from recovery.quepaxa import (
     CheckpointPrefixes,
     Shard,
@@ -273,6 +283,72 @@ class DataDrill(Drill):
                 return None
         return groups
 
+    def observe_placement(self, offline=None):
+        roster = data_roster(self.groups)
+        # The full local group report cache can live for 60 seconds. Allow
+        # a refresh and catalog propagation without extending write budgets.
+        deadline = time.monotonic() + 120
+        delay = 0.4
+        reason = "not started"
+        while time.monotonic() < deadline:
+            snapshots = []
+            try:
+                for node in NODES:
+                    status, body = request(
+                        self.api,
+                        node,
+                        "POST",
+                        "/internal/v1/catalog/linearizable-snapshot",
+                        {},
+                        request_deadline=deadline,
+                    )
+                    if status in (409, 503):
+                        raise VoterReportsPending("catalog not ready")
+                    if status != 200:
+                        raise RuntimeError(f"unexpected catalog status {status}")
+                    snapshots.append(json.loads(body))
+                placement, reports = stable_catalog_sample(
+                    self.incarnation,
+                    roster,
+                    snapshots,
+                    backend="quepaxa",
+                    offline=offline,
+                )
+            except (
+                TimeoutError,
+                URLError,
+                ConnectionError,
+                VoterReportsPending,
+            ) as exc:
+                # Log only the missing group IDs, never full catalog responses.
+                missing = {}
+                for endpoint, snap in zip(NODES, snapshots):
+                    statuses = {
+                        store["store_id"]: {
+                            r["group_id"] for r in store.get("group_statuses", [])
+                        }
+                        for store in snap["stores"]
+                    }
+                    for peer in DATA:
+                        if peer != offline and (
+                            absent := set(self.groups) - statuses.get(peer, set())
+                        ):
+                            missing[endpoint, peer] = sorted(absent)
+                detail = (
+                    f"{type(exc).__name__} at catalog {node}, missing groups {missing}"
+                )
+                if reason != detail:
+                    print(detail, file=sys.stderr, flush=True)
+                    reason = detail
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                delay = min(3, delay * 2)
+                continue
+            if placement != getattr(self, "data_placement", placement):
+                raise RuntimeError("kind placement generation changed")
+            self.data_placement = placement
+            return reports
+        raise TimeoutError(f"waiting for complete kind voter placements: {reason}")
+
     def check_rows(self, node, *, local=False):
         for key, expected in self.docs.items():
             deadline = time.monotonic() + 45
@@ -342,7 +418,7 @@ class DataDrill(Drill):
             if current in self.forwards:
                 self.check_rows(current)
 
-    def stores(self, node):
+    def stores(self, node, *, capture=None):
         root = "/disk/replicas"
 
         def read(path):
@@ -359,12 +435,14 @@ class DataDrill(Drill):
             raise RuntimeError("changed or duplicate voter root")
         applications = {}
         indexes = {}
+        cursors = {}
         for group in self.groups:
             cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
             app, index = applied_checkpoint(cursor, group)
             if index < self.applied_indexes.get((node, group), 0):
                 raise RuntimeError("voter checkpoint regressed")
             self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
+            cursors[str(group)] = cursor.hex()
             applications[group] = app
             indexes[node, group] = index
         if applications != getattr(self, "applications", applications):
@@ -375,7 +453,15 @@ class DataDrill(Drill):
         self.applications = applications
         self.data_roots[node] = identity
         self.applied_indexes.update(indexes)
+        if capture is not None:
+            capture[str(node)] = cursors
         return targets
+
+    def capture_data_checkpoints(self):
+        capture = {}
+        for node in DATA:
+            self.stores(node, capture=capture)
+        return capture
 
     def rotation(self, node):
         if node in NODES:
@@ -391,20 +477,39 @@ class DataDrill(Drill):
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
         return dict(
-            verified, **self.group_fields(), local_rows_per_voter=len(self.docs)
+            verified,
+            **self.group_fields(),
+            local_rows_per_voter=len(self.docs),
+            placement_reports=self.observe_placement(),
         )
 
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
         name = f"voter-{node}"
-        self.targets = self.stores(node)
+        captures = {"before": {}, "during": {}}
+        placements = {"before": self.observe_placement()}
+        for voter in DATA:
+            targets = self.stores(voter, capture=captures["before"])
+            if voter == node:
+                self.targets = targets
         self.disconnect(node)
         run(self.kube + ["delete", "pod", name, "--wait=true"])
         self.write(next(n for n in DATA if n != node))
+        for voter in DATA:
+            if voter != node:
+                self.check_rows(voter, local=True)
+                self.stores(voter, capture=captures["during"])
+        placements["during"] = self.observe_placement(offline=node)
         receipts = self.restart_rotation(node, self.targets)
-        self.check_rows(node)
+        self.check_rows(node, local=True)
+        placements["after"] = self.observe_placement()
+        captures["after"] = self.capture_data_checkpoints()
+        DataProgress(self.applications).restart(captures, node)
         self.write(node)
         self.complete_rotation(node, receipts)
+        self.checkpoints[-1].update(
+            data_checkpoints=captures, placement_reports=placements
+        )
 
     def cold_reopen(self):
         # Drain each projection before removing quorum. No peer can supply
@@ -426,10 +531,16 @@ class DataDrill(Drill):
             self.connect(node)
             if self.pvc_uid(node) != self.claims[node]:
                 raise RuntimeError("data PVC replaced")
-            self.verify_envelopes(node, self.stores(node))
+            capture = {}
+            self.verify_envelopes(node, self.stores(node, capture=capture))
             self.check_rows(node, local=True)
             verified.append(
-                dict(voter=node, pvc_uid=self.claims[node], local_rows=len(self.docs))
+                dict(
+                    voter=node,
+                    pvc_uid=self.claims[node],
+                    local_rows=len(self.docs),
+                    data_checkpoints=capture,
+                )
             )
             self.disconnect(node)
             run(self.kube + ["delete", "pod", name, "--wait=true"])
@@ -456,6 +567,9 @@ class DataDrill(Drill):
         if int(self.receipts[self.physical]) != self.table_id:
             raise RuntimeError("unexpected table identity")
         self.check()
+        # Placement intents can precede an admitted voter set. Do not issue
+        # the first multi-shard write until every serving voter has reported.
+        self.observe_placement()
         self.write(4)
         self.verify_fleet()
         for node in DATA:
@@ -475,7 +589,7 @@ class DataDrill(Drill):
             self.connect(node)
             self.check_rows(node)
         self.write(DATA[0])
-        self.verify_fleet()
+        final = self.verify_fleet()
         return {
             "audit": "kind-data-rotation",
             "status": "verified",
@@ -490,6 +604,12 @@ class DataDrill(Drill):
             "cold_catalog": recovery,
             "isolated_reopens": isolated,
             "post_recovery_writes": self.shards,
+            "data_placement": self.data_placement,
+            "placement_sha256": placement_digest(
+                self.incarnation, data_roster(self.groups), self.data_placement
+            ),
+            "post_recovery_placement": final["placement_reports"],
+            "post_recovery_checkpoints": self.capture_data_checkpoints(),
         }
 
 

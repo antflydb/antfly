@@ -668,6 +668,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
         drill, "placement", lambda: (10,) if fault == "placement" else (9,)
     )
     monkeypatch.setattr(drill, "snapshot", lambda node: {"docs": 41})
+    monkeypatch.setattr(drill, "observe_placement", lambda: {"9": {}})
     receipts = [{"store_id": "original" if fault == "reused" else "other"}]
     if fault:
         with pytest.raises(RuntimeError):
@@ -684,6 +685,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
                 tables=1,
                 group=9,
                 local_rows_per_voter=2,
+                placement_reports={"9": {}},
             )
         ]
         assert drill.evidence[-1] == receipts[0]
@@ -1159,6 +1161,82 @@ def test_saved_fleet_rejects_substituted_control():
         qualify_report(row, None)
 
 
+def data_cursor(group, app, index, prefix=b"h"):
+    import struct
+
+    payload = b"QPC4" + struct.pack("<QQQ", group, app, index) + prefix * 32
+    return (payload + blake3(payload).digest()).hex()
+
+
+def add_checkpoints(report):
+    groups = report["groups"] if "groups" in report else [report["group"]]
+
+    from recovery.kind_receipts import data_roster
+    from recovery.replica_roster import placement_digest, voter_set_fingerprint
+
+    roster = data_roster(groups)
+    report["data_placement"] = dict(
+        backend="quepaxa",
+        generations={g: {n: 1 for n in r["voters"]} for g, r in roster.items()},
+    )
+    report["placement_sha256"] = placement_digest(
+        "ab" * 16, roster, report["data_placement"]
+    )
+
+    def placements(offline=None):
+        return {
+            str(g): {
+                str(n): dict(
+                    group_id=g,
+                    relocation_generation=1,
+                    local_voter=True,
+                    voter_set_known=True,
+                    voter_set_fingerprint=list(voter_set_fingerprint([4, 5, 6])),
+                    joint_consensus=False,
+                    transition_pending=False,
+                    voter_count=3,
+                    raft_membership_index=0,
+                    raft_applied_index=0,
+                    raft_term=0,
+                    local_leader=False,
+                )
+                for n in (4, 5, 6)
+                if n != offline
+            }
+            for g in groups
+        }
+
+    report["post_recovery_placement"] = placements()
+    for check in report["rolling_checks"][3:]:
+        check["placement_reports"] = placements()
+
+    def sample(nodes, index):
+        return {
+            str(n): {
+                str(g): data_cursor(g, 17 + i, index) for i, g in enumerate(groups)
+            }
+            for n in nodes
+        }
+
+    for i, check in enumerate(report["rolling_checks"][:3]):
+        node = check["voter"]
+        check["placement_reports"] = dict(
+            before=placements(), during=placements(node), after=placements()
+        )
+        check["data_checkpoints"] = dict(
+            before=sample((4, 5, 6), 10 + i * 2),
+            during=sample({4, 5, 6} - {node}, 11 + i * 2),
+            after=sample((4, 5, 6), 11 + i * 2),
+        )
+    report["post_recovery_checkpoints"] = sample((4, 5, 6), 17)
+    if report["audit"] == "kind-volume-recovery":
+        report["post_restore_placement"] = placements()
+        report["restored_checkpoints"] = sample((4, 5, 6), 17)
+        report["post_restore_checkpoints"] = sample((4, 5, 6), 18)
+    for row in report["isolated_reopens"]:
+        row["data_checkpoints"] = sample([row["voter"]], 16)
+
+
 def fleet_report(audit="kind-volume-recovery"):
     catalog = audit == "kind-catalog-rotation"
     voters = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
@@ -1218,6 +1296,8 @@ def fleet_report(audit="kind-volume-recovery"):
                 for n in range(1, 7)
             ],
         )
+    if "isolated_reopens" in report:
+        add_checkpoints(report)
     return add_receipts(report)
 
 
@@ -1385,6 +1465,8 @@ def multi_volume_report():
     ):
         report[key] *= 3
     report["restored_envelopes"] = 48
+    if "isolated_reopens" in report:
+        add_checkpoints(report)
     return add_receipts(report)
 
 
@@ -1868,3 +1950,169 @@ def test_checkpoint_checksum_covers_position_and_snapshot(tag, monkeypatch):
     monkeypatch.setitem(sys.modules, "blake3", None)
     with pytest.raises(ValueError, match="requires blake3"):
         applied_checkpoint(raw, 12)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "offline",
+        "lost_peer",
+        "shard",
+        "checksum",
+        "prefix",
+        "app",
+        "regressed",
+        "no_write",
+        "behind",
+        "cold",
+        "catalog",
+    ],
+)
+def test_kind_replays_data_checkpoints(fault):
+    report = multi_volume_report()
+    check = report["rolling_checks"][1]
+    cuts = check["data_checkpoints"]
+    if fault == "missing":
+        del check["data_checkpoints"]
+    elif fault == "offline":
+        cuts["during"]["5"] = cuts["before"]["5"]
+    elif fault == "lost_peer":
+        del cuts["during"]["4"]
+    elif fault == "shard":
+        del cuts["after"]["6"]["25"]
+    elif fault == "checksum":
+        cuts["during"]["4"]["13"] = data_cursor(13, 17, 13)[:-2] + "ff"
+    elif fault == "prefix":
+        cuts["after"]["5"]["13"] = data_cursor(13, 17, 13, b"x")
+    elif fault == "app":
+        cuts["after"]["5"]["13"] = data_cursor(13, 18, 13)
+    elif fault == "regressed":
+        cuts["before"]["4"]["13"] = data_cursor(13, 17, 10)
+    elif fault == "no_write":
+        cuts["during"]["4"]["13"] = cuts["before"]["4"]["13"]
+    elif fault == "behind":
+        cuts["after"]["5"]["13"] = cuts["before"]["5"]["13"]
+    elif fault == "cold":
+        report["isolated_reopens"][1]["data_checkpoints"]["5"]["9"] = data_cursor(
+            9, 18, 14
+        )
+    elif fault == "catalog":
+        report["rolling_checks"][3]["data_checkpoints"] = cuts
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["post_recovery_checkpoints", "restored_checkpoints", "post_restore_checkpoints"],
+)
+def test_each_kind_volume_requires_checkpoint_progress(field):
+    report = multi_volume_report()
+    report[field]["6"]["25"] = data_cursor(
+        25, 19, 17 if field == "post_restore_checkpoints" else 16
+    )
+    with pytest.raises(ValueError, match="progress|advance"):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["digest", "offline", "survivor", "changed", "catalog", "restored", "recovered"],
+)
+def test_kind_replays_all_placement_boundaries(fault):
+    report = multi_volume_report()
+    reports = report["rolling_checks"][1]["placement_reports"]
+    if fault == "digest":
+        report["placement_sha256"] = "f" * 64
+    elif fault == "offline":
+        reports["during"]["9"]["5"] = reports["before"]["9"]["5"]
+    elif fault == "survivor":
+        del reports["during"]["13"]["4"]
+    elif fault == "changed":
+        reports["after"]["9"]["5"]["relocation_generation"] += 1
+    elif fault == "catalog":
+        del report["rolling_checks"][-1]["placement_reports"]["25"]
+    elif fault == "restored":
+        report["post_restore_placement"]["13"]["6"]["voter_count"] = 2
+    elif fault == "recovered":
+        del report["post_recovery_placement"]["25"]
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+def test_kind_placement_restarts_partial_round_and_pins_generations(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.groups = (17,)
+    reports = fleet_report()["post_recovery_placement"]["17"]
+    generation = 1
+    calls = []
+
+    def request(api, node, method, path, body, *, request_deadline):
+        calls.append(node)
+        voters = [v for v in data.DATA if v != 5]
+        if len(calls) == 2:
+            voters.remove(4)
+        snapshot = dict(
+            status=dict(metadata_incarnation=drill.incarnation),
+            stores=[
+                dict(
+                    store_id=v,
+                    group_statuses=[
+                        dict(reports[str(v)], relocation_generation=generation)
+                    ],
+                )
+                for v in voters
+            ],
+            placement_intents=[
+                dict(
+                    record=dict(group_id=17, local_node_id=v),
+                    store_id=v,
+                    peer_node_ids=list(data.DATA),
+                    learner_node_ids=[],
+                    serving_state="serving",
+                    relocation_generation=generation,
+                )
+                for v in data.DATA
+            ],
+        )
+        return 200, json.dumps(snapshot)
+
+    monkeypatch.setattr(data, "request", request)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    assert set(drill.observe_placement(offline=5)["17"]) == {"4", "6"}
+    assert calls == [1, 2, 3] * 2
+    generation = 2
+    with pytest.raises(RuntimeError, match="generation changed"):
+        drill.observe_placement(offline=5)
+
+
+def test_kind_waits_for_complete_placements_before_first_write(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.physical = "docs"
+    monkeypatch.setattr(drill, "start", lambda: None)
+    monkeypatch.setattr(drill, "call", lambda *args: (201, b'{"table_id":41}'))
+    monkeypatch.setattr(drill, "placement", lambda: (17,))
+    monkeypatch.setattr(drill, "pvc_uid", str)
+    monkeypatch.setattr(drill, "snapshot", lambda _: {"docs": 41})
+    monkeypatch.setattr(drill, "check", lambda: None)
+    monkeypatch.setattr(drill, "write", lambda _: pytest.fail("premature write"))
+    now = [0.0]
+    deadlines = []
+    monkeypatch.setattr(data.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        data.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def pending(*args, request_deadline):
+        deadlines.append(request_deadline)
+        return 503, b""
+
+    monkeypatch.setattr(data, "request", pending)
+    with pytest.raises(TimeoutError, match="placements"):
+        drill.exercise()
+    assert now[0] == 120 and set(deadlines) == {120}

@@ -18,8 +18,20 @@
 import re
 
 from recovery.index_controls import WAL_CONTROLS
+from recovery.replica_roster import (
+    check_placement_sample,
+    check_restart_cut,
+    placement_digest,
+)
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
-from recovery.quepaxa import Shard, catalog_targets, data_directories, data_store_count
+from recovery.quepaxa import (
+    CheckpointPrefixes,
+    Shard,
+    applied_checkpoint,
+    catalog_targets,
+    data_directories,
+    data_store_count,
+)
 
 
 def data_groups(report):
@@ -183,3 +195,103 @@ def verify_receipts(report):
         _verify_targets(
             index, node, data_targets(node, incarnation, applications, root)
         )
+
+    return bytes.fromhex(incarnation).decode("ascii"), applications
+
+
+class DataProgress:
+    """Replay the per-shard application cursors of one kind data drill."""
+
+    def __init__(self, applications):
+        self.applications = applications
+        self.prefixes = CheckpointPrefixes()
+        self.positions = {}
+
+    def sample(self, reports, nodes):
+        if not isinstance(reports, dict) or reports.keys() != {str(n) for n in nodes}:
+            raise ValueError("wrong kind checkpoint voter roster")
+        positions = {}
+        for node in nodes:
+            rows = reports[str(node)]
+            if not isinstance(rows, dict) or rows.keys() != {
+                str(g) for g in self.applications
+            }:
+                raise ValueError("wrong kind checkpoint shard roster")
+            for group, expected in self.applications.items():
+                encoded = rows[str(group)]
+                if (
+                    not isinstance(encoded, str)
+                    or len(encoded) not in (184, 264)
+                    or not re.fullmatch("[0-9a-f]+", encoded)
+                ):
+                    raise ValueError("malformed kind application checkpoint")
+                raw = bytes.fromhex(encoded)
+                app, index = applied_checkpoint(raw, group)
+                if (
+                    app != expected
+                    or not index
+                    or index < self.positions.get((node, group), 0)
+                ):
+                    raise ValueError("wrong kind checkpoint application or progress")
+                self.prefixes.observe(Shard(group, app), index, raw[28:60])
+                positions[node, group] = index
+        self.positions.update(positions)
+        return positions
+
+    def after_write(self, reports):
+        prior = self.positions.copy()
+        current = self.sample(reports, (4, 5, 6))
+        if any(index <= prior[key] for key, index in current.items()):
+            raise ValueError("kind shard did not advance after recovery write")
+
+    def restart(self, captures, voter):
+        if not isinstance(captures, dict) or captures.keys() != {
+            "before",
+            "during",
+            "after",
+        }:
+            raise ValueError("missing kind data restart checkpoints")
+        nodes = (4, 5, 6)
+        peers = [node for node in nodes if node != voter]
+        before = self.sample(captures["before"], nodes)
+        during = self.sample(captures["during"], peers)
+        after = self.sample(captures["after"], nodes)
+        for group in self.applications:
+            # The fixture writes to every shard with exactly one voter stopped.
+            prior = max(before[node, group] for node in nodes)
+            cuts = [during[node, group] for node in peers]
+            if min(cuts) <= prior or after[voter, group] < max(cuts):
+                raise ValueError("kind voter missed the offline write")
+
+
+def data_roster(groups):
+    return {str(group): dict(voters=["4", "5", "6"], quorum=2) for group in groups}
+
+
+def verify_data_placement(report, groups, incarnation):
+    """Bind all the rotation samples to a single QuePaxa membership."""
+    placement = report["data_placement"]
+    roster = data_roster(groups)
+    digest = placement_digest(incarnation, roster, placement)
+    if placement["backend"] != "quepaxa" or digest != report["placement_sha256"]:
+        raise ValueError("unexpected kind placement")
+    stage = dict(groups=roster, placement=placement)
+    for row in report["rolling_checks"]:
+        reports = row.get("placement_reports")
+        if row["voter"] in (4, 5, 6):
+            if not isinstance(reports, dict) or reports.keys() != {
+                "before",
+                "during",
+                "after",
+            }:
+                raise ValueError("missing kind placement samples")
+            before = check_placement_sample(reports["before"], stage)
+            after = check_placement_sample(reports["after"], stage, before)
+            check_restart_cut(
+                before, reports["during"], after, stage, str(row["voter"])
+            )
+        else:
+            check_placement_sample(reports, stage)
+    check_placement_sample(report["post_recovery_placement"], stage)
+    if report["audit"] == "kind-volume-recovery":
+        check_placement_sample(report["post_restore_placement"], stage)
