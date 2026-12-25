@@ -1011,8 +1011,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
+@pytest.mark.parametrize("conflict", [False, True])
 def test_pdf_grounded_review_resumes_with_frozen_literal(
-    stateful_api, pdf_ocr_e2e_server
+    stateful_api, pdf_ocr_e2e_server, conflict
 ):
     api, server = stateful_api, pdf_ocr_e2e_server
     table = f"pdf_preserve_{time.time_ns()}"
@@ -1089,6 +1090,9 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
 
     previous = 0
     for attempt in range(3):
+        if conflict and attempt == 2:
+            # Only the resumed alternate conflicts with the page stamp.
+            server.whole_page_text = "Office schedule AB12345679"
         result = api.post(endpoint, selection)
         assert result["reprocessed"] == 1, result
         current = wait_until(published, timeout_s=60)
@@ -1116,7 +1120,14 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert page["text"] == original
     provenance = page["provenance"]
     assert provenance["method"] == "ocr_retained"
-    assert provenance["quality"]["status"] == "accepted"
+    if conflict:
+        assert provenance["ocr_recovery"]["outcome"] == "rejected"
+        assert "reference_mismatch" in provenance["extraction_warning"]
+        assert provenance["quality"]["status"] == "needs_review"
+        assert provenance["quality"]["reasons"] == ["literal_disagreement"]
+        assert provenance["tasks"]["ocr"] == "partial"
+    else:
+        assert provenance["quality"]["status"] == "accepted"
     assert not provenance["quality"]["human_verified"]
     assert provenance["ocr_recovery"]["calls"] == 1
     assert api.post(endpoint, selection)["skipped"] == 1

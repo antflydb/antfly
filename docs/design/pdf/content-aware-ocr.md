@@ -348,7 +348,10 @@ direction. Agreement with a reader requires a complete identifier token.
 Never splice an alternate suggestion or barcode into literal text.
 An interrupted alternate keeps its primary and continuation slot. When
 a terminal crop error would discard eligible frozen text, retain that
-reading and the failed recovery receipt and require review.
+reading and the failed recovery receipt and require review. Rejected and
+partial alternates also require review. A crop with a conflicting stamp
+can be rejected before the conflict reaches the primary text, so matching
+the primary against the frozen transcript alone cannot clear the flag.
 
 Localized label reads use at most 1,024 output tokens, including a crop
 selected after routing a full-page retry. Keep the original prompt mode.
