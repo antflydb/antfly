@@ -347,6 +347,25 @@ pub fn gemmAttentionWorkspace(tile: usize, span: usize, keys: usize, heads: usiz
     return (tile * span * heads + keys * kv_heads * head_dim * 2 + tile * heads * head_dim * 2) * @sizeOf(f32);
 }
 
+/// Past its workspace, Metal's grouped GEMM planner attends one KV head at a
+/// time. CUDA plans its own workspace, and its flash graph needs the whole
+/// grouped call: a split call has one KV head and never qualifies.
+pub fn attendsPerKvHead(kind: @import("../graph/backend_contracts.zig").BackendKind, strategy: @FieldType(ops.SegmentAttentionGrouped, "metal_strategy"), tile: usize, span: usize, keys: usize, heads: usize, kv_heads: usize, head_dim: usize) bool {
+    return kind == .metal and strategy == .gemm and kv_heads > 1 and
+        gemmAttentionWorkspace(tile, span, keys, heads, kv_heads, head_dim) > gemm_attention_workspace_cap and
+        gemmAttentionWorkspace(tile, span, keys, heads / kv_heads, 1, head_dim) <= gemm_attention_workspace_cap;
+}
+
+test "only Metal attends a long Decider segment one KV head at a time" {
+    // Decider's full-attention layers: 16 query heads over 4 KV heads of 256.
+    // At 16,384 tokens the grouped call outgrows the 256 MiB GEMM workspace.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 8192, 8192, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 16384, 16384, 16, 4, 256));
+    // CUDA split this call too, so its cuDNN flash graph never ran past 8,192 keys.
+    try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 16384, 16384, 16, 4, 256));
+    try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 16384, 16384, 16, 4, 256));
+}
+
 const LayerStep = struct { layer: usize, save_input: bool = false, interpolate: bool = false };
 
 /// Logical visits to the physical layers. Each Euler pass captures its own
@@ -820,10 +839,7 @@ const Forward = struct {
         if (gemmAttentionWorkspace(@min(queries.count, default_tile), span, n, heads, kv_heads, head_dim) > gemm_attention_workspace_cap)
             grouped.metal_query_tile = 128;
         const op = cb.vtable.segmentAttentionGrouped orelse return error.GlideAttentionUnavailable;
-        if (grouped.metal_strategy == .gemm and kv_heads > 1 and
-            gemmAttentionWorkspace(narrow_tile, span, n, heads, kv_heads, head_dim) > gemm_attention_workspace_cap and
-            gemmAttentionWorkspace(narrow_tile, span, n, heads / kv_heads, 1, head_dim) <= gemm_attention_workspace_cap)
-        {
+        if (attendsPerKvHead(cb.kind(), grouped.metal_strategy, narrow_tile, span, n, heads, kv_heads, head_dim)) {
             if (try self.attentionPerKvHead(op, q, k, v, grouped, heads, kv_heads, head_dim)) |result| return result;
         }
         if (try op(cb.ptr, q, k, v, &grouped)) |result| return result;
