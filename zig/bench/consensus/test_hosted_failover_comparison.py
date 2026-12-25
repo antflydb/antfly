@@ -214,11 +214,15 @@ class ComparisonTests(unittest.TestCase):
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
+                + "warning: data read-index wait failed error=ReadIndexTimeout\n" * 40
+                + "info: antfly_stall_lookup phase=lookup_unavailable err=StorageBusy\n"
                 + "warning: data raft document apply deferred\n" * 100
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
             self.assertEqual(len(report["refusals"]), 8)
+            self.assertEqual(len(report["reads"]), 12)
+            self.assertIn("StorageBusy", report["reads"][-1])
 
     def test_cold_reader_keeps_connections_per_gateway_and_closes_failed_get(self):
         reader = ColdReader()
@@ -377,6 +381,27 @@ class ComparisonTests(unittest.TestCase):
         )
         for d in diagnostics:
             self.assertEqual(d["attempted"], {"count": 1})
+
+    def test_failed_read_before_cut_keeps_original_error(self):
+        process = Mock()
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response",
+                return_value=(201, b'{"status":"committed","inserted":1}', {}),
+            ),
+            patch(
+                "hosted_catalog_recovery.read_mixed_document",
+                side_effect=TimeoutError("read timed out"),
+            ),
+            self.assertRaisesRegex(
+                AssertionError,
+                "Crash read failed.*survivor.*'acknowledged': True.*'start_ms_from_crash': None.*read timed out",
+            ),
+        ):
+            measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        process.kill.assert_not_called()
 
     def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
         killed = Event()

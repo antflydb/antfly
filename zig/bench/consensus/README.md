@@ -24,6 +24,46 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+### 256 KiB documents during voter loss
+
+On December 25, 2026 the harness at `91a74a7ee1` ran on a shared macOS arm64
+host with stripped ReleaseFast servers. The candidate SHA-256 was
+`86ffd99ddaace0271ecc8727264e414610c3d1a9fbeaed49839073445abf8e03`.
+The earlier server was the build at `43e2621c17` described below.
+
+```sh
+cd zig
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-peer-frames/antfly bench/consensus/results/paired-1229 \
+  --profile public_voter_crash --pairs-per-client 12 --crash-payload-bytes 262144 --rounds 2
+```
+
+Each trial used 16 clients and 192 distinct keys with default full-text
+indexing, write acknowledgements and ReadIndex GETs. The harness killed the
+writer during traffic and checked each recovered payload on both cold survivors.
+The first complete blocks (`results/paired-1229` and `results/paired-1230`)
+give two trials per row in reversed order. Rates, latencies and voter resource
+samples are medians of trial statistics. Resume measures the first acknowledged
+write dispatched after the kill. Recovered counts sum acknowledged keys.
+
+| Server | Engine | Ack/s | Write p99 ms | GET p99 ms | Resume ms | CPU s | Peak RSS MiB | Recovered |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 91a74a7ee1 | Raft | 20.1 | 1039.7 | 5150.9 | 3592.1 | 16.5 | 2382.1 | 383/383 |
+| 91a74a7ee1 | QuePaxa | 43.4 | 734.5 | 287.4 | 139.8 | 11.7 | 2546.7 | 366/366 |
+| 43e2621c17 | Raft | 19.4 | 535.9 | 5779.3 | 3717.8 | 16.3 | 2033.2 | 375/375 |
+| 43e2621c17 | QuePaxa | 40.5 | 1071.2 | 278.6 | 150.6 | 12.2 | 2510.9 | 381/381 |
+
+One additional unacknowledged Raft key was visible and survived cold recovery
+on the candidate. The remaining 30 unacknowledged keys were absent. The small
+samples and shared host limit performance conclusions.
+
+**Repeat failures** prevent qualification. Raft GETs exhausted the eight-second
+budget on both builds (`paired-1231`, `paired-1232`, `paired-1233`). Two further
+diagnostic runs with stall tracing also failed. In `paired-1235` an acknowledged
+key received eight temporary refusals over 8009 ms starting 3844 ms before
+the crash. Those blocks stopped early and are excluded from the medians.
+The failures occurred during live verification, before cold recovery.
+
 ### Matched release trials at `43e2621c17`
 
 On December 25, 2026 all 24 trials passed cold verification using the

@@ -1192,33 +1192,64 @@ def measure_public_voter_crash(
             acknowledged, attempts = write(key, count, alternate)
             write_retries += attempts
             started = time.monotonic_ns()
-            visible, retries = read_mixed_document(
-                reader,
-                key,
-                count,
-                indexed,
-                allow_absent=not acknowledged,
-                payload_bytes=payload_bytes,
-            )
+            try:
+                visible, retries = read_mixed_document(
+                    reader,
+                    key,
+                    count,
+                    indexed,
+                    allow_absent=not acknowledged,
+                    payload_bytes=payload_bytes,
+                )
+            except Exception as exc:
+                ended = time.monotonic_ns()
+                with lock:
+                    fault = cut
+                details = {
+                    "key": key,
+                    "reader": reader,
+                    "acknowledged": acknowledged,
+                    "elapsed_ms": round((ended - started) / 1e6, 3),
+                    "start_ms_from_crash": None
+                    if fault is None
+                    else round((started - fault) / 1e6, 3),
+                }
+                raise AssertionError(f"Crash read failed {details}: {exc}") from exc
             read_retries.update(retries)
             receipts.append(CrashRead(key, count, acknowledged, visible))
             reads.append(time.monotonic_ns() - started)
         return receipts, reads, write_retries, read_retries
+
+    # A failed client can make the halfway cut unreachable. Preserve
+    # its error instead of reporting an unrelated fault-driver timeout.
+    failures = []
+
+    def observe_failure(future):
+        if future.exception() is not None:
+            with ready_to_crash:
+                failures.append(future)
+                ready_to_crash.notify()
 
     with (
         sample_voters(voters) as resources,
         ThreadPoolExecutor(max_workers=clients) as pool,
     ):
         futures = [pool.submit(client, index) for index in range(clients)]
+        for future in futures:
+            future.add_done_callback(observe_failure)
         started = time.monotonic_ns()
         barrier.wait()
         # The halfway acknowledgement may drain the last write while all
         # clients read. Wait for the next dispatch and kill under the same lock.
         with ready_to_crash:
             assert ready_to_crash.wait_for(
-                lambda: len(acknowledgements) >= crash_after and in_flight > 0,
+                lambda: (
+                    failures or (len(acknowledgements) >= crash_after and in_flight > 0)
+                ),
                 timeout=60,
             ), "no active write after the acknowledgement cut"
+            if failures:
+                failures[0].result()
             assert writer_process.poll() is None, (
                 "initial writer exited before the fault"
             )
@@ -1289,10 +1320,16 @@ def write_failure_evidence(path):
     # they cannot crowd out the smaller number of uncertain outcomes.
     refused = deque(maxlen=8)
     unknown = deque(maxlen=16)
+    reads = deque(maxlen=12)
     try:
         with path.open(errors="replace") as stream:
             for line in stream:
-                if "data raft pre-admission failed" in line:
+                if (
+                    "antfly_stall_lookup " in line
+                    or "data read-index wait failed" in line
+                ):
+                    reads.append(line.strip()[:512])
+                elif "data raft pre-admission failed" in line:
                     refused.append(line.strip()[:512])
                 elif any(
                     marker in line
@@ -1307,7 +1344,10 @@ def write_failure_evidence(path):
                     unknown.append(line.strip()[:512])
     except OSError as err:
         return {"error": str(err)}
-    return {"refusals": list(refused), "unconfirmed": list(unknown)}
+    evidence = {"refusals": list(refused), "unconfirmed": list(unknown)}
+    if reads:
+        evidence["reads"] = list(reads)
+    return evidence
 
 
 class UnconfirmedIncrement(AssertionError):
