@@ -15080,6 +15080,17 @@ can clear the predecessor primary key while the missing disk still
 blocks fleet retirement. This drill does not attest the joint phase
 between the old and replacement rosters.
 
+The [restart file check](../scripts/recovery/restart_files.py) also
+inspects the table directories beside each enrolled replica WAL and
+each indexed table store. It checks newly published enrollments, staged
+tables and journals, imported generations and frozen checkpoints against
+the voter key index. It pins the directory listings through the live
+observation so a new generation appearing during that check invalidates
+the decision. Persistent generation locks and empty cleanup directories
+are allowed. Pending cleanup requires a fresh check after it finishes.
+This check skips index pages and journal segments. The stopped inventory
+audit remains responsible for those contents.
+
 With CLI `2d6db291c15d`, the fresh membership checks passed on encrypted
 APFS in four graph restarts, both chunked disk replacements and the
 QuePaxa document and relational archive rotation drills. The two archive

@@ -1966,3 +1966,89 @@ def test_raft_placement_cli_reconciles_joint_exit_atomically(tmp_path, capsys, f
         with pytest.raises(SystemExit):
             main(split)
         assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "node-1/raft-log/state-wal",
+        "node-1/wal",
+        "table-db",
+        "table-db/change_journal",
+    ],
+)
+@pytest.mark.parametrize(
+    "appearing",
+    [
+        "table-directory-key.enrolled",
+        "table-db.restore-stage-a-b/directory.key",
+        "table-db/change_journal.restore-stage-1-a/directory.key",
+        "table-db/frozen-archive-" + "ab" * 32 + "/directory.key",
+        "table-db.frozen-import-" + "cd" * 32 + "/directory.key",
+        "table-db.frozen-import-"
+        + "cd" * 32
+        + ".generation-images/"
+        + "ef" * 32
+        + "/directory.key",
+    ],
+)
+def test_restart_observes_new_peer_table_generations(tmp_path, origin, appearing):
+    from recovery.generations import current_generations
+
+    group = tmp_path / "disk/group-17"
+    key = group / origin / "directory.key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"approved key")
+    sha = hashlib.sha256(key.read_bytes()).hexdigest()
+    item = dict(
+        ref="peer",
+        format="directory_key",
+        owner="peer",
+        path=str(key.relative_to(tmp_path)),
+        sha256=sha,
+    )
+    inventory = tmp_path / "scope.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [scope])
+    index = {
+        "successor": [
+            dict(
+                cluster="primary",
+                voter="1",
+                scope_id="local",
+                ref="peer",
+                envelope_sha256=sha,
+            )
+        ]
+    }
+    table = group / "table-db"
+    indexes = table / "indexes/text/wal"
+    indexes.mkdir(parents=True)
+    (group / "table-db.antfly-generation.lock").touch()
+    (group / "table-db.antfly-generation-prepare.lock").touch()
+    cleanup = group / "table-db.antfly-generation-cleanup-v1"
+    cleanup.mkdir()
+    prior = files.check("primary", ["1"], index)
+    intent = cleanup / "pending.json"
+    intent.touch()
+    assert not current_generations(prior)
+    with pytest.raises(ValueError, match="unresolved restart table generation control"):
+        files.check("primary", ["1"], index)
+    intent.unlink()
+    observed = files.check("primary", ["1"], index)
+    (indexes / "new.log").write_bytes(b"ordinary segment")
+    if origin.endswith("change_journal"):
+        key.with_name("active.log").write_bytes(b"ordinary journal")
+    assert current_generations(observed)
+    new = group / appearing
+    new.parent.mkdir(parents=True, exist_ok=True)
+    new.write_bytes(b"new generation")
+    assert not current_generations(observed)
+    with pytest.raises(ValueError, match="unlisted restart table"):
+        files.check("primary", ["1"], index)

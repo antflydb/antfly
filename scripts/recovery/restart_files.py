@@ -20,7 +20,7 @@ import stat
 from pathlib import Path
 
 from .authority import pin_file, read_bytes
-from .evidence import file_generation, pin_inventory_file
+from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
 from .generations import current_generations, path_absent
 from .key_dependency import validate_wal_owner
 from .quepaxa_journals import (
@@ -29,7 +29,7 @@ from .quepaxa_journals import (
     TRANSFER_NAMES,
     transfer_member,
 )
-from .replica_directories import replica_wal_path
+from .replica_directories import replica_table_path, replica_wal_path
 from .retained_inventory import inventory
 
 
@@ -60,6 +60,76 @@ def _check_quepaxa_group(directory, observed):
     observed.add((directory, file_generation(info)))
     if any(transfer_member(item.name) for item in directory.iterdir()):
         raise ValueError("unlisted QuePaxa restart transfer")
+
+
+def _check_table_group(group, files, observed):
+    """Check enrollment boundaries without walking index pages or WAL segments."""
+    pending = [group]
+    while pending:
+        directory = pending.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid restart table directory")
+        observed.add((directory, file_generation(info)))
+        for path in directory.iterdir():
+            name = path.name
+            if (
+                directory == group
+                and not name.startswith("table-db")
+                and name != "table-directory-key.enrolled"
+            ):
+                continue
+            if name == "directory.key":
+                if path not in files:
+                    raise ValueError("unlisted restart table envelope")
+                continue
+            if required := enrollment_envelopes(path):
+                marker = path.lstat()
+                if not stat.S_ISREG(marker.st_mode) or any(
+                    key not in files for key in required
+                ):
+                    raise ValueError("unlisted restart table enrollment")
+                observed.add((path, file_generation(marker)))
+                continue
+            if (
+                directory == group
+                and name.startswith("table-db.frozen-import-")
+                and name.endswith(".generation-images")
+            ):
+                pending.append(path)
+                continue
+            if not (
+                directory == group
+                or directory.name.endswith(".generation-images")
+                or name.startswith(("frozen-archive-", "change_journal"))
+            ):
+                continue
+            # Generation exchange leaves locks and an empty cleanup
+            # directory behind. A pending cleanup can still retire a cut.
+            prefix, sep, suffix = name.rpartition(".antfly-generation")
+            if sep and prefix and replica_table_path(directory / prefix)[1]:
+                info = path.lstat()
+                if suffix in (".lock", "-prepare.lock") and stat.S_ISREG(info.st_mode):
+                    continue
+                if suffix == "-cleanup-v1" and stat.S_ISDIR(info.st_mode):
+                    observed.add((path, file_generation(info)))
+                    if not any(path.iterdir()):
+                        continue
+                raise ValueError("unresolved restart table generation control")
+            _, role = replica_table_path(path)
+            if not role:
+                raise ValueError("unexpected restart table layout")
+            if role["journal"]:
+                # Active journal files churn. Only the independent key is
+                # relevant here, and the file loop pins it through observation.
+                if path / "directory.key" not in files or not stat.S_ISDIR(
+                    path.lstat().st_mode
+                ):
+                    raise ValueError("unlisted restart table journal")
+            else:
+                if name != "table-db" and path / "directory.key" not in files:
+                    raise ValueError("unlisted restart table generation")
+                pending.append(path)
 
 
 class RestartFiles:
@@ -104,6 +174,7 @@ class RestartFiles:
     def check_fleet(self, roster, key_index):
         """Walk a freshly verified index once across all requested clusters."""
         files = {}
+        table_groups = set()
         raft_directories = set()
         quepaxa_directories = set()
         quepaxa_groups = set()
@@ -129,6 +200,15 @@ class RestartFiles:
                     raise ValueError("restart envelope differs from audit")
                 path = base / item["path"]
                 expect(path, item["sha256"])
+                directory = path.parent
+                if wal := replica_wal_path(directory):
+                    table_groups.add(
+                        directory.parents[2 if wal["raft"] or wal["generation"] else 1]
+                    )
+                else:
+                    _, table = replica_table_path(directory)
+                    if table:
+                        table_groups.add(directory.parents[table["table"].count("/")])
                 if not use.get("retained") and "transfer_role" not in use:
                     covered.add((use["cluster"], use["voter"]))
                 if path.parts[-3:] == (
@@ -170,6 +250,9 @@ class RestartFiles:
         }
         if not covered or covered != expected_voters:
             raise ValueError("incomplete live restart inventory")
+
+        for group in table_groups:
+            _check_table_group(group, files, observed)
 
         for directory in raft_directories:
             _check_raft_directory(directory, files, observed)
