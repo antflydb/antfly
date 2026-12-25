@@ -291,13 +291,14 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const cfg = self.weights.cfg;
             if (limit > cfg.max_position_embeddings) return error.PromptTooLong;
             const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
-            var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length));
-            if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg);
+            const has_media = prepared.video != null or prepared.images.items.len != 0;
+            var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length), has_media);
+            if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg, has_media);
             if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
             estimate.host_metadata_bytes +|= prepared.host;
             estimate.scratch_bytes +|= prepared.workspace;
-            if (prepared.video != null or prepared.images.items.len != 0) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
+            if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
             var waiter: Scheduler.Waiter = .{};
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);

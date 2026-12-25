@@ -1570,12 +1570,124 @@ fn attentionProduct(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64, 
     return cb.primReshape(product, &.{ k[0], groups * q[1], if (values) k[2] else k[1] });
 }
 
+/// Bytes the materialized attention of one query block may hold: F32
+/// scores, the broadcast mask and the masked copy, the probabilities and
+/// their BF16 copies, about 24 bytes a score in all.
+pub const attention_block_bytes: usize = 4 << 30;
+const attention_bytes_per_score: usize = 24;
+
+/// Query rows of one materialized attention block over `keys` keys. A
+/// long prompt's prefill attends block by block, so its score planes are
+/// bounded by `attention_block_bytes` rather than growing with the square of
+/// the prompt.
+pub fn attentionBlockRows(heads: usize, rows: usize, keys: usize) usize {
+    const budget = if (@import("builtin").is_test) test_attention_block_bytes orelse attention_block_bytes else attention_block_bytes;
+    const per_row = @max(1, heads *| keys *| attention_bytes_per_score);
+    return @max(1, @min(rows, budget / per_row));
+}
+
+threadlocal var test_attention_block_bytes: ?usize = null;
+
+test "DiffusionGemma blocked attention matches one block bit for bit" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    const heads = 4;
+    const kv_heads = 2;
+    const dim = 8;
+    const rows = 37;
+    defer test_attention_block_bytes = null;
+    for ([_]bool{ false, true }) |resident| {
+        const previous = arithmetic.setResidentText(resident);
+        defer _ = arithmetic.setResidentText(previous);
+        if (resident) try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+        // A fresh prompt, a prompt after a prefix, and canvas rows over a prefix.
+        for ([_]usize{ rows, rows + 23, rows + 23 }, [_]?u32{ 0, 5, null }) |keys, window| {
+            const q_values = try a.alloc(f32, heads * rows * dim);
+            defer a.free(q_values);
+            const k_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(k_values);
+            const v_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(v_values);
+            for ([_][]f32{ q_values, k_values, v_values }) |values| {
+                for (values) |*x| x.* = random.floatNorm(f32);
+            }
+            const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ heads, rows, dim }));
+            defer cb.free(query);
+            const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ kv_heads, @intCast(keys), dim }));
+            defer cb.free(key);
+            const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ kv_heads, @intCast(keys), dim }));
+            defer cb.free(value);
+            const mask: ?CausalTextMask = if (window) |w| .{ .allocator = a, .window = w } else null;
+            test_attention_block_bytes = std.math.maxInt(usize);
+            const whole = try attendJoined(cb, query, key, value, mask);
+            defer cb.free(whole);
+            // Six rows a block: the last block is partial.
+            test_attention_block_bytes = 6 * heads * keys * attention_bytes_per_score;
+            try std.testing.expectEqual(@as(usize, 6), attentionBlockRows(heads, rows, keys));
+            const blocked = try attendJoined(cb, query, key, value, mask);
+            defer cb.free(blocked);
+            const expected = try cb.toFloat32(whole, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(blocked, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, expected, actual);
+        }
+    }
+}
+
+/// Each query row's scores, mask, softmax and rounding are those of the
+/// unblocked computation: a block takes exactly the keys its rows can see
+/// (`CausalTextMask` places a row's visible end at `keys - rows + row`), so
+/// it changes the extent of each GEMM and never its reduction. Image spans
+/// may look ahead of a row and keep one block.
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
     const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
     if (!std.mem.eql(i64, &k, &v) or q[0] <= 0 or q[1] <= 0 or q[2] <= 0 or
         k[0] <= 0 or @mod(q[0], k[0]) != 0 or k[1] < q[1] or k[2] != q[2]) return error.InvalidShape;
+    const rows: usize = @intCast(q[1]);
+    const keys: usize = @intCast(k[1]);
+    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
+    const vision = if (causal) |mask| mask.vision.starts.len != 0 else false;
+    if (block >= rows or vision or cb.vtable.copyRows2D == null) return attendRows(cb, query, key, value, causal);
+    const width: usize = @intCast(q[0] * q[2]);
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
+    errdefer cb.free(output);
+    const stride = [3]i64{ 1, 1, 1 };
+    var first: usize = 0;
+    while (first < rows) : (first += block) {
+        const count = @min(block, rows - first);
+        // Causal rows see keys up to their own position; the window keeps
+        // the last `window` of them. Cross attention rows see every key.
+        const end = if (causal != null) keys - rows + first + count else keys;
+        const start = if (causal) |mask| (if (mask.window == 0) 0 else (keys - rows + first + 1) -| mask.window) else 0;
+        const q_block = try cb.primSlice(query, &.{ 0, @intCast(first), 0 }, &.{ q[0], @intCast(first + count), q[2] }, &stride, &q);
+        defer cb.free(q_block);
+        const k_block = try cb.primSlice(key, &.{ 0, @intCast(start), 0 }, &.{ k[0], @intCast(end), k[2] }, &stride, &k);
+        defer cb.free(k_block);
+        const v_block = try cb.primSlice(value, &.{ 0, @intCast(start), 0 }, &.{ v[0], @intCast(end), v[2] }, &stride, &v);
+        defer cb.free(v_block);
+        const part = try attendRows(cb, q_block, k_block, v_block, causal);
+        defer cb.free(part);
+        const flat = try cb.primReshape(part, &.{ @intCast(count), @intCast(width) });
+        defer cb.free(flat);
+        if (!try cb.copyRows2D(std.heap.page_allocator, output, first, flat, 0, count, width)) return error.UnsupportedBackendOp;
+    }
+    const shaped = try cb.primReshape(output, &.{ q[1], q[0], q[2] });
+    cb.free(output);
+    return shaped;
+}
+
+fn attendRows(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
+    const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
     const key_count = std.math.cast(u32, k[1]) orelse return error.InvalidShape;
     // Adjacent query heads share one KV head. Fold them into the matrix rows
     // so neither the prefix nor the canvas KV is repeated across query heads.
@@ -2446,7 +2558,37 @@ pub const TextModel = struct {
         return self.encodePrompt(cb, ids, cache, control, null);
     }
 
+    /// A text prompt longer than this runs through the layers in chunks of
+    /// this many rows, each extending the encoder cache, so the routed
+    /// experts' activations stay bounded while each chunk still amortizes
+    /// one pass over the expert banks. Media prompts run as one chunk.
+    pub const prompt_chunk_rows: usize = 8192;
+
     pub fn encodePrompt(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt) !void {
+        return self.encodePromptChunks(cb, ids, cache, control, vision, prompt_chunk_rows);
+    }
+
+    fn encodePromptChunks(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt, chunk_rows: usize) !void {
+        if (vision != null or ids.len <= chunk_rows) return self.encodePromptRows(cb, ids, cache, control, vision);
+        if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
+        // Commit every chunk together, as one prompt, so a failed request
+        // can retry from its old prefix.
+        const next = try self.allocator.alloc(EncoderLayerCache, cache.len);
+        defer self.allocator.free(next);
+        @memset(next, .{});
+        defer for (next) |*entry| entry.deinit(cb);
+        for (cache, next) |previous, *pending| {
+            pending.positions = previous.positions;
+            if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
+        }
+        var first: usize = 0;
+        while (first < ids.len) : (first += chunk_rows)
+            try self.encodePromptRows(cb, ids[first..@min(ids.len, first + chunk_rows)], next, control, null);
+        if (control) |c| try c.check();
+        for (cache, next) |*previous, *pending| std.mem.swap(EncoderLayerCache, previous, pending);
+    }
+
+    fn encodePromptRows(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, control: ?*const Control, vision: ?VisionPrompt) !void {
         if (cache.len != self.layers.len or cache.len == 0) return error.InvalidShape;
         var hidden = try self.embed(cb, ids);
         defer cb.free(hidden);
@@ -2822,6 +2964,51 @@ fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !v
         std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(block), &digest, .{});
         std.debug.print("DiffusionGemma native committed block {d} SHA256 {x}\n", .{ index, &digest });
     }
+}
+
+test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const gguf = try stores.GgufStore.initAbsolute(a, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const weights = try TextModel.loadGguf(cb, a, gguf.tensorStore());
+    defer weights.deinit(cb);
+    // Past a sliding window (1,024) so trimmed prefixes cross chunk edges.
+    const ids = try a.alloc(i64, 1500);
+    defer a.free(ids);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (ids, 0..) |*id, i| id.* = if (i == 0) 2 else 1000 + @as(i64, prng.random().uintLessThan(u32, 200_000));
+    var caches: [2][]EncoderLayerCache = undefined;
+    for (&caches, [_]usize{ ids.len, 512 }) |*cache, chunk| {
+        cache.* = try a.alloc(EncoderLayerCache, weights.layers.len);
+        @memset(cache.*, .{});
+        try weights.encodePromptChunks(cb, ids, cache.*, null, null, chunk);
+    }
+    defer for (caches) |cache| {
+        for (cache) |*entry| entry.deinit(cb);
+        a.free(cache);
+    };
+    var max_error: f32 = 0;
+    for (caches[0], caches[1]) |whole, chunked| {
+        try std.testing.expectEqual(whole.positions, chunked.positions);
+        try std.testing.expectEqual(ids.len, chunked.positions);
+        for ([_]CT{ whole.prefix.?.key, whole.prefix.?.value }, [_]CT{ chunked.prefix.?.key, chunked.prefix.?.value }) |x, y| {
+            const expected = try cb.toFloat32(x, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(y, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, v| max_error = @max(max_error, @abs(e - v));
+        }
+    }
+    std.debug.print("DiffusionGemma chunked prefill max KV difference {d}\n", .{max_error});
+    // Only the expert and projection GEMMs change extent; values are BF16-rounded.
+    try std.testing.expect(max_error <= 0.0625);
 }
 
 test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {

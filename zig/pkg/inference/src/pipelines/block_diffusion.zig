@@ -176,6 +176,13 @@ pub const TextMemoryPlan = struct {
     request: @import("../runtime/tier/memory.zig").Estimate,
 };
 
+/// Rows the encoder processes at once: a text prompt runs in chunks of
+/// `TextModel.prompt_chunk_rows`, a media prompt as one, a canvas block as
+/// `canvas_length`.
+pub fn prefillRows(prompt_tokens: usize, media: bool) usize {
+    return @max(if (media) prompt_tokens else @min(prompt_tokens, model.TextModel.prompt_chunk_rows), canvas_length);
+}
+
 /// Sizes obtained from the GGUF directory once, before uploading any tensors.
 pub const CheckpointMemory = struct {
     host_weights: usize,
@@ -250,14 +257,19 @@ pub const CheckpointMemory = struct {
         };
     }
 
-    pub fn requestEstimate(self: CheckpointMemory, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !@import("../runtime/tier/memory.zig").Estimate {
-        // The encoder transaction holds old and pending K/V. Use the entire prefix
-        // for each layer, including sliding layers, to bound both copies.
+    pub fn requestEstimate(self: CheckpointMemory, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize, media: bool) !@import("../runtime/tier/memory.zig").Estimate {
+        // The encoder transaction holds old and pending K/V. A global layer
+        // holds the entire prefix; a sliding layer its window plus the rows
+        // being encoded (a prompt chunk or a canvas block).
         const context = try std.math.add(usize, prompt_tokens, aligned_output);
+        const rows = prefillRows(prompt_tokens, media);
         var kv: usize = 0;
-        for (0..cfg.num_hidden_layers) |layer| kv +|= context *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
-        const rows = @max(prompt_tokens, canvas_length);
-        const scores = rows *| context *| cfg.num_attention_heads *| 4;
+        for (0..cfg.num_hidden_layers) |layer| {
+            const retained = if (cfg.layerUsesSlidingAttention(layer) and cfg.sliding_window != 0) @min(context, cfg.sliding_window +| rows) else context;
+            kv +|= retained *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
+        }
+        // Attention materializes one query block of scores at a time.
+        const scores = model.attentionBlockRows(cfg.num_attention_heads, rows, context) *| context *| cfg.num_attention_heads *| 4;
         const route_indices = (rows *| cfg.num_experts_per_tok +| cfg.num_local_experts) *| @sizeOf(usize);
         const logits = canvas_length *| self.vocab *| 4;
         const refinement_scratch = 4 *| logits +| 4 *| scores +| 3 *| self.expert_slice +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
@@ -281,7 +293,7 @@ fn reuseBlockRotaryTables() bool {
     return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_BLOCK_ROTARY_TABLES");
 }
 
-pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
     if (reuseBlockRotaryTables()) {
         // Both attention geometries retain a cosine and sine table while refining the block.
         estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.maxHeadDim()) *| 4 *| @sizeOf(f32);
@@ -295,7 +307,7 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.vocab_size) *| 10;
     }
     if (model.cudaGroupedExpertTransfers()) {
-        const rows = @max(estimate.prompt_tokens, canvas_length);
+        const rows = prefillRows(estimate.prompt_tokens, media);
         const routes = rows *| cfg.num_experts_per_tok;
         const row_bytes = @as(usize, cfg.hidden_size) *| @sizeOf(f32);
         estimate.scratch_bytes +|= (routes *| 2 +| rows) *| row_bytes +| routes *| @sizeOf(i64);
@@ -313,7 +325,7 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
             estimate.host_metadata_bytes +|= routes *| @sizeOf(i64) +| rows *| @sizeOf(f32);
         }
     }
-    reserveCudaBf16Attention(estimate, cfg);
+    reserveCudaBf16Attention(estimate, cfg, media);
     if (model.arithmetic.cudaEnabled()) {
         // The output embedding is the largest projection. cuBLAS needs packed
         // BF16 operands, a BF16 result, its vendor workspace and span alignment.
@@ -323,29 +335,30 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
             @import("../ops/cuda/libraries.zig").MatmulArithmetic.maximum_workspace_bytes +| 1024;
     }
     if (cfg.num_experts_per_tok == 8 and model.cudaReferenceExpertMixEnabled()) {
-        const rows = @max(estimate.prompt_tokens, canvas_length);
+        const rows = prefillRows(estimate.prompt_tokens, media);
         estimate.host_metadata_bytes +|= rows *| @as(usize, cfg.hidden_size) *| 8 *| @sizeOf(f32);
     }
 }
 
-pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config, media: bool) void {
     if (!model.cudaBf16AttentionEnabled()) return;
     var dim: usize = 0;
     for (0..cfg.num_hidden_layers) |layer| dim = @max(dim, cfg.effectiveHeadDimForLayer(layer));
     const heads: usize = cfg.num_attention_heads;
-    const rows = @max(estimate.prompt_tokens, canvas_length);
+    const rows = prefillRows(estimate.prompt_tokens, media);
     const keys = estimate.retained_tokens;
+    const block = model.attentionBlockRows(heads, rows, keys);
     // Repeat K or V as F32, pack both operands and the result as BF16.
     // Scores and value mixtures have the same three packed extents.
-    estimate.scratch_bytes +|= heads *| (6 *| keys *| dim +| 2 *| rows *| dim +| 2 *| rows *| keys) +| 1024;
+    estimate.scratch_bytes +|= heads *| (6 *| keys *| dim +| 2 *| rows *| dim +| 2 *| block *| keys) +| 1024;
 }
 
 /// CLI admission spans upload and generation. A resident session can reserve
 /// request workspace separately after the one-time upload buffers retire.
-pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
+pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize, media: bool) !TextMemoryPlan {
     const checkpoint = try CheckpointMemory.inspect(store, backend);
-    var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output);
-    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg);
+    var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output, media);
+    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg, media);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
     return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };
@@ -361,13 +374,13 @@ test "resident diffusion request sizes retain pending KV and omit one-time uploa
         .vocab = 1024,
     };
     const cfg = @import("../models/gpt.zig").Config{ .hidden_size = 16, .num_hidden_layers = 2, .num_attention_heads = 4, .num_key_value_heads = 2, .intermediate_size = 32, .num_local_experts = 128, .num_experts_per_tok = 8 };
-    const first = try checkpoint.requestEstimate(cfg, 10, 256);
-    const second = try checkpoint.requestEstimate(cfg, 10, 512);
+    const first = try checkpoint.requestEstimate(cfg, 10, 256, false);
+    const second = try checkpoint.requestEstimate(cfg, 10, 512, false);
     try std.testing.expectEqual(@as(usize, 266 * 16 * 2 * 4 * 2), first.kv_bytes);
     try std.testing.expectEqual(@as(usize, 256 * 16 * 2 * 4 * 2), second.kv_bytes - first.kv_bytes);
     try std.testing.expectEqual(@as(usize, 2 * 256 * 1024 * 4 + 512 + (256 * 8 + 128) * @sizeOf(usize)), first.host_metadata_bytes);
     try std.testing.expect(second.scratch_bytes > first.scratch_bytes and second.scratch_bytes < checkpoint.compact_upload);
-    try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256));
+    try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256, false));
 }
 
 /// Request-local state for the checkpoint-backed text decoder. The model

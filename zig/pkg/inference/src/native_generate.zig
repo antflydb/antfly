@@ -8725,7 +8725,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     const previous_resident = arithmetic.setResidentText(false);
     defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
-    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
     if (source_profile != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
     try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
     trace("end", "gguf");
@@ -8741,7 +8741,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             const unified = (try compute.ctx.driver.defaultDeviceMemory()).unified;
             if (arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
                 _ = arithmetic.setResidentText(true);
-                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output, media_inputs.count != 0 or media_inputs.video != null);
                 try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
                 const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, unified, false) catch |err| switch (err) {
                     error.MemoryBudgetExceeded => null,
