@@ -2865,8 +2865,15 @@ def _check_promoted_source_revocation(client, verify, denied, check_revoked):
 
 
 def test_standby_promotion_preserves_context_vectors(
-    ha_cluster, monkeypatch, echo_generator, progressive_openai_embedder
+    ha_cluster, monkeypatch, echo_generator, progressive_openai_embedder, request
 ):
+    from conftest import InferenceEmbeddingServer
+    from index_alias_qualification import swap
+
+    providers = ExitStack()
+    request.addfinalizer(providers.close)
+    sparse_server = InferenceEmbeddingServer()
+    providers.callback(sparse_server.stop)
     cluster = ha_cluster
     api = _setup_context_standby(cluster, monkeypatch, echo_generator)
     artifacts = "/tables/outputs/artifacts"
@@ -2904,6 +2911,23 @@ def test_standby_promotion_preserves_context_vectors(
         "/tables/outputs/indexes/semantic",
         {"type": "embeddings", "sources": [{"artifact": "dense"}]},
     )
+    api.put(
+        f"{artifacts}/terms/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "producer": {
+                "provider": "antfly",
+                "model": "antfly-sparse-v1",
+                "api_url": sparse_server.url,
+            },
+        },
+    )
+    api.post(
+        "/tables/outputs/indexes/lexical",
+        {"type": "embeddings", "sparse": True, "sources": [{"artifact": "terms"}]},
+    )
     search = {
         "embeddings": {"semantic": [1.0, 0.0, 0.0]},
         "indexes": ["semantic"],
@@ -2917,17 +2941,32 @@ def test_standby_promotion_preserves_context_vectors(
         "max_distance": 2.0,
     }
     similar = {"query": {"bool": {"filter": [{"similar": predicate}]}}, "limit": 20}
-    count = {**search, "count": True}
+    alias = {"embeddings": {"live": search["embeddings"]["semantic"]}, "limit": 20}
+    sparse = {
+        "embeddings": {"lexical": {"indices": [7, 42], "values": [1.0, 0.5]}},
+        "indexes": ["lexical"],
+        "limit": 20,
+    }
+    public = {
+        "full_text_search": {"field": "body", "match": "seeded"},
+        "fields": ["body"],
+        "limit": 20,
+    }
+    hybrid = {**public, **search, "highlight": {"fields": ["body"]}}
+    counts = [{**query, "count": True} for query in (search, sparse, alias)]
+    hybrid_count = {**hybrid, "count": True}
+    facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
+    aggregated = [{**query, "aggregations": facets} for query in (search, sparse)]
     path = "/tables/outputs/query"
 
     def projection(client, key):
         return client.get(
             f"/tables/outputs/documents/{key}"
-            "?fields=body,_chunks.chunks,_artifacts.dense&artifact_view=seed"
+            "?fields=body,_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
         )
 
-    def ready(client, keys, expected_ids=None):
-        response = client.request_raw("POST", path, json=search)
+    def ready(client, keys, expected_ids=None, *, query=search):
+        response = client.request_raw("POST", path, json=query)
         if response.status_code == 503:
             return False
         assert response.status_code == 200, response.text
@@ -2959,12 +2998,15 @@ def test_standby_promotion_preserves_context_vectors(
 
     publish("seeded", False)
     assert _wait_until(lambda: ready(api, ["seeded"]))
+    assert _wait_until(lambda: ready(api, ["seeded"], query=sparse))
+    swap(api.s, api.url, "outputs", "semantic", "ha-semantic")
+    assert ready(api, ["seeded"], query=alias)
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection
     )
     publish("streamed", True)
     keys = ("seeded", "streamed")
-    assert _wait_until(lambda: ready(api, keys))
+    assert _wait_until(lambda: ready(api, keys) and ready(api, keys, query=sparse))
     expected = {key: projection(api, key) for key in keys}
     expected_ids = []
     for key, row in expected.items():
@@ -2974,12 +3016,20 @@ def test_standby_promotion_preserves_context_vectors(
         assert {vector["chunk_id"] for vector in vectors} == {
             chunk["_chunk_id"] for chunk in chunks
         }
+        terms = row["_artifacts"]["terms"]["value"]
+        assert sorted(term["chunk_id"] for term in terms) == sorted(
+            chunk["_chunk_id"] for chunk in chunks
+        )
+        for term in terms:
+            assert term["indices"] == [7, 42] and len(term["values"]) == 2
         encoded = base64.urlsafe_b64encode(key.encode()).rstrip(b"=").decode()
         name = base64.urlsafe_b64encode(b"chunks").rstrip(b"=").decode()
         for vector in vectors:
             assert len(vector["vector"]) == 3
             expected_ids.append(f"af1:chunk:{encoded}:{name}:{vector['chunk_id']}")
     expected_ids.sort()
+    assert _wait_until(lambda: ready(api, keys, expected_ids, query=sparse))
+    providers.close()
     echo_generator.stop()
     progressive_openai_embedder.stop()
 
@@ -2988,14 +3038,40 @@ def test_standby_promotion_preserves_context_vectors(
         # The local chunk projection can finish after the vector index on promotion.
         assert _wait_until(
             lambda: (
-                ready(client, keys, expected_ids)
+                all(
+                    ready(client, keys, expected_ids, query=query)
+                    for query in (search, sparse, alias)
+                )
                 and all(projection(client, key) == expected[key] for key in keys)
             )
         )
         _as(client, "both_tables", "both_tables")
-        assert ready(client, keys, expected_ids)
-        total = client.post(path, count)["responses"][0]["hits"]["total"]
-        assert total == {"relation": "exact", "value": len(expected_ids)}
+        for query in (search, sparse, alias):
+            assert ready(client, keys, expected_ids, query=query)
+        for query in aggregated:
+            result = client.post(path, query)["responses"][0]
+            buckets = result["aggregations"]["owners"]["buckets"]
+            assert {bucket["key"]: bucket["doc_count"] for bucket in buckets} == {
+                key: len(expected[key]["_chunks"]["chunks"]) for key in keys
+            }, result
+        combined = client.post(path, hybrid)["responses"][0]["hits"]
+        hits = combined["hits"]
+        assert any("semantic" in hit["_index_scores"] for hit in hits), hits
+        assert any(
+            "seeded" in part["text"]
+            for hit in hits
+            for part in hit.get("_highlights", {}).get("body", [])
+        ), hits
+        for query in counts:
+            counted = client.post(path, query)["responses"][0]["hits"]
+            assert counted["hits"] == []
+            assert counted["total"] == {"relation": "exact", "value": len(expected_ids)}
+        counted = client.post(path, hybrid_count)["responses"][0]["hits"]
+        assert counted["hits"] == []
+        if counted["total"]["relation"] == "gte":
+            assert 0 < counted["total"]["value"] <= combined["total"]["value"]
+        else:
+            assert counted["total"] == combined["total"]
         membership = client.post(path, similar)["responses"][0]
         assert membership["status"] == 200, membership
         for key in keys:
@@ -3007,10 +3083,32 @@ def test_standby_promotion_preserves_context_vectors(
     def denied(client):
         for key in keys:
             assert projection(client, key) == {"body": key}
-        for query in (search, count, similar):
+        # A public text match stays readable, but adding restricted chunk
+        # candidates must deny the whole ranking, its counts and its buckets.
+        visible = client.post(path, public)["responses"][0]["hits"]["hits"]
+        assert [hit["_id"] for hit in visible] == ["seeded"]
+        assert "protected" not in json.dumps(visible)
+        for query in (
+            search,
+            *counts,
+            similar,
+            alias,
+            sparse,
+            *aggregated,
+            hybrid,
+            hybrid_count,
+        ):
             response = client.request_raw("POST", path, json=query)
             assert response.status_code == 403, response.text
-            assert '"hits"' not in response.text
+            for marker in (
+                '"hits"',
+                '"aggregations"',
+                '"buckets"',
+                '"_highlights"',
+                "protected seeded",
+                "protected streamed",
+            ):
+                assert marker not in response.text
 
     verify(api)
     check_revoked(api, denied)

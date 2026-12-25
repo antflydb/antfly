@@ -9717,6 +9717,20 @@ encrypted APFS, using native and portable archives for document and
 relational tables. It also passed both [standby promotion cases](e2e/antfly/test_standby.py)
 for context vectors and artifact source permissions.
 
+Stripped Debug CLI `849aa2169943` passed the expanded context vector
+promotion drill on encrypted APFS. A seeded document and a later streamed
+document retained their chunk identities and exact dense and sparse
+projections after promotion with all three model fixtures offline.
+The reader with both table grants could search the dense index through
+an alias, count hits on either index, aggregate by parent, and combine
+public text highlights with dense ranking. A row-filtered reader, an
+output-only reader and a reader whose source grant was revoked before
+capture could still search public text. They received HTTP 403 for the
+protected queries, including count-only requests. The revoked reader's
+inherited API key produced the same denials. This drill exercises a
+revocation already present at capture. It does not test changing auth
+policy through the HA mutation gate.
+
 The [encrypted Raft retrieval test](e2e/antfly/test_context_sources_auth.py)
 removes the reader's table permission while a local model fixture is
 answering. The client receives HTTP 403 without the source or answer.
