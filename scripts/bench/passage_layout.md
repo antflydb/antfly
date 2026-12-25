@@ -385,6 +385,22 @@ search call in microseconds. Whole-process elapsed time includes exhaustive
 scoring and cannot be used to compare ingestion. Measure post-ingestion
 cold latency separately before doing repeated reads of the same index.
 
+Use `ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1` for single-record placement.
+The stable builder requires two full leaves of distinct additions to
+attach a subtree. A 128-row batch alone cannot meet this threshold with
+the DB default of 168 rows per leaf. For a separate experiment also set
+`ANTFLY_EXPERIMENT_HBC_REPLAY_GROUPS=1`. This bounds coalescing to durable
+sequence ranges 1–32, 33–64 and so on before key deduplication. Nonmatching
+records leave holes. The next matching record starts a fresh range.
+The strict record-boundary override takes precedence.
+
+The range is an upper bound. A partial tail can publish immediately,
+and a lower caller target or memory limit still wins. Consequently the
+grouped experiment can still produce different trees under different
+delivery schedules. Compare independent builds as well as repeated
+searches on a single tree. Verify actual attached rows and exact recall
+before comparing times.
+
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of
   the two indexes over the same primary keys.
 - `sync` also checkpoints the source-vector WAL through database sync.
