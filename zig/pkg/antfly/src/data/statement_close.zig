@@ -266,6 +266,8 @@ pub const CloseSchedule = struct {
     wake: std.atomic.Value(u64) = .init(0),
     active: u64 = 0,
     periodic_ns: u64 = 0,
+    next_sweep_ns: u64 = 0,
+    pub const slice_attempts = 8;
 
     fn bit(table: []const u8) u64 {
         return @as(u64, 1) << @as(u6, @truncate(std.hash.Wyhash.hash(0, table)));
@@ -284,8 +286,19 @@ pub const CloseSchedule = struct {
         self.earliest.store(now +| quantum, .release);
         self.wake.store(now +| quantum, .release);
         if (self.active != 0) return;
+        self.next_sweep_ns = now +| quantum;
         const dirty = self.pending.swap(0, .acq_rel);
         self.active = if (now >= self.periodic_ns) all else dirty;
+    }
+
+    // Yield to other maintenance after a full slice. The next control
+    // tick can resume the same cursor without starting a second sweep
+    // or clearing dirty notifications. Failed lookups retain dispatch's
+    // normal cooldown. Only the sole sweep worker can request continuation.
+    pub fn yieldSlice(self: *CloseSchedule, now: u64) void {
+        if (self.active == 0) return;
+        self.wake.store(now, .release);
+        self.earliest.store(now, .release);
     }
 
     pub fn includes(self: *const CloseSchedule, table: []const u8) bool {
@@ -296,11 +309,33 @@ pub const CloseSchedule = struct {
         if (self.active == all) self.periodic_ns = now +| std.time.ns_per_s;
         self.active = 0;
         self.wake.store(self.periodic_ns, .release);
+        self.earliest.store(self.next_sweep_ns, .release);
     }
 };
 
 fn checkCloseSchedule() !void {
     const tick = CloseSchedule.quantum;
+    // Two slices cover sixteen ranges without paying two full quanta.
+    // A notification arriving mid-sweep is reserved for the next pass.
+    var sliced: CloseSchedule = .{};
+    sliced.dispatch(0);
+    sliced.finish(0);
+    sliced.changed("docs");
+    sliced.dispatch(tick);
+    sliced.changed("idle");
+    try std.testing.expect(!sliced.due(tick + 1));
+    sliced.yieldSlice(tick + 1);
+    try std.testing.expect(sliced.due(tick + 2));
+    sliced.dispatch(tick + 2);
+    try std.testing.expect(sliced.includes("docs") and !sliced.includes("idle"));
+    // A timeout before consuming the next slice must not spin.
+    try std.testing.expect(!sliced.due(tick + 3));
+    sliced.finish(tick + 4);
+    try std.testing.expect(!sliced.due(2 * tick - 1));
+    try std.testing.expect(sliced.due(2 * tick));
+    sliced.dispatch(2 * tick);
+    try std.testing.expect(sliced.includes("idle") and !sliced.includes("docs"));
+
     var schedule: CloseSchedule = .{};
     schedule.dispatch(0);
     try std.testing.expect(schedule.includes("idle"));

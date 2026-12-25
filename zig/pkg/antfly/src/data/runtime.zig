@@ -8555,7 +8555,13 @@ pub const DataServer = struct {
         // Unrelated legacy ranges must not consume every dispatch slot.
         var attempted: usize = 0;
         for (0..1024) |_| {
-            if (attempted == 8 or self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
+            if (self.background_jobs_shutdown.load(.acquire)) return;
+            const now = self.dataRaftMonotonicNs();
+            if (now >= deadline) return;
+            if (attempted == Schedule.slice_attempts) {
+                self.statement_closes.yieldSlice(now);
+                return;
+            }
             // Capturing the shared catalog is prerequisite to every visit.
             // Preserve its independent budget even on a cold directory.
             const lookup_deadline = Schedule.lookupDeadline(budget.nowNs());
