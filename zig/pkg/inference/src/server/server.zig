@@ -27917,6 +27917,11 @@ pub const Node = struct {
                 else => return unsupportedAudioResponse(ctx, "unsupported audio input"),
             } else decoded.samples;
             defer if (resample_whisper) ctx.allocator.free(pcm);
+            const turn = self.acquireTranscriptionTurn(execution_control) catch |err| switch (err) {
+                error.QueueFull => return modelResourceBusyResponse(ctx),
+                else => return inferenceFailureResponse(ctx, err),
+            };
+            defer turn.release();
             break :blk long_transcription.transcribeLong(
                 ctx.allocator,
                 &pipeline,
