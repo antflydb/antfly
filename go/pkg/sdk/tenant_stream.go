@@ -27,6 +27,9 @@ import (
 	"io"
 	"maps"
 	"slices"
+
+	jsonv2 "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 )
 
 const streamDomain = "antfly/tenant/stream/1/"
@@ -180,6 +183,67 @@ func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, tab
 	}
 }
 
+// A snapshot page is consumed synchronously while its authenticated frame
+// is live. Keep document slices in that frame instead of copying the full
+// plaintext once per pass. The decoder still validates JSON, including
+// duplicate names, and rejects unknown fields in the outer page.
+type tenantPageDecoder struct {
+	frame   []byte
+	rows    map[string]json.RawMessage
+	options jsonv2.Options
+}
+
+func (d *tenantPageDecoder) readRows(dec *jsontext.Decoder, dst *map[string]json.RawMessage) error {
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != '{' {
+		return errTenantBackup
+	}
+	for dec.PeekKind() != '}' {
+		if len(d.rows) >= maxSnapshotPageRows {
+			return errTenantBackup
+		}
+		name, err := dec.ReadToken()
+		if err != nil || name.Kind() != '"' {
+			return errTenantBackup
+		}
+		key := name.String()
+		if len(key) > maxTenantDocumentKeyBytes {
+			return errTenantBackup
+		}
+		value, err := dec.ReadValue()
+		if err != nil {
+			return errTenantBackup
+		}
+		// ReadValue's own slice expires on the next decoder operation.
+		// InputOffset points just past the raw value in our original input.
+		end := dec.InputOffset()
+		start := end - int64(len(value))
+		if start < 0 || end > int64(len(d.frame)) {
+			return errTenantBackup
+		}
+		d.rows[key] = d.frame[start:end:end]
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return errTenantBackup
+	}
+	*dst = d.rows
+	return nil
+}
+
+func (d *tenantPageDecoder) decode(raw []byte, page *TenantExportPage) error {
+	if d.options == nil {
+		d.rows = make(map[string]json.RawMessage)
+		d.options = jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(d.readRows))
+	}
+	d.frame = raw
+	err := jsonv2.Unmarshal(raw, page, d.options, jsonv2.RejectUnknownMembers(true))
+	d.frame = nil
+	if err != nil {
+		return errTenantBackup
+	}
+	return nil
+}
+
+// emit borrows page.Rows and its contents only for the duration of the call.
 func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tenant, source string, expected []byte, emit func(int, *TenantExportPage) error) (*tenantStreamInfo, error) {
 	var frames tenantFrameBuffer
 	return frames.readSnapshot(ctx, r, aead, tenant, source, expected, emit)
@@ -201,27 +265,33 @@ func (frames *tenantFrameBuffer) readSnapshot(ctx context.Context, r io.Reader, 
 		return nil, errTenantBackup
 	}
 	last := ""
+	var decoder tenantPageDecoder
 	for ordinal := uint64(0); ; ordinal++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var page TenantExportPage
-		if err := frames.read(in, aead, s.header, ordinal, maxStreamFrame, &page); err != nil {
+		err := frames.withPlaintext(in, aead, s.header, ordinal, maxStreamFrame, func(raw []byte) error {
+			var page TenantExportPage
+			defer func() { clear(decoder.rows) }()
+			if err := decoder.decode(raw, &page); err != nil {
+				return err
+			}
+			if err := s.check(&page, last); err != nil {
+				return err
+			}
+			last = page.Next
+			if last != "" && emit != nil {
+				return emit(s.rows, &page)
+			}
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
-		if err := s.check(&page, last); err != nil {
-			return nil, err
-		}
-		if page.Next == "" {
+		if last == "" {
 			s.terminal = ordinal
 			break
 		}
-		if emit != nil {
-			if err := emit(s.rows, &page); err != nil {
-				return nil, err
-			}
-		}
-		last = page.Next
 	}
 	var extra [1]byte
 	if _, err := io.ReadFull(in, extra[:]); err != io.EOF {

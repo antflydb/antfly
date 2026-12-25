@@ -288,13 +288,20 @@ func applyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 		return zero, err
 	}
 	var out *tenantSnapshotPageWriter
+	defer func() {
+		if out != nil {
+			clear(out.staging)
+		}
+	}()
 	err = replayTenantMerge(ctx, base, segment, tenant, source, baseKey, segmentKey, scratchDir, pins,
 		func(column string, end TenantLogCursor) error {
 			var err error
 			out, err = newTenantSnapshotPageWriter(dst, outputCipher, source, tenant, column, end)
 			return err
 		},
-		func(ctx context.Context, k string, v json.RawMessage) error { return out.put(ctx, k, v) })
+		func(ctx context.Context, k string, v json.RawMessage) error {
+			return out.putBorrowed(ctx, k, v)
+		})
 	if err != nil {
 		return zero, err
 	}
@@ -387,6 +394,7 @@ type tenantSnapshotPageWriter struct {
 	writer  *tenantSegmentWriter
 	page    TenantExportPage
 	ordinal uint64
+	staging []byte
 	tenantPageBudget
 }
 
@@ -398,6 +406,8 @@ func (w *tenantSnapshotPageWriter) flush(ctx context.Context) error {
 		return err
 	}
 	w.ordinal++
+	clear(w.staging)
+	w.staging = w.staging[:0]
 	clear(w.page.Rows)
 	w.page.Next = ""
 	w.tenantPageBudget = tenantPageBudget{}
@@ -453,6 +463,31 @@ func (b *tenantPageBudget) add(rows map[string]json.RawMessage, k string, v json
 	}
 	b.contentBytes += size
 	return true, nil
+}
+
+// An output page can span several borrowed input frames. Copy accepted
+// documents into one reusable page after put has flushed any full page.
+// Raw JSON with insignificant whitespace can exceed its encoded size.
+func (w *tenantSnapshotPageWriter) putBorrowed(ctx context.Context, k string, v json.RawMessage) error {
+	if len(w.staging) != 0 && len(v) > maxSnapshotPageBytes-len(w.staging) {
+		if err := w.flush(ctx); err != nil {
+			return err
+		}
+	}
+	if err := w.put(ctx, k, v); err != nil {
+		return err
+	}
+	if len(v) > maxSnapshotPageBytes {
+		// Complete the write while the source frame is still live.
+		return w.flush(ctx)
+	}
+	if w.staging == nil {
+		w.staging = make([]byte, 0, maxSnapshotPageBytes)
+	}
+	start := len(w.staging)
+	w.staging = append(w.staging, v...)
+	w.page.Rows[k] = w.staging[start:len(w.staging):len(w.staging)]
+	return nil
 }
 
 func (w *tenantSnapshotPageWriter) put(ctx context.Context, k string, v json.RawMessage) error {

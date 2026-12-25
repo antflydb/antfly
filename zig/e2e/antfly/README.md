@@ -371,6 +371,22 @@ then independently checks ordered rows before and after restart.
 The standalone cases require one admitted member. Both reports count
 the four retained members across the three backup generations.
 
+The SDK keeps the latest changes in memory up to 4,096 keys or 4 MiB
+of charged data, then spills sorted runs to encrypted scratch. It streams
+the final merge and reuses a single output page across input frames.
+To measure SDK merge and restart verification separately from network
+and cluster costs, run this from the repository root.
+
+```sh
+cd go/pkg/sdk
+GOMEMLIMIT=32MiB go test -ldflags="-s -w" -run '^$' -benchmem -benchtime=1x \
+  -bench '^Benchmark(ApplyTenantSnapshotSegment|ReopenTenantSnapshotRestore)$' .
+```
+
+The Go memory limit is soft. The benchmark reports cumulative allocations
+per operation. Measure peak resident memory separately with a compiled
+test binary and include fixture creation in the process measurement.
+
 To reconcile one archive across all three generations, run
 `test_tenant_failover.py::test_retained_tenant_fleet_recovery` with
 `ANTFLY_E2E_QUEPAXA=1` and the same probe. The test starts a new
