@@ -646,7 +646,9 @@ other copies before retiring a key.
 ### Reconciling Azure Blob copies before key retirement
 
 For a dedicated Azure backup container, use a version 3 or later fleet
-plan with `require_audit_pins` enabled. Add an `azure_retention` list to the
+plan and pin every audit with `report_sha256`. Enable `require_audit_pins`
+except on standalone version 3 plans with `backup_recovery`, which already
+require all report digests and omit this flag. Add an `azure_retention` list to the
 `retained-backup-keys` scope that audits the downloaded archives. Each
 container must appear once across the plan. Include both the application
 keys and the Azure storage keys being retired in the fleet targets and

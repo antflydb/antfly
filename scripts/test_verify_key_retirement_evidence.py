@@ -17064,3 +17064,181 @@ def test_azure_retirement_account_default_across_containers(azure_retention, con
         assert result["status"] == evidence.CLEAR
         scopes = manifest_scopes(result)["local"]["azure_retention"]
         assert [row["copy_count"] for row in scopes] == [3, 0]
+
+
+@pytest.mark.skipif(not os.environ.get("ANTFLY_BIN"), reason="requires packaged CLI")
+def test_azure_retirement_packaged_archive_mirror(tmp_path):
+    """Only the provider listing is simulated. Audit and recover real AFE bytes."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+    scripts = Path(__file__).resolve().parent
+
+    def run(*args):
+        return subprocess.run(
+            args, cwd=tmp_path, capture_output=True, check=True, timeout=90
+        ).stdout
+
+    def save(name, content):
+        data = content if isinstance(content, bytes) else json.dumps(content).encode()
+        (tmp_path / name).write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+
+    def utc():
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    started = utc()
+    for key in ("archive", "restore"):
+        save(key, {"active": key, "keys": [{"id": key, "key": os.urandom(32).hex()}]})
+        (tmp_path / key).chmod(0o600)
+    document = {"message": "azure-retirement-private-marker"}
+    save("batch", {"inserts": {"doc": document}})
+    run(cli, "lite", "init", "source.aflite")
+    run(cli, "lite", "batch", "source.aflite", "--file", "batch")
+    run(cli, "lite", "run-until-idle", "source.aflite")
+    run(
+        cli,
+        "lite",
+        "backup",
+        "source.aflite",
+        "--out",
+        "copy.afe",
+        "--keyring",
+        "archive",
+    )
+    payload = (tmp_path / "copy.afe").read_bytes()
+    assert document["message"].encode() not in payload
+    (tmp_path / "source.aflite").unlink()
+    digest = hashlib.sha256(payload).hexdigest()
+    inventory = {
+        "inventory": "local.json",
+        "inventory_sha256": save(
+            "local.json",
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "mirror",
+                        "format": "afe",
+                        "sha256": digest,
+                        "path": "copy.afe",
+                    }
+                ],
+            },
+        ),
+    }
+    identity = {
+        "account": "fixturestore",
+        "container": "archive",
+        "audit_principal": "collector",
+        "download_principal": "operator",
+    }
+    copy = {
+        "name": "daily",
+        "kind": "version",
+        "current": True,
+        "deleted": False,
+        "revision": "v1",
+        "sha256": digest,
+        "size_bytes": len(payload),
+    }
+    pin = {**identity, "inventory": "azure.inventory", "report": "azure.report"}
+    pin["inventory_sha256"] = save(
+        pin["inventory"],
+        {**identity, "version": 1, "copies": [{**copy, "ref": "mirror"}]},
+    )
+    pin["report_sha256"] = save(
+        pin["report"],
+        {
+            **identity,
+            "version": 1,
+            "copies": [{**copy, "storage_key": AZURE_VERSION}],
+            "account_key": "platform",
+            "started_at": started,
+            "completed_at": utc(),
+            "complete": True,
+            "downloads_verified": True,
+            "inventory_sha256": pin["inventory_sha256"],
+            "coverage": ["current", "versions", "snapshots", "deleted"],
+        },
+    )
+    audit = run(
+        sys.executable,
+        scripts / "verify_retained_backup_keys.py",
+        "local.json",
+        "--antfly",
+        cli,
+        "--archive-keyring",
+        tmp_path / "archive",
+        "--retiring-key",
+        AZURE_VERSION,
+        "--require-key-descriptors",
+    )
+    scope = {
+        **inventory,
+        "id": "local",
+        "audit": evidence.LOCAL,
+        "scope": {"repository_roots": [], "directory_envelope_roots": []},
+        "report": "local.audit",
+        "report_sha256": save("local.audit", audit),
+        "retiring_keys": [AZURE_VERSION],
+        "retiring_archive_ciphers": [],
+        "azure_retention": [pin],
+        "key_dependency_version": 1,
+    }
+    probe = {
+        "archive_keyring": "archive",
+        "file_keyring": "restore",
+        "document_key": "doc",
+        "document_sha256": canonical_json_sha256(document),
+    }
+    save(
+        "restore.plan",
+        {
+            "version": 1,
+            "recovery_identity": "operator",
+            "scopes": {"local": {**inventory, "probes": {"mirror": probe}}},
+        },
+    )
+    recover = (
+        sys.executable,
+        scripts / "verify_local_backup_recovery.py",
+        "restore.plan",
+        "--antfly",
+        cli,
+        "--scratch-dir",
+        tmp_path,
+    )
+    receipt = run(*recover)
+    save(
+        "plan",
+        {
+            "version": 3,
+            "not_before": started,
+            "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "fleet_retiring_keys": [AZURE_VERSION],
+            "scopes": [scope],
+            "backup_recovery": {
+                "path": "receipt",
+                "sha256": save("receipt", receipt),
+                "report_version": 2,
+                "recovery_identity": "operator",
+            },
+        },
+    )
+    result = evidence.reconcile(
+        tmp_path / "plan", lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["backup_recovery"]["status"] == "verified"
+    assert result["fleet"]["keys"][0]["dependencies"][0]["revision"] == "v1"
+    # A damaged download must not issue even a partial recovery receipt.
+    (tmp_path / "copy.afe").write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        run(*recover)
+    assert failed.value.returncode == 2
+    assert not failed.value.stdout
