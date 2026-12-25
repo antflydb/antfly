@@ -32,8 +32,8 @@ export async function references(cache: Cache, userId: string): Promise<Referenc
 type Evictions = Map<string, Set<string>>;
 // Existing encrypted [owner, token] entries remain readable. An absent owner
 // needs a cache lookup. The optional marker means only the index needs repair.
-type Entry = [owner: string | null, token: string, indexOnly?: 1];
-type Job = { id: string; attempts: number; payload: string; entries?: Entry[] };
+export type Entry = [owner: string | null, token: string, indexOnly?: 1];
+export type Job = { id: string; attempts: number; payload: string; entries?: Entry[] };
 export const cleanupModel = "antflySessionCleanup";
 const jobSize = 256;
 
@@ -49,7 +49,7 @@ function encrypt(ctx: AuthContext, entries: Entry[]) {
 
 // Persist even a token without a database row before commit. The worker can
 // recover its owner if the process exits before the first cache operation.
-export async function stageEvictions(
+export async function stageCacheJobs(
   ctx: AuthContext,
   tx: DBTransactionAdapter,
   directory: string,
@@ -103,7 +103,7 @@ export async function pooled<T>(
   await Promise.all(Array.from({ length: Math.min(cacheConcurrency, size) }, worker));
 }
 
-async function compactReferences(cache: Cache, userId: string, removed: Set<string>) {
+export async function compactReferences(cache: Cache, userId: string, removed: Set<string>) {
   const index = `active-sessions-${userId}`;
   const refs = await references(cache, userId);
   const now = Date.now();
@@ -120,7 +120,7 @@ async function compactReferences(cache: Cache, userId: string, removed: Set<stri
 
 // A maintenance worker and the committing request can overlap. A stale
 // attempt must never replace a newer, smaller set of outstanding keys.
-async function saveProgress(
+export async function saveProgress(
   ctx: AuthContext,
   job: Job,
   remaining: Entry[] | undefined,
@@ -233,14 +233,21 @@ async function evict(cache: Cache, jobs: Job[]) {
   return { failed, indexes };
 }
 
+export async function readEntries(ctx: AuthContext, job: Job): Promise<Entry[]> {
+  if (!job.entries) {
+    const data = await symmetricDecrypt({ key: ctx.secretConfig, data: job.payload });
+    job.entries = JSON.parse(data) as Entry[];
+  }
+  return job.entries;
+}
+
 async function drain(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean) {
   const unknown = new Map<string, string | null | undefined>();
   let pending = false;
   for (const job of jobs) {
     if (!job.entries) {
       try {
-        const data = await symmetricDecrypt({ key: ctx.secretConfig, data: job.payload });
-        job.entries = JSON.parse(data) as Entry[];
+        job.entries = await readEntries(ctx, job);
       } catch {
         // Leave unreadable jobs independent during secret rotation.
         pending = true;
@@ -268,13 +275,16 @@ async function drain(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean
       await saveProgress(ctx, job, remaining, retry);
     }
   }
+  await completeJobs(ctx, done);
+  if (pending) throw new Error("Better Auth session cleanup pending");
+}
+export async function completeJobs(ctx: AuthContext, done: string[]) {
   for (let i = 0; i < done.length; i += jobSize) {
     await ctx.adapter.deleteMany({
       model: cleanupModel,
       where: [{ field: "id", operator: "in", value: done.slice(i, i + jobSize) }],
     });
   }
-  if (pending) throw new Error("Better Auth session cleanup pending");
 }
 
 export async function finishEvictions(ctx: AuthContext, jobs: Job[]) {
@@ -289,7 +299,11 @@ export async function finishEvictions(ctx: AuthContext, jobs: Job[]) {
 export async function retryEvictions(ctx: AuthContext, directory: string) {
   const cache = ctx.secondaryStorage;
   if (!cache) return;
-  const jobs = await ctx.adapter.findMany<Job>({
+  const jobs = await dueJobs(ctx, directory);
+  if (jobs.length) await drain(ctx, cache, jobs, true);
+}
+export function dueJobs(ctx: AuthContext, directory: string) {
+  return ctx.adapter.findMany<Job>({
     model: cleanupModel,
     where: [
       { field: "directory", value: directory },
@@ -298,5 +312,4 @@ export async function retryEvictions(ctx: AuthContext, directory: string) {
     sortBy: { field: "nextAttempt", direction: "asc" },
     limit: 32,
   });
-  if (jobs.length) await drain(ctx, cache, jobs, true);
 }

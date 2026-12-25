@@ -605,49 +605,51 @@ async function sessionFixture(
   const revoked: string[] = [];
   const disabled: string[] = [];
   const owners = new Map<string, string>();
-  const bridge = antflyEnterprise({
-    origin: "https://native.example",
-    directory,
-    issuer,
-    audience,
-    organizationId: "org",
-    scope: "database",
-    isMember: async () => true,
-    sessionToken: secret(),
-    scim: { token: secret(), connectionId: "directory", groups: { engineering: [role] } },
-    fetch: async (input, init) => {
-      if (state.unavailable) return Response.json({}, { status: 503 });
-      const req = new Request(input, init);
-      const url = new URL(req.url);
-      const body =
-        req.method === "POST"
-          ? ((await req.json()) as { subject: string; change: { op: string; id: string } })
-          : undefined;
-      if (body?.change) {
-        if (body.change.op === "deactivate_user") disabled.push(body.change.id);
-        else if (body.change.op === "revoke_credentials") {
-          state.revokeRequests++;
-          if (state.rejectRevoke) return Response.json({}, { status: 503 });
-          revoked.push(body.change.id);
-        } else expect(body.change.op).toBe("replace_roles");
-        const revision = String(++generation);
-        await state.pauseResponse?.();
-        return Response.json({ revision, id: body.change.id });
-      }
-      state.nativeReads++;
-      const subject = url.searchParams.get("value") ?? body?.subject ?? "";
-      const user = { id: owners.get(subject), identity: { issuer, subject }, active: true };
-      return Response.json(
-        body
-          ? {
-              user,
-              credential_generation: String(generation),
-              directory_revision: String(generation),
-            }
-          : { revision: String(generation), items: [user] }
-      );
-    },
-  });
+  const makeBridge = () =>
+    antflyEnterprise({
+      origin: "https://native.example",
+      directory,
+      issuer,
+      audience,
+      organizationId: "org",
+      scope: "database",
+      isMember: async () => true,
+      sessionToken: secret(),
+      scim: { token: secret(), connectionId: "directory", groups: { engineering: [role] } },
+      fetch: async (input, init) => {
+        if (state.unavailable) return Response.json({}, { status: 503 });
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        const body =
+          req.method === "POST"
+            ? ((await req.json()) as { subject: string; change: { op: string; id: string } })
+            : undefined;
+        if (body?.change) {
+          if (body.change.op === "deactivate_user") disabled.push(body.change.id);
+          else if (body.change.op === "revoke_credentials") {
+            state.revokeRequests++;
+            if (state.rejectRevoke) return Response.json({}, { status: 503 });
+            revoked.push(body.change.id);
+          } else expect(body.change.op).toBe("replace_roles");
+          const revision = String(++generation);
+          await state.pauseResponse?.();
+          return Response.json({ revision, id: body.change.id });
+        }
+        state.nativeReads++;
+        const subject = url.searchParams.get("value") ?? body?.subject ?? "";
+        const user = { id: owners.get(subject), identity: { issuer, subject }, active: true };
+        return Response.json(
+          body
+            ? {
+                user,
+                credential_generation: String(generation),
+                directory_revision: String(generation),
+              }
+            : { revision: String(generation), items: [user] }
+        );
+      },
+    });
+  const bridge = makeBridge();
   const options = {
     database,
     secret: secret(),
@@ -769,6 +771,7 @@ async function sessionFixture(
     owners,
     revoked,
     disabled,
+    makeBridge,
     bridge,
     auth,
     ctx,
@@ -2875,4 +2878,150 @@ it("handles a mixed batch of legacy and versioned sessions", async () => {
   expect(revoked).toHaveLength(1);
   expect(cache.size).toBe(2);
   expect(cache.has(c.token)).toBe(true);
+});
+
+it.each([
+  "bridge-first",
+  "policy-first",
+] as const)("keeps the live session index visible in create.before with %s", async (order) => {
+  const { ctx, api, first, state } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    order
+  );
+  const prior = await api.createSession(first);
+  const seen: string[][] = [];
+  state.beforeCreate = async () => {
+    seen.push((await api.listSessions(first)).map((s) => s.token));
+  };
+  await runWithTransaction(ctx.adapter, () => api.createSession(first));
+  expect(seen).toEqual([[prior.token]]);
+  expect(await api.listSessions(first)).toHaveLength(2);
+});
+it("reads each committed batch of owners once and verifies publication in bulk", async () => {
+  const { ctx, api, first, database, cache } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  let rows = 0,
+    owners = 0,
+    indexes = 0;
+  const prepare = database.prepare.bind(database);
+  database.prepare = (sql) => {
+    if (/^select .*from "user"/i.test(sql)) owners++;
+    if (/^select .*from "session"/i.test(sql)) rows++;
+    return prepare(sql);
+  };
+  const set = cache.set.bind(cache);
+  cache.set = (key, val) => {
+    if (key.startsWith("active-sessions-")) indexes++;
+    return set(key, val);
+  };
+  await runWithTransaction(ctx.adapter, async () => {
+    for (let i = 0; i < 100; i++) await api.createSession(first);
+  });
+  expect({ owners, rows, indexes, keys: cache.size }).toEqual({
+    owners: 1,
+    rows: 2,
+    indexes: 1,
+    keys: 101,
+  });
+});
+
+it.each([
+  true,
+  false,
+])("repairs delayed publication across replicas with preserve=%s", async (preserve) => {
+  const { api, first, database, cache, state, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve },
+    false,
+    "bridge-first"
+  );
+  const replica = betterAuth({ ...options, plugins: [makeBridge().plugin] });
+  const other = (await replica.$context).internalAdapter;
+  const session = await api.createSession(first);
+  const cached = () => JSON.parse(cache.get(session.token) ?? "{}").session.userAgent;
+  let signal!: () => void;
+  let resume!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
+  const paused = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  state.onRead = async (key) => {
+    if (key !== `active-sessions-${first}`) return;
+    state.onRead = undefined;
+    signal();
+    await paused;
+  };
+  const firstOp = api.updateSession(session.token, { userAgent: "browser-one" });
+  await entered;
+  try {
+    await other.updateSession(session.token, { userAgent: "browser-two" });
+    expect(cached()).toBe("browser-two");
+  } finally {
+    resume();
+    await firstOp;
+  }
+  expect(
+    database.prepare("SELECT userAgent FROM session WHERE id=?").get(session.id)?.userAgent
+  ).toBe("browser-two");
+  expect(cached()).toBe("browser-two");
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it.each([
+  "index",
+  "token",
+])("retries a failed %s publication on a new worker using only current rows", async (failure) => {
+  const { api, first, database, cache, state, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const live = await api.createSession(first);
+  const ended = await api.createSession(first);
+  const index = `active-sessions-${first}`;
+  const set = cache.set.bind(cache);
+  state.indexUnavailable = failure === "index";
+  cache.set = (key, value) => {
+    if (failure === "token" && key !== index) throw new Error("offline");
+    return set(key, value);
+  };
+  const expiresAt = new Date(Date.now() + 900000);
+  await api.updateSession(live.token, { userAgent: "changed", expiresAt });
+  await api.updateSession(ended.token, { userAgent: "ending" });
+  const jobs = () => database.prepare("SELECT payload FROM antflySessionCleanup").all();
+  expect(jobs()).toHaveLength(2);
+  expect(JSON.stringify(jobs())).not.toContain(live.token);
+  if (failure === "index")
+    expect(JSON.parse(cache.get(live.token) ?? "{}").session.userAgent).toBe("changed");
+  const worker = makeBridge();
+  await betterAuth({ ...options, plugins: [worker.plugin] }).$context;
+  await expect(worker.maintain()).rejects.toThrow("maintenance pending");
+  state.indexUnavailable = false;
+  cache.set = set;
+  await api.deleteSession(ended.token);
+  database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+  await worker.maintain();
+  expect(jobs()).toEqual([]);
+  expect(cache.has(ended.token)).toBe(false);
+  expect(JSON.parse(cache.get(live.token) ?? "{}").session.userAgent).toBe("changed");
+  expect(JSON.parse(cache.get(index) ?? "[]")).toEqual([
+    { token: live.token, expiresAt: expiresAt.getTime() },
+  ]);
+});
+
+it("leaves a current active index untouched for a profile-only update", async () => {
+  const { api, first, cache } = await sessionFixture({ secondary: true, preserve: true });
+  const row = await api.createSession(first);
+  const set = cache.set.bind(cache);
+  const keys: string[] = [];
+  cache.set = (key, value) => {
+    keys.push(key);
+    return set(key, value);
+  };
+  await api.updateSession(row.token, { userAgent: "profile-only" });
+  expect(keys).toEqual([row.token]);
 });

@@ -31,8 +31,9 @@ import {
   finishEvictions,
   pooled,
   retryEvictions,
-  stageEvictions,
+  stageCacheJobs,
 } from "./enterprise-evictions.js";
+import { finishPublications, retryPublications, stagePublications } from "./enterprise-mirrors.js";
 import { revokeGrants } from "./enterprise-oauth.js";
 import { childPages } from "./enterprise-pages.js";
 import {
@@ -41,7 +42,6 @@ import {
   collectLogout,
   installSessionLogout,
   otherSessionLogout,
-  publishSessions,
   selectedLogout,
   stageMirror,
 } from "./enterprise-sessions.js";
@@ -612,7 +612,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       users: Set<string>;
       covered: Set<string>;
       hooks?: Array<() => Promise<void>>;
-      mirrors?: Set<string>;
+      mirrors?: Map<string, string>;
       evictions?: Map<string, Set<string>>;
       missing?: Set<string>;
     };
@@ -673,7 +673,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     async function transaction<T>(
       work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>
     ) {
-      const { result, attempt, jobs } = await adapter.transaction(async (tx) => {
+      const { result, attempt, jobs, publications } = await adapter.transaction(async (tx) => {
         const attempt: Attempt = { users: new Set(), covered: new Set() };
         const result = await work(tx, attempt);
         // A successful account deletion already advances the native
@@ -681,9 +681,19 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         // before deciding which session logouts need a separate intent.
         const revoke = [...attempt.users].filter((user) => !attempt.covered.has(user));
         await stageInactive(tx, revoke.sort(), ["revoke"]);
+        const publications = attempt.mirrors?.size
+          ? await stagePublications(
+              ctx,
+              tx,
+              o.directory,
+              attempt.mirrors,
+              attempt.evictions,
+              attempt.missing
+            )
+          : [];
         const jobs =
           attempt.evictions || attempt.missing
-            ? await stageEvictions(
+            ? await stageCacheJobs(
                 ctx,
                 tx,
                 o.directory,
@@ -691,14 +701,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
                 attempt.missing
               )
             : [];
-        return { result, attempt, jobs };
+        return { result, attempt, jobs, publications };
       });
       const { users, hooks } = attempt;
       // The underlying commit succeeded. Better Auth drains its hook queue
       // when this wrapper returns, so even the first logout callback sees
       // the committed cache state. Failed evictions remain in the outbox.
       if (jobs.length) await finishEvictions(ctx, jobs);
-      if (attempt.mirrors?.size) await publishSessions(ctx, attempt.mirrors);
+      if (publications.length) await finishPublications(ctx, publications);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -821,13 +831,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       function versioned<T extends { model: string; update: Record<string, unknown> }>(
         input: T
       ): T {
-        if (
-          input.model !== "session" ||
-          !["id", "userId", "token", "antflySessionVersion"].some((key) =>
-            Object.hasOwn(input.update, key)
-          )
-        )
-          return input;
+        // Every write fences both cache publication and logout, even when
+        // the timestamp is unchanged or several updates share a millisecond.
+        if (input.model !== "session") return input;
         return { ...input, update: { ...input.update, antflySessionVersion: nonce() } };
       }
 
@@ -878,9 +884,9 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               for (const token of missing) attempt.missing.add(token);
             }
           };
-          const stage = (token: string) => {
-            attempt.mirrors ??= new Set();
-            attempt.mirrors.add(token);
+          const stage = (token: string, owner: string) => {
+            attempt.mirrors ??= new Map();
+            attempt.mirrors.set(token, owner);
           };
           return fn(Object.assign(scoped, { [collectLogout]: collect, [stageMirror]: stage }));
         }),
@@ -944,7 +950,13 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           Object.hasOwn(ctx.tables, model)
         ),
       ];
-      retryCleanup = () => retryEvictions(ctx, o.directory);
+      retryCleanup = async () => {
+        try {
+          await retryEvictions(ctx, o.directory);
+        } finally {
+          await retryPublications(ctx, o.directory);
+        }
+      };
       installSessionLogout(ctx);
       db = withSessionLifecycle(ctx);
       return { context: { adapter: db } };

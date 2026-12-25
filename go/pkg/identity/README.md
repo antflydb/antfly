@@ -29,6 +29,8 @@ Supply a random directory-specific bearer credential of at least 32 bytes throug
 
 Configure SCIM at `https://login.example.com/scim/v2` with the dedicated bearer credential. The service supports Users, Groups, ServiceProviderConfig, Schemas and ResourceTypes, equality filters and 1-based pagination up to 200 entries. Mutations use POST, PUT, PATCH and DELETE. User deletion deactivates the record. Group membership uses the returned SCIM user ID.
 
+PATCH accepts `add` and `replace` with an explicit path or an object containing distinct attribute names. Attribute names are case-insensitive. Every `remove` requires an explicit path, including removals that supply a member array. A malformed operation fails the complete request.
+
 1. POST a user with `{"userName":"alice","externalId":"immutable-idp-subject","active":true,"region":"west"}`. Map the exact persistent SAML NameID or OIDC subject to externalId. Email changes do not relink identities.
 2. POST a group with `{"displayName":"Readers","externalId":"engineering","members":[{"value":"returned-user-id"}]}`. Use the immutable group externalId in Antfly role mappings.
 3. Run `antfly-identity token --issuer https://login.example.com` for a bearer token, or `antfly-identity psql --issuer https://login.example.com --host db.example.com` for a TLS-protected PostgreSQL endpoint. The CLI uses database `default`. Enter the code in the browser and sign in. Use `login` first to opt in to a renewable login.

@@ -22,7 +22,7 @@ import {
   runWithTransaction,
 } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "better-auth";
-import { addEviction, pooled, references } from "./enterprise-evictions.js";
+import { addEviction, references } from "./enterprise-evictions.js";
 import {
   deferProviderPlanning,
   installProviderPlanning,
@@ -45,7 +45,14 @@ type Internal = AuthContext["internalAdapter"];
 // the keys and stage them in the same transaction. Suppress just that first
 // read, leaving application hooks and concurrent requests on the real cache.
 type Cache = NonNullable<AuthContext["secondaryStorage"]>;
-const sessionWrite = new AsyncLocalStorage<{ cache: Cache; index?: string; token?: string }>();
+type PendingWrite = {
+  cache: Cache;
+  index?: string;
+  token?: string;
+  ownerLookup?: boolean;
+  update?: string;
+};
+const sessionWrite = new AsyncLocalStorage<PendingWrite>();
 const accountRead = new AsyncLocalStorage<{ cache?: Cache; index: string }>();
 // After our eviction, Better Auth re-reads the index and unconditionally
 // deletes it on a miss. Avoid a duplicate delete (and losing a new login
@@ -61,6 +68,12 @@ function installSessionStorage(ctx: AuthContext) {
   const scopedSet: Cache["set"] = (key, value, ttl) => {
     const pending = sessionWrite.getStore();
     if (pending?.cache === cache) {
+      if (key === pending.update) {
+        // The update hook chain has finished. Only suppress the following
+        // internal index refresh for this token's owner.
+        pending.index = `active-sessions-${JSON.parse(value).session.userId}`;
+        return;
+      }
       if (key === pending.index) {
         // The scoped read below supplied an empty list. The upstream
         // index therefore contains exactly the newly generated key.
@@ -77,7 +90,14 @@ function installSessionStorage(ctx: AuthContext) {
   const remove = cache.delete.bind(cache);
   const scopedGet: Cache["get"] = (key) => {
     const pending = sessionWrite.getStore();
-    if (pending?.cache === cache && (key === pending.index || key === pending.token)) return null;
+    if (pending?.cache === cache && key === pending.index) return null;
+    if (pending?.cache === cache && key === pending.update) {
+      // Token reads by application hooks remain visible. During a cache
+      // outage let the database update proceed and queue reconciliation.
+      return Promise.resolve()
+        .then(() => get(key))
+        .catch(() => null);
+    }
     if (!key.startsWith("active-sessions-")) return get(key);
     const current = accountRead.getStore();
     if (current?.cache === cache && current.index === key) {
@@ -476,105 +496,70 @@ function guardedWrites(
   const cache = ctx.secondaryStorage;
   if (!cache)
     return { createSession: original.createSession, updateSession: original.updateSession };
-  const write = async <T extends { token: string } | null>(
-    target: { index?: string; token?: string },
+  const write = async <T extends { token: string; userId: string } | null>(
+    owner: string | undefined,
+    token: string | undefined,
     work: () => Promise<T>
-  ) => {
-    const storage = await getCurrentDBAdapterAsyncLocalStorage();
-    const scope = storage.getStore();
-    if (!scope?.isTransactionActive) return work();
-    const tx: DBTransactionAdapter & { [stageMirror]?: (token: string) => void } = scope.adapter;
-    const stage = tx[stageMirror];
-    if (!stage) throw new Error("Session writes require the enterprise transaction adapter");
-    const session = await sessionWrite.run({ cache, ...target }, work);
-    if (session) stage(session.token);
-    return session;
-  };
+  ) =>
+    runWithTransaction(ctx.adapter, async () => {
+      const storage = await getCurrentDBAdapterAsyncLocalStorage();
+      const scope = storage.getStore();
+      if (!scope?.isTransactionActive) throw new Error("Session writes require a transaction");
+      const tx: DBTransactionAdapter & { [stageMirror]?: (token: string, owner: string) => void } =
+        scope.adapter;
+      const stage = tx[stageMirror];
+      if (!stage) throw new Error("Session writes require the enterprise transaction adapter");
+      const pending: PendingWrite = { cache, update: token };
+      const adapter: DBTransactionAdapter =
+        owner === undefined
+          ? tx
+          : {
+              ...tx,
+              async create<T extends Record<string, unknown>, R = T>(
+                input: Parameters<typeof tx.create<T, R>>[0]
+              ) {
+                const result = await tx.create<T, R>(input);
+                // Upstream runs its mirror between INSERT and create.after. Before
+                // hooks (including nested writes) must see the real session index.
+                if (input.model === "session") {
+                  pending.index = `active-sessions-${owner}`;
+                  pending.ownerLookup = true;
+                }
+                return result;
+              },
+              async findOne<T>(input: Parameters<typeof tx.findOne>[0]) {
+                // This lookup is exclusively for the discarded cache payload. The
+                // committed publisher fetches all owners in one query per page.
+                if (
+                  pending.ownerLookup &&
+                  input.model === "user" &&
+                  input.where.length === 1 &&
+                  input.where[0]?.field === "id" &&
+                  input.where[0].value === owner
+                ) {
+                  pending.ownerLookup = false;
+                  return null;
+                }
+                return tx.findOne<T>(input);
+              },
+            };
+      const session = await storage.run({ ...scope, adapter }, () =>
+        sessionWrite.run(pending, work)
+      );
+      if (session) stage(session.token, session.userId);
+      return session;
+    });
   return {
     createSession: (...args) =>
-      write({ index: `active-sessions-${args[0]}` }, () => {
-        if (!sessionWrite.getStore()) return original.createSession(...args);
-        // Run the upstream mirror in our isolated scope, including when
-        // preserveSessionInDatabase disables Better Auth's own deferral.
-        return original.createSession(args[0], args[1], args[2], args[3], {
+      write(args[0], undefined, () =>
+        original.createSession(args[0], args[1], args[2], args[3], {
           ...args[4],
           deferSecondaryStorageWrites: false,
-        });
-      }),
-    // Upstream updates the cache before the SQL write even without an
-    // ambient transaction. A failed standalone UPDATE must leave it intact.
-    updateSession: async (token, data) =>
-      runWithTransaction(ctx.adapter, () =>
-        write({ token }, () => original.updateSession(token, data))
+        })
       ),
+    updateSession: (token, data) =>
+      write(undefined, token, () => original.updateSession(token, data)),
   };
-}
-
-// The final row is authoritative for both creates and updates. Read each
-// token once, including after raw adapter mutations or database cascades.
-// Missing/expired sessions never enter the cache. All writes for an owner
-// in a batch share one index read and one index update.
-export async function publishSessions(ctx: AuthContext, tokens: Set<string>) {
-  const cache = ctx.secondaryStorage;
-  if (!cache) return;
-  const keys = [...tokens];
-  for (let i = 0; i < keys.length; i += sessionBatch) {
-    const batch = keys.slice(i, i + sessionBatch);
-    try {
-      const rows = await ctx.adapter.findMany<Selection>({
-        model: "session",
-        where: [
-          { field: "token", operator: "in", value: batch },
-          { field: "expiresAt", operator: "gt", value: new Date() },
-        ],
-        limit: batch.length,
-      });
-      if (!rows.length) continue;
-      const grouped = new Map<string, Selection[]>();
-      for (const row of rows) {
-        const group = grouped.get(row.userId) ?? [];
-        group.push(row);
-        grouped.set(row.userId, group);
-      }
-      const users = await ctx.adapter.findMany<{ id: string }>({
-        model: "user",
-        where: [{ field: "id", operator: "in", value: [...grouped.keys()] }],
-        limit: grouped.size,
-      });
-      const owners = new Map<string, { id: string }>();
-      await pooled(users, users.length, async (user) => {
-        try {
-          const group = grouped.get(user.id);
-          if (!group) return;
-          const refs = await references(cache, user.id);
-          const now = Date.now();
-          const updated = new Map(refs.filter((r) => r.expiresAt > now).map((r) => [r.token, r]));
-          for (const { token, expiresAt } of group)
-            if (expiresAt.getTime() > now)
-              updated.set(token, { token, expiresAt: expiresAt.getTime() });
-          const sorted = [...updated.values()].sort((a, b) => a.expiresAt - b.expiresAt);
-          const ttl = Math.floor(((sorted.at(-1)?.expiresAt ?? now) - now) / 1000);
-          if (ttl > 0) await cache.set(`active-sessions-${user.id}`, JSON.stringify(sorted), ttl);
-          owners.set(user.id, user);
-        } catch {
-          ctx.logger.error("Failed to publish committed session index");
-        }
-      });
-      await pooled(rows, rows.length, async ({ antflySessionVersion: _, ...session }) => {
-        const user = owners.get(session.userId);
-        const ttl = Math.floor((session.expiresAt.getTime() - Date.now()) / 1000);
-        if (user && ttl > 0) {
-          try {
-            await cache.set(session.token, JSON.stringify({ session, user }), ttl);
-          } catch {
-            ctx.logger.error("Failed to publish committed session");
-          }
-        }
-      });
-    } catch {
-      ctx.logger.error("Failed to read committed sessions for secondary storage");
-    }
-  }
 }
 
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
