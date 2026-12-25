@@ -101,11 +101,7 @@ def verify_compaction(
     ) != json.dumps(expected, sort_keys=True):
         raise ValueError("wrong QuePaxa compaction identity")
     row = {
-        "quepaxa_generation": dict(
-            anchors,
-            selector_sha256=selected.selector_sha256,
-            transfer_scope=transfer["transfer_scope"],
-        ),
+        "quepaxa_generation": selected.pin(group, transfer["transfer_scope"]),
         "quepaxa_package_sha256": digest,
         "quepaxa_transfer": transfer,
     }

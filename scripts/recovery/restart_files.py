@@ -24,7 +24,7 @@ from .authority import pin_file, read_bytes
 from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
 from .generations import ReservedDirectories, current_generations, path_absent
 from .key_dependency import validate_wal_owner
-from .quepaxa import applied_checkpoint, parse_consensus_owner
+from .quepaxa import applied_checkpoint, parse_consensus_owner, require_install_claim
 from .quepaxa_journals import (
     SELECTOR_NAME,
     SNAPSHOT_NAME,
@@ -268,6 +268,12 @@ class RestartFiles:
                 cursor = read_bytes(cursor_pins, limit=132)
                 if applied_checkpoint(cursor, group)[0] != app:
                     raise ValueError("wrong QuePaxa checkpoint application")
+                if generation:
+                    require_install_claim(
+                        cursor,
+                        generation["snapshot_index"],
+                        generation.get("install_tag"),
+                    )
                 reports.setdefault(voter, {})[name] = cursor.hex()
         if expected or not current_generations(observed):
             raise ValueError("incomplete or changed QuePaxa checkpoint inventory")

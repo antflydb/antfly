@@ -581,18 +581,8 @@ class SnapshotPaths:
         for selector, pin in self.generation_selectors.items():
             selected = resolve_generation(selector.parent, observed)
             if (
-                selected.generation_id
-                != (bytes.fromhex(pin["id"]) if pin["id"] is not None else None)
-                or selected.selector_sha256 != pin["selector_sha256"]
-                or selected.snapshot_index != pin["snapshot_index"]
-                or selected.snapshot_hash != bytes.fromhex(pin["snapshot_hash"])
-                or selected.cut_index != pin["cut_index"]
-                or selected.cut_hash
-                != (
-                    bytes.fromhex(pin["cut_hash"])
-                    if pin["cut_hash"] is not None
-                    else None
-                )
+                selected.snapshot is None
+                or selected.pin(pin["group"], pin["transfer_scope"]) != pin
             ):
                 raise ValueError("mounted QuePaxa selector differs from audit")
 

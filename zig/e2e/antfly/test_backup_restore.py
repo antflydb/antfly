@@ -16503,12 +16503,91 @@ def _check_voter_retirement(
     assert final["voter_recovery"]["rolling"]["group_count"] == 1
 
 
+def _install_quepaxa_rotation_snapshot(
+    cluster, monkeypatch, table, topology, documents
+):
+    """Recover a stopped disk image from before both donors compacted."""
+    (group,) = topology[1]
+    _assert_group_local_rows(cluster, topology, documents)
+    roots = [
+        cluster._data_volume(node)
+        / f"data-{node}-replicas"
+        / f"group-{group}/node-{node}"
+        for node in cluster.data_node_ids
+    ]
+
+    def stop(index):
+        proc = cluster.data_procs[index]
+        proc.kill()
+        proc.wait(timeout=10)
+
+    def write(key):
+        update = {key: {"body": secrets.token_hex(32)}}
+        with requests.Session() as session:
+            _batch_cluster_docs_when_writable(cluster, session, table, inserts=update)
+        documents.update(update)
+
+    stop(2)
+    application, old_index = applied_checkpoint(
+        (roots[2] / "quepaxa-applied.v1").read_bytes(), group
+    )
+    # Each donor must see both peers to drain safely. Take a cold image
+    # on the encrypted fixture volume, then let all three voters advance.
+    replica = roots[2].parents[1]
+    saved = cluster.root / "stopped-receiver"
+    shutil.copytree(replica, saved, symlinks=True)
+    cluster.restart_crashed_node(metadata=False, index=2)
+    _assert_group_local_rows(cluster, topology, documents)
+    for i in range(2):
+        write(f"donor-{i}")
+    _assert_group_local_rows(cluster, topology, documents)
+    command = cluster._data_command
+    for i in (0, 1):
+        stop(i)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                cluster,
+                "_data_command",
+                lambda index: [*command(index), "--quepaxa-compact-group", str(group)],
+            )
+            cluster.restart_crashed_node(metadata=False, index=i)
+        selector = roots[i] / "quepaxa-voter-wal.v1"
+        assert wait_until(selector.is_file, timeout_s=30), cluster.debug_logs()
+        assert int.from_bytes(selector.read_bytes()[60:68], "little") > old_index + 1
+        _assert_group_local_rows(cluster, topology, documents, voters={i})
+
+    # Restore only the isolated receiver. Keep both donors and their
+    # committed history online throughout recovery.
+    stop(2)
+    displaced = cluster.root / "displaced-receiver"
+    replica.rename(displaced)
+    saved.rename(replica)
+    cluster.restart_crashed_node(metadata=False, index=2)
+    selector = roots[2] / "quepaxa-voter-wal.v1"
+    assert wait_until(selector.is_file, timeout_s=60), cluster.debug_logs()
+    selected = selector.read_bytes()
+    assert selected[:4] == b"QWG2"
+    _assert_group_local_rows(cluster, topology, documents)
+    write("after-install")
+    _assert_group_local_rows(cluster, topology, documents)
+    generation = roots[2] / ("quepaxa-wal-" + selected[4:20].hex())
+    cursor = (generation / "quepaxa-applied.v1").read_bytes()
+    app, index = applied_checkpoint(cursor, group)
+    assert app == application and index > int.from_bytes(selected[60:68], "little")
+    with (generation / "quepaxa-compaction-snapshot.v1").open("rb") as package:
+        package.seek(-32, os.SEEK_END)
+        assert cursor[68:100] == package.read(32)
+    # Drop the fixture-only copy before starting the retirement audit.
+    shutil.rmtree(displaced)
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
+@pytest.mark.parametrize("installed", [False, True], ids=["local", "installed"])
+def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request, installed):
     """Recover each selected WAL on successor-only keys before granting local clearance."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
@@ -16542,19 +16621,32 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                     cluster, session, table, inserts=documents
                 )
             roots, voters, pins = [], [], []
+            if installed:
+                _install_quepaxa_rotation_snapshot(
+                    cluster, monkeypatch, table, topology, documents
+                )
             placement = None
             command = cluster._data_command
             for index, node in enumerate(cluster.data_node_ids):
                 disk = cluster._data_volume(node) / f"data-{node}-replicas"
                 root_id = (disk / "root_identity.checkpoint").read_bytes()[12:28].hex()
                 wal = disk / QuePaxaShard.wal_path(group, node, 1)
+                selector = wal.parent / "quepaxa-voter-wal.v1"
+                if installed:
+                    selection = selector.read_bytes()
+                    if selection[:4] != b"QWG1":
+                        wal = (
+                            wal.parent
+                            / ("quepaxa-wal-" + selection[4:20].hex())
+                            / "wal"
+                        )
                 shard = QuePaxaShard(group, _quepaxa_application(wal, group))
                 if placement is not None:
                     assert shard == placement
                 placement = shard
                 roots.append(disk)
                 voters.append((str(node), disk, root_id, "WAL", "DATA", "PRIMARY"))
-                for compact in (True, False):
+                for compact in (False,) if installed else (True, False):
                     _assert_group_local_rows(cluster, topology, documents)
                     _rewrap_consensus_disk(
                         cluster,
@@ -16569,7 +16661,7 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                     proc = cluster.data_procs[index]
                     proc.kill()
                     proc.wait(timeout=10)
-                    if index == 0 and compact:
+                    if index == 0 and (compact or installed):
                         # A supervisor must not reopen this disk between
                         # preflight and publication of a replacement envelope.
                         import fcntl
@@ -16615,10 +16707,9 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                                 ],
                             )
                         cluster.restart_crashed_node(metadata=False, index=index)
-                    assert wait_until(
-                        lambda: (wal.parent / "quepaxa-voter-wal.v1").is_file(),
-                        timeout_s=30,
-                    )
+                    assert wait_until(selector.is_file, timeout_s=30)
+                    if installed:
+                        assert selector.read_bytes() == selection
                     assert wait_until(
                         lambda: (
                             cluster.fully_replicated_topology(table, shard_count=1)
@@ -16654,6 +16745,10 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                 assert (
                     sum("quepaxa_generation" in row for row in inventory["copies"]) == 3
                 )
+                assert sum(
+                    "install_tag" in row.get("quepaxa_generation", {})
+                    for row in inventory["copies"]
+                ) == int(installed)
                 base.write_text(json.dumps(inventory))
                 result = subprocess.run(
                     [
@@ -16697,9 +16792,50 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
                 ["METADATA", "PRIMARY", "DATA_SNAPSHOT", "next-WAL", "next-DATA"],
                 expected_snapshot_key="DATA_SNAPSHOT",
             )
+            if installed:
+                _reject_wrong_installation_receipt(cluster, group)
+
         finally:
             cluster.stop()
     record_volume_evidence(request)
+
+
+def _reject_wrong_installation_receipt(cluster, group):
+    """A valid cursor checksum cannot substitute for the installed snapshot tag."""
+    from blake3 import blake3
+
+    root = cluster.root
+    plan = json.loads((root / "index-rolling-plan.json").read_bytes())
+    recovery = plan["voter_recovery"]
+    receipt = json.loads((root / recovery["path"]).read_bytes())
+    final = receipt["final"][cluster.catalog_incarnation]
+    voter = str(cluster.data_node_ids[2])
+    reports = final["data_checkpoints"][voter]
+    cursor = bytearray.fromhex(reports[str(group)])
+    assert len(cursor) == 132
+    cursor[68] ^= 1
+    cursor[-32:] = blake3(cursor[:-32]).digest()
+    reports[str(group)] = cursor.hex()
+    changed = root / "changed-installation.json"
+    changed.write_text(json.dumps(receipt))
+    recovery.update(path=changed.name, sha256=file_sha256(changed).hex())
+    replay = root / "changed-installation-plan.json"
+    replay.write_text(json.dumps(plan))
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+            "--dependency-manifest",
+            replay,
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    blocked = json.loads(rejected.stdout)
+    assert "dependency_manifest" not in blocked
+    assert "installed snapshot claim" in blocked["fleet"]["voter_recovery"]["reason"]
 
 
 def _roll_index_voters(

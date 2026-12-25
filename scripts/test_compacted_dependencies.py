@@ -229,6 +229,8 @@ def test_compacted_dependencies(compacted):
         "id",
         "uppercase",
         "selector",
+        "unbound_cut",
+        "extra_tag",
         "cut",
         "large",
         "equal",
@@ -266,6 +268,10 @@ def test_compacted_inventory_rejects_unbound_pins(compacted, fault):
         pin["snapshot_hash"] = "AB" * 32
     elif fault == "selector":
         pin["selector_sha256"] = digest(b"")
+    elif fault == "unbound_cut":
+        pin["cut_index"] = 34
+    elif fault == "extra_tag":
+        pin["install_tag"] = "ab" * 32
     elif fault == "cut":
         pin["cut_index"] = 27
     elif fault == "large":
@@ -371,6 +377,11 @@ def test_compacted_restore_audits_both_sidecars(compacted, tmp_path, fault):
             "selector_sha256"
         ] = digest(selector.read_bytes())
     paths = SnapshotPaths()
+    if fault in ("wrong_cut", "bad_checksum"):
+        # Reject inconsistent pins even before the restored disk is mounted.
+        with pytest.raises(ValueError, match="selector digest"):
+            paths.register(tmp_path.resolve(), item, audit)
+        return
     paths.register(tmp_path.resolve(), item, audit)
     if fault == "missing_selector":
         selector.unlink()
@@ -517,7 +528,13 @@ def test_restart_data_checkpoints_follow_selected_generation(
             snapshot_hash=b"3" * 32,
         )
     )
+    install = magic == b"QWG2"
+    if install:
+        image.write_bytes(bytes(100) + b"t" * 32)
     for row in (item, audit):
+        if install:
+            row["quepaxa_generation"]["install_tag"] = (b"t" * 32).hex()
+            row["quepaxa_package_sha256"] = digest(image.read_bytes())
         row["quepaxa_generation"].update(
             cut_index=cut,
             cut_hash=(prefix * 32).hex(),
@@ -550,8 +567,11 @@ def test_restart_data_checkpoints_follow_selected_generation(
         placement=dict(backend="quepaxa", generations=members),
     )
 
-    def checkpoint(position, value):
-        payload = b"QPC4" + struct.pack("<QQQ", 42, 2, position) + value * 32
+    def checkpoint(position, value, tag=b"t" if install else None):
+        magic = b"QPC5" if tag else b"QPC4"
+        payload = magic + struct.pack("<QQQ", 42, 2, position) + value * 32
+        if tag:
+            payload += struct.pack(">Q", cut) + tag * 32
         return payload + blake3(payload).digest()
 
     cursor = checkpoint(cut, prefix)
@@ -568,6 +588,42 @@ def test_restart_data_checkpoints_follow_selected_generation(
             _data_progress(pin, "cluster", index).sample(
                 {"1": {"42": invalid.hex()}}, members
             )
+    if install:
+        # A matching inventory and audit must still match the pinned package.
+        for tag in (b"t", b"x"):
+            paths = SnapshotPaths()
+            receipt = deepcopy(audit)
+            copy = deepcopy(item)
+            for data in (receipt, copy):
+                data["quepaxa_generation"]["install_tag"] = (tag * 32).hex()
+            paths.register(base, copy, receipt)
+            args = (
+                dict.fromkeys(paths.paths, "restored"),
+                {"restored"},
+                paths.envelopes,
+            )
+            if tag == b"t":
+                assert (
+                    verify_mounted_files(*args, inventory=paths)["verified_payloads"]
+                    == 2
+                )
+            else:
+                with pytest.raises(ValueError, match="selector differs"):
+                    verify_mounted_files(*args, inventory=paths)
+        missing = deepcopy(item)
+        del missing["quepaxa_generation"]["install_tag"]
+        with pytest.raises(ValueError, match="tag coverage"):
+            load(missing)
+        for tag in (None, b"x"):
+            invalid = checkpoint(cut + 3, b"p", tag)
+            (active / "quepaxa-applied.v1").write_bytes(invalid)
+            with pytest.raises(ValueError, match="installed snapshot claim"):
+                files.data_checkpoints("cluster", index, members)
+            with pytest.raises(ValueError, match="installed snapshot claim"):
+                _data_progress(pin, "cluster", index).sample(
+                    {"1": {"42": invalid.hex()}}, members
+                )
+        (active / "quepaxa-applied.v1").write_bytes(cursor)
     with pytest.raises(ValueError, match="offline"):
         files.data_checkpoints("cluster", index, members, offline="9")
     selector.write_bytes(b"changed")

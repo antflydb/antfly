@@ -61,20 +61,7 @@ def generation_fields(target, generation, scope, generations, cache):
     package = generation.snapshot
     _, digest = pin_inventory_file(package, generations[package], cache)
     return {
-        "quepaxa_generation": {
-            "id": generation.generation_id.hex()
-            if generation.generation_id is not None
-            else None,
-            "selector_sha256": generation.selector_sha256,
-            "snapshot_index": generation.snapshot_index,
-            "snapshot_hash": generation.snapshot_hash.hex(),
-            "cut_index": generation.cut_index,
-            "cut_hash": generation.cut_hash.hex()
-            if generation.cut_hash is not None
-            else None,
-            "transfer_scope": scope,
-            "group": group,
-        },
+        "quepaxa_generation": generation.pin(group, scope),
         "quepaxa_package_sha256": digest,
     }
 

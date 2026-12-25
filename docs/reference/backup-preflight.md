@@ -643,17 +643,33 @@ recovery successful.
 Use `collect_quepaxa_data_inventory.py` with the Python `blake3` package
 installed to capture `quepaxa_generation` and `quepaxa_package_sha256` on
 the WAL inventory row. Pin the inventory independently before rotation.
-The inventory checks each settled application checkpoint’s BLAKE3
-checksum. Within one catalog, checkpoints and selected snapshot or WAL
-anchors at the same group, application, epoch and index must agree on
-the prefix hash. The kind data and volume drills also compare checkpoint
-prefixes across voter observations and require Python `blake3`. These
-checks detect inconsistent copies. Cold recovery still needs to verify
+The inventory checks the BLAKE3 checksums of settled application
+checkpoints and result archive headers. Within one catalog, checkpoints,
+archive headers and selected snapshot or WAL anchors at the same group,
+application, epoch and index must agree on the prefix hash. The kind data
+and volume drills also compare checkpoint prefixes across voter
+observations and require Python `blake3`. Cold recovery still needs to verify
 the prefix against the authenticated log and read the stored rows.
+
+For an installed snapshot (`QWG2`), the collector records the package’s
+32-byte authentication tag as lowercase hex in `quepaxa_generation.install_tag`.
+Keep this field through rotation and restore. Each settled checkpoint must
+retain the original snapshot index and tag even after later writes.
+The verifier recomputes the selector digest from the generation ID, cuts
+and checkpoint mode. Shared and copied checkpoints (`QWG1` and `QWG3`)
+omit `install_tag` because their cursor can refer to an earlier snapshot.
+
 For an inherited snapshot, the local generation ID, selector digest and
-local cut are null. Both layouts require the snapshot coordinates, scope
+local cut are null. All layouts require the snapshot coordinates, scope
 and package digest. Extra downloads and unpublished snapshots block
 clearance. Resolve them through voter recovery before repeating the audit.
+
+On a disposable encrypted volume, the `installed` case of
+`test_quepaxa_compacted_consensus_key_retirement` restores a stopped
+receiver image after both donors compact. It checks the installed claim
+after a new write, rewraps the WAL and data keys, and reopens each voter.
+The drill also checks that a receipt naming a different tag blocks
+retirement even when its checksum is valid.
 
 Before stopping the first voter, check each successor keyring against the
 selected snapshot as well as the live WAL. The rolling checkpoint lists

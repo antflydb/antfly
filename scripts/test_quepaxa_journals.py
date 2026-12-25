@@ -55,7 +55,9 @@ def select(root, raw):
     (root / "quepaxa-voter-wal.v1").write_bytes(raw)
     selected = root / ("quepaxa-wal-" + raw[4:20].hex())
     (selected / "wal").mkdir(parents=True)
-    (selected / "quepaxa-compaction-snapshot.v1").write_bytes(b"selected snapshot")
+    (selected / "quepaxa-compaction-snapshot.v1").write_bytes(
+        b"selected snapshot" + bytes(88) + b"c" * 32
+    )
     return selected
 
 
@@ -183,7 +185,9 @@ def test_dangling_selector_is_not_an_initial_wal(voter):
 def test_result_verification_follows_published_cursor(voter, magic):
     from test_collect_quepaxa_data_inventory import SHARDS, SCOPE, write_results
 
-    selected = select(voter, selector_bytes(magic))
+    selected = select(
+        voter, selector_bytes(magic, cut_hash=b"c" * 32, snapshot_hash=b"c" * 32)
+    )
     directory, other = (voter, selected) if magic == b"QWG1" else (selected, voter)
     write_results(directory)
     (other / "quepaxa-applied.v1").write_bytes(b"stale")
@@ -222,4 +226,28 @@ def test_installed_journal_requires_exact_restored_snapshot_claim(voter):
         SHARDS[1].wal_owner(4, SCOPE.encode().hex()),
     )
     with pytest.raises(ValueError, match="installed snapshot claim"):
+        check_result_journals(voter, walk(voter), [target])
+
+
+@pytest.mark.parametrize("fault", ["truncated", "mismatched"])
+def test_installed_snapshot_claim_binds_package_tag(voter, fault):
+    from test_collect_quepaxa_data_inventory import SHARDS, SCOPE, write_results
+
+    selected = select(
+        voter, selector_bytes(b"QWG2", cut_hash=b"c" * 32, snapshot_hash=b"c" * 32)
+    )
+    write_results(selected)
+    target = Directory(
+        "wal",
+        str((selected / "wal").relative_to(voter)),
+        SHARDS[1].wal_owner(4, SCOPE.encode().hex()),
+    )
+    package = selected / "quepaxa-compaction-snapshot.v1"
+    package.write_bytes(bytes(120) if fault == "truncated" else bytes(100) + b"d" * 32)
+    with pytest.raises(
+        ValueError,
+        match="truncated QuePaxa installation package"
+        if fault == "truncated"
+        else "installed snapshot claim",
+    ):
         check_result_journals(voter, walk(voter), [target])

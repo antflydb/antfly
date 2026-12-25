@@ -97,6 +97,45 @@ def applied_checkpoint(raw, group, *, allow_restored=True):
     return shard.application, index
 
 
+def require_generation_selector(pin):
+    """Reproduce voter_wal.Generation's fixed selector from validated anchors.
+
+    Offline retirement has only its digest. Check the two coordinates and
+    installation mode together so a missing claim cannot become a copied WAL.
+    """
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("QuePaxa selector verification requires blake3") from exc
+    anchors = bytes.fromhex(pin["id"])
+    for name in ("cut", "snapshot"):
+        anchors += pin[name + "_index"].to_bytes(8, "little")
+        anchors += bytes.fromhex(pin[name + "_hash"])
+    for magic in (b"QWG3", b"QWG1", b"QWG2"):
+        body = magic + anchors
+        if (
+            hashlib.sha256(body + blake3(body).digest()).hexdigest()
+            != pin["selector_sha256"]
+        ):
+            continue
+        if (magic == b"QWG2") != ("install_tag" in pin) or (
+            magic == b"QWG2" and pin["cut_index"] != pin["snapshot_index"]
+        ):
+            raise ValueError("wrong QuePaxa installation tag coverage")
+        return
+    raise ValueError("QuePaxa selector digest differs from generation anchors")
+
+
+def require_install_claim(cursor, index, tag):
+    """A QWG2 restore must name the exact package reopened by the engine."""
+    if tag is not None and (
+        len(cursor) != 132
+        or int.from_bytes(cursor[60:68], "big") != index
+        or cursor[68:100].hex() != tag
+    ):
+        raise ValueError("wrong QuePaxa installed snapshot claim")
+
+
 class CheckpointPrefixes:
     """Compare observed log prefixes within one catalog incarnation."""
 
@@ -111,12 +150,13 @@ class CheckpointPrefixes:
 class DataProgress:
     """Replay settled checkpoints by shard, epoch and voter across one rotation."""
 
-    def __init__(self, shards):
+    def __init__(self, shards, *, installations=None):
         self.shards = shards
         self.prefixes = CheckpointPrefixes()
         self.positions = {}
         self.floors = {}
         self.roster = {}
+        self.installations = installations or {}
 
     def anchor(self, group, index, prefix):
         self.prefixes.observe(self.shards[group], index, prefix)
@@ -146,6 +186,8 @@ class DataProgress:
                 raw = bytes.fromhex(encoded)
                 shard = self.shards[group]
                 app, index = applied_checkpoint(raw, shard.group)
+                if claim := self.installations.get((node, group)):
+                    require_install_claim(raw, *claim)
                 if (
                     app != shard.application
                     or not index

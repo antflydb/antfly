@@ -19,7 +19,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import metadata_role
+from .quepaxa import metadata_role, require_generation_selector
 from .replica_directories import (
     group_projection,
     replica_table_path,
@@ -1000,6 +1000,8 @@ def quepaxa_generation(copy):
             raise ValueError("invalid QuePaxa successor pin")
         return pin
     digests = {"id": 32, "selector_sha256": 64, "snapshot_hash": 64, "cut_hash": 64}
+    if isinstance(pin, dict) and "install_tag" in pin:
+        digests["install_tag"] = 64
     if (
         "quepaxa_history" in copy
         or not isinstance(pin, dict)
@@ -1023,6 +1025,7 @@ def quepaxa_generation(copy):
         )
     ):
         raise ValueError("invalid QuePaxa generation pin")
+    require_generation_selector(pin)
     return pin
 
 

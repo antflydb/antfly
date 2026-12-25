@@ -514,6 +514,7 @@ def _data_progress(pin, cluster, key_index):
             expected.update((group, node) for node in nodes)
     shards = {}
     checkpoints = []
+    installations = {}
     for uses in key_index.values():
         for use in uses:
             owner = use.get("quepaxa_data_owner")
@@ -533,6 +534,11 @@ def _data_progress(pin, cluster, key_index):
             expected.remove((name, str(node)))
             if "quepaxa_anchors" in use:
                 anchors = use["quepaxa_anchors"]
+                if "install_tag" in anchors:
+                    installations[str(node), name] = (
+                        anchors["snapshot_index"],
+                        anchors["install_tag"],
+                    )
                 for anchor in ("snapshot", "cut"):
                     if (index := anchors[anchor + "_index"]) is not None:
                         checkpoints.append(
@@ -540,7 +546,7 @@ def _data_progress(pin, cluster, key_index):
                         )
     if expected:
         raise ValueError("missing QuePaxa data WAL")
-    progress = DataProgress(shards)
+    progress = DataProgress(shards, installations=installations)
     for name, index, prefix in checkpoints:
         progress.anchor(name, index, prefix)
     return progress

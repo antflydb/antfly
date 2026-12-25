@@ -566,7 +566,9 @@ def voter_key_index(
                                 "snapshot_hash",
                                 "cut_index",
                                 "cut_hash",
+                                "install_tag",
                             )
+                            if name in generation
                         }
                 uses.setdefault(copy["wrapping_key_id"], []).append(primary)
                 for key, detail in (raft_packages or {}).get((scope, ref), ()):

@@ -578,7 +578,8 @@ def write_results(node, magic=b"QPC7", layout=b"QRA4", *, shard=SHARDS[1]):
     if magic in (b"QPC6", b"QPC7"):
         # Seventeen outcomes span two blocks, including one sparse rejection.
         end = 17
-        header = layout + scope + struct.pack("<QQ", 0, end) + bytes(64)
+        header = layout + scope + struct.pack("<QQ", 0, end) + b"c" * 32
+        header += blake3(header).digest()
         lengths = {
             b"QRA1": 84 * end,
             b"QRA2": 52 * end,
@@ -599,6 +600,7 @@ def write_results(node, magic=b"QPC7", layout=b"QRA4", *, shard=SHARDS[1]):
         "wrong_application",
         "missing_prefix",
         "bad_layout",
+        "archive_checksum",
         "extra_byte",
         "short_prefix",
         "short_tail",
@@ -623,6 +625,10 @@ def test_data_inventory_rejects_inconsistent_archived_journal(tmp_path, fault):
         checkpoint.write_bytes(data)
     if fault == "missing_prefix":
         archive.unlink()
+    if fault == "archive_checksum":
+        data = bytearray(archive.read_bytes())
+        data[99] ^= 1
+        archive.write_bytes(data)
     if fault == "bad_layout":
         archive.write_bytes(b"QRA0" + archive.read_bytes()[4:])
     if fault == "extra_byte":
@@ -685,7 +691,9 @@ def compact_voter(voter, shard, magic):
         snapshot_hash=b"c" * 32,
     )
     (wal.parent / "quepaxa-voter-wal.v1").write_bytes(selector)
-    (selected / "quepaxa-compaction-snapshot.v1").write_bytes(b"encrypted snapshot")
+    (selected / "quepaxa-compaction-snapshot.v1").write_bytes(
+        b"encrypted snapshot" + bytes(88) + b"c" * 32
+    )
     write_results(wal.parent if magic == b"QWG1" else selected, shard=shard)
     return selected, selector
 
@@ -704,7 +712,7 @@ def test_compaction_pins_selected_wal_and_snapshot(tmp_path, monkeypatch, magic,
     assert row["owner"] == shard.wal_owner(4, SCOPE.encode().hex())
     assert (
         row["quepaxa_package_sha256"]
-        == hashlib.sha256(b"encrypted snapshot").hexdigest()
+        == hashlib.sha256(b"encrypted snapshot" + bytes(88) + b"c" * 32).hexdigest()
     )
     assert row["quepaxa_generation"] == {
         "id": "01" * 16,
@@ -715,6 +723,7 @@ def test_compaction_pins_selected_wal_and_snapshot(tmp_path, monkeypatch, magic,
         "snapshot_hash": (b"c" * 32).hex(),
         "cut_index": 17 if magic == b"QWG2" else 20,
         "cut_hash": ((b"c" if magic == b"QWG2" else b"h") * 32).hex(),
+        **({"install_tag": (b"c" * 32).hex()} if magic == b"QWG2" else {}),
     }
     controls = [
         item for item in rows if item["owner"] == row["owner"] and item is not row
@@ -824,7 +833,7 @@ def test_initial_successor_wal_owns_its_base_snapshot(tmp_path, monkeypatch, fau
     )
 
 
-@pytest.mark.parametrize("fault", ["checksum", "prefix", "selector", "none"])
+@pytest.mark.parametrize("fault", ["checksum", "prefix", "selector", "archive", "none"])
 def test_matching_checkpoint_indices_require_one_prefix(tmp_path, monkeypatch, fault):
     monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
     voters = [replica(tmp_path, 4), replica(tmp_path, 5, "02" * 16)]
@@ -837,6 +846,15 @@ def test_matching_checkpoint_indices_require_one_prefix(tmp_path, monkeypatch, f
         write_results(second)
     if fault == "none":
         assert collector.collect(SCOPE, [4, 5], SHARDS, voters)["copies"]
+        return
+    if fault == "archive":
+        archive = second / "quepaxa-results-prefix.v1"
+        raw = bytearray(archive.read_bytes())
+        raw[36] ^= 1
+        raw[68:100] = blake3(raw[:68]).digest()
+        archive.write_bytes(raw)
+        with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+            collector.collect(SCOPE, [5, 4], SHARDS, voters[::-1])
         return
     cursor = second / "quepaxa-applied.v1"
     raw = bytearray(cursor.read_bytes())
