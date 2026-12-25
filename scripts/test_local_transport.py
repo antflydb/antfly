@@ -16,6 +16,8 @@
 """Regression tests for the local packaged qualification inventory."""
 
 import hashlib
+import os
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -271,6 +273,42 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+def test_derived_inventory_matches_pytest_collection(focus, backend):
+    # Catch missing or renamed evidence before starting any voter. The
+    # recovery CI environment does not install the E2E xdist scheduler.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "--color=no",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:e2e_scheduler",
+            "test_context_sources_auth.py",
+            "-k",
+            backend,
+        ],
+        cwd=local.E2E,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    cases = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("test_context_sources_auth.py::")
+    ]
+    assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
@@ -519,8 +557,8 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 20, {"antfly"}),
-        ("encrypted-raft-derived-grants", 36, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 27, {"antfly"}),
+        ("encrypted-raft-derived-grants", 38, {"antfly"}),
         ("encrypted-derived-grants", 24, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
         ("encrypted-replica-recovery", 45, {"antfly"}),

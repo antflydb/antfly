@@ -234,7 +234,48 @@ def _projection_status(api, table, index):
         progress[section] = {
             k: summary[k] for k in keys if type(summary.get(k)) in (int, bool)
         }
+    if isinstance(api, _QuePaxaArtifactApi):
+        # Only report known runtime categories, never log text or row keys.
+        progress["worker_errors"] = [
+            _worker_error_counts(path) for path in api._server.data_log_paths
+        ]
     return progress
+
+
+def _worker_error_counts(path):
+    categories = (
+        "ArtifactCatalogDrift",
+        "ArtifactPublicationPending",
+        "EnrichmentSourceChanged",
+        "StorageKernelFailure",
+        "StorageReadTemporarilyUnavailable",
+        "NotLeader",
+        "WriterLocked",
+    )
+    counts = {}
+    with path.open("rb") as stream:
+        for line in stream:
+            if b"enrichment " not in line:
+                continue
+            if b"failure" not in line and b"failed" not in line:
+                continue
+            code = line.rstrip().rsplit(b": ", 1)[-1]
+            category = next(
+                (name for name in categories if name.encode() == code), "other"
+            )
+            counts[category] = counts.get(category, 0) + 1
+    return counts
+
+
+def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
+    log = tmp_path / "worker.log"
+    log.write_bytes(
+        b"warning: enrichment pipeline transient failure, will retry: ArtifactCatalogDrift\n"
+        b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
+        b"warning: enrichment request failed index=private: private-value\xff\n"
+        b"warning: unrelated request failed: WriterLocked\n"
+    )
+    assert _worker_error_counts(log) == {"ArtifactCatalogDrift": 2, "other": 1}
 
 
 def _artifact_metadata(api):
@@ -934,6 +975,7 @@ def test_context_asset_point_projection_requires_source_access(
 @pytest.mark.parametrize(
     "source_kind", ["document", "graph", "query", "ordered", "truncated"]
 )
+@_replicated_artifact_backends
 def test_artifact_row_filter_checks_bound_source_image(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -1218,10 +1260,21 @@ def test_artifact_row_filter_checks_bound_source_image(
         assert report["versions"]
         assert report["versions"][0]["format"] in (1, 2)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.batch_write(
-        "row_sources",
-        {"inserts": {"source:1": {**source, "layout": "second"}}},
-    )
+
+    def replace_source(layout):
+        payload = {"inserts": {"source:1": {**source, "layout": layout}}}
+        if isinstance(api, _QuePaxaArtifactApi):
+            # Fence the replicated source projection before testing the
+            # first authorized read of the still-bound output.
+            payload["sync_level"] = "full_index"
+        api.batch_write("row_sources", payload)
+        if isinstance(api, _QuePaxaArtifactApi):
+            current = api.get(
+                "/tables/row_sources/documents/source%3A1?read_consistency=read_index"
+            )
+            assert current["layout"] == layout
+
+    replace_source("second")
     assert _artifact_row_manifest(owner_url, "out:1", "brief") == original
     _as(api, "row_reader", "row_reader")
     withheld = api.get(path)
@@ -1306,7 +1359,7 @@ def test_artifact_row_filter_checks_bound_source_image(
         )
         for restart in (False, True):
             if restart:
-                api._server.restart()
+                _restart_artifact_cluster(api)
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
             assert _wait_until(
                 lambda: (
@@ -1396,7 +1449,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert missing_grant.status_code in (403, 404), missing_grant.text
 
     if source_kind in ("ordered", "query"):
-        api._server.restart()
+        _restart_artifact_cluster(api)
         _as(api, "row_downstream_reader", "row_downstream_reader")
 
         def reopened_descendant_visible():
@@ -1417,10 +1470,7 @@ def test_artifact_row_filter_checks_bound_source_image(
         api.put(filter_path, {"term": {"org": "one"}})
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.batch_write(
-        "row_sources",
-        {"inserts": {"source:1": {**source, "layout": "third"}}},
-    )
+    replace_source("third")
     assert (
         _artifact_row_manifest(descendant_owner, "descendant:1", "digest") == descendant
     )

@@ -189,10 +189,6 @@ def derived_matrix(backend):
             f"ranked-revoked-{backend}",
             f"ranked-regranted-{backend}",
         ),
-        "artifact_row_filter_checks_bound_source_image": tuple(
-            f"{backend}-{source}"
-            for source in ("document", "graph", "query", "ordered", "truncated")
-        ),
     }
     replicated = {
         name: (f"1-{backend}", f"3-{backend}")
@@ -203,8 +199,12 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
+        f"{backend}-{source}"
+        for source in ("document", "graph", "query", "ordered", "truncated")
+    )
     ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
-    inherited = ("graph", "generated_index")
+    inherited = ("graph", "generated_index", "generated_live", "generated_graph")
     if backend == "encrypted-quepaxa":
         replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
         for name in (
