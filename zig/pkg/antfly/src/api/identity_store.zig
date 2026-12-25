@@ -98,11 +98,14 @@ fn number(s: ?S, default: usize) !usize {
 }
 
 pub const Action = enum { resolve, provision, maintenance, resources, credentials, update_credentials };
-pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S {
+fn nowSeconds() i64 {
+    return @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s);
+}
+pub fn handle(server: anytype, a: A, ctx: anytype, action: Action) !S {
     const credentials = action == .credentials or action == .update_credentials;
     const config = server.cfg.identity_config orelse return error.Missing;
     const cfg = config.lookup(ctx.param("directory") orelse "") orelse return error.Forbidden;
-    const writer = try cfg.authenticate(ctx.header("Authorization") orelse "", now);
+    const writer = try cfg.authenticate(ctx.header("Authorization") orelse "", nowSeconds());
     const store = try open(server);
     if (credentials) try writer.require("identity.credentials");
     if (action == .resolve) try writer.require("identity.resolve");
@@ -113,6 +116,8 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     if (action == .credentials or action == .resolve or action == .resources) {
         var txn = try store.beginRead();
         defer txn.abort();
+        const now = nowSeconds();
+        try writer.requireCurrent(now);
         if (credentials) return ledger.read(a, &txn, cfg, (try ctx.queryDecoded("key")) orelse return error.Invalid, now);
         const state = try catalog.Catalog(@TypeOf(txn)).init(a, &txn, cfg);
         if (action == .resolve) {
@@ -153,17 +158,21 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
     defer if (guard_lock) runtime.catalog_writer.unlock(io);
     if (action == .provision) {
         var plan: ?catalog.RosterPlan = null;
-        return provision(a, store, cfg, writer, raw, now, &plan) catch |err| {
+        return provision(a, store, cfg, writer, raw, &plan) catch |err| {
             // A large read set can exceed the budget at encoding time.
             // TransactionTooLarge is definitive and always pre-proposal.
             if ((err != error.NeedsPreparation and err != error.TransactionTooLarge) or plan == null) return err;
-            try prepareRoster(server.alloc, store, cfg, &plan.?);
-            return provision(a, store, cfg, writer, raw, now, &plan);
+            try prepareRoster(server.alloc, store, cfg, writer, &plan.?);
+            return provision(a, store, cfg, writer, raw, &plan);
         };
     }
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
+    // A standalone writer may have waited for another credential write
+    // and a long roster publication. Evaluate leases at the snapshot.
+    const now = nowSeconds();
+    try writer.requireCurrent(now);
     const result = if (credentials)
         try ledger.updateRequest(a, &txn, cfg, request, now)
     else blk: {
@@ -171,14 +180,14 @@ pub fn handle(server: anytype, a: A, ctx: anytype, action: Action, now: i64) !S 
         break :blk try state.collect();
     };
     if (!result.changed) return result.body;
-    try commit(&txn, action);
+    try commit(&txn, action, writer);
     committed = true;
     return result.body;
 }
 
 // The plan owns its strings in the request arena. Abort every tentative
 // group/index write before preparing reverse links in separate snapshots.
-fn provision(a: A, store: *Store, cfg: catalog.Directory, writer: catalog.Writer, raw: S, now: i64, plan: *?catalog.RosterPlan) !S {
+fn provision(a: A, store: *Store, cfg: catalog.Directory, writer: catalog.Writer, raw: S, plan: *?catalog.RosterPlan) !S {
     var txn = try store.beginWrite();
     var committed = false;
     defer if (!committed) txn.abort();
@@ -190,26 +199,28 @@ fn provision(a: A, store: *Store, cfg: catalog.Directory, writer: catalog.Writer
     errdefer if (state.prepared == null) {
         plan.* = state.plan;
     };
-    const result = try state.apply(writer, raw, now, parseDate);
+    const result = try state.apply(writer, raw, nowSeconds(), parseDate);
     if (!result.changed) return result.body;
-    try commit(&txn, .provision);
+    try commit(&txn, .provision, writer);
     committed = true;
     return result.body;
 }
 
-fn prepareRoster(alloc: A, store: *Store, cfg: catalog.Directory, plan: *catalog.RosterPlan) !void {
+fn prepareRoster(alloc: A, store: *Store, cfg: catalog.Directory, writer: catalog.Writer, plan: *catalog.RosterPlan) !void {
     while (plan.position < plan.edits.len) {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         var batch = try store.beginWrite();
         errdefer batch.abort();
         var state = try catalog.Catalog(@TypeOf(batch)).init(arena.allocator(), &batch, cfg);
+        try writer.requireCurrent(nowSeconds());
         try state.prepareBatch(plan);
-        try commit(&batch, .provision);
+        try commit(&batch, .provision, writer);
     }
 }
 
-fn commit(txn: anytype, action: Action) !void {
+fn commit(txn: anytype, action: Action, writer: catalog.Writer) !void {
+    try writer.requireCurrent(nowSeconds());
     txn.commit() catch |err| return switch (err) {
         error.SessionLeaseLost => if (action == .provision) error.CatalogContention else error.Conflict,
         else => err,

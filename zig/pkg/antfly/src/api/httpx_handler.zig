@@ -2731,7 +2731,7 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Cache-Control", "no-store");
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
-        const body = @import("identity_store.zig").handle(self.api_server, arena.allocator(), ctx, action, @intCast(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_s)) catch |err| return switch (err) {
+        const body = @import("identity_store.zig").handle(self.api_server, arena.allocator(), ctx, action) catch |err| return switch (err) {
             error.Invalid => jsonResponse(ctx, 400, "{\"code\":\"invalid\"}"),
             error.Unauthorized => jsonResponse(ctx, 401, "{\"code\":\"unauthorized\"}"),
             error.Forbidden => jsonResponse(ctx, 403, "{\"code\":\"forbidden\"}"),

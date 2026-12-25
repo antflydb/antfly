@@ -117,6 +117,9 @@ pub const Writer = struct {
     allowed_roles: RoleSet = .{},
     token_sha256: S,
     expires_unix: ?i64 = null,
+    pub fn requireCurrent(self: Writer, now: i64) !void {
+        if (self.expires_unix) |expiry| if (now >= expiry) return error.Unauthorized;
+    }
     pub fn require(self: Writer, action: S) !void {
         if (!has(self.actions, action)) return error.Forbidden;
     }
@@ -137,7 +140,11 @@ pub const Directory = struct {
         var bytes: [32]u8 = undefined;
         Sha.hash(header[7..], &bytes, .{});
         const fingerprint = std.fmt.bytesToHex(bytes, .lower);
-        for (self.services) |w| if (std.crypto.timing_safe.eql([64]u8, fingerprint, w.token_sha256[0..64].*) and now < (w.expires_unix orelse std.math.maxInt(i64))) return w;
+        for (self.services) |w| {
+            if (!std.crypto.timing_safe.eql([64]u8, fingerprint, w.token_sha256[0..64].*)) continue;
+            try w.requireCurrent(now);
+            return w;
+        }
         return error.Unauthorized;
     }
 };
@@ -304,7 +311,10 @@ pub const RosterPlan = struct {
 const Record = struct { user: User, staged: ?Staged = null, active_since: u64 = 0, generation: u64 = 1, revision: u64, links: []Link = &.{}, grants: []Grant = &.{} };
 const Group = struct { id: S, external_id: S, display_name: S, owner: S, policy: u64, writers: []S = &.{}, grants: []Grant = &.{} };
 const View = struct { id: S, external_id: S, display_name: S, members: Strings };
+const roster_batch_bytes = 2 * 1024 * 1024;
 const max_projection_bytes = 4 * 1024 * 1024;
+// A quoted 32-digit member ID, plus its array separator.
+const max_projection_members = max_projection_bytes / 35;
 const Kind = enum { user, group };
 const Op = enum { put_user, create_users, put_group, patch_members, remove_group, activate_user, deactivate_user, revoke_credentials, replace_roles };
 const Receipt = struct {
@@ -472,37 +482,74 @@ pub fn Catalog(comptime Tx: type) type {
             if (edges.len == 0) return self.del("roster-part", key_suffix);
             try self.put("roster-part", key_suffix, edges);
         }
-        fn visibleRoster(self: Self, gid: S, writer: S) ![]S {
+        fn visibleRoster(self: Self, gid: S, writer: S, limit: usize) ![]S {
             const suffix = try std.mem.concat(self.a, u8, &.{ gid, writer });
             var out: std.ArrayList(S) = .empty;
             var stamps: std.ArrayList(u64) = .empty;
-            const pending = self.meta.retired_head != self.meta.retired_tail;
+            const jobs = self.meta.retired_tail - self.meta.retired_head;
+            const pending = jobs != 0;
             if (try self.get(usize, "roster-count", suffix)) |count| {
+                // At most one edge per cleanup job can be hidden from this
+                // roster. Reject a proven overflow before opening a cursor.
+                if (count -| jobs > limit) return error.TooLarge;
                 const prefix = try self.key("roster-part", try self.partition(suffix, try self.rosterEpoch(suffix)));
                 var cursor = try self.tx.openCursor();
                 defer cursor.close();
+                var scratch = std.heap.ArenaAllocator.init(self.a);
+                defer scratch.deinit();
+                var seen: usize = 0;
                 var item = try cursor.seekAtOrAfter(prefix);
                 while (item) |row| : (item = try cursor.next()) {
                     if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                    // A very large retirement backlog may still leave a
+                    // small visible roster. Filter these partitions one at
+                    // a time. Normal rosters use a single index intersection.
+                    if (count > limit) {
+                        _ = scratch.reset(.retain_capacity);
+                        var part = self;
+                        part.a = scratch.allocator();
+                        const edges = try decode([]Edge, part.a, row.value);
+                        seen += edges.len;
+                        const uids = try part.a.alloc(S, edges.len);
+                        const enrolled = try part.a.alloc(u64, edges.len);
+                        for (edges, uids, enrolled) |edge, *uid, *stamp| {
+                            uid.* = edge.uid;
+                            stamp.* = edge.enrolled;
+                        }
+                        const live = try part.filterRetired(uids, enrolled);
+                        if (live.len > limit - out.items.len) return error.TooLarge;
+                        for (live) |uid| try out.append(self.a, try self.a.dupe(u8, uid));
+                        continue;
+                    }
                     const edges = try decode([]Edge, self.a, row.value);
                     for (edges) |edge| {
                         try out.append(self.a, edge.uid);
                         if (pending) try stamps.append(self.a, edge.enrolled);
                     }
                 }
+                if (count > limit) {
+                    if (seen != count) return error.Corrupt;
+                    return out.items;
+                }
                 if (out.items.len != count) return error.Corrupt;
             } else {
                 const members = try self.get([]S, "roster", suffix) orelse return &.{};
+                if (members.len -| jobs > limit) return error.TooLarge;
                 if (!pending) return members;
                 out = .fromOwnedSlice(members);
                 const stamp = try self.get(u64, "roster-rev", suffix) orelse 0;
                 try stamps.appendNTimes(self.a, stamp, members.len);
             }
             if (!pending or out.items.len == 0) return out.items;
-            const retired = try self.intersect(u64, "retired-user", try self.a.dupe(S, out.items));
+            const live = try self.filterRetired(out.items, stamps.items);
+            if (live.len > limit) return error.TooLarge;
+            return live;
+        }
+        fn filterRetired(self: Self, uids: []S, stamps: []const u64) ![]S {
+            const retired = try self.intersect(u64, "retired-user", try self.a.dupe(S, uids));
             const legacy = self.meta.retired_head < (self.meta.indexed_from orelse self.meta.retired_tail);
             var kept: usize = 0;
-            for (out.items, stamps.items) |uid, enrolled| {
+            for (uids, stamps) |uid, enrolled| {
                 if ((retired.get(uid) orelse 0) > enrolled) continue;
                 // Pre-index queue entries can be checked against each
                 // candidate's authoritative activity, without scanning jobs.
@@ -510,10 +557,10 @@ pub fn Catalog(comptime Tx: type) type {
                     const user = try self.loadUser(uid);
                     if (!user.user.active or user.active_since > enrolled) continue;
                 }
-                out.items[kept] = uid;
+                uids[kept] = uid;
                 kept += 1;
             }
-            return out.items[0..kept];
+            return uids[0..kept];
         }
         fn loadUser(self: Self, uid: S) !Record {
             return self.readUser(uid, null);
@@ -797,15 +844,33 @@ pub fn Catalog(comptime Tx: type) type {
             var out: std.Io.Writer.Allocating = .init(a);
             const stream = &out.writer;
             try stream.print("{{\"revision\":\"{d}\",\"total\":{d},\"items\":[", .{ self.meta.revision, total });
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            var observed: usize = 0;
             for (ids.items, 0..) |uid, i| {
+                // A read snapshot retains raw values. Bound hidden policy
+                // data too and skip decoding links, grants and staged edits.
+                if (observed >= max_projection_bytes) break;
+                if (!id(uid)) return error.Corrupt;
+                const raw_record = try self.raw(try self.key(tag, uid)) orelse return error.Missing;
+                observed += raw_record.len;
+                const Fields = if (users) struct { user: User } else struct { id: S, external_id: S, display_name: S };
+                const fields = std.json.parseFromSliceLeaky(Fields, a, raw_record, .{ .ignore_unknown_fields = true }) catch return error.Corrupt;
                 const before = stream.end;
                 if (i != 0) try stream.writeByte(',');
                 if (users) {
-                    try std.json.Stringify.value((try self.loadUser(uid)).user, .{}, stream);
+                    try std.json.Stringify.value(fields.user, .{}, stream);
                 } else {
-                    const g = try self.loadGroup(uid);
-                    const item = T{ .id = g.id, .external_id = g.external_id, .display_name = g.display_name, .members = if (q.omit_members) &.{} else try self.visibleRoster(uid, writer.authority) };
-                    try std.json.Stringify.value(item, .{}, stream);
+                    // Release hidden edges after encoding each group.
+                    _ = scratch.reset(.retain_capacity);
+                    var group = self;
+                    group.a = scratch.allocator();
+                    const members: Strings = if (q.omit_members) &.{} else group.visibleRoster(uid, writer.authority, (max_projection_bytes - stream.end) / 35) catch |err| {
+                        if (err != error.TooLarge or i == 0) return err;
+                        stream.end = before;
+                        break;
+                    };
+                    try std.json.Stringify.value(T{ .id = fields.id, .external_id = fields.external_id, .display_name = fields.display_name, .members = members }, .{}, stream);
                 }
                 if (stream.end + 2 > max_projection_bytes) {
                     if (i == 0) return error.TooLarge;
@@ -841,7 +906,7 @@ pub fn Catalog(comptime Tx: type) type {
                 try self.detachRoster(g, writer);
                 return self.patchRoster(g, writer, members, &.{}, observed, prior);
             }
-            const old = try self.visibleRoster(g.id, writer);
+            const old = try self.visibleRoster(g.id, writer, std.math.maxInt(usize));
             var next: std.StringHashMapUnmanaged(bool) = .empty;
             for (members) |uid| {
                 if (!id(uid) or next.contains(uid)) return error.Invalid;
@@ -907,7 +972,7 @@ pub fn Catalog(comptime Tx: type) type {
             }
             var bytes: usize = 0;
             const stop = @min(plan.position + 1024, plan.edits.len);
-            while (plan.position < stop and bytes < 2 * 1024 * 1024) : (plan.position += 1) {
+            while (plan.position < stop and bytes < roster_batch_bytes) : (plan.position += 1) {
                 bytes += try self.editUser(plan.*, &plan.edits[plan.position], true);
             }
         }
@@ -921,7 +986,7 @@ pub fn Catalog(comptime Tx: type) type {
             const existing = try self.get(usize, "roster-count", suffix);
             var count: usize = existing orelse 0;
             if (existing == null and has(g.writers, writer)) {
-                const old = try self.visibleRoster(g.id, writer);
+                const old = try self.visibleRoster(g.id, writer, std.math.maxInt(usize));
                 for (old) |uid| {
                     const entry = try parts.getOrPut(a, uid[0..2]);
                     if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -994,9 +1059,13 @@ pub fn Catalog(comptime Tx: type) type {
                     const bits = try self.get(u64, "published", slot) orelse 0;
                     try self.put("published", slot, bits | ticketBit(plan.ticket));
                 }
+                var bytes: usize = 0;
                 for (plan.edits) |*edit| {
                     if (prepared == null) {
-                        _ = try self.editUser(plan.*, edit, false);
+                        // Bound the first attempt too. Waiting for commit to
+                        // reject it would retain every decoded profile here.
+                        if (bytes >= roster_batch_bytes) return error.NeedsPreparation;
+                        bytes += try self.editUser(plan.*, edit, false);
                     } else if (changes.get(edit.uid) != edit.adding) return error.CatalogContention;
                     if (edit.adding) {
                         try parts.getPtr(edit.uid[0..2]).?.append(a, .{ .uid = edit.uid, .enrolled = edit.enrolled });
@@ -1060,30 +1129,32 @@ pub fn Catalog(comptime Tx: type) type {
                 }
             }
             if (count == 0 or count > job.remaining) return error.Corrupt;
-            // A member with many other links can have a large record. Bound
-            // the aggregate rewrite size too, always making forward progress.
-            var rewritten: usize = 0;
+            // Every observed user contributes to the Raft preconditions,
+            // including users who re-enrolled and need no rewrite.
+            var bytes: usize = 0;
             count = 0;
             for (parts.items) |part| {
                 var taken: usize = 0;
                 for (part.edges[0..part.take]) |edge| {
                     taken += 1;
-                    var rec = try self.loadUser(edge.uid);
+                    var size: usize = 0;
+                    var rec = try self.readUser(edge.uid, &size);
                     for (rec.links, 0..) |link, i| {
                         if (link.epoch == job.epoch and eq(link.group, job.gid) and eq(link.writer, job.writer)) {
                             remove(&rec.links, i);
                             rec.revision = @max(rec.revision, job.revision);
                             const data = try encode(a, rec);
-                            rewritten += data.len;
+                            size = @max(size, data.len);
                             try self.tx.put(try self.key("user", edge.uid), data);
                             break;
                         }
                     }
-                    if (rewritten >= 1 << 20) break;
+                    bytes += size;
+                    if (bytes >= 1 << 20) break;
                 }
                 count += taken;
                 try self.writePart(part.key_suffix, part.edges[taken..]);
-                if (rewritten >= 1 << 20) break;
+                if (bytes >= 1 << 20) break;
             }
             job.remaining -= count;
             if (job.remaining == 0) {
@@ -1274,8 +1345,7 @@ pub fn Catalog(comptime Tx: type) type {
         // before committing. Split at stable partition boundaries so inserting
         // one member doesn't shift the rest of a large serialized response.
         fn projectGroup(self: Self, receipt: *Receipt, group: Group) !S {
-            const members = try self.visibleRoster(group.id, receipt.writer);
-            if (members.len > max_projection_bytes / 35) return error.TooLarge;
+            const members = try self.visibleRoster(group.id, receipt.writer, max_projection_members);
             var out: std.Io.Writer.Allocating = .init(self.a);
             var json: std.json.Stringify = .{ .writer = &out.writer };
             try json.beginObject();
@@ -1315,6 +1385,7 @@ pub fn Catalog(comptime Tx: type) type {
 
         pub const Result = struct { body: S, changed: bool };
         pub fn apply(self: *Self, w: Writer, raw_body: S, now: i64, parseDate: *const fn (S) ?i64) !Result {
+            try w.requireCurrent(now);
             const a = self.a;
             const req = try decode(struct { operation_id: S, expected_revision: ?S = null, resource_revision: ?S = null, change: std.json.Value }, a, raw_body);
             if (!id(req.operation_id) or req.change != .object) return error.Invalid;
@@ -1464,7 +1535,8 @@ pub fn Catalog(comptime Tx: type) type {
                         var g = try self.loadGroup(cmd.id);
                         if (!eq(g.owner, w.authority)) return error.Forbidden;
                         for (g.writers) |other| {
-                            if (!eq(other, w.authority) and (try self.visibleRoster(g.id, other)).len != 0) return error.Conflict;
+                            if (eq(other, w.authority)) continue;
+                            _ = self.visibleRoster(g.id, other, 0) catch |err| return if (err == error.TooLarge) error.Conflict else err;
                         }
                         try self.replaceRoster(&g, w.authority, &.{}, null);
                         try self.del("external", try digest(a, g.external_id));

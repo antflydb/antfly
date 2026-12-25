@@ -94,6 +94,27 @@ test "scoped provisioning is immutable, conditional and replay safe" {
 const first = "11111111111111111111111111111111";
 const second = "22222222222222222222222222222222";
 
+test "a writer that expires waiting for the catalog cannot publish or replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const credential = Writer{ .authority = first, .source = .scim, .token_sha256 = try model.digest(a, second), .expires_unix = 10, .actions = &.{"identity.provision"} };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{credential} };
+    const admitted = try dir.authenticate("Bearer " ++ second, 9);
+    var state = try Catalog(TestTx).init(a, &tx, dir);
+    const command = try model.encode(a, .{ .operation_id = first, .expected_revision = "0", .change = .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .active = true } });
+    const parse = struct {
+        fn date(_: S) ?i64 {
+            return null;
+        }
+    }.date;
+    try std.testing.expectError(error.Unauthorized, state.apply(admitted, command, 10, parse));
+    try std.testing.expectEqual(0, tx.items.count());
+    try std.testing.expect((try state.apply(admitted, command, 9, parse)).changed);
+    try std.testing.expectError(error.Unauthorized, state.apply(admitted, command, 11, parse));
+}
+
 test "directories reject duplicate credentials, IDs and ambiguous verifiers" {
     const Spec = model.DirectoryConfig;
     const oauth = @import("api/oauth.zig");
@@ -275,6 +296,73 @@ test "large roster shrink retains unchanged sessions and removes members in boun
     try std.testing.expectEqualStrings(gid, (try state.resolve(null, ids[0], 1)).groups[0]);
 }
 
+test "a small roster of large records switches to preparation before exhausting the write budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    const State = Catalog(TestTx);
+    var state = try State.init(a, &tx, dir);
+    const gid = try identityCommand(&state, w, .{ .op = "put_group", .external_id = "staff", .display_name = "Staff", .members = [_]S{} });
+    const display = try a.alloc(u8, 256 * 1024);
+    @memset(display, 'x');
+    var ids: [10]S = undefined;
+    for (&ids, 0..) |*uid, i| {
+        uid.* = (try model.digest(a, try model.decimal(a, i)))[0..32];
+        const key = try std.mem.concat(a, u8, &.{ state.root, "user:", uid.* });
+        try tx.put(key, try model.encode(a, .{ .user = .{ .id = uid.*, .identity = .{ .issuer = "realm", .subject = uid.* }, .user_name = uid.*, .display_name = display, .active = true }, .revision = 1 }));
+    }
+    // The first transaction aborts after building the plan.
+    var probe = TestTx{ .a = a, .items = try tx.items.clone(a) };
+    state = try State.init(a, &probe, dir);
+    const patch = .{ .op = "patch_members", .id = gid, .add = ids };
+    try std.testing.expectError(error.NeedsPreparation, identityCommand(&state, w, patch));
+    var plan = state.plan.?;
+    try std.testing.expectEqual(ids.len, plan.edits.len);
+    try std.testing.expectEqual(0, plan.position);
+    state = try State.init(a, &tx, dir);
+    try state.prepareBatch(&plan);
+    try std.testing.expectEqual(8, plan.position);
+    try state.prepareBatch(&plan);
+    state = try State.init(a, &tx, dir);
+    try state.checkPlan(plan);
+    state.prepared = &plan;
+    _ = try identityCommand(&state, w, patch);
+    for (ids) |uid| try std.testing.expectEqualStrings(gid, (try state.resolve(null, uid, 1)).groups[0]);
+}
+
+test "detached roster cleanup budgets observed records even after re-enrollment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tx = TestTx{ .a = a };
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{ "identity.read", "identity.provision" } };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
+    var state = try Catalog(TestTx).init(a, &tx, dir);
+    var ids: [5]S = undefined;
+    const display = try a.alloc(u8, 256 * 1024);
+    @memset(display, 'a');
+    for (&ids, 0..) |*uid, i| {
+        const name = try model.decimal(a, i);
+        uid.* = try identityCommand(&state, w, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = name }, .user_name = name, .display_name = display, .active = true });
+    }
+    const gid = try identityCommand(&state, w, .{ .op = "put_group", .external_id = "people", .display_name = "People", .members = ids });
+    _ = try identityCommand(&state, w, .{ .op = "put_group", .id = gid, .external_id = "people", .display_name = "People", .members = [_]S{} });
+    _ = try identityCommand(&state, w, .{ .op = "patch_members", .id = gid, .add = ids });
+    const rev = state.meta.revision;
+    for ([_]usize{ 4, 1 }) |n| {
+        const batch = try state.collect();
+        try std.testing.expectEqualStrings(try model.encode(a, .{ .processed = n, .more = n == 4 }), batch.body);
+    }
+    try std.testing.expect(!(try state.collect()).changed);
+    for (ids) |uid| {
+        try std.testing.expectEqual(rev, try state.effectiveRevision(uid));
+        try std.testing.expectEqualStrings(gid, (try state.resolve(null, uid, 1)).groups[0]);
+    }
+}
+
 test "cleared generations fence credential writes and preserve new memberships across cleanup" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -432,6 +520,62 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     try std.testing.expectEqualStrings(gid, active.groups[0]);
     const page = try state.list(w, .{ .kind = .groups, .resource_id = gid });
     try std.testing.expect(std.mem.indexOf(u8, page, uid) != null);
+}
+
+test "group deletion checks the visible roster of each other writer during retirement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.provision"} };
+    const other = Writer{ .authority = second, .source = .scim, .token_sha256 = second ++ second, .actions = &.{"identity.provision"} };
+    const dir = Directory{ .directory = first, .issuer = "realm", .services = &.{ owner, other } };
+    var tx = TestTx{ .a = a };
+    var state = try Catalog(TestTx).init(a, &tx, dir);
+    const u = try identityCommand(&state, owner, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "s" }, .user_name = "u", .active = true });
+    const v = try identityCommand(&state, owner, .{ .op = "put_user", .identity = .{ .issuer = "realm", .subject = "t" }, .user_name = "v", .active = true });
+    const gid = try identityCommand(&state, owner, .{ .op = "put_group", .external_id = "people", .display_name = "People", .members = [_]S{} });
+    _ = try identityCommand(&state, other, .{ .op = "patch_members", .id = gid, .add = .{ u, v } });
+    const remove = .{ .op = "remove_group", .id = gid };
+    _ = try identityCommand(&state, owner, .{ .op = "deactivate_user", .id = u });
+    try std.testing.expectError(error.Conflict, identityCommand(&state, owner, remove));
+    state = try Catalog(TestTx).init(a, &tx, dir);
+    _ = try identityCommand(&state, owner, .{ .op = "deactivate_user", .id = v });
+    _ = try identityCommand(&state, owner, remove);
+    try std.testing.expect((try state.collect()).changed);
+    try std.testing.expect(!(try state.collect()).changed);
+}
+
+test "native pages bound hidden user records and reject oversized rosters before traversal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.read"} };
+    var tx = TestTx{ .a = a };
+    var state = try Catalog(TestTx).init(a, &tx, .{ .directory = first, .issuer = "realm", .services = &.{w} });
+    // Large policy records are absent from the public profile, but they
+    // still occupy the metadata read transaction until its snapshot closes.
+    const role_ids = try a.alloc(S, 1024);
+    @memset(role_ids, second);
+    for (0..128) |i| {
+        const uid = try std.fmt.allocPrint(a, "{x:0>32}", .{i});
+        const key = try std.mem.concat(a, u8, &.{ state.root, "user:", uid });
+        try tx.put(key, try model.encode(a, .{ .user = .{ .id = uid, .identity = .{ .issuer = "realm", .subject = uid }, .user_name = uid, .active = true }, .revision = 1, .grants = .{.{ .writer = first, .source = "scim", .roles = role_ids }} }));
+    }
+    state.meta.users = 128;
+    const page = try state.list(w, .{ .kind = .users, .limit = 200 });
+    const parsed = try std.json.parseFromSliceLeaky(struct { revision: S, total: usize, items: []const struct { id: S } }, a, page, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(128, parsed.total);
+    try std.testing.expect(parsed.items.len > 0 and parsed.items.len < parsed.total);
+    const rest = try state.list(w, .{ .kind = .users, .after = parsed.items[parsed.items.len - 1].id, .revision = parsed.revision, .limit = 200 });
+    try std.testing.expectEqual(parsed.total, parsed.items.len + (try std.json.parseFromSliceLeaky(@TypeOf(parsed), a, rest, .{ .ignore_unknown_fields = true })).items.len);
+
+    try tx.put(try std.mem.concat(a, u8, &.{ state.root, "group:", second }), try model.encode(a, .{ .id = second, .external_id = "g", .display_name = "Group", .owner = first, .policy = 1 }));
+    try tx.put(try std.mem.concat(a, u8, &.{ state.root, "roster-count:", second, first }), "120000");
+    state.meta.groups = 1;
+    // The count alone proves overflow even if this pending removal applies.
+    state.meta.retired_tail = 1;
+    try std.testing.expectError(error.TooLarge, state.list(w, .{ .kind = .groups, .resource_id = second }));
+    _ = try state.list(w, .{ .kind = .groups, .resource_id = second, .omit_members = true });
 }
 
 test "byte-bounded native group pages resume after the last complete roster" {
