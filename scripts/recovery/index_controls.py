@@ -853,6 +853,95 @@ def _verify_index_parent(base, parent, item):
         raise ValueError("index member differs from audited primary")
 
 
+def _check_leann_identity(item, relative, sealed):
+    # Sealed snapshots name both authenticated writer roles leann.store.
+    # A retained live generation preserves the original writer filename.
+    writer = item.get("artifact_id")
+    filename = relative[-1]
+    if (
+        item["format"] != "directory_index_artifact"
+        or item.get("kind") != "leann_graph"
+        or "indexes" not in relative
+        or relative[relative.index("indexes") + 1 :]
+        != (item.get("index_name"), filename)
+        or type(writer) is not int
+        or "lsm_scope" in item
+        or "shard" in item
+        or (sealed and (filename != "leann.store" or writer not in (0, 1)))
+        or (not sealed and writer != LEANN_FILES.get(filename))
+    ):
+        raise ValueError("misplaced secondary index payload for LEANN graph")
+
+
+class _ManifestHistory:
+    """Replay authenticated sequence and link evidence without a mounted volume."""
+
+    def __init__(self):
+        self.members = {}
+
+    def add(self, path, item, counts):
+        kind = item["kind"]
+        number, sequence = item.get("manifest_id"), item.get("sequence")
+        if (
+            not valid_cipher_count(number)
+            or not valid_cipher_count(sequence)
+            or kind not in ("descriptor", "sealed", "checkpoint", "journal", "next")
+            or (kind == "sealed") != (number == 0)
+            or (kind == "sealed" and sequence != 0)
+            or (kind == "next" and sequence <= number)
+            or path.name
+            != (
+                "manifest.bin"
+                if kind in ("descriptor", "sealed")
+                else f"manifest-{number}.{kind}"
+            )
+        ):
+            raise ValueError("misplaced secondary index manifest")
+        self.members[kind, number] = (sequence, counts)
+
+    def verify(self, scope):
+        if ("sealed", 0) in self.members:
+            if len(self.members) != 1:
+                raise ValueError("mixed sealed and segmented secondary index")
+            return
+        descriptor = False
+        for (kind, number), (sequence, _) in self.members.items():
+            if kind == "descriptor":
+                descriptor = True
+                checkpoint = self.members.get(("checkpoint", number))
+                if (
+                    not checkpoint
+                    or checkpoint[0] != sequence
+                    or not any(
+                        name == "journal" and first == sequence + 1
+                        for (name, _), (first, _) in self.members.items()
+                    )
+                ):
+                    raise ValueError("incomplete secondary index descriptor")
+            elif kind == "next":
+                source = self.members.get(("journal", number))
+                target = self.members.get(("journal", sequence))
+                if not source or not target:
+                    raise ValueError("missing linked secondary index journal")
+                first, counts = source
+                if (
+                    not isinstance(counts, dict)
+                    or not valid_cipher_count(counts.get("aes256-gcm"))
+                    or target[0] != first + counts["aes256-gcm"]
+                ):
+                    raise ValueError("discontinuous secondary index journal")
+        if descriptor:
+            return
+        # The only descriptor-free pair allowed by _manifest_members is
+        # the retained dense checkpoint and its first compatibility journal.
+        if scope and scope[0] == "hbc_compatibility" and len(self.members) == 2:
+            for (kind, number), (sequence, _) in self.members.items():
+                journal = self.members.get(("journal", number))
+                if kind == "checkpoint" and journal and journal[0] == sequence + 1:
+                    return
+        raise ValueError("missing secondary index manifest descriptor")
+
+
 def secondary_commitment(root, base, copies, results):
     """Replay the physical audit's membership without reopening a voter volume."""
     primaries = {}
@@ -875,6 +964,8 @@ def secondary_commitment(root, base, copies, results):
     # auditor's working directory must not affect the commitment.
     entries = {str(path.relative_to(root)): item for path, item in primaries.items()}
     members = {}
+    histories = defaultdict(_ManifestHistory)
+    stores = {}
     wals = defaultdict(SecondaryWal)
     required_controls = set()
     controls = {
@@ -933,6 +1024,16 @@ def secondary_commitment(root, base, copies, results):
             unlogged_markers.add(path.parent)
         if (
             not journal
+            and "indexes" not in relative
+            and (
+                item.get("kind") in ("text_segment", "leann_graph", "lsm_run")
+                or item["format"] == "directory_index_checkpoint"
+                or "lsm_scope" in item
+            )
+        ):
+            raise ValueError("misplaced secondary index payload or store")
+        if (
+            not journal
             and not unlogged_marker
             and "indexes" not in relative
             # A repair shadow can retain vectors outside its indexes/
@@ -951,7 +1052,14 @@ def secondary_commitment(root, base, copies, results):
         _verify_index_parent(base, parent, item)
         if item.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(Path(*relative), item)
-        if Path(parent["path"]).parent.name == "primary-lsm":
+        sealed = Path(parent["path"]).parent.name == "primary-lsm"
+        if item.get("kind") == "leann_graph" or (
+            path.name in LEANN_FILES
+            and "indexes" in relative
+            and len(relative) - relative.index("indexes") >= 3
+        ):
+            _check_leann_identity(item, relative, sealed)
+        if sealed:
             identity = native_member(path)
             if identity is not None:
                 if (
@@ -1026,6 +1134,7 @@ def secondary_commitment(root, base, copies, results):
                         receipt = (receipt, encoded)
                 else:
                     store = path.parent
+                    histories[store, scope].add(path, item, receipt)
                     if journal and kind in ("descriptor", "sealed"):
                         journal_manifests.discard(path)
             elif item["format"] == "directory_wal_segment":
@@ -1071,6 +1180,10 @@ def secondary_commitment(root, base, copies, results):
             elif physical is not None:
                 parts = physical.relative_to(primary).parts
                 _require_store_scope(parts[relative.index("indexes") + 1 :], *scope)
+            if physical is not None:
+                binding = (scope, item["format"] == "directory_index_checkpoint")
+                if stores.setdefault(physical, binding) != binding:
+                    raise ValueError("conflicting secondary index store scope")
             if store is not None:
                 required_controls.add((store, scope, "wal_protection"))
         name = str(path.relative_to(root))
@@ -1098,6 +1211,8 @@ def secondary_commitment(root, base, copies, results):
         raise ValueError("missing secondary index protection marker or WAL control")
     for wal in wals.values():
         wal.verify()
+    for (_, scope), history in histories.items():
+        history.verify(scope)
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
@@ -1369,14 +1484,12 @@ class SecondaryInventory:
             if len(declared.get(path, ())) != 1:
                 raise ValueError("missing or duplicated index member")
             ((source, item, result),) = declared[path]
-            if (
-                identity.get("kind") == "leann_graph"
-                and parent["path"].parent.name == "primary-lsm"
-            ):
-                if type(item.get("artifact_id")) is not int or item[
-                    "artifact_id"
-                ] not in (0, 1):
-                    raise ValueError("unknown sealed LEANN writer")
+            if identity.get("kind") == "leann_graph":
+                _check_leann_identity(
+                    item,
+                    path.relative_to(table).parts,
+                    parent["path"].parent.name == "primary-lsm",
+                )
                 expected["artifact_id"] = item["artifact_id"]
             if identity.get("kind") == "journal":
                 # An authenticated link binds the next ID. The number of verified

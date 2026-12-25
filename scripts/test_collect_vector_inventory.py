@@ -2190,3 +2190,155 @@ def test_text_probe_does_not_skip_unverified_retained_files(tmp_path, extra):
         path.touch()
     with pytest.raises(ValueError, match="index payload"):
         text_segments(table, "body")
+
+
+def _detached_secondary(tmp_path, *, sealed=False):
+    primary = tmp_path / ("snapshot" if sealed else "table-db")
+    envelope = primary / ("primary-lsm/directory.key" if sealed else "directory.key")
+    parent = dict(
+        format="directory_key", owner="table", path=str(envelope), sha256="12" * 32
+    )
+    member = dict(
+        owner="table",
+        envelope=str(envelope),
+        envelope_sha256=parent["sha256"],
+        index_name="terms",
+    )
+    root = primary if sealed else primary / ".repair-shadow-12-2"
+    return root / "indexes/terms", parent, member
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+@pytest.mark.parametrize("writer", [0, 1])
+def test_detached_leann_writer_identity(tmp_path, sealed, writer):
+    from recovery.index_controls import secondary_commitment
+
+    store, parent, member = _detached_secondary(tmp_path, sealed=sealed)
+    name = "leann.store" if sealed or not writer else "leann.replica"
+    item = dict(
+        member,
+        format="directory_index_artifact",
+        kind="leann_graph",
+        artifact_id=writer,
+        path=str(store / name),
+        ref="leann",
+    )
+    rows = dict(leann=dict(status="verified", index_cipher="aes256-gcm"))
+
+    def check(**changes):
+        return secondary_commitment(
+            tmp_path, tmp_path, [parent, dict(item, **changes)], rows
+        )
+
+    assert check()
+    for change in (
+        dict(artifact_id=2 if sealed else 1 - writer),
+        dict(artifact_id=bool(writer)),
+        dict(index_name="other"),
+        dict(kind="text_segment"),
+        dict(path=str(store / "nested" / name)),
+        dict(
+            path=str(
+                store / ("leann.replica" if name == "leann.store" else "leann.store")
+            )
+        ),
+    ):
+        with pytest.raises(ValueError, match="LEANN"):
+            check(**change)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_checkpoint",
+        "checkpoint_sequence",
+        "descriptor_location",
+        "wrong_number",
+        "wrong_kind",
+        "missing_first",
+        "missing_target",
+        "wrong_target",
+        "sequence_gap",
+        "frame_count",
+        "mixed",
+        "wrong_scope",
+        "checkpoint_overlap",
+        "dense_unpaired",
+    ],
+)
+def test_detached_manifest_replays_local_sequence_evidence(tmp_path, fault):
+    from recovery.index_controls import secondary_commitment
+
+    store, parent, member = _detached_secondary(tmp_path)
+    member.update(lsm_scope="sparse", format="directory_manifest_artifact")
+    copies, results = [parent], {}
+
+    def register(filename, kind, number, sequence, frames=0):
+        item = dict(
+            member,
+            ref=filename,
+            path=str(store / filename),
+            kind=kind,
+            manifest_id=number,
+            sequence=sequence,
+        )
+        copies.append(item)
+        results[filename] = dict(
+            status="verified", manifest_cipher_counts={"aes256-gcm": frames}
+        )
+        return item
+
+    def check():
+        return secondary_commitment(tmp_path, tmp_path, list(reversed(copies)), results)
+
+    register("wal.protection", "wal_protection", 0, 0)
+    descriptor = register("manifest.bin", "descriptor", 5, 30)
+    checkpoint = register("manifest-5.checkpoint", "checkpoint", 5, 30)
+    first = register("manifest-5.journal", "journal", 5, 31, 3)
+    link = register("manifest-5.next", "next", 5, 8)
+    target = register("manifest-8.journal", "journal", 8, 34)
+    assert check()
+    if fault == "missing_checkpoint":
+        copies.remove(checkpoint)
+    elif fault == "checkpoint_sequence":
+        checkpoint["sequence"] = 29
+    elif fault == "descriptor_location":
+        descriptor["path"] = str(store / "manifest-5.descriptor")
+    elif fault == "wrong_number":
+        target["manifest_id"] = 7
+    elif fault == "wrong_kind":
+        target["kind"] = "checkpoint"
+    elif fault == "missing_first":
+        copies.remove(first)
+    elif fault == "missing_target":
+        copies.remove(target)
+    elif fault == "wrong_target":
+        link["sequence"] = 9
+    elif fault == "sequence_gap":
+        target["sequence"] = 35
+    elif fault == "frame_count":
+        results[first["ref"]]["manifest_cipher_counts"]["aes256-gcm"] = 2
+    elif fault == "mixed":
+        descriptor.update(kind="sealed", manifest_id=0, sequence=0)
+    elif fault == "wrong_scope":
+        target["lsm_scope"] = "hbc_compatibility"
+    elif fault == "checkpoint_overlap":
+        copies.append(
+            dict(
+                member,
+                format="directory_index_checkpoint",
+                path=str(store),
+                ref="aggregate",
+            )
+        )
+        results["aggregate"] = dict(status="verified")
+    else:
+        for item in copies[1:]:
+            item["lsm_scope"] = "hbc_compatibility"
+        copies.remove(descriptor)
+        copies.remove(link)
+        copies.remove(target)
+        assert check()
+        checkpoint["sequence"] = 29
+    with pytest.raises(ValueError, match="secondary index"):
+        check()
