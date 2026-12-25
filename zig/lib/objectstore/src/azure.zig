@@ -487,12 +487,12 @@ const HttpxTransport = struct {
     client: httpx.Client,
 
     fn init(alloc: Allocator, cfg: Config) !HttpxTransport {
+        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config, &.{cfg.endpoint});
         const io_impl: ?*std.Io.Threaded = if (cfg.io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
             owned.* = std.Io.Threaded.init(alloc, .{});
             break :blk owned;
         } else null;
-        var client_config: httpx.ClientConfig = cfg.http_client_config orelse .{};
         if (cfg.request_timeout_ms) |timeout_ms| client_config.timeouts = .{
             .connect_ms = timeout_ms,
             .read_ms = timeout_ms,
@@ -1447,6 +1447,17 @@ fn testConfig(alloc: Allocator) !Config {
 
 fn testClient(alloc: Allocator, fake: *FakeTransport) !Client {
     return Client.initWithRequestFn(alloc, try testConfig(alloc), fake, FakeTransport.request);
+}
+
+test "azure blob transport enforces the configured TLS minimum before opening a pool" {
+    const alloc = std.testing.allocator;
+    var cfg = try testConfig(alloc);
+    defer cfg.deinit(alloc);
+    cfg.http_client_config = .{ .tls_key_exchange = .require_hybrid };
+    const plain = try alloc.dupe(u8, "http://localhost:10000/dev");
+    alloc.free(cfg.endpoint);
+    cfg.endpoint = plain;
+    try std.testing.expectError(error.StorageTlsRequired, Client.init(alloc, cfg));
 }
 
 test "azure bucket authorities pin the storage account and a Microsoft host" {

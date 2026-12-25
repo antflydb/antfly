@@ -44,23 +44,12 @@ fn s3TlsConfig(configured: httpx.ClientConfig, use_ssl: bool) !httpx.ClientConfi
 }
 
 fn configureS3Tls(configured: httpx.ClientConfig, use_ssl: bool, minimum: ?[]const u8, ca_file: ?[]const u8) !httpx.ClientConfig {
-    var result = configured;
-    result.tls_key_exchange = try applyS3KeyExchangeMinimum(configured.tls_key_exchange, minimum);
-    result.tls_ca_file = configured.tls_ca_file orelse ca_file;
-    if (result.tls_ca_file) |path| {
-        if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
-    }
-    if (result.tls_key_exchange.requiresTls() or result.tls_ca_file != null) {
-        if (!use_ssl) return error.S3TlsRequired;
-        if (!result.verify_ssl) return error.S3CertificateVerificationRequired;
-    }
-    return result;
-}
-
-fn applyS3KeyExchangeMinimum(configured: KeyExchangePolicy, env_value: ?[]const u8) !KeyExchangePolicy {
-    const value = env_value orelse return configured;
-    const minimum = std.meta.stringToEnum(KeyExchangePolicy, value) orelse return error.InvalidS3TlsKeyExchange;
-    return @fromBackingInt(@max(@backingInt(minimum), @backingInt(configured)));
+    return @import("storage_tls.zig").configure(configured, use_ssl, minimum, ca_file) catch |err| return switch (err) {
+        error.InvalidStorageTlsKeyExchange => error.InvalidS3TlsKeyExchange,
+        error.StorageTlsRequired => error.S3TlsRequired,
+        error.StorageCertificateVerificationRequired => error.S3CertificateVerificationRequired,
+        else => err,
+    };
 }
 
 pub const Config = struct {
@@ -559,10 +548,10 @@ fn remainingRequestTimeoutMs(timeout_ms: u64, elapsed_ns: i96) !u64 {
 }
 
 test "S3 transport selects the strongest configured key exchange" {
-    try std.testing.expectEqual(KeyExchangePolicy.compatible, try applyS3KeyExchangeMinimum(.compatible, null));
-    try std.testing.expectEqual(KeyExchangePolicy.require_hybrid, try applyS3KeyExchangeMinimum(.compatible, "require_hybrid"));
-    try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, try applyS3KeyExchangeMinimum(.require_mlkem1024, "compatible"));
-    try std.testing.expectError(error.InvalidS3TlsKeyExchange, applyS3KeyExchangeMinimum(.compatible, "typo"));
+    try std.testing.expectEqual(KeyExchangePolicy.compatible, (try configureS3Tls(.{ .tls_key_exchange = .compatible }, true, null, null)).tls_key_exchange);
+    try std.testing.expectEqual(KeyExchangePolicy.require_hybrid, (try configureS3Tls(.{ .tls_key_exchange = .compatible }, true, "require_hybrid", null)).tls_key_exchange);
+    try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, (try configureS3Tls(.{ .tls_key_exchange = .require_mlkem1024 }, true, "compatible", null)).tls_key_exchange);
+    try std.testing.expectError(error.InvalidS3TlsKeyExchange, configureS3Tls(.{}, true, "typo", null));
     const cfg: Config = .{
         .credentials = .{ .endpoint = &.{}, .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{} },
         .tls_key_exchange = .require_mlkem1024,

@@ -378,7 +378,8 @@ pub const JsonApiClient = struct {
     pub fn init(alloc: Allocator, cfg: JsonApiConfig) !JsonApiClient {
         const transport = try alloc.create(HttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = try HttpxTransport.initConfigured(alloc, cfg.request_timeout_ms, cfg.io, cfg.http_client_config);
+        const client_config = try @import("storage_tls.zig").forEndpoints("GCS", cfg.http_client_config, &.{ cfg.endpoint, cfg.upload_endpoint });
+        transport.* = try HttpxTransport.initConfigured(alloc, cfg.request_timeout_ms, cfg.io, client_config);
         transport.deadline_ns = cfg.request_deadline_ns;
         transport.diagnostics = cfg.diagnostics;
         return .{
@@ -618,6 +619,15 @@ pub const JsonApiClient = struct {
         return putResultFromMetadata(alloc, metadata);
     }
 
+    // Location is a continuation of the upload, never a new transport
+    // policy decision. Validate before arming even the cleanup request.
+    fn resumableSessionUrl(initial: []const u8, location: ?[]const u8) ![]const u8 {
+        const url = location orelse return error.MissingResumableUploadLocation;
+        if (std.ascii.startsWithIgnoreCase(initial, "https://") and
+            !std.ascii.startsWithIgnoreCase(url, "https://")) return error.TlsKeyExchangePolicyMismatch;
+        return url;
+    }
+
     fn putObjectWithSha256Metadata(
         self: *JsonApiClient,
         alloc: Allocator,
@@ -656,7 +666,7 @@ pub const JsonApiClient = struct {
             404 => return error.FileNotFound,
             else => return mapUnexpectedStatus(initiated.status),
         }
-        const session_url = initiated.location orelse return error.MissingResumableUploadLocation;
+        const session_url = try resumableSessionUrl(initiate_url, initiated.location);
         var completed = false;
         defer if (!completed) {
             var cleanup_deadline: ?transfer.CleanupDeadline = if (self.operationIo()) |cleanup_io|
@@ -737,7 +747,7 @@ pub const JsonApiClient = struct {
         );
         defer initiated.deinit(alloc);
         if (initiated.status != 200 and initiated.status != 201) return mapUnexpectedStatus(initiated.status);
-        const session_url = initiated.location orelse return error.MissingResumableUploadLocation;
+        const session_url = try resumableSessionUrl(initiate_url, initiated.location);
 
         var completed = false;
         defer if (!completed) {
@@ -2048,6 +2058,17 @@ test "gcs transport response construction cleans up every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
+test "gcs transport enforces the TLS minimum for the separate upload endpoint" {
+    const alloc = std.testing.allocator;
+    var cfg = try jsonApiClientConfigAlloc(alloc);
+    defer cfg.deinit(alloc);
+    cfg.http_client_config = .{ .tls_key_exchange = .require_mlkem1024 };
+    const plain = try alloc.dupe(u8, "http://localhost/upload");
+    alloc.free(cfg.upload_endpoint);
+    cfg.upload_endpoint = plain;
+    try std.testing.expectError(error.StorageTlsRequired, JsonApiClient.init(alloc, cfg));
+}
+
 test "gcs file upload completes a resumable lifecycle with bounded chunks" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -2065,6 +2086,7 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
         calls: usize = 0,
         mutate: ?std.Io.File = null,
         aborted: bool = false,
+        location: []const u8 = "https://upload.example/session-1",
 
         fn request(
             ctx: ?*anyopaque,
@@ -2088,7 +2110,7 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
                     break :blk .{
                         .status = 200,
                         .body = try request_alloc.alloc(u8, 0),
-                        .location = try request_alloc.dupe(u8, "https://upload.example/session-1"),
+                        .location = try request_alloc.dupe(u8, self.location),
                     };
                 },
                 1 => blk: {
@@ -2122,6 +2144,13 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
     try std.testing.expectEqualStrings("final-etag", result.etag.?);
     try std.testing.expectEqualStrings("7", result.version_id.?);
     try std.testing.expectEqual(@as(usize, 2), state.calls);
+
+    state = .{ .location = "http://upload.example/session-1" };
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, gcs_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0));
+    try std.testing.expectEqual(1, state.calls);
+    state.calls = 0;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, gcs_client.putObjectWithSha256Metadata(alloc, "bucket", "backup/segment", "payload", .{}, &@as([64]u8, @splat('a'))));
+    try std.testing.expectEqual(1, state.calls);
 
     const writable = try std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_write });
     defer writable.close(io);

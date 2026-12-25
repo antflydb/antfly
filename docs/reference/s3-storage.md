@@ -107,6 +107,21 @@ Restart existing processes after changing the policy. Qualify both
 backup and restore with the configured endpoint and verify the negotiated
 group in S3 data events. [AWS hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html)
 
+The native GCS JSON and Azure Blob clients use the same minimums and
+private CA rules. Configure each provider independently.
+
+| Data endpoint | Key exchange minimum | Private CA bundle |
+|---|---|---|
+| S3 and compatible services | `ANTFLY_S3_TLS_KEY_EXCHANGE` | `ANTFLY_S3_TLS_CA_FILE` |
+| Google Cloud Storage JSON API | `ANTFLY_GCS_TLS_KEY_EXCHANGE` | `ANTFLY_GCS_TLS_CA_FILE` |
+| Azure Blob Storage | `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_BLOB_TLS_CA_FILE` |
+
+For example, set `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require
+HTTPS for both the storage API and the upload endpoint. A resumable
+upload initiated over HTTPS also requires an HTTPS session URL. These
+settings apply to object data requests. Qualify credential issuance,
+KMS, external proxies and operator tools separately.
+
 ## Credentials
 
 On AWS, omit static keys to use the refreshable default credential chain:

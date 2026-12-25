@@ -150,3 +150,7 @@ pub const transfer = @import("transfer.zig");
 
 /// Shared strict HTTP/provider timestamp parsing.
 pub const retention_time = @import("retention_time.zig");
+
+test {
+    _ = @import("storage_tls_test.zig");
+}

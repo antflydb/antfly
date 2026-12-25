@@ -10,6 +10,11 @@ Currently supported backends:
 - GCS JSON API
 - Azure Blob Storage REST API
 
+For native S3, GCS JSON and Azure Blob connections, see the
+[per-provider TLS minimums and CA settings](../../../docs/reference/s3-storage.md#tls-key-exchange).
+An environment minimum can strengthen a caller's key exchange policy.
+An explicit client CA bundle takes precedence over the environment.
+
 ## Test Commands
 
 Run the default unit suite:
@@ -21,6 +26,21 @@ zig build test
 
 The default suite stays local and deterministic. Real backend integration tests
 are opt-in via environment variables.
+
+### Local GCS and Azure TLS qualification
+
+From the `zig` directory, use the loopback proxy with disposable test
+certificates. The two native clients read fixture bytes with ML-KEM-1024
+and ML-DSA-87 and reject classical exchange, ML-KEM-768 and a classical
+server key. No provider credentials are used.
+
+```bash
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy" \
+ANTFLY_GCS_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
+ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87 \
+zig build lib-objectstore-test -j1 -Dstrip=true -Dtest-filter='strict hybrid TLS proxy'
+```
 
 ## S3 / MinIO / R2 Integration
 
