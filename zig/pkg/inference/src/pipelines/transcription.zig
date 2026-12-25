@@ -944,6 +944,12 @@ pub const TranscriptionPipeline = struct {
             } else {
                 best_token = @intCast(argmax(last_logits));
             }
+            // The prompt is complete and in the cache: a retry of this
+            // window can start from it, whatever this attempt goes on to do.
+            if (generated_position == prompt_end and window_decoder.prompt.items.len == 0) {
+                try window_decoder.prompt.appendSlice(allocator, dec_ids[0..prompt_end]);
+                window_decoder.detected_language = detected_language;
+            }
             // Prompt slots are control tokens. Do not terminate before the
             // artifact-defined prompt is complete even if a malformed model
             // predicts EOS for a dynamic slot.
@@ -956,10 +962,6 @@ pub const TranscriptionPipeline = struct {
                 }
             }
 
-            if (generated_position == prompt_end and window_decoder.prompt.items.len == 0) {
-                try window_decoder.prompt.appendSlice(allocator, dec_ids[0..prompt_end]);
-                window_decoder.detected_language = detected_language;
-            }
             dec_ids[dec_len] = best_token;
             dec_len += 1;
             if (generated_position >= prompt_end) try generated.append(allocator, best_token);
