@@ -942,7 +942,7 @@ the archive recovery keys and a fresh destination primary policy. Restore
 the reported backup ID through the staged filesystem connection. After
 the job commits, detach the repository and archive keys, restart the
 voters and check known source values. Verify that a new write survives
-another cold restart. Record those results separately for fleet recovery.
+another cold restart. Record both restarts in the same controller report.
 Staging alone provides no cold-recovery receipt or key retirement approval.
 
 ### Record native recovery evidence
@@ -954,7 +954,7 @@ inventory row as `copy` and its inventory file digest as `inventory_sha256`.
 Pass the planned probe as `expected`, omitting `report` and `report_sha256`
 until the controller has recorded the observations. The controller checks
 the staged generation before submission and checks the destination,
-voters and document before the cold restart. Supply four callbacks.
+voters and document before the first cold restart. Supply six callbacks.
 
 - `restore()` submits the restore with a unique idempotency key, waits for
   that job ID and returns its terminal JSON from `GET /restore/jobs/{job_id}`.
@@ -964,6 +964,11 @@ voters and document before the cold restart. Supply four callbacks.
   restored table.
 - `detach_and_restart()` takes the staged repository and archive keys
   offline and cold restarts every metadata and data voter.
+- `write_successor(key)` writes a distinct, preapproved value to that same
+  document on the isolated destination and waits for the commit. Reconcile
+  an ambiguous result by reading the key before considering another write.
+- `restart()` cold restarts every voter again with the staged repository
+  and archive keys still offline.
 
 Protect the resulting JSON and pin its exact file digest in the
 [local recovery plan](s3-storage.md). Each native probe supplies
@@ -971,10 +976,10 @@ Protect the resulting JSON and pin its exact file digest in the
 `table_name`,
 `idempotency_key`, `destination_primary_key_policy_id`,
 `manifest_policy_generation`, `voters` (the expected voter names),
-`document_key` and `document_sha256`. Choose the expected values
-independently before recovery. Compute the document digest with
-`recovery.drills.document_digest`. Pin the historical verifier generation
-that signed the selected manifest.
+`document_key`, `document_sha256` and `successor_document_sha256`. Pin the
+original and replacement document digests independently before recovery.
+Compute both with `recovery.drills.document_digest`. Pin the historical
+verifier generation that signed the selected manifest.
 
 The verifier matches the staged publication to the independent generation
 pin. Before reading the recovered document or detaching storage, the
@@ -983,13 +988,17 @@ publication and historical verifier identity against staging. Signed jobs
 expose `manifest_repository_id`, `manifest_mldsa_key_sha256` and
 `manifest_slhdsa_key_sha256` alongside `manifest_policy_generation`.
 The verifier rechecks these values against the inventory and requires the same
-document digest and version across disjoint process incarnations. The
+document digest and version across the first restart. The `written`
+observation must show the new digest and a different document version
+on the same voters as the first cold read. The `reopened` observation
+must confirm both the new digest and its version after a second restart
+with no process identities reused from either earlier set. The
 controller remains responsible for isolation, identity, key detachment
 and authentic observation collection. A file digest only binds those
 observations to the trusted plan. Add the same probe to the
 [fleet plan](s3-storage.md#verifying-retained-backup-recovery). Fleet
 reconciliation checks the original job ran after the audit and finished
-by the recorded cold read, even when the summary is assembled later.
+by the final cold read, even when the summary is assembled later.
 
 ### Check full repository coverage
 

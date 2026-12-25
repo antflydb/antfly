@@ -1514,7 +1514,8 @@ plan. The following example shows the additional field inside
         "manifest_policy_generation": 1,
         "voters": ["metadata-1", "metadata-2", "metadata-3", "data-1", "data-2", "data-3"],
         "document_key": "row",
-        "document_sha256": "<SHA-256 of the expected document>"
+        "document_sha256": "<SHA-256 of the expected document>",
+        "successor_document_sha256": "<SHA-256 of the planned replacement document>"
       }
     }
   }
@@ -1528,13 +1529,15 @@ on repository identity, both verifier fingerprints, generation and
 detached signature digest. Fleet manifests retain this pin in
 `native_restore`. When linking a signed GCS publication, the attestation
 object digest must also match that signature digest.
-Version 2 requires the independent `generation_sha256` pin in the local
-and fleet probes. The digest covers the entire staged publication, including
-its seal and attestation. Fleet manifests preserve it in `native_restore`.
-When a plan combines a signed provider comparison and backup recovery,
-the same scope and reference must have a matching generation pin even for
-a version 1 receipt. Older version 1 receipts without provider comparisons
-can still be replayed without this pin.
+Both local and fleet probes require an independent `generation_sha256`
+pin for every signed native restore, including version 1 summaries.
+The digest covers the entire staged publication, including its seal and
+attestation. A signed provider comparison for the same scope and reference
+must agree with that pin. The controller must also verify a new write
+after detaching the archive keys and check its digest and version after
+another full voter restart. Repeat drills that lack these observations.
+The fleet manifest records `generation_sha256` and
+`successor_write_verified` under `native_restore`.
 Fleet reconciliation replays the controller report, compares the signed
 backup ID, policy generation and object count with the retention audit,
 and checks the server job timestamps against the audit and cold read.

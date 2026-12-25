@@ -239,7 +239,11 @@ audited copies before publishing the dependency manifest. Local, S3 and GCS
 archives use the same [recovery checks](../scripts/recovery/drills.py).
 The verifier still requires a separate restore for each retained native
 repository or native primary archive. For signed native repositories,
-version 2 binds the cold read to the [complete publication digest](../docs/reference/backup-preflight.md#record-native-recovery-evidence).
+every summary version binds the cold read to the [complete publication digest](../docs/reference/backup-preflight.md#record-native-recovery-evidence).
+After detaching the repository and archive keys, the controller verifies
+the restored document, writes a distinct approved value and checks that
+its digest and new version survive a second cold restart of all voters.
+Both local and fleet verification require these observations.
 A signed provider comparison for the same scope and reference must match
 the digest approved for that cold restore.
 

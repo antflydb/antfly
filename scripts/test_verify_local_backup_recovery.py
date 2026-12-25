@@ -145,6 +145,20 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("staged", "generation_sha256", "ce" * 32),
         ("probe", "generation_sha256", "0" * 64),
         ("probe", "generation_sha256", None),
+        ("probe", "successor_document_sha256", None),
+        ("probe", "successor_document_sha256", "0" * 64),
+        ("report", "written", None),
+        ("report", "reopened", None),
+        ("written", "document_version", 7),
+        ("written", "document_sha256", "a" * 64),
+        ("written", "processes", {"data": "3", "metadata": "7"}),
+        ("reopened", "processes", {"data": "5", "metadata": "1"}),
+        ("reopened", "processes", {"data": "5", "metadata": "3"}),
+        ("reopened", "processes", {"data": "5"}),
+        ("reopened", "document_version", 9),
+        ("reopened", "document_version", True),
+        ("reopened", "document_key", "other"),
+        ("reopened", "document_sha256", "b" * 64),
         ("staged", "manifest_policy_generation", True),
         ("staged", "manifest_trust", {}),
         ("job", "manifest_policy_generation", 2),
@@ -201,6 +215,7 @@ def test_native_recovery_requires_pinned_cold_observations(
     from recovery.native import document_digest
 
     document = dict(document_key="row", document_sha256=document_digest({"value": 7}))
+    successor = dict(document_key="row", document_sha256=document_digest({"value": 8}))
     destination = dict(
         table_name="restored",
         idempotency_key="restore-1",
@@ -247,6 +262,12 @@ def test_native_recovery_requires_pinned_cold_observations(
         after=dict(
             **document, document_version=7, processes=dict(data="3", metadata="4")
         ),
+        written=dict(
+            **successor, document_version=8, processes=dict(data="3", metadata="4")
+        ),
+        reopened=dict(
+            **successor, document_version=8, processes=dict(data="5", metadata="6")
+        ),
     )
     if section == "report":
         report[field] = value
@@ -257,10 +278,14 @@ def test_native_recovery_requires_pinned_cold_observations(
     expected = dict(
         **destination,
         **document,
+        successor_document_sha256=successor["document_sha256"],
         voters=["metadata", "data"],
         generation_sha256="ed" * 32,
     )
-    if section in {"job", "staged", "before", "after"} and field != "document_key":
+    if (
+        section in {"job", "staged", "before", "after", "written", "reopened"}
+        and field != "document_key"
+    ):
         from recovery.native import drill
 
         calls = []
@@ -273,15 +298,20 @@ def test_native_recovery_requires_pinned_cold_observations(
             calls.append("restart")
 
         def current():
+            if "reopen" in calls:
+                return report["reopened"]
+            if "write" in calls:
+                return report["written"]
             return report["after" if "restart" in calls else "before"]
 
         def read(key):
             calls.append("read")
-            return {
-                "value": 7
-                if current()["document_sha256"] == document["document_sha256"]
-                else 9
-            }, current()["document_version"]
+            digest = current()["document_sha256"]
+            value = {
+                document["document_sha256"]: 7,
+                successor["document_sha256"]: 8,
+            }.get(digest, 9)
+            return {"value": value}, current()["document_version"]
 
         with pytest.raises(ValueError):
             drill(
@@ -295,12 +325,25 @@ def test_native_recovery_requires_pinned_cold_observations(
                 inventory_sha256=pin,
                 copy=row,
                 detach_and_restart=restart,
+                write_successor=lambda key: calls.append("write"),
+                restart=lambda: calls.append("reopen"),
             )
         expected_calls = {
             "staged": [],
             "job": ["restore"],
             "before": ["restore", "read"],
             "after": ["restore", "read", "restart", "read"],
+            "written": ["restore", "read", "restart", "read", "write", "read"],
+            "reopened": [
+                "restore",
+                "read",
+                "restart",
+                "read",
+                "write",
+                "read",
+                "reopen",
+                "read",
+            ],
         }[section]
         if field == "processes":
             expected_calls.pop()  # Reject the voter set before reading the row.
@@ -324,7 +367,16 @@ def test_native_recovery_requires_pinned_cold_observations(
 
 
 @pytest.mark.parametrize(
-    "fault", ["pending", "ambiguous", "absent", "wrong_target", "inconsistent_policy"]
+    "fault",
+    [
+        "pending",
+        "ambiguous",
+        "absent",
+        "wrong_target",
+        "inconsistent_policy",
+        "unchanged_write",
+        "missing_write",
+    ],
 )
 def test_batch_receipt_rejected_before_native_restore(fault):
     from recovery.native import drill
@@ -373,6 +425,7 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         document_sha256="dc" * 32,
         voters=["a"],
         generation_sha256=second["generation_sha256"],
+        successor_document_sha256="ac" * 32,
     )
     if fault == "pending":
         batch["status"] = "pending"
@@ -382,6 +435,10 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         copy["ref"] = "unknown"
     elif fault == "wrong_target":
         expected["generation_sha256"] = first["generation_sha256"]
+    elif fault == "unchanged_write":
+        expected["successor_document_sha256"] = expected["document_sha256"]
+    elif fault == "missing_write":
+        del expected["successor_document_sha256"]
     else:
         first["manifest_trust"] = dict(trust, slhdsa_key_sha256="ff" * 32)
 
@@ -400,6 +457,8 @@ def test_batch_receipt_rejected_before_native_restore(fault):
             inventory_sha256=inventory,
             copy=copy,
             detach_and_restart=unexpected,
+            write_successor=unexpected,
+            restart=unexpected,
         )
 
 

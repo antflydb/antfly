@@ -165,11 +165,13 @@ def process_ids(processes, roster):
     return string_set(list(processes.values()))
 
 
-def observe(voters, read, document_key, roster, prior=None):
+def observe(voters, read, document_key, roster, *prior, same_as=None):
     """The adapter reads a live document and returns its body and OCC version."""
     processes = deepcopy(voters())
     current = process_ids(processes, roster)
-    if prior is not None and current.intersection(prior["processes"].values()):
+    if same_as is not None and processes != same_as["processes"]:
+        raise ValueError("voters changed during native successor write")
+    if any(current.intersection(item["processes"].values()) for item in prior):
         raise ValueError("native recovery reused a voter")
     body, version = read(document_key)
     if voters() != processes:
@@ -308,7 +310,7 @@ def check_admission(staged, job, probe):
         )
 
 
-def check_plan(staged, probe, inventory_sha256, copy, require_generation=True):
+def check_plan(staged, probe, inventory_sha256, copy):
     check_stage(staged)
     match_trust(copy, staged)
     fields = {
@@ -319,14 +321,17 @@ def check_plan(staged, probe, inventory_sha256, copy, require_generation=True):
         "document_key",
         "document_sha256",
         "voters",
+        "generation_sha256",
+        "successor_document_sha256",
     }
-    if require_generation or "generation_sha256" in probe:
-        fields.add("generation_sha256")
-        if (
-            not valid_source_pin(probe.get("generation_sha256"))
-            or staged["generation_sha256"] != probe["generation_sha256"]
-        ):
-            raise ValueError("native restore differs from pinned publication")
+    if (
+        not valid_source_pin(probe.get("generation_sha256"))
+        or staged.get("generation_sha256") != probe["generation_sha256"]
+    ):
+        raise ValueError("native restore differs from pinned publication")
+    successor = probe.get("successor_document_sha256")
+    if not valid_source_pin(successor) or successor == probe["document_sha256"]:
+        raise ValueError("expected a distinct native recovery write")
     if set(probe) != fields or any(
         not isinstance(probe[key], str) or not probe[key].strip()
         for key in probe.keys() - {"voters", "manifest_policy_generation"}
@@ -367,6 +372,21 @@ def check_observations(probe, roster, *observations):
         seen.update(current)
 
 
+def check_successor(probe, roster, before, after, written, *reopened):
+    """The detached cluster must persist a distinct edit through a second restart."""
+    successor = dict(probe, document_sha256=probe["successor_document_sha256"])
+    check_observations(successor, roster, written, *reopened)
+    if (
+        written["processes"] != after["processes"]
+        or written["document_version"] == after["document_version"]
+        or any(
+            set(read["processes"].values()).intersection(before["processes"].values())
+            for read in reopened
+        )
+    ):
+        raise ValueError("unverified native successor write")
+
+
 def drill(
     *,
     identity,
@@ -379,6 +399,8 @@ def drill(
     inventory_sha256,
     copy,
     detach_and_restart,
+    write_successor,
+    restart,
 ):
     """Run inside the trusted recovery controller. Never load callbacks from a plan."""
     selected = stage_rows(staged).get(copy["ref"])
@@ -394,6 +416,12 @@ def drill(
     detach_and_restart()
     after = observe(voters, read, expected["document_key"], roster, before)
     check_observations(expected, roster, before, after)
+    write_successor(expected["document_key"])
+    written = observe(voters, read, expected["document_key"], roster, same_as=after)
+    check_successor(expected, roster, before, after, written)
+    restart()
+    reopened = observe(voters, read, expected["document_key"], roster, before, written)
+    check_successor(expected, roster, before, after, written, reopened)
     return {
         "version": 1,
         "recovery_identity": identity,
@@ -402,6 +430,8 @@ def drill(
         "job": job,
         "before": before,
         "after": after,
+        "written": written,
+        "reopened": reopened,
         "recovered_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
@@ -426,7 +456,6 @@ def verify_native(
     scope_id,
     inventory_sha256,
     copy,
-    require_generation=True,
 ):
     """Replay the controller's pinned observations without refreshing their time."""
     if not {"report", "report_sha256"} <= probe.keys() or not all(
@@ -444,9 +473,17 @@ def verify_native(
     ):
         raise ValueError("native recovery identity or policy mismatch")
     staged = report["staged"]
-    roster = check_plan(staged, expected, inventory_sha256, copy, require_generation)
+    roster = check_plan(staged, expected, inventory_sha256, copy)
     check_admission(staged, report["job"], expected)
     check_observations(expected, roster, report["before"], report["after"])
+    check_successor(
+        expected,
+        roster,
+        report["before"],
+        report["after"],
+        report["written"],
+        report["reopened"],
+    )
     return report["recovered_at"]
 
 
@@ -480,9 +517,7 @@ def match_signed_publications(recovery, scopes):
                 )
 
 
-def replay_native(
-    probe, row, manifest, completed, identity, observed, *, require_generation
-):
+def replay_native(probe, row, manifest, completed, identity, observed):
     """Recheck the operator's observations against the independent retention audit."""
     if probe is None or row["native_report_sha256"] != probe["report_sha256"]:
         raise ValueError("missing or mismatched native recovery pin")
@@ -498,7 +533,6 @@ def replay_native(
             "sha256": manifest["expected_sha256"],
             "manifest_trust": manifest["manifest_trust"],
         },
-        require_generation=require_generation,
     )
     staged = report["staged"]
     job = report["job"]
@@ -521,11 +555,8 @@ def replay_native(
     # Only link the job and policy identities, never the document or process IDs.
     return {
         "report_sha256": probe["report_sha256"],
-        **(
-            {"generation_sha256": probe["generation_sha256"]}
-            if "generation_sha256" in probe
-            else {}
-        ),
+        "generation_sha256": probe["generation_sha256"],
+        "successor_write_verified": True,
         "job_id": job["job_id"],
         "manifest_trust": manifest["manifest_trust"],
         "manifest_policy_generation": job["manifest_policy_generation"],

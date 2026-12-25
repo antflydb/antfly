@@ -9889,6 +9889,10 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         "object_count",
         "backup_id",
         "cold_read",
+        "missing_successor",
+        "successor_pin",
+        "successor_version",
+        "successor_roster",
         "roster",
         "before_audit",
         "after_recovery",
@@ -9979,6 +9983,8 @@ def test_fleet_replays_signed_native_recovery(
         manifest_policy_generation=3,
     )
     processes = {"metadata": "p1", "data": "p2"}
+    document = {"value": 7}
+    successor = document_digest({"value": 8})
     start_ms = int(evidence.timestamp(local["completed_at"]).timestamp()) * 1000
     report = drill(
         identity="operator",
@@ -9989,6 +9995,7 @@ def test_fleet_replays_signed_native_recovery(
             voters=list(processes),
             document_key="row",
             document_sha256=document_digest({"value": 7}),
+            successor_document_sha256=successor,
         ),
         copy=contents["copies"][-1],
         inventory_sha256=digest,
@@ -10024,13 +10031,21 @@ def test_fleet_replays_signed_native_recovery(
             result=dict(restore="committed", durability="durable"),
         ),
         voters=lambda: dict(processes),
-        read=lambda key: ({"value": 7}, 5),
+        read=lambda key: (dict(document), document["value"]),
+        write_successor=lambda key: document.update(value=8),
+        restart=lambda: processes.update(metadata="p5", data="p6"),
         detach_and_restart=lambda: processes.update(metadata="p3", data="p4"),
     )
     report["recovered_at"] = local["completed_at"]
     path = tmp_path / "native-observations.json"
     if fault == "cold_read":
         report["after"]["document_version"] += 1
+    if fault == "missing_successor":
+        del report["reopened"]
+    if fault == "successor_version":
+        report["reopened"]["document_version"] += 1
+    if fault == "successor_roster":
+        report["reopened"]["processes"]["metadata"] = "p1"
     if fault == "roster":
         report["after"]["processes"]["data"] = "p2"
     if fault == "zero_publication":
@@ -10048,6 +10063,7 @@ def test_fleet_replays_signed_native_recovery(
         voters=list(processes),
         document_key="row",
         document_sha256=document_digest({"value": 7}),
+        successor_document_sha256=successor if fault != "successor_pin" else "de" * 32,
     )
     if fault == "missing_publication_pin":
         del pin["generation_sha256"]
@@ -10124,17 +10140,20 @@ def test_fleet_replays_signed_native_recovery(
         assert link == {
             "report_sha256": pin["report_sha256"],
             "job_id": "123",
+            "successor_write_verified": True,
             "generation_sha256": publication,
             "manifest_policy_generation": 3,
             "manifest_trust": manifest_trust(),
             "destination_primary_key_policy_id": "ab" * 16,
         }
-        # Existing v1 observations can be replayed without a publication pin.
+        # A summary version change cannot remove the native publication pin.
         del plan["backup_recovery"]["report_version"], pin["generation_sha256"]
         summary["version"] = 1
         for receipt in summary["copies"][:2]:
             del receipt["lite_scan"]
-        assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
 
 
 @pytest.mark.parametrize(

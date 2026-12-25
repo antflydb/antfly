@@ -3086,7 +3086,6 @@ def match_backup_recovery(
                 completed,
                 recovery["recovery_identity"],
                 observed,
-                require_generation=version == 2,
             )
         if (
             row["inventory_sha256"] != inventory_digest

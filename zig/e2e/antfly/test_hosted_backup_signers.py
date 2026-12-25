@@ -1309,10 +1309,17 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     return wait_until(get, timeout_s=45)
 
                 def restart():
-                    repository.rename(tmp_path / f"offline-{backup_id}")
-                    _write_keyring(cluster.backup_restore_keyring, "unrelated")
                     cluster.cold_restart_metadata_voters()
                     cluster.cold_restart_data_voters()
+
+                def detach_and_restart():
+                    repository.rename(tmp_path / f"offline-{backup_id}")
+                    _write_keyring(cluster.backup_restore_keyring, "unrelated")
+                    restart()
+
+                def write_successor(key):
+                    assert key == "row"
+                    write_and_confirm(target, 11)
 
                 roster = [
                     f"{role}-{i}"
@@ -1331,6 +1338,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     "voters": roster,
                     "document_key": "row",
                     "document_sha256": document_digest({"value": expected_value}),
+                    "successor_document_sha256": document_digest({"value": 11}),
                 }
                 evidence = drill(
                     identity="disposable",
@@ -1348,7 +1356,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         for c in json.loads(inventory.read_bytes())["copies"]
                         if c["ref"] == backup_id
                     ),
-                    detach_and_restart=restart,
+                    detach_and_restart=detach_and_restart,
+                    write_successor=write_successor,
+                    restart=restart,
                 )
                 report = tmp_path / f"native-{backup_id}.json"
                 report.write_text(json.dumps(evidence))
@@ -1357,9 +1367,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     "report": report.name,
                     "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
                 }
-                write_and_confirm(target, 11)
-                cluster.cold_restart_data_voters()
-                assert wait_until(lambda: read(target), timeout_s=45) == {"value": 11}
                 failed = False
             finally:
                 cluster.stop(test_failed=failed)
@@ -1461,6 +1468,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         for name, link in links.items():
             assert link["report_sha256"] == probes[name]["report_sha256"]
             assert link["generation_sha256"] == generation_pins[name]
+            assert link["successor_write_verified"] is True
             assert (
                 link["destination_primary_key_policy_id"]
                 == probes[name]["destination_primary_key_policy_id"]
