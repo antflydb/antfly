@@ -30,7 +30,11 @@ from .quepaxa_journals import (
     TRANSFER_NAMES,
     transfer_member,
 )
-from .replica_directories import replica_table_path, replica_wal_path
+from .replica_directories import (
+    raft_catalog_location,
+    replica_table_path,
+    replica_wal_path,
+)
 from .retained_inventory import inventory, table_sibling_snapshot
 
 
@@ -264,7 +268,10 @@ class RestartFiles:
                     "raft-log",
                     "state-wal",
                     "directory.key",
-                ) and validate_wal_owner(item["owner"]):
+                ) and (
+                    validate_wal_owner(item["owner"])
+                    or raft_catalog_location(directory, item["owner"]) is not None
+                ):
                     raft_directories.add(path.parents[2] / "snapshots")
                 if "raft_snapshot_rotation" in use:
                     pin = use["raft_snapshot_rotation"]

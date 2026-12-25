@@ -729,6 +729,14 @@ def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
     retained = shutil.copytree(root, tmp_path.resolve() / "old")
     voters = [("1", root, "current")]
     history = [("1", retained, "previous")]
+    partial = catalog.collect([1], voters, [("1", retained, "current", "previous")])
+    assert [
+        e["recovery_profile"]
+        for e in partial["copies"]
+        if e["format"] == "directory_key"
+    ] == ["current"] * 3 + ["previous"]
+    with pytest.raises(ValueError, match="profile"):
+        catalog.collect([1], [("1", root, "current", "previous")])
     rows = catalog.collect([1], voters, history)["copies"]
     envelopes = [row for row in rows if row["format"] == "directory_key"]
     assert len(rows) == 12
@@ -794,3 +802,31 @@ def test_live_raft_catalog_reconciles_membership(tmp_path, fault):
     pin["groups"][group]["voters"].pop()
     with pytest.raises(ValueError, match="catalog membership"):
         live.check_catalog_membership({"cluster": pin})
+
+
+def test_catalog_wal_requires_empty_external_snapshot_inventory(tmp_path):
+    from recovery.replica_directories import raft_catalog_targets
+    from recovery.retained_inventory import raft_snapshot_members
+
+    journal, _ = raft_catalog_targets(2)
+    path = tmp_path / journal.path / "directory.key"
+    key = dict(format="directory_key", ref="wal", path=str(path), owner=journal.owner)
+    snapshots = path.parents[2] / "snapshots"
+    assert raft_snapshot_members(tmp_path, [key], tmp_path) == (
+        {snapshots: journal.owner},
+        {},
+    )
+    extra = dict(
+        format="raft_snapshot",
+        ref="extra",
+        path=str(snapshots / "state-1-1.snap"),
+        owner=journal.owner,
+    )
+    with pytest.raises(ValueError, match="external Raft catalog snapshot"):
+        raft_snapshot_members(tmp_path, [key, extra], tmp_path)
+    with pytest.raises(ValueError, match="excludes sibling"):
+        raft_snapshot_members(path.parent, [key], tmp_path)
+    with pytest.raises(ValueError, match="physical role"):
+        raft_snapshot_members(
+            tmp_path, [dict(key, owner=raft_catalog_targets(1)[0].owner)], tmp_path
+        )

@@ -70,7 +70,8 @@ def reconcile_logged(
     rings = {}
     material = set()
     names = set()
-    for role in sorted({t.role for t in targets.values()}):
+    roles = {t.role for t in targets.values()}
+    for role in sorted(roles):
         rings[role] = []
         for path in getattr(args, role):
             ring, keys = read_ring(path, pins)
@@ -78,7 +79,7 @@ def reconcile_logged(
             material.update(keys.values())
             rings[role].append(ring)
     require(
-        len(material) == len(names) == 4,
+        len(material) == len(names) == 2 * len(roles),
         "expected independent role and generation keys",
     )
     spec = dict(
@@ -236,7 +237,7 @@ def run_locked(args, reconcile):
         os.close(fd)
 
 
-def rotation_parser(description, projection):
+def rotation_parser(description, projection, *, optional_wal=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--antfly", required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -248,7 +249,7 @@ def rotation_parser(description, projection):
             type=Path,
             nargs=2,
             metavar=("CURRENT", "SUCCESSOR"),
-            required=True,
+            required=role != "wal" or not optional_wal,
         )
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--expect-plan-sha256")

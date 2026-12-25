@@ -45,6 +45,46 @@ each owner and digest with the recovery keys and reconcile independently
 retained backups and snapshots before retiring a key. Collection alone
 cannot establish recovery or the completeness of the supplied disk list.
 
+## Rotate a stopped Raft catalog voter
+
+Stop the voter and exclude concurrent writers. Keep the plan, CLI and
+keyrings outside the replica root. Use the same 32-character lowercase hex
+`--incarnation` from the operator's inventory for every voter of this
+catalog. It groups the rotation records. The Raft envelopes themselves
+authenticate the group, node and store role.
+
+```sh
+set -- python3 scripts/rewrap_stopped_metadata.py --backend raft \
+  --antfly "$ANTFLY_BIN" --root /mnt/one/replicas --node 1 \
+  --incarnation "$CATALOG_INCARNATION" \
+  --metadata "$CURRENT_METADATA_RING" "$NEXT_METADATA_RING"
+"$@" > voter-1.plan.json
+```
+
+Review the two store identities, keyring fingerprints, mount and payload
+pins. Record the approved SHA-256 of the plan independently. The following
+command verifies the pins each time and rewraps at most one pending envelope.
+
+```sh
+set -- "$@" --plan voter-1.plan.json --expect-plan-sha256 "$APPROVED_SHA256"
+"$@" --advance
+```
+
+Repeat the last command until `pending` is empty. Run `"$@"` without
+`--advance` to inspect progress or save the final completion receipt. If
+interrupted, resume with the same approved plan. Leave the voter stopped
+while its journal and projection require different keyrings. For a retained
+disk in that state, pass `--retained NODE ROOT WAL_PROFILE APPLY_PROFILE`
+to the Raft collector. Both profiles must match the actual envelopes.
+
+Once both stores verify, reopen with the successor metadata keyring.
+Check membership, quorum health and a cold read before advancing another
+voter. Preserve the old key until recovery and retained-copy reconciliation
+are complete. The local encrypted APFS drill verified a three-voter
+offline rotation, an independently rewrapped retained disk and recovery of
+a transaction receipt with the original issuer offline. Rolling rotation
+under concurrent production traffic requires separate qualification.
+
 ## Encrypt paired backups
 
 Set `ANTFLY_AGENT_BACKUP_KEYRING` to a separate backup wrapping-key file on the

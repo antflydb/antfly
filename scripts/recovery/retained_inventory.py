@@ -23,7 +23,12 @@ from itertools import pairwise
 from pathlib import Path
 
 from recovery.manifest_trust import policy_binding, trust_pin
-from recovery.replica_directories import live_table_root, replica_wal_path, table_owners
+from recovery.replica_directories import (
+    live_table_root,
+    replica_wal_path,
+    table_owners,
+    raft_catalog_location,
+)
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
 from recovery.quepaxa import metadata_role, parse_consensus_owner, require_ready_cut
 from recovery.archives import managed_table_inventory
@@ -927,13 +932,20 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
             # supplied owner is opaque or names another group or voter.
             owner = validate_wal_owner(item["owner"])
             voter = path.parents[2]
-            if replica_wal_path(path.parent) and (
-                owner is None
-                or voter.parts[-2:] != (f"group-{owner[2]}", f"node-{owner[3]}")
+            catalog = raft_catalog_location(path.parent, item["owner"])
+            if (
+                catalog is None
+                and replica_wal_path(path.parent)
+                and (
+                    owner is None
+                    or voter.parts[-2:] != (f"group-{owner[2]}", f"node-{owner[3]}")
+                )
             ):
                 raise ValueError("Raft WAL owner differs from voter directory")
-            if owner is None:
+            if owner is None and catalog is None:
                 continue
+            # The catalog snapshots inside the WAL inherit its envelope.
+            # Still require coverage of any separate sibling snapshot files.
             snapshots = voter / "snapshots"
             if not snapshots.is_relative_to(root):
                 raise ValueError("Raft WAL audit root excludes sibling snapshots")
@@ -948,6 +960,8 @@ def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
         directory = path.parent.parent if retained else path.parent
         if directory not in voters:
             continue
+        if voters[directory].startswith("antfly/metadata-raft/"):
+            raise ValueError("unexpected external Raft catalog snapshot")
         valid_name = (
             re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
             if retained

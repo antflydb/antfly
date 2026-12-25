@@ -2052,3 +2052,53 @@ def test_restart_observes_new_peer_table_generations(tmp_path, origin, appearing
     assert not current_generations(observed)
     with pytest.raises(ValueError, match="unlisted restart table"):
         files.check("primary", ["1"], index)
+
+
+@pytest.mark.parametrize("suffix", ["state-2-1.snap", "retained/extra.snap"])
+def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
+    from recovery.generations import current_generations
+    from recovery.replica_directories import raft_catalog_stores
+
+    copies = []
+    uses = []
+    for label, target in raft_catalog_stores(1).items():
+        path = tmp_path / target.path / "directory.key"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(target.owner.encode())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        copies.append(
+            dict(
+                ref=label,
+                format="directory_key",
+                owner=target.owner,
+                path=str(path),
+                sha256=digest,
+            )
+        )
+        uses.append(
+            dict(
+                cluster="primary",
+                voter="1",
+                scope_id="local",
+                ref=label,
+                envelope_sha256=digest,
+            )
+        )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [scope])
+    index = {"current": uses}
+    prior = files.check("primary", ["1"], index)
+    extra = tmp_path / raft_catalog_stores(1)["wal"].path
+    extra = extra.parents[1] / "snapshots" / suffix
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(b"unlisted")
+    assert not current_generations(prior)
+    with pytest.raises(ValueError, match="unlisted Raft restart snapshot"):
+        files.check("primary", ["1"], index)

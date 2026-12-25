@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 
 from .replica_directories import (
+    mount_digest,
     Directory,
     group_projection,
     root_directories,
@@ -205,7 +206,7 @@ def catalog_targets(node, incarnation, *, agent_group=None):
 
 def metadata_mount_digest(root, generations):
     """Identify the three physical directories across an in-place metadata restart."""
-    return _mount_digest(
+    return mount_digest(
         root,
         generations,
         CATALOG_STORES.values(),
@@ -214,21 +215,9 @@ def metadata_mount_digest(root, generations):
 
 
 def consensus_mount_digest(root, generations, directories):
-    return _mount_digest(
+    return mount_digest(
         root, generations, directories, b"antfly/quepaxa/consensus-mount/v1\x00"
     )
-
-
-def _mount_digest(root, generations, directories, domain):
-    digest = hashlib.sha256(domain)
-    identities = set()
-    for suffix in ("", *sorted(directories)):
-        generation = generations.get(root / suffix)
-        if not generation or not generation[1] or generation[:2] in identities:
-            raise ValueError("missing or repeated rotation directory")
-        identities.add(generation[:2])
-        digest.update(f"{suffix}\x00{generation[0]}:{generation[1]}\n".encode())
-    return digest.hexdigest()
 
 
 def data_store_count(shards):

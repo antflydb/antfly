@@ -25,7 +25,7 @@ from recovery.envelope_rotation import InvalidRotation
 
 
 @pytest.fixture
-def voter(tmp_path, monkeypatch):
+def voter(tmp_path, monkeypatch, request):
     root = tmp_path.resolve() / "voter"
     command = [
         "--root",
@@ -37,7 +37,15 @@ def voter(tmp_path, monkeypatch):
         "--incarnation",
         "ab" * 16,
     ]
-    for i, target in enumerate(rotate.catalog_targets(2, "00" * 32)):
+    raft = getattr(request, "param", "quepaxa") == "raft"
+    if raft:
+        command.extend(["--backend", "raft"])
+    targets = (
+        rotate.raft_catalog_stores(2).values()
+        if raft
+        else rotate.catalog_targets(2, "00" * 32)
+    )
+    for i, target in enumerate(targets):
         directory = root / target.path
         directory.mkdir(parents=True)
         (directory / "directory.key").write_bytes(target.role.encode())
@@ -47,6 +55,8 @@ def voter(tmp_path, monkeypatch):
         (directory / "wal/index").write_bytes(bytes([i + 1]) * 68)
         (directory / "wal/checkpoint.index").write_bytes(bytes([i + 3]) * 68)
         (directory / "wal/replay.index").write_bytes(bytes([i + 5]) * 84)
+        if raft and i:
+            continue
         command.append("--" + target.role)
         for j in (0, 1):
             name = f"{target.role}-{j}"
@@ -152,16 +162,22 @@ def test_advance_requires_approved_plan(voter):
 def rotated_catalog(voter):
     root, _, _ = voter
     plan = json.loads((root.parent / "plan").read_bytes())
-    targets = rotate.catalog_targets(2, plan["incarnation"].encode().hex())
+    targets = (
+        rotate.raft_catalog_stores(2)
+        if plan.get("backend") == "raft"
+        else {
+            t.role: t
+            for t in rotate.catalog_targets(2, plan["incarnation"].encode().hex())
+        }
+    )
     copies = []
     rows = []
     final = dict(plan, pending=[], stores={})
     member = dict(voter="2", stores={})
-    for index, target in enumerate(targets):
-        role = target.role
+    for index, (role, target) in enumerate(targets.items()):
         owner = target.owner
         for i, document in enumerate((plan, final)):
-            key = plan["rings"][role][i]["id"]
+            key = plan["rings"][target.role][i]["id"]
             row = document["stores"][role] = dict(
                 format="directory_key",
                 store_id=f"{index + 1:02x}" * 16,
@@ -657,3 +673,87 @@ def test_fleet_rechecks_rotated_catalog_generation_on_mount(rotated_catalog):
             catalog_generations={plan["incarnation"]: value}
         )
     assert fleet.conflicting_scopes(scopes) == set(scopes)
+
+
+@pytest.mark.parametrize("voter", ["raft"], indirect=True)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "backend",
+        "owner",
+        "store",
+        "pending",
+        "ring",
+        "node",
+        "control",
+        "generation",
+    ],
+)
+def test_raft_catalog_fleet_reconciles_one_ring_and_two_owners(rotated_catalog, fault):
+    from recovery import voter_rotation as fleet
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
+    plan = json.loads(docs["plan"])
+    if fault == "backend":
+        plan["backend"] = "quepaxa"
+    elif fault == "owner":
+        copies[1]["owner"] = copies[0]["owner"]
+    elif fault == "store":
+        del member["stores"]["apply"]
+    elif fault == "pending":
+        final["pending"] = ["apply"]
+    elif fault == "ring":
+        plan["rings"]["wal"] = plan["rings"]["metadata"]
+        final["rings"] = plan["rings"]
+    elif fault == "node":
+        member["voter"] = "1"
+    elif fault == "control":
+        copies[2]["sha256"] = "f" * 64
+    elif fault == "generation":
+        plan["voter_generation"] = final["voter_generation"] = "12" * 16
+    docs["plan"] = json.dumps(plan).encode()
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+
+    def check():
+        bindings = fleet.RotationBindings()
+        summary, rotations = fleet.reconcile(
+            entry, copies, dict(copies=rows), docs.__getitem__, bindings=bindings
+        )
+        assert summary[0]["backend"] == "raft"
+        other = fleet.RotationBindings(
+            catalog_backends={plan["incarnation"]: "quepaxa"}
+        )
+        assert fleet.conflicting_scopes({"new": bindings, "other": other}) == {
+            "new",
+            "other",
+        }
+        assert rotations["metadata", 2].predecessors == {"metadata-0"}
+        fleet.require_live_roster(rotations, [member])
+
+    if fault:
+        with pytest.raises(ValueError):
+            check()
+    else:
+        check()
+
+
+@pytest.mark.parametrize("voter", ["raft"], indirect=True)
+def test_raft_catalog_rejects_quepaxa_options_and_changed_payload(voter):
+    root, command, approved = voter
+    assert rotate.run(approved)["pending"] == ["wal", "apply"]
+    for args in (
+        ["--wal", "old", "new"],
+        ["--agent-group", "42"],
+        ["--voter-generation", "1"],
+    ):
+        with pytest.raises(InvalidRotation):
+            rotate.run(command + args)
+    (root / "metadata-apply-store/payload").write_bytes(b"changed")
+    with pytest.raises(InvalidRotation, match="changed metadata plan"):
+        rotate.run(approved + ["--advance"])

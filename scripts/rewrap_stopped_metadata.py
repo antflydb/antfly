@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Plan or resume offline rewrap of a stopped QuePaxa catalog or agent voter."""
+"""Plan or resume offline rewrap of a stopped Raft or QuePaxa catalog or QuePaxa agent voter."""
 
 from recovery.envelope_rotation import require, rewrap
 from recovery.stopped_rotation import (
@@ -22,18 +22,31 @@ from recovery.stopped_rotation import (
     rotation_parser,
     run_locked,
 )
+from recovery.replica_directories import raft_catalog_stores, raft_catalog_mount_digest
 from recovery.evidence import check_catalog_generation
 from recovery.quepaxa import catalog_targets, metadata_mount_digest
 
 
 def reconcile(args, root, fd):
-    targets = {
-        t.role: t
-        for t in catalog_targets(
-            args.node, args.incarnation.encode().hex(), agent_group=args.agent_group
+    raft = args.backend == "raft"
+    if raft:
+        require(
+            args.wal is None
+            and args.agent_group is None
+            and args.voter_generation is None,
+            "Raft catalog requires only the metadata keyring pair",
         )
-    }
-    spec = dict(agent_group=args.agent_group)
+        targets = raft_catalog_stores(args.node)
+        spec = dict(backend="raft")
+    else:
+        require(args.wal is not None, "QuePaxa requires WAL and metadata keyring pairs")
+        targets = {
+            t.role: t
+            for t in catalog_targets(
+                args.node, args.incarnation.encode().hex(), agent_group=args.agent_group
+            )
+        }
+        spec = dict(agent_group=args.agent_group)
     if args.voter_generation is not None:
         spec["voter_generation"] = args.voter_generation
 
@@ -42,6 +55,8 @@ def reconcile(args, root, fd):
             envelopes == {root / t.path / "directory.key" for t in targets.values()},
             "unexpected metadata roster",
         )
+        if raft:
+            return raft_catalog_mount_digest(root, generations, args.node)
         check_catalog_generation(
             root, generations, args.voter_generation, agent_group=args.agent_group
         )
@@ -60,7 +75,8 @@ def reconcile(args, root, fd):
 
 
 def run(argv=None):
-    parser = rotation_parser(__doc__, "metadata")
+    parser = rotation_parser(__doc__, "metadata", optional_wal=True)
+    parser.add_argument("--backend", choices=("raft", "quepaxa"), default="quepaxa")
     parser.add_argument("--agent-group", type=int)
     parser.add_argument(
         "--voter-generation", help="Expected generation of this rebuilt catalog disk"

@@ -22,7 +22,7 @@ import sys
 
 from recovery import replica_envelopes
 from recovery.evidence import pin_inventory_file
-from recovery.replica_directories import raft_catalog_targets
+from recovery.replica_directories import raft_catalog_stores
 from recovery.replica_inventory import collect_stopped
 from recovery.retained_inventory import inventory
 
@@ -31,17 +31,17 @@ def collect(
     members, voters, retained=(), *, retired_members=(), replica_envelopes_pin=None
 ):
     def prepare(node, root, options, generations, cache, retained):
-        if (
-            len(options) != 1
-            or not isinstance(options[0], str)
-            or not options[0].strip()
+        if len(options) not in ((1, 2) if retained else (1,)) or any(
+            not isinstance(profile, str) or not profile.strip() for profile in options
         ):
             raise ValueError("expected a Raft metadata recovery profile")
-        journal, projection = raft_catalog_targets(node)
+        profiles = options * 2 if len(options) == 1 else options
         return (
             [
-                ("wal", journal, options[0]),
-                ("apply", projection, options[0]),
+                (label, target, profile)
+                for (label, target), profile in zip(
+                    raft_catalog_stores(node).items(), profiles, strict=True
+                )
             ],
             {},
             {},
@@ -68,10 +68,15 @@ def main():
         parser.add_argument(
             flag,
             action="append",
-            nargs=3,
+            nargs=3 if flag == "--voter" else "+",
             required=flag == "--voter",
             default=[],
-            metavar=("NODE", "REPLICA_ROOT", "METADATA_PROFILE"),
+            metavar=("NODE", "REPLICA_ROOT", "METADATA_PROFILE")
+            if flag == "--voter"
+            else "ARG",
+            help="NODE REPLICA_ROOT WAL_PROFILE [APPLY_PROFILE]"
+            if flag == "--retained"
+            else None,
         )
     replica_envelopes.add_arguments(parser)
     args = parser.parse_args()

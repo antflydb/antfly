@@ -11492,7 +11492,10 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
             finally:
                 db.close()
 
+            check_reopened = None
+
             def inspect():
+                nonlocal check_reopened
                 monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
                 import collect_quepaxa_catalog_inventory as quepaxa_catalog
                 import collect_raft_catalog_inventory as raft_catalog
@@ -11543,6 +11546,23 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
                         assert row["recovery_profile"] == target.role
                         identities.add(receipt["store_id"])
                 assert not envelopes and len(identities) == 6
+                if backend == "raft":
+                    # Require a retained copy in the only available quorum.
+                    check_reopened = _rotate_stopped_metadata(
+                        binary,
+                        cluster.root,
+                        secrets.token_hex(16),
+                        {
+                            node: cluster.root / f"metadata-{node}-replicas"
+                            for node in members
+                        },
+                        cluster.metadata_procs,
+                        cluster.process_env,
+                        rings,
+                        survivors[0] + 1,
+                        [marker.encode()],
+                        backend=backend,
+                    )
 
             survivors = tuple(node for node in range(3) if node != issuer)
             cluster.restart_cold_majority(
@@ -11550,6 +11570,9 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
             )
             successor = cluster.wait_for_metadata_work_owner(timeout_s=45)
             assert successor in survivors
+            if backend == "raft":
+                assert check_reopened is not None
+                check_reopened([node + 1 for node in survivors])
             _observe_committed_transaction(cluster, issuer, tx)
             address = urlsplit(cluster.metadata_public_urls[successor])
             with requests.Session() as anonymous:
@@ -11649,6 +11672,7 @@ def _rotate_stopped_metadata(
     issuer,
     markers,
     *,
+    backend="quepaxa",
     agent_group=None,
     prior_root=None,
     fleet_scopes=None,
@@ -11663,10 +11687,27 @@ def _rotate_stopped_metadata(
         from recovery.key_dependency import EnvelopeDependency
         from recovery.quepaxa import catalog_targets, metadata_mount_digest
         from recovery.retained_inventory import directory_envelope_members
+        from recovery.replica_directories import (
+            raft_catalog_stores,
+            raft_catalog_mount_digest,
+        )
 
     assert len(roots) == len(processes) == 3 and issuer in roots
     assert all(process.poll() is not None for process in processes)
     scope = incarnation.encode().hex()
+    raft = backend == "raft"
+    assert backend in ("raft", "quepaxa")
+    if raft:
+        assert agent_group is None and voter_generation is None and prior_root is None
+
+    def stores_for(node):
+        if raft:
+            return raft_catalog_stores(node)
+        return {
+            t.role: t for t in catalog_targets(node, scope, agent_group=agent_group)
+        }
+
+    key_roles = ("METADATA",) if raft else ("WAL", "METADATA")
     retained_ref = f"retained-0/node-{issuer}/"
     if agent_group is not None:
         retained_ref += f"agent-{agent_group}/"
@@ -11685,7 +11726,7 @@ def _rotate_stopped_metadata(
     receipts = {}
     mounts = {}
     next_rings = {}
-    for role in ("WAL", "METADATA"):
+    for role in key_roles:
         successor = f"{role}-next"
         next_rings[role] = keyring(work / f"{successor}.json", successor)
         profiles[role] = {"keyring": str(rings[role])}
@@ -11696,6 +11737,8 @@ def _rotate_stopped_metadata(
             sys.executable,
             "-B",
             REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
+            "--backend",
+            backend,
             "--antfly",
             binary,
             "--root",
@@ -11709,7 +11752,7 @@ def _rotate_stopped_metadata(
             command.extend(["--agent-group", str(agent_group)])
         if voter_generation is not None and root != prior_root:
             command.extend(["--voter-generation", voter_generation])
-        for role in ("WAL", "METADATA"):
+        for role in key_roles:
             command.extend(["--" + role.lower(), rings[role], next_rings[role]])
         raw = subprocess.check_output(command, timeout=30)
         plan.write_bytes(raw)
@@ -11739,7 +11782,7 @@ def _rotate_stopped_metadata(
         plan = work / f"rotation-{node}.json"
         completed = work / f"rotation-{node}-completed.json"
         command, planned = plan_rotation(node, root, plan)
-        for expected in (["metadata"], []):
+        for expected in (["apply" if raft else "metadata"], []):
             raw = subprocess.check_output([*command, "--advance"], timeout=30)
             result = json.loads(raw)
             assert result["pending"] == expected
@@ -11753,15 +11796,15 @@ def _rotate_stopped_metadata(
                 completion_sha256=file_sha256(completed).hex(),
             )
         )
-        for target in catalog_targets(node, scope, agent_group=agent_group):
+        for label, target in stores_for(node).items():
             path = root / target.path
             role = target.role.upper()
             row = _verify_directory_key(
                 binary, path, target.owner, next_rings[role], role + "-next"
             )
-            assert result["stores"][target.role] == row
+            assert result["stores"][label] == row
             EnvelopeDependency.directory_rotation(
-                planned[target.role],
+                planned[label],
                 row,
                 owner=target.owner,
                 path=path,
@@ -11772,9 +11815,9 @@ def _rotate_stopped_metadata(
             live_ids.add(row["store_id"])
     assert len(live_ids) == 2 * len(roots)
     _assert_markers_absent(retained, markers)
-    targets = catalog_targets(issuer, scope, agent_group=agent_group)
+    targets = stores_for(issuer)
     pending = set()
-    for target in targets:
+    for label, target in targets.items():
         role = target.role.upper()
         path = retained / target.path
         receipts[path / "directory.key"] = _verify_directory_key(
@@ -11783,7 +11826,7 @@ def _rotate_stopped_metadata(
         _verify_directory_key(
             binary, path, target.owner, next_rings[role], None, require_unavailable=True
         )
-        pending.add(target.role)
+        pending.add(label)
     manifest = work / "catalog-inventory.json"
     profile_file = work / "catalog-rings.json"
     profile_file.write_text(json.dumps(profiles))
@@ -11794,9 +11837,8 @@ def _rotate_stopped_metadata(
         command = [
             sys.executable,
             "-B",
-            REPO_ROOT.parent / "scripts/collect_quepaxa_catalog_inventory.py",
-            "--incarnation",
-            incarnation,
+            REPO_ROOT.parent / f"scripts/collect_{backend}_catalog_inventory.py",
+            *([] if raft else ["--incarnation", incarnation]),
             "--members",
             *map(str, roots),
         ]
@@ -11805,15 +11847,16 @@ def _rotate_stopped_metadata(
         if voter_generation is not None:
             command.extend(["--voter-generation", voter_generation])
         for node, root in roots.items():
-            command.extend(["--voter", str(node), root, "WAL-next", "METADATA-next"])
+            command.extend(
+                ["--voter", str(node), root, *(role + "-next" for role in key_roles)]
+            )
         audited = list(roots.values())
         if not live_only:
             audited.append(retained)
             command.extend(["--retained", str(issuer), retained])
-            for role in ("wal", "metadata"):
-                command.append(
-                    role.upper() if role in pending else f"{role.upper()}-next"
-                )
+            for label, target in targets.items():
+                role = target.role.upper()
+                command.append(role if label in pending else role + "-next")
         candidate = json.loads(subprocess.check_output(command, timeout=15))
         if retained_only:
             audited = [retained]
@@ -11864,10 +11907,7 @@ def _rotate_stopped_metadata(
                 "--require-key-descriptors",
                 "--keyring-profiles",
                 profile_file,
-                "--retiring-key",
-                "WAL",
-                "--retiring-key",
-                "METADATA",
+                *(arg for role in key_roles for arg in ("--retiring-key", role)),
                 *(
                     arg
                     for root in audited
@@ -11877,14 +11917,29 @@ def _rotate_stopped_metadata(
             capture_output=True,
             timeout=60,
         )
-        assert result.returncode == code, (result.stdout, result.stderr)
-        return json.loads(result.stdout)
+        assert result.stdout, result.stderr
+        report = json.loads(result.stdout)
+        if result.returncode != code:
+            problems = {
+                section: sorted(
+                    {
+                        (str(row.get("status")), str(row.get("reason")))
+                        for row in report.get(section, [])
+                        if row.get("status") != "verified"
+                    }
+                )
+                for section in ("copies", "directory_envelope_coverage")
+            }
+            pytest.fail(
+                f"expected audit status {code}, got {result.returncode}: {problems}"
+            )
+        return report
 
     def check_dependencies():
         expected = 1 if pending else 0
         full = audit(expected)
         dependencies = _check_voter_fleet(
-            manifest, [*roots.values(), retained], full, ["WAL", "METADATA"], expected
+            manifest, [*roots.values(), retained], full, list(key_roles), expected
         )
         resources = dependencies["scopes"][0]["resources"]
         assert len(resources) == len(full["copies"])
@@ -11923,39 +11978,38 @@ def _rotate_stopped_metadata(
         manifest,
         list(roots.values()),
         audit(0, live_only=True),
-        ["WAL", "METADATA"],
+        list(key_roles),
         2,
         rotation_pins=pins,
     )
-    for target in targets:
-        partial = audit(2, omit=retained_ref + target.role)
+    for label, target in targets.items():
+        partial = audit(2, omit=retained_ref + label)
         missing = partial["directory_envelope_coverage"][-1]
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
         for control in ("wal.protection", "wal/index"):
-            partial = audit(2, omit=f"{retained_ref}{target.role}/{control}")
+            partial = audit(2, omit=f"{retained_ref}{label}/{control}")
             missing = partial["directory_envelope_coverage"][-1]
             assert missing["reason"] == "incomplete_metadata_wal_controls", missing
     check_dependencies()
 
     command, planned = plan_rotation(issuer, retained, work / "retained-plan.json")
-    for target in targets:
-        assert (
-            planned[target.role] == receipts[retained / target.path / "directory.key"]
-        )
-    for target in targets:
-        for root in [*roots.values(), retained]:
-            assert any(path.is_relative_to(root / target.path) for path in original)
+    for label, target in targets.items():
+        assert planned[label] == receipts[retained / target.path / "directory.key"]
+    for label, target in targets.items():
+        for node, root in [*roots.items(), (issuer, retained)]:
+            directory = root / stores_for(node)[label].path
+            assert any(path.is_relative_to(directory) for path in original)
         report = json.loads(
             subprocess.check_output([*command, "--advance"], timeout=30)
         )
-        pending.remove(target.role)
+        pending.remove(label)
         assert report["pending"] == sorted(pending)
-        for store in targets:
+        for store_label, store in targets.items():
             envelope = retained / store.path / "directory.key"
             if store == target:
-                receipts[envelope] = report["stores"][store.role]
+                receipts[envelope] = report["stores"][store_label]
             else:
-                assert report["stores"][store.role] == receipts[envelope]
+                assert report["stores"][store_label] == receipts[envelope]
         assert json.loads(subprocess.check_output(command, timeout=30)) == report
         check_dependencies()
     assert (
@@ -11989,14 +12043,14 @@ def _rotate_stopped_metadata(
                     inventory_sha256=file_sha256(output).hex(),
                     report=audit_file.name,
                     report_sha256=file_sha256(audit_file).hex(),
-                    retiring_keys=["WAL", "METADATA"],
+                    retiring_keys=list(key_roles),
                     retiring_archive_ciphers=[],
                     **({"voter_rotations": pins} if name == "catalog" else {}),
                 )
             )
     assert payload_hashes() == original
     for role, ring in next_rings.items():
-        env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
+        env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"] = str(ring)
     # Both generations share catalog owners. Only a same-generation copy can be promoted.
     rows = [
         row
@@ -12011,9 +12065,14 @@ def _rotate_stopped_metadata(
         roster.index_scope("metadata", paths, work, owners)
         for node, root in roots.items():
             selected = {
-                (wal_root if node == issuer else root) / "wal/directory.key",
-                (projection_root if node == issuer else root)
-                / "metadata/metadata-apply-store/directory.key",
+                (
+                    (wal_root if label == "wal" else projection_root)
+                    if node == issuer
+                    else root
+                )
+                / target.path
+                / "directory.key"
+                for label, target in stores_for(node).items()
             }
             stores = {
                 row["ref"]: row["recovery_profile"]
@@ -12031,7 +12090,7 @@ def _rotate_stopped_metadata(
     preflight(roots[issuer], roots[issuer])
     if prior_root is None:
         preflight(retained, retained)
-    with pytest.raises(ValueError, match="mixed QuePaxa catalog roots"):
+    with pytest.raises(ValueError, match="mixed (Raft|QuePaxa) catalog roots"):
         preflight(roots[issuer], retained)
     if prior_root is None:
         # Force cold recovery to use the rewrapped retained copy for this voter.
@@ -12043,7 +12102,7 @@ def _rotate_stopped_metadata(
         for node in nodes:
             root = roots[node]
             source = retained if prior_root is None and node == issuer else root
-            stores = catalog_targets(node, scope, agent_group=agent_group)
+            stores = stores_for(node).values()
             directories = [root, *(root / store.path for store in stores)]
 
             def check_mount():
@@ -12052,7 +12111,12 @@ def _rotate_stopped_metadata(
                         root / "quepaxa-generation.v1"
                     ).read_text() == voter_generation
                 observed = {path: file_generation(path.lstat()) for path in directories}
-                assert metadata_mount_digest(root, observed) == mounts[source]
+                digest = (
+                    raft_catalog_mount_digest(root, observed, node)
+                    if raft
+                    else metadata_mount_digest(root, observed)
+                )
+                assert digest == mounts[source]
 
             check_mount()
             for store in stores:

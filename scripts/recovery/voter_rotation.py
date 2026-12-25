@@ -36,6 +36,8 @@ from .evidence import (
 )
 from .key_dependency import EnvelopeDependency
 from .replica_directories import (
+    raft_catalog_mount_digest,
+    raft_catalog_stores,
     replica_table_path,
     transaction_sessions,
     table_directories,
@@ -190,6 +192,7 @@ class RotatedMetadata:
     identity: tuple[int, int]
     mount_sha256: str
     voter_generation: str | None = None
+    backend: str = "quepaxa"
 
     @property
     def refs(self):
@@ -212,10 +215,14 @@ def check_rotation_mounts(rotations, observed):
             continue
         if not isinstance(voter, RotatedMetadata):
             continue
-        check_catalog_generation(voter.root, observed, voter.voter_generation)
+        if voter.backend == "raft":
+            mount = raft_catalog_mount_digest(voter.root, observed, identity[1])
+        else:
+            check_catalog_generation(voter.root, observed, voter.voter_generation)
+            mount = metadata_mount_digest(voter.root, observed)
         if (
             observed.get(voter.root, ())[:2] != voter.identity
-            or metadata_mount_digest(voter.root, observed) != voter.mount_sha256
+            or mount != voter.mount_sha256
         ):
             raise ValueError(
                 "mounted metadata directories differ from approved rotation"
@@ -270,6 +277,7 @@ class RotationBindings:
     roots: set = field(default_factory=set)
     stores: set = field(default_factory=set)
     catalog_generations: dict = field(default_factory=dict)
+    catalog_backends: dict = field(default_factory=dict)
     data_voters: set = field(default_factory=set)
     raft_wals: set = field(default_factory=set)
     placements: dict = field(default_factory=dict)
@@ -294,6 +302,7 @@ def conflicting_scopes(scopes):
                     conflicts.update((previous, scope))
         for kind, claims in (
             ("catalog", bindings.catalog_generations),
+            ("catalog_backend", bindings.catalog_backends),
             ("placement", bindings.placements),
         ):
             for identity, version in claims.items():
@@ -316,13 +325,15 @@ def conflicting_scopes(scopes):
 def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, fingerprints):
     """Bind each role to its own approved key change and independent audit."""
     root = Path(pin["root"])
-    roles = {"wal", "metadata"}
+    raft = plan.get("backend") == "raft"
+    roles = {"wal", "apply"} if raft else {"wal", "metadata"}
+    ring_roles = {"metadata"} if raft else roles
     if "voter_generation" in plan:
         validate_voter_generation(plan["voter_generation"])
         if plan.get("agent_group") is not None:
             raise ValueError("unexpected catalog generation on agent rotation")
     if (
-        plan.keys() - {"voter_generation"}
+        plan.keys() - (set() if raft else {"voter_generation"})
         != {
             "version",
             "root",
@@ -330,7 +341,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             "inode",
             "incarnation",
             "node",
-            "agent_group",
+            "backend" if raft else "agent_group",
             "rings",
             "payload_generation_sha256",
             "mount_sha256",
@@ -347,10 +358,11 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         or plan["inode"] == 0
         or final.get("pending") != []
         or final.get("plan_sha256") != pin["plan_sha256"]
+        or not isinstance(plan["rings"], dict)
+        or plan["rings"].keys() != ring_roles
         or any(
             not isinstance(rows, dict) or rows.keys() != roles
             for rows in (
-                plan["rings"],
                 plan["stores"],
                 final["stores"],
                 plan["wal_protection"],
@@ -363,14 +375,21 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     )
     if json.dumps(final, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("metadata completion differs from plan")
-    targets = catalog_targets(
-        plan["node"],
-        plan["incarnation"].encode().hex(),
-        agent_group=plan["agent_group"],
+    targets = (
+        raft_catalog_stores(plan["node"])
+        if raft
+        else {
+            t.role: t
+            for t in catalog_targets(
+                plan["node"],
+                plan["incarnation"].encode().hex(),
+                agent_group=plan["agent_group"],
+            )
+        }
     )
     predecessors = set()
     successors = {}
-    for target in targets:
+    for label, target in targets.items():
         rings = plan["rings"][target.role]
         if not isinstance(rings, list) or len(rings) != 2:
             raise ValueError("invalid metadata keyring pair")
@@ -381,8 +400,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         path = store / "directory.key"
         key = members[path]
         row = receipts[key["ref"]]
-        after = final["stores"][target.role]
-        before = plan["stores"][target.role]
+        after = final["stores"][label]
+        before = plan["stores"][label]
         if not isinstance(before, dict) or not isinstance(after, dict):
             raise ValueError("invalid metadata receipt")
         EnvelopeDependency.directory_rotation(
@@ -394,7 +413,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             successor=new,
         )
         audit_envelope(key, row, target.owner, after, new)
-        marker = plan["wal_protection"][target.role]
+        marker = plan["wal_protection"][label]
         if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
             raise ValueError("invalid metadata WAL protection pin")
         if (
@@ -408,7 +427,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         stores.add(row["object_id"])
         predecessors.add(old)
         successors[key["ref"]] = new
-    if len(predecessors.union(successors.values())) != 4:
+    if len(predecessors.union(successors.values())) != 2 * len(ring_roles):
         raise ValueError("repeated metadata rotation key")
     return RotatedMetadata(
         frozenset(predecessors),
@@ -418,6 +437,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         (plan["device"], plan["inode"]),
         plan["mount_sha256"],
         plan.get("voter_generation"),
+        "raft" if raft else "quepaxa",
     )
 
 
@@ -535,8 +555,9 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             identity = ("metadata", plan["node"])
             group = (
                 plan["incarnation"],
-                plan["agent_group"],
+                plan.get("agent_group"),
                 rotation.voter_generation,
+                rotation.backend,
             )
             if identity in rotations or (rotations and metadata_group != group):
                 raise ValueError("mixed or duplicate metadata rotation roster")
@@ -545,7 +566,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             roots.add(str(pin["root"]))
             summaries.append(
                 dict(
-                    backend="quepaxa",
+                    backend=rotation.backend,
                     node=plan["node"],
                     incarnation=group[0],
                     agent_group=group[1],
@@ -700,5 +721,6 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             bindings.roots.update((*metadata_group[:2], node) for _, node in rotations)
             if metadata_group[1] is None:
                 bindings.catalog_generations[metadata_group[0]] = metadata_group[2]
+                bindings.catalog_backends[metadata_group[0]] = metadata_group[3]
         bindings.stores.update(stores)
     return summaries, rotations

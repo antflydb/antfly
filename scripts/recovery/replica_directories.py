@@ -64,14 +64,38 @@ class Directory(NamedTuple):
 RAFT_CATALOG_GROUP = (1 << 63) | 1
 
 
+def mount_digest(root, generations, directories, domain):
+    digest = hashlib.sha256(domain)
+    identities = set()
+    for suffix in ("", *sorted(directories)):
+        generation = generations.get(root / suffix)
+        if not generation or not generation[1] or generation[:2] in identities:
+            raise ValueError("missing or repeated rotation directory")
+        identities.add(generation[:2])
+        digest.update(f"{suffix}\x00{generation[0]}:{generation[1]}\n".encode())
+    return digest.hexdigest()
+
+
+def raft_catalog_mount_digest(root, generations, node):
+    return mount_digest(
+        root,
+        generations,
+        [t.path for t in raft_catalog_targets(node)],
+        b"antfly/raft/metadata-mount/v1\x00",
+    )
+
+
+def raft_catalog_stores(node):
+    """Store labels differ from the shared keyring role."""
+    return dict(zip(("wal", "apply"), raft_catalog_targets(node), strict=True))
+
+
 def raft_catalog_identity(owner):
     if not owner.startswith("antfly/metadata-raft/"):
         return None
     node = owner.rsplit("/", 1)[-1]
     if re.fullmatch(r"[1-9][0-9]{0,19}", node):
-        for role, target in zip(
-            ("wal", "apply"), raft_catalog_targets(int(node)), strict=True
-        ):
+        for role, target in raft_catalog_stores(int(node)).items():
             if target.owner == owner:
                 return role, int(node)
     raise ValueError("invalid Raft catalog owner")
