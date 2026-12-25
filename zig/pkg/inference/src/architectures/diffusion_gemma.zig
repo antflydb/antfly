@@ -1645,6 +1645,29 @@ test "DiffusionGemma blocked attention matches one block bit for bit" {
 /// (`CausalTextMask` places a row's visible end at `keys - rows + row`), so
 /// it changes the extent of each GEMM and never its reduction. Image spans
 /// may look ahead of a row and keep one block.
+/// Prompt rows of a text prompt from which causal attention streams through
+/// the CUDA flash prefill kernels rather than materializing its scores. The
+/// kernels serve 512-row packets and up; shorter prompts keep the
+/// materialized path, whose cost there is small.
+pub const flash_text_attention_min_rows: usize = 512;
+
+/// A text prompt's causal attention through the paged F16 flash kernels of
+/// the sixteen-query-head Gemma 4 geometry (width 256 with eight KV heads and
+/// a 1,024-key window, width 512 with two KV heads and none). The scores and
+/// probabilities stay F32 inside the kernel, so they are not the
+/// materialized path's: the output is published at the same BF16 boundary.
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_TEXT_ATTENTION=0` keeps the
+/// materialized path.
+fn flashTextAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: u32) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_TEXT_ATTENTION", true)) return null;
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    if (q[1] < flash_text_attention_min_rows) return null;
+    // DiffusionGemma sets the QK scale to one for both attention types.
+    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttention(cb, query, key, value, window, 1.0)) orelse return null;
+    return try publishBf16(cb, mixed);
+}
+
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
@@ -1653,8 +1676,9 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
         k[0] <= 0 or @mod(q[0], k[0]) != 0 or k[1] < q[1] or k[2] != q[2]) return error.InvalidShape;
     const rows: usize = @intCast(q[1]);
     const keys: usize = @intCast(k[1]);
-    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
     const vision = if (causal) |mask| mask.vision.starts.len != 0 else false;
+    if (causal) |mask| if (!vision) if (try flashTextAttention(cb, query, key, value, mask.window)) |flash| return flash;
+    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
     if (block >= rows or vision or cb.vtable.copyRows2D == null) return attendRows(cb, query, key, value, causal);
     const width: usize = @intCast(q[0] * q[2]);
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;

@@ -1748,7 +1748,7 @@ const GqaFlashPrefillRequest = struct {
     wide_single_kv: bool = false,
 };
 
-const Q16FlashPrefill = enum {
+pub const Q16FlashPrefill = enum {
     off,
     hd256,
     hd256_all_lengths,
@@ -11426,6 +11426,15 @@ pub const KernelModule = struct {
             .sliding_window = r.sliding_window,
             .total_sequence_len = r.total_sequence_len,
         };
+    }
+
+    /// Whether a paged F16 request is taken by one of the sixteen-query-head
+    /// flash prefill kernels under `profile` (the automatic dispatch with that
+    /// Q16 scope). Callers that need the flash kernel, and would rather keep
+    /// their own path than a slower paged one, ask before they launch.
+    pub fn q16FlashPrefillTakes(self: *const KernelModule, ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest, profile: Q16FlashPrefill) bool {
+        if (self.gqa_prefill_profile != .automatic or self.q16FlashFunction(r.head_dim) == null) return false;
+        return profile.select(flashPrefillRequest(ctx, r, false)) != null;
     }
 
     fn q16FlashFunction(self: *const KernelModule, head_dim: usize) driver_mod.CUfunction {

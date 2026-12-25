@@ -23925,6 +23925,127 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
     return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
 }
 
+/// Causal grouped-query attention over dense head-major F32 operands through
+/// the sixteen-query-head paged F16 flash prefill kernels. `query` is
+/// [heads, rows, dim], `key` and `value` [kv_heads, keys, dim]; the query rows
+/// are the last `rows` positions of the keys, a row sees its own key and the
+/// `window - 1` before it (every earlier key for 0), and scores are scaled by
+/// `score_scale`. Returns token-major F32 [rows, heads, dim], or null when no
+/// flash kernel takes the geometry, so the caller keeps its own path.
+///
+/// The keys and values are copied once to token-major F16 rows (16-row
+/// pages, identity table) and the query rows go in slices of at most 2,048,
+/// the kernels' largest packet. The kernels round the query and the tile
+/// probabilities to F16 and accumulate in F32.
+pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32) !?CT {
+    if (!owns(cb)) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
+    const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
+    if (!std.mem.eql(i64, &k, &v) or q[2] != k[2] or k[1] < q[1] or q[0] <= 0 or k[0] <= 0 or q[1] <= 0) return error.InvalidShape;
+    const heads: usize = @intCast(q[0]);
+    const rows: usize = @intCast(q[1]);
+    const dim: usize = @intCast(q[2]);
+    const kv_heads: usize = @intCast(k[0]);
+    const keys: usize = @intCast(k[1]);
+    const page: usize = 16;
+    const capacity = std.mem.alignForward(usize, keys, page);
+    const row_bytes = try checkedMul(kv_heads * dim, @sizeOf(u16));
+    const max_packet: usize = 2048;
+    const slices = std.math.divCeil(usize, rows, max_packet) catch unreachable;
+    const packet = std.math.divCeil(usize, rows, slices) catch unreachable;
+    const prefix = keys - rows;
+    const profile: kernels_mod.Q16FlashPrefill = .both;
+    // Every slice must take a flash kernel; the shortest is the last.
+    var probe: kernels_mod.GqaAttentionRequest = .{
+        .dst = .{},
+        .q = .{},
+        .k = .{},
+        .v = .{},
+        .batch = 1,
+        .q_seq_len = rows - (slices - 1) * packet,
+        .kv_seq_len = keys,
+        .num_heads = heads,
+        .num_kv_heads = kv_heads,
+        .head_dim = dim,
+        .query_position_offset = keys - (rows - (slices - 1) * packet),
+        .sliding_window = window,
+        .total_sequence_len = keys,
+        .key_row_bytes = row_bytes,
+        .base_key_row_bytes = row_bytes,
+        .value_row_bytes = row_bytes,
+        .page_size_tokens = page,
+        .format = 2,
+        .value_format = 2,
+        .physical_token_capacity = capacity,
+    };
+    if (!self.kernels.q16FlashPrefillTakes(&self.ctx, &probe, profile)) return null;
+    probe.q_seq_len = packet;
+    probe.query_position_offset = prefix;
+    probe.kv_seq_len = prefix + packet;
+    probe.total_sequence_len = prefix + packet;
+    if (!self.kernels.q16FlashPrefillTakes(&self.ctx, &probe, profile)) return null;
+
+    // The kernels divide the scores by sqrt(dim).
+    const query_tokens = try cb.primTranspose(query, &.{ 1, 0, 2 }, &q);
+    defer cb.free(query_tokens);
+    const factor = score_scale * @sqrt(@as(f32, @floatFromInt(dim)));
+    const scaled = if (factor == 1.0) null else (try cb.multiplyScalar(query_tokens, factor)) orelse return error.UnsupportedBackendOp;
+    defer if (scaled) |tensor| cb.free(tensor);
+    const query_rows = tensorFromCt(scaled orelse query_tokens);
+    try ensureF32(query_rows);
+
+    var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&operands) |*buffer| releaseDeviceBuffer(self, buffer);
+    for (&operands, [_]CT{ key, value }) |*buffer, source| {
+        const tokens = try cb.primTranspose(source, &.{ 1, 0, 2 }, &k);
+        defer cb.free(tokens);
+        const tensor = tensorFromCt(tokens);
+        try ensureF32(tensor);
+        buffer.* = try allocOperationScratch(self, try checkedMul(capacity, row_bytes));
+        try self.kernels.launchF32ToF16(&self.ctx, buffer.*, tensor.buffer, keys * kv_heads * dim);
+        // The last page's tail is read as a masked tile: zero, not stale.
+        if (capacity > keys) try self.kernels.launchFillF32(&self.ctx, try buffer.borrowRange(keys * row_bytes, (capacity - keys) * row_bytes), (capacity - keys) * row_bytes / 4, 0);
+    }
+
+    const width = heads * dim;
+    var output = try OwnedF32Output.alloc(self, &.{ q[1], q[0], q[2] }, rows * width);
+    defer output.deinit();
+    const saved = self.kernels.q16_flash_prefill;
+    self.kernels.q16_flash_prefill = profile;
+    defer self.kernels.q16_flash_prefill = saved;
+    var first: usize = 0;
+    while (first < rows) : (first += packet) {
+        const count = @min(packet, rows - first);
+        const request: kernels_mod.GqaAttentionRequest = .{
+            .dst = try output.buffer.borrowRange(first * width * 4, count * width * 4),
+            .q = try query_rows.buffer.borrowRange(first * width * 4, count * width * 4),
+            .k = operands[0],
+            .v = operands[1],
+            .batch = 1,
+            .q_seq_len = count,
+            .kv_seq_len = prefix + first + count,
+            .num_heads = heads,
+            .num_kv_heads = kv_heads,
+            .head_dim = dim,
+            .query_position_offset = prefix + first,
+            .sliding_window = window,
+            .total_sequence_len = prefix + first + count,
+            .key_row_bytes = row_bytes,
+            .base_key_row_bytes = row_bytes,
+            .value_row_bytes = row_bytes,
+            .page_size_tokens = page,
+            .format = 2,
+            .value_format = 2,
+            .physical_token_capacity = capacity,
+        };
+        const launched = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &request);
+        if (launched.kind != .prefill_flash_f16_sm89) return error.CudaKernelUnavailable;
+    }
+    return output.intoTensor();
+}
+
 pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
     if (!owns(cb)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -43912,6 +44033,85 @@ test "LightOnOCR3 CUDA query gate and row views retain released backing tensors"
     const gate_row = try cb.toFloat32(row, a);
     defer a.free(gate_row);
     for (gate_row, 0..) |x, i| try std.testing.expectEqual(values[(heads + i / dim) * dim * 2 + dim + i % dim], x);
+}
+
+test "CUDA head-major causal flash attention agrees with an F64 oracle in both sixteen-head geometries" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    // Two packets of query rows after a prefix, the windowed geometry's
+    // prefix shorter than its window as a trimmed cache leaves it.
+    const Case = struct { kv_heads: usize, dim: usize, window: usize, rows: usize, prefix: usize };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .window = 1024, .rows = 2600, .prefix = 1023 },
+        .{ .kv_heads = 2, .dim = 512, .window = 0, .rows = 2600, .prefix = 700 },
+        .{ .kv_heads = 2, .dim = 512, .window = 0, .rows = 600, .prefix = 0 },
+    }) |case| {
+        const heads: usize = 16;
+        const keys = case.rows + case.prefix;
+        var prng = std.Random.DefaultPrng.init(keys * 7 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, heads * case.rows * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, case.kv_heads * keys * case.dim);
+        defer a.free(k);
+        const v = try a.alloc(f32, case.kv_heads * keys * case.dim);
+        defer a.free(v);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (k, v) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(heads), @intCast(case.rows), @intCast(case.dim) }));
+        defer cb.free(query);
+        const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k, &.{ @intCast(case.kv_heads), @intCast(keys), @intCast(case.dim) }));
+        defer cb.free(key);
+        const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v, &.{ @intCast(case.kv_heads), @intCast(keys), @intCast(case.dim) }));
+        defer cb.free(value);
+        const mixed = (try headMajorCausalFlashAttention(cb, query, key, value, case.window, 1.0)) orelse return error.SkipZigTest;
+        defer cb.free(mixed);
+        const actual = try cb.toFloat32(mixed, a);
+        defer a.free(actual);
+        // Rows at both packet edges and spread between, every head.
+        var worst: f64 = 0;
+        const scores = try a.alloc(f64, keys);
+        defer a.free(scores);
+        const packet = (case.rows + 1) / 2;
+        for ([_]usize{ 0, 1, 63, 64, 511, packet - 1, packet, packet + 1, case.rows - 2, case.rows - 1 }) |row| {
+            if (row >= case.rows) continue;
+            const position = case.prefix + row;
+            const first = if (case.window != 0 and position + 1 > case.window) position + 1 - case.window else 0;
+            for (0..heads) |head| {
+                const kv_head = head / (heads / case.kv_heads);
+                var maximum: f64 = -std.math.inf(f64);
+                for (first..position + 1) |token| {
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(head * case.rows + row) * case.dim + d]) * @as(f64, k[(kv_head * keys + token) * case.dim + d]);
+                    scores[token] = dot;
+                    maximum = @max(maximum, dot);
+                }
+                var denominator: f64 = 0;
+                for (first..position + 1) |token| {
+                    scores[token] = @exp(scores[token] - maximum);
+                    denominator += scores[token];
+                }
+                for (0..case.dim) |d| {
+                    var numerator: f64 = 0;
+                    for (first..position + 1) |token| numerator += scores[token] * @as(f64, v[(kv_head * keys + token) * case.dim + d]);
+                    const expected = numerator / denominator;
+                    worst = @max(worst, @abs(@as(f64, actual[(row * heads + head) * case.dim + d]) - expected));
+                }
+            }
+        }
+        // F16 keys, values, queries and tile probabilities: the kernels'
+        // own bound against F64 (docs/design/inference/plan-execution.md).
+        try std.testing.expect(worst < 4e-3);
+    }
 }
 
 test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {
