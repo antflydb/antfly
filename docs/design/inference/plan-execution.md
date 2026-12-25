@@ -6529,6 +6529,336 @@ page (7,188 tokens). The 8,160-row dense page needs more than 8,192
 tokens in every runtime: the reference returns the cut text, ours
 answers `OUTPUT_TRUNCATED`.
 
+## References for Decider, Inkling 2 and DiffusionGemma, 2026-12-25
+
+Three tier 1 models had no reference in this plan. What each runtime
+supports, checked on 2026-12-25 against the projects' pull requests and the
+installed packages:
+
+| Model | vLLM | llama.cpp | Other | Chosen |
+| --- | --- | --- | --- | --- |
+| Perplexity Decider Flash v1.2 | none: no Perplexity Decider model or read strategy in vLLM 0.35.0 or its open pull requests (its `/v1/systemone` decision endpoint serves other vendors' checkpoints) | mainline: [`conversion/pplx_decider.py`](https://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/conversion/pplx_decider.py), in v1.2.0; the readout runs in `scripts/glide/bench_decider_llama.cpp` | the publisher's PyTorch package in the [pinned snapshot](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2/tree/281b36bf3a1107754a1c9ad5ae30851ac83579c3) (`source/`), eager and compiled CUDA graphs | PyTorch graph (fastest), llama.cpp |
+| Inkling 2 Mini | mainline: Inkling 2 served from the same NVFP4/MXFP8 checkpoint (0.35.0 installed) | mainline: text and vision [#32217](https://github.com/ggml-org/llama.cpp/pull/32217) (2026-11-14), Mini's looped layers [#32694](https://github.com/ggml-org/llama.cpp/pull/32694) (2026-11-20), NVFP4 on Metal; GGUF [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) | MLX community 4-bit conversions (a different quantization) | vLLM on CUDA, llama.cpp v1.2.0 on CUDA and Metal (NVFP4 GGUF) |
+| DiffusionGemma 26B-A4B | mainline: block diffusion with `--diffusion-config` ([Google's developer guide](https://developers.googleblog.com/diffusiongemma-the-developer-guide/), [recipe](https://recipes.vllm.ai/Google/diffusiongemma-26B-A4B-it), `models/diffusion_gemma.py` in 0.35.0); Metal in [vllm-metal #994](https://github.com/vllm-project/vllm-metal/pull/994) | not in mainline (v1.2.0 has no `diffusion-gemma` architecture). Two open forks: [#24423](https://github.com/ggml-org/llama.cpp/pull/24423) (branch `diffusion-visual-updates`, the one Unsloth's GGUFs name, updated 2026-12-23) and [#24427](https://github.com/ggml-org/llama.cpp/pull/24427) (`nvidia-diffusion-gemma`, idle since 2026-08-24). The earlier qualification's "pinned fork" is #24423's author's branch at [`1093adc`](https://github.com/danielhanchen/llama.cpp/blob/1093adc1d29917ea740f5bd21cde3e0d6bda3909/conversion/diffusion_gemma.py) with its `llama-diffusion-cli` | Transformers (the BF16 oracle of the earlier qualification) | vLLM (mainline, the developer guide's sampler) |
+
+Why each: vLLM is the only runtime that serves Inkling 2 Mini and
+DiffusionGemma from the very checkpoints we load, and it is mainline;
+llama.cpp is the reference that runs Inkling 2 on Metal and the one with a
+Decider converter, though its Inkling 2 file requantizes the dense weights
+to Q8_0. For Decider the publisher's compiled graph is the fastest engine
+and its eager path the oracle. Installs are under `~/ref` (llama.cpp
+v1.2.0 for CUDA and Metal, vLLM 0.35.0 and PyTorch 2.14 in `~/ref/torch`,
+flash-linear-attention 0.5.2 in `~/ref/decider-fla`, the Python headers
+vLLM's Triton compiles against in `~/ref/python-dev`), the GGUFs under
+`~/ref/models`, and the Decider snapshot in the model store.
+
+In short: Decider is fastest at up to 2,048 tokens and falls to 4.5×
+slower than the publisher's graph by 38,912; Inkling 2 on the GB10 has the
+fastest prefill past 8,192 tokens and fails short-prompt prefill and
+510k decode, and on Metal trails llama.cpp except in decode at depth;
+DiffusionGemma's server is 48–70× slower than vLLM and refuses all but
+short prompts.
+
+### Decider Flash v1.2
+
+Decider runs on CUDA only: the loader refuses a joint Decider checkpoint on
+any other backend (`session_loader.zig`, `UnsupportedGlideBackend`), so
+there is no Metal row and no Metal reference was measured. The checkpoint
+was not downloaded to wolfspider: with nothing of ours to compare it would
+only have cost the host 19 GB (the 9 GB snapshot and its 9 GB GGUF) of a
+disk already near its 20 GB floor.
+
+On the GB10 the references are the publisher's package from the pinned
+snapshot (eager BF16 as the oracle, its compiled CUDA-graph engine as the
+fast path, flash-linear-attention 0.5.2 on the path) and llama.cpp v1.2.0
+with the BF16 GGUF from its own converter, driven by
+`glide/bench_decider_llama.cpp`; `glide/decider_reference.sh` runs all
+three and `test-decider-cuda` (ReleaseFast) runs ours on the same fixtures.
+The long fixtures are one repeated-text state with three questions. Times
+are request text to host probabilities, medians of seven (five for
+llama.cpp at 38,912), each engine warmed three times; device MiB is the
+peak nvidia-smi attributes to the process's session.
+
+Agreement: every engine picked the eager oracle's option for every
+question at every length (0 flips). Largest probability difference from
+the oracle:
+
+| Tokens | Ours | PyTorch graph | llama.cpp |
+| ---: | ---: | ---: | ---: |
+| 152–679 (short set) | 0.0066 | 0.0163 | 0.0071 |
+| 2,048 | 0.0008 | <0.0001 | 0.0016 |
+| 8,192 | 0.0055 | 0.0097 | 0.0060 |
+| 16,384 | 0.0112 | 0.0052 | 0.0090 |
+| 32,768 | 0.0147 | 0.0140 | 0.0223 |
+| 38,912 | 0.0049 | 0.0159 | 0.0119 |
+
+Median ms (ours / PyTorch graph / llama.cpp), and device MiB:
+
+| Tokens | Ours | PyTorch graph | llama.cpp | Device MiB: ours / PyTorch / llama.cpp |
+| ---: | ---: | ---: | ---: | --- |
+| 152 | **46.2** | 48.7 | 58.5 | 9,038 / 9,656 / 9,190 (short set) |
+| 164 | **46.8** | 67.4 | 61.0 | |
+| 363 | **59.9** | 66.7 | 94.8 | |
+| 152 + 164 + 363, one batch | **96.6** | 108.8 | 207.6 | |
+| 2,048 | **274.7** | 294.8 | 409.8 | 9,497 / 9,640 / 10,491 |
+| 8,192 | 1,409.9 | **1,235.4** | 1,740.5 | 10,699 / 10,991 / 17,051 |
+| 16,384 | 5,673.9 | **2,589.2** | 3,682.1 | 12,033 / 12,601 / 25,996 |
+| 32,768 | 24,605.5 | **5,871.2** | 8,656.2 | 13,999 / 15,833 / 44,332 |
+| 38,912 | 33,301.5 | **7,337.6** | 10,884.9 | 14,888 / 17,123 / 51,533 |
+| 65,536 | over the limit, not run | 14,588.2 | – | – / 22,451 / – |
+| 131,072 | over the limit, not run | 41,177.0 | – | – / 34,539 / – |
+
+PyTorch's resident set was about 12.2 GB throughout (the eager model on the
+host); ours about 0.6 GB and llama.cpp 1.8–6.2 GB.
+
+Limits: the backbone declares 262,144 positions; our runtime refuses
+inputs past 40,000 tokens (`glide.default_decoder_max_len`, the decision
+config sets no other), so 38,912 is the deepest length both engines take.
+The publisher's graph engine served 65,536 and 131,072 tokens (three
+samples each, 0 flips against its eager oracle, whose 131k capture took
+123 s); llama.cpp was not run past 38,912 (51.5 GB of device memory there
+against PyTorch's 17.1 GB). 262,144 was not run on any engine.
+
+What failed, and why:
+
+- **Ours is 14% slower than the PyTorch graph at 8,192 tokens, 2.2× at
+  16,384, 4.2× at 32,768 and 4.5× at 38,912** (cause found, not fixed).
+  The fast attention paths stop at 8,192 keys: the shared cuDNN SDPA graph returns no plan past
+  8,192 tokens (`ops/cuda/families/qwen35/glide/compute.zig`, `if (length >
+  8192) return null`) and the per-KV-head dense planner requires
+  1,024–8,192 keys (same file). Past that the tiled attention takes over.
+  Extending either needs a workspace budget for longer segments, the
+  numerical checks of DECIDER.md and a release build to time.
+- **Inputs past 40,000 tokens are refused** although the backbone and the
+  publisher's package take them.
+- **llama.cpp's first run at 38,912 tokens was stopped after 645 s**
+  (status 143) while other jobs held the host; run alone it took 10.9 s
+  a request.
+
+### Inkling 2 Mini
+
+References: vLLM 0.35.0 on the GB10 serving the same NVFP4/MXFP8
+checkpoint, and llama.cpp v1.2.0 (commit `7b923e60af99`) serving
+`Inkling-2-Mini-NVFP4.gguf` from ggml-org on both the GB10 and an M4 Max.
+The GGUF is not the same arithmetic: its routed experts are NVFP4 (40
+tensors) and Q8_0 (8, the checkpoint's MXFP8 experts), and its dense and
+attention weights are Q8_0 where the checkpoint and our runtime keep BF16.
+vLLM is the same-weights reference; llama.cpp is the one that runs on
+Metal.
+
+Agreement (greedy ids from `inkling2-ops` against the reference's own
+continuation of the same rendered prompt, `inkling2/reference.sh ids`):
+
+| Backend, reference | Prompt | Prompt ids | Same ids | First difference |
+| --- | --- | --- | --- | --- |
+| CUDA, vLLM | capital of France | 22 = 22 | all 8 to end of turn | none |
+| CUDA, vLLM | lighthouse in two sentences | 24 = 24 | 20 | ours 171966, vLLM's best two 220 (logprob -1.19) and 151244 (-1.56): a flat position, ours outside the reference's top two |
+| Metal, llama.cpp | capital of France | 22 = 22 | all 8 to end of turn | none |
+| Metal, llama.cpp | lighthouse in two sentences | 24 = 24 | 3 | ours 168282 is llama.cpp's second choice (-0.77 against -0.62): a near tie |
+
+Our CUDA and Metal paths also part on the second prompt (CUDA: "A
+lighthouse is a tall, sturdy tower…", Metal: "A lighthouse stands tall on
+a rocky coastline…"). The HTTP rows below do not compare texts: at
+thinking effort 0 our server opens the model turn in the text channel and
+answers ("The history of Paris spans…"), while both references' chat
+templates let the model think first ("The user pasted a repeated
+sentence…"). Their timings still measure the same prompt length and 64
+generated tokens.
+
+CUDA, one GB10, `depth_bench.py` against one warm server at a time
+(`reference.sh depth`), 64 greedy tokens, three requests a depth (one at
+510k), medians. vLLM runs with `--max-model-len 140000
+--gpu-memory-utilization 0.4` and llama.cpp with `-c 140000` (530,000 on
+both for the 510k row). Device MiB is what nvidia-smi attributes to the
+server's session: vLLM's is the pool its memory share preallocates, not
+its need.
+`others` was 0 on every row kept (the llama.cpp rows to 35k are from a run
+with no other tenant; a later run with 9–45% other load is not used).
+
+| Prompt tokens | Prefill ms: ours / vLLM / llama.cpp | Decode ms a token: ours / vLLM / llama.cpp | Device MiB: ours / vLLM / llama.cpp |
+| ---: | --- | --- | --- |
+| 134–136 | 680 / **204** / 330 | 23.9 / 26.0 / **22.0** | 21,488 / 45,462 / 21,813 |
+| 3,857–3,859 | 19,928 / **1,390** / 3,173 | 28.3 / 27.2 / **24.7** | 21,740 / 46,112 / 21,823 |
+| 35,222–35,224 | **10,360** / 12,967 / 36,932 | **30.4** / 31.3 / 31.1 | 24,158 / 46,112 / 21,823 |
+| 132,632–132,634 | refused; **48,797** with the KV cap raised / 61,713 / 206,462 | 45.8 / 43.9 / **41.5** | 27,202 / 46,112 / 21,823 |
+| 510,032–510,034 | **393,388** (includes the model load, one request) / 445,016 / 2,450,707 | 117.1 / **83.8** / 96.5 | 38,985 / 45,740 / 35,158 |
+
+Metal, the M4 Max on wolfspider (36 GB), llama.cpp v1.2.0 with Metal and a
+context sized to each depth (8,192, 36,864 and 133,120: a 140,000-token
+context failed every request with "Compute error"). The memory columns are
+`footprint` (Metal buffers are in it) and resident set: llama.cpp maps its
+weights, so they appear in the resident set and not in its footprint.
+
+| Prompt tokens | Prefill ms: ours / llama.cpp | Decode ms a token: ours / llama.cpp | Footprint / resident MiB: ours, llama.cpp |
+| ---: | --- | --- | --- |
+| 134–136 | 1,608 / **487** | 44.9 / **27.7** | 19,459 / 20,196, 996 / 17,373 |
+| 3,857–3,859 | 44,120 / **9,915** | 47.2 / **43.5** | 19,459 / 92, 2,744 / 18,976 |
+| 35,222–35,224 | 469,329 / **133,225** | **49.1** / 98.1 | 20,483 / 20,101, 4,174 / 19,298 |
+| 132,632–132,634 | refused (live memory pressure) / failed (Metal out of memory) | – | – |
+
+Inkling 2 Mini declares 1,048,576 positions (`model_max_length`). On the
+GB10 the deepest measured is 510,034 tokens. A million-token request was
+not run: prefill at 510k already took 6.5 to 7.5 minutes on ours and vLLM
+and 41 minutes on llama.cpp, and the global layers' share grows with the
+square of the length. On the M4 Max neither engine served 132,632 tokens
+on this host: ours was refused by live-memory admission (14.3 GB available less the
+9.66 GB reserve against 4.82 GB requested) and llama.cpp's Metal command
+buffer failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory`; the host's
+other tenants held about 20 GB of swap. 35,224 tokens is the deepest
+measured on Metal.
+
+What failed, and why:
+
+- **Refused past about 90,000 tokens on the GB10** (fixed). The admission
+  request at 132,634 tokens carried 4,525,293,568 bytes of KV planes
+  against the 3 GiB KV cap. On macOS the cap follows the unified pool
+  (a quarter of it); integrated CUDA kept the discrete-device ceiling
+  although a GB10's weights, planes and host share one pool. It now
+  takes the same rule (`memory.unifiedPoolKvLimit`, applied where the
+  CUDA limits are derived for a unified device): about 26 GB on a GB10.
+  The 132k and 510k rows ran the existing release binary with
+  `--kv-budget-mb 25088`, the value the rule derives; the fix itself is
+  covered by a unit test, not by a rebuilt binary.
+- **CUDA prefill under 8,192 tokens is 3–14× slower than vLLM**
+  (cause found, not fixed). `inkling2_decoder_cuda.preferredPrefillRows`
+  selects the 2,304-row wide prefill only for prompts of at least 8,192
+  tokens (`wide_prefill_min_tokens`); shorter prompts take 16-row chunks.
+  So 3,859 tokens prefill in 19.9 s while 35,224 tokens take 10.4 s.
+  Lowering the threshold changes the arithmetic of every prompt between
+  64 and 8,192 tokens and needs the logit gates of CUDA.md's wide-prefill
+  qualification and a release build to time, neither of which fit this
+  round.
+- **Decode at 510k is 40% slower than vLLM and 21% slower than
+  llama.cpp** (117 against 84 and 96 ms a token); at 132k it is 4% slower
+  than vLLM and at 35k 3% faster. Not investigated.
+- **Device memory past 35k tokens is above llama.cpp's**: 24.2 GB against
+  21.8 GB at 35k (+11%) and 27.2 GB against 21.8 GB at 132k (+25%), where
+  llama.cpp allocated its 140,000-token context at start; at 510k 39.0 GB
+  against 35.2 GB (+11%). Not investigated.
+- **Metal prefill is 3.3–4.5× slower than llama.cpp** at every depth
+  (75–87 tokens a second against 260–390), and Metal decode at short
+  depth 1.6× slower (44.9 against 27.7 ms); at 35k our decode is twice as
+  fast as llama.cpp's. Not investigated this round; the Metal session's
+  prefill runs 256-row grouped chunks (`preferredPromptBatchRows`).
+
+### DiffusionGemma 26B-A4B
+
+Reference: vLLM 0.35.0 (mainline) serving Google's BF16 safetensors with
+the developer guide's flags (`--attention-backend TRITON_ATTN
+--generation-config vllm`, the `entropy_bound` sampler at 0.1, a 256-token
+canvas), one sequence, `--max-model-len 140000
+--gpu-memory-utilization 0.55`, text only
+(`cuda_reference/diffusion_depth.sh vllm`). Mainline llama.cpp has no
+DiffusionGemma; the earlier qualification's pinned fork (#24423's branch at
+`1093adc`) ran 45/512 in 9.9 s loaded, about four times vLLM's 2.6 s at
+122/512 here, and it is not a release, so vLLM is the reference.
+
+Ours runs two ways on the same BF16 GGUF. The HTTP server
+(`diffusion_depth.sh ours`) is what a user gets. `generate`
+(`diffusion_depth.sh cli`, a fresh process a request) is the path the
+earlier qualification measured: only it selects the resident BF16 text
+path on a GB10.
+
+Agreement: both engines sample (temperature 0 in the request selects the
+checkpoint's schedule), so ids are not compared; ours against Transformers
+is the earlier qualification's (all 67,108,864 first-pass logits on a GB10).
+At every served depth both wrote a summary of the paragraph (ours "The
+history of Paris spans over two thousand years, beginning as a Celtic
+settlement…"; vLLM the same sentence after a `thought` channel marker).
+
+512 tokens with EOS ignored (two committed blocks), one GB10, one engine at
+a time, medians of three (two for `generate`, one past 3,480 tokens).
+`generate` times are after its load; the server and vLLM are warm.
+
+| Prompt tokens | Server: first commit / request ms | `generate` after load: first commit / request ms | vLLM: first commit / request ms | Device MiB: server / `generate` / vLLM |
+| ---: | --- | --- | --- | --- |
+| 122 | 99,950 / 122,386 | 3,012 / 3,820 | **2,134 / 2,567** | 14,368 / 49,854 / 69,103 |
+| 3,480 | refused; 200,189 / 221,930 with the KV and scratch caps raised | 14,090 / 15,444 (caps raised) | **2,725 / 3,189** | 16,673 / 55,381 / 69,103 |
+| 31,770 | refused (asks for 270 GB of scratch) | refused (`MemoryBudgetExceeded`) | **22,909 / 23,548** | – / – / 64,977 |
+| 119,630 | refused | refused | **86,912 / 88,159** | – / – / 64,977 |
+
+vLLM's device column is the pool its 0.55 share preallocates. The model
+declares 262,144 positions; vLLM was measured to 119,630 tokens (its
+context set to 140,000), and 262,144 was not run. Ours serves 3,480 tokens
+only with raised caps and nothing measured past that.
+
+What failed, and why:
+
+- **The server is 48–70× slower than vLLM and 14–32× slower than our
+  own `generate`** (cause found, not fixed). The resident BF16 text path
+  (device expert banks, device sampling, the qualified SM121 kernels) is
+  chosen by `arithmetic.setResidentText(true)`, which only
+  `native_generate.zig`'s `runDiffusionText` calls after its own
+  admission. The server's session (`diffusion_gemma_session.zig`) never
+  selects it and runs the reference path: expert slices from the mapped
+  GGUF each pass, 9.65 GB on the device. Storage reads stayed flat during
+  the requests (page cache), so it is compute, not disk. Porting the
+  selection, its admission and the bank placement into the session is the
+  fix; it needs a release build to measure.
+- **3,480 tokens are refused by default.** The request asks for 3.6 GB of
+  KV (over the 3 GiB cap, which the unified-pool change above lifts on a
+  GB10) and 5.9 GB of scratch (over the 2 GiB scratch cap, unchanged).
+- **31,770 tokens are refused on both paths.** With raised caps the
+  server's request asks for 270 GB of scratch, 29 GB of KV and 298 GB of
+  backend memory, and `generate` declines with `MemoryBudgetExceeded`: the
+  scratch estimate grows far faster than the prompt (5.9 GB at 3,480
+  tokens, 270 GB at 31,770). vLLM serves 119,630 tokens in 65 GB.
+- **`generate` is 1.5× slower than vLLM at 122 tokens and 4.8× at 3,480**;
+  11.5 s of its 15.4 s at 3,480 is prompt prefill.
+- **Serving the store's GGUF directory failed three ways before a row**:
+  it has no `tokenizer.json` and our loader does not read the fork GGUF's
+  tokenizer (`NoTokenizerFound`); a model root of symlinks is refused
+  (`ModelArtifactOutsideRoot`); and with the vision projector beside the
+  text GGUF and a tokenizer present the directory resolved to the
+  projector's `clip` architecture. The script serves a sibling store
+  directory of hard links (text GGUF, the safetensors snapshot's tokenizer
+  files), recreated when missing; the `clip` resolution was not
+  investigated.
+
+### Reproducing
+
+From `zig/pkg/inference/scripts`, with `ANTFLY_BIN` a release
+`antfly-inference-dev` (`-Dstrip=true`, CUDA or Metal) and the references
+installed by `reference/install_extras.sh` (CUDA host: `headers`, `fla`,
+`decider`, `inkling`; Mac: `llama-metal`, `inkling`):
+
+```sh
+# Decider (GB10): fixtures, then each engine under the GPU lock
+glide/decider_reference.sh capture
+glide/decider_reference.sh long 38912
+glide/decider_reference.sh torch "$WORK/long-38912.json" graph
+glide/decider_reference.sh llama "$WORK/long-38912.json"
+DECIDER_TEST=<test-decider-cuda binary> glide/decider_reference.sh ours "$WORK/long-38912.json"
+# Inkling 2 Mini (GB10 or, with BACKEND=metal and LLAMA_BIN, a Mac)
+inkling2/reference.sh ids vllm            # or llama
+RUN_ARGS="--kv-budget-mb 25088" inkling2/reference.sh depth ours 2,75,690,2600 64 3
+inkling2/reference.sh depth vllm 2,75,690,2600 64 3
+CTX=133120 inkling2/reference.sh depth llama 2600 64 1
+# DiffusionGemma (GB10)
+gemma4/cuda_reference/diffusion_depth.sh vllm 2,75 512 3
+gemma4/cuda_reference/diffusion_depth.sh ours 2 512 3
+CLI_ARGS="--kv-budget-mb 25088 --scratch-budget-mb 16384" gemma4/cuda_reference/diffusion_depth.sh cli 75 512 2
+```
+
+`depth_bench.py` and `server.sh` now also run on macOS (memory from
+`footprint`, no `setsid`), and the reference servers listen on 2899x: the
+GB10's 1899x ports are in use by other jobs.
+
+### Not done
+
+- Inkling 2 CUDA prefill under 8,192 tokens (the wide-prefill threshold),
+  Inkling 2 decode at 510k, and Inkling 2 Metal prefill and short-context
+  decode against llama.cpp.
+- Decider attention past 8,192 keys (cuDNN graph and per-group planner
+  limits) and inputs past 40,000 tokens.
+- DiffusionGemma's server on the resident BF16 path, its scratch estimate
+  past a few thousand prompt tokens, and `generate`'s prefill against vLLM.
+- No release binary carries the KV-cap change; its rows used the
+  equivalent `--kv-budget-mb`. Inkling 2 at 1,048,576 tokens,
+  DiffusionGemma at 262,144 and Decider past 131,072 were not run on any
+  engine; Inkling 2 at 132k on the 36 GB Mac failed on both engines under
+  that host's memory pressure.
+
 ## Not done
 
 
