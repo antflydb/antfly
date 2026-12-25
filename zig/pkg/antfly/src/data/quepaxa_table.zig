@@ -2586,7 +2586,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // The mutation is already durable. Share the request budget
             // with projection work so the caller can receive an applied
             // receipt even if local visibility still needs to catch up.
-            const visibility: @import("visibility_wait.zig").VisibilityWait = .{ .clock = clock, .cancellation = cancellation };
+            const visibility = @import("visibility_wait.zig").VisibilityWait.afterApply(clock, cancellation);
             if (comptime linked_storage) {
                 const owner = self.apply.kernel_owner_source orelse return error.EnrichmentRetryInProgress;
                 owner.waitForCurrentSyncGroupLocalWithContext(group, table, req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);

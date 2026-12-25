@@ -24919,11 +24919,8 @@ pub const DataServer = struct {
                     // A forwarded write spends its remaining budget on
                     // visibility after apply has already been confirmed.
                     var visibility_clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
-                    if (route.received_forwarded_request) visibility_clock.deadline_ns = route.admission_deadline_ns;
-                    const visibility: @import("visibility_wait.zig").VisibilityWait = .{
-                        .clock = visibility_clock,
-                        .cancellation = route.visibility_cancellation,
-                    };
+                    if (route.received_forwarded_request) visibility_clock.deadline_ns = @min(deadline_ns, route.admission_deadline_ns orelse deadline_ns);
+                    const visibility = @import("visibility_wait.zig").VisibilityWait.afterApply(visibility_clock, route.visibility_cancellation);
                     if (comptime linked_storage) {
                         const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
                         owner_source.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, proposal_req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
@@ -69400,6 +69397,26 @@ fn consumerTests() type {
 
             const now_ns = std.time.ns_per_s;
             const deadline_ns = now_ns + 500 * std.time.ns_per_ms;
+            // A slow projection can return a committed-pending receipt
+            // while the forwarded HTTP request is still live.
+            const Wait = @import("visibility_wait.zig").VisibilityWait;
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            clock.monotonic_ns = now_ns;
+            var budget = antfly.public_api.table_catalog.RoutingBudget.initIo(null, clock.io());
+            try std.testing.expect(Wait.afterApply(budget, .none).clock.deadline_ns == null);
+            budget.deadline_ns = now_ns + 5 * std.time.ns_per_s;
+            const visibility = Wait.afterApply(budget, .none);
+            try std.testing.expect(!visibility.token().isCancelled());
+            clock.monotonic_ns = budget.deadline_ns.? - 250 * std.time.ns_per_ms;
+            try std.testing.expect(visibility.token().isCancelled());
+            try std.testing.expectEqual(error.EnrichmentWaitTimeout, visibility.classify(error.Canceled));
+            try std.testing.expect(clock.monotonic_ns < budget.deadline_ns.?);
+            const short = Wait.afterApply(budget, .none);
+            try std.testing.expectEqual(budget.deadline_ns.? - 250 * std.time.ns_per_ms / 4, short.clock.deadline_ns.?);
+            clock.monotonic_ns = budget.deadline_ns.?;
+            try std.testing.expect(Wait.afterApply(budget, .none).token().isCancelled());
+
             const placement: DataServer.ReplicaForward = .{ .raft_placement = true };
             const direct: DataServer.ReplicaForward = .quepaxa;
             const route = DataRaftBatchRoute{ .discovery = .catalog };

@@ -790,8 +790,11 @@ def test_cross_table_context_sources_follow_source_changes(
     ],
     indirect=True,
 )
+@pytest.mark.parametrize(
+    "caller_timeout_ms", [2500, None], ids=["caller-deadline", "forwarding-deadline"]
+)
 def test_forwarded_enrichment_wait_reports_committed_pending(
-    three_by_three_backup_cluster, echo_generator, monkeypatch
+    three_by_three_backup_cluster, echo_generator, monkeypatch, caller_timeout_ms
 ):
     cluster = three_by_three_backup_cluster
     table = f"forwarded_visibility_{uuid4().hex[:8]}"
@@ -848,7 +851,13 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         try:
             response = client.post(
                 f"{forwarder_url}/tables/{table}/batch",
-                headers={"X-Antfly-Timeout-Ms": "2500"},
+                # With no shorter caller deadline the peer's own forwarding
+                # timeout must still leave room for the applied receipt.
+                headers=(
+                    {"X-Antfly-Timeout-Ms": str(caller_timeout_ms)}
+                    if caller_timeout_ms is not None
+                    else {}
+                ),
                 json={
                     "inserts": {"pending": {"body": "blocked"}},
                     "sync_level": "enrichments",
@@ -862,6 +871,24 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         row = client.get(f"{base}/tables/{table}/documents/pending", timeout=10)
         row.raise_for_status()
         assert row.json()["body"] == "blocked"
+
+        # Visibility must converge without a second submission.
+        def visible():
+            observed = client.get(
+                f"{forwarder_url}/tables/{table}/documents/pending",
+                params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                timeout=10,
+            )
+            if observed.status_code in (503, 504):
+                return False
+            observed.raise_for_status()
+            value = observed.json().get("_artifacts", {}).get("brief", {}).get("value")
+            if isinstance(value, str):
+                value = json.loads(value)
+            return isinstance(value, dict) and value.get("statement") == "blocked"
+
+        assert wait_until(visible, timeout_s=60), cluster.debug_logs()
+        assert not echo_generator.errors, echo_generator.errors
 
 
 def test_distributed_context_source_admission(stateful_api, echo_generator):
