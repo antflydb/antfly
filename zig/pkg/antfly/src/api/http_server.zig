@@ -141,6 +141,37 @@ const internal_group_operations = @import("internal_group_operations.zig");
 const contextual_operations = @import("contextual_operations.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
 var batch_conflict_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+/// Public batches re-prepare a definite moved-range BEGIN refusal this often.
+const public_batch_topology_attempts: u8 = 3;
+const public_batch_topology_retry_ns: u64 = 10 * std.time.ns_per_ms;
+
+/// Both representations of a definite moved-range refusal share one retry
+/// budget: a pre-BEGIN conflict and a TopologyChanged after a durable abort.
+/// Ordinary conflicts, constraint failures and other errors pass through.
+fn isPublicBatchTopologyRefusal(result: anyerror!?distributed_txn.CommitOutcome) bool {
+    const outcome = (result catch |err| return err == error.TopologyChanged) orelse return false;
+    return switch (outcome) {
+        .conflict => |conflict| conflict.isDefiniteTopologyRefusal(),
+        else => false,
+    };
+}
+
+test "public batch topology retries treat both definite refusal forms alike" {
+    const refused: distributed_txn.CommitConflict = .{ .table_name = "t", .key = "", .message = "topology changed", .phase = .begin, .retryable = true };
+    try std.testing.expect(isPublicBatchTopologyRefusal(error.TopologyChanged));
+    try std.testing.expect(isPublicBatchTopologyRefusal(.{ .conflict = refused }));
+    var ordinary = refused;
+    ordinary.phase = .prepare;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = ordinary }));
+    var constraint = refused;
+    constraint.reason = .unique_constraint_violation;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = constraint }));
+    var definite_only = refused;
+    definite_only.retryable = false;
+    try std.testing.expect(!isPublicBatchTopologyRefusal(.{ .conflict = definite_only }));
+    try std.testing.expect(!isPublicBatchTopologyRefusal(null));
+    try std.testing.expect(!isPublicBatchTopologyRefusal(error.CommitOutcomeUnknown));
+}
 var batch_backpressure_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const transactions_api = @import("transactions.zig");
 const docstore_mod = if (builtin.is_test) @import("antfly_local_sources").storage_docstore else struct {};
@@ -17603,7 +17634,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
             if (hasRowPolicyWritePrincipal(request)) return error.RowPolicyCatalogChanged;
             var prepared: integrity.Prepared = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
             errdefer prepared.deinit();
@@ -17757,38 +17788,52 @@ pub const ApiHttpServer = struct {
         coordinated: bool,
     };
 
-    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
+    pub fn selectIntegritySnapshot(self: *ApiHttpServer, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, triggers: ?*const @import("sql/triggers/raw.zig").Owner, request: api_operation.RequestContext) !?IntegritySnapshotSelection {
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var snapshot_opt = try self.source.cachedAdminSnapshot();
         if (snapshot_opt == null) snapshot_opt = try self.source.adminSnapshot();
-        if (snapshot_opt == null and self.cfg.deployment_mode != .standalone)
+        // Each refresh below needs at most one linearizable catalog read.
+        var authoritative = false;
+        if (snapshot_opt == null and self.cfg.deployment_mode != .standalone) {
             snapshot_opt = try self.authoritativeIntegritySnapshot(request);
+            authoritative = true;
+        }
         var snapshot = snapshot_opt orelse {
             _ = try integrity.metadataRequiresCoordination(alloc, null, tables);
             return null;
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
-        var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
-            switch (err) {
-                // A newly published table can already have passed the
-                // authoritative write-validation read while the cached
-                // administrative snapshot still omits its definition.
-                error.PreparedGenerationChanged, error.TableNotFound => {},
-                else => return err,
-            }
-            const authoritative = try self.authoritativeIntegritySnapshot(request);
+        if (triggers) |owner| if (!authoritative and !owner.capturedIn(snapshot.tables)) {
+            // Trigger effects cannot rebind after a PreparedGenerationChanged
+            // preparation, so prepare them against the captured generation.
+            const fresh = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
-            snapshot = authoritative;
+            snapshot = fresh;
+            authoritative = true;
+        };
+        var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
+            // A newly published table can already have passed the
+            // authoritative write-validation read while the cached
+            // administrative snapshot still omits its definition.
+            if ((err != error.PreparedGenerationChanged and err != error.TableNotFound) or authoritative) return err;
+            const fresh = try self.authoritativeIntegritySnapshot(request);
+            self.source.freeAdminSnapshot(&snapshot);
+            snapshot = fresh;
+            authoritative = true;
             break :blk try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables);
         };
-        if (!coordinated and try integrity.uncoordinatedMutationNeedsAuthority(alloc, snapshot.tables, tables)) {
+        if (!coordinated and !authoritative and try integrity.uncoordinatedMutationNeedsAuthority(alloc, snapshot.tables, tables)) {
             // A cached negative declaration cannot establish that ADD FK has
             // not installed since the cache was populated.
-            const authoritative = try self.authoritativeIntegritySnapshot(request);
+            const fresh = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
-            snapshot = authoritative;
+            snapshot = fresh;
+            authoritative = true;
             coordinated = try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables);
         }
+        // Integrity is prepared against this snapshot. Trigger effects were
+        // captured against specific table generations and cannot rebind.
+        if (triggers) |owner| if (!owner.capturedIn(snapshot.tables)) return error.CatalogGenerationChanged;
         return .{ .snapshot = snapshot, .coordinated = coordinated };
     }
 
@@ -17833,7 +17878,10 @@ pub const ApiHttpServer = struct {
                 return outcome;
             } else |err| switch (err) {
                 error.IdentifiedGraphRequired => {},
-                error.TopologyChanged, error.IdentifiedBatchUnsupported => {
+                // A committed graph write whose key later moved in a split
+                // reports a wrong shard on retry. Its registry receipt still
+                // decides the outcome; without one the 409 stands.
+                error.TopologyChanged, error.IdentifiedBatchUnsupported, error.ShardWriteIdentityMismatch => {
                     if (err == error.IdentifiedBatchUnsupported and self.cfg.graph_request_claim == null) return err;
                     if (try graph.recoverIdentifiedGraphAfterRouteChange(self, alloc, user, request, tables, sync_level, identity)) |outcome| return outcome;
                     return err;
@@ -17890,7 +17938,7 @@ pub const ApiHttpServer = struct {
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err|
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, raw, request) catch |err|
             return precommitIntegrityPreparationError(raw_api.captureFailure(.select_integrity, err))) orelse {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
@@ -18111,7 +18159,27 @@ pub const ApiHttpServer = struct {
         defer if (retained_preparation) |*prepared| prepared.deinit();
         db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
-        const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+        var attempt: u8 = 0;
+        const batch_result: anyerror!?distributed_txn.CommitOutcome = while (true) : (attempt += 1) {
+            const result = self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation);
+            // A moving range refuses before any commit decision and the
+            // attempt is aborted. A transition that outlasts the retries is
+            // still a definite, retryable refusal rather than a data conflict.
+            // Only a retained integrity preparation is re-prepared here.
+            // Batches without one already retry inside commitBatch, and
+            // retrying them again would multiply the attempts.
+            // The coordinator reports a pre-BEGIN refusal as a conflict and a
+            // post-abort refusal as TopologyChanged; both share this budget.
+            if (!isPublicBatchTopologyRefusal(result)) break result;
+            if (retained_preparation == null or attempt + 1 >= public_batch_topology_attempts) break error.IntegrityTopologyBusy;
+            retained_preparation.?.deinit();
+            retained_preparation = null;
+            try ensureTableOperationActive(request);
+            const backoff_ns = public_batch_topology_retry_ns << @intCast(attempt);
+            if (self.sharedApiIo()) |io| try io.sleep(.fromNanoseconds(backoff_ns), .awake) else sleepNs(backoff_ns);
+            try ensureTableOperationActive(request);
+        };
+        const outcome = (batch_result catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.IdentifiedGraphIndexRemoved => return error.IdentifiedGraphIndexRemoved,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
@@ -18234,6 +18302,9 @@ pub const ApiHttpServer = struct {
             // The dual-role FK source fence rejects an old-generation batch
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
+            error.ShardWriteIdentityMismatch => return error.ShardWriteIdentityMismatch,
+            // Canceled while routing, before proposal admission: nothing applied.
+            error.PreDispatchCanceled => return error.Canceled,
             // Only the read-only planner emits this pre-decision marker.
             // A timeout from commit itself does not prove that nothing wrote.
             error.PreDecisionDeadlineExceeded => return error.DeadlineExceeded,

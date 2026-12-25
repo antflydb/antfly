@@ -266,6 +266,7 @@ pub const HostMetrics = struct {
     runtime_pending_persistence_age_ms: u64 = 0,
     runtime_transport_queue_denials: usize = 0,
     runtime_apply_queue_denials: usize = 0,
+    runtime_blocked_group_apply_denials: usize = 0,
     runtime_oversized_outbound_ready_rejections: usize = 0,
     runtime_oversized_apply_ready_rejections: usize = 0,
     runtime_quarantine_resume_attempts: usize = 0,
@@ -1096,6 +1097,7 @@ pub const Host = struct {
         snapshot.inbound_snapshot_admission_denials = runtime_metrics.snapshot_admission_denials;
         snapshot.runtime_transport_queue_denials = runtime_metrics.transport_queue_denials;
         snapshot.runtime_apply_queue_denials = runtime_metrics.apply_queue_denials;
+        snapshot.runtime_blocked_group_apply_denials = runtime_metrics.blocked_group_apply_denials;
         snapshot.runtime_oversized_outbound_ready_rejections = runtime_metrics.oversized_outbound_ready_rejections;
         snapshot.runtime_oversized_apply_ready_rejections = runtime_metrics.oversized_apply_ready_rejections;
         snapshot.runtime_quarantine_resume_attempts = runtime_metrics.quarantine_resume_attempts;
@@ -1423,8 +1425,9 @@ pub const Host = struct {
     }
 
     pub fn raftStatus(self: *Host, group_id: u64) ?raft_engine.core.Status {
-        const grp = self.runtime_host.group(group_id) orelse return null;
-        return grp.status();
+        // Report state-machine application, not Raft's hand-off watermark:
+        // a synchronous group advances its log before a retained apply runs.
+        return self.runtime_host.groupStatus(group_id);
     }
 
     /// Returns the Raft term stored at an exact log position. Callers use this

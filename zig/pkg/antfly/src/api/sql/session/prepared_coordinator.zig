@@ -1914,6 +1914,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     // A zero-row transaction can still own transaction locks. It traverses the
     // same durable decision and release barriers, without requiring a fictitious
     // table participant or constructing a transport that will never be called.
+    var constraint_failure: ?sql_session.ConstraintFailure = null;
     deliver: {
         if (retire_read) break :deliver;
         if (generation_cohort) |*owned| {
@@ -1939,7 +1940,12 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
                 // Deliver a voted abort through the same native participants
                 // before observing the session seal. Recovery rereads the
                 // durable decision, including after a raced or lost reply.
-                if (err == error.VersionConflict)
+                if (distributed.constraintConflict(err)) |reason| constraint_failure = switch (reason) {
+                    .unique_constraint_violation => .unique_constraint_violation,
+                    .foreign_key_parent_missing => .foreign_key_parent_missing,
+                    .foreign_key_referenced => .foreign_key_referenced,
+                };
+                if (err == error.VersionConflict or constraint_failure != null)
                     _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
                 break :deliver;
             };
@@ -1977,6 +1983,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         // sealed decision remains authoritative and can be reconciled by ID.
         .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
         .pending_abort_cleanup = terminal == .aborted,
+        .constraint_failure = if (terminal == .aborted) constraint_failure else null,
         .reconciliation_id = id,
     };
     if (generation_cohort != null and terminal == .committed_pending)
@@ -1987,7 +1994,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .committed_pending => .committed_pending,
         .committed_repair_required => .committed_repair_required,
         .unknown => unreachable,
-    }, .reconciliation_id = id };
+    }, .reconciliation_id = id, .constraint_failure = if (terminal == .aborted) constraint_failure else null };
 }
 
 /// Session ownership, current schema/RLS, predicates and FK/UNIQUE preparation

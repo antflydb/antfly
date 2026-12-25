@@ -10363,7 +10363,10 @@ pub const DB = struct {
         const header = try std.json.parseFromSliceLeaky(@import("../../system_catalog/policies.zig").InstallSnapshot, pair_alloc, bundle_bytes, .{ .ignore_unknown_fields = false });
         const schema_pair = header.schema_pair;
         const pair_schemas = if (schema_pair) |pair| try pair.materialize(pair_alloc) else null;
-        if (schema_pair != null and self.sql_persistence != null) return error.RowPolicyUnsupported;
+        // Native owners publish the pair through the same schema metadata
+        // commit as Raft owners; only the receipt key differs. Temporary
+        // relations bind their exact schema into maintenance leases.
+        if (schema_pair != null) if (self.sql_persistence) |descriptor| if (descriptor.kind == .temporary) return error.RowPolicyUnsupported;
         const schema = if (pair_schemas) |pair| pair.after else current_schema;
         if (schema_pair) |pair| {
             const encoded_current = try schema_mod.serializeSchema(pair_alloc, current_schema);
@@ -71959,7 +71962,7 @@ fn cachedEnvU64(cache: *AtomicU64, name: [:0]const u8, default_value: u64) u64 {
 
     const value = readEnvU64(name, default_value);
     const encoded = value +% 1;
-    _ = cache.cmpxchgWeak(0, encoded, .acq_rel, .acquire);
+    _ = cache.cmpxchgStrong(0, encoded, .acq_rel, .acquire);
     return cache.load(.acquire) - 1;
 }
 
@@ -93693,6 +93696,8 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
     defer db.close();
 
     try std.testing.expect(db.beginPublishedDenseSearch());
+    // Use the same clock as activation. On macOS, CLOCK_MONOTONIC
+    // includes suspended time while the backend's awake clock excludes it.
     try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() + std.time.ns_per_ms));
     try std.testing.expect(!db.indexCatalogBarrierActive());
     try std.testing.expectEqual(@as(u32, 1), db.publishedDenseSearchCount());
@@ -118450,12 +118455,7 @@ fn testDenseChunkArtifactLifecycle(settings: table_storage_mod.Settings, migrate
     try db.runUntilIdle();
     try std.testing.expect(counting.calls > first_calls);
     if (migrate) {
-        for (0..256) |_| {
-            var state = (try vector_migration.load(alloc, db.core.store)).?;
-            defer state.deinit();
-            if (state.value.phase == .complete) break;
-            if (state.value.phase == .ready) try db.publishVectorMigration("chunks") else try db.advanceVectorMigration("chunks");
-        } else return error.VectorMigrationDidNotFinish;
+        try completeVectorMigrationForTest(&db, "chunks");
     }
 
     const chunk_prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "chunk", "body_chunks_v1");
@@ -167319,6 +167319,25 @@ fn loadStoredSearchDocumentManyCallback(
     return try loadStoredSearchDocumentsMany(self, alloc, keys, null);
 }
 
+/// Advance without publishing until the migration reaches `wanted`. An
+/// advance returns without progress while a background worker holds the
+/// index catalog barrier, so a fixed count of tight attempts can run out on
+/// a loaded host; bound by time and yield between attempts instead.
+fn advanceVectorMigrationUntilForTest(db: *DB, job_id: []const u8, wanted: vector_migration.contract.Phase) !void {
+    const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
+    while (true) {
+        var state = (try vector_migration.load(std.testing.allocator, db.core.store)).?;
+        defer state.deinit();
+        if (state.value.phase == wanted) return;
+        if (platform_time.monotonicNs() >= deadline) {
+            std.debug.print("migration deadline: wanted={s} phase={s}\n", .{ @tagName(wanted), @tagName(state.value.phase) });
+            return error.VectorMigrationDidNotFinish;
+        }
+        try db.advanceVectorMigration(job_id);
+        try db.core.index_manager.checkpointIo().sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 fn completeVectorMigrationForTest(db: *DB, job_id: []const u8) !void {
     const deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s;
     while (true) {
@@ -167439,12 +167458,7 @@ test "source vector migration drains late oversized embeddings and skips unrelat
         defer db.close();
         try db.core.store.put("unrelated-before", &large);
         try db.startVectorMigration(request);
-        for (0..128) |_| {
-            var job = (try vector_migration.load(alloc, db.core.store)).?;
-            defer job.deinit();
-            if (job.value.phase == .ready) break;
-            try db.advanceVectorMigration(request.job_id);
-        } else return error.VectorMigrationDidNotFinish;
+        try advanceVectorMigrationUntilForTest(&db, request.job_id, .ready);
         // Capture is still active after verification: this valid vector is
         // larger than a page but already has a durable candidate reference.
         try db.core.store.put(key, artifact);
@@ -167511,12 +167525,7 @@ test "source vector migration recovers each preparation commit and publication b
                 }
                 try std.testing.expect(crashed);
             } else if (point == .publication_commit or point == .publication_sync) {
-                for (0..256) |_| {
-                    var state = (try vector_migration.load(alloc, db.core.store)).?;
-                    defer state.deinit();
-                    if (state.value.phase == .ready) break;
-                    try db.advanceVectorMigration(request.job_id);
-                } else return error.VectorMigrationDidNotFinish;
+                try advanceVectorMigrationUntilForTest(&db, request.job_id, .ready);
                 try std.testing.expectError(error.TestVectorMigrationCrash, db.publishVectorMigration(request.job_id));
             } else {
                 try std.testing.expectError(error.TestVectorMigrationCrash, db.advanceVectorMigration(request.job_id));
@@ -167588,21 +167597,11 @@ test "source vector migration preserves concurrent models deletes and old snapsh
         defer db.close();
         var before_publication = try db.core.store.beginReadTxn();
         defer before_publication.abort();
-        for (0..256) |_| {
-            var state = (try vector_migration.load(alloc, db.core.store)).?;
-            defer state.deinit();
-            if (state.value.phase == .ready) break;
-            try db.advanceVectorMigration(request.job_id);
-        } else return error.VectorMigrationDidNotFinish;
+        try advanceVectorMigrationUntilForTest(&db, request.job_id, .ready);
         try db.publishVectorMigration(request.job_id);
         try db.publishVectorMigration(request.job_id);
         try db.core.store.put(key_c, new);
-        for (0..256) |_| {
-            var state = (try vector_migration.load(alloc, db.core.store)).?;
-            defer state.deinit();
-            if (state.value.phase == .complete) break;
-            try db.advanceVectorMigration(request.job_id);
-        } else return error.VectorMigrationDidNotFinish;
+        try advanceVectorMigrationUntilForTest(&db, request.job_id, .complete);
         try std.testing.expectEqualSlices(u8, old, try before_publication.get(key_c));
         var raw = try db.core.store.runtime_store.beginRead();
         defer raw.abort();

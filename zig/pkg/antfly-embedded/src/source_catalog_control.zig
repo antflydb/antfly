@@ -429,6 +429,7 @@ pub const storage_db_doc_identity_namespace = @import("storage/db/doc_identity_n
 pub const storage_db_doc_set = @import("storage/db/doc_set.zig");
 pub const storage_db_document_artifact_child_range = @import("storage/db/document_artifact_child_range.zig");
 pub const storage_db_document_content_hash = @import("storage/db/document_content_hash.zig");
+pub const storage_db_document_extraction_merge = @import("storage/db/document_extraction_merge.zig");
 pub const storage_db_document_mapper = @import("storage/db/document_mapper.zig");
 pub const storage_db_document_query = @import("storage/db/document_query.zig");
 pub const storage_db_durable_outbox = @import("storage/db/durable_outbox.zig");

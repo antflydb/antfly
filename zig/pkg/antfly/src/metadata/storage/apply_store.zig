@@ -1607,6 +1607,22 @@ test "sequence catalog native declarations share atomic metadata standalone raft
             logical.sequence_outcome_head = expected.sequence_outcome_head;
             try std.testing.expectEqualDeep(expected, logical);
         }
+        /// Owned copy of a table's attribute identities, or null if absent.
+        fn attributes(store: *ApplyStore, a: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+            var txn = try store.store.beginReadTxn();
+            defer txn.abort();
+            const bytes = txn.get(&try column_identities.key(.{ .group = group, .table = table })) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            return try a.dupe(u8, bytes);
+        }
+        fn expectAttributes(store: *ApplyStore, a: std.mem.Allocator, group: u64, table: u64, expected: ?[]const u8) !void {
+            const actual = try attributes(store, a, group, table);
+            defer if (actual) |bytes| a.free(bytes);
+            try std.testing.expectEqual(expected == null, actual == null);
+            if (expected) |bytes| try std.testing.expectEqualStrings(bytes, actual.?);
+        }
         fn deliver(store: *ApplyStore, group: u64, index: u64, request: sql_sequences.Mutation, replicated: bool) !void {
             const json = try std.json.Stringify.valueAlloc(store.alloc, sql_sequences.command(request), .{});
             defer store.alloc.free(json);
@@ -1715,6 +1731,10 @@ test "sequence catalog native declarations share atomic metadata standalone raft
                 defer attribute_state.deinit();
                 const owner_column = attribute_state.value.columns[0];
                 try std.testing.expectEqualStrings("id", owner_column.name);
+                // Lookups and previews are read-only: whatever attribute
+                // identities table creation published stay byte-identical.
+                const owner_attributes = try T.attributes(&store, a, group, 17);
+                defer if (owner_attributes) |bytes| a.free(bytes);
                 var lookup: sql_sequences.SnapshotRequest = .{ .targets = &.{ .{ .table = "absent" }, .{ .table = "counter" }, .{ .table = "owner_rows" }, .{ .namespace = "missing", .table = "counter" }, .{ .database = "missing", .table = "counter" } }, .owner = .{ .guard = guard, .column = "id" } };
                 {
                     const before_lookup = try store.systemCatalogMeta(a, group);
@@ -1734,9 +1754,7 @@ test "sequence catalog native declarations share atomic metadata standalone raft
                     try std.testing.expect(cut.value.entries[4].value == .missing_database);
                     try std.testing.expectEqualDeep(sql_sequences.sequence.OwnedBy{ .table_id = 17, .column_id = owner_column.id }, cut.value.owner.?.column);
                     try std.testing.expectEqualDeep(before_lookup, try store.systemCatalogMeta(a, group));
-                    var txn = try store.store.beginReadTxn();
-                    defer txn.abort();
-                    try std.testing.expectError(error.NotFound, txn.get(&try column_identities.key(.{ .group = group, .table = 17 })));
+                    try T.expectAttributes(&store, a, group, 17, owner_attributes);
                 }
                 lookup.include_counters = true;
                 {
@@ -1782,11 +1800,7 @@ test "sequence catalog native declarations share atomic metadata standalone raft
                 defer a.free(owner_preview);
                 var preview = try std.json.parseFromSlice(sql_sequences.Result, a, owner_preview, .{});
                 defer preview.deinit();
-                {
-                    var read = try store.store.beginReadTxn();
-                    defer read.abort();
-                    try std.testing.expectError(error.NotFound, read.get(&try column_identities.key(.{ .group = group, .table = 17 })));
-                }
+                try T.expectAttributes(&store, a, group, 17, owner_attributes);
                 // Preview is not an allocation receipt. An independent name
                 // may consume the next ID before apply; object/namespace
                 // guards still admit the unchanged target without global CAS.
@@ -22868,7 +22882,7 @@ pub const ApplyStore = struct {
         var prior = try system_catalog_storage.loadPolicyPublication(a, &txn, group, before.table_id);
         defer if (prior) |*value| value.deinit();
         if (prior == null or (prior.?.value.phase == .disabled and !system_catalog_storage.policyPublicationNeedsWork(prior.?.value))) return null;
-        if (before.sql_persistence != null) return error.RowPolicyUnsupported;
+        if (!pairPersistencePreserved(before, after.*)) return error.RowPolicyUnsupported;
         if (prior.?.value.phase != .active or before.read_schema_json.len != 0 or before.storage_migration != null) return error.RowPolicyCatalogChanged;
         _ = try self.standbyRelationActivationTxn(&txn, group, topology_protocol.coupled_schema_policy_version);
         if (!try self.relationalTopologyStoresAtLeastTxn(&txn, group, metadata_table_manager.coupled_schema_policy_protocol_version)) return error.RelationalTopologyProtocolUpgradeRequired;
@@ -22879,6 +22893,15 @@ pub const ApplyStore = struct {
         return proposed.?.schema_pair;
     }
 
+    /// A coupled schema/policy pair keeps the table's storage: Raft-backed
+    /// or the same unlogged native relation. Temporary relations stay out;
+    /// their maintenance leases bind the exact schema the pair replaces.
+    fn pairPersistencePreserved(before: metadata.TableRecord, after: metadata.TableRecord) bool {
+        if (!std.meta.eql(before.sql_persistence, after.sql_persistence)) return false;
+        const descriptor = before.sql_persistence orelse return true;
+        return descriptor.kind != .temporary;
+    }
+
     fn triggerPolicyPublicationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, before: metadata.TableRecord, after: metadata.TableRecord, expected_pair: ?sql_policies.SchemaPair) !?sql_policies.Publication {
         var prior = try system_catalog_storage.loadPolicyPublication(a, txn, group, before.table_id);
         defer if (prior) |*value| value.deinit();
@@ -22886,7 +22909,7 @@ pub const ApplyStore = struct {
             if (expected_pair != null) return error.RowPolicyCatalogChanged;
             return null;
         }
-        if (before.sql_persistence != null or after.sql_persistence != null) return error.RowPolicyUnsupported;
+        if (!pairPersistencePreserved(before, after)) return error.RowPolicyUnsupported;
         const old = prior.?.value;
         if (old.phase != .active or before.read_schema_json.len != 0 or before.storage_migration != null or
             !std.mem.eql(u8, after.read_schema_json, before.schema_json) or !std.mem.eql(u8, before.indexes_json, after.indexes_json)) return error.RowPolicyCatalogChanged;
@@ -22978,7 +23001,7 @@ pub const ApplyStore = struct {
         const current = publication orelse return proposed == null;
         if (proposed) |candidate| {
             const pair = candidate.schema_pair orelse return false;
-            if (candidate.table_id != previous.table_id or previous.table_id != next.table_id or previous.sql_persistence != null or next.sql_persistence != null) return false;
+            if (candidate.table_id != previous.table_id or previous.table_id != next.table_id or !pairPersistencePreserved(previous, next)) return false;
             const before_digest = policyTableSchemaRecordDigest(previous);
             const after_digest = policyTableSchemaRecordDigest(next);
             if (candidate.phase == .pending_install) {
@@ -88584,6 +88607,23 @@ test "SQL relation lifetime native restore authority reads bind exact hidden pla
     try std.testing.expect(!try store.restoreStagingAuthorityAllowed(no_alloc.allocator(), group, plan.id, 7, 271));
     try std.testing.expect(!try store.restoreStagingAuthorityAllowed(no_alloc.allocator(), group, @splat(7), 7, 701));
     try std.testing.expectError(error.SyntaxError, store.restoreStagingAuthorityAllowed(a, group, plan.id, 7, 701));
+}
+
+test "row-policy coupled schema pairs keep Raft or the same unlogged native persistence" {
+    const Persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
+    const native: Persistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 4 };
+    const raft: metadata.TableRecord = .{ .table_id = 7, .name = "t", .schema_json = "" };
+    var unlogged = raft;
+    unlogged.sql_persistence = native;
+    try std.testing.expect(RaftApplyStore.pairPersistencePreserved(raft, raft));
+    try std.testing.expect(RaftApplyStore.pairPersistencePreserved(unlogged, unlogged));
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(raft, unlogged));
+    var moved = unlogged;
+    moved.sql_persistence.?.data_generation += 1;
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(unlogged, moved));
+    var temporary = unlogged;
+    temporary.sql_persistence.?.kind = .temporary;
+    try std.testing.expect(!RaftApplyStore.pairPersistencePreserved(temporary, temporary));
 }
 
 test "row-policy coupled schema metadata preserves predecessor through exact owner publication and cold completion" {

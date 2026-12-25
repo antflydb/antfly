@@ -270,7 +270,8 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
     var attempt: u4 = 0;
     while (true) {
         try context.ensureActive();
-        return observeOnce(server, a, context, table, query) catch |err| {
+        return observeOnce(server, a, context, table, query) catch |raw| {
+            const err = observationFailure(context, raw);
             // Resume only the immutable native query, not SQL evaluation or
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
@@ -283,6 +284,28 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
             attempt += 1;
             continue;
         };
+    }
+}
+
+/// An observation is read-only. When the statement's deadline or cancellation
+/// fires while its read barrier is still waiting, that is the statement's own
+/// outcome (57014), not a retryable read-availability failure. Otherwise a lock
+/// waiter whose budget ran out mid-read reported 53300 as if it had never been
+/// admitted, and clients replayed the complete statement.
+fn observationFailure(context: operation.RequestContext, err: anyerror) anyerror {
+    context.ensureActive() catch |expired| return expired;
+    return err;
+}
+
+test "lock observation reports the statement deadline over read availability" {
+    const live: operation.RequestContext = .{};
+    const expired: operation.RequestContext = .{ .deadline_ns = 0 };
+    var canceled = std.atomic.Value(bool).init(true);
+    const stopped: operation.RequestContext = .{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) };
+    for ([_]anyerror{ error.ReadIndexTimeout, error.ReadUnavailable, error.Timeout, error.GroupLeaderUnavailable }) |err| {
+        try std.testing.expectEqual(err, observationFailure(live, err));
+        try std.testing.expectEqual(error.DeadlineExceeded, observationFailure(expired, err));
+        try std.testing.expectEqual(error.Canceled, observationFailure(stopped, err));
     }
 }
 

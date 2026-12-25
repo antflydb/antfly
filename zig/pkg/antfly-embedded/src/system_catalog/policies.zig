@@ -480,10 +480,14 @@ pub const SchemaPair = struct {
         if (before_json.value != .object or after_json.value != .object) return error.InvalidRowPolicyBundle;
         var compared = before_json.value;
         var candidate = after_json.value;
-        _ = compared.object.swapRemove("version");
-        _ = compared.object.swapRemove("sql_triggers");
-        _ = candidate.object.swapRemove("version");
-        _ = candidate.object.swapRemove("sql_triggers");
+        // Binding history stamps advance with every version and never change
+        // row semantics; a trigger-only change may differ only there too.
+        const binding_history = @import("../schema/binding_history.zig");
+        inline for (.{ &compared, &candidate }) |root| {
+            _ = root.object.swapRemove("version");
+            _ = root.object.swapRemove("sql_triggers");
+            binding_history.removeBindingHistory(&root.object);
+        }
         if (!jsonEqual(compared, candidate)) return error.RowPolicyUnsupported;
         return .{ .before = before, .after = after };
     }

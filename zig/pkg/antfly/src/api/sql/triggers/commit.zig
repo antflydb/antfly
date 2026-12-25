@@ -52,6 +52,12 @@ const Entry = struct {
     no_policy: bool = false,
     after_generations: [4]u32 = @splat(0),
     closure_captured: bool = false,
+    /// Stages of this table by key, in staging order. Adoption inspects only
+    /// the candidates for one key instead of every stage in the broker.
+    stages_by_key: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(*Stage)) = .empty,
+    /// Some stage of this table was staged by SQL or graph preparation
+    /// rather than by adoption of a plain target.
+    explicit_staged: bool = false,
 
     // FK closure capture pins potential action targets before execution. Only
     // tables whose statement actually began participate in receipt handoff.
@@ -59,7 +65,7 @@ const Entry = struct {
         return self.begun.insert or self.begun.update or self.begun.delete or self.begun.truncate;
     }
 };
-const Stage = struct { entry: *Entry, row: preparation.Row, output_digest: ?catalog.trigger_handoff.Digest = null, preimage_version: u64 = 0, preimage_digest: ?[32]u8 = null, physical_bound: bool = false, selected: bool = false, queued: bool = false, after_started: bool = false, actions: std.ArrayList(NamedReferentialAction) = .empty };
+const Stage = struct { entry: *Entry, row: preparation.Row, output_digest: ?catalog.trigger_handoff.Digest = null, preimage_version: u64 = 0, preimage_digest: ?[32]u8 = null, physical_bound: bool = false, selected: bool = false, overlay: bool = false, queued: bool = false, after_started: bool = false, actions: std.ArrayList(NamedReferentialAction) = .empty };
 const AfterPhase = struct { entry: *Entry, event: @FieldType(preparation.Input, "event"), update_ids: []const u64, generation: u32 };
 /// Trusted request-owned planner continuation, never part of a VM or manifest.
 /// Its name is derived from the existing non-reused FK catalog allocation.
@@ -103,6 +109,9 @@ pub const Broker = struct {
             if (entry.*.check) |check| check.deinit();
             entry.*.owner.deinit();
             if (entry.*.settings) |settings| settings.deinit();
+            var keyed = entry.*.stages_by_key.valueIterator();
+            while (keyed.next()) |list| list.deinit(self.a);
+            entry.*.stages_by_key.deinit(self.a);
         }
         self.entries.deinit(self.a);
         self.records_by_name.deinit(self.a);
@@ -395,14 +404,29 @@ pub const Broker = struct {
     /// Logical OLD may be a staged row. Bind every selected effect to the
     /// coordinator retained physical predicate before producing any receipt.
     pub fn bindPhysicalPredicates(self: *Broker, tables: []const local.api_distributed_txn_contract.TableCommitRequest) !void {
+        // Index each table's predicates by key once rather than scanning them
+        // for every stage. The first match wins, as with a linear scan.
+        const Predicate = @FieldType(local.api_distributed_txn_contract.TableCommitRequest, "predicates");
+        const Guards = std.StringHashMapUnmanaged(std.meta.Child(Predicate));
+        var by_table: std.StringHashMapUnmanaged(Guards) = .empty;
+        defer {
+            var it = by_table.valueIterator();
+            while (it.next()) |guards| guards.deinit(self.a);
+            by_table.deinit(self.a);
+        }
+        for (tables) |table| {
+            const slot = try by_table.getOrPut(self.a, table.table_name);
+            if (slot.found_existing) continue;
+            slot.value_ptr.* = .empty;
+            for (table.predicates) |candidate| {
+                const guard = try slot.value_ptr.getOrPut(self.a, candidate.key);
+                if (!guard.found_existing) guard.value_ptr.* = candidate;
+            }
+        }
         for (self.stages.items) |stage| {
             if (!stage.selected or stage.row.skipped) continue;
-            const table = for (tables) |candidate| {
-                if (std.mem.eql(u8, candidate.table_name, stage.entry.binding.physical_name)) break candidate;
-            } else return error.SqlTriggerCoordinationRequired;
-            const guard = for (table.predicates) |candidate| {
-                if (std.mem.eql(u8, candidate.key, stage.row.key)) break candidate;
-            } else return error.SqlTriggerCoordinationRequired;
+            const guards = by_table.getPtr(stage.entry.binding.physical_name) orelse return error.SqlTriggerCoordinationRequired;
+            const guard = guards.get(stage.row.key) orelse return error.SqlTriggerCoordinationRequired;
             if (guard.expected_version != 0 and guard.expected_content_digest == null) return error.MissingPrimaryObservation;
             if (stage.physical_bound and (stage.preimage_version != guard.expected_version or !std.meta.eql(stage.preimage_digest, guard.expected_content_digest))) return error.VersionConflict;
             stage.preimage_version = guard.expected_version;
@@ -663,6 +687,7 @@ pub const Broker = struct {
         stage.* = .{ .entry = entry, .row = .{ .key = try self.a.dupe(u8, mutation.key), .event = event, .old = if (mutation.previous) |row| try entry.owner.sourceTypedRow(row.*) else null, .new = if (mutation.row) |row| try entry.owner.stagedRow(mutation.key, row, mutation.json_null_fields) else null, .value = null, .json_null_fields = mutation.json_null_fields, .update_columns = try self.updateIds(entry, updated) }, .output_digest = try mutationDigest(self.a, mutation), .preimage_version = mutation.expected_version, .preimage_digest = mutation.expected_content_digest };
         try self.stage_tokens.put(self.a, stage, stage);
         try self.stages.append(self.a, stage);
+        try self.indexStage(stage);
         try self.selectStage(stage);
     }
     pub fn selectSql(self: *Broker, table: catalog.Table, mutation: catalog.Mutation) !void {
@@ -671,6 +696,12 @@ pub const Broker = struct {
         const stage = self.stage_tokens.get(token) orelse return error.InvalidSqlTriggerManifest;
         if (stage.entry.binding.id != table.id or !std.mem.eql(u8, stage.row.key, mutation.key) or !std.meta.eql(stage.output_digest, try mutationDigest(self.a, mutation))) return error.InvalidSqlTriggerManifest;
         try self.selectStage(stage);
+    }
+    fn indexStage(self: *Broker, stage: *Stage) !void {
+        const slot = try stage.entry.stages_by_key.getOrPut(self.a, stage.row.key);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.a, stage);
+        if (!stage.overlay) stage.entry.explicit_staged = true;
     }
     fn mutationDigest(a: A, mutation: catalog.Mutation) !?catalog.trigger_handoff.Digest {
         const row = mutation.row orelse return null;
@@ -692,8 +723,13 @@ pub const Broker = struct {
     fn beforeImpl(raw: *anyopaque, _: A, input: catalog.trigger_provider.Input) !catalog.trigger_provider.Prepared {
         const self: *Broker = @ptrCast(@alignCast(raw));
         try self.root.context.ensureActive();
+        const entry = try self.load(input.table);
+        // The broker spans the entire writable CTE. SQL and raw graph
+        // preparation (both attach with reuse_explicit) request adoption, and
+        // either may already have staged any target, including a plain one.
+        // Adoption is always exact. Only a plain sibling target that nothing
+        // staged enters the integrity overlay here for the first time.
         if (input.adopt_existing) {
-            const entry = try self.load(input.table);
             var digest: ?catalog.trigger_handoff.Digest = null;
             if (input.after) |value| {
                 var scratch: std.heap.ArenaAllocator = .init(self.a);
@@ -701,11 +737,12 @@ pub const Broker = struct {
                 const canonical = try std.json.Stringify.valueAlloc(scratch.allocator(), value.*, .{});
                 digest = try catalog.trigger_handoff.rowDigest(input.key, canonical, input.json_null_fields);
             }
-            var index = self.stages.items.len;
+            const candidates: []const *Stage = if (entry.stages_by_key.get(input.key)) |list| list.items else &.{};
+            var index = candidates.len;
             while (index != 0) {
                 index -= 1;
-                const stage = self.stages.items[index];
-                if (stage.entry != entry or !stage.selected or stage.row.skipped or stage.row.event != input.event or !std.mem.eql(u8, stage.row.key, input.key)) continue;
+                const stage = candidates[index];
+                if (!stage.selected or stage.row.skipped or stage.row.event != input.event) continue;
                 if (!std.meta.eql(stage.output_digest, digest)) continue;
                 if (input.before) |old| {
                     if (stage.physical_bound and (stage.preimage_version != old.version or !std.meta.eql(stage.preimage_digest, old.expected_content_digest))) continue;
@@ -716,11 +753,11 @@ pub const Broker = struct {
             }
             // Re-normalization may adopt only a selected, exact current-command
             // image. An absent match is never permission to fire its VM again.
-            return error.InvalidSqlTriggerManifest;
+            if (entry.binding.has_triggers or entry.incoming_tables.len != 0) return error.InvalidSqlTriggerManifest;
+            if (entry.explicit_staged) return error.InvalidSqlTriggerManifest;
         }
         try self.begin(input.table, input.event, input.update_columns);
         if (self.stages.items.len >= catalog.trigger_handoff.max_rows) return error.SqlProgramLimitExceeded;
-        const entry = try self.load(input.table);
         const ids = try self.updateIds(entry, input.update_columns);
         if ((input.before != null and (input.before_typed != null or input.before_parsed != null)) or (input.before_typed != null and input.before_parsed != null)) return error.InvalidSqlTriggerManifest;
         const old = if (input.before_parsed) |source| try entry.owner.sourceRow(input.key, source.value, source.json_null_fields, source.version, source.digest) else if (input.before_typed) |source| try entry.owner.sourceTypedRow(source.*) else if (input.before) |source| old: {
@@ -732,6 +769,8 @@ pub const Broker = struct {
         };
         const stage = try self.a.create(Stage);
         stage.* = .{ .entry = entry, .row = try entry.owner.before(.{ .key = input.key, .event = input.event, .old = old, .after = input.after, .json_null_fields = input.json_null_fields, .update_columns = ids, .candidate_prepared = input.candidate_prepared, .domain_admission = input.domain_admission }) };
+        // A plain target that nothing pre-staged enters the overlay here.
+        stage.overlay = input.adopt_existing;
         stage.row.key = try self.a.dupe(u8, input.key);
         stage.preimage_version = if (old) |value| value.version else 0;
         stage.preimage_digest = if (old) |value| value.expected_content_digest else null;
@@ -747,19 +786,18 @@ pub const Broker = struct {
         stage.row.value = null;
         try self.stage_tokens.put(self.a, stage, stage);
         try self.stages.append(self.a, stage);
+        try self.indexStage(stage);
         return .{ .skipped = stage.row.skipped, .json_null_fields = stage.row.json_null_fields, .stage = stage };
     }
     fn after(raw: *anyopaque, token: *anyopaque) !void {
         const self: *Broker = @ptrCast(@alignCast(raw));
         const stage: *Stage = @ptrCast(@alignCast(token));
         // The token is a live, same-owner capability, never a wire pointer.
-        for (self.stages.items) |owned| if (owned == stage) {
-            // Completion is selected here; final WITH CHECK for the whole
-            // unpublished row set precedes every AFTER invocation in finish.
-            try self.selectStage(stage);
-            return;
-        };
-        return error.InvalidSqlTriggerManifest;
+        const owned = self.stage_tokens.get(token) orelse return error.InvalidSqlTriggerManifest;
+        if (owned != stage) return error.InvalidSqlTriggerManifest;
+        // Completion is selected here; final WITH CHECK for the whole
+        // unpublished row set precedes every AFTER invocation in finish.
+        try self.selectStage(stage);
     }
 };
 

@@ -102,7 +102,7 @@ fn ready(ctx: *fixture.Context, name: []const u8, expected: Owner) !void {
             defer status.deinit();
             if (status.value.state == .invalid) return error.CreatedConstraintInvalid;
             if (status.value.state == .enforced and status.value.schema_version == expected.version) return;
-        } else if (response.status != 503) {
+        } else if (!fixture.retryConstraintStatus(response.status)) {
             std.debug.print("CREATE constraint readiness table={s} status={d} body={s}\n", .{ name, response.status, response.body });
             return error.SqlCreateReadinessFailed;
         }
@@ -373,6 +373,16 @@ const DefinitionCopyCampaign = struct {
         var response = try client.execute(ctx, sql, .write_admission);
         defer response.deinit(ctx.alloc);
         errdefer std.debug.print("LIKE creation status={d} sql={s} body={s}\n", .{ response.status, sql, response.body });
+        if (response.status == 202 and (std.mem.startsWith(u8, sql, "CREATE POLICY ") or
+            std.mem.eql(u8, sql, "ALTER TABLE usage_records ENABLE ROW LEVEL SECURITY")))
+        {
+            // The caller waits for active policy publication before probing rows.
+            var pending = try std.json.parseFromSlice(wire.SQLResponse, ctx.alloc, response.body, .{});
+            defer pending.deinit();
+            try std.testing.expectEqualStrings("DDL PENDING", pending.value.command_tag);
+            try std.testing.expect(pending.value.mutation_outcome == .committed_pending);
+            return;
+        }
         try std.testing.expectEqual(@as(u16, 200), response.status);
     }
     fn truncateShared(ctx: *fixture.Context, name: []const u8) !void {

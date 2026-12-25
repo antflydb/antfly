@@ -385,8 +385,13 @@ pub const Coordinator = struct {
         const outcome = (source.commitTransactionAttempt(alloc, id, info.begin_timestamp, execution_tables, frozen.sync_level, plan.firstAttempt(), self.context.cancellation) catch |err| {
             const rejection = transactions.classifyCommitRejection(plan.firstAttempt(), err);
             if (rejection == .fresh or rejection == .confirmed) {
-                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(transactions.abortCause(err))) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
-                return .{ .outcome = .aborted, .abort_cause = transactions.abortCause(err), .reconciliation_id = id };
+                // A range that moved under the statement's reads refuses the
+                // first dispatch: nothing applied and the plan cannot rebind.
+                // That is availability, not a data conflict; report it as a
+                // definite not-applied refusal the client may retry.
+                const cause: ?error{ RowPolicyDenied, StorageReadTemporarilyUnavailable } = transactions.abortCause(err) orelse if (err == error.TopologyChanged) error.StorageReadTemporarilyUnavailable else null;
+                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(cause)) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+                return .{ .outcome = .aborted, .abort_cause = cause, .reconciliation_id = id };
             }
             if (err == error.EnrichmentWorkerFailed) {
                 // Persist terminal repair debt before exposing it. The legacy
@@ -407,6 +412,13 @@ pub const Coordinator = struct {
                 // Persist the abort before responding so a lost detach can be
                 // reconciled without treating a missing txn as an abort.
                 const unknown: sql.CommitResult = .{ .outcome = .unknown, .reconciliation_id = id };
+                if (conflict.isDefiniteTopologyRefusal()) {
+                    // Routing refused before BEGIN: the same availability
+                    // refusal as a thrown TopologyChanged, not a data conflict.
+                    const cause: ?error{ RowPolicyDenied, StorageReadTemporarilyUnavailable } = error.StorageReadTemporarilyUnavailable;
+                    _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, plan.publication, transactions.SqlAbortAcknowledgement.fromCause(cause)) catch return unknown) orelse return unknown;
+                    return .{ .outcome = .aborted, .abort_cause = cause, .reconciliation_id = id };
+                }
                 const persisted = server.txn_sessions.recordAttemptAbortWithReason(alloc, id, plan.publication, conflict.reason);
                 _ = (persisted catch return unknown) orelse return unknown;
                 const reason: ?sql.ConstraintFailure = if (conflict.reason) |value| switch (value) {

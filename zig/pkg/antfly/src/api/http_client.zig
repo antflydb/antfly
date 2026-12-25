@@ -6508,7 +6508,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
         status: ?[]const u8 = null,
         transaction_id: ?[]const u8 = null,
     };
-    if ((status == 403 or status == 503) and message.len > 0 and message.len <= 1024 and message[0] == '{') {
+    if ((status == 403 or status == 409 or status == 503) and message.len > 0 and message.len <= 1024 and message[0] == '{') {
         if (std.json.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
             defer parsed.deinit();
             // An ID or a non-abort receipt conflicts with definite rejection.
@@ -6521,6 +6521,13 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
                 return error.TransactionPrepareAbortedRowPolicyDenied;
             if (status == 503 and parsed.value.retryable and std.mem.eql(u8, parsed.value.code, "transaction_precommit_aborted"))
                 return error.TransactionPrepareAbortedUnavailable;
+            // A topology transition that outlasted the server's retries stays
+            // a definite retryable refusal; a mismatched shard key stays
+            // terminal. Neither may degrade to an unexpected status.
+            if (status == 409 and parsed.value.retryable and std.mem.eql(u8, parsed.value.code, "integrity_topology_busy"))
+                return error.IntegrityTopologyBusy;
+            if (status == 409 and !parsed.value.retryable and std.mem.eql(u8, parsed.value.code, "idempotency_shard_mismatch"))
+                return error.ShardWriteIdentityMismatch;
             if (status == 503 and parsed.value.retryable and parsed.value.status == null) {
                 if (std.mem.eql(u8, parsed.value.code, "transaction_precommit_read_unavailable")) return error.PreDecisionReadUnavailable;
                 if (std.mem.eql(u8, parsed.value.code, "constraint_activation_pending")) return error.ConstraintActivationPending;
@@ -7028,6 +7035,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.PreDecisionReadUnavailable, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_read_unavailable\",\"retryable\":true}"));
             try std.testing.expectEqual(error.ConstraintActivationPending, remotePublicBatchError(alloc, 503, "{\"code\":\"constraint_activation_pending\",\"retryable\":true}"));
             try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.IntegrityTopologyBusy, remotePublicBatchError(alloc, 409, "{\"code\":\"integrity_topology_busy\",\"message\":\"table integrity topology is changing\",\"retryable\":true,\"retry_after_ms\":1000}"));
+            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"integrity_topology_busy\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.ShardWriteIdentityMismatch, remotePublicBatchError(alloc, 409, "{\"code\":\"idempotency_shard_mismatch\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"idempotency_shard_mismatch\",\"retryable\":true}"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":false}"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":true,\"padding\":\"" ++ (z17RepeatString("x", 1024)) ++ "\"}"));
             try std.testing.expectEqual(error.HAReadOnlyStandby, remotePublicBatchError(alloc, 409, "standby is read-only"));

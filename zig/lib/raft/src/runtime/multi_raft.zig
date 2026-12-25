@@ -48,6 +48,16 @@ pub const RuntimeConfig = struct {
     snapshot_transport_completion_timeout_ms: u64 = 10 * 60_000,
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
+    /// Per-group ceiling on queued apply work while that group's head task is
+    /// blocked (backing off on placement or admission), and on work queued
+    /// since the group last completed an apply. Ready batches that would add
+    /// apply work past it stay in the Raft log instead of being cloned into
+    /// the queue. The second bound keeps one drain from queueing a recovering
+    /// group's whole committed backlog before its first apply attempt can
+    /// discover that it is blocked. A group with nothing queued always admits
+    /// one Ready.
+    max_blocked_group_apply_tasks: usize = 16,
+    max_blocked_group_apply_bytes: usize = 16 * 1024 * 1024,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -202,6 +212,9 @@ pub const HostMetrics = struct {
     snapshot_admission_denials: usize = 0,
     transport_queue_denials: usize = 0,
     apply_queue_denials: usize = 0,
+    /// Ready batches deferred because their group is blocked and already holds
+    /// its per-group share of queued apply work.
+    blocked_group_apply_denials: usize = 0,
     oversized_outbound_ready_rejections: usize = 0,
     oversized_apply_ready_rejections: usize = 0,
     snapshot_compaction_requests: usize = 0,
@@ -271,11 +284,31 @@ const ReadyRecoveryAttempt = struct {
     }
 };
 
+const max_apply_retry_backoff: u8 = 4;
+
+/// Queued apply work of one group, maintained as tasks enter and leave
+/// `pending_apply` so admission never rescans the queue.
+const ApplyGroupLoad = struct {
+    tasks: usize = 0,
+    bytes: usize = 0,
+    /// The group's head task failed with a blocked error and has not since
+    /// applied or made productive progress.
+    blocked: bool = false,
+    /// Work queued since the group last completed an apply.
+    unattempted_tasks: usize = 0,
+    unattempted_bytes: usize = 0,
+};
+
 const PendingApplyTask = struct {
     // Scratch links rebuilt before each drain; retained task ownership does not
     // depend on these indexes surviving compaction or group retirement.
     next_in_group: ?usize = null,
     completed: bool = false,
+    /// Consecutive blocked failures, capped. A task that stays blocked (for
+    /// example a group outside committed placement) backs off exponentially
+    /// in rounds instead of re-running its apply every round.
+    retry_backoff: u8 = 0,
+    retry_skip_rounds: u16 = 0,
     async_storage_apply: bool = false,
     group_id: core.types.GroupId,
     snapshot: ?core.types.Snapshot,
@@ -561,6 +594,8 @@ pub const MultiRaft = struct {
     oldest_pending_persistence_ns: std.atomic.Value(u64) = .init(0),
     persistence_wake: ?storage_iface.PersistenceWake = null,
     apply_group_heads: std.AutoHashMapUnmanaged(core.types.GroupId, usize) = .empty,
+    apply_group_loads: std.AutoHashMapUnmanaged(core.types.GroupId, ApplyGroupLoad) = .empty,
+    pending_apply_bytes: usize = 0,
     apply_cursor: usize = 0,
     pending_snapshot_bytes: std.atomic.Value(usize) = .init(0),
     snapshot_admission_denials: std.atomic.Value(usize) = .init(0),
@@ -612,6 +647,7 @@ pub const MultiRaft = struct {
         for (self.pending_apply.items) |*task| task.deinit(self.alloc);
         self.pending_apply.deinit(self.alloc);
         self.apply_group_heads.deinit(self.alloc);
+        self.apply_group_loads.deinit(self.alloc);
         self.oversized_ready_scratch.deinit(self.alloc);
         self.recovery_permits.deinit(self.alloc);
         var snapshot_candidates = self.snapshot_candidates.valueIterator();
@@ -747,6 +783,10 @@ pub const MultiRaft = struct {
                 // apply/ReadState in this incarnation's ordinary retry queue.
                 // Repeated admission of a live group must not enqueue it twice.
                 try self.enqueueApply(desc.group.group_id, snapshot, &.{}, &.{}, snapshot.metadata.conf_state);
+                // The state machine is at its configured applied index, which
+                // may be zero for a fresh replica that crashed before its
+                // first install. Raft's log already counts the snapshot.
+                self.group(desc.group.group_id).?.completed_applied.store(desc.group.raft_config.applied, .release);
                 self.refreshQueueMetrics();
             }
         }
@@ -1269,6 +1309,19 @@ pub const MultiRaft = struct {
         return try grp.termAtTrackedProposalReceipt(term, index);
     }
 
+    /// Raft status with `applied_index` capped at what the state machine has
+    /// completed. Synchronous groups advance their log as soon as committed
+    /// entries are queued, and a recovered snapshot advances it before its
+    /// install, so retained work would otherwise be reported as applied to
+    /// store status and relocation readiness. The watermark is a per-group
+    /// atomic: this is constant time and never touches the apply queue.
+    pub fn groupStatus(self: *const MultiRaft, group_id: core.types.GroupId) ?core.Status {
+        const grp = self.groups.getPtr(group_id) orelse return null;
+        var status = grp.status();
+        status.applied_index = @min(status.applied_index, grp.completedApplied());
+        return status;
+    }
+
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
@@ -1553,8 +1606,9 @@ pub const MultiRaft = struct {
                 const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                const apply_admitted = self.hasApplyCapacity(apply_tasks, apply_bytes) or
-                    (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
+                const apply_admitted = self.groupHasApplyCapacity(group_id, apply_tasks, apply_bytes) and
+                    (self.hasApplyCapacity(apply_tasks, apply_bytes) or
+                        (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks));
                 if (outbound_admitted and apply_admitted) {
                     pending.operation.complete() catch |err| {
                         pending.failure = err;
@@ -1593,7 +1647,10 @@ pub const MultiRaft = struct {
             defer core.message.freeMessages(self.alloc, heartbeats);
             try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
             var reads_progressed = false;
-            if (pending.kind != .ready and self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items))) {
+            const read_bytes = approxReadStatesSize(grp.raw_node.raft.read_states.items);
+            if (pending.kind != .ready and self.hasApplyCapacity(1, read_bytes) and
+                self.groupHasApplyCapacity(group_id, 1, read_bytes))
+            {
                 const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
@@ -1743,6 +1800,9 @@ pub const MultiRaft = struct {
                 diag.denied_by_transport_capacity = true;
             }
             self.metrics.transport_queue_denials += 1;
+            // A deferred Ready keeps accumulating responses; collapse the
+            // superseded ones so it can fit once the outbox drains.
+            grp.raw_node.coalesceRetainedResponses();
             self.scheduler.deferReady(group_id);
             return false;
         }
@@ -1781,12 +1841,23 @@ pub const MultiRaft = struct {
             });
             return false;
         }
+        if (!self.groupHasApplyCapacity(group_id, new_apply_tasks, apply_ready_bytes)) {
+            if (diagnostics) |diag| {
+                diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
+                diag.denied_by_apply_capacity = true;
+            }
+            self.metrics.blocked_group_apply_denials += 1;
+            try self.sendDurabilityIndependentControl(group_id, grp, outbox);
+            self.scheduler.deferReady(group_id);
+            return false;
+        }
         if (!apply_capacity_available and !apply_single_ready_progress) {
             if (diagnostics) |diag| {
                 diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
                 diag.denied_by_apply_capacity = true;
             }
             self.metrics.apply_queue_denials += 1;
+            try self.sendDurabilityIndependentControl(group_id, grp, outbox);
             self.scheduler.deferReady(group_id);
             return false;
         }
@@ -2037,10 +2108,21 @@ pub const MultiRaft = struct {
         snapshot_owned = false;
         entries_owned = false;
         conf_state_owned = false;
-        self.pending_apply.append(self.alloc, task) catch |err| {
+        self.pending_apply.ensureUnusedCapacity(self.alloc, 1) catch |err| {
             task.deinit(self.alloc);
             return err;
         };
+        const load = self.apply_group_loads.getOrPut(self.alloc, group_id) catch |err| {
+            task.deinit(self.alloc);
+            return err;
+        };
+        if (!load.found_existing) load.value_ptr.* = .{};
+        load.value_ptr.tasks += 1;
+        load.value_ptr.bytes +|= task.approx_bytes;
+        load.value_ptr.unattempted_tasks += 1;
+        load.value_ptr.unattempted_bytes +|= task.approx_bytes;
+        self.pending_apply_bytes +|= task.approx_bytes;
+        self.pending_apply.appendAssumeCapacity(task);
         if (snapshot != null) {
             self.removeSnapshotCandidate(group_id);
             self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
@@ -2101,6 +2183,11 @@ pub const MultiRaft = struct {
 
         for (self.pending_apply.items[0..completed]) |task| self.acknowledgeAppliedTask(task);
         const applied_snapshot = self.scheduleAppliedLogCompaction(self.pending_apply.items[0..completed]);
+        // Groups that completed application get a fresh allowance.
+        for (self.pending_apply.items[0..completed]) |task| if (self.apply_group_loads.getPtr(task.group_id)) |load| {
+            load.unattempted_tasks = 0;
+            load.unattempted_bytes = 0;
+        };
         self.consumePendingApplyPrefix(completed);
         if (apply_failure) |err| return err;
 
@@ -2123,6 +2210,11 @@ pub const MultiRaft = struct {
         } else {
             try self.hooks.state_machine.?.applyReady(task.group_id, task.snapshot, task.entries, task.read_states);
         }
+    }
+
+    fn applyFailureIsBlocked(self: *MultiRaft, group_id: core.types.GroupId, err: anyerror) bool {
+        if (self.hooks.apply_queue) |queue| return queue.isApplyBlocked(group_id, err);
+        return self.hooks.state_machine.?.isApplyBlocked(group_id, err);
     }
 
     fn applyFailureIsRetryable(self: *MultiRaft, group_id: core.types.GroupId, err: anyerror) bool {
@@ -2157,10 +2249,27 @@ pub const MultiRaft = struct {
             // A retained earlier task fences every later entry, snapshot, and
             // ReadState from the same group, even across a cursor wrap.
             if (self.apply_group_heads.get(task.group_id) != index) continue;
+            // A backing-off head still fences its group and costs no attempt.
+            if (task.retry_skip_rounds != 0) {
+                task.retry_skip_rounds -= 1;
+                _ = self.apply_group_heads.remove(task.group_id);
+                continue;
+            }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
+                    // A blocked task (waiting on placement or admission)
+                    // retries next round, then waits 1, 3, 7 and at most 15
+                    // rounds while healthy groups proceed. Productive
+                    // continuations, such as bounded proof pages, run again
+                    // immediately and reset the backoff.
+                    const blocked = self.applyFailureIsBlocked(task.group_id, err);
+                    if (blocked) {
+                        task.retry_skip_rounds = (@as(u16, 1) << @intCast(task.retry_backoff)) - 1;
+                        task.retry_backoff = @min(task.retry_backoff + 1, max_apply_retry_backoff);
+                    } else task.retry_backoff = 0;
+                    if (self.apply_group_loads.getPtr(task.group_id)) |load| load.blocked = blocked;
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }
@@ -2171,6 +2280,15 @@ pub const MultiRaft = struct {
             self.acknowledgeAppliedTask(task.*);
             applied_snapshot = self.scheduleAppliedLogCompaction(tasks[index..][0..1]) or applied_snapshot;
             task.completed = true;
+            // Only completed application refreshes the group's allowance. A
+            // head that keeps failing, blocked or merely retryable (writer
+            // contention, storage pressure), still retries every round but
+            // cannot pull in more queued work.
+            if (self.apply_group_loads.getPtr(task.group_id)) |load| {
+                load.blocked = false;
+                load.unattempted_tasks = 0;
+                load.unattempted_bytes = 0;
+            }
             if (task.next_in_group) |next| {
                 self.apply_group_heads.putAssumeCapacity(task.group_id, next);
             } else {
@@ -2182,6 +2300,7 @@ pub const MultiRaft = struct {
         var retained_before_cursor: usize = 0;
         for (tasks, 0..) |*task, index| {
             if (task.completed) {
+                self.releaseApplyTaskLoad(task);
                 task.deinit(self.alloc);
                 continue;
             }
@@ -2574,10 +2693,8 @@ pub const MultiRaft = struct {
         self.metrics.pending_snapshot_submissions = self.pending_outbox.snapshotLen();
         self.metrics.transport_snapshot_owned_attempts = self.pending_snapshot_submissions.count();
 
-        var pending_apply_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_apply_bytes += task.approx_bytes;
         self.metrics.pending_apply_tasks = self.pending_apply.items.len;
-        self.metrics.pending_apply_bytes = pending_apply_bytes;
+        self.metrics.pending_apply_bytes = self.pending_apply_bytes;
     }
 
     fn persistReplicaRecord(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !void {
@@ -2601,10 +2718,52 @@ pub const MultiRaft = struct {
     }
 
     fn hasApplyCapacity(self: *const MultiRaft, new_tasks: usize, new_bytes: usize) bool {
-        var pending_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_bytes +|= task.approx_bytes;
         return self.pending_apply.items.len +| new_tasks <= self.cfg.max_pending_apply_tasks and
-            pending_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
+            self.pending_apply_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
+    }
+
+    /// Per-group bound on queued apply work. A blocked group may not grow its
+    /// queue past the ceiling, and no group may queue more than the ceiling
+    /// ahead of its next apply attempt. Withheld committed entries stay in
+    /// the Raft log. A group with nothing queued is never limited here.
+    fn groupHasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
+        if (new_tasks == 0) return true;
+        const load = self.apply_group_loads.get(group_id) orelse return true;
+        const queued_tasks = if (load.blocked) load.tasks else load.unattempted_tasks;
+        const queued_bytes = if (load.blocked) load.bytes else load.unattempted_bytes;
+        return queued_tasks +| new_tasks <= self.cfg.max_blocked_group_apply_tasks and
+            queued_bytes +| new_bytes <= self.cfg.max_blocked_group_apply_bytes;
+    }
+
+    /// Apply-capacity denials defer the whole Ready, which would also hold
+    /// back heartbeats and heartbeat responses that promise no new log
+    /// durability. Send those now, as the pending-persistence path does, so a
+    /// replica waiting on application still looks alive to its peers. With no
+    /// persistence in flight, the last accepted hard state is durable.
+    fn sendDurabilityIndependentControl(self: *MultiRaft, group_id: core.types.GroupId, grp: *group_mod.Group, outbox: *TransportOutbox) !void {
+        const max_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
+        const max_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
+            @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
+        else
+            self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
+        // Asynchronous groups record accepted hard state on the RawNode;
+        // synchronous groups on the Raft core.
+        const durable_term = if (grp.raw_node.async_storage_writes) grp.raw_node.prev_hard_state.current_term else grp.raw_node.raft.prev_hard_state.current_term;
+        const control = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, durable_term, 0, false, max_messages, max_bytes);
+        defer core.message.freeMessages(self.alloc, control);
+        // Durability-bound responses stay queued. Later responses to the
+        // same peer supersede earlier ones, so repeated append probes cannot
+        // grow the retained set past the message ceiling.
+        grp.raw_node.coalesceRetainedResponses();
+        try outbox.appendMessages(self.alloc, group_id, self.group_incarnations.get(group_id) orelse return error.UnknownGroup, control);
+    }
+
+    fn releaseApplyTaskLoad(self: *MultiRaft, task: *const PendingApplyTask) void {
+        self.pending_apply_bytes -|= task.approx_bytes;
+        const load = self.apply_group_loads.getPtr(task.group_id) orelse return;
+        load.tasks -|= 1;
+        load.bytes -|= task.approx_bytes;
+        if (load.tasks == 0) _ = self.apply_group_loads.remove(task.group_id);
     }
 
     fn flushPendingTransport(self: *MultiRaft) !void {
@@ -2793,7 +2952,10 @@ pub const MultiRaft = struct {
     fn consumePendingApplyPrefix(self: *MultiRaft, count: usize) void {
         if (count == 0) return;
 
-        for (self.pending_apply.items[0..count]) |*task| task.deinit(self.alloc);
+        for (self.pending_apply.items[0..count]) |*task| {
+            self.releaseApplyTaskLoad(task);
+            task.deinit(self.alloc);
+        }
 
         const remaining = self.pending_apply.items.len - count;
         std.mem.copyForwards(PendingApplyTask, self.pending_apply.items[0..remaining], self.pending_apply.items[count..]);
@@ -2804,6 +2966,7 @@ pub const MultiRaft = struct {
         var retained: usize = 0;
         for (self.pending_apply.items, 0..) |*task, index| {
             if (task.group_id == group_id) {
+                self.releaseApplyTaskLoad(task);
                 task.deinit(self.alloc);
                 continue;
             }
@@ -2959,8 +3122,15 @@ pub const MultiRaft = struct {
     }
 
     fn acknowledgeAppliedTask(self: *MultiRaft, task: PendingApplyTask) void {
+        // A retired group's tasks have already been removed; only synchronous
+        // test tasks can name a group that was never added.
+        const grp = self.group(task.group_id) orelse {
+            std.debug.assert(!task.async_storage_apply);
+            return;
+        };
+        if (task.snapshot) |snapshot| grp.noteCompletedApplied(snapshot.metadata.index);
+        if (task.entries.len != 0) grp.noteCompletedApplied(task.entries[task.entries.len - 1].index);
         if (!task.async_storage_apply) return;
-        const grp = self.group(task.group_id) orelse unreachable;
         // RawNode creates this local response from the same committed entries.
         // Borrow their retained bytes rather than duplicating another payload.
         // Its handler only advances appliedTo and releases proposal accounting.
@@ -3797,6 +3967,78 @@ test "multi raft queued preparation retry fences its group without stalling heal
     try std.testing.expectEqual([2]u64{ 3, 11 }, fixture.applied);
 }
 
+test "multi raft persistently blocked group backs off while healthy groups apply every round" {
+    const Fixture = struct {
+        blocked: bool = true,
+        blocked_attempts: usize = 0,
+        blocked_applied: u64 = 0,
+        healthy_applied: u64 = 0,
+        fn apply(ptr: *anyopaque, group: u64, _: ?core.types.Snapshot, _: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group == 7) {
+                self.blocked_attempts += 1;
+                if (self.blocked) return error.ApplyStoreGroupRetired;
+                self.blocked_applied = reads[0].index;
+            } else self.healthy_applied = reads[0].index;
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn isBlocked(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry, .is_apply_blocked = Fixture.isBlocked } } });
+    defer runtime.deinit();
+    try runtime.enqueueApply(7, null, &.{}, &.{.{ .index = 1, .request_ctx = @constCast("blocked") }}, .{});
+    for (0..40) |round| {
+        try runtime.enqueueApply(8, null, &.{}, &.{.{ .index = round + 1, .request_ctx = @constCast("healthy") }}, .{});
+        try runtime.flushPendingApply();
+        try std.testing.expectEqual(@as(u64, round + 1), fixture.healthy_applied);
+    }
+    // Attempts at rounds 1, 2, 4, 8, 16 and 32 rather than all forty.
+    try std.testing.expectEqual(@as(usize, 6), fixture.blocked_attempts);
+    try std.testing.expectEqual(@as(u64, 0), fixture.blocked_applied);
+    // Once placement settles, the capped backoff still applies it promptly.
+    fixture.blocked = false;
+    for (0..16) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 1), fixture.blocked_applied);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
+}
+
+test "multi raft productive retryable applies continue every round without backoff" {
+    const Fixture = struct {
+        remaining_pages: usize = 32,
+        attempts: usize = 0,
+        applied: u64 = 0,
+        fn apply(ptr: *anyopaque, _: u64, _: ?core.types.Snapshot, _: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            // Each attempt verifies one bounded page, then yields.
+            if (self.remaining_pages != 0) {
+                self.remaining_pages -= 1;
+                return error.CatalogPublicationProofPending;
+            }
+            self.applied = reads[0].index;
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.CatalogPublicationProofPending;
+        }
+        fn blocked(_: *anyopaque, _: u64, _: anyerror) bool {
+            return false;
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime = MultiRaft.init(std.testing.allocator, .{ .applied_log_retained_entries = 0 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retry, .is_apply_blocked = Fixture.blocked } } });
+    defer runtime.deinit();
+    try runtime.enqueueApply(7, null, &.{}, &.{.{ .index = 1, .request_ctx = @constCast("proof") }}, .{});
+    for (0..33) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(usize, 33), fixture.attempts);
+    try std.testing.expectEqual(@as(u64, 1), fixture.applied);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
+}
+
 test "multi raft recovered snapshot precedes log replay and read states under retry" {
     const Fixture = struct {
         blocked: bool = true,
@@ -3845,14 +4087,56 @@ test "multi raft recovered snapshot precedes log replay and read states under re
     try runtime.flushPendingApply();
     try std.testing.expectEqual(@as(u64, 5), fixture.applied);
     try std.testing.expectEqual(@as(usize, 0), fixture.reads);
+    // Raft has adopted the recovered snapshot, but the state machine is still
+    // at its recovered position; status must not report the snapshot.
+    try std.testing.expectEqual(@as(u64, 5), runtime.groupStatus(7).?.applied_index);
     try std.testing.expectEqual(@as(usize, "native-cut-ten".len), runtime.pending_snapshot_bytes.load(.acquire));
     fixture.blocked = false;
     for (0..4) |_| _ = try runtime.processReady(7);
     try std.testing.expectEqual(@as(u64, 12), fixture.applied);
+    try std.testing.expectEqual(@as(u64, 12), runtime.groupStatus(7).?.applied_index);
     try std.testing.expectEqual(@as(usize, 1), fixture.snapshots);
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
+}
+
+test "multi raft recovered snapshot of an empty state machine reports nothing applied before install" {
+    const Fixture = struct {
+        blocked: bool = true,
+        installed: u64 = 0,
+        fn apply(ptr: *anyopaque, _: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (snapshot) |value| {
+                if (self.blocked) return error.StorageBusy;
+                self.installed = value.metadata.index;
+            }
+        }
+        fn retryable(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.StorageBusy;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var storage = core.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    // A fresh replica persisted snapshot 10, then crashed before installing
+    // it: the state machine's recovered applied index is zero.
+    try storage.applySnapshot(.{ .metadata = .{ .index = 10, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{1}) } }, .data = @constCast("fresh-cut") });
+    storage.setHardState(.{ .current_term = 2, .commit_index = 10 });
+    var runtime = MultiRaft.init(alloc, .{}, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .is_apply_retryable = Fixture.retryable } } });
+    defer runtime.deinit();
+    try std.testing.expect((try runtime.ensureReplica(.{
+        .group = .{ .group_id = 9, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 9, .peers = &.{1} }, .storage = storage.storage() },
+        .recover_persisted_snapshot = true,
+    })).created);
+    try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 0), fixture.installed);
+    try std.testing.expectEqual(@as(u64, 0), runtime.groupStatus(9).?.applied_index);
+    fixture.blocked = false;
+    for (0..4) |_| try runtime.flushPendingApply();
+    try std.testing.expectEqual(@as(u64, 10), fixture.installed);
+    try std.testing.expectEqual(@as(u64, 10), runtime.groupStatus(9).?.applied_index);
 }
 
 test "multi raft recovered snapshot admission failure leaves no live replica" {

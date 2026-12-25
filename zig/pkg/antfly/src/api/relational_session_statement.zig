@@ -190,7 +190,7 @@ fn validatePrivate(alloc: std.mem.Allocator, a: std.mem.Allocator, pending: *con
 
 fn validatePublished(server: anytype, alloc: std.mem.Allocator, previous: ?*const sessions.OwnedTransactionCommitRequest, candidate: *sessions.OwnedTransactionCommitRequest, incoming: []const contract.TableCommitRequest, events: []const contract.TableCommitRequest, context: local.api_operation.RequestContext, pending: ?*const generations.Pending) !void {
     try server.validateCommitTablesAgainstSchema(context, incoming);
-    const selected = (try server.selectIntegritySnapshot(alloc, incoming, context)) orelse return;
+    const selected = (try server.selectIntegritySnapshot(alloc, incoming, null, context)) orelse return;
     var snapshot = selected.snapshot;
     defer server.source.freeAdminSnapshot(&snapshot);
     if (!selected.coordinated) return;

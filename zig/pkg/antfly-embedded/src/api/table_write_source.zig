@@ -84,6 +84,12 @@ pub const LocalStructuralReconcileObservation = struct {
     }
 };
 
+/// The caller's absolute execution deadline and the clock it belongs to.
+pub const RequestDeadline = struct {
+    ns: ?u64 = null,
+    io: ?@import("antfly_runtime_abi").io_abi.Borrow = null,
+};
+
 pub const TableWriteSource = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -734,6 +740,7 @@ pub const TableWriteSource = struct {
             tables: []const distributed_txn.TableCommitRequest,
             sync_level: db_mod.types.SyncLevel,
             cancellation: db_mod.types.CancellationToken,
+            deadline: RequestDeadline,
             identity: ShardWriteIdentity,
         ) anyerror!distributed_txn.CommitOutcome = null,
         commit_batch_with_context: ?*const fn (
@@ -1174,7 +1181,7 @@ pub const TableWriteSource = struct {
         }
         const cancellation = context.deadlineCancellation();
         if (context.batch_identity) |identity|
-            return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
+            return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, .{ .ns = context.deadline_ns, .io = context.deadline_io }, identity);
         return self.commitBatchWithCancellation(alloc, tables, sync_level, cancellation);
     }
 
@@ -1184,13 +1191,14 @@ pub const TableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
+        deadline: RequestDeadline,
         identity: ShardWriteIdentity,
     ) !distributed_txn.CommitOutcome {
         const producer = try self.transactionProducer(tables);
         if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
         const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
         return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, tables, sync_level, cancellation, identity,
+            self.ptr, alloc, tables, sync_level, cancellation, deadline, identity,
         });
     }
 

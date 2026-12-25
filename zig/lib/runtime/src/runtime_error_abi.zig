@@ -45,6 +45,16 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
     try std.testing.expectEqual(@as(c_int, 1249), graph_required.detail);
     try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
+    // A key naming another shard must stay a typed conflict, not a 500.
+    const wrong_shard = statusFromError(error.ShardWriteIdentityMismatch);
+    try std.testing.expectEqual(@backingInt(Code.conflict), wrong_shard.code);
+    try std.testing.expectEqual(@as(c_int, 1280), wrong_shard.detail);
+    try std.testing.expectEqual(error.ShardWriteIdentityMismatch, errorFromStatus(wrong_shard));
+    // Cancellation while still routing is a definite not-applied outcome.
+    const canceled = statusFromError(error.PreDispatchCanceled);
+    try std.testing.expectEqual(@backingInt(Code.cancelled), canceled.code);
+    try std.testing.expectEqual(@as(c_int, 1281), canceled.detail);
+    try std.testing.expectEqual(error.PreDispatchCanceled, errorFromStatus(canceled));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
@@ -1409,6 +1419,8 @@ pub const Detail = enum(c_int) {
     row_policy_topology_unsupported = 1277,
     address_unavailable = 1278,
     unsupported_raft_batch_protocol_version = 1279,
+    shard_write_identity_mismatch = 1280,
+    pre_dispatch_canceled = 1281,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2523,6 +2535,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
+        error.ShardWriteIdentityMismatch => status(.conflict, .shard_write_identity_mismatch),
+        error.PreDispatchCanceled => status(.cancelled, .pre_dispatch_canceled),
         error.RequestExpired => status(.conflict, .request_expired),
         error.RequestFromFuture => status(.conflict, .request_from_future),
         error.WrongRequestScope => status(.conflict, .wrong_request_scope),
@@ -3920,6 +3934,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
         .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
+        .shard_write_identity_mismatch => "ShardWriteIdentityMismatch",
+        .pre_dispatch_canceled => "PreDispatchCanceled",
         .request_expired => "RequestExpired",
         .request_from_future => "RequestFromFuture",
         .wrong_request_scope => "WrongRequestScope",

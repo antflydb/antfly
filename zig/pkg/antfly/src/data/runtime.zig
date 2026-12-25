@@ -494,6 +494,11 @@ const RowDispatch = enum {
 
 const DataRaftBatchRoute = struct {
     row_dispatch: ?*RowDispatch = null,
+    /// Set wherever this request may leave the caller's control: a local
+    /// proposal, a forward, or a mounted owner. Until then every failure is a
+    /// definite pre-dispatch outcome.
+    dispatched: ?*bool = null,
+
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
     /// Captured before local background work reads or plans an effect.
@@ -528,6 +533,11 @@ const DataRaftBatchRoute = struct {
     publication_capture_context: ?antfly.public_api.operation.RequestContext = null,
     index_owner_work: ?IndexOwnerWork = null,
     index_owner_permission: ?IndexOwnerPermission = null,
+
+    fn markDispatched(self: DataRaftBatchRoute) void {
+        if (self.row_dispatch) |state| state.* = .submitted;
+        if (self.dispatched) |flag| flag.* = true;
+    }
 };
 
 const DataRaftBatchForwardState = struct {
@@ -2871,13 +2881,22 @@ pub const RaftTableApplyStateMachine = struct {
                 .apply_ready = applyReady,
                 .apply_ready_with_projection = applyReadyWithProjection,
                 .is_apply_retryable = isApplyRetryable,
+                .is_apply_blocked = isApplyBlocked,
                 .retire_group = retireGroup,
             },
         };
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        // A group outside the committed placement (staged, or awaiting its
+        // replica removal) keeps its Ready until placement settles.
+        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
+    }
+
+    /// Only a group outside committed placement waits on outside state
+    /// without progress; MultiRaft backs that apply off between retries.
+    fn isApplyBlocked(_: *anyopaque, _: u64, err: anyerror) bool {
+        return err == error.ApplyStoreGroupRetired;
     }
 
     fn applyReady(
@@ -3427,6 +3446,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_completions_total", "counter", "Raft snapshot compactions published", raft_metrics.runtime_snapshot_compaction_completions);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_failures_total", "counter", "Raft snapshot compaction build or publication failures", raft_metrics.runtime_snapshot_compaction_failures);
         try health_metrics.appendPromMetric(writer, "antfly_raft_snapshot_compaction_candidates", "gauge", "Raft groups currently queued for snapshot compaction", raft_metrics.runtime_snapshot_compaction_candidates);
+        try health_metrics.appendPromMetric(writer, "antfly_raft_runtime_blocked_group_apply_denials_total", "counter", "Raft Ready batches deferred because a blocked group reached its queued apply ceiling", raft_metrics.runtime_blocked_group_apply_denials);
         if (self.data_server.data_raft_apply) |apply_sm| {
             try health_metrics.appendPromMetric(writer, "antfly_data_raft_writer_unavailable_retries_total", "counter", "Data-Raft document apply retries deferred while another runtime owns the writer", apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try health_metrics.appendPromMetric(writer, "antfly_data_raft_writer_unavailable_logs_suppressed_total", "counter", "Repeated writer-unavailable warnings suppressed by per-group rate limiting", apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
@@ -14161,7 +14181,7 @@ pub const DataServer = struct {
         // The production control ticker schedules only. This explicit seam is
         // also used by deterministic workloads that require the result before
         // advancing their next operation; let their borrowed I/O run the worker.
-        if (self.store_report_worker_future) |*future| future.await(self.store_report_worker_lease.?.io());
+        self.awaitStoreReportWorker();
         const failure = self.store_report_failure.swap(0, .acq_rel);
         if (failure != 0) try self.handleStoreStatusReportError(@errorFromInt(failure));
     }
@@ -14262,7 +14282,7 @@ pub const DataServer = struct {
 
     fn handleRaftProgressError(err: anyerror) !void {
         switch (err) {
-            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
+            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStoreGroupRetired => return,
             else => return err,
         }
     }
@@ -21276,6 +21296,26 @@ pub const DataServer = struct {
         return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null);
     }
 
+    const PreProposalFailure = struct {
+        local: bool,
+        clock: antfly.public_api.table_catalog.RoutingBudget,
+        caller_deadline: ?u64,
+
+        fn map(self: PreProposalFailure, err: anyerror) anyerror {
+            if (!self.local) return err;
+            const expired = if (self.caller_deadline) |end| self.clock.nowNs() >= end else false;
+            return classifyIdentifiedPreProposal(err, expired);
+        }
+    };
+
+    pub fn classifyIdentifiedPreProposal(err: anyerror, caller_deadline_expired: bool) anyerror {
+        return switch (err) {
+            error.Canceled, error.Cancelled => error.PreDispatchCanceled,
+            error.LeaderUnavailable, error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => if (caller_deadline_expired) error.PreDecisionDeadlineExceeded else err,
+            else => err,
+        };
+    }
+
     fn commitRoutedIdentifiedBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -21304,19 +21344,25 @@ pub const DataServer = struct {
         {
             const catalog_now = self.write_source.catalog.budget(null).nowNs();
             const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
-            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false);
+            // Everything up to the replay check precedes any proposal, so a
+            // locally submitted batch that stops here definitely applied
+            // nothing. Report cancellation and the caller's own deadline as
+            // such instead of as internal or leader unavailability. A
+            // forwarded hop keeps its existing errors for the origin.
+            const pre = PreProposalFailure{ .local = hop == null, .clock = clock, .caller_deadline = input_deadline };
+            var admission = self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false) catch |err| return pre.map(err);
             defer admission.deinit();
 
             while (!self.data_raft_mutex.tryLock()) {
-                try cancellation.check();
-                try fence.admission_cancellation.check();
-                if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
-                try clock.sleepNs(std.time.ns_per_ms);
+                cancellation.check() catch |err| return pre.map(err);
+                fence.admission_cancellation.check() catch |err| return pre.map(err);
+                if (clock.nowNs() >= deadline) return pre.map(error.LeaderUnavailable);
+                clock.sleepNs(std.time.ns_per_ms) catch |err| return pre.map(err);
             }
             defer self.data_raft_mutex.unlock();
-            try cancellation.check();
-            try fence.admission_cancellation.check();
-            if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
+            cancellation.check() catch |err| return pre.map(err);
+            fence.admission_cancellation.check() catch |err| return pre.map(err);
+            if (clock.nowNs() >= deadline) return pre.map(error.LeaderUnavailable);
             const local_raft = raft.host.http_host.host;
             if (local_raft.hasReplica(group)) {
                 const wal = provider orelse return error.IdentifiedBatchUnsupported;
@@ -21342,7 +21388,12 @@ pub const DataServer = struct {
         // Receiving peers do not campaign or relay identified batches.
         const forwarded_cancellation = if (cancellation.ptr != null) cancellation else fence.admission_cancellation;
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(forwarded_cancellation);
+        // The second admission inside the proposal path also precedes any
+        // dispatch; keep its failures definite until the request may leave.
+        var dispatched = false;
+        const second = PreProposalFailure{ .local = hop == null, .clock = clock, .caller_deadline = input_deadline };
         self.proposeRaftBatchGroup(alloc, group, table_name, rows, .{
+            .dispatched = &dispatched,
             .admission_deadline_ns = deadline,
             .discovery = if (hop == null) .catalog else .cached,
             .received_forwarded_request = hop != null,
@@ -21353,9 +21404,9 @@ pub const DataServer = struct {
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
             .write_identity = .{ .id = id, .canonical = canonical },
-        }) catch |err| switch (err) {
-            error.NotLeader => return error.LeaderUnavailable,
-            else => return err,
+        }) catch |err| {
+            const mapped = if (err == error.NotLeader) error.LeaderUnavailable else err;
+            return if (dispatched) mapped else second.map(mapped);
         };
     }
 
@@ -24094,7 +24145,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
                 // A concurrent mount is outside this Raft dispatch proof.
-                if (route.row_dispatch) |state| state.* = .submitted;
+                route.markDispatched();
                 if (route.required_local_work != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
@@ -24751,13 +24802,22 @@ pub const DataServer = struct {
                             null;
                         const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
-                        if (route.row_dispatch) |state| state.* = .submitted;
-                        const receipt = if (route.write_identity) |identity| identified: {
+                        const identified_wire = if (route.write_identity) |identity| wire: {
                             const requests = @import("../replication/request_identity.zig");
-                            const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
-                            defer alloc.free(wire);
+                            const bytes = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
+                            errdefer alloc.free(bytes);
                             try route.visibility_cancellation.check();
                             try ensureDataRaftBatchRouteActive(route);
+                            // Encoding can be expensive. Recheck the absolute
+                            // deadline last, so an identified write never
+                            // reaches the log after its caller gave up.
+                            if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+                            break :wire bytes;
+                        } else null;
+                        defer if (identified_wire) |bytes| alloc.free(bytes);
+                        route.markDispatched();
+                        const receipt = if (route.write_identity) |identity| identified: {
+                            const wire = identified_wire.?;
                             const result = raft.host.http_host.host.proposeIdentified(group_id, .{
                                 .request_id = identity.id,
                                 .bytes = wire,
@@ -25043,7 +25103,7 @@ pub const DataServer = struct {
                                     .target_node_id = target_node_id,
                                     .table_name = table_name,
                                 });
-                                if (route.row_dispatch) |state| state.* = .submitted;
+                                route.markDispatched();
                                 var response = client.fetchGroupBatchForwarded(
                                     base_uri,
                                     group_id,
@@ -25471,7 +25531,7 @@ pub const DataServer = struct {
             .target_node_id = target_node_id,
             .table_name = table_name,
         });
-        if (route.row_dispatch) |state| state.* = .submitted;
+        route.markDispatched();
         var response = client.fetchGroupBatchWithIdentity(
             base_uri,
             group_id,
@@ -34862,6 +34922,20 @@ pub const DataServer = struct {
         self.store_report_worker_active.store(true, .release);
         errdefer self.store_report_worker_active.store(false, .release);
         self.store_report_worker_future = try io.concurrent(storeReportWorkerMain, .{self});
+    }
+
+    /// Join the current worker under the same lock that replaces it. Another
+    /// thread can start the next worker, and that path awaits and replaces
+    /// this future too. An unlocked join could await the same future twice,
+    /// freeing it while the replacement is queued. The joined future stays in
+    /// place: awaiting it again only returns its result, and deterministic
+    /// workloads read its presence as "a worker ran". Only test and VOPR
+    /// seams join here; the production control ticker only schedules, so it
+    /// never waits on this lock for a running worker.
+    fn awaitStoreReportWorker(self: *DataServer) void {
+        lockAtomic(&self.store_report_worker_mutex);
+        defer self.store_report_worker_mutex.unlock();
+        if (self.store_report_worker_future) |*future| future.await(self.store_report_worker_lease.?.io());
     }
 
     fn stopStoreReportWorker(self: *DataServer) void {
@@ -52083,7 +52157,7 @@ fn consumerTests() type {
             _ = server.local_group_status_generation.fetchAdd(1, .acq_rel);
             server.markStoreStatusDirtyImmediate();
             fake.release.store(true, .release);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
             try std.testing.expectEqual(@as(u64, 0), server.store_report_update_retry_at_ms);
             try std.testing.expectEqual(@as(usize, 0), fake.writes.load(.acquire));
@@ -52098,14 +52172,14 @@ fn consumerTests() type {
             const kind = chooseStoreStatusReportKind(store_status_report_interval_ticks, false, 42, false, false, true);
             try std.testing.expectEqual(StoreStatusReportKind.heartbeat, kind);
             try Fake.dispatch(&server, kind);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expectEqual(observations, fake.observations.load(.acquire));
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
             // A rejected retained base is handled by the worker and consumed
             // by the exact dispatch/error path used by the control loop.
             fake.reject_next.store(true, .release);
             try Fake.dispatch(&server, .heartbeat);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try std.testing.expect(server.store_report_publisher.cursor == null);
             try std.testing.expectEqual(@intFromError(error.StoreReportRepairRequired), server.store_report_failure.load(.acquire));
             try server.reportStoreStatusForControl(.full);
@@ -52129,7 +52203,7 @@ fn consumerTests() type {
             // never publication of the cached generation or a fatal control error.
             server.invalidateLocalGroupStatusCache();
             try Fake.dispatch(&server, .heartbeat);
-            server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
+            server.awaitStoreReportWorker();
             try server.reportStoreStatusForControl(.full);
             server.store_report_update_retry_at_ms = 0;
             try Fake.fullRound(&server);
@@ -72443,6 +72517,8 @@ fn implementationTests() type {
             try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.StorageOwnerAdmissionPending));
             try DataServer.handleRaftProgressError(error.RaftApplyWriterUnavailable);
             try DataServer.handleRaftProgressError(error.StorageOwnerAdmissionPending);
+            try DataServer.handleRaftProgressError(error.ApplyStoreGroupRetired);
+            try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.ApplyStoreGroupRetired));
             try std.testing.expectError(error.OutOfMemory, DataServer.handleRaftProgressError(error.OutOfMemory));
 
             try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &extended_entries, &.{});
@@ -79810,17 +79886,24 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     return &result;
 }
 
-test "scalar window retirement ordered catalog requires the all-member protocol" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
-    } };
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
-    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+// Owned by the implementation partition only; both linked inventories
+// would otherwise list it and fail the selection audit.
+const scalar_window_retirement_tests = if (@import("builtin").is_test and implementation_tests_only) struct {
+    test "scalar window retirement ordered catalog requires the all-member protocol" {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+        var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+            .namespace = @splat(1),
+            .catalogs = .{},
+            .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+        } };
+        try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+        try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    }
+} else struct {};
+comptime {
+    _ = scalar_window_retirement_tests;
 }
 
 const SourcePlanHttpFixture = struct {

@@ -7192,7 +7192,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const value = readEnvUsize(name, default_value);
             const encoded = value +% 1;
-            _ = cache.cmpxchgWeak(0, encoded, .acq_rel, .acquire);
+            _ = cache.cmpxchgStrong(0, encoded, .acq_rel, .acquire);
             return cache.load(.acquire) - 1;
         }
 
@@ -7201,7 +7201,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (cached != 0) return if (cached == 1) null else cached - 2;
 
             if (comptime builtin.os.tag == .freestanding) {
-                _ = cache.cmpxchgWeak(0, 1, .acq_rel, .acquire);
+                _ = cache.cmpxchgStrong(0, 1, .acq_rel, .acquire);
             } else {
                 const encoded: usize = blk: {
                     const raw = getenv(name) orelse break :blk 1;
@@ -7209,7 +7209,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const value = std.fmt.parseUnsigned(usize, raw, 10) catch break :blk 1;
                     break :blk value +% 2;
                 };
-                _ = cache.cmpxchgWeak(0, encoded, .acq_rel, .acquire);
+                _ = cache.cmpxchgStrong(0, encoded, .acq_rel, .acquire);
             }
 
             const loaded = cache.load(.acquire);

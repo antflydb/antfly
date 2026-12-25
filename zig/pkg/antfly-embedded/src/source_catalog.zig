@@ -1111,6 +1111,7 @@ pub const storage_db_enrichment_ocr_routing = @import("storage/db/enrichment/ocr
 pub const storage_db_enrichment_pdf_page_review = @import("storage/db/enrichment/pdf_page_review.zig");
 pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");
+pub const storage_db_enrichment_pdf_transcript = @import("storage/db/enrichment/pdf_transcript.zig");
 pub const storage_db_foreign_key_validation = @import("storage/db/foreign_key_validation.zig");
 pub const storage_db_graph_statement_snapshot_test = @import("storage/db/graph_statement_snapshot_test.zig");
 pub const storage_db_native_empty_image_attempt = @import("storage/db/native_empty_image_attempt.zig");

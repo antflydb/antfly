@@ -746,4 +746,5 @@ test {
 
 test {
     _ = @import("antfly_local_sources").storage_db_enrichment_media_output_counts;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_transcript;
 }

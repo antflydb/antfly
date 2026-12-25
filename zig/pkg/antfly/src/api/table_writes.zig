@@ -23721,11 +23721,12 @@ pub const ProvisionedTableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
+        deadline: @import("antfly_local_sources").api_table_write_source.RequestDeadline,
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, .{ .cancellation = cancellation, .batch_identity = identity });
+        return self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, .{ .cancellation = cancellation, .batch_identity = identity, .deadline_ns = deadline.ns, .deadline_io = deadline.io });
     }
 
     fn commitIdentifiedBatchWithContext(
@@ -23742,6 +23743,33 @@ pub const ProvisionedTableWriteSource = struct {
             error.IdentifiedBatchUnsupported;
     }
 
+    /// Routing is read-only and precedes proposal admission, so an identified
+    /// batch that stops here definitely applied nothing. Cancellation becomes
+    /// PreDispatchCanceled, distinct from a cancellation after admission whose
+    /// outcome could be uncertain. When the caller's own deadline expired, a
+    /// routing timeout is the caller's timeout (PreDecisionDeadlineExceeded,
+    /// HTTP 504), not general write unavailability. Ordinary batches keep the
+    /// existing contract: their callers do not know these markers.
+    const RoutingFailure = struct {
+        identified: bool,
+        caller_deadline_expired: bool = false,
+
+        fn map(self: RoutingFailure, err: anyerror) anyerror {
+            if (!self.identified) return err;
+            return switch (err) {
+                error.Canceled, error.Cancelled => error.PreDispatchCanceled,
+                error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => if (self.caller_deadline_expired) error.PreDecisionDeadlineExceeded else err,
+                else => err,
+            };
+        }
+    };
+
+    fn routingFailure(self: *ProvisionedTableWriteSource, identified: bool, budget: table_catalog.RoutingBudget, caller_deadline: ?u64, err: anyerror) anyerror {
+        _ = self;
+        const expired = if (caller_deadline) |end| budget.nowNs() >= end else false;
+        return (RoutingFailure{ .identified = identified, .caller_deadline_expired = expired }).map(err);
+    }
+
     fn commitRoutedSingleGroupBatch(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -23756,21 +23784,39 @@ pub const ProvisionedTableWriteSource = struct {
         if (requiresCoordinatedBatch(table_req) or table_req.predicates.len != 0) return null;
 
         var budget = self.catalog.budget(null);
-        const deadline = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        budget.deadline_ns = @min(deadline orelse std.math.maxInt(u64), budget.nowNs() +| write_routing_snapshot_timeout_ns);
+        // A caller deadline (for example X-Antfly-Timeout-Ms) caps routing,
+        // including an authoritative recheck, in the catalog's clock.
+        const caller_deadline = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+        budget.deadline_ns = @min(caller_deadline orelse std.math.maxInt(u64), budget.nowNs() +| write_routing_snapshot_timeout_ns);
         budget.cancellation = context.cancellation;
+        const Failure = struct {
+            source: *ProvisionedTableWriteSource,
+            identified: bool,
+            budget: table_catalog.RoutingBudget,
+            caller_deadline: ?u64,
+            fn map(f: @This(), err: anyerror) anyerror {
+                if (!f.identified) return distributed_txn.preDispatchRoutingError(err, .{});
+                return f.source.routingFailure(true, f.budget, f.caller_deadline, err);
+            }
+        };
+        const failure: Failure = .{ .source = self, .identified = identity != null, .budget = budget, .caller_deadline = caller_deadline };
         var routing = (table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
             budget,
-        ) catch |err| return if (identity == null) distributed_txn.preDispatchRoutingError(err, .{}) else err) orelse return null;
+        ) catch |err| return failure.map(err)) orelse return null;
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
-        var selected_route: ?table_catalog.CatalogGroupRoute = null;
-        const resolveOpGroup = struct {
-            fn run(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
+        const Selection = union(enum) {
+            route: table_catalog.CatalogGroupRoute,
+            /// Nothing in the request needs a group.
+            none,
+            /// The operations route to more than one group.
+            multiple,
+
+            fn resolveOpGroup(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
                 try budget_.checkpointIndex(index);
                 const route = route_snapshot.resolveRouteForKey(key) orelse return error.NotFound;
                 if (current.*) |existing| {
@@ -23779,31 +23825,59 @@ pub const ProvisionedTableWriteSource = struct {
                     current.* = route;
                 }
             }
-        }.run;
-
-        for (table_req.writes, 0..) |write, i| resolveOpGroup(&selected_route, &routing, write.key, budget, i) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
+            fn resolve(route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, request: distributed_txn.TableCommitRequest, budget_: table_catalog.RoutingBudget) !@This() {
+                var current: ?table_catalog.CatalogGroupRoute = null;
+                collect: {
+                    for (request.writes, 0..) |write, i| resolveOpGroup(&current, route_snapshot, write.key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    for (request.deletes, 0..) |key, i| resolveOpGroup(&current, route_snapshot, key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    for (request.transforms, 0..) |transform, i| resolveOpGroup(&current, route_snapshot, transform.key, budget_, i) catch |err| if (err == error.MultipleGroups) break :collect else return err;
+                    if (current == null and request.commit_requires == .direct_enrichments)
+                        current = route_snapshot.resolveRouteForKey("") orelse return error.NotFound;
+                    return if (current) |route| .{ .route = route } else .none;
+                }
+                return .multiple;
+            }
+            fn matches(selected: @This(), group: u64) bool {
+                return switch (selected) {
+                    .route => |route| route.group_id == group,
+                    .none => true,
+                    .multiple => false,
+                };
+            }
         };
-        for (table_req.deletes, 0..) |key, i| resolveOpGroup(&selected_route, &routing, key, budget, i) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
+        var selection = Selection.resolve(&routing, table_req, budget) catch |err| return failure.map(err);
+        var authoritative: ?table_catalog.AuthoritativeTableRoutingSnapshot = null;
+        defer if (authoritative) |*value| value.deinit(alloc);
+        if (identity) |identified| if (!routing.authoritative and !selection.matches(identified.group)) {
+            // The observed projection can predate a split or merge that moved
+            // these keys into the named group. Only an authoritative
+            // disagreement may reject an identified batch.
+            authoritative = (table_catalog.captureTableRouting(alloc, self.catalog, table_req.table_name, budget, true) catch |err| return failure.map(err)) orelse return null;
+            selection = Selection.resolve(&authoritative.?, table_req, budget) catch |err| return failure.map(err);
         };
-        for (table_req.transforms, 0..) |transform, i| resolveOpGroup(&selected_route, &routing, transform.key, budget, i) catch |err| switch (err) {
-            error.MultipleGroups => return null,
-            else => return err,
+        const route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot = if (authoritative) |*value| value else &routing;
+        const route = switch (selection) {
+            .route => |value| value,
+            .none => return .{ .committed = .{ .participant_count = 0 } },
+            .multiple => return null,
         };
-        const route = selected_route orelse if (table_req.commit_requires == .direct_enrichments)
-            routing.resolveRouteForKey("") orelse return error.NotFound
-        else
-            return .{ .committed = .{ .participant_count = 0 } };
+        // The key names the shard that owns the write, and its digest binds
+        // that group, so retrying it unchanged can never apply.
+        if (identity) |identified| if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
 
         const batcher = self.replicated_batcher orelse return null;
         const req = routedDocumentBatch(table_req, sync_level);
         context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
-        var fence = routing.fenceForRoute(route);
-        fence.admission_deadline_ns = context.deadline_ns;
-        fence.admission_deadline_io = context.deadline_io;
+        var fence = route_snapshot.fenceForRoute(route);
+        // Proposal admission inherits the tighter of the route and caller
+        // deadlines, so the write cannot outlive the request.
+        if (caller_deadline) |caller| {
+            const route_deadline = self.catalog.routeFenceDeadline(fence);
+            if (route_deadline == null or caller < route_deadline.?) {
+                fence.admission_deadline_ns = context.deadline_ns;
+                fence.admission_deadline_io = context.deadline_io;
+            }
+        }
         const result = if (identity) |identified|
             batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, context.cancellation, identified)
         else
@@ -29775,6 +29849,10 @@ fn sleepStatelessBatchRetry(source: anytype, attempt: u8) !void {
 fn statelessBatchMayRetry(tables: []const distributed_txn.TableCommitRequest) bool {
     for (tables) |table| {
         if (table.range_guards.len != 0 or table.dag_owners.len != 0) return false;
+        // Trigger statements (including zero-row ones, which carry receipts
+        // but no predicates) are re-prepared by the public batch loop. One
+        // retry owner keeps a persistent refusal from multiplying attempts.
+        if (table.trigger_receipts.len != 0) return false;
         if (table.predicates.len != 0 or table.integrity.len != 0 or table.integrity_commands.len != 0 or table.relational_activation != null or table.relational_retirement != null or table.relational_index_maintenance != null) return false;
     }
     return true;
@@ -36021,6 +36099,15 @@ fn consumerTests() type {
                 .predicates = &.{.{ .key = "doc:a", .expected_version = 7 }},
             }};
             try std.testing.expect(!statelessBatchMayRetry(&predicated));
+            // A zero-row trigger statement carries receipts but no predicates;
+            // the public batch loop owns its retries.
+            var receipts: [1]std.meta.Child(@FieldType(distributed_txn.TableCommitRequest, "trigger_receipts")) = undefined;
+            const triggered = [_]distributed_txn.TableCommitRequest{.{
+                .table_name = "docs",
+                .transforms = &.{.{ .key = "doc:missing", .operations = &.{} }},
+                .trigger_receipts = &receipts,
+            }};
+            try std.testing.expect(!statelessBatchMayRetry(&triggered));
             try std.testing.expectEqual(std.time.ns_per_ms, statelessBatchRetryDelayNs(0));
             try std.testing.expectEqual(2 * std.time.ns_per_ms, statelessBatchRetryDelayNs(1));
             try std.testing.expectEqual(@as(u8, 3), stateless_batch_max_attempts);
@@ -67519,3 +67606,20 @@ pub const executeBackupPinControl = @import("antfly_local_sources").storage_db_b
 pub const RestoreTerminalAdmission = local_write_contract.RestoreTerminalAdmission;
 
 pub const exportPortableBackupShardWithSeal = @import("antfly_local_sources").api_local_table_writes.exportPortableBackupShardWithSeal;
+
+test "identified batch routing cancellation is a distinct not-applied outcome" {
+    const F = ProvisionedTableWriteSource.RoutingFailure;
+    const identified: F = .{ .identified = true };
+    try std.testing.expectEqual(error.PreDispatchCanceled, identified.map(error.Canceled));
+    try std.testing.expectEqual(error.PreDispatchCanceled, identified.map(error.Cancelled));
+    // A routing timeout is the caller's timeout only once its deadline passed.
+    try std.testing.expectEqual(error.CatalogRoutingSnapshotTimeout, identified.map(error.CatalogRoutingSnapshotTimeout));
+    const expired: F = .{ .identified = true, .caller_deadline_expired = true };
+    try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, expired.map(error.CatalogRoutingSnapshotTimeout));
+    try std.testing.expectEqual(error.PreDecisionDeadlineExceeded, expired.map(error.DeadlineExceeded));
+    try std.testing.expectEqual(error.TopologyChanged, expired.map(error.TopologyChanged));
+    // Ordinary batches keep their existing cancellation and timeout contract.
+    const ordinary: F = .{ .identified = false, .caller_deadline_expired = true };
+    try std.testing.expectEqual(error.Canceled, ordinary.map(error.Canceled));
+    try std.testing.expectEqual(error.CatalogRoutingSnapshotTimeout, ordinary.map(error.CatalogRoutingSnapshotTimeout));
+}
