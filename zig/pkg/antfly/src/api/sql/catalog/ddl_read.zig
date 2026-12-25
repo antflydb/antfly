@@ -22,6 +22,14 @@ pub fn retryable(err: anyerror) bool {
     return switch (err) {
         error.PreparedGenerationChanged,
         error.TopologyChanged,
+        => true,
+        else => unavailable(err),
+    };
+}
+
+/// Retry only failures that leave the caller's captured generation intact.
+pub fn unavailable(err: anyerror) bool {
+    return switch (err) {
         error.ReadUnavailable,
         error.StorageReadTemporarilyUnavailable,
         error.StorageKernelOwnerUnavailable,
