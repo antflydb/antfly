@@ -24,6 +24,27 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+### SQL receipt and route recovery at `a312933ad3`
+
+The [catalog fixture](../../pkg/antfly/src/api/sql/testing/ordinary_catalog_test.zig)
+lost a namespace mutation reply after apply and failed the first journal
+read. The original code reported an unknown outcome. The fixed path found
+the committed receipt on its second read with a single proposal. Persistent
+read failures left the outcome unknown after three observations. The same
+suite injected an unavailable route read during schema preparation. The
+complete route lookup recovered within its original deadline. When the
+optional work hint failed, the normal owner check ran and its authorization
+refusal stopped preparation.
+
+Three runs on both engines passed all 18 cases covering cold schema
+validation, temporary-table owner crashes and catalog owner loss during
+connection close. All four rolling tests from `f255ec3ca7` to `a312933ad3`
+passed with live writes, catalog receipts and index backlog replay. Both
+builds were stripped Debug on macOS arm64. The target SHA-256 was
+`4ec24754008c5c156f7a425dccb15f7af65d3cbb08cd87cee3f610ea70b00a1c`.
+The earlier intermittent failures below lacked enough detail to attribute
+them to these specific faults.
+
 ### Forwarded visibility and session recovery at `219209e6d9`
 
 On December 25 the stripped Debug server passed all 278 cases in
