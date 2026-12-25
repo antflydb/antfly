@@ -45,6 +45,14 @@ pub const source_0 =
             \\}
             \\
         ),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_wide_hd512_sg4)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_f16_head_split_wide_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, tg.x, tg.y, tg.z);
+            \\}
+            \\
+        ),
         // The host admits one query, 16:2 GQA, HD512 and exactly 32 splits.
         \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_hd512_split32)
         \\

@@ -44521,6 +44521,22 @@ test "metal_compute: split decode attention with a SIMD group a head matches nat
     for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }
 
+test "metal_compute: split decode attention with four SIMD groups a head and split matches native over a long F16 history" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+
+    // From 8,192 keys a global layer's stage runs four SIMD groups a query
+    // head and split. One history ends on a part block so the last groups
+    // walk unequal counts, one has pages out of order, and one sits just
+    // under the bound and stays on the one-group stage.
+    const cases = [_]WideDecodeCase{
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8192, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 9001, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 8191, .split = true },
+    };
+    for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
+}
+
 const QuantRowGemvCase = struct {
     format: metal_runtime_mod.MetalQuantFormat,
     in_dim: usize,
