@@ -8738,11 +8738,12 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             trace("begin", "admission");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
+            const unified = (try compute.ctx.driver.defaultDeviceMemory()).unified;
             if (arithmetic.residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, compute.ctx.info.compute_major, compute.ctx.info.compute_minor)) {
                 _ = arithmetic.setResidentText(true);
                 var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
                 try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
-                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, false) catch |err| switch (err) {
+                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, unified, false) catch |err| switch (err) {
                     error.MemoryBudgetExceeded => null,
                     else => return err,
                 };
@@ -8769,7 +8770,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             else
                 0;
             admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
-            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, true);
+            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, unified, true);
             defer {
                 compute.prepared_bf16_banks = null;
                 placement.clear(&compute);
@@ -8783,7 +8784,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                     // Rounded host pages can exhaust a tight combined cap.
                     // Retry the exact-size ordinary plan before rejecting it.
                     placement.clear(&compute);
-                    budget = try admitDiffusionText(plan, opts, device.total_bytes, true);
+                    budget = try admitDiffusionText(plan, opts, device.total_bytes, unified, true);
                 }
                 compute.prepared_bf16_banks = &placement;
                 std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
@@ -8797,7 +8798,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget, source_profile);
         }
     } else if (comptime build_options.enable_metal) {
-        var budget = try admitDiffusionText(plan, opts, 0, true);
+        var budget = try admitDiffusionText(plan, opts, 0, false, true);
         var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
@@ -8838,7 +8839,7 @@ fn reclaimDiffusionUploadPages(
     }
 }
 
-fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, report_denial: bool) !runtime.tier.memory.RunBudget {
+fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, unified: bool, report_denial: bool) !runtime.tier.memory.RunBudget {
     const mem = runtime.tier.memory;
     const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
     var limits = mem.limitsForDiscreteDevice(mem.defaultLimitsForBackend(.gpu), device_bytes, 0);
@@ -8846,6 +8847,9 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     // backend. Bound their sum even when the driver reports separate heaps.
     limits.host_limit_bytes = capacity;
     limits.combined_limit_bytes = capacity;
+    // An integrated device's KV and scratch caps follow the pool, as the
+    // serving limits do (`backends.defaultMemoryLimits`).
+    if (unified) limits = mem.unifiedPoolLimits(mem.clampUnifiedDeviceLimits(limits, capacity));
     limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
     limits = try applyBudgetOverrides(limits, opts);
     limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);

@@ -158,7 +158,7 @@ pub fn defaultMemoryLimits(backend: BackendType, process_limit: usize) memory_po
     const bytes = cudaDeviceMemoryBytes(backend);
     var limits = memory_policy.limitsForDiscreteDevice(defaults, bytes, process_limit);
     if (bytes != 0 and cuda_unified_memory.load(.acquire))
-        limits = memory_policy.unifiedPoolKvLimit(memory_policy.clampUnifiedDeviceLimits(limits, limits.host_limit_bytes));
+        limits = memory_policy.unifiedPoolLimits(memory_policy.clampUnifiedDeviceLimits(limits, limits.host_limit_bytes));
     return limits;
 }
 
@@ -208,7 +208,7 @@ pub const BackendRuntime = struct {
         if (self.backend == .pjrt) if (self.pjrt_memory_policy) |policy| if (policy == .cuda) {
             const defaults = memory_policy.defaultLimitsForBackendWithProcessLimit(.gpu, process_limit);
             var limits = memory_policy.limitsForDiscreteDevice(defaults, policy.cuda.device_bytes, process_limit);
-            if (policy.cuda.unified_memory) limits = memory_policy.unifiedPoolKvLimit(memory_policy.clampUnifiedDeviceLimits(limits, limits.host_limit_bytes));
+            if (policy.cuda.unified_memory) limits = memory_policy.unifiedPoolLimits(memory_policy.clampUnifiedDeviceLimits(limits, limits.host_limit_bytes));
             return limits;
         };
         return defaultMemoryLimits(self.backend, process_limit);

@@ -2997,10 +2997,14 @@ pub fn clampUnifiedDeviceLimits(limits: Limits, shared_bytes: usize) Limits {
 /// On an integrated device (a GB10) the KV planes of a long context share the
 /// one pool with the weights, as on Apple silicon: the derived KV cap follows
 /// the pool, a quarter of the combined limit, and never loosens past it.
-/// Operator overrides apply after this and stay final.
-pub fn unifiedPoolKvLimit(limits: Limits) Limits {
+/// Transient request state follows the same rule as Metal's scratch cap: a
+/// category cap of a quarter of the pool, not a reservation; the combined
+/// ledger and the live checks still bound the sum. Operator overrides apply
+/// after this and stay final.
+pub fn unifiedPoolLimits(limits: Limits) Limits {
     var out = limits;
     out.kv_limit_bytes = @min(@max(out.kv_limit_bytes, out.combined_limit_bytes / 4), out.combined_limit_bytes);
+    out.scratch_limit_bytes = @min(@max(out.scratch_limit_bytes, out.combined_limit_bytes / 4), out.combined_limit_bytes);
     return out;
 }
 
@@ -3008,16 +3012,30 @@ test "the KV cap of an integrated CUDA device follows the pool" {
     // A GB10: 128 GB of one pool, about 98 GiB admitted after headroom.
     const discrete = discreteDeviceLimitsForCapacity(gib(98), gib(121));
     try std.testing.expectEqual(gib(3), discrete.kv_limit_bytes);
-    const unified = unifiedPoolKvLimit(clampUnifiedDeviceLimits(discrete, gib(98)));
+    const unified = unifiedPoolLimits(clampUnifiedDeviceLimits(discrete, gib(98)));
     try std.testing.expectEqual(gib(98) / 4, unified.kv_limit_bytes);
     // Inkling 2 Mini's planes at 132,632 prompt tokens (4,525,293,568 bytes)
     // fit where the 3 GiB ceiling refused them.
     try std.testing.expect(4_525_293_568 < unified.kv_limit_bytes);
     // A small pool keeps the larger derived cap and never exceeds the pool.
-    const small = unifiedPoolKvLimit(.{ .combined_limit_bytes = gib(2), .kv_limit_bytes = mib(768) });
+    const small = unifiedPoolLimits(.{ .combined_limit_bytes = gib(2), .kv_limit_bytes = mib(768) });
     try std.testing.expectEqual(mib(768), small.kv_limit_bytes);
-    const tiny = unifiedPoolKvLimit(.{ .combined_limit_bytes = mib(512), .kv_limit_bytes = gib(3) });
+    const tiny = unifiedPoolLimits(.{ .combined_limit_bytes = mib(512), .kv_limit_bytes = gib(3) });
     try std.testing.expectEqual(mib(512), tiny.kv_limit_bytes);
+}
+
+test "the scratch cap of an integrated CUDA device follows the pool" {
+    const discrete = discreteDeviceLimitsForCapacity(gib(98), gib(121));
+    try std.testing.expectEqual(gib(2), discrete.scratch_limit_bytes);
+    const unified = unifiedPoolLimits(clampUnifiedDeviceLimits(discrete, gib(98)));
+    try std.testing.expectEqual(gib(98) / 4, unified.scratch_limit_bytes);
+    // DiffusionGemma's resident request at 3,480 prompt tokens asked for
+    // 5.9 GB of scratch against the 2 GiB discrete ceiling.
+    try std.testing.expect(@as(usize, 5_900_000_000) < unified.scratch_limit_bytes);
+    const small = unifiedPoolLimits(.{ .combined_limit_bytes = gib(2), .scratch_limit_bytes = mib(768) });
+    try std.testing.expectEqual(mib(768), small.scratch_limit_bytes);
+    const tiny = unifiedPoolLimits(.{ .combined_limit_bytes = mib(512), .scratch_limit_bytes = gib(2) });
+    try std.testing.expectEqual(mib(512), tiny.scratch_limit_bytes);
 }
 
 test "discrete device budgets retain a shared envelope for integrated CUDA" {
