@@ -12115,12 +12115,10 @@ pub const MetadataHttpService = struct {
         const Selection = enum {
             recover,
             fresh,
-            migrate,
 
             fn configured() Selection {
                 const runtime = @import("root");
                 if (@hasDecl(runtime, "statement_fresh") and runtime.statement_fresh) return .fresh;
-                if (@hasDecl(runtime, "statement_migrate") and runtime.statement_migrate) return .migrate;
                 return .recover;
             }
 
@@ -12142,7 +12140,7 @@ pub const MetadataHttpService = struct {
 
         // Give recovery the first page every turn. An all-receipt page
         // advances its own cursor and leaves this turn's installation
-        // budget available to the independent catalog scan.
+        // budget available to the isolated qualification fixture.
         fn next(self: *@This(), a: std.mem.Allocator, store: anytype, group: u64, deadline: u64, comptime selection: Selection, comptime name: []const u8) !?Work {
             // A marked table stays queued through prepare and is removed
             // atomically on activation or DROP. No historical receipt scan.
@@ -12152,8 +12150,8 @@ pub const MetadataHttpService = struct {
             }
             if (try store.nextPendingStatement(group, &self.pending, .{ .deadline_ns = deadline })) |id|
                 return .{ .recover_pending = id };
-            if (comptime selection != .recover or std.mem.endsWith(u8, name, "*")) {
-                const prefix: ?[]const u8 = if (comptime selection != .recover) null else name[0 .. name.len - 1];
+            if (comptime std.mem.endsWith(u8, name, "*")) {
+                const prefix = name[0 .. name.len - 1];
                 const candidate = try store.nextActivationCandidate(a, group, prefix, &self.scan, .{ .deadline_ns = deadline }) orelse return null;
                 return .{ .start = .{ .target = candidate.target, .id = candidate.id } };
             }
@@ -12185,16 +12183,13 @@ pub const MetadataHttpService = struct {
         const a = scratch.allocator();
         const work = try cursor.next(a, store, self.metadata_group_id, deadline, selection, name) orelse return;
         const table = switch (work) {
-            .start => |candidate| return startStatementMigration(self, candidate.target, candidate.id, installer, deadline, cancellation) catch |err| switch (err) {
-                error.MountedTimelineMigrationDisabled => return,
-                else => return err,
-            },
+            .start => |candidate| return initializeStatementTimeline(self, candidate.target, candidate.id, installer, deadline, cancellation),
             .recover_pending, .initialize => |id| id,
         };
         // Bound scanning independently of delivery.
         const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse {
             if (work == .initialize)
-                return startStatementMigration(self, null, table, installer, deadline, cancellation);
+                return initializeStatementTimeline(self, null, table, installer, deadline, cancellation);
             return;
         };
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
@@ -12203,7 +12198,7 @@ pub const MetadataHttpService = struct {
         try activateStatementFor(self, table, null, installer, .{ .deadline_ns = deadline +| allowance, .cancellation = cancellation });
     }
 
-    fn startStatementMigration(self: anytype, target: ?@import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
+    fn initializeStatementTimeline(self: anytype, target: ?@import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -12529,10 +12524,6 @@ pub const MetadataHttpService = struct {
                 }
                 _ = try intent.digest(a);
                 return intent;
-            }
-
-            fn mayNominate(plan: TimelineActivation.Intent, mounted_enabled: bool) bool {
-                return mounted_enabled or !plan.usesQuePaxa();
             }
 
             // Select from the complete durable cover on every round. The
@@ -13024,11 +13015,6 @@ pub const MetadataHttpService = struct {
             if (!ActivationCursor.Selection.configured().allowsInitial(current)) return error.InvalidTableTransitionFence;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
             try expected.check(intent);
-            // Only gate new proposals. An earlier leader may already have
-            // prepared a mounted plan that this node must finish below.
-            const runtime = @import("root");
-            if (!Driver.mayNominate(intent, @hasDecl(runtime, "statement_mounted_migration") and runtime.statement_mounted_migration))
-                return error.MountedTimelineMigrationDisabled;
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
             try driver.submit(Driver.timelineCommand(intent, .prepare, encoded));
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
@@ -23721,7 +23707,6 @@ test "statement recovery selects mounted commands from the entire durable cover"
         .generation = 1,
         .baseline = 5,
     };
-    try std.testing.expect(Driver.mayNominate(plan, false));
     try std.testing.expect(Driver.timelineCommand(plan, .prepare, "p") == .prepare_statement_timeline);
     try std.testing.expect(Driver.timelineCommand(plan, .activate, "a") == .activate_statement_timeline);
     routes[1].quepaxa = try activation.QuePaxaConfig.init(1, 8, &.{ 1, 2, 3 });
@@ -23730,8 +23715,6 @@ test "statement recovery selects mounted commands from the entire durable cover"
     const a = arena.allocator();
     const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
     const recovered = try activation.decode(a, activation.Intent, bytes);
-    try std.testing.expect(!Driver.mayNominate(recovered, false));
-    try std.testing.expect(Driver.mayNominate(recovered, true));
     const publication = activation.Split.Publication{
         .table = plan.table,
         .decision = @splat(1),
@@ -23805,14 +23788,17 @@ test "statement frontier legacy replay fresh selection requires a durable table 
     const Selection = MetadataHttpService.ActivationCursor.Selection;
     var table: metadata_table_manager.TableRecord = .{ .table_id = 17, .name = "hourly_events" };
     try std.testing.expect(!Selection.fresh.allowsInitial(table));
-    try std.testing.expect(Selection.migrate.allowsInitial(table));
     table.requires_statement_timeline = true;
     try std.testing.expect(Selection.fresh.allowsInitial(table));
+    try std.testing.expect(table.awaitingStatementTimeline());
+    table.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), table.table_id, 1);
+    try std.testing.expect(!table.awaitingStatementTimeline());
+    table.statement_timeline = null;
     table.requires_statement_timeline = false;
     try std.testing.expect(!Selection.fresh.allowsInitial(table));
 }
 
-test "statement frontier legacy replay advances catalog across full receipt pages" {
+test "statement frontier legacy replay isolates fresh work and limits discovery to qualification fixtures" {
     const Cursor = MetadataHttpService.ActivationCursor;
     const Store = struct {
         scans: usize = 0,
@@ -23826,17 +23812,19 @@ test "statement frontier legacy replay advances catalog across full receipt page
             return if (after.* == 66) 66 else null;
         }
         fn nextActivationCandidate(self: *@This(), _: std.mem.Allocator, _: u64, prefix: ?[]const u8, _: anytype, _: anytype) !?@import("storage/raft_apply_contract.zig").ActivationCandidate {
-            try std.testing.expect(prefix == null);
+            try std.testing.expectEqualStrings("hourly_", prefix.?);
             self.scans += 1;
             return .{ .id = self.scans, .target = .{ .table = "eligible" } };
         }
     };
-    inline for ([_]Cursor.Selection{ .recover, .fresh, .migrate }) |selection| {
+    inline for (.{ .{ Cursor.Selection.recover, "" }, .{ Cursor.Selection.fresh, "" }, .{ Cursor.Selection.recover, "hourly_*" } }) |fixture| {
+        const selection = fixture[0];
+        const name = fixture[1];
         var store = Store{};
         var cursor = Cursor{};
         if (selection == .fresh) {
             for (1..4) |id| {
-                const work = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, "")).?;
+                const work = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, name)).?;
                 try std.testing.expectEqual(id, work.initialize);
             }
             try std.testing.expectEqual(0, cursor.pending);
@@ -23844,17 +23832,17 @@ test "statement frontier legacy replay advances catalog across full receipt page
             continue;
         }
         for (1..3) |step| {
-            const result = try cursor.next(std.testing.allocator, &store, 1, 0, selection, "");
-            if (selection == .recover) {
+            const result = try cursor.next(std.testing.allocator, &store, 1, 0, selection, name);
+            if (name.len == 0) {
                 try std.testing.expect(result == null);
             } else {
                 try std.testing.expectEqual(@as(?u64, step), result.?.start.id);
             }
             try std.testing.expectEqual(step * 32, cursor.pending);
         }
-        const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, "")).?;
+        const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, selection, name)).?;
         try std.testing.expectEqual(66, pending.recover_pending);
-        try std.testing.expectEqual(@as(usize, if (selection == .recover) 0 else 2), store.scans);
+        try std.testing.expectEqual(@as(usize, if (name.len == 0) 0 else 2), store.scans);
     }
 }
 

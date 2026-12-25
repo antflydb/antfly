@@ -2176,31 +2176,17 @@ fn cloneRoutePlanForWireUntil(
     plan: api_table_catalog.CatalogRoutePlan,
     deadline_ns: u64,
 ) !metadata_api.CatalogRoutePlan {
-    const budget = api_table_catalog.RoutingBudget.init(deadline_ns);
-    try budget.checkpoint();
-    const groups = try alloc.alloc(metadata_api.CatalogGroupRoute, plan.groups.len);
-    errdefer alloc.free(groups);
-    for (plan.groups, groups, 0..) |source_group, *target_group, index| {
-        try budget.checkpointIndex(index);
-        target_group.* = .{
-            .group_id = source_group.group_id,
-            .range_id = source_group.range_id,
-            .identity_namespace = .{
-                .table_id = source_group.identity_namespace.table_id,
-                .shard_id = source_group.identity_namespace.shard_id,
-                .range_id = source_group.identity_namespace.range_id,
-            },
-        };
-    }
-    try budget.checkpoint();
-    return .{
+    const wire = metadata_api.CatalogRoutePlan{
         .metadata_group_id = plan.metadata_group_id,
         .metadata_incarnation = plan.metadata_incarnation,
         .catalog_revision = plan.catalog_revision,
         .table_id = plan.table_id,
         .topology_epoch = plan.topology_epoch,
-        .groups = groups,
+        .requires_statement_timeline = plan.requires_statement_timeline,
+        .statement_timeline = plan.statement_timeline,
+        .groups = plan.groups,
     };
+    return wire.cloneForServing(alloc, api_table_catalog.RoutingBudget.init(deadline_ns));
 }
 
 pub const MetadataHttpServer = struct {
@@ -6125,6 +6111,47 @@ fn deriveGroupId(table_name: []const u8, key: []const u8, seed: u64, reserved: u
 
 fn jsonBodyOrEmptyObject(body: []const u8) []const u8 {
     return if (body.len == 0) "{}" else body;
+}
+
+test "metadata route wire conversion preserves activation and native execution" {
+    const a = std.testing.allocator;
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    var groups = [_]api_table_catalog.CatalogGroupRoute{.{
+        .group_id = 7001,
+        .range_id = 71,
+        .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 71 },
+    }};
+    var plan = api_table_catalog.CatalogRoutePlan{
+        .metadata_group_id = 91,
+        .metadata_incarnation = @as([32]u8, @splat('a')),
+        .catalog_revision = 12,
+        .table_id = 7,
+        .topology_epoch = 8,
+        .groups = &groups,
+    };
+    var legacy = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer legacy.deinit(a);
+    const bytes = try std.json.Stringify.valueAlloc(a, legacy, .{});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "statement_timeline") == null);
+    plan.requires_statement_timeline = true;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, cloneRoutePlanForWireUntil(a, plan, deadline));
+    const Timeline = @typeInfo(@FieldType(metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
+    plan.statement_timeline = try Timeline.derive(plan.metadata_incarnation.?, plan.table_id, 4);
+    var active = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer active.deinit(a);
+    const encoded = try std.json.Stringify.valueAlloc(a, active, .{});
+    defer a.free(encoded);
+    const decoded = try std.json.parseFromSlice(metadata_api.CatalogRoutePlan, a, encoded, .{});
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value.requires_statement_timeline);
+    try std.testing.expectEqualDeep(plan.statement_timeline, decoded.value.statement_timeline);
+    plan.statement_timeline = null;
+    plan.requires_statement_timeline = false;
+    groups[0].execution = .{ .native_local = .{ .kind = .unlogged, .owner_node_id = 7, .owner_store_id = 8, .generation_instance = @splat(9), .data_generation = 10 } };
+    var native = try cloneRoutePlanForWireUntil(a, plan, deadline);
+    defer native.deinit(a);
+    try std.testing.expectEqualDeep(groups[0].execution, native.groups[0].execution);
 }
 
 test "metadata route wire conversion preserves its absolute deadline" {

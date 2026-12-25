@@ -721,6 +721,62 @@ test "retained read client search cohort completion probes preserve each activat
     }
 }
 
+test "retained read client search cohort direct route misses pending projections on both transports" {
+    const Fixture = struct {
+        pending: *RoutingGeneration,
+        current: *RoutingGeneration,
+        confirmations: usize = 0,
+
+        fn acquire(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (authoritative) self.confirmations += 1;
+            const gen = if (authoritative) self.current else self.pending;
+            gen.retain();
+            return gen;
+        }
+        fn eventual(ptr: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.pending.indexed.snapshot.value;
+        }
+        fn authoritativeSnapshot(ptr: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.confirmations += 1;
+            return self.current.indexed.snapshot.value;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    };
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+    const pending = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+    defer pending.release();
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 1);
+    const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer live.release();
+    for ([_]bool{ true, false }) |indexed| {
+        var fixture = Fixture{ .pending = pending, .current = live };
+        const base = CatalogSource{ .ptr = &fixture, .vtable = &.{
+            .admin_snapshot = emptyAdminSnapshot,
+            .free_admin_snapshot = emptyFreeAdminSnapshot,
+            .routing_snapshot = Fixture.eventual,
+            .linearizable_routing_snapshot = Fixture.authoritativeSnapshot,
+            .free_routing_snapshot = Fixture.free,
+        } };
+        var routing = try base.routingSource();
+        if (indexed) routing.acquire_generation = Fixture.acquire;
+        var result = try resolveRoute(a, routing, "docs", .all_ranges, null);
+        defer result.deinit(a);
+        try std.testing.expect(result == .found);
+        try std.testing.expect(result.found.requires_statement_timeline);
+        try std.testing.expectEqualDeep(tables[0].statement_timeline, result.found.statement_timeline);
+        try std.testing.expectEqual(1, fixture.confirmations);
+        fixture.current = pending;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, resolveRoute(a, routing, "docs", .all_ranges, null));
+        try std.testing.expectEqual(2, fixture.confirmations);
+    }
+}
+
 test "retained read client search cohort confirms a newer pinned activation against the same authority" {
     const Fixture = struct {
         cached: *RoutingGeneration,
@@ -3467,6 +3523,9 @@ fn resolveRouteObserved(
             defer session.deinit();
             const plan = session.routePlan(alloc, table_name, query, budget) catch |err| switch (err) {
                 error.CatalogRoutingSnapshotTimeout => return .timed_out,
+                // A pending cached range is not a serving route. Confirm
+                // activation once before returning a negative observation.
+                error.StorageReadTemporarilyUnavailable => if (!authoritative) continue else return err,
                 else => return err,
             };
             if (plan) |value| return .{ .found = value };
@@ -3482,6 +3541,7 @@ fn resolveRouteObserved(
     const budget = RoutingBudget{ .deadline_ns = deadline_ns, .io = routing.io };
     const eventual_plan = routePlanFromSnapshotWithBudget(alloc, eventual.value, table_name, query, budget) catch |err| switch (err) {
         error.CatalogRoutingSnapshotTimeout => return .timed_out,
+        error.StorageReadTemporarilyUnavailable => null,
         else => return err,
     };
     if (eventual_plan) |plan| {
@@ -3602,7 +3662,7 @@ pub fn routePlanFromSnapshotWithBudget(
 }
 
 fn requireServingTable(table: *const metadata_table_manager.TableRecord) !void {
-    if (table.requires_statement_timeline and table.statement_timeline == null)
+    if (table.awaitingStatementTimeline())
         return error.StorageReadTemporarilyUnavailable;
 }
 

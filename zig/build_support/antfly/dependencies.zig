@@ -227,27 +227,20 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
     // Decoder rollout must precede any proposal. Recovery-only nodes
     // finish durable work but never nominate a new migration.
-    const timeline_mode = b.option(enum { off, recover, fresh, migrate }, "statement-timeline", "Distributed statement timeline rollout (off, recover, fresh for marked tables only, migrate for eligible legacy tables too)") orelse .off;
+    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timeline rollout (off, recover, fresh for marked tables only)") orelse .off;
     const qualification_table = b.option([]const u8, "statement-qualification-table", "Activate a named table or hourly_* in an isolated Raft qualification cluster") orelse "";
     if (qualification_table.len != 0 and (!std.mem.startsWith(u8, qualification_table, "hourly_") or qualification_table.len > 96))
         @panic("statement qualification requires a dedicated hourly_ fixture table");
     if (qualification_table.len != 0 and timeline_mode != .off)
-        @panic("isolated qualification cannot be combined with production migration");
+        @panic("isolated qualification cannot be combined with production activation");
     production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off or qualification_table.len != 0);
-    production_build_options.addOption(bool, "statement_migrate", timeline_mode == .migrate);
     production_build_options.addOption(bool, "statement_fresh", timeline_mode == .fresh);
     production_build_options.addOption([]const u8, "statement_qualification_table", qualification_table);
-    // Fresh CREATE already marks mounted tables. The corresponding owner
-    // installer is mandatory, even without the legacy nomination switch.
-    const mounted_migration = b.option(bool, "statement-mounted-migration", "Qualify timeline initialization on mounted owners without split support") orelse false;
-    if (mounted_migration and timeline_mode != .fresh and timeline_mode != .migrate)
-        @panic("mounted statement migration requires -Dstatement-timeline=fresh or migrate");
-    production_build_options.addOption(bool, "statement_mounted_migration", timeline_mode == .fresh or mounted_migration or qualification_table.len != 0);
-    // Observe the automatic migration path without changing table selection
-    // or enabling qualification fault injection in that binary.
+    // Fresh CREATE covers both consensus implementations. Recovery
+    // always derives the participant protocol from the durable intent.
     const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
-    // Recovery and migration must run the same WAL worker policy as
-    // qualification. Allow the off control to isolate migration overhead.
+    // Recovery and fresh activation must run the same WAL worker policy as
+    // qualification. Allow the off control to isolate activation overhead.
     const ordered_apply = b.option(bool, "statement-ordered-apply", "Use ordered WAL workers even with timeline rollout disabled") orelse false;
     production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply or trace_terminal or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);

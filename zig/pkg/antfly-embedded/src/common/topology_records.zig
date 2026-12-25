@@ -110,6 +110,12 @@ pub const TableRecord = struct {
         }
     };
 
+    /// Catalog existence precedes activation. Only the completed timeline
+    /// permits a marked table to serve or acknowledge CREATE as ready.
+    pub fn awaitingStatementTimeline(self: *const TableRecord) bool {
+        return self.requires_statement_timeline and self.statement_timeline == null;
+    }
+
     pub fn eligibleForFreshTimeline(self: TableRecord) bool {
         return self.storage.engine == .local and self.storage_migration == null and
             self.sql_persistence == null and self.sql_materialized_view_id == null and

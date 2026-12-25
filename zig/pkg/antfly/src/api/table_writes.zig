@@ -8522,6 +8522,17 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?void {
         const local_source = self.groupLocalWriteSource() orelse
             return error.StorageKernelOwnerUnavailable;
+        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
+        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
+        // CREATE installs structure before a marked table can serve.
+        // An empty or pre-activation placement is work for the durable
+        // structural queue. Waiting for a serving route here makes the
+        // installer depend on its own completion.
+        if (placement) |*snapshot| {
+            const table = tables_api.findTableByName(snapshot, table_name) orelse
+                return error.StorageKernelReconcilePending;
+            if (table.awaitingStatementTimeline()) return error.StorageKernelReconcilePending;
+        }
         const group_ids = try resolveCatalogGroupsEventually(
             alloc,
             self.catalog,
@@ -8533,8 +8544,6 @@ pub const ProvisionedTableWriteSource = struct {
         );
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
-        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
-        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
         var local_groups = if (placement) |*snapshot|
             try self.localStructuralGroups(alloc, snapshot, tables_api.findTableByName(snapshot, table_name) orelse return error.StorageKernelReconcilePending)
         else

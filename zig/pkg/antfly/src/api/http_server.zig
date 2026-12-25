@@ -13038,9 +13038,11 @@ pub const ApiHttpServer = struct {
             legacy = (try self.source.adminSnapshot()) orelse return null;
             snapshot = legacy.?;
         }
-        if (tables_api.findTableByName(&snapshot, table_name) == null) return null;
+        const record = tables_api.findTableByName(&snapshot, table_name) orelse return null;
+        // Pending CREATE observers need only metadata. Probing a serving
+        // reader before its timeline exists would itself fail admission.
         var storage_status_buf: [1]tables_api.TableStorageStatus = undefined;
-        const storage_statuses = if (include_runtime) try self.bestEffortSingleTableStorageStatuses(table_name, &snapshot, &storage_status_buf) else null;
+        const storage_statuses = if (include_runtime and !record.awaitingStatementTimeline()) try self.bestEffortSingleTableStorageStatuses(table_name, &snapshot, &storage_status_buf) else null;
         const observed: []table_reads.ObservedDynamicFieldCapabilitySet = if (storage_statuses != null) self.bestEffortObservedDynamicFieldCapabilitySets(table_name) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => &.{},
@@ -14119,8 +14121,13 @@ pub const ApiHttpServer = struct {
         const poll_interval_ns = 50 * std.time.ns_per_ms;
         const start_ns = platform_time.monotonicNs();
         while (true) {
-            const exists = try self.tableExists(table_name);
-            if ((expected == .present and exists) or (expected == .absent and !exists)) return;
+            {
+                var projection = try self.source.adminSnapshot();
+                defer if (projection) |*snapshot| self.source.freeAdminSnapshot(snapshot);
+                const table = if (projection) |*snapshot| tables_api.findTableByName(snapshot, table_name) else null;
+                if (expected == .absent and table == null) return;
+                if (expected == .present and table != null and !table.?.awaitingStatementTimeline()) return;
+            }
             if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
             sleepNs(poll_interval_ns);
         }
@@ -14245,8 +14252,8 @@ pub const ApiHttpServer = struct {
     }
 
     fn metadataOnlyTableReady(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
-        _ = tables_api.findTableByName(snapshot, table_name) orelse return false;
-        return snapshot.stores.len == 0 and snapshot.placement_intents.len == 0;
+        const table = tables_api.findTableByName(snapshot, table_name) orelse return false;
+        return !table.awaitingStatementTimeline() and snapshot.stores.len == 0 and snapshot.placement_intents.len == 0;
     }
 
     pub fn waitForMetadataProjection(

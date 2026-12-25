@@ -480,6 +480,7 @@ pub const AdminSnapshot = struct {
     pub const Readiness = enum { quorum, all };
 
     pub fn tableReady(snapshot: *const AdminSnapshot, table: *const table_manager.TableRecord, required: Readiness) bool {
+        if (table.awaitingStatementTimeline()) return false;
         if (table.storage.engine == .object or table.sql_persistence != null) return true;
         var has_range = false;
         for (snapshot.ranges) |range| {
@@ -706,6 +707,48 @@ pub const CatalogRoutePlan = struct {
     table_id: u64,
     topology_epoch: u64,
     groups: []CatalogGroupRoute,
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(CatalogRouteFence, "statement_timeline") = null,
+
+    // Preserve the old wire shape for tables without an activation policy.
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (comptime std.mem.eql(u8, field, "requires_statement_timeline")) return !self.requires_statement_timeline;
+        return (comptime std.mem.eql(u8, field, "statement_timeline")) and self.statement_timeline == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    /// Validate the table once, even for table-only lookups with no groups.
+    /// Both ends of the RPC must preserve the complete execution descriptor.
+    pub fn cloneForServing(self: @This(), alloc: std.mem.Allocator, budget: anytype) !@This() {
+        try budget.checkpoint();
+        if (self.requires_statement_timeline and self.statement_timeline == null)
+            return error.StorageReadTemporarilyUnavailable;
+        if (self.statement_timeline) |timeline| try timeline.requireAuthority(self.metadata_incarnation, self.table_id);
+        var result = self;
+        result.groups = try alloc.alloc(CatalogGroupRoute, self.groups.len);
+        errdefer alloc.free(result.groups);
+        for (self.groups, result.groups, 0..) |group, *target, index| {
+            try budget.checkpointIndex(index);
+            if (group.identity_namespace.table_id != self.table_id or group.group_id == 0)
+                return error.InvalidCatalogRouteResponse;
+            try group.execution.validate();
+            if (self.statement_timeline != null and group.execution != .replicated)
+                return error.InvalidCatalogRouteResponse;
+            target.* = group;
+        }
+        try budget.checkpoint();
+        return result;
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.groups);

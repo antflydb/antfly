@@ -43602,31 +43602,16 @@ fn cloneRoutePlanFromWireWithBudget(
     plan: antfly.metadata_api.CatalogRoutePlan,
     budget: antfly.public_api.table_catalog.RoutingBudget,
 ) !antfly.public_api.table_catalog.CatalogRoutePlan {
-    try budget.checkpoint();
-    const groups = try alloc.alloc(antfly.public_api.table_catalog.CatalogGroupRoute, plan.groups.len);
-    errdefer alloc.free(groups);
-    for (plan.groups, groups, 0..) |source_group, *target_group, index| {
-        // This is a primitive copy, so checking once per bounded batch
-        // preserves prompt cancellation without a clock read per route.
-        try budget.checkpointIndex(index);
-        target_group.* = .{
-            .group_id = source_group.group_id,
-            .range_id = source_group.range_id,
-            .identity_namespace = .{
-                .table_id = source_group.identity_namespace.table_id,
-                .shard_id = source_group.identity_namespace.shard_id,
-                .range_id = source_group.identity_namespace.range_id,
-            },
-        };
-    }
-    try budget.checkpoint();
+    const owned = try plan.cloneForServing(alloc, budget);
     return .{
-        .metadata_group_id = plan.metadata_group_id,
-        .metadata_incarnation = plan.metadata_incarnation,
-        .catalog_revision = plan.catalog_revision,
-        .table_id = plan.table_id,
-        .topology_epoch = plan.topology_epoch,
-        .groups = groups,
+        .metadata_group_id = owned.metadata_group_id,
+        .metadata_incarnation = owned.metadata_incarnation,
+        .catalog_revision = owned.catalog_revision,
+        .table_id = owned.table_id,
+        .topology_epoch = owned.topology_epoch,
+        .requires_statement_timeline = owned.requires_statement_timeline,
+        .statement_timeline = owned.statement_timeline,
+        .groups = owned.groups,
     };
 }
 
@@ -47892,7 +47877,8 @@ const RemoteMetadataSource = struct {
                 query,
                 antfly.public_api.table_catalog.RoutingBudget.initIo(optimistic_deadline_ns, self.io),
             ) catch |err| switch (err) {
-                error.CatalogRoutingSnapshotTimeout => break :optimistic_loop,
+                // A follower may still have the pre-activation table.
+                error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => break :optimistic_loop,
                 else => return err,
             };
             if (optimistic_plan) |plan| {
@@ -74000,6 +73986,25 @@ fn consumerTests() type {
             defer cloned.deinit(std.testing.allocator);
             try std.testing.expectEqual(@as(usize, 2), cloned.groups.len);
             try std.testing.expectEqual(@as(u64, 7002), cloned.groups[1].group_id);
+            const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+            var active = wire_plan;
+            active.metadata_incarnation = @as([32]u8, @splat('a'));
+            active.requires_statement_timeline = true;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, cloneRoutePlanFromWireUntil(std.testing.allocator, active, deadline));
+            const Timeline = @typeInfo(@FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
+            active.statement_timeline = try Timeline.derive(active.metadata_incarnation.?, active.table_id, 4);
+            var current = try cloneRoutePlanFromWireUntil(std.testing.allocator, active, deadline);
+            defer current.deinit(std.testing.allocator);
+            try std.testing.expect(current.requires_statement_timeline);
+            try std.testing.expectEqualDeep(active.statement_timeline, current.statement_timeline);
+            active.metadata_incarnation = @as([32]u8, @splat('b'));
+            try std.testing.expectError(error.InvalidStatementTimeline, cloneRoutePlanFromWireUntil(std.testing.allocator, active, deadline));
+            groups[0].execution = .{ .native_local = .{ .kind = .unlogged, .owner_node_id = 7, .owner_store_id = 8, .generation_instance = @splat(9), .data_generation = 10 } };
+            var native_plan = wire_plan;
+            native_plan.groups = groups[0..1];
+            var native = try cloneRoutePlanFromWireUntil(std.testing.allocator, native_plan, deadline);
+            defer native.deinit(std.testing.allocator);
+            try std.testing.expectEqualDeep(groups[0].execution, native.groups[0].execution);
             try std.testing.expectError(
                 error.CatalogRoutingSnapshotTimeout,
                 cloneRoutePlanFromWireUntil(
