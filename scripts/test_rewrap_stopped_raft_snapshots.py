@@ -1,0 +1,225 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+import sys
+
+import pytest
+
+import rewrap_stopped_raft_snapshots as rotation
+from recovery.key_dependency import snapshot_identity
+from test_collect_raft_snapshot_inventory import voter
+
+
+@pytest.fixture
+def stopped(tmp_path, monkeypatch):
+    root, owner, scope = voter(tmp_path, 4)
+    args = [
+        "--antfly",
+        sys.executable,
+        "--root",
+        str(root),
+        "--owner",
+        owner,
+        "--transfer-scope",
+        scope,
+        "--wal",
+    ]
+    for i, name in enumerate(("old", "new", "transfer"), start=1):
+        path = tmp_path / name
+        path.write_text(
+            json.dumps(dict(active=name, keys=[dict(id=name, key=f"{i:02x}" * 32)]))
+        )
+        path.chmod(0o600)
+        if i == 3:
+            args.append("--transfer-keyring")
+        args.append(str(path))
+    writes = []
+
+    def native(command, timeout):
+        _, _, op, path, *rest = command
+        assert rest[-6:-2] == [
+            "--transfer-keyring",
+            tmp_path / "transfer",
+            "--transfer-scope",
+            scope,
+        ]
+        changed = op == "rewrap-raft-snapshot"
+        if changed:
+            writes.append(path)
+            candidate = path.with_suffix(".stage")
+            candidate.write_bytes(path.read_bytes() + b"rotated")
+            candidate.replace(path)
+        ring = "new" if path.read_bytes().endswith(b"rotated") else "old"
+        assert rest[2 if changed else 1].name == ring
+        suite = "aes256-gcm"
+        row = dict(
+            format="raft_snapshot",
+            owner=owner,
+            index=27,
+            term=2,
+            changed=changed,
+            wrapping_key_id=ring,
+            transfer_scope=scope,
+            cipher=suite,
+            envelope_cipher=suite,
+            digest="aa" * 32,
+            ciphertext_digest="bb" * 32,
+            size_bytes=path.stat().st_size,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            transfer_materialization="cd" * 16,
+            primary_key_id=None,
+            frozen_key_id=None,
+            witness_key_id=None,
+            payload_key_id="transfer",
+        )
+        identity, member = snapshot_identity(row)
+        dep = row["key_dependency"] = dict(
+            version=1,
+            role="raft_snapshot",
+            scope=identity,
+            member=member,
+            revision=1,
+            key_reference=ring,
+            key_version=None,
+            cipher=suite,
+            recovery="cold_reopen_and_read",
+        )
+        absent = dict(primary=None, frozen=None, witness=None)
+        row["transfer_ciphers"] = dict(
+            absent, payload=dict(cipher=suite, envelope_cipher=suite)
+        )
+        row["transfer_dependencies"] = dict(
+            absent,
+            payload=dict(
+                dep,
+                role="raft_transfer_payload",
+                scope="antfly/data-raft/apply-snapshot/v1",
+                member=f"{scope}/group-17/index-27",
+                key_reference="transfer",
+            ),
+        )
+        return row
+
+    monkeypatch.setattr(rotation, "native_report", native)
+    plan = tmp_path / "plan"
+    receipt = rotation.run(args)
+    assert len(receipt["pending"]) == 2 and not writes
+    plan.write_text(json.dumps(receipt))
+    args.extend(
+        [
+            "--plan",
+            str(plan),
+            "--expect-plan-sha256",
+            hashlib.sha256(plan.read_bytes()).hexdigest(),
+        ]
+    )
+    return root, args, writes
+
+
+def test_resume_each_retained_name(stopped):
+    root, args, writes = stopped
+    for count in (1, 0, 0):
+        result = rotation.run([*args, "--advance"])
+        assert len(result["pending"]) == count
+        assert rotation.run(args) == result
+    assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scope",
+        "plan",
+        "key",
+        "wal",
+        "missing",
+        "extra",
+        "last_transfer",
+        "replaced_cut",
+    ],
+)
+def test_full_preflight_before_first_write(stopped, tmp_path, monkeypatch, change):
+    root, args, writes = stopped
+    active = root / "snapshots/state-27-2.snap"
+    if change == "scope":
+        args[args.index("--transfer-scope") + 1] = "ab" * 16
+    elif change == "plan":
+        args[-1] = "01" * 32
+    elif change == "key":
+        (tmp_path / "transfer").write_bytes((tmp_path / "old").read_bytes())
+    elif change == "wal":
+        (root / "raft-log/state-wal/wal/0001.log").touch()
+    elif change == "missing":
+        active.unlink()
+    elif change == "extra":
+        (active.parent / "retained" / ("cd" * 32 + ".snap")).hardlink_to(active)
+    else:
+        real = rotation.native_report
+
+        def inspect(command, timeout):
+            row = real(command, timeout)
+            if command[3] == active:
+                if change == "last_transfer":
+                    row["transfer_dependencies"]["payload"]["member"] = "other"
+                else:
+                    row["ciphertext_digest"] = "ff" * 32
+            return row
+
+        monkeypatch.setattr(rotation, "native_report", inspect)
+    with pytest.raises(ValueError):
+        rotation.run([*args, "--advance"])
+    assert writes == []
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_batched_resume_after_atomic_replace(stopped, monkeypatch, interrupt):
+    root, args, writes = stopped
+    real = rotation.native_report
+
+    def fail_after_rename(command, timeout):
+        receipt = real(command, timeout)
+        if receipt["changed"]:
+            raise TimeoutError
+        return receipt
+
+    advance = [*args, "--advance", "--batch-size", "2"]
+    if interrupt:
+        with monkeypatch.context() as patch:
+            patch.setattr(rotation, "native_report", fail_after_rename)
+            with pytest.raises(TimeoutError):
+                rotation.run(advance)
+        assert len(rotation.run(args)["pending"]) == 1
+    result = rotation.run(advance)
+    assert result["pending"] == []
+    assert rotation.run(advance) == result
+    assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+
+
+def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
+    root, args, writes = stopped
+    real = rotation.native_report
+
+    def change_next(command, timeout):
+        receipt = real(command, timeout)
+        if receipt["changed"]:
+            (root / "snapshots/state-27-2.snap").write_bytes(b"changed")
+        return receipt
+
+    monkeypatch.setattr(rotation, "native_report", change_next)
+    with pytest.raises(ValueError, match="changed during rotation"):
+        rotation.run([*args, "--advance", "--batch-size", "2"])
+    assert len(writes) == 1

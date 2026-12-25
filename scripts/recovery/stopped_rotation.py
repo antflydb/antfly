@@ -38,6 +38,17 @@ from .retained_inventory import directory_envelope_members
 from .quepaxa_journals import check_result_journals, require_transfer_coverage
 
 
+def approved_plan(args, pins, family):
+    plan_pins = pin_file(args.plan)
+    pins.update(plan_pins)
+    raw = read_bytes(plan_pins, limit=16 * 1024 * 1024)
+    require(
+        hashlib.sha256(raw).hexdigest() == args.expect_plan_sha256,
+        f"unapproved {family} plan",
+    )
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
 def reconcile_logged(
     args,
     root,
@@ -82,14 +93,7 @@ def reconcile_logged(
     )
     before = {}
     if args.plan:
-        plan_pins = pin_file(args.plan)
-        pins.update(plan_pins)
-        raw = read_bytes(plan_pins, limit=16 * 1024 * 1024)
-        require(
-            hashlib.sha256(raw).hexdigest() == args.expect_plan_sha256,
-            f"unapproved {family} plan",
-        )
-        plan = json.loads(raw, object_pairs_hook=unique_fields)
+        plan = approved_plan(args, pins, family)
         before = plan.pop("stores")
     require(
         all(not p.resolve(strict=True).is_relative_to(root) for p in pins),

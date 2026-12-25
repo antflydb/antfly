@@ -12048,6 +12048,42 @@ file. A wrong key or scope fails either operation. Record the returned
 envelope. A receipt obtained without the paired flags cannot establish
 which transfer keys are safe to retire.
 
+For a stopped data voter with a common transfer scope, plan every live
+and retained snapshot name together. Use the physical
+`group-<group>/node-<node>` directory. Keep the three independent local
+keyrings and the plan outside that directory. The current and transfer
+keyrings can include historical keys. Supply only the successor key in
+the new WAL keyring.
+
+```sh
+rotate_snapshots() {
+  python3 scripts/rewrap_stopped_raft_snapshots.py --antfly "$binary" \
+    --root "$node_root" --owner "$owner" --wal "$old" "$new" \
+    --transfer-keyring "$transfer_ring" --transfer-scope "$scope" "$@"
+}
+rotate_snapshots > "$plan"
+```
+
+Review the roster, keyring identities and transfer dependencies. Record
+the SHA-256 of the approved plan independently. Keep the original plan
+unchanged for the entire operation. Repeat the following step until the
+returned `pending` list is empty.
+
+```sh
+rotate_snapshots --plan "$plan" --expect-plan-sha256 "$approved_sha256" \
+  --advance --batch-size 8
+```
+
+Each invocation checks all names before writing. The batch size defaults
+to one and accepts up to 128 names. Omitting `--advance` reports progress
+without writing. After interruption, repeat the approved step. The command
+authenticates completed replacements with the successor key and compares
+their frame and transfer commitments with the original plan. Changes to
+the voter mount, WAL, keyrings or snapshot roster require investigation.
+Finish the snapshot plan before rotating the WAL directory. Collect fresh
+retirement evidence after both operations. An empty queue only establishes
+completion for the snapshot names on this voter.
+
 Rewrap `raft-log/state-wal` with `storage rewrap-directory-primary`
 separately. Replacing one name leaves other hard links on their original
 key. If interrupted, check every name and finish the rotation before

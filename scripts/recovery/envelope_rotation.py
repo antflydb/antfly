@@ -134,6 +134,38 @@ def read_ring(path, pins, *, historical=False):
     return pin, keys
 
 
+def raft_snapshot_command(
+    binary, path, item, keyring, transfer, limit, *, successor=None
+):
+    """Keep nested transfer verification identical during rotation and retirement."""
+    require(
+        ("transfer_scope" in item) == (transfer is not None),
+        "incomplete transfer identity",
+    )
+    require(
+        successor is None or transfer is not None,
+        "rotation requires transfer verification",
+    )
+    command = [
+        binary,
+        "storage",
+        "verify-raft-snapshot" if successor is None else "rewrap-raft-snapshot",
+        path,
+        item["owner"],
+        keyring,
+    ]
+    if successor is not None:
+        command.append(successor)
+    command.extend((str(item["index"]), str(item["term"])))
+    if transfer is not None:
+        command.extend(
+            ("--transfer-keyring", transfer, "--transfer-scope", item["transfer_scope"])
+        )
+    if limit is not None:
+        command.extend(("--max-input-bytes", str(limit)))
+    return command
+
+
 def verification_command(binary, path, owner, keyring):
     return [
         binary,

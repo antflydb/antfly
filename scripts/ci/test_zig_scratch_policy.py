@@ -4293,14 +4293,25 @@ class StorageKeyPolicy(unittest.TestCase):
                     and node.module == "recovery.stopped_rotation"
                     for name in node.names
                 }
-                self.assertTrue({"run_locked", "reconcile_logged"} <= shared)
+                # Snapshot files have their own atomic replacement protocol.
+                snapshot = path.name == "rewrap_stopped_raft_snapshots.py"
+                check = "approved_plan" if snapshot else "reconcile_logged"
+                self.assertTrue({"run_locked", check} <= shared)
                 calls = [
                     node.func.id
                     for node in ast.walk(module)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 ]
                 self.assertEqual(calls.count("run_locked"), 1)
-                self.assertEqual(calls.count("reconcile_logged"), 1)
+                self.assertEqual(calls.count(check), 1)
+                if snapshot:
+                    for required in (
+                        "raft_snapshot_command",
+                        "match_raft_snapshot",
+                        "transfer_descriptors",
+                        "collect",
+                    ):
+                        self.assertEqual(calls.count(required), 1)
                 self.assertNotIn("rewrap", calls)
 
     def test_shared_recovery_modules_do_not_import_verifier_commands(self):
@@ -4308,6 +4319,7 @@ class StorageKeyPolicy(unittest.TestCase):
         direct = []
         commands = [
             "rewrap_stopped_consensus.py",
+            "rewrap_stopped_raft_snapshots.py",
             "rewrap_stopped_metadata.py",
             "rewrap_stopped_voter.py",
             "stage_native_recovery.py",

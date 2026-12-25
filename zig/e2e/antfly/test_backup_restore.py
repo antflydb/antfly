@@ -10976,8 +10976,74 @@ def _check_voter_fleet(
     return dependencies
 
 
+def _planned_snapshot_rotation(
+    binary, directory, owner, old, new, transfer, scope, reference
+):
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/rewrap_stopped_raft_snapshots.py",
+        "--antfly",
+        binary,
+        "--root",
+        directory.parent,
+        "--owner",
+        owner,
+        "--wal",
+        old,
+        new,
+        "--transfer-keyring",
+        transfer,
+        "--transfer-scope",
+        scope,
+    ]
+
+    def invoke(*args, reject=False):
+        result = subprocess.run([*command, *args], capture_output=True, timeout=60)
+        if reject:
+            assert result.returncode > 0, result.stdout
+            return
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    historical = reference.with_name(f"{secrets.token_hex(32)}.snap")
+    historical.hardlink_to(reference)
+    plan = new.parent / "snapshot-plan.json"
+    plan.write_bytes(invoke())
+    original = json.loads(plan.read_bytes())
+    pin = [
+        "--plan",
+        plan,
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+    ]
+    extra = reference.with_name(f"{secrets.token_hex(32)}.snap")
+    extra.hardlink_to(reference)
+    try:
+        invoke(*pin, "--advance", reject=True)
+    finally:
+        extra.unlink()
+    pending = original["pending"]
+    assert len(pending) >= 3
+    assert json.loads(invoke(*pin))["pending"] == pending
+    while pending:
+        progress = json.loads(invoke(*pin, "--advance", "--batch-size", "2"))
+        assert progress["pending"] == pending[2:]
+        # A fresh process can recover even if the caller lost its last receipt.
+        assert json.loads(invoke(*pin)) == progress
+        pending = progress["pending"]
+    assert json.loads(invoke(*pin, "--advance")) == progress
+    for ref, receipt in progress["snapshots"].items():
+        assert receipt["wrapping_key_id"] == progress["rings"]["successor"]["id"]
+        assert (
+            receipt["transfer_dependencies"]
+            == original["snapshots"][ref]["transfer_dependencies"]
+        )
+    historical.unlink()
+
+
 def _rotate_raft_snapshots(
-    binary, directory, owner, old, new, next_id, transfer, scope
+    binary, directory, owner, old, new, next_id, transfer, scope, *, planned=False
 ):
     active = sorted(directory.glob("state-*.snap"))
     assert active
@@ -11013,6 +11079,11 @@ def _rotate_raft_snapshots(
     # that reference independently readable until its own key is rotated.
     reference = retained / f"{secrets.token_hex(32)}.snap"
     reference.hardlink_to(active[0])
+    if planned:
+        _planned_snapshot_rotation(
+            binary, directory, owner, old, new, transfer, scope, reference
+        )
+        return reference
     wrong = new.parent / "wrong-wal.json"
     wrong.touch(mode=0o600)
     wrong.write_text(
@@ -12977,8 +13048,17 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                         == original["sha256"]
                     )
                 before = _verify_directory_key(binary, wal, owner, old, "test")
+                planned = data_voters == 5 and i == laggards[-1]
                 reference = _rotate_raft_snapshots(
-                    binary, snapshots, owner, old, new, next_id, transfer, scope
+                    binary,
+                    snapshots,
+                    owner,
+                    old,
+                    new,
+                    next_id,
+                    transfer,
+                    scope,
+                    planned=planned,
                 )
                 # Snapshot payloads and the WAL directory have separate
                 # envelopes even though both use the same wrapping keyring.
@@ -12993,7 +13073,8 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     transfer,
                     scope,
                 )
-                audit(old_paths={wal / "directory.key", reference})
+                outstanding = set() if planned else {reference}
+                audit(old_paths={wal / "directory.key"} | outstanding)
                 subprocess.run(
                     [
                         binary,
@@ -13011,11 +13092,11 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 after = _verify_directory_key(binary, wal, owner, new, next_id)
                 assert after["store_id"] == before["store_id"]
                 _verify_directory_key(binary, wal, owner, old, None)
-                audit(old_paths={reference})
+                audit(old_paths=outstanding)
                 retained = _raft_snapshot_command(
                     binary, reference, owner, old, new, transfer=transfer, scope=scope
                 )
-                assert retained["changed"]
+                assert retained["changed"] is not planned
                 assert (
                     retained["transfer_dependencies"]
                     == original["transfer_dependencies"]

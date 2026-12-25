@@ -113,6 +113,7 @@ from recovery.quepaxa_journals import (
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
+    raft_snapshot_command,
     check_voter_controls,
     require_voter_roots,
 )
@@ -1212,17 +1213,6 @@ def verify(copy, args, verified_sources, blob_reports=None):
     command = [args.antfly]
     transfer_keyring = None
     if fmt == "raft_snapshot":
-        command.extend(
-            (
-                "storage",
-                "verify-raft-snapshot",
-                source_path,
-                copy["owner"],
-                keyring,
-                str(copy["index"]),
-                str(copy["term"]),
-            )
-        )
         if "transfer_scope" in copy:
             transfer_profile = copy.get("transfer_recovery_profile")
             transfer_keyring = snapshot_transfer_keyring(args, transfer_profile)
@@ -1233,16 +1223,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     "status": "unverified",
                     "reason": "missing_recovery_configuration",
                 }
-            command.extend(
-                (
-                    "--transfer-keyring",
-                    transfer_keyring,
-                    "--transfer-scope",
-                    copy["transfer_scope"],
-                )
-            )
-        if args.max_input_bytes is not None:
-            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        command = raft_snapshot_command(
+            args.antfly,
+            source_path,
+            copy,
+            keyring,
+            transfer_keyring,
+            args.max_input_bytes,
+        )
     elif fmt == "directory_key":
         command.extend(
             (
