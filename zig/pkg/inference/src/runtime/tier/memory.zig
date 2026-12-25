@@ -6022,10 +6022,12 @@ test "a routed-expert Gemma request at its context limit is charged a layer at a
     const int4 = try estimateGptGenerationForKvPolicy(.metal, .int4, cfg, 4_300, 64, 896, .split_swa_ring);
     const f16_grown = try estimateGptGenerationForKvPolicy(.metal, .f16, cfg, 4_300, 4_000, 896, .split_swa_ring);
     try std.testing.expect(int4.kv_bytes != 0 and f16_grown.kv_bytes > served.kv_bytes);
-    // Other backends keep the pool's one row geometry and no ring.
+    // CUDA has no ring: a request this short keeps every row it writes, each
+    // layer at its own geometry, and full history is the pool's widest row.
     const cuda_ring = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .split_swa_ring);
     const cuda_full = try estimateGptGenerationForKvPolicy(.cuda, .f16, cfg, 4_300, 64, 896, .full_history);
-    try std.testing.expectEqual(cuda_full.kv_bytes, cuda_ring.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 5 * 4_400 * 4_096 + 25 * 4_400 * 8_192), cuda_ring.kv_bytes);
+    try std.testing.expectEqual(@as(usize, 30 * 4_368 * 16_384), cuda_full.kv_bytes);
 }
 
 test "the KV cap on unified memory follows the pool" {
@@ -6072,6 +6074,7 @@ test "the scratch cap on unified memory follows the pool" {
 test "a CUDA window estimate budgets each layer's own rows and fits a 262,144-token request in 8 GiB" {
     const cfg = gpt_mod.Config{
         .family = .gemma,
+        .gemma4_channel_protocol = true,
         .hidden_size = 2816,
         .num_hidden_layers = 30,
         .num_attention_heads = 16,

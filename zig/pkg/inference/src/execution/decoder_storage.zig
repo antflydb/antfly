@@ -246,9 +246,13 @@ test "a CUDA request that owns its KV alone keeps a sliding layer's window, what
     var global_only = config;
     global_only.sliding_window = 0;
     try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.cuda_device, global_only, sampled, .f16, false));
+    // The routed-expert layout has no per-layer embedding and takes the
+    // window by its channel protocol; a model with neither keeps history.
     var no_ple = config;
     no_ple.ple_hidden_size = 0;
     try std.testing.expect(!no_ple.supportsSplitSwaGlobalKvRing());
+    try std.testing.expectEqual(CapacityPolicy.full_history, routeCapacityPolicy(.cuda_device, no_ple, sampled, .f16, false));
+    no_ple.gemma4_channel_protocol = true;
     try std.testing.expectEqual(CapacityPolicy.split_swa_ring, routeCapacityPolicy(.cuda_device, no_ple, sampled, .f16, false));
 }
 
