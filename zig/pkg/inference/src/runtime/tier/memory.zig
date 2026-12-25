@@ -4224,7 +4224,7 @@ fn estimateGptGenerationWithVerification(
     // keeps the rows `deviceWindowStoreTokens` gives.
     const window_cuda_kv = kv_capacity_policy == .split_swa_ring and
         backend == .cuda and kv_dtype == .f16 and
-        config.family == .gemma and config.sliding_window > 0 and config.hasMixedSlidingAndGlobalAttentionLayers();
+        config.supportsSplitSwaGlobalKvRing();
     var kv_bytes: usize = 0;
     for (0..@as(usize, @intCast(config.num_hidden_layers))) |layer| {
         if (config.layerSharesKv(layer)) continue;

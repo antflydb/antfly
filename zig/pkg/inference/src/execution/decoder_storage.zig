@@ -83,10 +83,10 @@ pub fn cudaWindowEnabled() bool {
     return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_WINDOW", true);
 }
 
-/// A model whose sliding layers sit beside global ones. Unlike the Metal
-/// ring this needs no per-layer embedding: A4B qualifies.
+/// A model whose sliding layers sit beside global ones: the predicate the
+/// Metal ring uses.
 pub fn cudaWindowConfig(config: Config) bool {
-    return config.family == .gemma and config.sliding_window > 0 and config.hasMixedSlidingAndGlobalAttentionLayers();
+    return config.supportsSplitSwaGlobalKvRing();
 }
 
 /// The window a CUDA request's sliding layers may keep in place of their

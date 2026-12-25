@@ -1074,9 +1074,6 @@ pub const Runtime = struct {
                 decoder_storage.cudaWindowEligible(context.gpt_config.*, request.route.storage, context.kv_dtype orelse .f32),
             else => false,
         };
-        // The state starts from the Metal ring's model predicate, which
-        // leaves out models the CUDA window serves.
-        if (allow and context.cb.kind() == .cuda and self.state.total_tokens == 0) self.state.allow_swa_ring = true;
         self.state.configureKvMaxInflightTokens(inflightRows(chunk_rows, request.speculative_k), allow and request.prefilled_tokens == 0);
     }
 
