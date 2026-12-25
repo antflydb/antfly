@@ -24,6 +24,31 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+### Forwarded visibility and session recovery at `219209e6d9`
+
+On December 25 the stripped Debug server passed all 278 cases in
+`replication_matrix.py --include-recovery` on macOS arm64 in 7,403.74 seconds.
+The 139 paired workflows recorded successful calls on 241 routes. Five
+connection routes returned the expected 403 and three storage migration
+routes returned the expected 400 on both engines. The local report is
+`results/hosted-matrix-219209e6d9.json`. All roles used SHA-256
+`7616a5ca60b423fc83cfefdc83d67f4f92c653e2e4a1c24f42b35edf3d95353f`.
+
+The [forwarding test](../../e2e/antfly/test_context_sources.py) blocks
+enrichment and requires HTTP 202 with `committed_pending` under both a
+2.5-second caller deadline and the default peer deadline. After release,
+a read-index lookup must observe the generated artifact without another
+write. Three additional paired runs of grouped enrichment and SQL scope
+retirement passed all 12 cases.
+
+An injected stale session read reproduced a missed heartbeat. The
+[session fixture](../../pkg/antfly/src/metadata/remote_transaction_sessions.zig)
+also checks a rejected compare, a lost reply after apply, and renewal of
+another session in the same pass. Earlier matrix runs recorded intermittent
+SQL ownership loss, an unknown temporary-table creation outcome and a
+schema-validation admission timeout. The passing matrix does not establish
+that these historical failures all arose from the heartbeat race.
+
 ### Catalog submission and SQL lock recovery at `38c41e3c7d`
 
 On macOS 27.0.1 arm64 the stripped Debug server passed all 274 cases in
