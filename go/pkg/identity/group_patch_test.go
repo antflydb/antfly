@@ -130,6 +130,9 @@ func TestGroupPatchValidationBeforeWrite(t *testing.T) {
 		`{"op":"replace","path":"members"}`,
 		`{"op":"replace","path":"members","value":null}`,
 		`{"op":"replace","value":{"members":null}}`,
+		`{"op":"replace","value":{"members":[],"Members":[]}}`,
+		`{"op":"replace","value":{"members":[],"members":[]}}`,
+		`{"op":"add","value":{"DisplayName":"x","displayName":"y"}}`,
 		`{"op":"add","path":"members"}`,
 		`{"op":"remove","path":"members","value":null}`,
 		fmt.Sprintf(`{"op":"replace","path":"displayName","value":"Changed"},{"op":"remove","path":"members[value eq \"%s\"]","value":null}`, user.ID),
@@ -270,6 +273,21 @@ func TestParseSCIMMemberRemoval(t *testing.T) {
 		got, clear, err := ParseSCIMMemberRemoval(tc.path, json.RawMessage(tc.value))
 		if (err != nil) != tc.invalid || clear != tc.clear || !slices.Equal(got, tc.want) {
 			t.Fatalf("%s %s: got %v, clear=%t, err=%v", tc.path, tc.value, got, clear, err)
+		}
+	}
+}
+
+func TestSCIMPatchAttributes(t *testing.T) {
+	fields, err := SCIMPatchAttributes(json.RawMessage(`{"UserName":"a","ACTIVE":"False"}`))
+	if err != nil || len(fields) != 2 || fields[0].Name != "username" || fields[1].Name != "active" {
+		t.Fatal(fields, err)
+	}
+	if active, err := SCIMActive(fields[1].Value); err != nil || active {
+		t.Fatal(active, err)
+	}
+	for _, input := range []string{"null", "0", `"disabled"`} {
+		if _, err := SCIMActive(json.RawMessage(input)); err == nil {
+			t.Fatal(input)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -631,6 +632,68 @@ type operation struct {
 	Value    json.RawMessage
 }
 
+// SCIMAttribute is one field of a pathless PATCH value.
+type SCIMAttribute struct {
+	Name  string
+	Value json.RawMessage
+}
+
+// SCIMPatchAttributes decodes one nonempty object in wire order. A map
+// loses exact duplicate keys and cannot order competing case variants.
+func SCIMPatchAttributes(raw json.RawMessage) ([]SCIMAttribute, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil, ErrInvalid
+	}
+	seen := make(map[string]bool)
+	var attributes []SCIMAttribute
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, ErrInvalid
+		}
+		name := strings.ToLower(strings.TrimSpace(key))
+		if name == "" || seen[name] {
+			return nil, ErrInvalid
+		}
+		seen[name] = true
+		attr := SCIMAttribute{Name: name}
+		if err := dec.Decode(&attr.Value); err != nil {
+			return nil, ErrInvalid
+		}
+		attributes = append(attributes, attr)
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') || len(attributes) == 0 {
+		return nil, ErrInvalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrInvalid
+	}
+	return attributes, nil
+}
+
+// SCIMActive accepts JSON booleans and the quoted boolean spelling sent
+// by some identity providers. Null is never a deactivation instruction.
+func SCIMActive(raw json.RawMessage) (bool, error) {
+	switch string(bytes.TrimSpace(raw)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		if strings.EqualFold(text, "false") {
+			return false, nil
+		}
+		if strings.EqualFold(text, "true") {
+			return true, nil
+		}
+	}
+	return false, ErrInvalid
+}
+
 func decodePatch(r *http.Request) ([]operation, error) {
 	var body struct{ Operations []operation }
 	if err := decodeSCIMBody(r, &body); err != nil {
@@ -645,12 +708,12 @@ func decodePatch(r *http.Request) ([]operation, error) {
 			ops = append(ops, op)
 			continue
 		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(op.Value, &fields) != nil || len(fields) == 0 {
-			return nil, ErrInvalid
+		fields, err := SCIMPatchAttributes(op.Value)
+		if err != nil {
+			return nil, err
 		}
-		for k, v := range fields {
-			ops = append(ops, operation{op.Op, k, v})
+		for _, field := range fields {
+			ops = append(ops, operation{op.Op, field.Name, field.Value})
 		}
 	}
 	return ops, nil
@@ -812,13 +875,9 @@ func applyProfile(res *Resource, group bool, o operation) bool {
 	}
 	switch strings.ToLower(o.Path) {
 	case "active":
-		var active bool
-		if json.Unmarshal(o.Value, &active) != nil {
-			var s string
-			if json.Unmarshal(o.Value, &s) != nil || (!strings.EqualFold(s, "true") && !strings.EqualFold(s, "false")) {
-				return false
-			}
-			active = strings.EqualFold(s, "true")
+		active, err := SCIMActive(o.Value)
+		if err != nil {
+			return false
 		}
 		res.Active = &active
 		return !group
