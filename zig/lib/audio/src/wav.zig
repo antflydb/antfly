@@ -312,7 +312,8 @@ fn parseFmtPayload(payload: []const u8, endian: std.builtin.Endian) !Format {
     };
 }
 
-fn decodeInterleavedParsed(alloc: std.mem.Allocator, parsed: ParsedData) !DecodedInterleaved {
+/// Decode a borrowed, frame-aligned window to interleaved samples.
+pub fn decodeInterleavedParsed(alloc: std.mem.Allocator, parsed: ParsedData) !DecodedInterleaved {
     if (try decodeInterleavedFastPath(alloc, parsed)) |decoded| {
         return decoded;
     }

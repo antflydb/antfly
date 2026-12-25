@@ -25,6 +25,7 @@ const aiff = @import("src/aiff.zig");
 const alac = @import("src/alac.zig");
 const au = @import("src/au.zig");
 const caf = @import("src/caf.zig");
+const compact = @import("src/compact.zig");
 const conformance = @import("src/conformance.zig");
 const flac = @import("src/flac.zig");
 const imdct = @import("src/imdct.zig");
@@ -55,6 +56,7 @@ test {
     _ = alac;
     _ = au;
     _ = caf;
+    _ = compact;
     _ = conformance;
     _ = flac;
     _ = imdct;

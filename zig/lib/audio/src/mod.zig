@@ -129,6 +129,7 @@ pub const caf = caf_impl;
 pub const aac = aac_impl;
 pub const aacplus = @import("aacplus/mod.zig");
 pub const streaming = @import("streaming.zig");
+pub const compact = @import("compact.zig");
 pub const alac = alac_impl;
 pub const aiff = aiff_impl;
 pub const au = au_impl;
@@ -3810,4 +3811,18 @@ test "detect format from mime ignores type case without allocating" {
     }
     try std.testing.expectEqual(EncodedFormat.opus, detectFormatFromMime("Audio/Ogg; codecs=opus").?);
     try std.testing.expect(detectFormatFromMime("Image/Wav") == null);
+}
+
+test "compact decode writes the bounded decode's mono samples for compressed containers" {
+    const a = std.testing.allocator;
+    inline for (.{ tone_flac_bytes, tone_ogg_bytes, tone_opus_bytes }) |bytes| {
+        var reference = try decodeBounded(a, bytes, .{}, default_decode_working_bytes);
+        defer reference.deinit();
+        const planned = try compact.plan(a, bytes, .{}, reference.sample_rate);
+        try std.testing.expectEqual(reference.samples.len, planned.frames);
+        try std.testing.expectEqual(compact.codec_working_bytes, planned.working_bytes);
+        var decoded = try compact.decode(a, bytes, .{}, planned);
+        defer decoded.deinit();
+        try std.testing.expectEqualSlices(f32, reference.samples, decoded.samples);
+    }
 }

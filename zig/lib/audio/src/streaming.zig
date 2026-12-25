@@ -105,6 +105,35 @@ pub fn visit(a: std.mem.Allocator, bytes: []const u8, control: @import("work_con
         else => return error.UnsupportedStreamingAudioProfile,
     }
 }
+/// `visit` for a RIFF/WAVE body: the data chunk is converted a block of
+/// frames at a time, so no full-length interleaved copy exists.
+pub fn visitWav(a: std.mem.Allocator, bytes: []const u8, control: @import("work_control.zig").Control, sink: Sink) !void {
+    const scope = @import("work_control.zig").Scope.enter(control);
+    defer scope.deinit();
+    const parsed = try audio.wav.parseData(bytes);
+    const channels = std.math.cast(u8, parsed.channels) orelse return error.UnsupportedAudioFormat;
+    const frame_bytes = try std.math.mul(usize, parsed.format.bits_per_sample / 8, parsed.channels);
+    if (frame_bytes == 0 or parsed.format.sample_rate == 0) return error.UnsupportedAudioFormat;
+    var mono = Mono{ .a = a, .sink = sink };
+    const block_bytes = frame_bytes * 16384;
+    var offset: usize = 0;
+    while (offset < parsed.data.len) {
+        const len = @min(block_bytes, parsed.data.len - offset);
+        var window = parsed;
+        window.data = parsed.data[offset..][0..len];
+        const block = try audio.wav.decodeInterleavedParsed(a, window);
+        defer a.free(block.samples);
+        try mono.consumer().push(block.samples, parsed.format.sample_rate, channels);
+        offset += len;
+    }
+}
+/// Mono frame count and rate of a RIFF/WAVE body, from its header.
+pub fn inspectWav(bytes: []const u8) !Info {
+    const parsed = try audio.wav.parseData(bytes);
+    const frame_bytes = try std.math.mul(usize, parsed.format.bits_per_sample / 8, parsed.channels);
+    if (frame_bytes == 0 or parsed.format.sample_rate == 0) return error.UnsupportedAudioFormat;
+    return .{ .samples = parsed.data.len / frame_bytes, .sample_rate = parsed.format.sample_rate };
+}
 pub fn inspect(a: std.mem.Allocator, bytes: []const u8, control: @import("work_control.zig").Control) !Info {
     const format = audio.detectFormat(bytes) orelse return error.UnsupportedAudioFormat;
     if (format == .flac) {
