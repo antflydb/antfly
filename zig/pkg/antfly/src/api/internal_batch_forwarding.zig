@@ -37,6 +37,7 @@ pub const raft_batch_merge_proof_adoption_protocol_version = data_raft_protocol.
 const http_common = @import("../raft/transport/http_common.zig");
 
 pub const remaining_ms_header = "X-Antfly-Raft-Batch-Remaining-Ms";
+pub const previous_node_header = "X-Antfly-Raft-Batch-Previous-Node";
 pub const forwards_remaining_header = "X-Antfly-Raft-Batch-Forwards-Remaining";
 pub const campaign_allowed_header = "X-Antfly-Raft-Batch-Campaign-Allowed";
 pub const request_id_header = "X-Antfly-Raft-Request-Id";
@@ -69,11 +70,22 @@ pub const max_remaining_ms: u32 = 5_000;
 pub const Context = raft_mutation_forwarding.Context;
 
 pub fn parse(req: http_common.HttpRequest) !?Context {
-    return parseValues(
+    return parseHop(
         req.header(remaining_ms_header),
         req.header(forwards_remaining_header),
         req.header(campaign_allowed_header),
+        req.header(previous_node_header),
     );
+}
+
+pub fn parseHop(remaining: ?[]const u8, forwards: ?[]const u8, campaign: ?[]const u8, previous: ?[]const u8) !?Context {
+    const parsed = try parseValues(remaining, forwards, campaign);
+    const raw = previous orelse return parsed;
+    var hop = parsed orelse return error.InvalidRaftBatchForwardingHeaders;
+    if (raw.len == 0 or raw.len > 20) return error.InvalidRaftBatchForwardingHeaders;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return error.InvalidRaftBatchForwardingHeaders;
+    hop.previous_node_id = std.fmt.parseUnsigned(u64, raw, 10) catch return error.InvalidRaftBatchForwardingHeaders;
+    return hop;
 }
 
 pub fn parseValues(

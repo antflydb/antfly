@@ -4505,7 +4505,8 @@ pub const ApiHttpClient = struct {
         var route_deadline_buf: [10]u8 = undefined;
         var id_buf: [32]u8 = undefined;
         var scope_buf: [internal_batch_forwarding.WindowedScope.encoded_size]u8 = undefined;
-        var request_headers: [7]http_common.RequestHeader = undefined;
+        var previous_buf: [20]u8 = undefined;
+        var request_headers: [8]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
@@ -4523,6 +4524,13 @@ pub const ApiHttpClient = struct {
                 .value = if (context.campaign_allowed) "true" else "false",
             };
             header_count += 1;
+            if (context.previous_node_id) |node| {
+                request_headers[header_count] = .{
+                    .name = internal_batch_forwarding.previous_node_header,
+                    .value = try std.fmt.bufPrint(&previous_buf, "{d}", .{node}),
+                };
+                header_count += 1;
+            }
         }
         if (encoded_route_fence) |encoded| {
             request_headers[header_count] = .{
@@ -7774,6 +7782,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u32, 425), forwarding.remaining_ms);
                     try std.testing.expectEqual(@as(u8, 1), forwarding.forwards_remaining);
                     try std.testing.expect(!forwarding.campaign_allowed);
+                    try std.testing.expectEqual(@as(?u64, 101), forwarding.previous_node_id);
                     for (req.headers) |header| {
                         if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Trusted-Principal")) {
                             try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
@@ -7813,7 +7822,7 @@ fn consumerTests() type {
                 "docs",
                 "{}",
                 500,
-                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false },
+                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false, .previous_node_id = 101 },
                 &cancellation,
                 "{\"route\":true}",
             );

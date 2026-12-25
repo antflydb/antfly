@@ -5125,10 +5125,11 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
 
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         if (forwarding != null)
             return textResponse(ctx, 400, "raft batch forwarding headers require routed endpoint");
@@ -6181,10 +6182,11 @@ pub const AntflyApiHandler = struct {
         const windowed_scope = if (write_identity) |key| key.windowed_scope else null;
         if (windowed_scope) |scope| if (scope.group != params.group_id)
             return textResponse(ctx, 409, "WrongRequestScope");
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         const forwarding_context = forwarding orelse return textResponse(ctx, 400, "missing raft batch forwarding headers");
         const body = (try ctx.body()) orelse "";

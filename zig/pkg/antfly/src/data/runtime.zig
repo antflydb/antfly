@@ -508,6 +508,7 @@ const DataRaftBatchRoute = struct {
     /// leader, but must not choose another blind placement and bounce the
     /// write back to its sender. Other cache-only callers may still rotate.
     received_forwarded_request: bool = false,
+    previous_node_id: ?u64 = null,
     campaign_allowed: bool = true,
     forwards_remaining: u8 = data_raft_batch_initial_forwards,
     cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
@@ -21870,6 +21871,7 @@ pub const DataServer = struct {
                 .row_dispatch = if (fresh_rows) &dispatch else null,
                 .discovery = if (origin_lock) .catalog else .cached,
                 .received_forwarded_request = !origin_lock,
+                .previous_node_id = forwarding.previous_node_id,
                 .campaign_allowed = forwarding.campaign_allowed,
                 .forwards_remaining = forwarding.forwards_remaining,
                 .cancellation = if (cancellation_token.ptr != null) &cancellation else null,
@@ -24997,7 +24999,7 @@ pub const DataServer = struct {
             if (route.allow_remote_forward and route.forwards_remaining > 0) {
                 if (!known_leader_unreachable) {
                     if (leader_node_id) |target_node_id| {
-                        if (target_node_id != local_node_id) {
+                        if (canRelayRaftBatch(route, local_node_id, target_node_id)) {
                             const leader_base_uri = self.dataApiUriForNode(alloc, target_node_id, route, deadline_ns) catch |err| switch (err) {
                                 error.Timeout => return error.LeaderUnavailable,
                                 else => return err,
@@ -25032,10 +25034,11 @@ pub const DataServer = struct {
                                 );
                                 const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, proposal_req);
                                 defer alloc.free(body);
-                                const forwarding = self.nextDataRaftBatchForwarding(deadline_ns, route, request_campaign_consumed) orelse {
+                                var forwarding = self.nextDataRaftBatchForwarding(deadline_ns, route, request_campaign_consumed) orelse {
                                     try self.sleepDataRaftBatchLeaderRetry();
                                     continue;
                                 };
+                                forwarding.previous_node_id = local_node_id;
                                 const encoded_route_fence = if (route.write_route_fence) |fence|
                                     try std.json.Stringify.valueAlloc(alloc, fence, .{})
                                 else
@@ -25468,7 +25471,8 @@ pub const DataServer = struct {
         else
             null;
         defer if (encoded_route_fence) |encoded| alloc.free(encoded);
-        const forwarding = destination.context(self.dataRaftMonotonicNs(), deadline_ns, route) orelse return false;
+        var forwarding = destination.context(self.dataRaftMonotonicNs(), deadline_ns, route) orelse return false;
+        if (destination == .raft_placement) forwarding.previous_node_id = local_node_id;
         try self.reachDataRequestLifecycle(.{
             .phase = .remote_forward_started,
             .group_id = group_id,
@@ -25522,6 +25526,13 @@ pub const DataServer = struct {
             .table_name = table_name,
         }) catch return error.RaftBatchWriteOutcomeUnknown;
         return true;
+    }
+
+    // A placement fallback may discover that its sender has just won
+    // the election. Return the pre-proposal refusal so the sender can
+    // recheck locally instead of waiting on its own outstanding request.
+    fn canRelayRaftBatch(route: DataRaftBatchRoute, local_node_id: u64, target: u64) bool {
+        return target != local_node_id and target != route.previous_node_id;
     }
 
     fn shouldForwardRaftBatchToPlacementReplica(state: DataRaftBatchForwardState) bool {
@@ -69392,6 +69403,17 @@ fn consumerTests() type {
             const placement: DataServer.ReplicaForward = .{ .raft_placement = true };
             const direct: DataServer.ReplicaForward = .quepaxa;
             const route = DataRaftBatchRoute{ .discovery = .catalog };
+            var relayed = route;
+            relayed.received_forwarded_request = true;
+            relayed.previous_node_id = 101;
+            try std.testing.expect(!DataServer.canRelayRaftBatch(relayed, 102, 101));
+            try std.testing.expect(!DataServer.canRelayRaftBatch(relayed, 102, 102));
+            try std.testing.expect(DataServer.canRelayRaftBatch(relayed, 102, 103));
+            try std.testing.expect(DataServer.canRelayRaftBatch(route, 102, 101));
+            const batch_headers = antfly.public_api.internal_batch_forwarding;
+            try std.testing.expectError(error.InvalidRaftBatchForwardingHeaders, batch_headers.parseHop(null, null, null, "101"));
+            try std.testing.expectError(error.InvalidRaftBatchForwardingHeaders, batch_headers.parseHop("500", "1", "false", "1_01"));
+            try std.testing.expect((try batch_headers.parseHop("500", "1", "false", null)).?.previous_node_id == null);
             const late = now_ns + 58 * std.time.ns_per_ms;
             try std.testing.expect(placement.context(now_ns, late, route) == null);
             try std.testing.expectEqual(@as(u32, 8), direct.context(now_ns, late, route).?.remaining_ms);

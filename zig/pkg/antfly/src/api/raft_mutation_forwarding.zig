@@ -30,6 +30,8 @@ pub const Context = struct {
     /// Set by an in-process coordinator. Never encoded in forwarding headers
     /// or inherited by the context for a remote hop.
     locally_originated: bool = false,
+    /// Optional loop prevention for routed batches. Never grants authority.
+    previous_node_id: ?u64 = null,
 
     pub fn child(
         self: Context,
