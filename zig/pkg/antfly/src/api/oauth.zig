@@ -200,6 +200,7 @@ pub const KeyCache = struct {
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
     keys: [256]CachedKey = undefined,
+    file_digest: ?[32]u8 = null,
     loaded: bool = false,
     failed: bool = false,
     size: usize = 0,
@@ -210,6 +211,25 @@ pub const KeyCache = struct {
     failures: Counter = .init(0),
     accepted: Counter = .init(0),
     rejected: Counter = .init(0),
+
+    fn install(self: *KeyCache, keys: []const CachedKey) void {
+        @memcpy(self.keys[0..keys.len], keys);
+        self.size = keys.len;
+    }
+
+    // Local verifiers reread the file on every admission. Key parsing is
+    // shared only for identical bytes, independent of mtime or file size.
+    fn fileKey(self: *KeyCache, a: Allocator, io: std.Io, bytes: []const u8, kid: []const u8) !?VerificationKey {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.file_digest == null or !eq(u8, &digest, &self.file_digest.?)) {
+            self.install(try keySet(a, bytes));
+            self.file_digest = digest;
+        }
+        return selectKey(self.keys[0..self.size], kid);
+    }
 
     // Keep serving a known key inside its hard lifetime. Cold readers and
     // readers waiting for a newly rotated kid join the single bounded fetch.
@@ -245,8 +265,7 @@ pub const KeyCache = struct {
             self.retry_after = current +| 5;
             joined = true;
             if (result) |keys| {
-                @memcpy(self.keys[0..keys.len], keys);
-                self.size = keys.len;
+                self.install(keys);
                 self.loaded = true;
                 self.failed = false;
                 self.updated = current;
@@ -315,7 +334,7 @@ pub const Verifier = struct {
         const started = std.Io.Timestamp.now(self.io, .awake);
         const h = try readHeader(a, std.mem.sliceTo(token, '.'));
         const key = if (self.config.jwks_file) |path|
-            selectKey(try keySet(a, try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes))), h.kid)
+            try self.cache.fileKey(a, self.io, try std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(max_keys_bytes)), h.kid)
         else
             try self.cache.snapshot(a, self.io, self.config, self.fetch, h.kid, now);
         const elapsed = started.durationTo(std.Io.Timestamp.now(self.io, .awake)).toSeconds();
@@ -561,4 +580,37 @@ test "discovery is issuer bound, refreshes on a new kid and has a hard outage li
     try std.testing.expectError(error.Unauthorized, v.verify(a, token, now + 47));
     try std.testing.expectError(error.InvalidConfig, httpsAuthority("https://alice@example.org"));
     try std.testing.expectError(error.InvalidConfig, httpsAuthority("http://example.org"));
+}
+
+test "local JWKS reuses parsed keys only for matching contents" {
+    const io = std.testing.io;
+    const cache = try std.testing.allocator.create(KeyCache);
+    defer std.testing.allocator.destroy(cache);
+    cache.* = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = @embedFile("fixtures/oauth.jwks");
+    const token = @embedFile("fixtures/oauth.jwt");
+    const kid = (try readHeader(a, std.mem.sliceTo(token, '.'))).kid;
+    {
+        var first = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer first.deinit();
+        try std.testing.expect(try cache.fileKey(first.allocator(), io, keys, kid) != null);
+    }
+    // The first request's arena is gone. Hits and misses on unchanged
+    // bytes must need no parsing or per-key allocations.
+    const key = (try cache.fileKey(std.testing.failing_allocator, io, keys, kid)).?;
+    try std.testing.expect(try cache.fileKey(std.testing.failing_allocator, io, keys, "unknown") == null);
+    const c = Config{ .issuer = "https://id.example", .audience = "antfly", .jwks_file = "/keys", .mappings = &.{.{ .group = "engineering", .role = "role:reader" }} };
+    _ = try verifySelected(a, c, try RoleIndex.compile(a, c), key, token, 1700000001);
+
+    // An invalid replacement must never fall back to a previous file.
+    for (0..2) |_| try std.testing.expectError(error.SyntaxError, cache.fileKey(a, io, "}", kid));
+    const rotated = try a.dupe(u8, keys);
+    const start = std.mem.indexOf(u8, keys, kid).?;
+    rotated[start] = if (kid[0] == 'x') 'y' else 'x';
+    try std.testing.expectEqual(keys.len, rotated.len);
+    try std.testing.expect(try cache.fileKey(a, io, rotated, kid) == null);
+    try std.testing.expect(try cache.fileKey(a, io, keys, kid) != null);
 }

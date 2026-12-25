@@ -3404,7 +3404,7 @@ Choose exactly one source in `antfly.oauth.config`.
 
 | Setting | Operation |
 | --- | --- |
-| `"jwks_file": "/etc/antfly/issuer.jwks"` | Install a trusted file and replace it atomically. Each login rereads it. |
+| `"jwks_file": "/etc/antfly/issuer.jwks"` | Install a trusted file and replace it atomically. Each login rereads the file and reuses parsed keys only when the file contents match. |
 | `"discovery": true` | Fetch `/.well-known/openid-configuration` below the issuer over HTTPS. The returned issuer must match exactly and `jwks_uri` must have the same host and port. |
 | `"jwks_uri": "https://keys.example.com/jwks"` | Fetch a fixed HTTPS endpoint, including when keys use a different host. |
 
