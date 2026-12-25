@@ -24,23 +24,7 @@ const wal_client = @import("kernel_wal_client.zig");
 const data_apply_client = @import("data_raft_apply_client.zig");
 const metadata_apply_client = @import("metadata_raft_apply_client.zig");
 
-/// Direct compiled-owner fixtures lack MultiRaft's retained-Ready driver.
-/// Mirror its transient admission classification while preserving exactly the
-/// same committed body, term, and index; all semantic failures still escape.
-fn applyCommittedOwnerEntry(owner: *client.Owner, table: []const u8, body: []const u8, term: u64, index: u64) !client.Response {
-    const clock = @import("antfly_platform").time;
-    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table, body, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (clock.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
-}
+const applyCommittedOwnerEntry = @import("committed_entry_fixture.zig").apply;
 
 test "compiled ordered history grant observations preserve scope and survive reopen" {
     const a = std.testing.allocator;
@@ -2311,23 +2295,8 @@ test "opaque storage owner schedules source verification after reopen without tr
     return error.SourceVerificationDidNotRun;
 }
 
-// A committed entry is replayable at exactly this term/index. The production
-// Raft adapter normalizes a nonblocking writer lock into this retry identity;
-// maintenance can acquire that lock between any two fixture calls. Retry only
-// this admitted entry, never an ambiguous public write or a semantic rejection.
 fn applyRaftEntryEventually(owner: *client.Owner, table_name: []const u8, json: []const u8, term: u64, index: u64) !client.Response {
-    const time = @import("antfly_platform").time;
-    const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table_name, json, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (time.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
+    return @import("committed_entry_fixture.zig").applyWithin(owner, table_name, json, term, index, 5 * std.time.ns_per_s);
 }
 
 /// Status is a nonblocking observation. Only wait for temporary apply-lock

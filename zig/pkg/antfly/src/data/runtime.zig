@@ -56095,7 +56095,7 @@ fn consumerTests() type {
             try std.testing.expectEqualDeep(observed.observation, restored_cut);
             const retry_json = try antfly.public_api.table_writes.encodeStorageKernelBatchRequest(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"beta\"}" }}, .transaction = .{ .prepare = .{ .txn_id = txn_b, .topology_epoch = 1 } } });
             defer alloc.free(retry_json);
-            try std.testing.expectError(error.IntentConflict, restored.replicatedBatchAtRaftEntryJson("docs", retry_json, 1, 4));
+            try std.testing.expectError(error.IntentConflict, @import("../storage/committed_entry_fixture.zig").apply(&restored, "docs", retry_json, 1, 4));
             try std.testing.expectEqualDeep(restored_cut, try restored.raftIndexOwnerObservation(alloc, "docs", identity, .{}));
         }
 
