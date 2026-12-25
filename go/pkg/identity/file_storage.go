@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,7 +37,9 @@ func OpenFileStorage(scope StorageScope, directoryFile, grantFile, scimToken str
 	return &FileStorage{dir, &localCredentials{grantStore: grants, sessions: &memorySessions{}}}, nil
 }
 
-func (f *FileStorage) Close() error { return errors.Join(f.Directory.Close(), f.grantStore.close()) }
+func (f *FileStorage) Close() error {
+	return errors.Join(f.localCredentials.close(), f.Directory.Close())
+}
 
 // Preserve the existing ledger binding across upgrades.
 func (s StorageScope) binding() string {
@@ -46,9 +49,25 @@ func (s StorageScope) binding() string {
 type localCredentials struct {
 	*grantStore
 	sessions Sessions
+	// Keep Close separate from the ledger mutex. The session callback can
+	// itself commit a grant, and signing takes place between callbacks.
+	lifecycle sync.RWMutex
+	closed    bool
+}
+
+func (l *localCredentials) close() error {
+	l.lifecycle.Lock()
+	defer l.lifecycle.Unlock()
+	l.closed = true
+	return l.grantStore.close()
 }
 
 func (l *localCredentials) update(ctx context.Context, change func(map[string]*Device) error) error {
+	l.lifecycle.RLock()
+	defer l.lifecycle.RUnlock()
+	if l.closed {
+		return ErrUnavailable
+	}
 	var result error
 	if err := l.sessions.Update(ctx, func(m map[string]*Device) { result = change(m) }); err != nil {
 		return ErrUnavailable

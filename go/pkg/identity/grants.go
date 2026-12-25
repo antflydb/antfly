@@ -170,23 +170,26 @@ func openGrants(path, binding string) (*grantStore, error) {
 	}
 	return s, nil
 }
-func (s *grantStore) close() error { return s.lock.Unlock() }
-
-// A replay or revocation can remove a whole family even when the caller's
-// grant is rejected. Persist that transition before returning the outcome.
-func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) error {
+func (s *grantStore) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.broken {
-		return ErrUnavailable
-	}
+	// A refresh can still be preparing a signature outside the mutex.
+	// Its final update must observe shutdown before another owner can open.
+	s.broken = true
+	return s.lock.Unlock()
+}
+
+// Validate against the locked live record first. Missing grants and repeated
+// assertions must not copy or traverse the entire ledger. Only real writes
+// stage a detached snapshot and collect expired entries.
+func (s *grantStore) snapshotLocked(now time.Time) ledger {
 	next := ledger{s.data.Binding, maps.Clone(s.data.Replays), maps.Clone(s.data.Refresh)}
 	maps.DeleteFunc(next.Replays, func(_ string, t time.Time) bool { return !now.Before(t) })
 	maps.DeleteFunc(next.Refresh, func(_ string, g refreshRecord) bool { return !now.Before(g.Until) })
-	dirty, err := change(&next)
-	if !dirty {
-		return err
-	}
+	return next
+}
+
+func (s *grantStore) commitLocked(next ledger) error {
 	if len(next.Refresh)+len(next.Replays) > maxRecords {
 		return ErrUnavailable
 	}
@@ -195,35 +198,40 @@ func (s *grantStore) update(now time.Time, change func(*ledger) (bool, error)) e
 		return ErrUnavailable
 	}
 	s.data = next
-	return err
+	return nil
 }
+
 func (s *grantStore) ConsumeAssertion(ctx context.Context, key string, until time.Time) error {
-	if ctx.Err() != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken || ctx.Err() != nil {
 		return ErrUnavailable
 	}
 	now := time.Now()
 	if !validDigest(key) || !until.After(now) || until.After(now.Add(24*time.Hour)) {
 		return ErrInvalidGrant
 	}
-	return s.update(now, func(l *ledger) (bool, error) {
-		if _, found := l.Replays[key]; found {
-			return false, ErrReplay
-		}
-		l.Replays[key] = until
-		return true, nil
-	})
+	if s.data.Replays[key].After(now) {
+		return ErrReplay
+	}
+	next := s.snapshotLocked(now)
+	next.Replays[key] = until
+	return s.commitLocked(next)
 }
+
 func (s *grantStore) issue(d Device, key string, now time.Time) error {
-	return s.update(now, func(l *ledger) (bool, error) {
-		if d.UserID == "" || d.Subject == "" || !d.Expires.After(now) {
-			return false, ErrInvalidGrant
-		}
-		if _, exists := l.Refresh[key]; exists || !validDigest(key) {
-			return false, ErrInvalidGrant
-		}
-		l.Refresh[key] = refreshRecord{Family: RandomID(), Subject: d.Subject, UserID: d.UserID, Version: d.Version, Until: now.Add(RefreshLifetime)}
-		return true, nil
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return ErrUnavailable
+	}
+	at := transitionTime(now)
+	if d.UserID == "" || d.Subject == "" || !d.Expires.After(at) || !validDigest(key) || s.data.Refresh[key].Until.After(at) {
+		return ErrInvalidGrant
+	}
+	next := s.snapshotLocked(at)
+	next.Refresh[key] = refreshRecord{Family: RandomID(), Subject: d.Subject, UserID: d.UserID, Version: d.Version, Until: now.Add(RefreshLifetime)}
+	return s.commitLocked(next)
 }
 
 func (s *grantStore) RevokeRefresh(ctx context.Context, key string, now time.Time) error {
@@ -266,7 +274,7 @@ func (s *grantStore) exchange(ctx context.Context, key, replacement string, now 
 		if broken {
 			return Device{}, ErrUnavailable
 		}
-		if !observed.Until.After(now) {
+		if !observed.Until.After(transitionTime(now)) {
 			return Device{}, ErrInvalidGrant
 		}
 		if !observed.Used {
@@ -277,37 +285,38 @@ func (s *grantStore) exchange(ctx context.Context, key, replacement string, now 
 			rejected = err != nil
 		}
 	}
-	var device Device
-	err := s.update(now, func(l *ledger) (bool, error) {
-		g, ok := l.Refresh[key]
-		if !ok {
-			return false, ErrInvalidGrant
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken {
+		return Device{}, ErrUnavailable
+	}
+	at := transitionTime(now)
+	g := s.data.Refresh[key]
+	if !g.Until.After(at) || (prepare != nil && !g.Used && g != observed) {
+		return Device{}, ErrInvalidGrant
+	}
+	if g.Used || revoke || rejected {
+		// Publish retirement even when returning a replay or rejection.
+		next := s.snapshotLocked(at)
+		maps.DeleteFunc(next.Refresh, func(_ string, r refreshRecord) bool { return r.Family == g.Family })
+		if err := s.commitLocked(next); err != nil || revoke {
+			return Device{}, err
 		}
-		if prepare != nil && !g.Used && g != observed {
-			return false, ErrInvalidGrant
+		if !g.Used {
+			return Device{}, ErrInvalidGrant
 		}
-		if g.Used || revoke || rejected {
-			maps.DeleteFunc(l.Refresh, func(_ string, r refreshRecord) bool { return r.Family == g.Family })
-			if revoke {
-				return true, nil
-			}
-			if !g.Used {
-				return true, ErrInvalidGrant
-			}
-			return true, ErrReplay
-		}
-		device = g.device()
-		if _, exists := l.Refresh[replacement]; exists {
-			return false, ErrInvalidGrant
-		}
-		l.Refresh[replacement] = g
-		g.Used = true
-		g.UserID, g.Subject = "", ""
-		l.Refresh[key] = g
-		return true, nil
-	})
-	if err != nil || revoke {
+		return Device{}, ErrReplay
+	}
+	if s.data.Refresh[replacement].Until.After(at) {
+		return Device{}, ErrInvalidGrant
+	}
+	next := s.snapshotLocked(at)
+	next.Refresh[replacement] = g
+	g.Used = true
+	g.UserID, g.Subject = "", ""
+	next.Refresh[key] = g
+	if err := s.commitLocked(next); err != nil {
 		return Device{}, err
 	}
-	return device, nil
+	return next.Refresh[replacement].device(), nil
 }

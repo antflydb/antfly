@@ -47,6 +47,7 @@ func TestBrowserDeviceLogin(t *testing.T) {
 		send(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey}}})
 	})
 	cfg := Config{Issuer: "https://service.example", Audience: "db", ClientID: "client", OIDCIssuer: idp.URL}
+	cfg.Assignments = Assignments{GroupClaim: "groups", SSO: map[string]string{"on-call": "operator"}}
 	scope := StorageScope{Issuer: cfg.Issuer, Audience: cfg.Audience, ClientID: cfg.ClientID, Realm: "oidc:" + idp.URL}
 	path, secret := filepath.Join(t.TempDir(), "state"), RandomID()
 	store, err := OpenFileStorage(scope, path, path+".grants", secret)
@@ -87,6 +88,9 @@ func TestBrowserDeviceLogin(t *testing.T) {
 	service, peer := replica(), replica()
 	defer service.Close()
 	defer peer.Close()
+	if service.providerHTTP == nil || service.providerHTTP.Timeout <= 0 || idp.Client().Timeout != 0 {
+		t.Fatal("expected a bounded provider client without changing the caller's timeout")
+	}
 	scim := func(svc *Service, method, path, body string, status int) Resource {
 		t.Helper()
 		req := httptest.NewRequestWithContext(ctx, method, "/scim/v2/"+path, strings.NewReader(body))
@@ -142,14 +146,15 @@ func TestBrowserDeviceLogin(t *testing.T) {
 			t.Error("PKCE mismatch")
 		}
 		now := time.Now()
-		signed, err := jwt.Signed(signer).Claims(map[string]any{"iss": idp.URL, "aud": "client", "sub": "idp-sub", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "nonce": fields.Get("nonce")}).Serialize()
+		signed, err := jwt.Signed(signer).Claims(map[string]any{"iss": idp.URL, "aud": "client", "sub": "idp-sub", "iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "nonce": fields.Get("nonce"), "groups": []string{strings.Repeat("x", 50000), "on-call", "on-call"}}).Serialize()
 		if err != nil {
 			t.Error(err)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		send(w, 200, map[string]string{"id_token": signed, "access_token": "opaque", "token_type": "Bearer"})
 	})
-	callback := httptest.NewRequestWithContext(ctx, "GET", "/callback?code=abc&state="+fields.Get("state"), nil)
+	// Browser requests do not inherit the discovery context or its TLS client.
+	callback := httptest.NewRequestWithContext(t.Context(), "GET", "/callback?code=abc&state="+fields.Get("state"), nil)
 	callback.AddCookie(redirect.Cookies()[0])
 	for _, want := range []int{200, 400} {
 		w := httptest.NewRecorder()
@@ -162,6 +167,16 @@ func TestBrowserDeviceLogin(t *testing.T) {
 		if w.Code != want {
 			t.Fatalf("callback want %d, got %d: %s", want, w.Code, w.Body)
 		}
+	}
+	// Unmapped group claims must not consume the 64 KiB sealed record
+	// budget. Retain each configured upstream value once for re-resolution.
+	if err := store.sessions.Update(t.Context(), func(devices map[string]*Device) {
+		approved := devices[digest(device.Code)]
+		if approved == nil || len(approved.SSO) != 1 || approved.SSO[0] != "on-call" {
+			t.Fatal("expected only the mapped SSO group in the device record")
+		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 	next = peer
 	login := post("/token", url.Values{"client_id": {client}, "grant_type": {deviceGrant}, "device_code": {device.Code}}, 200)

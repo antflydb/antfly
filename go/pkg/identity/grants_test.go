@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -448,5 +450,52 @@ func TestLedgerRefusesCorruptState(t *testing.T) {
 	if store, err := openGrants(path, "realm"); err == nil {
 		store.close()
 		t.Fatal("corrupt ledger opened")
+	}
+}
+
+func TestRefreshDeadlineDuringPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, err := openGrants(filepath.Join(t.TempDir(), "grants"), "issuer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.close()
+		now := time.Now()
+		first, next := digest("first"), digest("next")
+		if err := g.issue(Device{UserID: "account", Subject: "upstream", Expires: now.Add(time.Minute)}, first, now); err != nil {
+			t.Fatal(err)
+		}
+		err = g.RotateRefreshChecked(t.Context(), first, next, now, func(context.Context, Device) (Identity, error) {
+			time.Sleep(RefreshLifetime)
+			return Identity{}, nil
+		})
+		if !errors.Is(err, ErrInvalidGrant) {
+			t.Errorf("expired during prepare: %v", err)
+		}
+		if _, found := g.data.Refresh[next]; found {
+			t.Error("expired grant wrote a successor")
+		}
+	})
+}
+
+func TestMissingGrantAndRepeatedAssertionAvoidSnapshot(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	g := &grantStore{data: ledger{Binding: "test", Replays: make(map[string]time.Time), Refresh: make(map[string]refreshRecord)}}
+	for i := range 1024 {
+		key := digest(strconv.Itoa(i))
+		g.data.Refresh[key] = refreshRecord{Until: now.Add(time.Hour)}
+		g.data.Replays[key] = now.Add(time.Hour)
+	}
+	missing, known := digest("absent"), digest("1")
+	if n := testing.AllocsPerRun(10, func() {
+		if err := g.RevokeRefresh(ctx, missing, now); err != ErrInvalidGrant {
+			t.Fatal(err)
+		}
+		if err := g.ConsumeAssertion(ctx, known, now.Add(time.Minute)); err != ErrReplay {
+			t.Fatal(err)
+		}
+	}); n > 2 {
+		t.Errorf("read-only ledger lookups allocated %g times", n)
 	}
 }

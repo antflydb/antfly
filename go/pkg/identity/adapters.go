@@ -155,3 +155,19 @@ type Assignments struct {
 	GroupClaim string
 	SSO        map[string]string
 }
+
+// Retain only the distinct upstream values needed at redemption. An IdP
+// can report thousands of unrelated groups, and the sealed device record
+// has a fixed size. Keep the original keys so removal of a mapping takes
+// effect even if the device has already been approved.
+func (a Assignments) selectedGroups(claims []string) []string {
+	var selected []string
+	seen := make(map[string]bool)
+	for _, key := range claims {
+		if a.SSO[key] != "" && !seen[key] {
+			selected = append(selected, key)
+			seen[key] = true
+		}
+	}
+	return selected
+}

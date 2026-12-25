@@ -87,7 +87,14 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 	}
 	return d, nil
 }
-func (d *Directory) Close() error { return d.lock.Unlock() }
+func (d *Directory) Close() error {
+	// Finish the current snapshot before handing the file to another process.
+	// Queued calls must not republish our old in-memory directory.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.broken = true
+	return d.lock.Unlock()
+}
 func (d *Directory) commit(next records) error {
 	if err := writePrivate(d.file, next); err != nil {
 		if errors.Is(err, ErrCapacity) {

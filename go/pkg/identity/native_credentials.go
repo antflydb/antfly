@@ -462,6 +462,11 @@ func (s *nativeStore) exchange(ctx context.Context, key, next string, now time.T
 				return err
 			}
 		}
+		// The encrypted record rounds expiry up to whole seconds. Enforce
+		// the original precise deadline again after account lookup/signing.
+		if !g.Until.After(transitionTime(now)) {
+			return ErrInvalidGrant
+		}
 		if err := t.save(family, next, g.Until); err != nil {
 			return err
 		}

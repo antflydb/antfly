@@ -156,3 +156,63 @@ func TestStorageOneTimeTransitions(t *testing.T) {
 		t.Fatal("cancelled commit", err)
 	}
 }
+
+func TestFileStorageCloseFencesOutstandingWork(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	scope := StorageScope{Issuer: "https://issuer.test", Audience: "db", Realm: "oidc:fixture"}
+	secret := RandomID()
+	open := func() *FileStorage {
+		t.Helper()
+		store, err := OpenFileStorage(scope, path, path+".grants", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return store
+	}
+	original := open()
+	ctx := t.Context()
+	now := time.Now()
+	first := digest("initial")
+	device := Device{UserID: "id", Subject: "opaque", Expires: now.Add(time.Minute)}
+	if err := original.issue(device, first, now); err != nil {
+		t.Fatal(err)
+	}
+	// Closing during an out-of-lock signer call must prevent its final
+	// write from overwriting work committed by the next exclusive owner.
+	var replacement *FileStorage
+	second := digest("next")
+	err := original.RotateRefreshChecked(ctx, first, digest("late"), now, func(context.Context, Device) (Identity, error) {
+		if err := original.Close(); err != nil {
+			t.Fatal(err)
+		}
+		replacement = open()
+		if _, err := replacement.RotateRefresh(ctx, first, second, now); err != nil {
+			t.Fatal(err)
+		}
+		return Identity{}, nil
+	})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Errorf("late rotation after close: %v", err)
+	}
+	if _, err := original.Apply(ctx, DirectoryChange{Kind: Users, Resource: Resource{External: "subject", Name: "alice"}}); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("closed directory write: %v", err)
+	}
+	if err := original.CreateDevice(ctx, digest("device"), digest("code"), true, now.Add(time.Minute)); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("closed device write: %v", err)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final := open()
+	if _, err := final.RotateRefresh(ctx, second, digest("third"), time.Now()); err != nil {
+		t.Errorf("replacement lost its committed state: %v", err)
+	}
+	if _, total, err := final.List(ctx, DirectoryQuery{Kind: Users, Limit: 1}); err != nil || total != 0 {
+		t.Errorf("unexpected profile after close: %d %v", total, err)
+	}
+}

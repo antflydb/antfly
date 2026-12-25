@@ -32,18 +32,19 @@ type Config struct {
 }
 
 type Service struct {
-	credentials CredentialStore
-	closeStore  func() error
-	traffic     traffic
-	url         string
-	issuer      TokenIssuer
-	dir         DirectoryLookup
-	audit       *slog.Logger
-	assignments Assignments
-	mux         *http.ServeMux
-	oidc        *oauth2.Config
-	verifier    *oidc.IDTokenVerifier
-	sp          *saml.ServiceProvider
+	credentials  CredentialStore
+	closeStore   func() error
+	traffic      traffic
+	url          string
+	issuer       TokenIssuer
+	dir          DirectoryLookup
+	audit        *slog.Logger
+	assignments  Assignments
+	mux          *http.ServeMux
+	oidc         *oauth2.Config
+	providerHTTP *http.Client
+	verifier     *oidc.IDTokenVerifier
+	sp           *saml.ServiceProvider
 }
 
 func New(ctx context.Context, c Config, key Issuer, scimToken, clientSecret string) (*Service, error) {
@@ -97,7 +98,19 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 		if !validHTTPS(c.OIDCIssuer, false) || c.ClientID == "" || clientSecret == "" {
 			return nil, errors.New("missing OIDC configuration")
 		}
-		p, err := oidc.NewProvider(ctx, c.OIDCIssuer)
+		// Browser callbacks have a new request context. Preserve the provider
+		// transport (including custom trust roots) without retaining startup
+		// cancellation. JWKS refresh can outlive its triggering request.
+		client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+		if client == nil {
+			client = http.DefaultClient
+		}
+		provider := *client
+		if provider.Timeout <= 0 || provider.Timeout > 20*time.Second {
+			provider.Timeout = 20 * time.Second
+		}
+		s.providerHTTP = &provider
+		p, err := oidc.NewProvider(oidc.ClientContext(ctx, s.providerHTTP), c.OIDCIssuer)
 		if err != nil {
 			return nil, err
 		}
@@ -186,8 +199,9 @@ func NewWithAdapters(ctx context.Context, c Config, adapters Adapters, scimToken
 			adapters.Sessions = &memorySessions{}
 		}
 		s.dir, scim = directory, directory
-		s.credentials = &localCredentials{grantStore: grants, sessions: adapters.Sessions}
-		s.closeStore = func() error { return errors.Join(directory.Close(), grants.close()) }
+		local := &localCredentials{grantStore: grants, sessions: adapters.Sessions}
+		s.credentials = local
+		s.closeStore = func() error { return errors.Join(local.close(), directory.Close()) }
 	}
 	s.traffic.limit = c.RequestsPerMinute
 	if s.traffic.limit == 0 {
@@ -304,6 +318,11 @@ func browserBinding(state, cookie string) string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
+	// Bound the whole exchange, including the oauth2 client's auth-style
+	// fallback, verifier and storage, inside the server's write timeout.
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
 	cookie, err := r.Cookie(cookieName)
 	if err != nil {
 		failure(w, "invalid_request")
@@ -325,6 +344,7 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	selected.Subject = subject
+	selected.SSO = s.assignments.selectedGroups(selected.SSO)
 	who, version, ok := s.resolve(r.Context(), selected)
 	if !ok {
 		failure(w, "access_denied")
@@ -353,9 +373,7 @@ func (s *Service) subject(r *http.Request, d *Device) (string, error) {
 				for _, a := range statement.Attributes {
 					if a.Name == attr {
 						for _, v := range a.Values {
-							if s.assignments.SSO[v.Value] != "" {
-								d.SSO = append(d.SSO, v.Value)
-							}
+							d.SSO = append(d.SSO, v.Value)
 						}
 					}
 				}
@@ -363,7 +381,8 @@ func (s *Service) subject(r *http.Request, d *Device) (string, error) {
 		}
 		return assertion.Subject.NameID.Value, nil
 	}
-	tok, err := s.oidc.Exchange(r.Context(), r.URL.Query().Get("code"), oauth2.VerifierOption(d.PKCE))
+	ctx := oidc.ClientContext(r.Context(), s.providerHTTP)
+	tok, err := s.oidc.Exchange(ctx, r.URL.Query().Get("code"), oauth2.VerifierOption(d.PKCE))
 	if err != nil {
 		return "", err
 	}
