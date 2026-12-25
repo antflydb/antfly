@@ -2325,7 +2325,10 @@ test "prompt lookup decode rows retain ordinary attention after a rejected suffi
             var logits = (try decoder.verifyDecodeRows(&proposed, &state)).logits;
             defer logits.deinit();
             try std.testing.expectEqual(proposed.len, state.total_tokens);
-            for (0..2) |i| try std.testing.expectEqualSlices(f32, &reference[i], logits.values[i * 16 ..][0..16]);
+            // Two rows in one pass and one row a pass take different host
+            // kernels on some targets; they agree to rounding, not to the bit.
+            for (0..2) |i| for (reference[i], logits.values[i * 16 ..][0..16]) |expected, actual|
+                try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
             try decoder.truncateTo(&state, 2);
             try std.testing.expectEqual(@as(usize, 1), state.kvView().?.logical_block_count);
         }

@@ -49178,6 +49178,7 @@ fn initPreparedCudaMetadataFixture(self: *CudaCompute) void {
     self.gliner.q8_f16_mirrors = false;
     self.bf16_mirror_row_selector = .production;
     self.cooperative_decode_rows = 0;
+    self.causal_decode_rows = 0;
     self.lighton.bf16_decode_outputs = false;
     self.lighton.bf16_projection_outputs = false;
     self.capability_profile = .lightonocr3;
