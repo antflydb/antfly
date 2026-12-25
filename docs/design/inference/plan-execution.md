@@ -6287,7 +6287,250 @@ both forms, and four analyzer tests, among them "the folded ninth
 speaker of a recorded mix is heard and eight speakers are not" (no
 report existed before).
 
+## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
+
+One M4 Max (36 GB, stinkbug), ReleaseFast. Ours is the warm server over
+HTTP (7a509498be; the 30.7 Mpx page rows 1bfb90354f), the reference
+PyTorch 2.16.0 on MPS (transformers 5.27.1, gliner2 2.1.0) in its own
+process, timed around pre-processing, the model and read-back
+(`~/t1maxinput/scripts` on the host: `bench_ours.py`, `ref_bench.py`,
+`compare.py`, `limits.py`).
+Median of n after w warm-ups (10 after 3 up to 16,384 input tokens a
+request, then 5 after 2, then 3 or 2 after 1; the 4B pages 1 or 2).
+Milliseconds unless marked. Ours MiB is the server's footprint after
+the row (peak in brackets); the reference's is `torch.mps` driver
+memory plus the process. The runs are not alternated: ours ran
+00:18 to 01:22 and 03:25 to 03:40, the references 21:58 to 23:16 and
+01:22 to 03:13, each alone on the host's lock (no other tenant's job
+in the process list). EmbeddingGemma 2 is compared in float32,
+GLiNER2.5 against `gliner2` in float32, LightOnOCR-3 against
+transformers in bfloat16 (its fastest MPS setting).
+
+### The limits
+
+| Model | Limit | What sets it | One past it |
+|-------|-------|--------------|-------------|
+| EmbeddingGemma 2, text | 8,192 tokens including the task prompt and special tokens | the model's 8,192-token context, checked after tokenizing (`EmbeddingInputTooLong`) | 413 `INPUT_TOO_LONG` for a flat input (it answered 413 `INVALID_REQUEST`, fixed), a group, and a per-item failure under `error_policy=per_item` |
+| text batch | 64 inputs a request, at any length up to 8,192 tokens | the resolved model capability | 65 inputs: 413 `BATCH_TOO_LARGE` |
+| image | 32 Mi decoded pixels (5,600 x 5,600 admitted) | `DecodeLimits.inference_default` | 6,000 x 6,000: 413 `IMAGE_TOO_LARGE` |
+| audio | 30 s a part | the embedder's per-part duration limit (`AudioTooLong`) | 30 s plus one sample: 413 `AUDIO_TOO_LONG` on a flat input and in a group (a flat input answered 500 and a group 400 `INVALID_REQUEST`, fixed in c01a881955) |
+| ordered group | 8,192 tokens over text, a 30 s clip and an 896 image: 7,157 text words beside the media | the same token limit | 413 `INPUT_TOO_LONG` |
+| GLiNER2.5 | 4,096 words a text, where a word is the splitter's (a punctuation mark is one) and a text without final punctuation gains a period; and 16,384 subword tokens | `max_text_words` and `max_sequence_tokens` in `gliner_boundary_processor.zig` | 413 `EXTRACTION_LIMIT_EXCEEDED` at tokenizing; with `long_document: {mode: "window"}` the text is windowed (1,024-word windows by default, up to 4,096 by option) |
+| labels | 128 an entity task (512 over a schema) | `extraction_schema.Limits.max_labels` | 129: 400 `INVALID_EXTRACTION_REQUEST` |
+| texts a request | 8 x 384 words and 9 x 16 served; 8 x 4,096 refused | the request's resource plan against the extraction budget | 400 `MODEL_RESOURCE_LIMIT` |
+| LightOnOCR-3, page | 4,096 vision rows (merged tokens); a larger page is resized down to it, not refused | the projector's safety cap in `loadPreprocessorLimits`, below the checkpoint's own `max_pixels` (the reference encodes the two larger pages at 8,160 and 16,384 rows) | not an error; see the 16 Mpx row |
+| image size | 32 Mi decoded pixels | `DecodeLimits.inference_default` | 6,000 x 6,000: 413 `IMAGE_TOO_LARGE`. A 4,800 x 6,400 page (30.7 Mpx) answered 413 `IMAGE_BATCH_TOO_LARGE` on the read route; fixed, see below |
+| output | 8,192 tokens | `readers_api.max_output_tokens` | `max_tokens` 8,193: 400; a page that needs more answers 400 `OUTPUT_TRUNCATED`, where the reference returns the cut text |
+
+### EmbeddingGemma 2
+
+| Request | Ours | PyTorch MPS | Ours MiB | PyTorch MiB |
+|---------|------|-------------|----------|-------------|
+| 16 tokens x 1 | 7.3 | 9.2 | 3,244 | 5,156 |
+| 16 x 8 | 10.2 | 12.6 | 3,153 | 5,166 |
+| 16 x 32 | 25.2 | 29.3 | 3,165 | 5,168 |
+| 128 x 1 | 10.9 | 13.9 | 3,164 | 5,168 |
+| 128 x 8 | 51.9 | 57.6 | 3,181 | 5,170 |
+| 128 x 32 | 203.8 | 223.7 | 3,236 | 5,173 |
+| 512 x 1 | 29.6 | 42.4 | 3,217 | 5,182 |
+| 512 x 8 | 219.3 | 309.3 | 3,223 | 5,184 |
+| 512 x 32 | 894.0 | 1,302.9 | 3,299 | 7,499 |
+| 2,048 x 1 | 136.1 | 336.7 | 3,301 | 7,494 |
+| 2,048 x 8 | 1,084.4 | 2,707.4 | 3,300 | 7,497 |
+| 2,048 x 32 | 4,313 | 11,385 | 3,300 | 16,384 |
+| 4,096 x 1 | 303.6 | 1,183.6 | 3,303 | 16,384 |
+| 4,096 x 8 | 2,437 | 9,209 | 3,300 | 16,384 |
+| 4,096 x 32 | 9,755 | 128,184 | 3,012 | 34,816 |
+| 8,192 x 1 | 749.5 | 4,377.1 | 3,012 | 34,816 |
+| 8,192 x 8 | 5,964 | 40,773 | 3,012 | 34,816 |
+| 8,192 x 32 | 23,858 | out of memory | 3,016 | 44,032 at failure |
+| 8,192 x 64 (the largest batch admitted) | 47,724 | `Invalid buffer size: 24.00 GiB` | 3,016 | |
+| image 896 x 896 | 159.4 | 180.5 | 1,827 | 5,178 |
+| image 2,048 x 2,048 | 171.3 | 191.0 | 1,828 | 5,190 |
+| image 5,600 x 5,600 (31.4 Mpx) | 309.4 | 272.2 | 1,829 | 5,361 |
+| audio 5 s | 27.7 | 35.4 | 3,019 | 5,377 |
+| audio 30 s | 107.3 | 142.4 | 3,155 | 5,380 |
+| group at 8,192 tokens: text, 30 s audio, 896 image, text | 928.9 | 4,532.6 | 3,259 (4,294) | 7,930 |
+
+Every row's embeddings agree with the reference at cosine 1.000000
+(largest element difference 1.2e-7 to 4.4e-7 for text, 1.1e-6 to
+1.9e-6 for images, up to 2.5e-6 for audio). Ours peaks at 4,336 MiB
+over the whole text sweep; the reference passes 16 GiB from 2,048 x 32
+and reaches 34,816 MiB on the 36 GB host at 4,096 x 32 (128 s against
+9.8). A second reference run of 8,192 x 32 that halves its batch after
+each out-of-memory error was stopped after 43 minutes without a row.
+Under `error_policy=per_item` a text past the limit beside a short one
+returns the short one's embedding and a 413 `INPUT_TOO_LONG` item
+error; the usage still counts the refused text's tokens (8,205).
+
+**Failure fixed: texts of 1,366 to 4,096 tokens alone in a forward**
+(27d68fbe8e). A single text of that length failed with
+`ResourceLimitExceeded`: from 1,366 rows the packed per-layer inputs
+pass 64 MiB, so the forward fell back to slicing the per-layer
+projection table on the host, and the run's host reservation, fixed
+when its numerical scope is entered, did not hold those slices. Up to
+4,096 rows one streamed frame holds all 24 layers, so the forward now
+projects from the whole table there, and a forward that does slice
+declares the bytes with the run (`metalProjectionSliceHostBytes`). A
+test embeds a single text at every length up to the limit on Metal; it
+fails before the change with `ResourceLimitExceeded`.
+
+**Failure fixed: the scratch cap** (7a509498be). The Metal scratch
+category was capped at 2 GiB. A text group at the token limit, a
+LightOnOCR-3 page at the vision row cap (2,263,277,044 bytes asked) and a
+4,096-word GLiNER2.5 window each need more, and each answered 400
+`MODEL_RESOURCE_LIMIT` with `budget: scratch` by default. On unified
+memory the cap now follows the pool, a quarter of it (6.75 GiB on this
+host); it is a category cap, not a reservation, and the combined ledger
+still bounds the sum.
+
+**The 31 Mpx image is 14% behind** (309 against 272 ms). The server's
+pipeline phase (`ANTFLY_EMBED_TIMING=1`) is 299 ms for it against 167
+for the 2,048 x 2,048 image; both are 260 image tokens, so the 132 ms
+between them is the decode and resize of the larger PNG (inferred by
+subtraction; PIL plus the processor spend 81 ms on the same step in the
+reference). Not changed this round.
+
+### GLiNER2.5
+
+Entity extraction (`fastino/gliner2.5-base-v1`), one text a request with
+4, 32 or 128 labels. "Agreement" is the set of (label, start, end)
+entities, identical to the reference's on every row, and the largest
+score difference among them.
+
+| Text | Labels | Ours | gliner2 MPS | Ours MiB (peak) | gliner2 MiB | Entities | Score diff |
+|------|--------|------|-------------|-----------------|-------------|----------|------------|
+| 16 words | 4 | 6.3 | 12.9 | 2,260 (3,134) | 1,959 | 2 | 2.4e-7 |
+| 16 | 32 | 9.2 | 14.7 | 2,238 | 1,962 | 5 | 1.7e-6 |
+| 16 | 128 | 24.8 | 29.0 | 2,239 | 1,971 | 5 | 1.3e-6 |
+| 80 | 4 | 9.7 | 14.6 | 2,239 | 1,969 | 12 | 1.2e-7 |
+| 80 | 32 | 14.3 | 18.4 | 2,239 | 1,969 | 21 | 5.6e-6 |
+| 80 | 128 | 33.0 | 38.5 | 2,239 | 1,978 | 21 | 2.6e-6 |
+| 384 | 4 | 43.0 | 56.1 | 2,239 | 1,978 | 28 | 1.2e-7 |
+| 384 | 32 | 51.9 | 65.6 | 2,239 | 1,978 | 30 | 1.2e-7 |
+| 384 | 128 | 85.8 | 110.2 | 2,240 | 1,979 | 28 | 1.2e-7 |
+| 1,024 | 4 | 212.0 | 300.6 | 2,237 | 3,004 | 20 | 0 |
+| 1,024 | 32 | 231.0 | 330.2 | 2,237 | 3,004 | 27 | 0 |
+| 1,024 | 128 | 298.4 | 433.6 | 2,237 | 3,004 | 24 | 0 |
+| 2,048 | 4 | 759.4 | 1,124.1 | 2,234 | 5,055 | 20 | 0 |
+| 2,048 | 32 | 796.3 | 1,184.8 | 2,236 | 6,082 | 23 | 0 |
+| 2,048 | 128 | 916.3 | 1,384.2 | 2,236 | 6,082 | 25 | 0 |
+| 3,072 | 4 | 1,680.9 | 2,615.4 | 2,234 | 8,629 | 19 | 0 |
+| 3,072 | 32 | 1,735.2 | 2,696.9 | 2,235 | 11,264 | 20 | 0 |
+| 3,072 | 128 | 1,929.3 | 2,999.9 | 2,236 | 14,336 | 23 | 0 |
+| 4,095 (the limit) | 4 | 3,026.7 | 4,528.7 | 2,235 | 10,240 | 18 | 0 |
+| 4,095 | 32 | 3,139.2 | 4,652.6 | 2,235 | 16,384 | 26 | 0 |
+| 4,095 | 128 | 3,399.2 | 5,037.9 | 2,235 (3,134) | 22,528 | 24 | 0 |
+
+The texts at the limit are the 4,097-word passages cut to the longest
+prefix the server admits (`mkgmax.py`): 3,672 to 3,731 whitespace words,
+4,094 or 4,095 splitter words (plus the final period), 4,856 to 4,913
+subword tokens. Past the limit: 16,384 words in window mode with the
+default 1,024-word windows take 3.3 s for 17 windows (404 entities) and
+with 4,096-word windows 12.4 s for 5; a text of 1,023 24-hex-digit words
+is 14,464 subword tokens and is served (34 s, no entities), one of
+2,047 such words passes 16,384 tokens and is refused. Ours holds 2.2 GiB
+throughout; the reference grows to 22 GiB at 4,095 words and 128
+labels (42 GiB, in swap, in an earlier run on longer whitespace texts).
+
+### LightOnOCR-3
+
+Synthetic pages of known text (`mkinputs.py`, `mkdense.py`), each row
+rotating over four variants; the name is the page's vision rows as the
+reference encodes them. `max_tokens` 4,096 up to 4,096 rows, 8,192
+above. "CER" is the character error rate of our text against the
+reference's (whitespace-normalised Levenshtein), on the first measured
+request.
+
+**0.8B**
+
+| Page | Ours | PyTorch MPS | Ours MiB (peak) | PyTorch MiB | Prompt tokens ours / ref | Tokens ours / ref | CER |
+|------|------|-------------|-----------------|-------------|--------------------------|-------------------|-----|
+| 256 rows | 1,163.6 | 1,507.2 | 2,223 (2,473) | 3,176 | 270 / 270 | 172 / 173 | 0 |
+| 1,024 | 3,940.3 | 5,117.9 | 2,236 | 3,181 | 1,038 / 1,038 | 573 / 574 | 0 |
+| 2,040 | 8,810.3 | 11,258.1 | 2,287 | 3,251 | 2,054 / 2,054 | 1,225 / 1,226 | 0 |
+| 4,096 | 19,713 | 24,832 | 2,367 (3,519) | 4,486 | 4,110 / 4,110 | 2,643 / 2,644 | 0 |
+| 8,160 (resized to 4,032) | 24,774 | 36,620 | 2,371 | 5,117 | 4,046 / 8,174 | 3,427 / 3,428 | 0 |
+| 16,384 (resized to 4,096) | 27,512 | 58,849 | 2,374 | 7,993 | 4,110 / 16,398 | 3,770 / 3,802 | 1.01% |
+| 30.7 Mpx page (resized to 4,015) | 22,977 (413 before the fix) | 51,168 | 2,328 (3,408) | 7,259 | 4,029 / 16,184 | 3,062 / 3,065 | 0 |
+| long text, 4,096 rows | 40,586 | 52,787 | 2,431 (3,584) | 4,398 | 4,110 / 4,110 | 5,622 / 5,620 | 0.05% |
+| longer text, 4,096 rows | 47,954 | 58,981 | 2,433 | 4,398 | 4,110 / 4,110 | 6,831 / 6,254 | 11.54% (repeated lines) |
+| dense page, 4,096 rows | 400 `OUTPUT_TRUNCATED` on variant 0 | 63,697 | | 7,404 | | 8,192 / 6,568 | |
+| denser page, 8,160 rows | 400 `OUTPUT_TRUNCATED` | 82,701, cut at 8,192 tokens | | 7,655 | | 8,192 / 8,192 | |
+| 2 pages of 2,040 | 11,619 | 22,717 | 2,444 | 7,717 | | 2,474 / 2,476 | 0 |
+| 4 pages | 19,822 | 44,479 | 2,450 | 7,717 | | 4,903 / 4,907 | 0 |
+| 8 pages | 50,041 | 89,158 | 2,672 (3,584) | 7,717 | | 9,806 / 9,814 | 0 |
+
+**4B**
+
+| Page | Ours | PyTorch MPS | Ours MiB (peak) | PyTorch MiB | Prompt tokens ours / ref | Tokens ours / ref | CER |
+|------|------|-------------|-----------------|-------------|--------------------------|-------------------|-----|
+| 256 rows | 4,744 | 5,381 | 9,200 (9,449) | 9,905 | 270 / 270 | 171 / 172 | 0 |
+| 1,024 | 16,460 | 18,727 | 9,323 | 11,264 | 1,038 / 1,038 | 598 / 599 | 0 |
+| 2,040 | 35,123 | 40,235 | 9,426 | 11,264 | 2,054 / 2,054 | 1,225 / 1,226 | 0 |
+| 4,096 | 76,827 | 88,075 | 9,617 (11,264) | 12,288 | 4,110 / 4,110 | 2,643 / 2,644 | 0 |
+| 8,160 (resized) | 98,577 | 128,880 | 9,619 | 13,312 | 4,046 / 8,174 | 3,427 / 3,428 | 0 |
+| 16,384 (resized) | 108,931 | 196,838 | 9,621 | 18,432 | 4,110 / 16,398 | 3,801 / 3,802 | 0 |
+| 30.7 Mpx page (resized) | 89,889 (413 before the fix) | 169,196 | 9,598 (11,264) | 18,432 | 4,029 / 16,184 | 3,074 / 3,075 | 0 |
+| long text | 156,328 | 180,230 | 9,770 | 18,432 | 4,110 / 4,110 | 5,542 / 5,543 | 0 |
+| longer text | 175,890 | 203,201 | 9,771 | 18,432 | 4,110 / 4,110 | 6,253 / 6,254 | 0.02% |
+| dense page | 201,656 | 233,461 | 9,771 | 18,432 | 4,110 / 4,110 | 7,188 / 7,189 | 0 |
+| denser page | 400 `OUTPUT_TRUNCATED` | 288,850, cut at 8,192 | | 18,432 | | 8,192 / 8,192 | |
+| 2 pages of 2,040 | 40,990 | 80,513 | 9,781 | 18,432 | | 2,474 / 2,476 | 0 |
+| 4 pages | 67,530 | 159,507 | 9,781 | 18,432 | | 4,903 / 4,907 | 0 |
+| 8 pages | 131,738 | 318,981 | 10,240 (13,312) | 18,432 | | 9,806 / 9,814 | 0 |
+
+Ours is 12 to 14% ahead of the reference per page up to 4,096 rows on
+both sizes (0.8B 21 to 23%), and further ahead on the larger pages
+because it encodes them at 4,096 rows where the reference encodes all
+of them; on the 0.8B the 16 Mpx page loses 1.01% of its characters to
+that resize (the reference reads it exactly; the 4B reads both
+exactly). Multi-page requests are batched, the reference's are not: 8
+pages take 1.8 (0.8B) and 2.4 (4B) times less time. The reference counts its end token,
+so its token counts are one higher.
+
+**Failure fixed: an inline page under the image limit refused on the
+read route.** A 4,800 x 6,400 page (30.7 Mpx, under the 32 Mi pixel
+image limit) sent as a data URI answered 413 `IMAGE_BATCH_TOO_LARGE`
+on both sizes, where the embeddings route admits a 31.4 Mpx image. The
+read route's admission reserved a whole prospective download (the
+100 MiB per-image cap) beside the inline source it already counted,
+which left 409 of the 512 MiB decode budget at the default 32 work
+units: 26.8 Mpx at 16 bytes a pixel. An inline image (data URI or
+attachment) now reserves at most its source bytes for its decoded copy;
+a remote image still reserves its download. The page is now read on
+both sizes, identical to the reference's text. A test checks the
+30.7 Mpx page's decode budget and that a request with a remote page
+still reserves its download.
+
+**Dense pages run to the output limit.** On the dense 4,096-row page
+(about 7,200 tokens of text) the 0.8B model ran to 8,192 tokens on two
+of four variants and finished the other two (CER 12.45% and 0.55%
+against the bfloat16 reference); the reference in bfloat16 finished all
+four (6,568 to 7,251 tokens) and in float32 too (7,166 to 7,252, CER of
+its text against the truth 0 to 0.56%). On the 1,024-, 2,040- and
+3,060-row dense pages all requests finished; ours was 0 to 0.17% from
+the truth on 11 of 12 and 9.81% on one (a repeated run of lines), the
+bfloat16 reference 3.97% and 8.78% on one each. Greedy decoding on
+these pages is close to a repetition loop in either precision; ours
+falls into one more often at 7,000 tokens of output and does not
+recover before the limit. The outputs are deterministic (the same text
+and the same two refusals on variants 0 and 3 in two runs on two
+builds, and on variant 0 in both benchmark passes), and the host vision
+tower (`ANTFLY_LIGHTONOCR3_DISABLE_DEVICE_VISION=1`) gives
+the same text, so the cause is in the decoder; the recurrent state is
+float32 and the KV cache float16 (more precise than the reference's
+bfloat16 cache). The longer 4,096-row text page shows the same thing at
+6,300 tokens (11.54%, a run of repeated lines; the reference and the 4B
+read it). Not found this round: the next step is the first token where
+ours leaves the float32 reference's greedy path on variant 0, with both
+logit margins there, to tell a near-tie from an error. The 4B model finished the dense
+page (7,188 tokens). The 8,160-row dense page needs more than 8,192
+tokens in every runtime: the reference returns the cut text, ours
+answers `OUTPUT_TRUNCATED`.
+
 ## Not done
+
 
 - **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
   the Nemotron 3 diarizer at depth on Metal):
@@ -6334,6 +6577,26 @@ report existed before).
     spontaneous or noisy speech, real meeting recordings (the mixes
     are read speech summed with known turns), streaming sessions'
     timing, and batch 8 of anything longer than 30 s.
+- **EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on
+  Metal** (see that section):
+  - LightOnOCR-3 0.8B runs into a repetition loop on two of four dense
+    4,096-row pages and answers `OUTPUT_TRUNCATED` at 8,192 tokens where
+    the reference finishes at about 7,200 in bfloat16 and float32, and
+    repeats lines on the longer text page (11.54% from the reference).
+    The cause is in the decoder and was not found; next is the first
+    divergent token against the float32 reference with both margins.
+  - Pages above 4,096 vision rows are resized to 4,096 (the projector's
+    safety cap), where the checkpoint and the reference encode up to
+    16,398; the 0.8B loses 1.01% of a 16 Mpx page's characters to it.
+    Raising the cap needs the vision tower's attention and scratch at
+    16,384 rows measured first.
+  - The generate route asks 13.9 GB of scratch for one dense 4,096-row
+    LightOnOCR-3 page and refuses it under a 7,200 MiB scratch budget,
+    above the default 6.75 GiB cap; the read route serves the same page.
+  - EmbeddingGemma 2's 31 Mpx image is 14% behind PyTorch (309 against
+    272 ms), the larger PNG's decode and resize (inferred).
+  - A page that needs more than 8,192 output tokens answers
+    `OUTPUT_TRUNCATED` with no text; the reference returns the cut text.
 - **Whisper on Metal** (see Whisper sizes against whisper.cpp and
   PyTorch on Metal):
   - A window whose greedy attempt and every retry fail the guards
