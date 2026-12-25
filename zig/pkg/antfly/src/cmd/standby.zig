@@ -332,7 +332,8 @@ const PrefixCleanupOptions = struct {
             .topology_generation = self.topology_generation orelse return error.TopologyGenerationMissing,
             .location = location orelse return error.SeedLocationMissing,
             .prefix_sha256 = self.prefix_sha256 orelse return error.SeedPrefixCleanupPrefixDigestMissing,
-            .credentials_secret_name = self.credentials_secret_name orelse return error.SeedPrefixCleanupCredentialsSecretMissing,
+            // Required for S3 only; authority validation enforces that.
+            .credentials_secret_name = self.credentials_secret_name orelse "",
             .delete_all = self.delete_all,
             .request_sha256 = self.request_sha256 orelse return error.SeedPrefixCleanupRequestDigestMissing,
         };
@@ -579,7 +580,7 @@ fn runArtifactArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u
             // Validate every controller-bound field and digest before opening a
             // remote client, so malformed cleanup authority has no side effect.
             try ha.seed_prefix_cleanup.validateRequestAuthority(alloc, request);
-            var opened = try antfly.serverless.object_store_support.OpenedObjectStore.initExistingS3RemoteUri(alloc, request.location);
+            var opened = try antfly.serverless.object_store_support.OpenedObjectStore.initExistingRemoteUri(alloc, request.location);
             defer opened.deinit();
             var result = try ha.seed_prefix_cleanup.deleteAll(alloc, .{
                 .client = &opened.client,

@@ -283,12 +283,13 @@ validates unverified sources again.
 
 
 [objectstore.Adapter](src/objectstore.zig) optionally wraps the maintained
-object-store clients: borrow an application client or create an owned S3/GCS
+object-store clients: borrow an application client or create an owned S3/GCS/Azure
 client. S3 uses SigV4/dynamic credentials; GCS uses configured bearer credentials
-or the existing token manager. Borrowed client/configuration/identity strings
+or the existing token manager; Azure uses a shared key, SAS or Entra identity. Borrowed client/configuration/identity strings
 outlive readers. Owned adapters destroy their clients explicitly.
 
-Ranges bind a strong ETag, non-null S3 version or canonical GCS generation.
+Ranges bind a strong ETag, non-null S3 version, canonical GCS generation or
+Azure blob version. Azure accounts without versioning must pin a strong ETag.
 Transport validates status 206, Content-Range, total/length and pinned version
 before publishing bytes. Missing/weak/changed validators, unversioned S3 null,
 malformed generations and full-object 200 responses fail. Redirects are disabled

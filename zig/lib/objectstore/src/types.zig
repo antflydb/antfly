@@ -264,6 +264,54 @@ pub const ObjectVersionEntry = struct {
     }
 };
 
+/// One physical copy held under a key, for callers that must prove a prefix
+/// empty. Unlike `ObjectVersionEntry`, this covers copies which a provider
+/// cannot address by version ID alone.
+pub const StoredCopy = struct {
+    key: []u8,
+    /// Version or snapshot ID. Empty for a current object without one.
+    id: []u8,
+    kind: Kind,
+
+    pub const Kind = enum {
+        /// Deleted by name. Versioned providers may demote it to `version`.
+        current,
+        version,
+        delete_marker,
+        snapshot,
+        /// Already deleted, but still held by a soft-delete policy. Callers
+        /// cannot remove it before the provider's retention ends.
+        retained,
+    };
+
+    pub fn deinit(self: *StoredCopy, alloc: Allocator) void {
+        alloc.free(self.key);
+        alloc.free(self.id);
+        self.* = undefined;
+    }
+};
+
+pub const ListStoredCopiesOptions = struct {
+    prefix: []const u8 = "",
+    /// Opaque cursor from the previous page of the same listing.
+    continuation_token: ?[]const u8 = null,
+    max_keys: u32 = 1000,
+    cancellation: ?CancellationToken = null,
+};
+
+/// An empty page can still have a continuation token.
+pub const ListStoredCopiesResult = struct {
+    entries: []StoredCopy,
+    next_continuation_token: ?[]u8 = null,
+
+    pub fn deinit(self: *ListStoredCopiesResult, alloc: Allocator) void {
+        for (self.entries) |*entry| entry.deinit(alloc);
+        alloc.free(self.entries);
+        if (self.next_continuation_token) |value| alloc.free(value);
+        self.* = undefined;
+    }
+};
+
 pub const ListObjectVersionsOptions = struct {
     continuation_token: ?[]const u8 = null,
     cancellation: ?CancellationToken = null,

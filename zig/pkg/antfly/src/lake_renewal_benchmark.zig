@@ -14,10 +14,14 @@
 // limitations under the License.
 
 //! Run with zig build remote-lake-renewal-benchmark -Doptimize=ReleaseFast.
-//! Supply ANTFLY_LAKE_BENCH_URI=gs://bucket/scratch or s3://bucket/scratch
-//! and ordinary provider credentials. The bucket must already exist.
+//! Supply ANTFLY_LAKE_BENCH_URI=gs://bucket/scratch, s3://bucket/scratch,
+//! az://container/scratch or abfss://container@account.dfs.core.windows.net/scratch
+//! and ordinary provider credentials. The bucket must already exist, without
+//! soft delete: cleanup fails while the provider still holds deleted copies.
 const std = @import("std");
-const Opened = @import("antfly_local_sources").serverless_object_store_support.OpenedObjectStore;
+const sources = @import("antfly_local_sources");
+const Opened = sources.serverless_object_store_support.OpenedObjectStore;
+const purge = sources.storage_object_storage.purge;
 const pins = @import("serverless/lake_snapshot_pins.zig");
 const clock = @import("antfly_platform").time;
 const Io = std.Io;
@@ -123,24 +127,15 @@ fn measure(io: Io, owners: []Owner) !void {
     };
 }
 
-// The prefix ends in a slash and includes a fresh random run ID. Remove
-// individual versions so this also works on versioned qualification buckets.
-fn clean(opened: *Opened, prefix: []const u8) !void {
-    while (true) {
-        var versions = try opened.client.listObjectVersions(opened.bucket, .{ .prefix = prefix });
-        defer versions.deinit(a);
-        if (versions.entries.len == 0) return;
-        for (versions.entries) |entry| {
-            if (!std.mem.startsWith(u8, entry.key, prefix)) return error.UnexpectedObjectPrefix;
-            try opened.client.deleteObject(opened.bucket, entry.key, .{ .version_id = entry.version_id });
-        }
-    }
+fn supported(uri: []const u8) bool {
+    for ([_][]const u8{ "gs://", "s3://", "az://", "abfss://" }) |scheme| if (std.mem.startsWith(u8, uri, scheme)) return true;
+    return false;
 }
 
 test "remote lake renewal benchmark" {
     const env = std.c.getenv("ANTFLY_LAKE_BENCH_URI") orelse return error.MissingBenchmarkUri;
     const base = std.mem.trimEnd(u8, std.mem.span(env), "/");
-    if (!std.mem.startsWith(u8, base, "gs://") and !std.mem.startsWith(u8, base, "s3://")) return error.InvalidBenchmarkUri;
+    if (!supported(base)) return error.InvalidBenchmarkUri;
     // HTTP setup and cancellation may start additional tasks on this runtime.
     // The independent variable is the number of renewal workers.
     var threaded = Io.Threaded.init(a, .{ .concurrent_limit = .limited(4 * owner_count) });
@@ -162,11 +157,13 @@ test "remote lake renewal benchmark" {
     const prefix = try std.fmt.allocPrint(a, "{s}/", .{opened.prefix});
     defer a.free(prefix);
     std.debug.print("remote_renewal run={s}\n", .{run_uri});
-    var before = try opened.client.listObjectVersions(opened.bucket, .{ .prefix = prefix, .max_keys = 1 });
+    var before = try opened.client.listStoredCopies(opened.bucket, .{ .prefix = prefix, .max_keys = 1 });
     defer before.deinit(a);
     if (before.entries.len != 0) return error.BenchmarkPrefixAlreadyExists;
     const result = measure(io, &owners);
-    try clean(opened, prefix);
+    // The prefix ends in a slash and includes a fresh random run ID. Remove
+    // every physical copy so this also works on versioned buckets.
+    try purge.prefix(a, &opened.client, opened.bucket, prefix, .{}, null);
     std.debug.print("remote_renewal cleanup=empty\n", .{});
     try result;
 }

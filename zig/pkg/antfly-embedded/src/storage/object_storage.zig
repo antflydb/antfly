@@ -43,6 +43,9 @@ pub const ListEntry = objectstore.ListEntry;
 pub const ListResult = objectstore.ListResult;
 pub const ObjectVersionEntry = objectstore.ObjectVersionEntry;
 pub const ListObjectVersionsResult = objectstore.ListObjectVersionsResult;
+pub const StoredCopy = objectstore.StoredCopy;
+pub const ListStoredCopiesOptions = objectstore.ListStoredCopiesOptions;
+pub const ListStoredCopiesResult = objectstore.ListStoredCopiesResult;
 
 pub const FilesystemObjectStorage = objectstore.FilesystemClient;
 pub const MemoryObjectStorage = objectstore.MemoryClient;
@@ -50,6 +53,7 @@ pub const S3 = objectstore.S3;
 pub const Gcs = objectstore.Gcs;
 pub const Azure = objectstore.Azure;
 pub const ordered_reads = objectstore.ordered_reads;
+pub const purge = objectstore.purge;
 pub const parallel = objectstore.parallel;
 pub const transfer = objectstore.transfer;
 

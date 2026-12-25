@@ -82,9 +82,9 @@ pub const Receipt = struct {
 pub const Options = struct {
     max_keys: u32 = 1000,
     max_quiescence_rounds: usize = 8,
-    /// Production seed storage is S3 and must prove that both live objects and
-    /// every historical version/delete marker are gone. Tests using an
-    /// explicitly non-versioned backend may disable this requirement.
+    /// Production cleanup must prove that live objects, every historical copy
+    /// and every soft-deleted copy are gone. Tests using an explicitly
+    /// non-versioned backend may disable this requirement.
     require_version_purge: bool = true,
     /// Deterministic clock seam for unit tests. Production callers leave null.
     completed_at_override: ?[]const u8 = null,
@@ -160,52 +160,18 @@ pub fn deleteAll(alloc: Allocator, store: Store, request: Request, options: Opti
     var deleted_generations = std.StringHashMapUnmanaged(void).empty;
     defer deinitOwnedSet(alloc, &deleted_generations);
 
-    var empty = false;
-    var round: usize = 0;
-    while (round < options.max_quiescence_rounds) : (round += 1) {
-        if (options.require_version_purge) {
-            const versions = try listAllObjectVersionsAlloc(alloc, store, options.max_keys);
-            defer freeObjectVersions(alloc, versions);
-            if (versions.len == 0) {
-                empty = true;
-                break;
-            }
-            for (versions) |version| {
-                try validateListedKey(store.prefix, version.key);
-                const identity = try versionIdentityAlloc(alloc, version.key, version.version_id);
-                defer alloc.free(identity);
-                if (!deleted_objects.contains(identity)) try rememberOwned(alloc, &deleted_objects, identity);
-                try rememberGeneration(alloc, &deleted_generations, store.prefix, version.key);
-                try deleteObjectVersionIfPresent(store, version.key, version.version_id);
-            }
-        } else {
-            const keys = try listAllKeysAlloc(alloc, store, options.max_keys);
-            defer freeKeys(alloc, keys);
-            if (keys.len == 0) {
-                empty = true;
-                break;
-            }
-            for (keys) |key| {
-                try validateListedKey(store.prefix, key);
-                if (!deleted_objects.contains(key)) try rememberOwned(alloc, &deleted_objects, key);
-                try rememberGeneration(alloc, &deleted_generations, store.prefix, key);
-                try deleteObjectIfPresent(store, key);
-            }
-        }
-    }
-    if (!empty) {
-        if (options.require_version_purge) {
-            var remaining = try listFirstVersionPage(alloc, store, options.max_keys);
-            defer remaining.deinit(alloc);
-            if (remaining.entries.len != 0 or remaining.is_truncated)
-                return error.SeedPrefixCleanupNotQuiescent;
-        } else {
-            var remaining = try listFirstPage(alloc, store, options.max_keys);
-            defer remaining.deinit(alloc);
-            if (remaining.entries.len != 0) return error.SeedPrefixCleanupNotQuiescent;
-        }
-        empty = true;
-    }
+    var progress = Progress{ .alloc = alloc, .prefix = store.prefix, .objects = &deleted_objects, .generations = &deleted_generations };
+    object_storage.purge.prefix(alloc, store.client, store.bucket, store.prefix, .{
+        .max_keys = options.max_keys,
+        .max_rounds = options.max_quiescence_rounds,
+        .names_only = !options.require_version_purge,
+    }, .{ .ptr = &progress, .on_copy = Progress.onCopy }) catch |err| return switch (err) {
+        error.PrefixNotQuiescent => error.SeedPrefixCleanupNotQuiescent,
+        error.PrefixRetentionActive => error.SeedPrefixCleanupRetentionActive,
+        error.PrefixPaginationStalled => error.SeedPrefixCleanupPaginationStalled,
+        error.PrefixListingEscaped => error.SeedPrefixCleanupListEscapedPrefix,
+        else => err,
+    };
 
     const completed_at = if (options.completed_at_override) |value| blk: {
         if (!isRfc3339Nano(value)) return error.InvalidSeedPrefixCleanupCompletedAt;
@@ -227,8 +193,8 @@ pub fn deleteAll(alloc: Allocator, store: Store, request: Request, options: Opti
         .deleted_generations = deleted_generations.count(),
         .deleted_objects = deleted_objects.count(),
         .retained_objects = 0,
-        .prefix_empty = empty,
-        .complete = empty,
+        .prefix_empty = true,
+        .complete = true,
         .completed_at = completed_at,
         .receipt_sha256 = "",
     };
@@ -286,19 +252,16 @@ pub fn validateRequestAuthority(alloc: Allocator, request: Request) !void {
     {
         return error.InvalidSeedPrefixCleanupAuthority;
     }
-    if (!isDNS1123Subdomain(request.credentials_secret_name))
-        return error.InvalidSeedPrefixCleanupCredentialsSecret;
     if (!request.delete_all) return error.SeedPrefixCleanupDeleteAllRequired;
 
-    const scheme = "s3://";
-    if (!std.mem.startsWith(u8, request.location, scheme))
-        return error.InvalidSeedPrefixCleanupPrefix;
-    const rest = request.location[scheme.len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse
-        return error.InvalidSeedPrefixCleanupPrefix;
-    const bucket = rest[0..slash];
-    if (!isS3Bucket(bucket)) return error.InvalidSeedPrefixCleanupPrefix;
-    const prefix = rest[slash + 1 ..];
+    const location = parseLocation(request.location) orelse return error.InvalidSeedPrefixCleanupPrefix;
+    // GCS and Azure jobs can authenticate through the pod's own identity.
+    if (request.credentials_secret_name.len == 0) {
+        if (location.provider == .s3) return error.InvalidSeedPrefixCleanupCredentialsSecret;
+    } else if (!isDNS1123Subdomain(request.credentials_secret_name)) {
+        return error.InvalidSeedPrefixCleanupCredentialsSecret;
+    }
+    const prefix = location.prefix;
     const instance_prefix = try std.fmt.allocPrint(alloc, "instances/{s}/ha-seeds/", .{request.instance_id});
     defer alloc.free(instance_prefix);
     if (!validInstanceScopedPrefix(prefix, instance_prefix)) {
@@ -318,20 +281,41 @@ pub fn validateRequestAuthority(alloc: Allocator, request: Request) !void {
 }
 
 fn validateStoreBinding(store: Store, request: Request) !void {
-    const rest = request.location["s3://".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse unreachable;
-    const bucket = rest[0..slash];
-    if (!std.mem.eql(u8, store.bucket, bucket) or !std.mem.eql(u8, store.prefix, rest[slash + 1 ..]))
+    const location = parseLocation(request.location) orelse return error.InvalidSeedPrefixCleanupPrefix;
+    if (!std.mem.eql(u8, store.bucket, location.bucket) or !std.mem.eql(u8, store.prefix, location.prefix))
         return error.InvalidSeedPrefixCleanupPrefix;
+}
+
+const Location = struct {
+    provider: enum { s3, gcs, azure },
+    /// For Azure this includes the account authority, when the URI names one.
+    bucket: []const u8,
+    prefix: []const u8,
+};
+
+/// Splits a location without canonicalizing it. Only the documented schemes
+/// are accepted, and only with a well-formed bucket.
+fn parseLocation(uri: []const u8) ?Location {
+    const schemes = .{ .{ "s3://", .s3 }, .{ "gs://", .gcs }, .{ "az://", .azure }, .{ "abfss://", .azure } };
+    inline for (schemes) |scheme| if (std.mem.startsWith(u8, uri, scheme[0])) {
+        const rest = uri[scheme[0].len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        const location: Location = .{ .provider = scheme[1], .bucket = rest[0..slash], .prefix = rest[slash + 1 ..] };
+        const valid = switch (location.provider) {
+            .s3 => isDottedBucket(location.bucket, 255, false),
+            .gcs => isDottedBucket(location.bucket, 222, true),
+            .azure => isAzureContainer(location.bucket, comptime std.mem.eql(u8, scheme[0], "abfss://")),
+        };
+        return if (valid) location else null;
+    };
+    return null;
 }
 
 /// Returns the already-validated, exact trailing-slash object prefix. The
 /// destructive CLI uses this instead of a generic URI parser that deliberately
 /// canonicalizes away trailing slashes for non-destructive callers.
 pub fn exactObjectPrefix(request: Request) []const u8 {
-    const rest = request.location["s3://".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse unreachable;
-    return rest[slash + 1 ..];
+    return parseLocation(request.location).?.prefix;
 }
 
 fn validInstanceScopedPrefix(prefix: []const u8, instance_prefix: []const u8) bool {
@@ -345,132 +329,22 @@ fn validInstanceScopedPrefix(prefix: []const u8, instance_prefix: []const u8) bo
     return std.mem.indexOfScalar(u8, org_id, '/') == null and validation.isIdentifier(org_id);
 }
 
-fn listAllKeysAlloc(alloc: Allocator, store: Store, max_keys: u32) ![][]u8 {
-    var keys = std.ArrayListUnmanaged([]u8).empty;
-    errdefer freeKeyList(alloc, &keys);
-    var continuation: ?[]u8 = null;
-    defer if (continuation) |value| alloc.free(value);
-    while (true) {
-        var result = try store.client.listObjects(store.bucket, .{
-            .prefix = store.prefix,
-            .recursive = true,
-            .continuation_token = continuation,
-            .max_keys = max_keys,
-        });
-        defer result.deinit(alloc);
-        for (result.entries) |entry| try keys.append(alloc, try alloc.dupe(u8, entry.key));
-        const next = if (result.next_continuation_token) |value| try alloc.dupe(u8, value) else null;
-        if (continuation) |value| alloc.free(value);
-        continuation = next;
-        if (continuation == null) break;
+/// Counts distinct copies and generations. A current object which becomes an
+/// older version keeps its ID, so both deletions count once.
+const Progress = struct {
+    alloc: Allocator,
+    prefix: []const u8,
+    objects: *std.StringHashMapUnmanaged(void),
+    generations: *std.StringHashMapUnmanaged(void),
+
+    fn onCopy(raw: *anyopaque, copy: object_storage.StoredCopy) !void {
+        const self: *Progress = @ptrCast(@alignCast(raw));
+        const identity = try versionIdentityAlloc(self.alloc, copy.key, copy.id);
+        defer self.alloc.free(identity);
+        try rememberOwned(self.alloc, self.objects, identity);
+        try rememberGeneration(self.alloc, self.generations, self.prefix, copy.key);
     }
-    return try keys.toOwnedSlice(alloc);
-}
-
-fn listAllObjectVersionsAlloc(alloc: Allocator, store: Store, max_keys: u32) ![]object_storage.ObjectVersionEntry {
-    var entries = std.ArrayListUnmanaged(object_storage.ObjectVersionEntry).empty;
-    errdefer freeObjectVersionList(alloc, &entries);
-    var page_token: ?[]u8 = null;
-    defer if (page_token) |value| alloc.free(value);
-    var key_marker: ?[]u8 = null;
-    defer if (key_marker) |value| alloc.free(value);
-    var version_id_marker: ?[]u8 = null;
-    defer if (version_id_marker) |value| alloc.free(value);
-    while (true) {
-        var result = try store.client.listObjectVersions(store.bucket, .{
-            .prefix = store.prefix,
-            .continuation_token = page_token,
-            .key_marker = key_marker,
-            .version_id_marker = version_id_marker,
-            .max_keys = max_keys,
-        });
-        defer result.deinit(alloc);
-        for (result.entries) |entry| {
-            var owned = object_storage.ObjectVersionEntry{
-                .key = try alloc.dupe(u8, entry.key),
-                .version_id = undefined,
-                .is_delete_marker = entry.is_delete_marker,
-            };
-            errdefer alloc.free(owned.key);
-            owned.version_id = try alloc.dupe(u8, entry.version_id);
-            entries.append(alloc, owned) catch |err| {
-                owned.deinit(alloc);
-                return err;
-            };
-        }
-        if (!result.is_truncated) break;
-        if (result.next_continuation_token) |next| {
-            if (page_token != null and std.mem.eql(u8, page_token.?, next)) return error.SeedPrefixCleanupPaginationStalled;
-            const owned = try alloc.dupe(u8, next);
-            if (page_token) |value| alloc.free(value);
-            page_token = owned;
-            continue;
-        }
-        const next_key = result.next_key_marker orelse return error.InvalidListVersionsResponse;
-        if (key_marker != null and
-            std.mem.eql(u8, key_marker.?, next_key) and
-            optionalEql(version_id_marker, result.next_version_id_marker))
-        {
-            return error.SeedPrefixCleanupPaginationStalled;
-        }
-        const owned_next_key = try alloc.dupe(u8, next_key);
-        errdefer alloc.free(owned_next_key);
-        const owned_next_version = if (result.next_version_id_marker) |value|
-            try alloc.dupe(u8, value)
-        else
-            null;
-        if (key_marker) |value| alloc.free(value);
-        if (version_id_marker) |value| alloc.free(value);
-        key_marker = owned_next_key;
-        version_id_marker = owned_next_version;
-    }
-    return try entries.toOwnedSlice(alloc);
-}
-
-fn optionalEql(lhs: ?[]const u8, rhs: ?[]const u8) bool {
-    if (lhs == null or rhs == null) return lhs == null and rhs == null;
-    return std.mem.eql(u8, lhs.?, rhs.?);
-}
-
-fn listFirstPage(alloc: Allocator, store: Store, max_keys: u32) !object_storage.ListResult {
-    var client = store.client.*;
-    client.allocator = alloc;
-    return try client.listObjects(store.bucket, .{
-        .prefix = store.prefix,
-        .recursive = true,
-        .max_keys = max_keys,
-    });
-}
-
-fn listFirstVersionPage(alloc: Allocator, store: Store, max_keys: u32) !object_storage.ListObjectVersionsResult {
-    var client = store.client.*;
-    client.allocator = alloc;
-    return try client.listObjectVersions(store.bucket, .{
-        .prefix = store.prefix,
-        .max_keys = max_keys,
-    });
-}
-
-fn deleteObjectIfPresent(store: Store, key: []const u8) !void {
-    store.client.deleteObject(store.bucket, key, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NoSuchKey, error.ObjectNotFound => return,
-        else => return err,
-    };
-}
-
-fn deleteObjectVersionIfPresent(store: Store, key: []const u8, version_id: []const u8) !void {
-    store.client.deleteObject(store.bucket, key, .{ .version_id = version_id }) catch |err| switch (err) {
-        error.FileNotFound, error.NoSuchKey, error.ObjectNotFound => return,
-        else => return err,
-    };
-}
-
-fn validateListedKey(prefix: []const u8, key: []const u8) !void {
-    // A backend violating the list prefix contract must never be given a
-    // delete call outside the authorized boundary.
-    if (!std.mem.startsWith(u8, key, prefix))
-        return error.SeedPrefixCleanupListEscapedPrefix;
-}
+};
 
 fn rememberGeneration(alloc: Allocator, generations: *std.StringHashMapUnmanaged(void), prefix: []const u8, key: []const u8) !void {
     if (generationFromKey(prefix, key)) |generation| {
@@ -511,26 +385,6 @@ fn deinitOwnedSet(alloc: Allocator, set: *std.StringHashMapUnmanaged(void)) void
     set.deinit(alloc);
 }
 
-fn freeKeys(alloc: Allocator, keys: [][]u8) void {
-    for (keys) |key| alloc.free(key);
-    alloc.free(keys);
-}
-
-fn freeKeyList(alloc: Allocator, keys: *std.ArrayListUnmanaged([]u8)) void {
-    for (keys.items) |key| alloc.free(key);
-    keys.deinit(alloc);
-}
-
-fn freeObjectVersions(alloc: Allocator, entries: []object_storage.ObjectVersionEntry) void {
-    for (entries) |*entry| entry.deinit(alloc);
-    alloc.free(entries);
-}
-
-fn freeObjectVersionList(alloc: Allocator, entries: *std.ArrayListUnmanaged(object_storage.ObjectVersionEntry)) void {
-    for (entries.items) |*entry| entry.deinit(alloc);
-    entries.deinit(alloc);
-}
-
 fn isLowerSha256(value: []const u8) bool {
     if (value.len != Sha256.digest_length * 2) return false;
     for (value) |byte| {
@@ -539,16 +393,27 @@ fn isLowerSha256(value: []const u8) bool {
     return true;
 }
 
-fn isS3Bucket(value: []const u8) bool {
-    if (value.len < 3 or value.len > 255) return false;
+fn isDottedBucket(value: []const u8, max_len: usize, allow_underscore: bool) bool {
+    if (value.len < 3 or value.len > max_len) return false;
     if (!isLowerAlphaNumeric(value[0]) or !isLowerAlphaNumeric(value[value.len - 1])) return false;
     var previous_dot = false;
     for (value) |byte| {
-        if (!isLowerAlphaNumeric(byte) and byte != '-' and byte != '.') return false;
+        if (!isLowerAlphaNumeric(byte) and byte != '-' and byte != '.' and !(allow_underscore and byte == '_')) return false;
         if (byte == '.' and previous_dot) return false;
         previous_dot = byte == '.';
     }
     return true;
+}
+
+/// `az://` takes its account from the environment. `abfss://` names it, and
+/// the storage client checks that host against the ones Azure serves.
+fn isAzureContainer(value: []const u8, requires_account: bool) bool {
+    const at = std.mem.indexOfScalar(u8, value, '@');
+    if ((at != null) != requires_account) return false;
+    const container = value[0 .. at orelse value.len];
+    if (container.len != 0 and container[0] == '$') return false;
+    object_storage.Azure.validateContainer(container) catch return false;
+    return if (at) |index| isDNS1123Subdomain(value[index + 1 ..]) else true;
 }
 
 fn isDNS1123Subdomain(value: []const u8) bool {
