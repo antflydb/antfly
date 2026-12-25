@@ -132,6 +132,7 @@ func TestGroupPatchValidationBeforeWrite(t *testing.T) {
 		`{"op":"replace","value":{"members":null}}`,
 		`{"op":"add","path":"members"}`,
 		`{"op":"remove","path":"members","value":null}`,
+		fmt.Sprintf(`{"op":"replace","path":"displayName","value":"Changed"},{"op":"remove","path":"members[value eq \"%s\"]","value":null}`, user.ID),
 		`{"op":"remove","path":"members"},{"op":"add","path":"members","value":[{}]}`,
 		`{"op":"add","path":"members","value":null},{"op":"replace","path":"members","value":[]}`,
 	} {
@@ -142,7 +143,7 @@ func TestGroupPatchValidationBeforeWrite(t *testing.T) {
 		}
 	}
 	got, after, err := store.Read(t.Context(), Groups, group.ID)
-	if err != nil || after != rev || !slices.Equal(got.Members, group.Members) {
+	if err != nil || after != rev || got.Display != group.Display || !slices.Equal(got.Members, group.Members) {
 		t.Fatal(got, after, err)
 	}
 	if w := patchGroup(t, store, group.ID, "", `{"op":"replace","path":"members","value":[]}`); w.Code != 200 {
@@ -258,6 +259,11 @@ func TestParseSCIMMemberRemoval(t *testing.T) {
 		{"MEMBERS", `[{"value":"a"},{"value":"b","display":"Bee"}]`, false, false, []Member{{"a"}, {"b"}}},
 		{`members[value eq "a  b"]`, "", false, false, []Member{{"a  b"}}},
 		{"members", "null", false, true, nil},
+		{`members[value eq "a"]`, "null", false, true, nil},
+		{`members[value eq "a"]`, "[{}]", false, true, nil},
+		{`members[value eq "a"]`, "[]", false, false, nil},
+		{`members[value eq "a"]`, `[{"value":"a"}]`, false, false, []Member{{"a"}}},
+		{`members[value eq "a"]`, `[{"value":"b"}]`, false, true, nil},
 		{"members", `[{"value":"a"},{}]`, false, true, nil},
 		{"members[value eq abc]", "", false, true, nil},
 	} {

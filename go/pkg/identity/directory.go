@@ -664,6 +664,18 @@ func ParseSCIMMemberRemoval(path string, value json.RawMessage) (members []Membe
 	if !strings.EqualFold(path, "members") {
 		return nil, false, ErrInvalid
 	}
+	// A filtered path does not excuse malformed input. Validate explicit
+	// selections before choosing either form of removal.
+	if len(value) != 0 {
+		if json.Unmarshal(value, &members) != nil || members == nil {
+			return nil, false, ErrInvalid
+		}
+		for _, member := range members {
+			if member.Value == "" {
+				return nil, false, ErrInvalid
+			}
+		}
+	}
 	if filtered {
 		expression, closed := strings.CutSuffix(filter, "]")
 		if !closed {
@@ -673,20 +685,18 @@ func ParseSCIMMemberRemoval(path string, value json.RawMessage) (members []Membe
 		if e != nil || !present || !strings.EqualFold(field, "value") || id == "" {
 			return nil, false, ErrInvalid
 		}
-		return []Member{{Value: id}}, false, nil
-	}
-	if len(value) == 0 {
-		return nil, true, nil
-	}
-	if json.Unmarshal(value, &members) != nil || members == nil {
-		return nil, false, ErrInvalid
-	}
-	for _, member := range members {
-		if member.Value == "" {
-			return nil, false, ErrInvalid
+		if members == nil {
+			return []Member{{Value: id}}, false, nil
+		}
+		// A redundant selection must agree with the path. An explicit
+		// empty selection is still a no-op, never a whole-roster reset.
+		for _, member := range members {
+			if member.Value != id {
+				return nil, false, ErrInvalid
+			}
 		}
 	}
-	return members, false, nil
+	return members, members == nil, nil
 }
 
 func memberOp(o operation) (op string, members []Member, clear bool, err error) {
