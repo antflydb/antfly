@@ -51,6 +51,12 @@ __device__ void residual_weights(
 ) {
     const unsigned tid = threadIdx.x;
     const float query_scale = rsqrtf((float)width);
+    // Every source's dot and square accumulate per thread before any
+    // reduction, and the warp partials of all sources share one barrier.
+    // Each value keeps `antfly_block_sum4`'s order, so the bits match a
+    // reduction per source.
+    __shared__ float source_partials[64];
+    float dots[8], squares[8];
     for (unsigned source = 0; source < source_count; ++source) {
         const bool is_last = source + 1 == source_count;
         const __nv_bfloat16* base = is_last ? last + (size_t)row * width : blocks + ((size_t)source * rows + row) * width;
@@ -61,13 +67,30 @@ __device__ void residual_weights(
             dot = __fmaf_rn(term, query[i] * query_scale, dot);
             square = __fmaf_rn(term, term, square);
         }
-        dot = block_sum(dot, reduce);
-        const float inverse = rsqrtf(block_sum(square, reduce) / width + eps);
-        if (tid == 0u) {
-            logits[source] = dot * inverse;
-            normalized_weights[source] = inverse;
-            if (source_inverse) source_inverse[source] = inverse;
-            if (source_query_dot) source_query_dot[source] = dot;
+        dots[source] = dot;
+        squares[source] = square;
+    }
+    const unsigned lane = tid % 32u;
+    for (unsigned source = 0; source < source_count; ++source) {
+        const float dot = antfly_row_warp_sum(dots[source]);
+        const float square = antfly_row_warp_sum(squares[source]);
+        if (lane == 0u) {
+            source_partials[source * 8u + tid / 32u] = dot;
+            source_partials[source * 8u + 4u + tid / 32u] = square;
+        }
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        for (unsigned source = 0; source < source_count; ++source) {
+            const float dot = __shfl_sync(0xffffffffu, antfly_row_warp_sum(lane < 4u ? source_partials[source * 8u + lane] : 0.0f), 0);
+            const float square = __shfl_sync(0xffffffffu, antfly_row_warp_sum(lane < 4u ? source_partials[source * 8u + 4u + lane] : 0.0f), 0);
+            const float inverse = rsqrtf(square / width + eps);
+            if (tid == 0u) {
+                logits[source] = dot * inverse;
+                normalized_weights[source] = inverse;
+                if (source_inverse) source_inverse[source] = inverse;
+                if (source_query_dot) source_query_dot[source] = dot;
+            }
         }
     }
     if (tid == 0u) {
