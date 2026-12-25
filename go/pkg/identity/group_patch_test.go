@@ -246,3 +246,24 @@ func BenchmarkMixedRosterPatch(b *testing.B) {
 		})
 	}
 }
+
+func TestParseSCIMMemberRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		path, value    string
+		clear, invalid bool
+		want           []Member
+	}{
+		{"members", "", true, false, nil},
+		{"members", "[]", false, false, nil},
+		{"MEMBERS", `[{"value":"a"},{"value":"b","display":"Bee"}]`, false, false, []Member{{"a"}, {"b"}}},
+		{`members[value eq "a  b"]`, "", false, false, []Member{{"a  b"}}},
+		{"members", "null", false, true, nil},
+		{"members", `[{"value":"a"},{}]`, false, true, nil},
+		{"members[value eq abc]", "", false, true, nil},
+	} {
+		got, clear, err := ParseSCIMMemberRemoval(tc.path, json.RawMessage(tc.value))
+		if (err != nil) != tc.invalid || clear != tc.clear || !slices.Equal(got, tc.want) {
+			t.Fatalf("%s %s: got %v, clear=%t, err=%v", tc.path, tc.value, got, clear, err)
+		}
+	}
+}

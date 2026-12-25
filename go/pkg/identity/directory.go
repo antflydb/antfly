@@ -656,27 +656,48 @@ func decodePatch(r *http.Request) ([]operation, error) {
 	return ops, nil
 }
 
-func memberOp(o operation) (op string, members []Member, clear bool, err error) {
-	op = strings.ToLower(o.Op)
-	if path, filter, found := strings.Cut(strings.TrimSpace(o.Path), "["); op == "remove" && found {
+// ParseSCIMMemberRemoval distinguishes a complete reset (no value) from a
+// targeted removal (filtered path or explicit array). An empty array does
+// nothing. Keep the JSON value raw so null can never mean a complete reset.
+func ParseSCIMMemberRemoval(path string, value json.RawMessage) (members []Member, clear bool, err error) {
+	path, filter, filtered := strings.Cut(strings.TrimSpace(path), "[")
+	if !strings.EqualFold(path, "members") {
+		return nil, false, ErrInvalid
+	}
+	if filtered {
 		expression, closed := strings.CutSuffix(filter, "]")
-		if !closed || !strings.EqualFold(path, "members") {
-			return "", nil, false, ErrInvalid
+		if !closed {
+			return nil, false, ErrInvalid
 		}
 		field, id, present, e := equalityFilter(expression, true)
 		if e != nil || !present || !strings.EqualFold(field, "value") || id == "" {
-			return "", nil, false, ErrInvalid
+			return nil, false, ErrInvalid
 		}
-		return op, []Member{{Value: id}}, false, nil
+		return []Member{{Value: id}}, false, nil
 	}
-	if !strings.EqualFold(o.Path, "members") || (op != "add" && op != "remove" && op != "replace") {
+	if len(value) == 0 {
+		return nil, true, nil
+	}
+	if json.Unmarshal(value, &members) != nil || members == nil {
+		return nil, false, ErrInvalid
+	}
+	for _, member := range members {
+		if member.Value == "" {
+			return nil, false, ErrInvalid
+		}
+	}
+	return members, false, nil
+}
+
+func memberOp(o operation) (op string, members []Member, clear bool, err error) {
+	op = strings.ToLower(o.Op)
+	if op == "remove" {
+		members, clear, err = ParseSCIMMemberRemoval(o.Path, o.Value)
+		return
+	}
+	if !strings.EqualFold(o.Path, "members") || (op != "add" && op != "replace") {
 		return "", nil, false, ErrInvalid
 	}
-	if op == "remove" && len(o.Value) == 0 {
-		return op, nil, true, nil
-	}
-	// JSON null also decodes to a nil slice. Only an explicit array
-	// (including []) supplies a replacement roster.
 	if json.Unmarshal(o.Value, &members) != nil || members == nil {
 		return "", nil, false, ErrInvalid
 	}
