@@ -56,7 +56,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data.runtime.consumerTests.Suite.test.restore progress synchronization",
         "data runtime commit requirements",
         "scalar window retirement ordered catalog requires the all-member protocol",
-        "grouped source protocol dominates coexisting graph envelope features",
+        "grouped source protocol negotiates coexisting graph envelope features",
         "data runtime ordered artifact upload handoff",
         "data runtime schema reader",
         "data runtime schema recovery",

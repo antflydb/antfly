@@ -1820,7 +1820,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
         (if (described) .partial else .failed)
     else if (described) .completed else null;
-    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unverifiedTextLayer(unit) or (!unit.ocr_attempted and std.mem.eql(u8, unit.method, "reviewed_transcript"))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
+    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unverifiedTextLayer(unit) or (!unit.ocr_attempted and (comparisonDisagreement(unit) or std.mem.eql(u8, unit.method, "reviewed_transcript")))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1841,12 +1841,16 @@ fn hasRejectedVisual(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"rejected_visual\":true") != null;
 }
 
+fn comparisonDisagreement(u: Unit) bool {
+    return std.mem.indexOf(u8, u.ocr_output_quality orelse "", "\"comparison_disagreement\":true") != null;
+}
+
 fn disputedLiteral(u: Unit) bool {
     return std.mem.eql(u8, u.method, "ocr_retained") and std.mem.indexOf(u8, u.ocr_output_quality orelse "", "\"literal_disagreement\":true") != null;
 }
 
 fn incompleteTranscript(u: Unit) bool {
-    if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u)) return true;
+    if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u) or (u.ocr_attempted and comparisonDisagreement(u))) return true;
     if (u.grounded_page_json != null and u.ocr_attempted) {
         if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
             .footer_only, .garbled_text, .table_fragment => return true,
@@ -1912,8 +1916,20 @@ pub fn pageQuality(u: Unit) PageQuality {
     const warning = u.extraction_warning orelse "";
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
-    if (disputedLiteral(u)) return .{ .status = .needs_review, .reasons = if (hasUncoveredDetection(u)) &.{ "uncovered_text_regions", "literal_disagreement" } else &.{"literal_disagreement"} };
+    if (disputedLiteral(u)) {
+        const uncovered = hasUncoveredDetection(u);
+        if (std.ascii.findIgnoreCase(u.text, "[redacted]") != null) return .{
+            .status = .needs_review,
+            .reasons = if (uncovered) &.{ "uncovered_text_regions", "literal_disagreement", "redaction_marker" } else &.{ "literal_disagreement", "redaction_marker" },
+        };
+        return .{ .status = .needs_review, .reasons = if (uncovered) &.{ "uncovered_text_regions", "literal_disagreement" } else &.{"literal_disagreement"} };
+    }
     const literal = literalQuality(u, status);
+    // Preserve existing retry and redaction reasons. A comparison can only
+    // downgrade an otherwise completed reading, never grant verification.
+    if (comparisonDisagreement(u) and !hasUncoveredDetection(u) and !hasRejectedVisual(u) and
+        (literal.status == .accepted or literal.status == .recovered))
+        return .{ .status = .needs_review, .reasons = &.{"literal_disagreement"} };
     if (!hasUncoveredDetection(u)) {
         if (literal.status != .needs_review and hasRejectedVisual(u)) return .{ .status = .needs_review, .reasons = &.{"invalid_visual_geometry"} };
         return literal;
@@ -2210,6 +2226,8 @@ pub const NativeTextConfig = struct {
 pub const ChecksumAlgorithm = enum { sha256 };
 
 pub const Config = struct {
+    pub const max_comparisons = 4;
+
     cancellation: PdfCancellationProbe = .{},
     filename: []const u8 = "",
     content_type: []const u8 = "",
@@ -2234,6 +2252,7 @@ pub const Config = struct {
     detector_model: []const u8 = "",
     content_aware: bool = false,
     preserve_from: []const u8 = "",
+    compare_with: []const []const u8 = &.{},
     recovery_render: ?struct { dpi: u16, pixels: u64, dimension: u32, sampling: pdf.ImageSamplingPolicy, resolution: pdf.RenderResolutionPolicy } = null,
     max_ocr_recovery_regions: ?u8 = null,
     pinned_ocr_reader: bool = false,
@@ -2285,6 +2304,8 @@ pub const Config = struct {
         if (self.ocr_prompt.len > 0) alloc.free(@constCast(self.ocr_prompt));
         if (self.ocr_recovery_generator_json.len > 0) alloc.free(self.ocr_recovery_generator_json);
         if (self.preserve_from.len != 0) alloc.free(self.preserve_from);
+        for (self.compare_with) |name| alloc.free(name);
+        alloc.free(self.compare_with);
         if (self.ocr_recovery_model.len > 0) alloc.free(self.ocr_recovery_model);
         if (self.ocr_model.len > 0) alloc.free(@constCast(self.ocr_model));
         if (self.transcription_config_json.len > 0) alloc.free(@constCast(self.transcription_config_json));
@@ -3287,11 +3308,19 @@ fn parseNativeTextOptions(object: std.json.ObjectMap, config: *Config) !void {
     }
 }
 
+fn literalProducerName(alloc: Allocator, value: std.json.Value) ![]const u8 {
+    if (value != .string) return error.InvalidDocumentExtractionConfig;
+    const name = value.string;
+    if (name.len == 0 or name.len > 128 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidDocumentExtractionConfig;
+    for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return error.InvalidDocumentExtractionConfig;
+    return alloc.dupe(u8, name);
+}
+
 fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config) !void {
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "detector", "content_aware", "preserve_from", "recovery_render", "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "detector", "content_aware", "preserve_from", "compare_with", "recovery_render", "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
     config.content_aware = (try boolField(ocr, "content_aware")) orelse false;
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
@@ -3350,12 +3379,26 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
-    if (ocr.get("preserve_from")) |reference| {
-        if (reference != .string or !config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
-        const name = reference.string;
-        if (name.len == 0 or name.len > 128 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidDocumentExtractionConfig;
-        for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return error.InvalidDocumentExtractionConfig;
-        config.preserve_from = try alloc.dupe(u8, name);
+    if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
+        if (!config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
+        if (ocr.get("preserve_from")) |reference| config.preserve_from = try literalProducerName(alloc, reference);
+        if (ocr.get("compare_with")) |references| {
+            if (references != .array or references.array.items.len == 0 or references.array.items.len > Config.max_comparisons) return error.InvalidDocumentExtractionConfig;
+            const owned = try alloc.alloc([]const u8, references.array.items.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (owned[0..initialized]) |name| alloc.free(name);
+                alloc.free(owned);
+            }
+            for (references.array.items) |item| {
+                const name = try literalProducerName(alloc, item);
+                owned[initialized] = name;
+                initialized += 1;
+                if (std.mem.eql(u8, config.preserve_from, name)) return error.InvalidDocumentExtractionConfig;
+                for (owned[0 .. initialized - 1]) |other| if (std.mem.eql(u8, other, name)) return error.InvalidDocumentExtractionConfig;
+            }
+            config.compare_with = owned;
+        }
     }
     if (ocr.get("recovery_render")) |value_render| {
         if (value_render != .object or !config.content_aware or config.ocr_recovery_model.len == 0 or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
@@ -3936,6 +3979,7 @@ pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) vo
         hashField(hasher, "detail_resolution", @tagName(detail.resolution));
     }
     if (config.preserve_from.len != 0) hashField(hasher, "preserve_literal_v1", config.preserve_from);
+    for (config.compare_with) |name| hashField(hasher, "compare_literal_v1", name);
     if (config.content_aware) hashField(hasher, "ocr_routing", "ink-v1");
     if (!config.ocr_enabled) return;
     var version: [2]u8 = undefined;
@@ -8614,6 +8658,18 @@ test "content aware OCR literal preservation requires a pinned grounded reader a
     var cfg = try parseConfig(a, reader ++ "\"units_v1\"}}");
     defer cfg.deinit(a);
     try std.testing.expectEqualStrings("units_v1", cfg.preserve_from);
+    const prefix = reader ++ "\"units_v1\",\"compare_with\":";
+    var many = try parseConfig(a, prefix ++ "[\"units_v2\",\"units_v3\"]}}");
+    defer many.deinit(a);
+    try std.testing.expectEqualStrings("units_v2", many.compare_with[0]);
+    var ab = std.crypto.hash.sha2.Sha256.init(.{});
+    var single = ab;
+    hashRenderPolicy(&ab, many);
+    hashRenderPolicy(&single, cfg);
+    try std.testing.expect(!std.mem.eql(u8, &ab.finalResult(), &single.finalResult()));
+    inline for (.{ "null", "\"a\"", "[]", "[\"units_v1\"]", "[\"a\",\"a\"]", "[\"a\",null]", "[\"a\",\"/b\"]", "[\"a\",\"b\",\"c\",\"d\",\"e\"]" }) |bad| {
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+    }
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var g = h;
     hashRenderPolicy(&h, cfg);
