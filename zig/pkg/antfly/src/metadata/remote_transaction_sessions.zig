@@ -333,6 +333,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         lag_once: bool = false,
         interrupt_scans: usize = 0,
         interrupt_gets: usize = 0,
+        reject_compare_once: bool = false,
+        lose_compare_reply_once: bool = false,
         malformed: ?wire.ReadResult = null,
         reads: usize = 0,
         quorum_gets: usize = 0,
@@ -389,13 +391,24 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                 },
                 .transaction_session_compare => |compare_value| {
                     self.proposals += 1;
+                    if (self.reject_compare_once) {
+                        self.reject_compare_once = false;
+                        return a.dupe(u8, "false");
+                    }
                     try std.testing.expectEqualDeep(identity, compare_value.identity);
                     const bytes = try wire.decodeBytes(a, compare_value.frame, record.max_bytes);
                     defer a.free(bytes);
-                    var txn = try self.store.beginWrite();
-                    errdefer txn.abort();
-                    const matched = try record.apply(&txn, a, identity.group, bytes);
-                    try txn.commit();
+                    const matched = committed: {
+                        var txn = try self.store.beginWrite();
+                        errdefer txn.abort();
+                        const applied = try record.apply(&txn, a, identity.group, bytes);
+                        try txn.commit();
+                        break :committed applied;
+                    };
+                    if (self.lose_compare_reply_once) {
+                        self.lose_compare_reply_once = false;
+                        return error.MetadataMutationOutcomeUnknown;
+                    }
                     return a.dupe(u8, if (matched) "true" else "false");
                 },
                 else => return error.TestUnexpectedResult,
@@ -494,6 +507,34 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectEqual(quorum_before_lookup + 1, fixture.quorum_gets);
     try std.testing.expectError(error.DeadlineExceeded, access.getOwned(a, .{ .deadline_ns = 0 }, "receipt"));
     try std.testing.expectEqual(before_lookup + 1, fixture.reads);
+    // Heartbeats can race a session compare before the owner changes.
+    // A rejected compare is safe to rebuild. Losing a reply after apply
+    // must never issue another proposal during the same heartbeat.
+    const heartbeat = @import("antfly_platform").time.realtimeNs() + std.time.ns_per_s;
+    const before_heartbeat = fixture.proposals;
+    fixture.interrupt_gets = 1;
+    fixture.reject_compare_once = true;
+    try std.testing.expectEqual(@as(usize, 1), try registry.renewOwnedLeases(a, 7, heartbeat));
+    try std.testing.expectEqual(before_heartbeat + 2, fixture.proposals);
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+    fixture.lose_compare_reply_once = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.renewOwnedLeases(a, 7, heartbeat + std.time.ns_per_s));
+    try std.testing.expectEqual(before_heartbeat + 3, fixture.proposals);
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+
+    const sibling = sessions.newSessionTxnId(7);
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, sibling);
+    const sibling_guard = try registry.mutation(a, sibling, 7);
+    const before_pair = fixture.proposals;
+    fixture.lose_compare_reply_once = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.renewOwnedLeases(a, 7, heartbeat + 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(before_pair + 2, fixture.proposals);
+    for ([_]sessions.Mutation{ guard, sibling_guard }) |original| {
+        try std.testing.expectEqualDeep(original, try registry.mutation(a, original.id, 7));
+        const status = (try registry.getStatus(a, original.id)).?;
+        try std.testing.expect(status.lease_expires_at >= heartbeat + 31 * std.time.ns_per_s);
+    }
+
     const before_renewal = fixture.proposals;
     fixture.competitor = &second.store;
     try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));

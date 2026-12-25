@@ -4831,8 +4831,19 @@ pub const SessionLeaseStore = struct {
         defer lease.deinit();
         const owner_id = try ownerLeaseId(self.alloc, owner_node_id);
         defer self.alloc.free(owner_id);
-        if (existing_owner_only) return lease.renewExistingOwner(owner_id, now_ms, ttl_ms);
-        return lease.renew(owner_id, now_ms, ttl_ms);
+        if (!existing_owner_only) return lease.renew(owner_id, now_ms, ttl_ms);
+
+        // renewExistingOwner returns false for a missing or replaced owner.
+        // The colocated store separately reports a stale read cut or rejected
+        // compare as SessionLeaseLost. Rebuild from a fresh transaction with
+        // the original owner and timestamp. An uncertain submission escapes.
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            return lease.renewExistingOwner(owner_id, now_ms, ttl_ms) catch |err| {
+                if (DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                return err;
+            };
+        }
     }
 
     pub fn release(self: *const SessionLeaseStore, txn_id: db_mod.types.TxnId, owner_node_id: u64) !bool {
@@ -8818,6 +8829,7 @@ pub const SessionRegistry = struct {
         self.mutex.unlock();
 
         var renewed: usize = 0;
+        var unknown = false;
         var eligible: usize = 0;
         for (ids.items) |txn_id| {
             const session_lock = self.sessionLock(txn_id);
@@ -8830,6 +8842,13 @@ pub const SessionRegistry = struct {
             if (leased) {
                 self.renewLeaseLockedAt(txn_id, owner_node_id, now_ns) catch |err| switch (err) {
                     error.SessionLeaseLost => continue,
+                    // A lost acknowledgement is specific to this session.
+                    // Exclude its snapshot, but do not starve unrelated
+                    // sessions later in the same heartbeat pass.
+                    error.SessionWriteOutcomeUnknown => {
+                        unknown = true;
+                        continue;
+                    },
                     else => return err,
                 };
                 renewed += 1;
@@ -8863,6 +8882,7 @@ pub const SessionRegistry = struct {
                 cut.renew(deadline) catch {};
             }
         }
+        if (unknown) return error.SessionWriteOutcomeUnknown;
         return renewed;
     }
 
