@@ -12882,6 +12882,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 )
                 older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
                 assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
+                reader_idle_since = time.monotonic()
                 db.execute("BEGIN")
                 db.execute("TRUNCATE frozen_transfer")
                 with db.cursor().copy(
@@ -12892,6 +12893,10 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
                 )
                 _commit_frozen_once(cluster, db)
+                if compacted:
+                    # Cross the catalog's 15s owner lease even on a fast import.
+                    # Only background renewal may keep the original reader alive.
+                    time.sleep(max(0, reader_idle_since + 17 - time.monotonic()))
                 assert older.execute(query).fetchall() == [(52, historical)]
                 older.execute("COMMIT")
                 assert db.execute(query).fetchall() == [(53, live)]
