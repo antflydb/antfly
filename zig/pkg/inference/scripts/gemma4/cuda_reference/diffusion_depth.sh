@@ -25,7 +25,8 @@
 # expert banks and sampling); the server's session does not. Each run writes
 # its --json-timing to $WORK/cli-<tag>-<paragraphs>-<rep>.json (request_ns is
 # the request after the load, first_commit_ns from the start) and prints a
-# CLI line.
+# CLI line. CLI_ARGS adds arguments (budgets, e.g. "--kv-budget-mb 25088
+# --scratch-budget-mb 16384").
 #
 # A request's first text is its first committed 256-token block, so
 # depth_bench's prefill column is the time to the first commit and the whole
@@ -60,7 +61,7 @@ if [ "$kind" = cli ]; then
       python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import prompts; sys.stdout.write("Run %s. " % sys.argv[3] + prompts.deep(int(sys.argv[2])))' "$here" "$depth" "$nonce" > "$f.txt"
       nonce=$((nonce + 1))
       eos_flag=--ignore-eos; [ $eos = true ] && eos_flag=
-      "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$store/$om" --prompt-file "$f.txt" --backend cuda --max-tokens "$tokens" $eos_flag \
+      "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$store/$om" --prompt-file "$f.txt" --backend cuda --max-tokens "$tokens" $eos_flag $CLI_ARGS \
         --json-timing "$f.json" > "$f.out" 2>&1
       echo "CLI $depth rep=$rep rc=$? $(cat "$f.json" 2>/dev/null || tail -2 "$f.out")"
     done
