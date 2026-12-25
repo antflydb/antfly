@@ -557,13 +557,14 @@ test "dense bf16 projection CUDA source carries both K16 tiles" {
     try std.testing.expect(std.mem.endsWith(u8, cuda_k16_source, "}\n"));
 }
 
-test "dense bf16 projection Metal source carries its five schedules in order" {
+test "dense bf16 projection Metal source carries its six schedules in order" {
     const entries = [_][]const u8{
         "antfly_dense_bf16_projection_simd4",
         "antfly_dense_bf16_projection_reuse4",
         "antfly_dense_bf16_projection_reuse4_full",
         "antfly_dense_bf16_projection_matrix16x32",
         "antfly_dense_bf16_projection_matrix32x32",
+        "antfly_dense_bf16_projection_row_wide",
     };
     var cursor: usize = 0;
     inline for (entries) |name| {
