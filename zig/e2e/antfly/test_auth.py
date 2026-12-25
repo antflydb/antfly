@@ -2211,12 +2211,16 @@ def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
     assert any(p["resource"] == "docs" for p in me.json()["permissions"])
 
 
+ISSUER_GO = os.environ.get("ANTFLY_ISSUER_GO", "go")
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_standalone_oauth_role_and_rotation(tmp_path):
     """Exercise Go-issued JWTs against real HTTP and pgwire ingress."""
     import shutil
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).is_file() or not shutil.which("go"):
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
         pytest.skip("requires standalone Antfly and Go")
     role = "role:engineering"
     jwks = tmp_path / "oauth.jwks"
@@ -2481,7 +2485,14 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
 
 def _oauth_fixture(tmp_path, issuer, **env):
     subprocess.run(
-        ["go", "test", "-run", "^TestSAMLDeviceAssertion$", "-count=1", "."],
+        [
+            ISSUER_GO,
+            "test",
+            "-run",
+            "^TestSAMLDeviceAssertion$",
+            "-count=1",
+            ".",
+        ],
         cwd=Path(__file__).resolve().parents[3] / "go/pkg/identity",
         env={
             **os.environ,
@@ -2504,7 +2515,7 @@ def test_standalone_oauth_transactions(tmp_path):
     import psycopg
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).is_file() or not shutil.which("go"):
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
         pytest.skip("requires standalone Antfly and Go")
 
     role = "role:engineering"
@@ -2626,6 +2637,8 @@ def test_standalone_oauth_transactions(tmp_path):
         server.stop()
 
 
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("source_mode", ["discovery", "direct"])
 @pytest.mark.parametrize(
     "policy,group,leaf,accepted",
     [
@@ -2633,29 +2646,48 @@ def test_standalone_oauth_transactions(tmp_path):
         (None, "CurveP384", "rsa", False),
         ("require_mlkem1024", "SecP384r1MLKEM1024", "rsa", True),
         ("require_mlkem1024", "X25519MLKEM768", "rsa", False),
+        ("require_mlkem1024", "CurveP384", "rsa", False),
+        ("require_mlkem1024_mldsa87", "CurveP384", "pq", False),
+        ("require_mlkem1024_mldsa87", "X25519MLKEM768", "pq", False),
         ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "pq", True),
         ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "classical", False),
     ],
+    ids=[
+        "default",
+        "classical-kex",
+        "mlkem1024",
+        "smaller-group",
+        "mlkem1024-classical",
+        "strict-classical",
+        "strict-smaller",
+        "strict",
+        "classical-cert",
+    ],
 )
-def test_standalone_oauth_discovery(tmp_path, policy, group, leaf, accepted):
+def test_standalone_oauth_discovery(
+    tmp_path, policy, group, leaf, accepted, source_mode, record_property
+):
     import shutil
     from concurrent.futures import ThreadPoolExecutor
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).is_file() or not shutil.which("go"):
+    if not Path(binary).is_file() or not shutil.which(ISSUER_GO):
         pytest.skip("requires standalone Antfly and Go")
     # The loopback proxy offers one TLS group and records each negotiated GET.
-    proxy = tmp_path / "oauth-tls-proxy"
-    source = Path(__file__).resolve().parents[1] / "fixtures/s3_tls_proxy/main.go"
-    subprocess.run(
-        ["go", "build", "-o", proxy, source],
-        check=True,
-        timeout=120,
-        env={**os.environ, "GOWORK": "off"},
-    )
+    proxy = os.environ.get("ANTFLY_ISSUER_PROXY")
+    if not proxy:
+        proxy = tmp_path / "oauth-tls-proxy"
+        source = Path(__file__).resolve().parents[1] / "fixtures/s3_tls_proxy/main.go"
+        subprocess.run(
+            [ISSUER_GO, "build", "-o", proxy, source],
+            check=True,
+            timeout=120,
+            env={**os.environ, "GOWORK": "off"},
+        )
     if leaf == "rsa":
-        if not shutil.which("openssl"):
+        openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+        if not shutil.which(openssl):
             pytest.skip("requires OpenSSL for the RSA fixture")
         cert, key = tmp_path / "ca.pem", tmp_path / "key.pem"
         config = tmp_path / "openssl.cnf"
@@ -2664,7 +2696,7 @@ def test_standalone_oauth_discovery(tmp_path, policy, group, leaf, accepted):
         )
         subprocess.run(
             [
-                "openssl",
+                openssl,
                 "req",
                 "-x509",
                 "-newkey",
@@ -2732,6 +2764,7 @@ def test_standalone_oauth_discovery(tmp_path, policy, group, leaf, accepted):
             subprocess.Popen(
                 [
                     proxy,
+                    "--issuer",
                     "--upstream",
                     f"http://127.0.0.1:{directory.server_port}",
                     "--cert",
@@ -2760,7 +2793,11 @@ def test_standalone_oauth_discovery(tmp_path, policy, group, leaf, accepted):
             oauth={
                 "issuer": issuer,
                 "audience": "antfly",
-                "discovery": True,
+                **(
+                    {"discovery": True}
+                    if source_mode == "discovery"
+                    else {"jwks_uri": issuer + "/jwks"}
+                ),
                 "jwks_ca_file": str(ca),
                 **({"jwks_tls_key_exchange": policy} if policy else {}),
                 "jwks_refresh_seconds": 5,
@@ -2796,15 +2833,50 @@ def test_standalone_oauth_discovery(tmp_path, policy, group, leaf, accepted):
 
         if not accepted:
             assert status(old) == 503
-            assert f"ClientHello for {group}" in log.read_text()
-            assert not downloads and "GET " not in log.read_text()
+            trace = log.read_text()
+            assert f"ClientHello for {group}" in trace
+            reason, message = (
+                (
+                    "signature",
+                    "peer doesn't support any of the certificate's signature algorithms",
+                )
+                if leaf == "classical"
+                else ("group", "no key exchanges supported by both client and server")
+            )
+            failures = [
+                line for line in trace.splitlines() if "TLS handshake error" in line
+            ]
+            assert failures and all(line.endswith(message) for line in failures)
+            assert not downloads and "issuer " not in trace
+            record_property(
+                "issuer_rejection",
+                f"{source_mode} {policy or 'require_hybrid'} {group} {leaf} {reason}",
+            )
             return
+
+        def record_download(phase, offset):
+            sessions = [
+                line.split("issuer ", 1)[1]
+                for line in log.read_text().splitlines()
+                if "issuer " in line
+            ]
+            routes = ["discovery", "jwks"] if source_mode == "discovery" else ["jwks"]
+            assert len(sessions) == offset + len(routes)
+            for route, session in zip(routes, sessions[offset:], strict=True):
+                assert session.startswith(f"GET {route} TLS 1.3 {group} ")
+                record_property(
+                    "issuer_session",
+                    f"{source_mode} {phase} {policy or 'require_hybrid'} {leaf} {session}",
+                )
+            return len(sessions)
+
         burst(old)
+        offset = record_download("initial", 0)
         assert len(downloads) == 1
         new = _oauth_fixture(tmp_path, issuer)
         time.sleep(5.1)
         burst(new)
-        assert log.read_text().count(f"GET {group}") == 4
+        record_download("rotated", offset)
         assert len(downloads) == 2
         assert status(old) == 401
         offline.set()

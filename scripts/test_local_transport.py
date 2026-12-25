@@ -186,6 +186,28 @@ def results(path, names, *, volume=False):
                         )
                     ),
                 )
+        if name in local.ISSUER_TESTS:
+            mode, policy, group, leaf, accepted = local.ISSUER_VARIANTS[
+                local.ISSUER_TESTS[name]
+            ]
+            props = ET.SubElement(case, "properties")
+            if accepted:
+                routes = ["discovery", "jwks"] if mode == "discovery" else ["jwks"]
+                for index, route in enumerate(routes * 2):
+                    phase = "initial" if index < len(routes) else "rotated"
+                    ET.SubElement(
+                        props,
+                        "property",
+                        name="issuer_session",
+                        value=f"{mode} {phase} {policy} {leaf} GET {route} TLS 1.3 {group} TLS_AES_128_GCM_SHA256",
+                    )
+            else:
+                ET.SubElement(
+                    props,
+                    "property",
+                    name="issuer_rejection",
+                    value=f"{mode} {policy} {group} {leaf} {'signature' if leaf == 'classical' else 'group'}",
+                )
         if name == local.RELAY_CASE:
             props = ET.SubElement(case, "properties")
             for scenario in (*local.RELAY_ALLOWED, *local.RELAY_DENIED):
@@ -315,8 +337,8 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 41),
-        (local.SIGNED_SERVER, 43),
+        (local.SERVER, 59),
+        (local.SIGNED_SERVER, 61),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -327,6 +349,7 @@ def test_exact_inventory(tmp_path):
         cases, metrics = local.verify_results(path, matrix)
         if matrix in (local.SERVER, local.SIGNED_SERVER):
             assert len(metrics.pop("relay_sessions")) == 15
+            assert len(metrics.pop("issuer_tls")) == 18
         assert (cases, metrics) == (names, expected)
     assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
         local.SDK_RECOVERY
@@ -382,6 +405,7 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     ET.ElementTree(suite).write(path)
     _, measurements = local.verify_results(path, local.SIGNED_SERVER)
     assert len(measurements.pop("relay_sessions")) == 15
+    assert len(measurements.pop("issuer_tls")) == 18
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
 
@@ -444,7 +468,8 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
         assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
         assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
         assert (
-            env["ANTFLY_KMS_TEST_TLS_PROXY"]
+            env["ANTFLY_ISSUER_PROXY"]
+            == env["ANTFLY_KMS_TEST_TLS_PROXY"]
             == env["ANTFLY_S3_TEST_TLS_PROXY"]
             == str(tools[2])
         )
@@ -458,7 +483,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 42
+    assert len(report["passed"]) == 60
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -513,7 +538,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 44
+    assert len(report["passed"]) == 62
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -573,6 +598,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),
         ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
@@ -581,6 +607,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
+    monkeypatch.setenv("ANTFLY_ISSUER_PROXY", "ambient")
     monkeypatch.setenv("ANTFLY_GO_TLS_PROBE", "probe")
     monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
     monkeypatch.setenv("ANTFLY_PRE_FIELD_ROLES_BIN", "ambient")
@@ -612,6 +639,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "ANTFLY_RELEASED_LAKE_BIN",
             "ANTFLY_S3_TEST_TLS_PROXY",
         }.intersection(env)
+        if focus == local.ISSUER_FOCUS:
+            assert env["ANTFLY_ISSUER_PROXY"] == str(tools[2])
+            assert env["ANTFLY_ISSUER_GO"] == str(tools[0].parent / "utility")
+        else:
+            assert "ANTFLY_ISSUER_PROXY" not in env
         assert ("ANTFLY_GO_TLS_PROBE" in env) == (focus == local.GO_TLS_FOCUS)
         assert ("ANTFLY_TENANT_SDK_PROBE" in env) == ("tenant_sdk" in expected_tools)
         assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
@@ -637,6 +669,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.TENANT_FLEET_FOCUS,
                     local.TENANT_VOLUME_FOCUS,
                     local.GO_TLS_FOCUS,
+                    local.ISSUER_FOCUS,
                 )
                 else name
                 for name in expected
@@ -682,7 +715,18 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         calls.append(command)
 
     monkeypatch.setattr(local.subprocess, "run", run)
-    report = local.qualify_focused(tools[0], focus)
+    report = local.qualify_focused(
+        tools[0], focus, proxy=tools[2] if focus == local.ISSUER_FOCUS else None
+    )
+    if focus == local.ISSUER_FOCUS:
+        assert set(report["issuer_tls"]) == set(local.ISSUER_VARIANTS)
+        assert (
+            report["issuer_tls"]["classical-kex-direct"]["rejected_offer"]
+            == "CurveP384"
+        )
+        rotated = report["issuer_tls"]["strict-discovery"]["rotated"]
+        assert [row["route"] for row in rotated] == ["discovery", "jwks"]
+        assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
     if focus == local.PEER_DISK_FOCUS:
@@ -1427,4 +1471,83 @@ def test_tenant_fleet_requires_each_observation(tmp_path, generation, field, fau
         ET.SubElement(props, "property", node.attrib)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("variant", sorted(local.ISSUER_VARIANTS))
+@pytest.mark.parametrize(
+    "change",
+    ["missing", "extra", "wrong-policy", "swapped", "wrong-offer", "wrong-kind"],
+)
+def test_issuer_evidence_binds_route_policy_and_rotation(tmp_path, variant, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[{variant}]"))
+    props = case.find("properties")
+    last = props[-1]
+    if change == "missing":
+        props.remove(last)
+    elif change == "extra":
+        props.append(last)
+    elif change == "wrong-kind":
+        last.set(
+            "name",
+            "issuer_rejection"
+            if last.get("name") == "issuer_session"
+            else "issuer_session",
+        )
+    elif change == "swapped":
+        other = next(item for item in suite if item is not case)
+        last.set("value", other.find("properties")[0].get("value"))
+    else:
+        _, policy, group, _, _ = local.ISSUER_VARIANTS[variant]
+        last.set(
+            "value",
+            last.get("value").replace(
+                policy if change == "wrong-policy" else group, "unknown"
+            ),
+        )
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="issuer"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("mode", ["direct", "discovery"])
+def test_issuer_rejects_replayed_initial_download(tmp_path, mode):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[strict-{mode}]"))
+    props = case.find("properties")
+    props[-1].set("value", props[len(props) // 2 - 1].get("value"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid issuer session"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "variant,field,replacement",
+    [
+        ("strict-discovery", "TLS 1.3", "TLS 1.2"),
+        ("strict-direct", "TLS_AES_128_GCM_SHA256", "unknown"),
+        ("default-discovery", "GET jwks", "GET discovery"),
+        ("mlkem1024-direct", "GET jwks", "POST jwks"),
+        ("classical-cert-direct", "signature", "group"),
+        ("strict-smaller-discovery", "group", "signature"),
+    ],
+)
+def test_issuer_rejects_wrong_handshake_or_http_evidence(
+    tmp_path, variant, field, replacement
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.ISSUER_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.get("name").endswith(f"[{variant}]"))
+    final = case.find("properties")[-1]
+    value = final.get("value")
+    assert field in value
+    final.set("value", value.replace(field, replacement))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="issuer"):
         local.verify_results(path, matrix)

@@ -99,6 +99,7 @@ TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
 TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
+ISSUER_FOCUS = "oauth-issuer-tls"
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
@@ -126,6 +127,33 @@ PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
+# Independent expectations for the TLS group, test certificate and outcome.
+ISSUER_PROFILES = {
+    "default": ("require_hybrid", "X25519MLKEM768", "rsa", True),
+    "classical-kex": ("require_hybrid", "CurveP384", "rsa", False),
+    "mlkem1024": ("require_mlkem1024", "SecP384r1MLKEM1024", "rsa", True),
+    "smaller-group": ("require_mlkem1024", "X25519MLKEM768", "rsa", False),
+    "mlkem1024-classical": ("require_mlkem1024", "CurveP384", "rsa", False),
+    "strict-classical": ("require_mlkem1024_mldsa87", "CurveP384", "pq", False),
+    "strict-smaller": ("require_mlkem1024_mldsa87", "X25519MLKEM768", "pq", False),
+    "strict": ("require_mlkem1024_mldsa87", "SecP384r1MLKEM1024", "pq", True),
+    "classical-cert": (
+        "require_mlkem1024_mldsa87",
+        "SecP384r1MLKEM1024",
+        "classical",
+        False,
+    ),
+}
+ISSUER_VARIANTS = {
+    f"{profile}-{mode}": (mode, *expected)
+    for profile, expected in ISSUER_PROFILES.items()
+    for mode in ("discovery", "direct")
+}
+ISSUER_CASES = {"test_standalone_oauth_discovery": tuple(ISSUER_VARIANTS)}
+ISSUER_TESTS = {
+    f"test_auth.py::test_standalone_oauth_discovery[{variant}]": variant
+    for variant in ISSUER_VARIANTS
 }
 GO_TLS_CASES = {
     "test_hybrid_tls_proxy_for_http_and_pgwire": (
@@ -300,6 +328,7 @@ FOCUSED = {
     },
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
     TENANT_VOLUME_FOCUS: {
         "test_tenant_failover": {
             "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
@@ -430,6 +459,7 @@ TLS_TOOLS = (("haproxy", "ANTFLY_HAPROXY"), ("openssl", "ANTFLY_PQ_OPENSSL"))
 
 # Otherwise select whole functions so changes to their parametrization are visible.
 SERVER = {
+    "test_auth": ISSUER_CASES,
     **VERIFIER_ARCHIVE,
     **MANAGED_CHECKPOINTS,
     "test_post_quantum_ingress": {
@@ -884,6 +914,55 @@ def volume_profile():
     raise ValueError("volume qualification requires macOS or Linux")
 
 
+def issuer_measurements(case, name):
+    properties = [
+        (item.get("name"), item.get("value"))
+        for item in case.findall("./properties/property")
+        if item.get("name", "").startswith("issuer_")
+    ]
+    if name not in ISSUER_TESTS:
+        if properties:
+            raise ValueError("unexpected issuer evidence")
+        return None
+    variant = ISSUER_TESTS[name]
+    mode, policy, group, leaf, accepted = ISSUER_VARIANTS[variant]
+    result = {"mode": mode, "policy": policy, "fixture_leaf": leaf}
+    if not accepted:
+        reason = "signature" if leaf == "classical" else "group"
+        if properties != [
+            ("issuer_rejection", f"{mode} {policy} {group} {leaf} {reason}")
+        ]:
+            raise ValueError(f"invalid issuer handshake rejection: {variant}")
+        return {**result, "rejected_offer": group, "reason": reason}
+    routes = ["discovery", "jwks"] if mode == "discovery" else ["jwks"]
+    if len(properties) != 2 * len(routes):
+        raise ValueError(f"incomplete issuer rotation: {variant}")
+    sessions = []
+    for route, (key, value) in zip(routes * 2, properties, strict=True):
+        phase = "initial" if len(sessions) < len(routes) else "rotated"
+        prefix = f"{mode} {phase} {policy} {leaf} GET {route} TLS 1.3 {group} "
+        cipher = (value or "").removeprefix(prefix)
+        if (
+            key != "issuer_session"
+            or value != prefix + cipher
+            or cipher
+            not in {
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_AES_256_GCM_SHA384",
+                "TLS_CHACHA20_POLY1305_SHA256",
+            }
+        ):
+            raise ValueError(f"invalid issuer session: {variant}")
+        sessions.append(
+            {"route": route, "protocol": "TLSv1.3", "group": group, "cipher": cipher}
+        )
+    return {
+        **result,
+        "initial": sessions[: len(routes)],
+        "rotated": sessions[len(routes) :],
+    }
+
+
 def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
     archive_marker = "encrypted_archive_destination_remount"
@@ -1012,6 +1091,8 @@ def verify_results(path, matrix, *, require_volume=False):
                 "successor": successor,
                 "verified_directories": 6,
             }
+        if issuer := issuer_measurements(case, name):
+            timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
@@ -1134,7 +1215,7 @@ def check_released_writer(builds, released_sha256):
         raise ValueError("released writer does not match the pinned SHA-256")
 
 
-def qualify_focused(binary, focus, *, released=None, released_sha256=None):
+def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy=None):
     matrix = FOCUSED[focus]
     # The snapshot host is linked into the test driver. No server CLI is run.
     target = "managed_raft_driver" if focus == SNAPSHOT_FOCUS else "antfly"
@@ -1171,7 +1252,14 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
             ("psql", "ANTFLY_PSQL"),
             ("go_tls", "ANTFLY_GO_TLS_PROBE"),
         )
+    if focus == ISSUER_FOCUS:
+        tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
+        required = (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
+    elif proxy is not None:
+        raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
+    if focus == ISSUER_FOCUS:
+        env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
     if focus in (
         REPLICA_FOCUS,
         SESSION_FOCUS,
@@ -1247,12 +1335,20 @@ def qualify(
     if tools["antfly"].samefile(tools["released"]):
         raise ValueError("released plaintext writer must differ from candidate")
     env = local_environment(
-        tools, (*TLS_TOOLS, ("psql", "ANTFLY_PSQL"), ("minio", None), ("aws", None))
+        tools,
+        (
+            *TLS_TOOLS,
+            ("go", "ANTFLY_ISSUER_GO"),
+            ("psql", "ANTFLY_PSQL"),
+            ("minio", None),
+            ("aws", None),
+        ),
     )
     env.update(
         ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_E2E_QUEPAXA="1",
         ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
+        ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
         ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
     )
     server_matrix = SERVER
@@ -1316,9 +1412,15 @@ def main():
         args.binary = OUT / "bin" / name
     try:
         if args.focus:
-            if any((args.proxy, args.openssl_library, args.embedded_library)):
+            if any(
+                (
+                    args.proxy and args.focus != ISSUER_FOCUS,
+                    args.openssl_library,
+                    args.embedded_library,
+                )
+            ):
                 parser.error("focused checks cannot qualify full-suite inputs")
-            writer = {}
+            writer = {"proxy": args.proxy} if args.focus == ISSUER_FOCUS else {}
             if args.focus in RELEASE_FOCUSES:
                 if not args.released or not args.released_sha256:
                     parser.error("upgrade requires --released and --released-sha256")

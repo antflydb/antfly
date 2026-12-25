@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The qualification proxy forwards loopback S3 and KMS requests without changing their
+// The qualification proxy forwards loopback S3, KMS and OAuth requests without changing their
 // signed Host or request target and records the negotiated TLS key exchange.
 package main
 
@@ -112,11 +112,12 @@ func generateIdentity(dir string) error {
 
 func main() {
 	identity := flag.String("generate-test-identity", "", "Create a new directory with an ML-DSA-87 localhost certificate, key and CA, then exit")
-	upstream := flag.String("upstream", "", "Loopback MinIO URL")
+	upstream := flag.String("upstream", "", "Loopback HTTP URL")
 	cert := flag.String("cert", "", "TLS server certificate PEM")
 	key := flag.String("key", "", "TLS private key PEM")
 	classical := flag.Bool("classical", false, "Offer only classical P-384 key exchange")
 	weakerHybrid := flag.Bool("mlkem768", false, "Offer only X25519MLKEM768 key exchange")
+	issuer := flag.Bool("issuer", false, "Record TLS parameters for the test issuer's two fixed GET routes")
 	flag.Parse()
 	if *weakerHybrid && *classical {
 		log.Fatal("select only one key exchange control")
@@ -145,7 +146,19 @@ func main() {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	server := http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			log.Printf("%s %s", r.Method, r.TLS.CurveID)
+			if *issuer {
+				// Never log a request URI, headers or body.
+				route := "unexpected"
+				switch r.URL.Path {
+				case "/.well-known/openid-configuration":
+					route = "discovery"
+				case "/jwks":
+					route = "jwks"
+				}
+				log.Printf("issuer %s %s %s %s %s", r.Method, route, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))
+			} else {
+				log.Printf("%s %s", r.Method, r.TLS.CurveID)
+			}
 			proxy.ServeHTTP(w, r)
 		}),
 		TLSConfig: &tls.Config{

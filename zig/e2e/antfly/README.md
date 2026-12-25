@@ -708,6 +708,26 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
+To qualify the OAuth issuer connection separately, build the relay with
+Go 1.27 or newer. The fixture also uses OpenSSL and the Go identity test issuer.
+
+```sh
+go build -o zig/zig-out/s3-tls-proxy zig/e2e/fixtures/s3_tls_proxy/main.go
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus oauth-issuer-tls --binary zig/zig-out/bin/antfly \
+  --proxy zig/zig-out/s3-tls-proxy > zig/zig-out/issuer-tls.json
+```
+
+The 18 cases cover OpenID discovery and a fixed JWKS URL. For each mode,
+the report records the negotiated TLS version, group and cipher for both
+the initial download and key rotation. The tests check concurrent logins,
+rejection of the retired key and expiry of cached keys during an outage.
+The negative controls require a handshake rejection before any HTTP request
+for classical key exchange, a smaller group under the ML-KEM-1024 minimum,
+and an ECDSA leaf under the ML-DSA-87 requirement. The default allows RSA
+server certificates with hybrid key exchange. The fixture issues RS256
+access tokens. The relay forwards to a disposable local HTTP directory.
+
 The five grant cases cover projected HTTP and CLI lookups, revocation during
 remote reads, and SQL column selection across failover. The two checkpoint
 cases require HAProxy and OpenSSL with hybrid TLS support. They write enough
@@ -758,26 +778,26 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 ```
 
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The runner selects all 15 transport
-cases below, six cache key rotations, eight lake cold recovery cases
-including a released plaintext upgrade, two managed checkpoint transfers
-over strict hybrid TLS, one packaged archive restore
-and two signed native recovery cases. Each signed case runs a cold restore
-and reconciles the published generation with simulated GCS and ZIP copies.
-The runner launches the embedded tests separately and uses fresh local
-identities. It rejects skipped, repeated, missing and
-unexpected cases. Accept the report only when the command exits successfully.
-The JSON lists 34 passed cases, UTC timestamps and the executable and
-libcrypto digests. Omitting `--openssl-library` selects 32
-cases and omits signed native recovery from the reported coverage.
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 59 server cases cover 18 OAuth issuer checks,
+10 enrollment and historical verifier checks, 10 ingress and peer checks,
+two managed checkpoint transfers, two standby connections, one S3 restore
+and 16 lake cases. The runner also launches the embedded archive test
+separately. Adding `--openssl-library` selects two signed native recovery
+cases. Each signed case runs a cold restore and reconciles the published
+generation with simulated GCS and ZIP copies.
+
+The runner uses fresh local identities and rejects skipped, repeated,
+missing and unexpected cases. Accept the report only when the command
+exits successfully. The JSON lists 62 passed cases with signed recovery
+or 60 without, UTC timestamps, issuer and relay measurements and tool digests.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
 
 | Field | Interval |
 |---|---|
-| `cipher_cutover_to_publication_seconds` | Writing the new cipher policy through publishing the signed AES backup |
-| `cipher_cutover_to_verified_restore_seconds` | Same start through a durable restore and verified read, including the intervening policy and signer checks |
+| `key_rotation_to_publication_seconds` | Starting key rotation through publishing the signed AES backup |
+| `key_rotation_to_verified_restore_seconds` | Same start through a durable restore and verified read, including the intervening policy and signer checks |
 | `aes_restore_to_verified_read_seconds` | Starting the AES restore request through that verified read, including retries |
 | `detached_restart_to_verified_reads_seconds` | Restarting metadata and data voters with the repository detached through verifying both backup generations and the historical restore on every data endpoint |
 
@@ -786,9 +806,9 @@ part of the second. Use the third to compare restore times across runs.
 The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
-native library to require fourteen more SDK cases and record its digest.
-Expect 48 passes with signed recovery or 46 without. The fifteen embedded
-cases, including the CLI archive restore, share strict loopback KMS checks.
+native library to require seventeen more SDK cases and record its digest.
+Expect 79 passes with signed recovery or 77 without. The eighteen embedded
+cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send
 zero KMS requests to that endpoint.
