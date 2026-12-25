@@ -1237,7 +1237,7 @@ pub const metal_source =
     \\    return bfloat4((float4(as_type<half4>(half_bits)) * scale) * outer);
     \\}
     \\
-    \\template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false>
+    \\template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false, bool vector_mxfp8 = false>
     \\inline void antfly_routed_matrix_projection(
     \\    device const bfloat *input, device const uchar *values, device const uchar *scales,
     \\    device const uint *expert_ids, device const float *outer_amax, device const float *outer_denominator,
@@ -1259,14 +1259,14 @@ pub const metal_source =
     \\        }
     \\        return;
     \\    }
-    \\    const bool fp4 = vector_nvfp4 || (!vector_q8 && antfly_routed_format(p) == 0u);
+    \\    const bool fp4 = vector_nvfp4 || (!vector_q8 && !vector_mxfp8 && antfly_routed_format(p) == 0u);
     \\    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;
     \\    const uint blocks = p.input_width / (fp4 ? 16u : 32u);
     \\    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;
     \\    // For narrow expert batches each lane contracts four adjacent BF16
     \\    // values, then merges its FP32 sum with adjacent lanes in a binary tree.
     \\    // Decode each quartet once per output column across the routed rows.
-    \\    if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {
+    \\    if (!vector_q8 && !vector_mxfp8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {
     \\        #pragma clang fp contract(off)
     \\        #pragma clang fp reassociate(off)
     \\        const uint lane = tid % 32u;
@@ -1313,7 +1313,7 @@ pub const metal_source =
     \\    ulong input_offset[ROUTES / 2];
     \\    // A vector projection has 64 aligned activations per routed row.
     \\    // Cooperating lanes copy four consecutive values at a time.
-    \\    constexpr uint chunk = vector_nvfp4 || vector_q8 ? 4u : 1u;
+    \\    constexpr uint chunk = vector_nvfp4 || vector_q8 || vector_mxfp8 ? 4u : 1u;
     \\    #pragma unroll
     \\    for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {
     \\        const uint r = i / 64u;
@@ -1351,6 +1351,21 @@ pub const metal_source =
     \\            #pragma unroll
     \\            for (uint quartet = 0u; quartet < 4u; ++quartet)
     \\                reinterpret_cast<threadgroup bfloat4 *>(weight_tile + at)[quartet] = bfloat4(float4(packets[quartet]) * scale);
+    \\        } else if (vector_mxfp8) {
+    \\            // A lane decodes sixteen E4M3 values of one 32-value block under
+    \\            // its E8M0 scale. Both factors and their product are exact.
+    \\            const uint at = tid * 16u;
+    \\            const ulong wr = ulong(expert) * p.output_width + column + at / 64u;
+    \\            const uint index = start + at % 64u;
+    \\            const float scale = antfly_decode_e8m0(scales[wr * blocks + index / 32u]);
+    \\            const device uchar4 *packets = reinterpret_cast<const device uchar4 *>(values + wr * packed_width + index);
+    \\            #pragma unroll
+    \\            for (uint quartet = 0u; quartet < 4u; ++quartet) {
+    \\                const uchar4 q = packets[quartet];
+    \\                const float4 w = float4(antfly_routed_decode_e4m3_half(q.x), antfly_routed_decode_e4m3_half(q.y),
+    \\                    antfly_routed_decode_e4m3_half(q.z), antfly_routed_decode_e4m3_half(q.w));
+    \\                reinterpret_cast<threadgroup bfloat4 *>(weight_tile + at)[quartet] = bfloat4(w * scale);
+    \\            }
     \\        } else {
     \\            #pragma unroll
     \\            for (uint i = tid; i < 32u * 64u; i += 128u) {
@@ -1472,6 +1487,29 @@ pub const metal_source =
     \\    if (lane == 0u) {
     \\        output[output_index] = bfloat(dot);
     \\        if (second) output[output_index + 1u] = bfloat(dot2);
+    \\    }
+    \\}
+    \\
+    \\// native-program:entry antfly_routed_block_scaled_bf16_mma16_mxfp8_vector
+    \\kernel void antfly_routed_block_scaled_bf16_mma16_mxfp8_vector(
+    \\    device const bfloat *input [[buffer(0)]], device const uchar *values [[buffer(1)]],
+    \\    device const uchar *scales [[buffer(2)]], device const uint *expert_ids [[buffer(3)]],
+    \\    device const float *outer_amax [[buffer(4)]], device const float *outer_denominator [[buffer(5)]],
+    \\    device bfloat *output [[buffer(6)]], device const uint *groups [[buffer(7)]],
+    \\    constant RoutedBlockScaledParams &p [[buffer(8)]],
+    \\    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    \\    uint warp [[simdgroup_index_in_threadgroup]]
+    \\) {
+    \\    alignas(8) threadgroup bfloat activations[16 * 64];
+    \\    alignas(8) threadgroup bfloat weight_tile[32 * 64];
+    \\    threadgroup float results[16 * 32];
+    \\    const uint count = groups[ulong(group.y) * 17u];
+    \\    if (count <= 8u) {
+    \\        antfly_routed_matrix_projection<false, 8u, false, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,
+    \\            output, groups, p, group, tid, warp, activations, weight_tile, results);
+    \\    } else {
+    \\        antfly_routed_matrix_projection<false, 16u, false, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,
+    \\            output, groups, p, group, tid, warp, activations, weight_tile, results);
     \\    }
     \\}
     \\

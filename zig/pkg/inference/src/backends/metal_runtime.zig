@@ -56333,6 +56333,131 @@ test "Metal routed block-scaled projection groups frequent experts and preserves
     try std.testing.expectEqual(@as(u32, 8), groups[(rows - 8) * 9]);
 }
 
+test "Metal one-row BF16 projection streams wide lane loads over two columns a SIMD group" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    // An odd column count leaves the last SIMD group a single column.
+    const width, const columns = .{ 768, 37 };
+    const small = [_]u16{ 0x3f80, 0xbf80, 0x4000, 0x3f00, 0, 0xc040 }; // 1, -1, 2, 0.5, 0, -3
+    var input: [width]u16 = undefined;
+    for (&input, 0..) |*bits, i| bits.* = small[(i * 7 + 3) % small.len];
+    var weight: [columns * width]u16 = undefined;
+    for (&weight, 0..) |*bits, i| bits.* = small[(i * 5 + i / 113) % small.len];
+    var tensors: [3]MetalTensor = undefined;
+    var initialized: usize = 0;
+    defer for (tensors[0..initialized]) |*tensor| tensor.deinit();
+    const dtypes: [3]metal_tensor.DType = .{ .i16, .i16, .f32 };
+    const sizes: [3]i32 = .{ width, columns * width, columns };
+    for (&tensors, dtypes, sizes, 0..) |*tensor, dtype, size, i| {
+        tensor.* = try MetalTensor.deviceAllocateTyped(a, runtime, dtype, .shared, &.{size});
+        initialized += 1;
+        if (i == 0) try tensor.uploadBytes(std.mem.asBytes(&input));
+        if (i == 1) try tensor.uploadBytes(std.mem.asBytes(&weight));
+    }
+    const projection: DenseBf16Projection = .{ .prefer_matrix = true, .rows = 1, .input_width = width, .output_width = columns };
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    try projection.encode(runtime, &tensors[0], &tensors[1], &tensors[2]);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var output: [columns]f32 = undefined;
+    try tensors[2].downloadF32Into(&output);
+    for (0..columns) |column| {
+        var expected: f32 = 0;
+        for (0..width) |k| {
+            const x: f32 = @bitCast(@as(u32, input[k]) << 16);
+            const w: f32 = @bitCast(@as(u32, weight[column * width + k]) << 16);
+            expected += x * w;
+        }
+        // Products and partial sums are exact, so the order does not matter.
+        try std.testing.expectEqual(expected, output[column]);
+    }
+}
+
+test "Metal routed MXFP8 matrix tiles decode E4M3 quartets under the E8M0 block scale" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    // Twenty routes share expert 0 (a full sixteen-route tile and a
+    // four-route tile), eighteen share expert 1, and two name no expert.
+    const rows, const width, const columns, const experts = .{ 40, 128, 64, 2 };
+    var ids: [rows]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = if (i < 20) 0 else if (i < 38) 1 else 2 + @as(u32, @intCast(i % 2));
+    var input: [rows * width]u16 = undefined;
+    for (&input, 0..) |*bits, i| bits.* = switch ((i * 7 + i / width) % 5) {
+        0 => 0x3f80, // 1
+        1 => 0xbf80, // -1
+        2 => 0x4000, // 2
+        3 => 0x3f00, // 0.5
+        else => 0,
+    };
+    // E4M3 codes for 1, -1, 2, 0.5, -1.5 and a subnormal 2^-9; E8M0 scales 1, 2 and 0.5.
+    const codes = [_]u8{ 0x38, 0xb8, 0x40, 0x30, 0xbc, 0x01 };
+    const code_values = [_]f32{ 1, -1, 2, 0.5, -1.5, 1.0 / 512.0 };
+    const scale_codes = [_]u8{ 127, 128, 126 };
+    const scale_values = [_]f32{ 1, 2, 0.5 };
+    var values: [experts * columns * width]u8 = undefined;
+    var scales: [experts * columns * width / 32]u8 = undefined;
+    for (&values, 0..) |*byte, i| byte.* = codes[(i * 5 + i / 97) % codes.len];
+    for (&scales, 0..) |*byte, i| byte.* = scale_codes[i % scale_codes.len];
+    const payloads: [4][]const u8 = .{ std.mem.asBytes(&input), &values, &scales, std.mem.asBytes(&ids) };
+    const dtypes: [6]metal_tensor.DType = .{ .i16, .u8, .u8, .i32, .i32, .i16 };
+    const sizes: [6]i32 = .{ input.len, values.len, scales.len, ids.len, rows * 17, rows * columns };
+    var tensors: [6]MetalTensor = undefined;
+    var initialized: usize = 0;
+    defer for (tensors[0..initialized]) |*tensor| tensor.deinit();
+    for (&tensors, dtypes, sizes, 0..) |*tensor, dtype, size, i| {
+        tensor.* = try MetalTensor.deviceAllocateTyped(a, runtime, dtype, .shared, &.{size});
+        initialized += 1;
+        if (i < payloads.len) try tensor.uploadBytes(payloads[i]);
+    }
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    const Buffer = RoutedBlockScaledProjection.Buffer;
+    const views: [2]Buffer = .{ try .fromTensor(&tensors[3], .i32), try .fromTensor(&tensors[4], .i32) };
+    switch (RoutedBlockScaledFfn.antfly_metal_dispatch_routed_groups(runtime, &views, rows, experts, 0)) {
+        0 => {},
+        1 => return error.SkipZigTest,
+        else => return error.MetalKernelDispatchFailed,
+    }
+    const projection: RoutedBlockScaledProjection = .{
+        .rows = rows,
+        .input_width = width,
+        .output_width = columns,
+        .expert_count = experts,
+        .input_repeat = 1,
+        .format = .mxfp8,
+    };
+    try projection.encodeGrouped(runtime, &tensors[0], &tensors[1], &tensors[2], &tensors[3], null, null, &tensors[4], &tensors[5]);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var output: [rows * columns]u16 = undefined;
+    try tensors[5].downloadBytesInto(std.mem.asBytes(&output));
+    for (ids, 0..) |expert, row| {
+        for (0..columns) |column| {
+            var expected: f32 = 0;
+            if (expert < experts) {
+                const weight_row = expert * columns + column;
+                for (0..width) |k| {
+                    const code = values[weight_row * width + k];
+                    const weight = code_values[std.mem.indexOfScalar(u8, &codes, code).?] *
+                        scale_values[std.mem.indexOfScalar(u8, &scale_codes, scales[weight_row * (width / 32) + k / 32]).?];
+                    const x: f32 = @bitCast(@as(u32, input[row * width + k]) << 16);
+                    expected += x * weight;
+                }
+            }
+            // Every product and partial sum is exact in FP32, so any
+            // accumulation order gives the expected BF16 rounding.
+            try std.testing.expectEqual(f32ToBf16BitsRoundNearestEven(expected), output[row * columns + column]);
+        }
+    }
+}
+
 test "Metal routed block-scaled projection handles two-route tiles and invalid experts" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;

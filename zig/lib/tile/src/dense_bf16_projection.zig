@@ -16,7 +16,7 @@
 //! Dense BF16 projection `input[rows, K] x weight[N, K]^T`, for Metal
 //! (`projection.dense_bf16`).
 //!
-//! Five kernels compute the same product over BF16 activations and a
+//! Six kernels compute the same product over BF16 activations and a
 //! row-major weight with F32 accumulation; they differ in how many output
 //! elements a SIMD group owns. The weight is BF16, or Q8_0 blocks decoded
 //! through their F16 scale and rounded to BF16 before the multiply (`q8_0`
@@ -30,6 +30,7 @@
 //! | `antfly_dense_bf16_projection_reuse4_full` | the same with all four rows present, so no per-row guard |
 //! | `antfly_dense_bf16_projection_matrix16x32` | 16x32 output tile, 8x8 simdgroup matrices over depth 64 (or 16) |
 //! | `antfly_dense_bf16_projection_matrix32x32` | 32x32 output tile over depth 32 (or 16), BF16 or either Q8_0 layout |
+//! | `antfly_dense_bf16_projection_row_wide` | one row, two columns per SIMD group: eight-value lane loads into four-wide FMA chains and `simd_sum` (depth a multiple of 256) |
 //!
 //! `reduction_chunk` selects published reduction orders: 1 sums groups of
 //! four contiguous products per lane and reduces lanes by a shuffle-down
@@ -369,7 +370,49 @@ pub const metal_source = metal_single_row_and_four_row_body ++
     source_template.render(metal_four_row_entry, .{ .name = "antfly_dense_bf16_projection_reuse4_full", .complete = "true" }) ++
     metal_matrix_tile_body ++
     source_template.render(metal_matrix_entry_head, .{ .name = "antfly_dense_bf16_projection_matrix16x32" }) ++ metal_matrix16x32_body ++
-    source_template.render(metal_matrix_entry_head, .{ .name = "antfly_dense_bf16_projection_matrix32x32" }) ++ metal_matrix32x32_body;
+    source_template.render(metal_matrix_entry_head, .{ .name = "antfly_dense_bf16_projection_matrix32x32" }) ++ metal_matrix32x32_body ++
+    metal_row_wide_entry;
+
+/// One input row against a BF16 weight whose depth is a multiple of 256.
+/// A SIMD group owns two adjacent columns. Each lane loads eight contiguous
+/// BF16 values of the input and of each weight row per 256-value step into
+/// four-wide FP32 accumulators, then the lanes reduce with `simd_sum`.
+const metal_row_wide_entry =
+    \\// native-program:entry antfly_dense_bf16_projection_row_wide
+    \\kernel void antfly_dense_bf16_projection_row_wide(
+    \\    device const bfloat *input [[buffer(0)]],
+    \\    device const bfloat *weight [[buffer(1)]],
+    \\    device uchar *output [[buffer(2)]],
+    \\    device const bfloat *bias [[buffer(3)]],
+    \\    constant DenseBf16ProjectionParams &p [[buffer(4)]],
+    \\    uint2 group [[threadgroup_position_in_grid]],
+    \\    uint simd_group [[simdgroup_index_in_threadgroup]],
+    \\    uint lane [[thread_index_in_simdgroup]]
+    \\) {
+    \\    const uint column = (group.x * 4u + simd_group) * 2u;
+    \\    if (column >= p.output_width) return;
+    \\    const bool second = column + 1u < p.output_width;
+    \\    const uint quads = p.input_width / 4u;
+    \\    const device bfloat4 *x = reinterpret_cast<const device bfloat4 *>(input + ulong(group.y) * p.input_width);
+    \\    const device bfloat4 *w0 = reinterpret_cast<const device bfloat4 *>(weight + ulong(column) * p.input_width);
+    \\    const device bfloat4 *w1 = second ? w0 + quads : w0;
+    \\    float4 first_sum = 0.0f, second_sum = 0.0f;
+    \\    for (uint k = lane * 2u; k < quads; k += 64u) {
+    \\        const float4 a0 = float4(x[k]), a1 = float4(x[k + 1u]);
+    \\        first_sum = fma(a0, float4(w0[k]), first_sum);
+    \\        second_sum = fma(a0, float4(w1[k]), second_sum);
+    \\        first_sum = fma(a1, float4(w0[k + 1u]), first_sum);
+    \\        second_sum = fma(a1, float4(w1[k + 1u]), second_sum);
+    \\    }
+    \\    const float first_dot = simd_sum((first_sum.x + first_sum.y) + (first_sum.z + first_sum.w));
+    \\    const float second_dot = simd_sum((second_sum.x + second_sum.y) + (second_sum.z + second_sum.w));
+    \\    if (lane == 0u) {
+    \\        antfly_dense_bf16_store(output, bias, p, group.y, column, first_dot);
+    \\        if (second) antfly_dense_bf16_store(output, bias, p, group.y, column + 1u, second_dot);
+    \\    }
+    \\}
+    \\
+;
 
 /// One CUDA K16 entry: a warp's tile in 16-row and 8-column units, and the
 /// warps of a block.

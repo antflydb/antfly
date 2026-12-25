@@ -1889,6 +1889,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> routed_group_build16_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_nvfp4_vector_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_q8_vector_pipeline;
+    id<MTLComputePipelineState> routed_group_projection_mma16_mxfp8_vector_pipeline;
     id<MTLComputePipelineState> routed_projection_nvfp4_vector16_pipeline;
     id<MTLComputePipelineState> paged_relative_bf16_pipelines[8];
     id<MTLComputePipelineState> causal_paged_bf16_pipeline;
@@ -1900,6 +1901,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> dense_bf16_projection_full4_pipeline;
     id<MTLComputePipelineState> dense_bf16_projection_matrix16x32_pipeline;
     id<MTLComputePipelineState> dense_bf16_projection_matrix32x32_pipeline;
+    id<MTLComputePipelineState> dense_bf16_projection_row_wide_pipeline;
     id<MTLComputePipelineState> patch_transformer_pipeline[8];
     id<MTLComputePipelineState> head_norm_bf16_pipeline;
     id<MTLComputePipelineState> residual_mix_bf16_pipelines[2];
@@ -17476,6 +17478,40 @@ static NSString *antfly_metal_shader_source(void) {
            "        antfly_dense_bf16_matrix_tile<32u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
            "}\n"
            // tile-codegen:end projection.dense_bf16.4 family
+           // tile-codegen:begin projection.dense_bf16.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_dense_bf16_projection_row_wide(\n"
+           "    device const bfloat *input [[buffer(0)]],\n"
+           "    device const bfloat *weight [[buffer(1)]],\n"
+           "    device uchar *output [[buffer(2)]],\n"
+           "    device const bfloat *bias [[buffer(3)]],\n"
+           "    constant DenseBf16ProjectionParams &p [[buffer(4)]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]],\n"
+           "    uint simd_group [[simdgroup_index_in_threadgroup]],\n"
+           "    uint lane [[thread_index_in_simdgroup]]\n"
+           ") {\n"
+           "    const uint column = (group.x * 4u + simd_group) * 2u;\n"
+           "    if (column >= p.output_width) return;\n"
+           "    const bool second = column + 1u < p.output_width;\n"
+           "    const uint quads = p.input_width / 4u;\n"
+           "    const device bfloat4 *x = reinterpret_cast<const device bfloat4 *>(input + ulong(group.y) * p.input_width);\n"
+           "    const device bfloat4 *w0 = reinterpret_cast<const device bfloat4 *>(weight + ulong(column) * p.input_width);\n"
+           "    const device bfloat4 *w1 = second ? w0 + quads : w0;\n"
+           "    float4 first_sum = 0.0f, second_sum = 0.0f;\n"
+           "    for (uint k = lane * 2u; k < quads; k += 64u) {\n"
+           "        const float4 a0 = float4(x[k]), a1 = float4(x[k + 1u]);\n"
+           "        first_sum = fma(a0, float4(w0[k]), first_sum);\n"
+           "        second_sum = fma(a0, float4(w1[k]), second_sum);\n"
+           "        first_sum = fma(a1, float4(w0[k + 1u]), first_sum);\n"
+           "        second_sum = fma(a1, float4(w1[k + 1u]), second_sum);\n"
+           "    }\n"
+           "    const float first_dot = simd_sum((first_sum.x + first_sum.y) + (first_sum.z + first_sum.w));\n"
+           "    const float second_dot = simd_sum((second_sum.x + second_sum.y) + (second_sum.z + second_sum.w));\n"
+           "    if (lane == 0u) {\n"
+           "        antfly_dense_bf16_store(output, bias, p, group.y, column, first_dot);\n"
+           "        if (second) antfly_dense_bf16_store(output, bias, p, group.y, column + 1u, second_dot);\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end projection.dense_bf16.5 family
            // tile-codegen:begin convolution.causal_depthwise4_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct CausalDepthwise4Bf16Params {\n"
            "    uint channels, rows, valid_history, dynamic, normalize, ordered;\n"
@@ -18692,7 +18728,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    return bfloat4((float4(as_type<half4>(half_bits)) * scale) * outer);\n"
            "}\n"
            "\n"
-           "template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false>\n"
+           "template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false, bool vector_mxfp8 = false>\n"
            "inline void antfly_routed_matrix_projection(\n"
            "    device const bfloat *input, device const uchar *values, device const uchar *scales,\n"
            "    device const uint *expert_ids, device const float *outer_amax, device const float *outer_denominator,\n"
@@ -18714,14 +18750,14 @@ static NSString *antfly_metal_shader_source(void) {
            "        }\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = vector_nvfp4 || (!vector_q8 && antfly_routed_format(p) == 0u);\n"
+           "    const bool fp4 = vector_nvfp4 || (!vector_q8 && !vector_mxfp8 && antfly_routed_format(p) == 0u);\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
            "    // For narrow expert batches each lane contracts four adjacent BF16\n"
            "    // values, then merges its FP32 sum with adjacent lanes in a binary tree.\n"
            "    // Decode each quartet once per output column across the routed rows.\n"
-           "    if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {\n"
+           "    if (!vector_q8 && !vector_mxfp8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {\n"
            "        #pragma clang fp contract(off)\n"
            "        #pragma clang fp reassociate(off)\n"
            "        const uint lane = tid % 32u;\n"
@@ -18768,7 +18804,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    ulong input_offset[ROUTES / 2];\n"
            "    // A vector projection has 64 aligned activations per routed row.\n"
            "    // Cooperating lanes copy four consecutive values at a time.\n"
-           "    constexpr uint chunk = vector_nvfp4 || vector_q8 ? 4u : 1u;\n"
+           "    constexpr uint chunk = vector_nvfp4 || vector_q8 || vector_mxfp8 ? 4u : 1u;\n"
            "    #pragma unroll\n"
            "    for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {\n"
            "        const uint r = i / 64u;\n"
@@ -18806,6 +18842,21 @@ static NSString *antfly_metal_shader_source(void) {
            "            #pragma unroll\n"
            "            for (uint quartet = 0u; quartet < 4u; ++quartet)\n"
            "                reinterpret_cast<threadgroup bfloat4 *>(weight_tile + at)[quartet] = bfloat4(float4(packets[quartet]) * scale);\n"
+           "        } else if (vector_mxfp8) {\n"
+           "            // A lane decodes sixteen E4M3 values of one 32-value block under\n"
+           "            // its E8M0 scale. Both factors and their product are exact.\n"
+           "            const uint at = tid * 16u;\n"
+           "            const ulong wr = ulong(expert) * p.output_width + column + at / 64u;\n"
+           "            const uint index = start + at % 64u;\n"
+           "            const float scale = antfly_decode_e8m0(scales[wr * blocks + index / 32u]);\n"
+           "            const device uchar4 *packets = reinterpret_cast<const device uchar4 *>(values + wr * packed_width + index);\n"
+           "            #pragma unroll\n"
+           "            for (uint quartet = 0u; quartet < 4u; ++quartet) {\n"
+           "                const uchar4 q = packets[quartet];\n"
+           "                const float4 w = float4(antfly_routed_decode_e4m3_half(q.x), antfly_routed_decode_e4m3_half(q.y),\n"
+           "                    antfly_routed_decode_e4m3_half(q.z), antfly_routed_decode_e4m3_half(q.w));\n"
+           "                reinterpret_cast<threadgroup bfloat4 *>(weight_tile + at)[quartet] = bfloat4(w * scale);\n"
+           "            }\n"
            "        } else {\n"
            "            #pragma unroll\n"
            "            for (uint i = tid; i < 32u * 64u; i += 128u) {\n"
@@ -18935,6 +18986,30 @@ static NSString *antfly_metal_shader_source(void) {
            "\n"
            // tile-codegen:end expert.projection.block_scaled.11 family
            // tile-codegen:begin expert.projection.block_scaled.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_routed_block_scaled_bf16_mma16_mxfp8_vector(\n"
+           "    device const bfloat *input [[buffer(0)]], device const uchar *values [[buffer(1)]],\n"
+           "    device const uchar *scales [[buffer(2)]], device const uint *expert_ids [[buffer(3)]],\n"
+           "    device const float *outer_amax [[buffer(4)]], device const float *outer_denominator [[buffer(5)]],\n"
+           "    device bfloat *output [[buffer(6)]], device const uint *groups [[buffer(7)]],\n"
+           "    constant RoutedBlockScaledParams &p [[buffer(8)]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],\n"
+           "    uint warp [[simdgroup_index_in_threadgroup]]\n"
+           ") {\n"
+           "    alignas(8) threadgroup bfloat activations[16 * 64];\n"
+           "    alignas(8) threadgroup bfloat weight_tile[32 * 64];\n"
+           "    threadgroup float results[16 * 32];\n"
+           "    const uint count = groups[ulong(group.y) * 17u];\n"
+           "    if (count <= 8u) {\n"
+           "        antfly_routed_matrix_projection<false, 8u, false, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,\n"
+           "            output, groups, p, group, tid, warp, activations, weight_tile, results);\n"
+           "    } else {\n"
+           "        antfly_routed_matrix_projection<false, 16u, false, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,\n"
+           "            output, groups, p, group, tid, warp, activations, weight_tile, results);\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end expert.projection.block_scaled.12 family
+           // tile-codegen:begin expert.projection.block_scaled.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_routed_block_scaled_bf16_mma16_q8_vector(\n"
            "    device const bfloat *input [[buffer(0)]], device const uchar *values [[buffer(1)]],\n"
            "    device const uchar *scales [[buffer(2)]], device const uint *expert_ids [[buffer(3)]],\n"
@@ -18950,7 +19025,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_routed_matrix_projection<false, 16u, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,\n"
            "        output, groups, p, group, tid, warp, activations, weight_tile, results);\n"
            "}\n"
-           // tile-codegen:end expert.projection.block_scaled.12 family
+           // tile-codegen:end expert.projection.block_scaled.13 family
            // Read one byte from every VM page in a projection-sized no-copy
            // view. The private output is intentionally materialized so the
            // compiler cannot discard the reads as dead work.
@@ -44184,6 +44259,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->routed_group_build16_pipeline = nil;
     runtime->routed_group_projection_mma16_nvfp4_vector_pipeline = nil;
     runtime->routed_group_projection_mma16_q8_vector_pipeline = nil;
+    runtime->routed_group_projection_mma16_mxfp8_vector_pipeline = nil;
     runtime->routed_projection_nvfp4_vector16_pipeline = nil;
     for (size_t index = 0; index < 8; ++index) runtime->paged_relative_bf16_pipelines[index] = nil;
     runtime->causal_paged_bf16_pipeline = nil;
@@ -44195,6 +44271,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->dense_bf16_projection_full4_pipeline = nil;
     runtime->dense_bf16_projection_matrix16x32_pipeline = nil;
     runtime->dense_bf16_projection_matrix32x32_pipeline = nil;
+    runtime->dense_bf16_projection_row_wide_pipeline = nil;
     for (size_t i = 0; i < 8; ++i) runtime->patch_transformer_pipeline[i] = nil;
     runtime->head_norm_bf16_pipeline = nil;
     for (size_t index = 0; index < 2; ++index) runtime->residual_mix_bf16_pipelines[index] = nil;
@@ -47583,6 +47660,15 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
                         if (vector_status != -3) return vector_status;
                     }
                 }
+                if (p->format == 1u && !p->short_dot_rows && views[0].offset % 8u == 0u && views[1].offset % 4u == 0u &&
+                    antfly_metal_env_bool_default("ANTFLY_METAL_MXFP8_VECTOR_MATRIX", true)) {
+                    // Each lane decodes sixteen E4M3 values under one E8M0 scale;
+                    // the generic tile decodes every weight separately.
+                    const int vector_status = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_mma16_mxfp8_vector",
+                        &runtime->routed_group_projection_mma16_mxfp8_vector_pipeline, views, required,
+                        alignments, 8, 1u << 6, p, sizeof(*p), matrix_grid, threads);
+                    if (vector_status != -3) return vector_status;
+                }
                 if (p->format == 2u && views[0].offset % 8u == 0u && views[1].offset % 4u == 0u) {
                     const int vector_status = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_mma16_q8_vector",
                         &runtime->routed_group_projection_mma16_q8_vector_pipeline, views, required,
@@ -47904,6 +47990,15 @@ int antfly_metal_dispatch_dense_bf16_projection(
             p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 3u) / 4u, p->rows, 1), MTLSizeMake(128, 1, 1));
     }
     const bool matrix_enabled = antfly_metal_env_bool_default("ANTFLY_METAL_DENSE_BF16_MATRIX", prefer_matrix);
+    if (matrix_enabled && p->rows == 1u && !p->q8_0 && !ordered_dot && p->input_width % 256u == 0u &&
+        views[0].offset % 8u == 0u && views[1].offset % 8u == 0u &&
+        antfly_metal_env_bool_default("ANTFLY_METAL_DENSE_BF16_ROW_WIDE", true)) {
+        // One-row decode streams eight weights a lane instead of one.
+        const int wide = antfly_metal_encode_typed_stage(runtime, @"antfly_dense_bf16_projection_row_wide",
+            &runtime->dense_bf16_projection_row_wide_pipeline, views, required, alignment, 4, 1u << 2,
+            p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+        if (wide != -3) return wide;
+    }
     if ((p->q8_0 || (ordered_dot && p->output_width >= 8) || (matrix_enabled && p->rows >= 32 && p->output_width >= 32)) &&
         (p->input_width == 16 || p->input_width % 32u == 0) &&
         views[0].offset % 8u == 0 && (p->q8_0 || views[1].offset % 8u == 0)) {
