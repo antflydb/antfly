@@ -477,7 +477,7 @@ func (w *tenantSnapshotPageWriter) put(ctx context.Context, k string, v json.Raw
 // Emit changes up to each base key. An equal key consumes that original
 // row even if the latest change was a deletion. The empty key drains
 // remaining changes after the last authenticated page.
-func (r *tenantRun) mergeBase(ctx context.Context, put tenantRowSink, k string, doc json.RawMessage) error {
+func (r *tenantDeltaCursor) mergeBase(ctx context.Context, put tenantRowSink, k string, doc json.RawMessage) error {
 	for r.row.Key != "" && (k == "" || r.row.Key <= k) {
 		if err := ctx.Err(); err != nil {
 			return err

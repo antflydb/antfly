@@ -665,17 +665,21 @@ func TestTenantEncryptedDeltaRuns(t *testing.T) {
 		}
 	}
 	r, err := d.finish(t.Context())
-	if err != nil || r.count != 1 || !bytes.Equal(r.row.Doc, []byte(`{"value":6}`)) {
+	if err != nil || !bytes.Equal(r.row.Doc, []byte(`{"value":6}`)) {
 		t.Fatal("merge order", err)
 	}
-	raw, err := io.ReadAll(io.NewSectionReader(r.file, 0, 1<<20))
+	if err := r.next(); err != nil || r.row.Key != "" || r.older == nil || r.newer == nil {
+		t.Fatal("expected one winning row across the final runs", err)
+	}
+	spill := r.newer
+	raw, err := io.ReadAll(io.NewSectionReader(spill.file, 0, 1<<20))
 	if err != nil || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("value")) {
 		t.Fatal("scratch encryption", err)
 	}
-	if _, err := r.file.WriteAt([]byte{raw[5] ^ 1}, 5); err != nil {
+	if _, err := spill.file.WriteAt([]byte{raw[5] ^ 1}, 5); err != nil {
 		t.Fatal(err)
 	}
-	r.offset = 0
+	spill.offset = 0
 	if err := r.next(); err == nil {
 		t.Fatal("accepted corrupted scratch")
 	}
@@ -685,6 +689,16 @@ func TestTenantEncryptedDeltaRuns(t *testing.T) {
 // base larger than the Go heap. Neither input nor output uses a byte slice
 // proportional to the snapshot. Measure resident memory separately.
 func BenchmarkApplyTenantSnapshotSegment(b *testing.B) {
+	benchmarkTenantSnapshotMerge(b, false)
+}
+
+// Both the encrypted input and the merged output exceed the heap budget.
+// Keep fixture generation and publication outside the measured replay loop.
+func BenchmarkReopenTenantSnapshotRestore(b *testing.B) {
+	benchmarkTenantSnapshotMerge(b, true)
+}
+
+func benchmarkTenantSnapshotMerge(b *testing.B, reopen bool) {
 	dir := b.TempDir()
 	f, err := os.CreateTemp(dir, "base-*")
 	if err != nil {
@@ -728,7 +742,7 @@ func BenchmarkApplyTenantSnapshotSegment(b *testing.B) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		b.Fatal(err)
 	}
-	_, _, sum, err := snapshotSegmentBase(b.Context(), f, aead, "t0", "docs")
+	info, _, sum, err := snapshotSegmentBase(b.Context(), f, aead, "t0", "docs")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -739,6 +753,34 @@ func BenchmarkApplyTenantSnapshotSegment(b *testing.B) {
 	}
 	if err := seg.entry(&TenantLogEntry{Sequence: 1, First: 1, Last: 1, Inserts: map[string]json.RawMessage{"t/dDA/extra": doc}, Deletes: []string{"t/dDA/k00000000"}}); err != nil {
 		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	if reopen {
+		merged, err := os.CreateTemp(dir, "merged-*")
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer merged.Close()
+		pins := TenantSegmentPins{BaseSHA256: info.archive, SegmentSHA256: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes()))}
+		replacement := bytes.Repeat([]byte{48}, 32)
+		handle, err := PrepareTenantSnapshotRestore(b.Context(), merged, f, bytes.NewReader(buf.Bytes()), "t0", "docs", key, key, replacement, dir, pins)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := merged.Sync(); err != nil {
+			b.Fatal(err)
+		}
+		for b.Loop() {
+			if _, err := merged.Seek(0, io.SeekStart); err != nil {
+				b.Fatal(err)
+			}
+			resumed, err := ReopenTenantSnapshotRestore(b.Context(), merged, f, bytes.NewReader(buf.Bytes()), "t0", "docs", key, key, replacement, dir, pins, handle.OutputSHA256())
+			if err != nil || *resumed != *handle {
+				b.Fatal("reopen differs from publication", err)
+			}
+		}
+		b.ReportMetric(float64(size)/(1<<20), "MiB-base")
+		return
 	}
 	for b.Loop() {
 		end, err := ApplyTenantSnapshotSegment(b.Context(), io.Discard, f, bytes.NewReader(buf.Bytes()), "t0", "docs", key, dir)
@@ -973,5 +1015,177 @@ func TestTenantRowUpperBound(t *testing.T) {
 				t.Fatalf("value %q length %d: bound %d below encoded bytes including separator %d", value, n, bound, size+1)
 			}
 		}
+	}
+}
+
+// Isolate scratch costs from network transport and snapshot serialization.
+// Use the same page size as a tenant log fragment.
+func BenchmarkTenantDeltaReplay(b *testing.B) {
+	for _, tc := range []struct {
+		name                     string
+		pages, uniquePages, size int
+	}{
+		{"small", 2, 2, 256},
+		{"overwrites", 64, 2, 1024},
+		{"wide", 128, 128, 2048},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := b.TempDir()
+			entries := make([]TenantLogEntry, tc.pages)
+			doc := json.RawMessage(`{"owner":"t0","value":"` + strings.Repeat("x", tc.size) + `"}`)
+			for page := range entries {
+				rows := make(map[string]json.RawMessage, maxSnapshotPageRows)
+				for i := range maxSnapshotPageRows {
+					rows[fmt.Sprintf("t/dDA/k%08d", i*tc.uniquePages+page%tc.uniquePages)] = doc
+				}
+				entries[page].Inserts = rows
+			}
+			b.SetBytes(int64(tc.pages * maxSnapshotPageRows * len(doc)))
+			b.ReportAllocs()
+			for b.Loop() {
+				d := tenantDeltas{dir: dir}
+				for i := range entries {
+					if err := d.add(b.Context(), &entries[i]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				r, err := d.finish(b.Context())
+				if err != nil {
+					b.Fatal(err)
+				}
+				count := 0
+				for r.row.Key != "" {
+					count++
+					if len(r.row.Doc) != len(doc) {
+						b.Fatal("wrong document length")
+					}
+					if err := r.next(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := d.close(); err != nil || count != tc.uniquePages*maxSnapshotPageRows {
+					b.Fatal(count, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTenantDeltaPendingBudget(t *testing.T) {
+	ctx := t.Context()
+	// A missing scratch directory makes accidental spills observable.
+	d := tenantDeltas{dir: t.TempDir() + "/not-created"}
+	defer d.close()
+	doc := json.RawMessage(`{"v":"` + strings.Repeat("x", 1<<16) + `"}`)
+	for range 100 {
+		if err := d.add(ctx, &TenantLogEntry{Inserts: map[string]json.RawMessage{"b": doc, "a": doc}}); err != nil {
+			t.Fatal(err)
+		}
+		if d.bytes != 2*(1+len(doc)) {
+			t.Fatal("overcharged overwrite", d.bytes)
+		}
+	}
+	if err := d.add(ctx, &TenantLogEntry{Deletes: []string{"a", "a"}}); err != nil || d.bytes != 2+len(doc) {
+		t.Fatal("tombstone accounting", d.bytes, err)
+	}
+	if err := d.add(ctx, &TenantLogEntry{Inserts: map[string]json.RawMessage{"b": json.RawMessage("42")}}); err != nil || d.bytes != 4 {
+		t.Fatal("shorter replacement", d.bytes, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := d.finish(cancelled); err != context.Canceled {
+		t.Fatal("ignored cancellation", err)
+	}
+	run, err := d.finish(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.open) != 0 || d.pending != nil || d.bytes != 0 || run.newer.count != 2 || run.newer.file != nil {
+		t.Fatal("bounded changes spilled or remained pending")
+	}
+	if run.row.Key != "a" || run.row.Doc != nil {
+		t.Fatal("lost deletion")
+	}
+	if err := run.next(); err != nil || run.row.Key != "b" || string(run.row.Doc) != "42" {
+		t.Fatal("replacement lost", err)
+	}
+	if err := run.next(); err != nil || run.row.Key != "" {
+		t.Fatal("unexpected extra row", err)
+	}
+}
+
+func TestTenantDeltaSpillWithinFragment(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	doc := json.RawMessage(`"` + strings.Repeat("x", tenantDeltaMaxBytes/5) + `"`)
+	rows := make(map[string]json.RawMessage)
+	for i := range 11 {
+		rows[fmt.Sprintf("%02d", i)] = doc
+	}
+	if err := d.add(t.Context(), &TenantLogEntry{Inserts: rows}); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.pending) != 1 || d.bytes != 2+len(doc) || d.runs[1] == nil {
+		t.Fatal("expected two spills and one pending row", len(d.pending), d.bytes)
+	}
+	if err := d.add(t.Context(), &TenantLogEntry{Deletes: []string{"01"}, Inserts: map[string]json.RawMessage{"03": json.RawMessage("123")}}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := d.finish(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained []tenantDelta
+	for run.row.Key != "" {
+		retained = append(retained, run.row)
+		if err := run.next(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(retained) != 11 {
+		t.Fatal(len(retained))
+	}
+	for i, row := range retained {
+		want := doc
+		switch i {
+		case 1:
+			want = nil
+		case 3:
+			want = json.RawMessage("123")
+		}
+		if row.Key != fmt.Sprintf("%02d", i) || !bytes.Equal(row.Doc, want) {
+			t.Fatal("wrong retained row", i)
+		}
+	}
+}
+
+func TestTenantIntermediateMergeClearsBorrowedDocument(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	run, err := d.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []tenantDelta{{"a", json.RawMessage(`"sensitive"`)}, {"b", nil}, {"c", json.RawMessage("7")}} {
+		if err := run.put(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run.seal(); err != nil {
+		t.Fatal(err)
+	}
+	run.mergeDoc = new(tenantFrameBuffer)
+	if err := run.next(); err != nil {
+		t.Fatal(err)
+	}
+	borrowed := run.row.Doc
+	if err := run.next(); err != nil || run.row.Doc != nil || !bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+		t.Fatal("previous value retained across delete", err)
+	}
+	if err := run.next(); err != nil || string(run.row.Doc) != "7" || &borrowed[0] != &run.row.Doc[0] {
+		t.Fatal("scratch document buffer not reused", err)
+	}
+	if err := d.close(); err != nil || !bytes.Equal(borrowed, make([]byte, len(borrowed))) {
+		t.Fatal("interrupted merge retained plaintext", err)
 	}
 }
