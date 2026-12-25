@@ -40,12 +40,23 @@ pub const AppliedReadTracker = struct {
         complete: bool = false,
     };
 
+    const Applied = struct {
+        progress: ReadSafetyBarrier.Progress = .{},
+        leader: ?*raft_engine.core.raft.Raft.LeadershipObservation = null,
+        mount: u64 = 0,
+
+        fn detach(self: *@This()) void {
+            if (self.leader) |leader| leader.release();
+            self.leader = null;
+        }
+    };
+
     allocator: std.mem.Allocator,
     incarnation: u128,
     mutex: std.atomic.Mutex = .unlocked,
     accepting: bool = true,
     next_request_id: u64 = 1,
-    applied_indexes: std.AutoHashMapUnmanaged(u64, ReadSafetyBarrier.Progress) = .empty,
+    applied_indexes: std.AutoHashMapUnmanaged(u64, Applied) = .empty,
     waiters: std.AutoHashMapUnmanaged(Token, Waiter) = .empty,
 
     /// The owner supplies a fresh identity on every restart. VOPR obtains it
@@ -55,6 +66,7 @@ pub const AppliedReadTracker = struct {
     }
 
     pub fn deinit(self: *AppliedReadTracker) void {
+        self.detachLeaders();
         self.applied_indexes.deinit(self.allocator);
         self.waiters.deinit(self.allocator);
         self.* = undefined;
@@ -117,7 +129,10 @@ pub const AppliedReadTracker = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         self.accepting = accepting;
-        if (!accepting) self.waiters.clearRetainingCapacity();
+        if (!accepting) {
+            self.detachLeaders();
+            self.waiters.clearRetainingCapacity();
+        }
     }
 
     pub fn takeActiveCompletedIndex(self: *AppliedReadTracker, token: Token) error{Canceled}!?u64 {
@@ -146,13 +161,45 @@ pub const AppliedReadTracker = struct {
         defer self.mutex.unlock();
         const entry = self.applied_indexes.getOrPut(self.allocator, group_id) catch return;
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        entry.value_ptr.delivered = @max(index, entry.value_ptr.delivered);
+        entry.value_ptr.progress.delivered = @max(index, entry.value_ptr.progress.delivered);
     }
 
     pub fn progress(self: *AppliedReadTracker, group_id: u64) ReadSafetyBarrier.Progress {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return self.applied_indexes.get(group_id) orelse .{};
+        return (self.applied_indexes.get(group_id) orelse Applied{}).progress;
+    }
+
+    fn detachLeaders(self: *AppliedReadTracker) void {
+        var it = self.applied_indexes.valueIterator();
+        while (it.next()) |entry| entry.detach();
+    }
+
+    /// Install under the driver mutex after checking the durable cursor.
+    /// Retire with this mount's existing apply slot, never with a query.
+    pub fn bindLeader(self: *AppliedReadTracker, group: u64, mount: u64, node: *raft_engine.core.raft.Raft) !void {
+        const leader = try node.observeLeadership(self.allocator);
+        errdefer leader.release();
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return error.Canceled;
+        const entry = self.applied_indexes.getPtr(group) orelse return error.ReadUnavailable;
+        entry.detach();
+        entry.mount = mount;
+        entry.leader = leader;
+    }
+
+    /// Never touch driver-owned state here. Only noteApplied advances the
+    /// cursor. Check revocation after sampling it so an overlapping step-down
+    /// cannot pair a previous leader with a later completion.
+    pub fn publishedPrefix(self: *AppliedReadTracker, group: u64) ?ReadSafetyBarrier.FrozenProof {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return null;
+        const entry = self.applied_indexes.get(group) orelse return null;
+        const leader = entry.leader orelse return null;
+        if (entry.progress.completed == 0 or !leader.current()) return null;
+        return .{ .incarnation = self.incarnation, .term = leader.term, .applied_index = entry.progress.completed, .local_mount = entry.mount };
     }
 
     pub fn noteApplied(self: *AppliedReadTracker, group_id: u64, applied_index: u64) !void {
@@ -161,9 +208,9 @@ pub const AppliedReadTracker = struct {
         defer self.mutex.unlock();
         const entry = try self.applied_indexes.getOrPut(self.allocator, group_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        if (applied_index <= entry.value_ptr.completed) return;
-        entry.value_ptr.completed = applied_index;
-        entry.value_ptr.delivered = @max(applied_index, entry.value_ptr.delivered);
+        if (applied_index <= entry.value_ptr.progress.completed) return;
+        entry.value_ptr.progress.completed = applied_index;
+        entry.value_ptr.progress.delivered = @max(applied_index, entry.value_ptr.progress.delivered);
         const visible_index = applied_index;
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {
@@ -176,7 +223,7 @@ pub const AppliedReadTracker = struct {
     pub fn appliedIndex(self: *AppliedReadTracker, group_id: u64) u64 {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return (self.applied_indexes.get(group_id) orelse ReadSafetyBarrier.Progress{}).completed;
+        return (self.applied_indexes.get(group_id) orelse Applied{}).progress.completed;
     }
 
     /// Consume the quorum proof independently of apply completion. Frozen
@@ -199,7 +246,7 @@ pub const AppliedReadTracker = struct {
         if (read_states.len == 0) return;
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const applied_index = (self.applied_indexes.get(group_id) orelse ReadSafetyBarrier.Progress{}).completed;
+        const applied_index = (self.applied_indexes.get(group_id) orelse Applied{}).progress.completed;
         for (read_states) |read_state| {
             if (!std.mem.startsWith(u8, read_state.request_ctx, context_prefix)) continue;
             const suffix = read_state.request_ctx[context_prefix.len..];
@@ -225,6 +272,7 @@ pub const AppliedReadTracker = struct {
     pub fn retireGroup(self: *AppliedReadTracker, group_id: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
+        if (self.applied_indexes.getPtr(group_id)) |entry| entry.detach();
         _ = self.applied_indexes.remove(group_id);
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {

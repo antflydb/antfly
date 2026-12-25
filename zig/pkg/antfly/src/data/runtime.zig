@@ -18675,10 +18675,16 @@ pub const DataServer = struct {
             .unavailable => return error.ReadUnavailable,
             .raft => {},
         };
+        const apply = self.data_raft_apply orelse return error.NotLeader;
+        if (apply.read_barriers.publishedPrefix(group)) |proof| {
+            if (expected) |prior| try prior.validateRetained(proof);
+            return proof;
+        }
+        // Cold mount, election or recovery. Only the first observer needs
+        // driver access to bind leadership and seed the durable apply index.
         if (!self.data_raft_mutex.tryLock()) return if (expected != null) error.PublishedPrefixBusy else error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const raft = self.data_raft orelse return error.NotLeader;
-        const apply = self.data_raft_apply orelse return error.NotLeader;
         const host = raft.host.http_host.host;
         if (!host.isLocalLeader(group)) return error.NotLeader;
         const status = host.raftStatus(group) orelse return error.UnknownGroup;
@@ -18691,6 +18697,8 @@ pub const DataServer = struct {
             .applied_index = completed,
             .local_mount = host.runtime_host.group_incarnations.get(group) orelse return error.NotLeader,
         };
+        const replica = host.runtime_host.group(group) orelse return error.NotLeader;
+        try apply.read_barriers.bindLeader(group, proof.local_mount.?, &replica.raw_node.raft);
         if (expected) |prior| try prior.validateRetained(proof);
         return proof;
     }
@@ -67053,6 +67061,89 @@ fn consumerTests() type {
                 try std.testing.expectEqual(.unavailable, missing.failure);
                 try std.testing.expectEqualSlices(usize, &.{ 3, 3, 2 }, &fake.probes);
             }
+        }
+
+        test "published Raft prefix survives driver contention but not leader or mount loss" {
+            const a = std.testing.allocator;
+            const group = 601;
+            var sm = try RaftTableApplyStateMachine.init(a, "/tmp/unused-published-prefix", antfly.public_api.table_catalog.emptyCatalogSource(), null);
+            defer sm.deinit();
+            var log = raft_engine.core.MemoryStorage.init(a);
+            defer log.deinit();
+            const Apply = struct {
+                // Publish application separately from Raft delivery below.
+                fn deliver(_: *anyopaque, _: u64, _: ?raft_engine.core.types.Snapshot, _: []const raft_engine.core.Entry, _: []const raft_engine.core.ReadState) !void {}
+            };
+            var new_log = raft_engine.core.MemoryStorage.init(a);
+            defer new_log.deinit();
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{
+                .io = std.testing.io,
+                .runtime_hooks = .{ .state_machine = .{
+                    .ptr = &sm,
+                    .vtable = &.{ .apply_ready = Apply.deliver, .retire_group = RaftTableApplyStateMachine.retireGroup },
+                } },
+            });
+            defer host.deinit();
+            var http: antfly.raft.host.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            managed.host.owned_wal_replica_provider = null;
+            managed.host.owned_file_replica_provider = null;
+            var server: DataServer = undefined;
+            server.quepaxa_shards = null;
+            server.data_raft_mutex = .unlocked;
+            server.data_raft = &managed;
+            server.data_raft_apply = &sm;
+            const runtime = &host.runtime_host;
+            try runtime.addGroup(.{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() });
+            try runtime.campaignGroup(group);
+            for (0..8) |_| _ = try runtime.processReady(group);
+            try std.testing.expect(host.isLocalLeader(group));
+            const first = host.raftStatus(group).?.hard.commit_index;
+            try std.testing.expect(first > 0);
+            try sm.read_barriers.noteApplied(group, first);
+            const proof = try DataServer.publishedReadPrefix(&server, group, null);
+            try runtime.propose(group, "next");
+            for (0..8) |_| _ = try runtime.processReady(group);
+            const next = host.raftStatus(group).?.hard.commit_index;
+            try std.testing.expect(next > first);
+            sm.read_barriers.noteDelivered(group, next);
+            {
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                // Neither quorum commit nor dispatch counts as application.
+                try std.testing.expectEqual(first, (try DataServer.publishedReadPrefix(&server, group, null)).applied_index);
+                try sm.read_barriers.noteApplied(group, next);
+                try std.testing.expectEqual(next, (try DataServer.publishedReadPrefix(&server, group, proof)).applied_index);
+                try std.testing.expectError(error.ReadUnavailable, DataServer.captureFrozenReadProof(&server, group));
+                try runtime.step(group, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = proof.term + 1, .commit_index = next });
+                try std.testing.expectError(error.PublishedPrefixBusy, DataServer.publishedReadPrefix(&server, group, proof));
+            }
+            try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
+            try runtime.campaignGroup(group);
+            for (0..8) |_| _ = try runtime.processReady(group);
+            try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
+            const replacement = try DataServer.publishedReadPrefix(&server, group, null);
+            try std.testing.expect(runtime.removeGroup(group));
+            try std.testing.expectEqual(@as(u64, 0), sm.read_barriers.appliedIndex(group));
+            try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, replacement));
+            // Recreate the group with matching term and index. A committed log
+            // alone must not inherit the old replica's application boundary.
+            try runtime.addGroup(.{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = new_log.storage() });
+            try runtime.campaignGroup(group);
+            for (0..8) |_| _ = try runtime.processReady(group);
+            try runtime.propose(group, "different");
+            for (0..8) |_| _ = try runtime.processReady(group);
+            try std.testing.expectEqual(next, host.raftStatus(group).?.hard.commit_index);
+            try std.testing.expectEqual(proof.term, host.raftStatus(group).?.hard.current_term);
+            try std.testing.expectError(error.ReadUnavailable, DataServer.publishedReadPrefix(&server, group, null));
+            try sm.read_barriers.noteApplied(group, first);
+            const rebound = try DataServer.publishedReadPrefix(&server, group, null);
+            try std.testing.expect(rebound.local_mount != replacement.local_mount);
+            try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, proof));
+            try std.testing.expectEqual(first, rebound.applied_index);
+            try std.testing.expectError(error.NotLeader, DataServer.publishedReadPrefix(&server, group, replacement));
         }
 
         test "statement protocol preflight only hands off the exact durable coordinator decision" {

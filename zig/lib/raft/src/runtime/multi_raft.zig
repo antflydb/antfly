@@ -804,7 +804,6 @@ pub const MultiRaft = struct {
         // visible to the next reconciliation pass.
         if (self.hooks.replica_catalog) |catalog| _ = try catalog.removeReplica(group_id);
         std.debug.assert(self.removeGroup(group_id));
-        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
         if (self.hooks.group_storage) |group_storage| group_storage.retireGroup(group_id);
     }
 
@@ -819,7 +818,6 @@ pub const MultiRaft = struct {
             if (worker.isBuildingGroup(group_id, incarnation)) return error.ReplicaRetirementSnapshotBusy;
         }
         std.debug.assert(self.removeGroup(group_id));
-        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
         if (self.hooks.group_storage) |group_storage| group_storage.retireGroup(group_id);
     }
 
@@ -847,7 +845,12 @@ pub const MultiRaft = struct {
     pub fn removeGroup(self: *MultiRaft, group_id: core.types.GroupId) bool {
         if (self.applyBusy(group_id)) return false;
         const incarnation = self.group_incarnations.get(group_id) orelse return false;
-        const removed = self.groups.fetchRemove(group_id) orelse return false;
+        // A control-plane unmount also ends this replica's read and apply
+        // lifetime. Drop transient cursors before making the mount disappear.
+        // Physical storage retirement remains the replica owner's decision.
+        if (!self.groups.contains(group_id)) return false;
+        if (self.hooks.state_machine) |state_machine| state_machine.retireGroup(group_id);
+        const removed = self.groups.fetchRemove(group_id).?;
         if (self.pending_persistence.fetchRemove(group_id)) |entry| {
             var pending = entry.value;
             self.pending_persistence_bytes -= pending.bytes;

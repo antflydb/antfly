@@ -149,6 +149,47 @@ pub const Config = struct {
 };
 
 pub const Raft = struct {
+    /// A local observation is only a revocation signal. It neither extends a
+    /// leader lease nor certifies a quorum read or the application of a log
+    /// entry. A reader may outlive this Raft instance and its group map.
+    pub const LeadershipObservation = struct {
+        allocator: std.mem.Allocator,
+        term: types.Term,
+        active: std.atomic.Value(bool) = .init(true),
+        references: std.atomic.Value(usize) = .init(1),
+
+        pub fn current(self: *const @This()) bool {
+            return self.active.load(.acquire);
+        }
+
+        pub fn release(self: *@This()) void {
+            if (self.references.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+        }
+    };
+
+    /// Call with exclusive driver ownership. The allocator must outlive
+    /// both the group and its observers. Every caller owns one reference.
+    pub fn observeLeadership(self: *Raft, allocator: std.mem.Allocator) !*LeadershipObservation {
+        if (self.soft_state.role != .leader or self.soft_state.leader_id != self.cfg.id) return error.NotLeader;
+        const observation = self.leadership orelse blk: {
+            const created = try allocator.create(LeadershipObservation);
+            created.* = .{ .allocator = allocator, .term = self.hard_state.current_term };
+            self.leadership = created;
+            break :blk created;
+        };
+        _ = observation.references.fetchAdd(1, .monotonic);
+        return observation;
+    }
+
+    fn revokeLeadership(self: *Raft) void {
+        const observation = self.leadership orelse return;
+        observation.active.store(false, .release);
+        self.leadership = null;
+        observation.release();
+    }
+
+    leadership: ?*LeadershipObservation = null,
+
     alloc: std.mem.Allocator,
     cfg: Config,
     storage: storage_mod.Storage,
@@ -316,6 +357,7 @@ pub const Raft = struct {
     }
 
     pub fn deinit(self: *Raft) void {
+        self.revokeLeadership();
         for (self.messages.items) |*msg| msg.deinit(self.alloc);
         self.messages.deinit(self.alloc);
         for (self.read_states.items) |*read_state| read_state.deinit(self.alloc);
@@ -939,6 +981,7 @@ pub const Raft = struct {
     }
 
     fn becomeFollower(self: *Raft, term: types.Term, leader: ?types.NodeId) void {
+        self.revokeLeadership();
         self.soft_state = .{ .leader_id = leader, .role = .follower };
         self.hard_state.current_term = term;
         self.election_elapsed = 0;
@@ -954,6 +997,7 @@ pub const Raft = struct {
     }
 
     fn becomePreCandidate(self: *Raft) void {
+        self.revokeLeadership();
         self.soft_state = .{ .leader_id = null, .role = .pre_candidate };
         self.election_elapsed = 0;
         self.heartbeat_elapsed = 0;
@@ -967,6 +1011,7 @@ pub const Raft = struct {
     }
 
     fn becomeCandidate(self: *Raft) void {
+        self.revokeLeadership();
         self.soft_state = .{ .leader_id = null, .role = .candidate };
         self.hard_state.current_term += 1;
         self.hard_state.voted_for = self.cfg.id;
@@ -983,6 +1028,7 @@ pub const Raft = struct {
     }
 
     fn becomeLeader(self: *Raft) !void {
+        self.revokeLeadership();
         self.soft_state = .{ .leader_id = self.cfg.id, .role = .leader };
         self.heartbeat_elapsed = 0;
         self.election_elapsed = 0;

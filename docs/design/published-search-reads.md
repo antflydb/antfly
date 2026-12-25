@@ -84,9 +84,13 @@ scope. Preserve existing Lite data and ordinary single-request reads.
 - Run 1619 passed the public API document identity and restore suites
   (132 and 82 tests, zero leaks). Verify the accepted proposal carries
   a revision token and the synchronous pending response omits it.
-- Local Raft published admission still uses a short driver try-lock for
-  term, mount and completed progress. A progress hint alone cannot certify
-  the current mount. Verify independent proof acquisition under contention.
+- Run 1620 reproduced ReadUnavailable while holding the Raft driver
+  mutex. Runs 1621 and 1623 passed all five mounted-writer tests with
+  a revocable leadership observation. The latter recreates a same-ID
+  group at the same term and commit position on a different log. Run
+  1622 had assumed the in-memory fixture persisted Ready without a
+  storage hook. The corrected fixture explicitly commits on both mounts.
+  Qualify repeated leader churn and cold binding under sustained load.
 - Fresh creation persists a required-timeline marker. An initialization
   index keyed by metadata group and table ID tracks marked tables from
   CREATE through PREPARE. Activation and DROP remove work atomically.
@@ -115,6 +119,17 @@ Missing support retains quorum admission. A response that omits the
 requested confirmation cannot prove a published capture. Losing a mount
 or term invalidates the proof. Local mutex contention can delay a check
 only within the remaining statement budget.
+
+Raft binds the first successful published capture on a mount to the
+local leader term. The existing applied-read tracker owns a reference to
+that observation. Steady-state captures sample completed application and
+check revocation under the tracker lock. Neither a delivered entry nor an
+uninstalled snapshot advances this cursor. Step-down invalidates the
+observation before changing role. Unmount retires the apply slot before
+removing routing identity, including on control-plane removal that retains
+physical storage. A cold lookup revalidates the current mount under the
+driver lock and seeds only completed storage progress. The observation
+is local and cannot authorize a linearizable read.
 
 ### Commit acknowledgement
 
