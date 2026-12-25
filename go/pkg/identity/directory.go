@@ -38,6 +38,20 @@ type Resource struct {
 	Members  []Member `json:"members,omitempty"`
 	Region   string   `json:"region,omitempty"`
 }
+
+// Users and groups share a transport type, but storage backends must
+// never acknowledge fields that the target resource cannot retain.
+func (r Resource) validFields(kind ResourceKind) bool {
+	switch kind {
+	case Users:
+		return len(r.Members) == 0
+	case Groups:
+		return r.Name == "" && r.Active == nil && r.Region == ""
+	default:
+		return false
+	}
+}
+
 type records struct {
 	Revision      uint64
 	Realm         string
@@ -406,6 +420,10 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			invalidBody(w, err)
 			return
 		}
+		if !in.validFields(change.Kind) {
+			scimError(w, http.StatusBadRequest)
+			return
+		}
 		if id == "" {
 			status = 201
 		} else {
@@ -566,7 +584,11 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 		}
 		collect(item)
 		return page, 1, nil
-	case "username", "displayname", "externalid":
+	case "username":
+		if q.Kind == Groups {
+			return nil, 0, nil
+		}
+	case "displayname", "externalid":
 	default:
 		return nil, 0, ErrInvalid
 	}
@@ -665,7 +687,10 @@ func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource
 		active := !change.Remove
 		item.Active = &active
 	}
-	if item.External == "" || (group && (reservedGroup(item.External) || item.Display == "" || item.Active != nil)) || (!group && (item.Name == "" || len(item.Members) > 0)) {
+	if !change.Remove && !item.validFields(change.Kind) {
+		return Resource{}, ErrInvalid
+	}
+	if item.External == "" || (group && (reservedGroup(item.External) || item.Display == "")) || (!group && item.Name == "") {
 		return Resource{}, ErrInvalid
 	}
 	for _, other := range entries {

@@ -456,3 +456,19 @@ func TestNativeRosterDeadline(t *testing.T) {
 		t.Fatal("ignored upstream deadline", deadlines)
 	}
 }
+
+func TestNativeGroupDoesNotEchoUnstoredUserAttributes(t *testing.T) {
+	store := &nativeStore{base: "https://database.example/", client: &http.Client{Transport: deadlineProbe(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		t.Error("unexpected native write")
+		w := httptest.NewRecorder()
+		send(w, 200, map[string]string{"id": strings.Repeat("1", 32), "revision": "1"})
+		return w.Result(), nil
+	})}}
+	for _, resource := range []Resource{{Name: "sam"}, {Region: "west"}, {Active: new(true)}} {
+		resource.External, resource.Display = "eng", "Engineering"
+		if got, err := store.Apply(t.Context(), DirectoryChange{Kind: Groups, Resource: resource}); err != ErrInvalid {
+			t.Errorf("got %+v, %v", got, err)
+		}
+	}
+}

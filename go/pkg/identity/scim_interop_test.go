@@ -149,3 +149,18 @@ func TestProviderProvisioning(t *testing.T) {
 		})
 	}
 }
+
+func TestSCIMGroupRejectsUserAttributes(t *testing.T) {
+	_, request := scimFixture(t)
+	const group = `"displayName":"Readers","externalId":"eng"`
+	created := request("POST", "Groups", "{"+group+"}", 201)
+	path := "Groups/" + created["id"].(string)
+	for _, field := range []string{`"userName":"sam"`, `"region":"west"`, `"active":true`} {
+		request("PUT", path, "{"+group+","+field+"}", 400)
+	}
+	// The native group directory has no userName index or attribute.
+	query := "Groups?filter=" + url.QueryEscape(`userName eq ""`)
+	if got := request("GET", query, "", 200)["totalResults"]; got != float64(0) {
+		t.Errorf("userName selected %v groups", got)
+	}
+}

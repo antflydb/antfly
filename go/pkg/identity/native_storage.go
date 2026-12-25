@@ -290,6 +290,9 @@ func (s *nativeStore) readResource(ctx context.Context, k ResourceKind, id strin
 }
 
 func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, error) {
+	if !c.Remove && !c.Resource.validFields(c.Kind) {
+		return Resource{}, ErrInvalid
+	}
 	r := c.Resource.clone()
 	r.ID = c.ID
 	r.Schemas = nil
@@ -329,9 +332,6 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 			change["op"] = "deactivate_user"
 			r.Active = new(false)
 		} else {
-			if len(r.Members) > 0 {
-				return Resource{}, ErrInvalid
-			}
 			if r.Active == nil {
 				r.Active = new(true)
 			}
@@ -343,7 +343,7 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 		if c.Remove {
 			change["op"] = "remove_group"
 		} else {
-			if r.Active != nil || reservedGroup(r.External) {
+			if reservedGroup(r.External) {
 				return Resource{}, ErrInvalid
 			}
 			members := make([]string, len(r.Members))
