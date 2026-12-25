@@ -31,15 +31,25 @@ def row_summary(rows):
     return dict(row_count=count, rows_sha256=digest.hexdigest())
 
 
-def observe_rows(processes, read):
+def observe_rows(processes, read, probe_source):
     """Sample process incarnations on both sides of the entire streamed read."""
     start = processes()
     process_ids(start)
     start = start.copy()
+    # Check the same recovery worker against the source and destination.
+    # A missing table, invalid login or transient failure cannot prove denial.
+    status, body = probe_source()
+    if (
+        type(status) is not int
+        or status != 403
+        or not isinstance(body, dict)
+        or "rows" in body
+    ):
+        raise ValueError("tenant recovery source access was not denied")
     summary = row_summary(read())
     if processes() != start:
         raise ValueError("tenant processes changed during read")
-    return dict(processes=start, **summary)
+    return dict(processes=start, source_status=status, **summary)
 
 
 def validate_probe(pin):
@@ -86,7 +96,9 @@ def check_admission(admission, chain):
 def check_read(read, pin):
     if (
         not isinstance(read, dict)
-        or read.keys() != {"processes", "row_count", "rows_sha256"}
+        or read.keys() != {"processes", "row_count", "rows_sha256", "source_status"}
+        or type(read["source_status"]) is not int
+        or read["source_status"] != 403
         or type(read["row_count"]) is not int
         or read["row_count"] != pin["row_count"]
         or read["rows_sha256"] != pin["rows_sha256"]
@@ -113,4 +125,5 @@ def verify_restore(proof, chain, pin):
         row_count=pin["row_count"],
         member_count=len(chain["members"]),
         restarted_processes=len(after),
+        source_status=proof["after"]["source_status"],
     )

@@ -14028,6 +14028,10 @@ def test_tenant_inventory_fails_closed(inventories, tmp_path, fault):
     assert "dependency_manifest" not in result
 
 
+def denied_source():
+    return 403, {"error": "denied"}
+
+
 def tenant_drill(root, pin):
     report = json.loads((root / pin["inventory"]).read_bytes())
     rows = [[i] for i in range(14 if "segment" in report else 12)]
@@ -14036,10 +14040,10 @@ def tenant_drill(root, pin):
         members={k: report[k]["sha256"] for k in ("base", "segment") if k in report},
         end_after=report["end"]["after"],
         before=evidence.tenant_restore.observe_rows(
-            lambda: dict(data="a", meta="b"), lambda: iter(rows)
+            lambda: dict(data="a", meta="b"), lambda: iter(rows), denied_source
         ),
         after=evidence.tenant_restore.observe_rows(
-            lambda: dict(data="c", meta="d"), lambda: iter(rows)
+            lambda: dict(data="c", meta="d"), lambda: iter(rows), denied_source
         ),
     )
     return {"local": {pin["ref"]: probe}}, proof
@@ -14116,6 +14120,7 @@ def test_tenant_drill_offline_archive(tmp_path, segment, fault):
             expected=expected,
             restore=lambda: {k: proof[k] for k in ("members", "end_after")},
             processes=lambda: roster,
+            probe_source=lambda tenant, table: denied_source(),
             read=read,
             restart=restart,
             archive_offline=offline,
@@ -14139,6 +14144,10 @@ def test_tenant_drill_offline_archive(tmp_path, segment, fault):
         "after_read",
         "process",
         "during_read",
+        "before_denial",
+        "after_denial",
+        "denied_rows",
+        "changed_during_denial",
         "during_restart",
     ],
 )
@@ -14160,6 +14169,17 @@ def test_controller_tenant_drill(backup_plan, tmp_path, monkeypatch, segment, fa
             members=proof["members"],
             end_after=proof["end_after"] + int(fault == "cursor"),
         )
+
+    def probe_source(tenant, table):
+        assert (tenant, table) == ("private-id", "docs")
+        phase = "after_denial" if "restart" in calls else "before_denial"
+        if fault == phase:
+            return 200, {"rows": []}
+        if fault == "denied_rows":
+            return 403, {"rows": [["private"]]}
+        if fault == "changed_during_denial":
+            roster["data"] = "replacement"
+        return denied_source()
 
     def read():
         phase = "after_read" if "restart" in calls else "first_read"
@@ -14188,6 +14208,7 @@ def test_controller_tenant_drill(backup_plan, tmp_path, monkeypatch, segment, fa
             expected=expected,
             restore=restore,
             processes=lambda: roster,
+            probe_source=probe_source,
             read=read,
             restart=restart,
         )
@@ -14251,8 +14272,8 @@ def test_tenant_empty_recovery_requires_empty_commitment_and_matching_base():
     proof = dict(
         members=members,
         end_after=0,
-        before=restore.observe_rows(lambda: dict(data="a"), lambda: []),
-        after=restore.observe_rows(lambda: dict(data="b"), lambda: []),
+        before=restore.observe_rows(lambda: dict(data="a"), lambda: [], denied_source),
+        after=restore.observe_rows(lambda: dict(data="b"), lambda: [], denied_source),
     )
     assert restore.verify_restore(proof, chain, pin)["row_count"] == 0
     with pytest.raises(ValueError):
@@ -14275,7 +14296,7 @@ def test_tenant_read_checks_processes_after_last_row():
         roster["data"] = "b"
 
     with pytest.raises(ValueError, match="changed"):
-        evidence.tenant_restore.observe_rows(lambda: roster, rows)
+        evidence.tenant_restore.observe_rows(lambda: roster, rows, denied_source)
 
 
 @pytest.mark.parametrize("segment", [True, False])
@@ -14304,6 +14325,12 @@ def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, seg
         dict(proof, after=dict(proof["after"], processes={"data": "c"})),
         dict(proof, after=dict(proof["after"], processes={"data": "b", "meta": "a"})),
         dict(proof, before=dict(proof["before"], row_count=True)),
+        dict(proof, before=dict(proof["before"], source_status=200)),
+        dict(proof, after=dict(proof["after"], source_status=403.0)),
+        dict(
+            proof,
+            after={k: v for k, v in proof["after"].items() if k != "source_status"},
+        ),
         dict(
             proof,
             before=dict(proof["before"], rows_sha256="aa" * 32),
@@ -14331,6 +14358,7 @@ def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, seg
         row_count=14 if segment else 12,
         member_count=2 if segment else 1,
         restarted_processes=2,
+        source_status=403,
     )
 
 

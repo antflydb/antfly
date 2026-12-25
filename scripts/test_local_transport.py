@@ -134,8 +134,15 @@ def results(path, names, *, volume=False):
                     name="session_expiry_" + key,
                     value=str(value),
                 )
-        if name == local.TENANT_INCREMENTAL_CASE or name in local.TENANT_STORAGE_CASES:
-            cold = local.TENANT_COLD.copy()
+        if (
+            name in (local.TENANT_INCREMENTAL_CASE, local.TENANT_FLEET_CASE)
+            or name in local.TENANT_STORAGE_CASES
+        ):
+            cold = (
+                local.TENANT_FLEET_COLD
+                if name == local.TENANT_FLEET_CASE
+                else local.TENANT_COLD.copy()
+            )
             if route := local.TENANT_STORAGE_CASES.get(name):
                 cold["remounts"] = 0
                 if name in local.TENANT_CHAIN_CASES:
@@ -522,6 +529,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-sql-owners", 16, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("tenant-fleet-recovery", 1, {"antfly", "tenant_sdk"}),
         ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
@@ -622,6 +630,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.QUEPAXA_DERIVED_FOCUS,
                 local.TENANT_STORAGE_FOCUS,
                 local.TENANT_CHAIN_FOCUS,
+                local.TENANT_FLEET_FOCUS,
                 local.TENANT_VOLUME_FOCUS,
             )
             else None
@@ -683,6 +692,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 f"source_{source}_catalog_stores": 6,
                 f"target_{target}_catalog_stores": 6,
             }
+    if focus == local.TENANT_FLEET_FOCUS:
+        assert report["tenant_fleet_recovery"] == {
+            ref: dict(local.TENANT_COLD, remounts=0, admitted_members=count)
+            for ref, count in (("chain", 2), ("merged", 1), ("rotated", 1))
+        }
     if focus == local.TENANT_FOCUS:
         assert report["tenant_cold_recovery"] == dict(
             inventory_members=4,
@@ -699,7 +713,11 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 peak_rss_bytes=1234,
                 allocated_bytes=1234,
                 gc_cycles=0,
-                **({} if phase == "export" else {"verified_source_pin": 1}),
+                **(
+                    {}
+                    if phase == "export"
+                    else {"verified_source_pin": 1, "source_status": 403}
+                ),
                 **(
                     {"committed_rows": 4096, "log_head": 64}
                     if phase.startswith("checkpoint_")
@@ -945,6 +963,12 @@ def test_tenant_checkpoint_requires_pin(tmp_path, bad):
 @pytest.mark.parametrize(
     "field,wrong",
     [
+        ("interrupt_source_status", None),
+        ("checkpoint_1_source_status", "200"),
+        ("checkpoint_2_source_status", "401"),
+        ("checkpoint_3_source_status", "503"),
+        ("resume_source_status", "404"),
+        ("verify_source_status", None),
         ("checkpoint_1_committed_rows", "4032"),
         ("checkpoint_2_log_head", "63"),
         ("checkpoint_3_committed_rows", "8193"),
@@ -999,6 +1023,7 @@ def test_tenant_phase_evidence(tmp_path, bad):
         (local.TENANT_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_STORAGE_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_CHAIN_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
+        (local.TENANT_FLEET_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_VOLUME_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
     ],
@@ -1333,6 +1358,26 @@ def test_chain_receipt_requires_both_inputs_at_terminal_cursor(tmp_path, field, 
         properties.append(marker)
     else:
         marker.set("value", "1")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="tenant measurement"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("generation", ["chain", "merged", "rotated"])
+@pytest.mark.parametrize("field", sorted(local.TENANT_COLD))
+@pytest.mark.parametrize("fault", ["missing", "changed", "duplicate"])
+def test_tenant_fleet_requires_each_observation(tmp_path, generation, field, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.TENANT_FLEET_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    props = suite.find(".//properties")
+    node = props.find(f"property[@name='tenant_cold_{generation}_{field}']")
+    if fault == "missing":
+        props.remove(node)
+    elif fault == "changed":
+        node.set("value", str(int(node.get("value")) + 1))
+    else:
+        ET.SubElement(props, "property", node.attrib)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="tenant measurement"):
         local.verify_results(path, matrix)

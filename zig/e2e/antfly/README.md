@@ -394,13 +394,31 @@ The Go memory limit is soft. The benchmark reports cumulative allocations
 per operation. Measure peak resident memory separately with a compiled
 test binary and include fixture creation in the process measurement.
 
-To reconcile one archive across all three generations, run
-`test_tenant_failover.py::test_retained_tenant_fleet_recovery` with
-`ANTFLY_E2E_QUEPAXA=1` and the same probe. The test starts a new
+To reconcile one archive across all three generations, use the same
+command with `--focus tenant-fleet-recovery`. The runner records each
+generation under `tenant_fleet_recovery` and fingerprints both binaries.
+CI retains the resulting JSON alongside the candidate test results.
+The test starts a new
 protected deployment per generation, restarts all six processes on each
 destination and submits three receipts to the fleet recovery verifier.
 Omitting any one receipt must prevent verification. The four original
 key versions remain required while those files are retained.
+
+Each recovery worker must be able to read the destination and must be
+denied access to the source table on the recovery cluster. Pass a
+`probe_source(tenant_id, source_table)` callback to
+`recovery.tenant_backups.drill`. Use the same login as the destination
+read and return the HTTP status and decoded response object. The
+controller supplies the tenant and table from the pinned SDK inventory.
+It requires HTTP 403 with no rows before and after restart, within the
+same process observations as the ordered destination reads. The receipt
+records only `source_status` for this check. Regenerate receipts missing
+either observation before using them for retirement.
+
+The large encrypted-volume drill records the same denial after the
+interruption, each of three voter restarts, resume and final readback.
+The local qualification runner requires all six measurements. A failed
+login or unavailable endpoint does not establish source isolation.
 
 For real filesystem recovery, use the same probe with the mounted
 runner on macOS with `hdiutil` or on a Linux host with permission to

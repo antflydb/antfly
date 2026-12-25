@@ -95,6 +95,7 @@ PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 TENANT_STORAGE_FOCUS = "protected-tenant-recovery"
 TENANT_CHAIN_FOCUS = "tenant-chain-recovery"
+TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
 TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
@@ -303,6 +304,9 @@ FOCUSED = {
         "test_tenant_failover": {
             "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
         },
+    },
+    TENANT_FLEET_FOCUS: {
+        "test_tenant_failover": {"test_retained_tenant_fleet_recovery": (None,)},
     },
     TENANT_CHAIN_FOCUS: {
         "test_tenant_failover": {
@@ -534,6 +538,15 @@ TENANT_COLD = {
     "readback_rows": 138,
     "source_status": 403,
 }
+(TENANT_FLEET_CASE,) = expected_cases(FOCUSED[TENANT_FLEET_FOCUS])
+TENANT_GENERATIONS = ("chain", "merged", "rotated")
+TENANT_FLEET_COLD = {
+    f"{ref}_{key}": value
+    for ref in TENANT_GENERATIONS
+    for key, value in dict(
+        TENANT_COLD, admitted_members=2 if ref == "chain" else 1, remounts=0
+    ).items()
+}
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
 TENANT_CHAIN_CASES = {
     f"test_tenant_failover.py::test_protected_tenant_chain_receipt[{route}]": endpoints
@@ -560,7 +573,9 @@ TENANT_PHASES = (
 # Require the observed durable position after each separate voter restart,
 # then a matching readback count from the destination export.
 TENANT_EXPECTED = {
-    phase: {"verified_source_pin": 1} for phase in TENANT_PHASES if phase != "export"
+    phase: {"verified_source_pin": 1, "source_status": 403}
+    for phase in TENANT_PHASES
+    if phase != "export"
 }
 for _voter in range(1, 4):
     TENANT_EXPECTED[f"checkpoint_{_voter}"].update(committed_rows=4096, log_head=64)
@@ -757,6 +772,8 @@ def recovery_timings(case, name):
     timings = session_measurements(case, name)
     route = TENANT_STORAGE_CASES.get(name)
     cold = TENANT_COLD if name == TENANT_INCREMENTAL_CASE else None
+    if name == TENANT_FLEET_CASE:
+        cold = TENANT_FLEET_COLD
     if route:
         source, target = route
         cold = {
@@ -823,6 +840,13 @@ def recovery_timings(case, name):
             raise ValueError("missing tenant measurements for cold recovery")
         if route:
             return {f"{source}_to_{target}_tenant_recovery": measurements}
+        if name == TENANT_FLEET_CASE:
+            return {
+                "tenant_fleet_recovery": {
+                    ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_COLD}
+                    for ref in TENANT_GENERATIONS
+                }
+            }
         return {"tenant_cold_recovery": measurements}
     if name == TENANT_LARGE_CASE:
         if missing := TENANT_METRICS.keys() - measurements.keys():
@@ -1126,6 +1150,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         TENANT_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
+        TENANT_FLEET_FOCUS,
         TENANT_VOLUME_FOCUS,
     ):
         if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
@@ -1151,6 +1176,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         QUEPAXA_DERIVED_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
+        TENANT_FLEET_FOCUS,
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"

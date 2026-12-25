@@ -287,6 +287,7 @@ def drill(
     expected,
     restore,
     processes,
+    probe_source,
     read,
     restart,
     archive_offline=None,
@@ -308,13 +309,17 @@ def drill(
     # Do not infer a successful restore from staged inventory alone.
     admission = deepcopy(restore())
     tenant_restore.check_admission(admission, chain)
-    before = tenant_restore.observe_rows(processes, read)
+
+    def source_access():
+        return probe_source(identity.tenant_id, identity.source_table)
+
+    before = tenant_restore.observe_rows(processes, read, source_access)
     tenant_restore.check_read(before, expected)
     if not current_generations(sources):
         raise ValueError("tenant inputs changed before restart")
     if archive_offline is None:
         restart()
-        after = tenant_restore.observe_rows(processes, read)
+        after = tenant_restore.observe_rows(processes, read, source_access)
     else:
         # A remount may assign a new device number. Only accept a new
         # generation after observing all archive members offline and
@@ -328,7 +333,7 @@ def drill(
             require_offline()
             restart()
             require_offline()
-            after = tenant_restore.observe_rows(processes, read)
+            after = tenant_restore.observe_rows(processes, read, source_access)
             require_offline()
             observed_offline = True
         if not observed_offline:

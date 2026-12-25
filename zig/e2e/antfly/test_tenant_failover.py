@@ -2800,6 +2800,15 @@ def _cold_tenant_read(base, auth, body):
         time.sleep(0.25)
 
 
+def _tenant_source_probe(base, password):
+    response = _cold_tenant_read(
+        base,
+        ("tenant-worker", password),
+        {"statement": "SELECT label FROM tenant_docs", "parameters": []},
+    )
+    return response.status_code, response.json()
+
+
 def test_cold_tenant_read_retries_only_consistency_diagnostic(monkeypatch):
     from unittest.mock import Mock
 
@@ -6657,6 +6666,10 @@ def _check_large_tenant_restore(cluster, archive, properties):
         if voter is not None:
             label += f"_{voter}"
         properties.append((f"tenant_{label}_elapsed_ns", time.monotonic_ns() - start))
+        if phase != "large-export":
+            status, body = _tenant_source_probe(base, password)
+            assert status == 403 and isinstance(body, dict) and "rows" not in body
+            properties.append((f"tenant_{label}_source_status", status))
         for metric in metrics:
             if metric.startswith("phase="):
                 reported, *values = metric.split()
@@ -6766,8 +6779,14 @@ def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
 
     archive = tmp_path / "archive"
     archive.mkdir(mode=0o700)
-    _check_tenant_streamed_snapshot(cluster, archive, all_generations=True)
+    observations = _check_tenant_streamed_snapshot(
+        cluster, archive, all_generations=True
+    )
     assert len(incarnations) == 4
+    for ref, cold in observations.items():
+        request.node.user_properties.extend(
+            (f"tenant_cold_{ref}_{field}", value) for field, value in cold.items()
+        )
 
 
 def _check_tenant_fleet_receipts(fleet, entry, scan, evidence):
@@ -6795,6 +6814,13 @@ def _check_tenant_fleet_receipts(fleet, entry, scan, evidence):
     for index in range(3):
         with pytest.raises(ValueError, match="coverage differs"):
             reconcile(receipts[:index] + receipts[index + 1 :])
+        receipt = receipts[index]
+        proof = receipt["tenant_restore"]
+        others = receipts[:index] + receipts[index + 1 :]
+        for phase in ("before", "after"):
+            changed = {**proof, phase: dict(proof[phase], source_status=200)}
+            with pytest.raises(ValueError, match="tenant recovery read mismatch"):
+                reconcile([dict(receipt, tenant_restore=changed), *others])
     assert reconcile(receipts) == {"status": "verified", "copy_count": 3}
     scan.receipts.require_complete("backup_recovery")
     assert {
@@ -6938,9 +6964,11 @@ def _check_tenant_streamed_snapshot(
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(prefix + row_label("t0", i) for i in range(9))
 
+        def probe_source(tenant, table):
+            assert (tenant, table) == ("t0", "tenant_docs")
+            return _tenant_source_probe(base, password)
+
         def verify_rows():
-            denied = sql("SELECT label FROM tenant_docs", expected=403, cold_read=True)
-            assert "rows" not in denied
             assert sql("SELECT count(*) FROM tenant_restore", cold_read=True)[
                 "rows"
             ] == [["138"]]
@@ -7062,6 +7090,7 @@ def _check_tenant_streamed_snapshot(
             expected=probe,
             restore=restore,
             processes=voters,
+            probe_source=probe_source,
             read=verify_rows,
             restart=restart,
             archive_offline=archive_offline,
@@ -7090,7 +7119,7 @@ def _check_tenant_streamed_snapshot(
             restarted_processes=summary["restarted_processes"],
             remounts=int(offline is not None),
             readback_rows=summary["row_count"],
-            source_status=403,
+            source_status=summary["source_status"],
         )
         if migrate:
             cold["migrated_base_rows"] = base_rows
@@ -7107,11 +7136,12 @@ def _check_tenant_streamed_snapshot(
 
         _check_retained_tenant_backups(tmp_path, reports)
         evidence = (canonical_json_sha256(reports), audit_timestamp(), probes, receipts)
-        recover(target, "chain")
+        observations = {"chain": recover(target, "chain")}
     for ref in ("merged", "rotated"):
         with recovery_cluster() as target:
-            recover(target, ref)
+            observations[ref] = recover(target, ref)
     _check_retained_tenant_backups(tmp_path, reports, evidence=evidence)
+    return observations
 
 
 @tenant_replication_backends

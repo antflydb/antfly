@@ -2299,7 +2299,7 @@ jobs:
     name: pgwire-driver-conformance
     needs: [admission, e2e-base-build, e2e-full-build]
     runs-on: arc-antfly-standard-runtime
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       GOWORK: 'off'
     steps:
@@ -2394,6 +2394,22 @@ jobs:
           scripts/test_verify_gcs_backup_recovery.py
           scripts/test_verify_aws_storage_encryption.py
           scripts/test_verify_gcp_disk_retirement.py
+      - name: Verify retained tenant generations on Raft and QuePaxa
+        timeout-minutes: 10
+        env:
+          ANTFLY_TENANT_SDK_PROBE: ${{ runner.temp }}/tenant-sdk-probe
+          PYTHONPATH: ${{ github.workspace }}/scripts
+        run: |
+          go -C go/pkg/sdk test -c -ldflags="-s -w" -o "$ANTFLY_TENANT_SDK_PROBE" .
+          uv run --locked --project zig/e2e/antfly python -m recovery.local_transport \
+            --focus tenant-fleet-recovery --binary zig/zig-out/bin/antfly \
+            > "${RUNNER_TEMP}/tenant-fleet-recovery.json"
+      - name: Retain tenant recovery measurements and build digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tenant-fleet-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tenant-fleet-recovery.json
+          if-no-files-found: error
       - name: Set up pnpm for Kysely conformance
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
