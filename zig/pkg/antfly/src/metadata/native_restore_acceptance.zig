@@ -163,13 +163,21 @@ pub const Acceptance = struct {
     /// Rejoin admitted evidence with its immutable enrollment. The current
     /// store report may refer to a successor root or another reporter.
     pub fn verifyRetainedPq(self: *const Acceptance, a: std.mem.Allocator, reader: anytype, group: u64) !void {
-        if (self.native_restore_mldsa87 == null) return;
         if (self.metadata_group_id != group) return error.InvalidRestoreStaging;
         const claim = self.proof.identity;
+        const historical = self.native_restore_mldsa87 == null;
+        if (historical) try self.verify();
         const confirmed = proofs.lookupEnrollment(a, reader, group, claim, 4096) catch |err| switch (err) {
+            // A released receipt may predate enrollment. If its original
+            // root is recorded, that pin is authoritative even after rotation.
+            error.NotFound => {
+                if (historical and claim.pq_key_id == null) return;
+                return err;
+            },
             error.StoreRootEnrollmentChanged => return error.InvalidRestoreStaging,
             else => return err,
         };
+        if (historical) return;
         const key_id = confirmed.pq_key_id orelse return error.InvalidRestoreStaging;
         var buf: [256]u8 = undefined;
         const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
@@ -425,11 +433,17 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     try receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group);
     replacement[0].value = successor_bytes;
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
     replacement[0] = rows.rows[0];
     replacement[2].value = &successor_public;
     try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
-    try receipt.verifyRetainedPq(a, Reader{ .rows = &.{} }, group);
+    const pre_enrollment: Reader = .{ .rows = &.{} };
+    try receipt.verifyRetainedPq(a, pre_enrollment, group);
+    try std.testing.expectError(error.InvalidRestoreStaging, receipt.verifyRetainedPq(a, pre_enrollment, group + 1));
+    var damaged_receipt = receipt;
+    damaged_receipt.proof.signature[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, damaged_receipt.verifyRetainedPq(a, pre_enrollment, group));
 
     hybrid_owner.native_empty_acceptance.?.native_restore_mldsa87 = null;
     try std.testing.expectError(error.InvalidRestoreStaging, hybrid_owner.validateNative());

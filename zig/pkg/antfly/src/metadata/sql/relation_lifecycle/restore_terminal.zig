@@ -249,6 +249,9 @@ fn testTerminalReopen(hybrid: bool, adopted: bool) !void {
         try txn.put(original_key, try std.json.Stringify.valueAlloc(working, enrolled, .{}));
         _ = (try read(working, &cut, 1, incarnation, query)).?;
         try std.testing.expectError(error.InvalidSqlRelationPersistence, initialized.verifyRetainedPq(&cut, 2));
+        var damaged_image = initialized;
+        damaged_image.signature[0] ^= 1;
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, damaged_image.verifyRetainedPq(&cut, 1));
         if (signature) |*sig| {
             try txn.delete(try initialized.proofKey(&buffer));
             try std.testing.expectError(error.InvalidSqlRelationPersistence, read(working, &cut, 1, incarnation, query));

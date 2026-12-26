@@ -208,6 +208,8 @@ pub const SignedBinding = struct {
         }
         var scratch: [8192]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        // A v1 image has no detached verifier to check the inner signature.
+        if (self.version == 1) try self.verify();
         // A v1 image can predate enrollment. A retained pin for its exact
         // root is authoritative even after a different root takes over.
         const enrolled = hybrid.lookupEnrollment(fixed.allocator(), reader, group, self.identity, 4096) catch |err| {
