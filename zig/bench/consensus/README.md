@@ -671,6 +671,15 @@ before refusing to open the voter. The same updated build passed
 checkpoint outage checks. These tests simulate missing files on restart.
 They do not exercise device power loss.
 
+The same server passed all four [rolling restart cases](../../e2e/antfly/test_replication_recovery.py)
+from the earlier stripped Debug build (SHA-256
+`7e73143473f9e8416586c04a487e8bc3a2abe804f140c03172f70a13c175c332`).
+Raft and QuePaxa preserved writes and catalog receipts during the upgrade
+and replayed the index backlog. All three [tenant upgrade cases and six
+operator restores](../../e2e/antfly/test_tenant_failover.py) passed, including
+restores with offline and live grant authorities. Both executables were
+development builds within the first QuePaxa release series.
+
 ### Mixed reads and writes through the public API
 
 Run the hosted recovery harness with `--mixed-rows 8 24`. To compare the two
