@@ -40599,15 +40599,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(tensor);
     }
 
-    /// `[out, in]`, or a convolution's `[out, channels, taps]` read as
-    /// `out` rows of `channels * taps` (the unfolded stem's layout).
-    fn denseRowsShape(shape: []const i64, out_dim: usize, in_dim: usize) bool {
-        if (shape.len < 2 or shape[0] != @as(i64, @intCast(out_dim))) return false;
-        var width: i64 = 1;
-        for (shape[1..]) |dim| width *= dim;
-        return width == @as(i64, @intCast(in_dim));
-    }
-
     fn decoderRuntimeEnsureLinearSlotOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeEnsureLinearSlotRequest) anyerror!?usize {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         var zero_bias_view: Buf = undefined;
@@ -40645,7 +40636,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const shape = weight_buf.logical_shape orelse &.{};
         const compact_weight = if (self.prefer_lossless_f16_linears and runtime_quantized_storage == null and
             !has_native_f16 and !has_native_bf16 and isBorrowedImmutableF32(weight_buf) and
-            denseRowsShape(shape, request.out_dim, request.in_dim) and
+            shape.len == 2 and shape[0] == request.out_dim and shape[1] == request.in_dim and
             weight_buf.data.len <= self.lossless_f16_linear_limit)
             compactExactF16(transient_weight_allocator, weight_buf.data)
         else

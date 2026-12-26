@@ -6402,7 +6402,6 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     const cb = &self.cb.?.backend;
     trace.mark("cold.acquire_compute");
     if (!@import("dense_decoder_backend.zig").available(cb)) return false;
-    if (cb.kind() == .metal and whisper_arch.metalUnplannedHalfDecoder()) return false;
     var kv_only = try geometry.cacheAmounts(cb);
     const expected = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = geometry.known_metadata_bytes, .host_kv_bytes = if (cb.kind() == .native) kv_only.host_kv_bytes else 0, .backend_kv_bytes = if (cb.kind() == .cuda or cb.kind() == .metal) kv_only.backend_kv_bytes else 0 };
     if (!std.meta.eql(kv_only, expected)) return error.UnsupportedDenseSchedule;
@@ -14633,18 +14632,6 @@ test "Metal Whisper resident publication binds one provider retirement guard" {
 
 test "Metal Whisper prepared initial rows and decode match ordinary execution" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    // A Whisper decoder runs without the planned schedule on Metal by
-    // default; this test checks the planned one, kept behind its switch.
-    const env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    const planned_name = "ANTFLY_WHISPER_METAL_PLANNED_DECODER";
-    const planned_preset = std.c.getenv(planned_name) != null;
-    _ = env.setenv(planned_name, "1", 1);
-    defer if (!planned_preset) {
-        _ = env.unsetenv(planned_name);
-    };
     const a = std.testing.allocator;
     var session = try incrementalMetalFixtureSession(a);
     defer session.close();
