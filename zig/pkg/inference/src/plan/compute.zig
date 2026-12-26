@@ -454,6 +454,11 @@ pub const Options = struct {
     /// when the backend has no frames, one is already open, or `executor`
     /// brackets segments itself.
     frames: bool = false,
+    /// A Metal frame lets single rows and short row counts take the
+    /// parallel row kernels (`decoderRuntimeSetParallelRowKernels`). An
+    /// encoder whose eager forward runs without them turns this off, so its
+    /// planned rows keep the eager kernels' bits.
+    parallel_row_kernels: bool = true,
     /// The allocator arena the wrapped backend was built on, if any. Each
     /// forward's allocations are recorded once, then served from the
     /// planned arena (`arena.zig`).
@@ -1855,14 +1860,14 @@ pub const PlanCompute = struct {
         self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
         // A plan frame answers to the plan's own parity checks, not to a
         // recorded token history, so its single rows may reduce in parallel.
-        if (self.frame_scope) self.inner.decoderRuntimeSetParallelRowKernels(true);
+        if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
         return true;
     }
 
     fn endFrameScope(self: *PlanCompute) void {
         if (!self.frame_scope) return;
         self.frame_scope = false;
-        self.inner.decoderRuntimeSetParallelRowKernels(false);
+        if (self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(false);
         self.inner.decoderRuntimeEndPlannedComputeScope();
     }
 

@@ -244,6 +244,11 @@ fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *
     _ = allocator;
     var options = optionsFor(&backend);
     options.regions = regions;
+    // The resident encoders run here, and their eager forwards take no
+    // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on
+    // Metal (15 rows) otherwise took the four-row GEMV and differed from the
+    // eager embedding in the last bits.
+    options.parallel_row_kernels = false;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     const plan = try cache.checkout(plan_key, backend, options);
     // Kept for the next request only after a forward that finished through
