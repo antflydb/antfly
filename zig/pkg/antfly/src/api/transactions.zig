@@ -7047,7 +7047,11 @@ pub const SessionRegistry = struct {
         candidate.external_decision = decision;
         if (receipt.status == .committed) {
             candidate.terminal_commit = .{ .status = status, .repair_required = repair, .coordinator_acknowledged = true, .commit_version = decision.version };
-        } else candidate.terminal_abort = true;
+        } else {
+            candidate.terminal_abort = true;
+            // Adopt a constraint vote's reason with the decision itself.
+            if (decision.constraint) |reason| candidate.terminal_abort_reason = reason;
+        }
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
         try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);

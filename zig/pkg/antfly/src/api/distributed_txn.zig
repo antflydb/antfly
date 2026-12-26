@@ -2212,7 +2212,9 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             // alone may hide a successful vote.
             if (abort_on_definite_vote and (err == error.VersionConflict or constraintConflict(err) != null)) {
                 const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
-                _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
+                // A constraint vote's reason is durable with the decision.
+                const action: ExternalAction = if (constraintConflict(err)) |reason| .{ .abort_constraint = .{ .version = version, .reason = reason } } else .{ .abort = version };
+                _ = try authority.advance(authority.ptr, a, record, action);
                 return err;
             }
         };

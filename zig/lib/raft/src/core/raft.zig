@@ -905,9 +905,16 @@ pub const Raft = struct {
     fn handleStorageAppendResponse(self: *Raft, msg: message.Message) void {
         if (msg.term != 0 and msg.term != self.hard_state.current_term) return;
         if (msg.log_index > 0) self.log.stableTo(msg.log_index, msg.log_term);
-        if (msg.snapshot != null) {
-            if (self.pending_snapshot) |*snapshot| snapshot.deinit(self.alloc);
-            self.pending_snapshot = null;
+        if (msg.snapshot) |persisted| {
+            // Only the snapshot this response persisted is done. A newer one
+            // that replaced it while I/O was in flight stays pending and goes
+            // out in the next Ready.
+            if (self.pending_snapshot) |*snapshot| {
+                if (snapshot.metadata.index == persisted.metadata.index and snapshot.metadata.term == persisted.metadata.term) {
+                    snapshot.deinit(self.alloc);
+                    self.pending_snapshot = null;
+                }
+            }
             self.snapshot_in_progress = false;
         }
     }

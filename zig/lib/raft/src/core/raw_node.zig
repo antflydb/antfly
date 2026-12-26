@@ -229,7 +229,7 @@ pub const RawNode = struct {
             if (self.apply_paused) {
                 rd.committed_entries = &.{};
                 rd.read_states = &.{};
-            } else rd.read_states = rd.read_states[0..self.readStatePrefix(rd.read_states, rd.committed_entries)];
+            } else rd.read_states = rd.read_states[0..self.readStatePrefix(rd.read_states, rd.committed_entries, if (rd.snapshot) |snap| snap.data.len else 0)];
             return rd;
         }
 
@@ -244,7 +244,7 @@ pub const RawNode = struct {
             .messages = self.raft.messages.items,
         };
         if (!self.apply_paused and self.raft.read_states.items.len > 0) {
-            const deliver = self.raft.read_states.items[0..self.readStatePrefix(self.raft.read_states.items, rd.committed_entries)];
+            const deliver = self.raft.read_states.items[0..self.readStatePrefix(self.raft.read_states.items, rd.committed_entries, if (rd.snapshot) |snap| snap.data.len else 0)];
             self.ready_read_states.ensureUnusedCapacity(self.raft.alloc, deliver.len) catch unreachable;
             for (deliver) |read_state| {
                 self.ready_read_states.appendAssumeCapacity(read_state.clone(self.raft.alloc) catch unreachable);
@@ -290,14 +290,17 @@ pub const RawNode = struct {
     }
 
     /// The longest prefix of `read_states` that fits the per-Ready apply
-    /// budget left after `committed`. Never empty when states exist.
-    fn readStatePrefix(self: *const RawNode, read_states: []const types.ReadState, committed: []const types.Entry) usize {
+    /// budget left after `committed` and any snapshot. It may be empty when
+    /// that other work already makes progress; with nothing else to apply,
+    /// at least one state is delivered.
+    fn readStatePrefix(self: *const RawNode, read_states: []const types.ReadState, committed: []const types.Entry, snapshot_bytes: usize) usize {
         if (read_states.len == 0) return 0;
-        var used = types.entriesApproxEncodedSize(committed);
+        var used = types.entriesApproxEncodedSize(committed) +| snapshot_bytes;
+        const other_work = committed.len != 0 or snapshot_bytes != 0;
         var count: usize = 0;
         for (read_states) |state| {
             const size = 16 + state.request_ctx.len;
-            if (count != 0 and used +| size > self.max_ready_apply_bytes) break;
+            if ((count != 0 or other_work) and used +| size > self.max_ready_apply_bytes) break;
             used +|= size;
             count += 1;
         }

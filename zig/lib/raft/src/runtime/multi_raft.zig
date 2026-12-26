@@ -55,6 +55,12 @@ pub const RuntimeConfig = struct {
     /// slowly it drains and whether the head is blocked or contended.
     max_blocked_group_apply_tasks: usize = 16,
     max_blocked_group_apply_bytes: usize = 16 * 1024 * 1024,
+    /// How far a group's log may run ahead of its completed application
+    /// while application is paused. Past it, new proposals are refused with
+    /// ProposalDropped and inbound appends carrying entries are dropped (the
+    /// leader resends), so a follower stuck behind writer contention cannot
+    /// keep retaining committed payloads in memory.
+    max_paused_apply_lag_entries: u64 = 4096,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -212,6 +218,9 @@ pub const HostMetrics = struct {
     /// Ready batches deferred because their group is blocked and already holds
     /// its per-group share of queued apply work.
     blocked_group_apply_denials: usize = 0,
+    /// Inbound appends dropped because a paused group's log ran too far ahead
+    /// of its application.
+    paused_apply_lag_drops: usize = 0,
     oversized_outbound_ready_rejections: usize = 0,
     oversized_apply_ready_rejections: usize = 0,
     snapshot_compaction_requests: usize = 0,
@@ -595,6 +604,9 @@ pub const MultiRaft = struct {
     /// group's apply wakes every one of them, not just the group that drained.
     apply_paused_groups: std.AutoHashMapUnmanaged(core.types.GroupId, void) = .empty,
     apply_paused_scratch: std.ArrayListUnmanaged(core.types.GroupId) = .empty,
+    /// One snapshot install per group waiting for apply room. A newer
+    /// snapshot replaces it; the group stays paused until it is queued.
+    deferred_snapshots: std.AutoHashMapUnmanaged(core.types.GroupId, core.types.Snapshot) = .empty,
     pending_apply_bytes: usize = 0,
     apply_cursor: usize = 0,
     pending_snapshot_bytes: std.atomic.Value(usize) = .init(0),
@@ -650,6 +662,9 @@ pub const MultiRaft = struct {
         self.apply_group_loads.deinit(self.alloc);
         self.apply_paused_groups.deinit(self.alloc);
         self.apply_paused_scratch.deinit(self.alloc);
+        var deferred = self.deferred_snapshots.valueIterator();
+        while (deferred.next()) |snapshot| snapshot.deinit(self.alloc);
+        self.deferred_snapshots.deinit(self.alloc);
         self.oversized_ready_scratch.deinit(self.alloc);
         self.recovery_permits.deinit(self.alloc);
         var snapshot_candidates = self.snapshot_candidates.valueIterator();
@@ -879,6 +894,11 @@ pub const MultiRaft = struct {
         }
         self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
         self.removePendingAppliesForGroup(group_id);
+        if (self.deferred_snapshots.fetchRemove(group_id)) |entry| {
+            var owned = entry.value;
+            owned.deinit(self.alloc);
+        }
+        _ = self.apply_paused_groups.remove(group_id);
         self.cancelPendingSnapshotSubmissionsForGroup(group_id, incarnation);
         _ = self.recovery_permits.remove(.{ .group_id = group_id, .reason = .outbound_ready_too_large });
         _ = self.recovery_permits.remove(.{ .group_id = group_id, .reason = .apply_ready_too_large });
@@ -1197,8 +1217,21 @@ pub const MultiRaft = struct {
             return .quarantined;
         }
         const grp = self.group(group_id) orelse return error.UnknownGroup;
+        if (msg.msg_type == .append_entries and msg.entries.len != 0 and self.applyLagExceeded(grp)) {
+            self.metrics.paused_apply_lag_drops +|= 1;
+            return .applied;
+        }
         try grp.step(msg);
         return .applied;
+    }
+
+    fn applyLagExceeded(self: *const MultiRaft, grp: *const group_mod.Group) bool {
+        if (!grp.raw_node.apply_paused) return false;
+        return grp.raw_node.raft.log.lastIndex() -| grp.completedApplied() > self.cfg.max_paused_apply_lag_entries;
+    }
+
+    fn admitProposal(self: *const MultiRaft, grp: *const group_mod.Group) !void {
+        if (self.applyLagExceeded(grp)) return error.ProposalDropped;
     }
 
     pub fn step(self: *MultiRaft, group_id: core.types.GroupId, msg: core.Message) !void {
@@ -1238,6 +1271,7 @@ pub const MultiRaft = struct {
         accepted_index.* = null;
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
+        try self.admitProposal(grp);
         try grp.proposeWithReceipt(data, accepted_index);
     }
 
@@ -1245,6 +1279,7 @@ pub const MultiRaft = struct {
         accepted_index.* = null;
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
+        try self.admitProposal(grp);
         try grp.raw_node.proposeIdentifiedWithReceipt(request_id, data, accepted_index);
     }
 
@@ -1259,6 +1294,7 @@ pub const MultiRaft = struct {
         accepted_last_index.* = null;
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
+        try self.admitProposal(grp);
         try grp.proposeBatchWithReceipt(
             payloads,
             accepted_first_index,
@@ -1604,17 +1640,14 @@ pub const MultiRaft = struct {
             if (pending.failure) |err| return err;
             if (pending.operation.isComplete()) {
                 const pressure = summarizeReady(group_id, pending.ready);
-                const apply_tasks: usize = if (pending.ready.snapshot != null or pending.ready.committed_entries.len != 0 or pending.ready.read_states.len != 0) 1 else 0;
-                const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                // This Ready was prepared before persistence, under the pause
-                // decision of its time; completing it adds at most one task.
-                // A persistence-only Ready adds no apply work; never hold its
-                // completion (a new term, a vote) behind the apply queue.
-                const apply_admitted = apply_tasks == 0 or self.hasApplyCapacity(apply_tasks, apply_bytes) or
-                    (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
-                if (outbound_admitted and apply_admitted) {
+                // Completed persistence is never held behind application: a
+                // new term or vote must publish. Capacity for this Ready's
+                // apply work was judged against its largest possible slice
+                // when it was prepared (see refreshApplyPause); at most
+                // max_pending_persistence_tasks Readies overshoot that way.
+                if (outbound_admitted) {
                     pending.operation.complete() catch |err| {
                         pending.failure = err;
                         return err;
@@ -1685,6 +1718,7 @@ pub const MultiRaft = struct {
             };
         }
         // Decide before hasReady: a stale pause would hide committed work.
+        self.promoteDeferredSnapshot(group_id);
         const group_apply_full = self.refreshApplyPause(group_id, grp);
         if (!grp.hasReady()) {
             self.scheduler.completeReady(group_id, false);
@@ -1701,17 +1735,6 @@ pub const MultiRaft = struct {
             if (group_apply_full) self.metrics.blocked_group_apply_denials += 1 else self.metrics.apply_queue_denials += 1;
         }
         if (diagnostics) |diag| diag.ready_build_elapsed_ns = clock.elapsedSinceNs(ready_build_start_ns);
-        // A paused group already holding a queued snapshot keeps any newer
-        // snapshot in Raft (it replaces older pending ones) instead of adding
-        // another apply task. Snapshot installs stay ordered, and the queue
-        // keeps its ceiling plus one Ready and one snapshot.
-        if (ready.snapshot != null and grp.raw_node.apply_paused) {
-            if (self.apply_group_loads.get(group_id)) |load| if (load.snapshots != 0) {
-                self.metrics.blocked_group_apply_denials += 1;
-                self.scheduler.deferReady(group_id);
-                return false;
-            };
-        }
         if (ready.isEmpty()) {
             self.scheduler.completeReady(group_id, false);
             return false;
@@ -1976,7 +1999,7 @@ pub const MultiRaft = struct {
             if (diagnostics) |diag| diag.async_ready_elapsed_ns = clock.elapsedSinceNs(async_ready_start_ns);
         } else {
             const enqueue_apply_start_ns = if (diagnostics != null) clock.monotonicNs() else 0;
-            try self.enqueueApply(group_id, ready.snapshot, ready.committed_entries, ready.read_states, grp.status().conf_state);
+            try self.enqueueApply(group_id, try self.routeReadySnapshot(group_id, grp, ready), ready.committed_entries, ready.read_states, grp.status().conf_state);
             if (diagnostics) |diag| diag.enqueue_apply_elapsed_ns = clock.elapsedSinceNs(enqueue_apply_start_ns);
             const outbox_append_start_ns = if (diagnostics != null) clock.monotonicNs() else 0;
             try outbox.appendMessages(
@@ -2029,7 +2052,7 @@ pub const MultiRaft = struct {
         diagnostics: ?*ReadyGroupDiagnostics,
     ) !void {
         const enqueue_apply_start_ns = if (diagnostics != null) clock.monotonicNs() else 0;
-        try self.enqueueApply(group_id, ready.snapshot, ready.committed_entries, ready.read_states, grp.status().conf_state);
+        try self.enqueueApply(group_id, try self.routeReadySnapshot(group_id, grp, ready), ready.committed_entries, ready.read_states, grp.status().conf_state);
         if (diagnostics) |diag| diag.enqueue_apply_elapsed_ns = clock.elapsedSinceNs(enqueue_apply_start_ns);
         if (flush_apply_queue) {
             const inline_apply_flush_start_ns = if (diagnostics != null) clock.monotonicNs() else 0;
@@ -2722,11 +2745,8 @@ pub const MultiRaft = struct {
         load.bytes -|= task.approx_bytes;
         if (task.snapshot != null) load.snapshots -|= 1;
         if (load.tasks == 0) _ = self.apply_group_loads.remove(task.group_id);
-        // Resume a paused group as soon as its queue has room again.
-        const grp = self.group(task.group_id) orelse return;
-        if (!grp.raw_node.apply_paused) return;
-        _ = self.refreshApplyPause(task.group_id, grp);
-        if (!grp.raw_node.apply_paused and grp.hasReady()) self.scheduler.noteReady(task.group_id);
+        // Paused groups are re-evaluated after the flush (resumePausedGroups),
+        // never here: this can run inside a drain that is compacting the queue.
     }
 
     /// Pauses application, not the Ready, while this group's queue or the
@@ -2736,13 +2756,61 @@ pub const MultiRaft = struct {
     /// therefore holds at most the ceiling plus one Ready. Returns whether the
     /// group's own ceiling caused the pause.
     fn refreshApplyPause(self: *MultiRaft, group_id: core.types.GroupId, grp: *group_mod.Group) bool {
-        const group_full = !self.groupHasApplyCapacity(group_id);
-        const host_full = !(self.hasApplyCapacity(1, 0) or self.pending_apply.items.len == 0);
+        const load = self.apply_group_loads.get(group_id);
+        const queued_snapshot = if (load) |value| value.snapshots != 0 else false;
+        // Judge host capacity against the largest committed slice this Ready
+        // may carry, so asynchronous persistence never completes into a queue
+        // without room for it.
+        const prospective = @min(grp.raw_node.raft.cfg.max_committed_size_per_ready, self.cfg.max_single_apply_ready_bytes);
+        const host_full = !(self.hasApplyCapacity(1, prospective) or self.pending_apply.items.len == 0);
+        // A snapshot about to come out of Raft needs a slot too: one queued
+        // snapshot per group, and room in the host queue. Pausing keeps the
+        // Ready free of committed entries, so the snapshot can be deferred
+        // without reordering anything behind it.
+        const incoming_snapshot = grp.raw_node.raft.pending_snapshot != null and !grp.raw_node.raft.snapshot_in_progress;
+        const snapshot_blocked = incoming_snapshot and (queued_snapshot or self.deferred_snapshots.contains(group_id) or
+            !(self.hasApplyCapacity(1, grp.raw_node.raft.pending_snapshot.?.data.len) or self.pending_apply.items.len == 0));
+        const group_full = !self.groupHasApplyCapacity(group_id) or self.deferred_snapshots.contains(group_id) or snapshot_blocked;
         grp.raw_node.apply_paused = group_full or host_full;
         // If the set cannot grow, the fair Ready pass still re-evaluates every
         // group each round; this set only makes the wakeup prompt.
         if (grp.raw_node.apply_paused) self.apply_paused_groups.put(self.alloc, group_id, {}) catch {} else _ = self.apply_paused_groups.remove(group_id);
         return group_full;
+    }
+
+    /// The snapshot to queue with this Ready's apply work, or null after
+    /// deferring it. Only a Ready without committed entries or read states
+    /// (prepared while paused) defers its snapshot, so nothing that follows
+    /// the snapshot can be applied before it.
+    fn routeReadySnapshot(self: *MultiRaft, group_id: core.types.GroupId, grp: *group_mod.Group, ready: core.Ready) !?core.types.Snapshot {
+        const snapshot = ready.snapshot orelse return null;
+        if (ready.committed_entries.len != 0 or ready.read_states.len != 0) return snapshot;
+        const queued_snapshot = if (self.apply_group_loads.get(group_id)) |load| load.snapshots != 0 else false;
+        const host_room = self.hasApplyCapacity(1, snapshot.data.len) or self.pending_apply.items.len == 0;
+        if (!grp.raw_node.apply_paused and !queued_snapshot and host_room and !self.deferred_snapshots.contains(group_id)) return snapshot;
+        var owned = try snapshot.cloneDetached(self.alloc);
+        errdefer owned.deinit(self.alloc);
+        const entry = try self.deferred_snapshots.getOrPut(self.alloc, group_id);
+        if (entry.found_existing) entry.value_ptr.deinit(self.alloc);
+        entry.value_ptr.* = owned;
+        grp.raw_node.apply_paused = true;
+        self.apply_paused_groups.put(self.alloc, group_id, {}) catch {};
+        self.metrics.blocked_group_apply_denials += 1;
+        return null;
+    }
+
+    /// Queues a group's deferred snapshot once the group has no queued
+    /// snapshot, room under its ceiling, and the host has room. Best effort:
+    /// on allocation failure it stays deferred and is retried later.
+    fn promoteDeferredSnapshot(self: *MultiRaft, group_id: core.types.GroupId) void {
+        const snapshot = self.deferred_snapshots.getPtr(group_id) orelse return;
+        if (self.apply_group_loads.get(group_id)) |load| {
+            if (load.snapshots != 0 or !self.groupHasApplyCapacity(group_id)) return;
+        }
+        if (!(self.hasApplyCapacity(1, snapshot.data.len) or self.pending_apply.items.len == 0)) return;
+        self.enqueueApply(group_id, snapshot.*, &.{}, &.{}, snapshot.metadata.conf_state) catch return;
+        var owned = self.deferred_snapshots.fetchRemove(group_id).?.value;
+        owned.deinit(self.alloc);
     }
 
     /// Re-evaluates every paused group after the apply queue shrank, and
@@ -2759,6 +2827,7 @@ pub const MultiRaft = struct {
                 _ = self.apply_paused_groups.remove(group_id);
                 continue;
             };
+            self.promoteDeferredSnapshot(group_id);
             _ = self.refreshApplyPause(group_id, grp);
             if (!grp.raw_node.apply_paused and grp.hasReady()) self.scheduler.noteReady(group_id);
         }

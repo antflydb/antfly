@@ -472,6 +472,10 @@ pub const Decision = struct {
     version: u64,
     sync_level: local.storage_db_types.SyncLevel = .write,
     graph_cycle: bool = false,
+    /// Why a constraint vote aborted the transaction. Durable with the
+    /// decision, so a lost reply or a session reload still reports the
+    /// original UNIQUE or foreign-key violation.
+    constraint: ?local.api_distributed_txn_contract.CommitConflictReason = null,
 
     pub fn jsonStringify(self: Decision, writer: anytype) !void {
         try writer.beginObject();
@@ -484,6 +488,10 @@ pub const Decision = struct {
         if (self.graph_cycle) {
             try writer.objectField("graph_cycle");
             try writer.write(true);
+        }
+        if (self.constraint) |reason| {
+            try writer.objectField("constraint");
+            try writer.write(reason);
         }
         try writer.endObject();
     }
@@ -1199,6 +1207,8 @@ pub const Action = union(enum) {
     native_retired: []const NativeRetirement,
     commit: DecisionInput,
     abort: u64,
+    /// An abort decided by a definite UNIQUE or foreign-key vote.
+    abort_constraint: struct { version: u64, reason: local.api_distributed_txn_contract.CommitConflictReason },
     reject_graph_cycle: u64,
     activate: u64,
     catalog_complete: CatalogOutcome,
@@ -1315,6 +1325,11 @@ pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, actio
                 (record.identity.graph_request == null and !record.hasGeneratedDagUpload())))
                 return error.InvalidPreparedTransactionPhase;
             next.decision = .{ .status = .aborted, .version = version, .graph_cycle = graph_cycle };
+            next.phase = if (all == 0) .resolved else .decided;
+        },
+        .abort_constraint => |value| {
+            if ((record.phase != .preparing and record.phase != .locking and record.phase != .prepared) or (record.identity.autoCommit() and record.phase == .prepared) or value.version <= record.identity.begin_timestamp) return error.InvalidPreparedTransactionPhase;
+            next.decision = .{ .status = .aborted, .version = value.version, .constraint = value.reason };
             next.phase = if (all == 0) .resolved else .decided;
         },
         .native_retired => |claims| {
@@ -1851,7 +1866,7 @@ pub const Mutation = struct {
                 if (request.expected_revision == 0) return error.InvalidCatalogMutation;
                 if (request.action == .catalog_complete and request.action.catalog_complete == .pending) return error.InvalidCatalogMutation;
                 switch (request.action) {
-                    .commit, .abort => {},
+                    .commit, .abort, .abort_constraint => {},
                     // Only the trusted recovery/coordinator worker can attest
                     // native votes, activations, resolutions and handoffs.
                     else => if (self.actor.principal().kind != .bootstrap) return error.Forbidden,
@@ -2778,6 +2793,22 @@ pub fn readReceiptWork(a: A, txn: anytype, group: u64, node: ?u64, after: ?[16]u
     return .{ .receipts = receipts[0..used] };
 }
 
+test "SQL prepared transaction decision keeps a constraint reason through its JSON form" {
+    const a = std.testing.allocator;
+    for (std.enums.values(local.api_distributed_txn_contract.CommitConflictReason)) |reason| {
+        const decision: Decision = .{ .status = .aborted, .version = 9, .constraint = reason };
+        const json = try std.json.Stringify.valueAlloc(a, decision, .{});
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(Decision, a, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(decision, parsed.value);
+    }
+    // A decision without a reason keeps its existing encoding.
+    const plain = try std.json.Stringify.valueAlloc(a, Decision{ .status = .aborted, .version = 9 }, .{});
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "constraint") == null);
+}
+
 test "SQL prepared transaction session realms preserve clustered bytes and fence standalone sentinels" {
     const a = std.testing.allocator;
     const clustered: SessionRef = .{ .owner_node_id = 9 };
@@ -3659,7 +3690,11 @@ test "SQL prepared transaction catalog participant fences publication resolution
         try std.testing.expectEqual(committed.revision, replayed.revision);
         try std.testing.expectEqual(Phase.retired, (try advance(a, committed, committed.revision, owner, .handoff)).phase);
 
+        // A constraint vote's abort keeps its typed reason in the decision.
+        const constrained = try advance(a, fresh, fresh.revision, owner, .{ .abort_constraint = .{ .version = 21, .reason = .foreign_key_referenced } });
+        try std.testing.expectEqual(local.api_distributed_txn_contract.CommitConflictReason.foreign_key_referenced, constrained.decision.?.constraint.?);
         var aborted = try advance(a, fresh, fresh.revision, owner, .{ .abort = 21 });
+        try std.testing.expect(aborted.decision.?.constraint == null);
         if (participants.len != 0) aborted = try advance(a, aborted, aborted.revision, owner, .{ .resolve = 1 });
         try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, aborted, aborted.revision, owner, .handoff));
         try std.testing.expectEqual(CommitProgress.resolving, aborted.commitProgress());

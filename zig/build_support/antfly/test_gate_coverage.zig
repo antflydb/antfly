@@ -191,10 +191,21 @@ fn covers(runs: std.ArrayListUnmanaged(Run), candidate: Selection) bool {
 /// and exits without running tests. Only runs of the shared test runner
 /// understand `--validate-selection`.
 fn validationRun(b: *std.Build, run: Run, compile: *std.Build.Step.Compile) ?*std.Build.Step {
+    _ = compile;
     const original = run.step.cast(std.Build.Step.Run) orelse return null;
-    if (original.producer == null) return null;
-    const runner = compile.test_runner orelse return null;
+    return validationCopy(b, original);
+}
+
+/// Compilation, inventory and audit prerequisites are kept. A prerequisite
+/// that itself executes shared-runner tests (a linked pair's implementation
+/// run) is replaced by its own validation copy, so validating a covered
+/// consumer never executes the tests another gate already runs.
+fn validationCopy(b: *std.Build, original: *std.Build.Step.Run) ?*std.Build.Step {
+    const producer = original.producer orelse return null;
+    const runner = producer.test_runner orelse return null;
     if (!std.mem.endsWith(u8, runner.path.getDisplayName(), "antfly-embedded/src/test_runner.zig")) return null;
+    // Inventory runs already only list tests.
+    for (original.argv.items) |arg| if (arg == .bytes and std.mem.eql(u8, arg.bytes, "--list-tests")) return null;
     const check = std.Build.Step.Run.create(b, b.fmt("validate selection: {s}", .{original.step.name}));
     check.argv = original.argv.clone(b.allocator) catch @panic("OOM");
     check.addArg("--validate-selection");
@@ -202,7 +213,15 @@ fn validationRun(b: *std.Build, run: Run, compile: *std.Build.Step.Compile) ?*st
     check.cwd = original.cwd;
     check.environ_map = original.environ_map;
     check.has_side_effects = true;
-    for (original.step.dependencies.items) |dependency| check.step.dependOn(dependency);
+    for (original.step.dependencies.items) |dependency| {
+        if (dependency.cast(std.Build.Step.Run)) |prerequisite| {
+            if (validationCopy(b, prerequisite)) |replacement| {
+                check.step.dependOn(replacement);
+                continue;
+            }
+        }
+        check.step.dependOn(dependency);
+    }
     return &check.step;
 }
 

@@ -3558,8 +3558,11 @@ test "multi raft completed append keeps heartbeats live while apply admission is
         _ = try host.processReady(21);
     }
     try std.testing.expect(transport.heartbeats >= 8);
-    try std.testing.expectEqual(previous_appends, transport.appends);
-    try std.testing.expectEqual(@as(usize, 1), host.pending_persistence.count());
+    // Completed persistence publishes even though the apply queue is full:
+    // the append's acknowledgement goes out and the slot frees. Only its
+    // application waits.
+    try std.testing.expect(transport.appends > previous_appends);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
     host.cfg.max_pending_apply_tasks = 1;
     _ = try drainGroup(&host, 21);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
@@ -3670,7 +3673,7 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     try std.testing.expect(host.snapshot_publish == null);
 }
 
-test "multi raft completed incoming snapshot still requires apply admission" {
+test "multi raft completed incoming snapshot publishes and defers its install until apply room" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
     store.setHardState(.{ .current_term = 1, .voted_for = 2 });
@@ -3688,26 +3691,25 @@ test "multi raft completed incoming snapshot still requires apply admission" {
     } });
     try std.testing.expect(try host.processReady(25));
     try std.testing.expectEqual(@as(usize, 1), host.pending_persistence.count());
+    // The snapshot becomes durable while the host has no room to install it.
+    // Its persistence still completes; the install waits, deferred.
+    // (Another group's task fills the host queue; an empty queue would admit
+    // one Ready regardless.)
     storage.release_persistence = true;
-    host.cfg.max_pending_apply_tasks = 0;
-    try std.testing.expect(!(try host.processReady(25)));
-    try std.testing.expectEqual(@as(usize, 1), host.pending_persistence.count());
-    try std.testing.expectEqual(@as(usize, 0), apply.apply_calls);
-    // A nonempty queue also removes the one-Ready liveness exception. The
-    // snapshot's payload must count against its remaining byte capacity.
-    host.cfg.max_pending_apply_tasks = 2;
-    host.cfg.max_pending_apply_bytes = 2;
+    host.cfg.max_pending_apply_tasks = 1;
     host.cfg.max_apply_tasks_per_round = 0;
-    try host.pending_apply.append(std.testing.allocator, .{ .group_id = 25, .snapshot = null, .entries = &.{}, .read_states = &.{}, .conf_state = null, .approx_bytes = 1 });
-    try std.testing.expect(!(try host.processReady(25)));
-    try std.testing.expectEqual(@as(usize, 1), host.pending_persistence.count());
+    try host.pending_apply.append(std.testing.allocator, .{ .group_id = 99, .snapshot = null, .entries = &.{}, .read_states = &.{}, .conf_state = null, .approx_bytes = 0 });
+    _ = try host.processReady(25);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
+    try std.testing.expectEqual(@as(usize, 0), apply.apply_calls);
+    try std.testing.expect(host.deferred_snapshots.contains(25));
     try std.testing.expectEqual(@as(usize, 1), host.pending_apply.items.len);
     host.pending_apply.clearRetainingCapacity(); // The placeholder owns no allocations.
-    host.cfg.max_pending_apply_bytes = std.math.maxInt(usize);
+    // Room returns: the install is queued and applied once.
     host.cfg.max_apply_tasks_per_round = 32;
     host.cfg.max_pending_apply_tasks = 1;
     _ = try drainGroup(&host, 25);
-    try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
+    try std.testing.expect(!host.deferred_snapshots.contains(25));
     try std.testing.expectEqual(@as(usize, 1), apply.apply_calls);
     try std.testing.expectEqual(@as(u64, 5), store.snapshot_state.metadata.index);
 }
@@ -3985,13 +3987,21 @@ test "multi raft persistent writer contention keeps retrying without growing the
     var apply = ContendedApplyRecorder{};
     var host = runtime.MultiRaft.init(std.testing.allocator, .{
         .max_blocked_group_apply_tasks = 3,
+        .max_paused_apply_lag_entries = 8,
         .applied_log_retained_entries = 0,
     }, .{ .state_machine = apply.iface() });
     defer host.deinit();
     try addSingleNodeGroup(&host, 71, &store, false);
     try host.group(71).?.campaign();
+    var dropped: usize = 0;
     for (0..40) |_| {
-        try host.propose(71, "contended");
+        // Past the lag bound, proposals are refused instead of retained.
+        host.propose(71, "contended") catch |err| switch (err) {
+            error.ProposalDropped => dropped += 1,
+            else => return err,
+        };
+        const grp = host.group(71).?;
+        try std.testing.expect(grp.raw_node.raft.log.lastIndex() -| grp.completedApplied() <= 8 + 1);
         _ = try host.drainReady(8);
         // Contention is retryable, not blocked: the head is retried every
         // round, but the queue stays at the ceiling until something applies.
@@ -4000,12 +4010,12 @@ test "multi raft persistent writer contention keeps retrying without growing the
         // up in the unstable log.
         try std.testing.expect(host.group(71).?.raw_node.raft.log.unstableEntries().len <= 1);
     }
-    try std.testing.expect(apply.attempts >= 40);
+    try std.testing.expect(apply.attempts >= 20);
+    try std.testing.expect(dropped > 0);
     try std.testing.expectEqual(@as(u64, 0), apply.last_index);
     apply.contended = false;
     for (0..64) |_| _ = try host.drainReady(8);
     try std.testing.expectEqual(host.group(71).?.status().hard.commit_index, apply.last_index);
-    try std.testing.expect(apply.last_index >= 41);
 }
 
 test "multi raft slow continuous apply progress keeps the queue at its ceiling" {
@@ -4186,4 +4196,137 @@ test "raw node coalescing keeps the strongest acknowledgement and distinct rejec
     try std.testing.expectEqual(@as(u64, 110), best);
     try std.testing.expectEqual(@as(usize, 2), rejects);
     try std.testing.expectEqual(@as(usize, 2), heartbeats);
+}
+
+test "multi raft async snapshot completion keeps a newer snapshot that replaced it" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    var storage = StorageRecorder{ .alloc = std.testing.allocator, .async_begin = true, .release_persistence = false };
+    defer storage.deinit();
+    try storage.registerStore(28, &store);
+    var apply = ApplyRecorder{ .alloc = std.testing.allocator };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{}, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 28, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 28, .peers = &.{ 1, 2, 3 }, .async_storage_writes = true }, .storage = store.storage() });
+    var voters = [_]u64{ 1, 2, 3 };
+    // Snapshot 5 starts persisting; snapshot 10 arrives in the same term
+    // while that I/O is in flight and replaces the pending snapshot.
+    try host.step(28, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("five") } });
+    try std.testing.expect(try host.processReady(28));
+    try host.step(28, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 10, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("ten") } });
+    // Completing snapshot 5 must not discard snapshot 10.
+    storage.release_persistence = true;
+    _ = try drainGroup(&host, 28);
+    _ = try drainGroup(&host, 28);
+    try std.testing.expectEqual(@as(u64, 10), store.snapshot_state.metadata.index);
+}
+
+test "multi raft deferred snapshot keeps heartbeat responses flowing past the message ceiling" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+    try store.append(&.{.{ .index = 1, .term = 1 }});
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    const Installs = struct {
+        blocked: bool = true,
+        installed: u64 = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = blockedErr, .is_apply_blocked = blockedErr } };
+        }
+        fn blockedErr(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn apply(ptr: *anyopaque, _: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.blocked) return error.ApplyStoreGroupRetired;
+            if (snapshot) |value| self.installed = value.metadata.index;
+        }
+    };
+    var apply = Installs{};
+    var transport = TransportRecorder{ .alloc = std.testing.allocator };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .max_pending_outbound_messages = 8,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface(), .transport = transport.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 29, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 29, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    var voters = [_]u64{ 1, 2, 3 };
+    try host.step(29, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("five") } });
+    _ = try drainGroup(&host, 29);
+    try host.step(29, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 10, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("ten") } });
+    _ = try drainGroup(&host, 29);
+    try std.testing.expect(host.deferred_snapshots.contains(29));
+    const before = transport.heartbeats;
+    for (0..12) |_| {
+        try host.step(29, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 1, .commit_index = 10 });
+        _ = try host.drainReady(8);
+    }
+    try std.testing.expect(transport.heartbeats >= before + 12);
+    apply.blocked = false;
+    for (0..32) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(@as(u64, 10), apply.installed);
+}
+
+test "multi raft host apply ceiling also bounds incoming snapshots" {
+    const Blocked = struct {
+        blocked_group: u64,
+        installs: usize = 0,
+        fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+            return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = blockedErr, .is_apply_blocked = blockedErr } };
+        }
+        fn blockedErr(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyStoreGroupRetired;
+        }
+        fn apply(ptr: *anyopaque, group: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group == self.blocked_group) return error.ApplyStoreGroupRetired;
+            if (snapshot != null) self.installs += 1;
+        }
+    };
+    var stores: [3]core.MemoryStorage = undefined;
+    for (&stores) |*store| {
+        store.* = core.MemoryStorage.init(std.testing.allocator);
+        store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+        try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    }
+    defer for (&stores) |*store| store.deinit();
+    var apply = Blocked{ .blocked_group = 31 };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{ .max_pending_apply_tasks = 1, .applied_log_retained_entries = 0 }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    for (&stores, 0..) |*store, i| try host.addGroup(.{ .group_id = 31 + i, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 31 + i, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    var voters = [_]u64{ 1, 2, 3 };
+    // Group 31's snapshot fills the one-task host queue and blocks.
+    try host.step(31, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("a") } });
+    _ = try host.drainReady(8);
+    for ([_]u64{ 32, 33 }) |group| {
+        try host.step(group, .{ .msg_type = .snapshot, .from = 2, .to = 1, .term = 1, .snapshot = .{ .metadata = .{ .index = 5, .term = 1, .conf_state = .{ .voters = &voters } }, .data = @constCast("b") } });
+    }
+    for (0..4) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(@as(usize, 1), host.pending_apply.items.len);
+    try std.testing.expect(host.deferred_snapshots.contains(32));
+    try std.testing.expect(host.deferred_snapshots.contains(33));
+    try std.testing.expectEqual(@as(usize, 0), apply.installs);
+}
+
+test "multi raft read states never push a Ready past the apply ceiling" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = ApplyRecorder{ .alloc = std.testing.allocator };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{ .max_single_apply_ready_bytes = 4096, .applied_log_retained_entries = 0 }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 34, &store, false);
+    try host.group(34).?.campaign();
+    _ = try drainGroup(&host, 34);
+    // A 4000-byte entry nearly fills the budget; the read must wait for the
+    // next Ready rather than tip this one over the ceiling.
+    const payload: [4000]u8 = @splat('e');
+    try host.propose(34, &payload);
+    const read_ctx: [64]u8 = @splat('r');
+    try host.readIndex(34, &read_ctx);
+    for (0..8) |_| _ = try host.drainReady(8);
+    try std.testing.expect(host.scheduler.groupQuarantine(34) == null);
+    try std.testing.expect(apply.applied_read_states >= 1);
 }
