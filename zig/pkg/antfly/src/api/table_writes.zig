@@ -26007,8 +26007,7 @@ pub const ProvisionedTableWriteSource = struct {
     // own token when it starts and ordered apply fences the actual output.
     fn admitArtifactReplay(self: *ProvisionedTableWriteSource, group_id: u64) !void {
         const port = self.artifact_work orelse return;
-        const acquire = port.acquire_work_fn orelse return error.ArtifactPublicationPending;
-        const work = acquire(port.ptr, group_id) catch |err| switch (err) {
+        const work = port.acquireWork(group_id, .none) catch |err| switch (err) {
             error.NotLeader, error.GroupLeaderUnavailable => return error.ArtifactPublicationPending,
             else => return err,
         };

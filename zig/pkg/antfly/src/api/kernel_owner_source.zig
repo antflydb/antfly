@@ -2286,6 +2286,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Opening and closing both prevent ordered apply from borrowing the
         // owner. Keep the signal alive until the kernel joins its workers.
         proposals_paused: std.atomic.Value(bool) = .init(true),
+
+        fn fromContext(ptr: ?*anyopaque) ?*ContextCallback {
+            return @ptrCast(@alignCast(ptr orelse return null));
+        }
     };
 
     const Entry = struct {
@@ -7915,7 +7919,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     fn entitySupportsCuration(ptr: ?*anyopaque, supported: *u8) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const sink = self.entity_sink orelse return .invalid_argument;
         supported.* = @intFromBool(sink.supportsCuration() catch |err| return kernel_error_identity.statusFromError(err));
         return .ok;
@@ -7927,7 +7931,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         key: abi.BorrowedBytes,
         doc_json: abi.BorrowedBytes,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const sink = self.entity_sink orelse return .invalid_argument;
         sink.upsert(self.alloc, table.slice(), key.slice(), doc_json.slice()) catch |err|
             return kernel_error_identity.statusFromError(err);
@@ -7939,7 +7943,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         entries_ptr: ?[*]const abi.EntityUpsert,
         entry_count: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -7948,7 +7952,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn entityUpsertOwnedBatch(ptr: ?*anyopaque, group: u64, table: abi.BorrowedBytes, key: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -7998,7 +8002,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn runtimeHooksConfig(self: *ProvisionedKernelOwnerSource, callback: *ContextCallback) abi.RuntimeHooksConfig {
         return .{
-            .artifact_publication_ctx = if (self.artifact_publications != null) self else null,
+            .artifact_publication_ctx = if (self.artifact_publications != null) callback else null,
             .artifact_publication_enqueue_fn = if (self.artifact_publications != null) enqueueArtifactPublication else null,
             .artifact_publication_enqueue_tracked_fn = if (self.artifact_publications) |port| if (port.enqueue_tracked_fn != null) enqueueTrackedArtifactPublication else null else null,
             .artifact_publication_applied_fn = if (self.artifact_publications) |port| if (port.applied_fn != null) artifactPublicationApplied else null else null,
@@ -8012,7 +8016,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .native_authority_fn = if (self.native_migration_policy != null) nativeAuthorityPermitted else null,
             .resolution_candidates = if (self.resolution_candidate_source != null) self.candidate_bridge.config() else .{},
             .entity_sink = if (self.entity_sink != null) .{
-                .callback_ctx = self,
+                .callback_ctx = callback,
                 .upsert_fn = entityUpsert,
                 .upsert_batch_fn = entityUpsertBatch,
                 .supports_curation_fn = entitySupportsCuration,
@@ -8058,7 +8062,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn enqueueArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const port = self.artifact_publications orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         port.enqueue(group_id, namespace.*, command.slice()) catch |err| {
@@ -8069,7 +8073,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn enqueueTrackedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const port = self.artifact_publications orelse return .invalid_argument;
         const enqueue = port.enqueue_tracked_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
@@ -8079,16 +8083,22 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireArtifactWork(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactWorkToken) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback = ContextCallback.fromContext(ptr) orelse return .invalid_argument;
+        const self = callback.source;
         const port = self.artifact_publications orelse return .invalid_argument;
-        const capture = port.acquire_work_fn orelse return .invalid_argument;
-        const token = capture(port.ptr, group_id) catch |err| return workerCallbackStatus(null, err);
+        if (port.acquire_work_fn == null) return .invalid_argument;
+        // Closing joins the producer while ordered replay needs this owner.
+        // Cancel the quorum wait before joining, and don't issue a token if
+        // the owner began draining while discovery was finishing.
+        const paused = &callback.proposals_paused;
+        const token = port.acquireWork(group_id, .fromAtomic(paused)) catch |err|
+            return if (err == error.Canceled and paused.load(.acquire)) .not_leader else workerCallbackStatus(null, err);
         out.* = token orelse @splat(0);
         return .ok;
     }
 
     fn enqueueOwnedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
         const port = self.artifact_publications orelse return .invalid_argument;
         const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
@@ -8098,7 +8108,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn artifactPublicationApplied(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactDispatchReceipt.Applied) callconv(.c) void {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
+        const self = (ContextCallback.fromContext(ptr) orelse return).source;
         const port = self.artifact_publications orelse return;
         const observe = port.applied_fn orelse return;
         observe(port.ptr, group_id, out);
@@ -16663,11 +16673,11 @@ test "enrichment callback handoff issues neither a context plan nor an artifact 
     const Source = ProvisionedKernelOwnerSource;
     const Host = @import("context_host.zig").Host;
     const Harness = struct {
-        fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64) ![]u8 {
+        fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: db_types.CancellationToken) ![]u8 {
             return error.ShardWorkChanged;
         }
 
-        fn acquire(_: *anyopaque, _: u64) !?abi.ArtifactWorkToken {
+        fn acquire(_: *anyopaque, _: u64, _: db_types.CancellationToken) !?abi.ArtifactWorkToken {
             return error.PreDispatchDecisionAdmissionUnavailable;
         }
 
@@ -16688,8 +16698,46 @@ test "enrichment callback handoff issues neither a context plan nor an artifact 
     source.artifact_publications = .{ .ptr = &source, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
     const sentinel: abi.ArtifactWorkToken = @splat(17);
     var out = sentinel;
-    try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&source, 7, &out)));
+    try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&callback, 7, &out)));
     try std.testing.expectEqualSlices(u8, &sentinel, &out);
+}
+
+test "enrichment callback cancels owner waits and discards late artifact tokens" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Harness = struct {
+        paused: *std.atomic.Value(bool),
+        calls: usize = 0,
+
+        fn acquire(ptr: *anyopaque, _: u64, cancellation: db_types.CancellationToken) !?abi.ArtifactWorkToken {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(!cancellation.isCancelled());
+            if (self.calls <= 2) {
+                self.paused.store(true, .release);
+                try std.testing.expect(cancellation.isCancelled());
+                if (self.calls == 1) return error.Canceled;
+            }
+            return @as(abi.ArtifactWorkToken, @splat(42));
+        }
+    };
+
+    var source = Source.init(std.testing.allocator, "", undefined, undefined);
+    var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(true) };
+    var harness = Harness{ .paused = &callback.proposals_paused };
+    source.artifact_publications = .{ .ptr = &harness, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
+    const hooks = source.runtimeHooksConfig(&callback);
+    const acquire = hooks.artifact_work.acquire.?;
+    const sentinel: abi.ArtifactWorkToken = @splat(17);
+    var out = sentinel;
+    for (0..3) |calls| {
+        try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(acquire(hooks.artifact_publication_ctx, 7, &out)));
+        try std.testing.expectEqual(calls, harness.calls);
+        try std.testing.expectEqualSlices(u8, &sentinel, &out);
+        callback.proposals_paused.store(false, .release);
+    }
+    try kernel_error_identity.statusToError(acquire(hooks.artifact_publication_ctx, 7, &out));
+    const expected: abi.ArtifactWorkToken = @splat(42);
+    try std.testing.expectEqualSlices(u8, &expected, &out);
 }
 
 test "enrichment callback preserves work handoff across the storage owner ABI" {

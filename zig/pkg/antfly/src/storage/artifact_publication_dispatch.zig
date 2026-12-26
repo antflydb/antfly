@@ -21,14 +21,26 @@ pub const Namespace = [24]u8;
 const abi = @import("kernel_owner_abi");
 pub const Receipt = abi.ArtifactDispatchReceipt;
 pub const WorkToken = abi.ArtifactWorkToken;
+pub const Cancellation = @import("antfly_cancellation").CancellationToken;
 
 pub const Port = struct {
     ptr: *anyopaque,
     enqueue_fn: *const fn (*anyopaque, u64, Namespace, []const u8) anyerror!void,
     enqueue_tracked_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, *Receipt) anyerror!void = null,
-    acquire_work_fn: ?*const fn (*anyopaque, u64) anyerror!?WorkToken = null,
+    /// Borrowed for synchronous discovery only. Never retain the owner
+    /// signal in an enqueued proposal or its receipt.
+    acquire_work_fn: ?*const fn (*anyopaque, u64, Cancellation) anyerror!?WorkToken = null,
     enqueue_owned_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, WorkToken, *Receipt) anyerror!void = null,
     applied_fn: ?*const fn (*anyopaque, u64, *Receipt.Applied) void = null,
+
+    pub fn acquireWork(self: Port, group: u64, cancellation: Cancellation) !?WorkToken {
+        const capture = self.acquire_work_fn orelse return error.ArtifactPublicationPending;
+        try cancellation.check();
+        const token = try capture(self.ptr, group, cancellation);
+        // Discovery can finish concurrently with owner teardown.
+        try cancellation.check();
+        return token;
+    }
 
     pub fn enqueue(self: Port, group_id: u64, namespace: Namespace, command: []const u8) !void {
         try self.enqueue_fn(self.ptr, group_id, namespace, command);
@@ -356,4 +368,20 @@ test "privacy large controls preserve small control slots under saturation" {
     }
     try std.testing.expectEqual(@as(usize, 32), queue.bytes);
     try std.testing.expectEqual(@as(usize, 30), queue.producer_bytes);
+}
+
+test "privacy artifact work rejects a token returned during owner teardown" {
+    const Capture = struct {
+        fn acquire(ptr: *anyopaque, _: u64, cancellation: Cancellation) !?WorkToken {
+            const paused: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(!paused.load(.acquire));
+            paused.store(true, .release);
+            try std.testing.expect(cancellation.isCancelled());
+            return @as(WorkToken, @splat(42));
+        }
+    };
+    var paused = std.atomic.Value(bool).init(false);
+    const port: Port = .{ .ptr = &paused, .enqueue_fn = undefined, .acquire_work_fn = Capture.acquire };
+    try std.testing.expectError(error.Canceled, port.acquireWork(7, .fromAtomic(&paused)));
+    try std.testing.expectError(error.Canceled, port.acquireWork(7, .fromAtomic(&paused)));
 }

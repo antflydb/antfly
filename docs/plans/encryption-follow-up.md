@@ -1020,3 +1020,27 @@ publication rejections, 290 `NotLeader` admission deferrals and 30
 rank probes recorded four HTTP 503 responses and four read timeouts.
 This result does not identify the cause of the later restart timeout
 on the other host. Both cases remain open.
+
+A traced rerun with the observer at `18fce948f8` and the same earlier
+spiderbeetle CLI passed in 382.52 seconds. Two owner closes on one
+voter took 14.66 and 14.89 seconds while ordered replay reported
+`RaftApplyWriterUnavailable`. This is evidence of contention. It does
+not establish why the earlier drills timed out.
+
+At `dc6dabde07`, a freshly authenticated learned frame can use the
+existing two local apply retries even at the end of a range or in a
+single-frame response. The tests check the retained prefix, WAL reads
+and HTTP request counts. All 44 QuePaxa shard HTTP tests passed in
+stripped Debug on spiderbeetle.
+
+The owner cancellation change passes the close signal through artifact
+and entity work acquisition, scoped context planning and submission.
+Discovery rechecks cancellation before handing out a token or scope.
+A fresh mixed-index voter-loss and cold-restart run with a rebuilt CLI
+is still required to measure the effect. The traced pass above predates
+both changes.
+
+The focused artifact port test passed on spiderbeetle with zero leaks.
+It simulates cancellation inside discovery and repeats the call after
+close. The architecture checks passed 183 tests and 863 subtests.
+The linked owner suite requires a larger build host than spiderbeetle.

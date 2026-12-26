@@ -1892,7 +1892,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             {
                 const Lost = struct {
                     const port = @import("storage/artifact_publication_dispatch.zig");
-                    fn acquire(_: *anyopaque, _: u64) !?port.WorkToken {
+                    fn acquire(_: *anyopaque, _: u64, _: port.Cancellation) !?port.WorkToken {
                         return error.NotLeader;
                     }
                     fn enqueue(_: *anyopaque, _: u64, _: port.Namespace, _: []const u8) !void {
@@ -5151,7 +5151,10 @@ const QuePaxaWorkHandoff = struct {
         const proposal = try local.storage_db_artifact_catalog_proposal.encode(a, admit.artifact_catalog.?);
         defer a.free(proposal);
         const original_port = original_dispatch.server.artifactPublicationPort();
-        const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
+        var draining = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, original_port.acquireWork(group, .fromAtomic(&draining)));
+        draining.store(false, .release);
+        const producer_before = (try original_port.acquireWork(group, .fromAtomic(&draining))).?;
         const suspended = try original.acquireContextWork(group, .none);
         try std.testing.expectEqual(suspended.encode(), producer_before);
         // An unowned control job obtains authority when it runs. Queue
@@ -5163,15 +5166,14 @@ const QuePaxaWorkHandoff = struct {
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
 
         const successor_port = successor_dispatch.server.artifactPublicationPort();
-        const acquire_successor = successor_port.acquire_work_fn.?;
-        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+        try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
         network.isolated.store(members[0].node_id, .release);
-        try std.testing.expectError(error.NotLeader, original_port.acquire_work_fn.?(original_port.ptr, group));
-        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+        try std.testing.expectError(error.NotLeader, original_port.acquireWork(group, .none));
+        try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
 
         const started = std.Io.Clock.now(.awake, io);
         const replacement = while (true) {
-            const token = acquire_successor(successor_port.ptr, group) catch |err| switch (err) {
+            const token = successor_port.acquireWork(group, .none) catch |err| switch (err) {
                 error.NotLeader => {
                     if (started.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 8000) return error.WorkTakeoverTimedOut;
                     try io.sleep(.fromMilliseconds(100), .awake);
@@ -5347,7 +5349,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
         try std.testing.expect(rejected.abandoned());
 
-        const producer_after = (try successor_port.acquire_work_fn.?(successor_port.ptr, group)).?;
+        const producer_after = (try successor_port.acquireWork(group, .none)).?;
         try std.testing.expectEqual(replacement.encode(), producer_after);
         var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer accepted.release();

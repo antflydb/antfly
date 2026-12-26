@@ -300,8 +300,8 @@ pub const Primitives = struct {
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
-    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64) anyerror![]u8 = null,
-    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command) anyerror!void = null,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64, db_types.CancellationToken) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command, db_types.CancellationToken) anyerror!void = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -475,12 +475,17 @@ pub const Host = struct {
             },
             .begin_work => {
                 const begin = p.begin_work_fn orelse return error.ContextDependencyNotOwner;
-                return begin(p.ptr, alloc, group_id);
+                try cancellation.check();
+                const scope = try begin(p.ptr, alloc, group_id, cancellation);
+                errdefer alloc.free(scope);
+                try cancellation.check();
+                return scope;
             },
             .propose_work => {
                 const submit = p.propose_work_fn orelse return error.ContextDependencyNotOwner;
                 const body = try std.json.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
-                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command);
+                try cancellation.check();
+                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command, cancellation);
                 return alloc.dupe(u8, "");
             },
             .deliver => {
@@ -1025,6 +1030,37 @@ test "context host admission resolves names, rejects cycles, and computes inboun
     const own = try topologyJsonAlloc(alloc, &tables, collect, "docs");
     defer alloc.free(own);
     try std.testing.expect(std.mem.indexOf(u8, own, "\"inbound\":[]") != null);
+}
+
+test "context host cancels scoped planning and submission on owner close" {
+    const Capture = struct {
+        fn begin(ptr: *anyopaque, alloc: Allocator, _: u64, cancellation: db_types.CancellationToken) ![]u8 {
+            const closing: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            closing.store(true, .release);
+            try std.testing.expect(cancellation.isCancelled());
+            return alloc.dupe(u8, "late scope");
+        }
+        fn submit(ptr: *anyopaque, _: Allocator, _: u64, _: []const u8, _: []const u8, _: command_mod.Command, cancellation: db_types.CancellationToken) !void {
+            const closing: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            closing.store(true, .release);
+            try cancellation.check();
+            return error.UnexpectedSubmission;
+        }
+    };
+    var closing = std.atomic.Value(bool).init(false);
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &closing;
+    host.primitives.begin_work_fn = Capture.begin;
+    host.primitives.propose_work_fn = Capture.submit;
+    const token = db_types.CancellationToken.fromAtomic(&closing);
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(std.testing.allocator, @backingInt(host_json.Op.begin_work), 7, "docs", "", token));
+    try std.testing.expect(closing.load(.acquire));
+    closing.store(false, .release);
+    const request =
+        \\{"scope":"scope","command":{}}
+    ;
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(std.testing.allocator, @backingInt(host_json.Op.propose_work), 7, "docs", request, token));
+    try std.testing.expect(closing.load(.acquire));
 }
 
 test "context host delivers notices to every group of the dependent table" {
