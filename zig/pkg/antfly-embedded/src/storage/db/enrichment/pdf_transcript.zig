@@ -22,7 +22,13 @@ const evidence = @import("pdf_evidence.zig");
 const Allocator = std.mem.Allocator;
 const invalid = error.OcrEvidenceRegression;
 
+/// A failed page may keep exactly the same visible text when a reviewer
+/// confirms that the remainder is obscured. The event binds the disposition.
+/// No diagnostic, detector output or model response can assert this by itself.
+pub const Disposition = enum { corrected, obscured, redacted };
+
 pub const Edit = struct {
+    disposition: ?Disposition = null,
     generation: u64,
     page: u32,
     pdf_sha256: []const u8,
@@ -32,8 +38,12 @@ pub const Edit = struct {
 
     // The four strings borrow from the parsed seed, just like review fragments.
     pub fn decode(value: std.json.Value, page: u32, generation: u64) !Edit {
-        if (value != .object or value.object.count() != 4 or page == 0 or generation == 0) return error.InvalidArtifactSeed;
+        if (value != .object or value.object.count() != 4 + @as(usize, @intFromBool(value.object.contains("disposition"))) or page == 0 or generation == 0) return error.InvalidArtifactSeed;
         var e: Edit = undefined;
+        e.disposition = if (value.object.get("disposition")) |field| blk: {
+            if (field != .string) return error.InvalidArtifactSeed;
+            break :blk std.meta.stringToEnum(Disposition, field.string) orelse return error.InvalidArtifactSeed;
+        } else null;
         e.generation = generation;
         e.page = page;
         inline for (.{ "text", "event", "pdf_sha256", "text_sha256" }) |name| {
@@ -46,6 +56,26 @@ pub const Edit = struct {
             evidence.hasImageMarkup(e.text) or std.mem.indexOf(u8, e.text, "\xef\xbf\xbd") != null) return error.InvalidArtifactSeed;
         for (e.text) |ch| if (std.ascii.isControl(ch) and ch != '\r' and ch != '\n' and ch != '\t') return error.InvalidArtifactSeed;
         return e;
+    }
+
+    pub fn acceptsManifest(e: Edit, h: *const @import("document_extraction_completion.zig").ManifestHeader) !bool {
+        const snapshot = try @import("document_extraction_completion.zig").snapshotFromHeader(h);
+        if (e.disposition == null) return snapshot.complete();
+        // Merge convergence alone can include retryable work. The renderer
+        // caps the diagnostic sample, so require the complete failed-page list.
+        if (snapshot.failed_ocr == 0 or snapshot.retained_ocr == null or
+            h.unsupported_reason != null or h.coverage().retryable or
+            h.incomplete_unit_count != h.ocr_failed_count or
+            h.ocr_failed_page_numbers.len != h.ocr_failed_count or
+            h.ocr_attempted_count.? > h.unit_count) return false;
+        var previous: u64 = 0;
+        var found = false;
+        for (h.ocr_failed_page_numbers) |n| {
+            if (n <= previous or n > h.unit_count) return false;
+            previous = n;
+            if (n == e.page) found = true;
+        }
+        return found;
     }
 
     pub fn validatePage(e: Edit, a: Allocator, bytes: []const u8, document: []const u8, producer: []const u8, id: []const u8, url: []const u8) !void {
@@ -87,7 +117,13 @@ pub const Edit = struct {
         std.crypto.hash.sha2.Sha256.hash(saved.text, &digest, .{});
         if (e.page != saved.page_number or !std.mem.eql(u8, old, e.pdf_sha256) or
             !std.mem.eql(u8, e.text_sha256, &std.fmt.bytesToHex(digest, .lower)) or
-            (!saved.ocr_attempted and !editableNativePage(saved)) or saved.tables_json != null or std.mem.eql(u8, e.text, saved.text)) return invalid;
+            (!saved.ocr_attempted and !editableNativePage(saved)) or saved.tables_json != null) return invalid;
+        const failed = std.mem.eql(u8, saved.extraction_status orelse "", "failed_ocr");
+        if (failed != (e.disposition != null)) return invalid;
+        if (failed and ((saved.ocr_failure_retryable orelse true) or saved.ocr_used or !std.mem.eql(u8, saved.method, "pdf_text") or
+            !doc.hasMeaningfulOcrContent(saved.text))) return invalid;
+        const unchanged = std.mem.eql(u8, e.text, saved.text);
+        if (unchanged != (e.disposition == .obscured or e.disposition == .redacted)) return invalid;
         if (@hasField(doc.Unit, "page_review") and saved.page_review != null) return invalid;
         if (evidence.nativeStamp(saved.text)) |stamp| {
             if (!std.mem.eql(u8, stamp, evidence.nativeStamp(e.text) orelse return invalid)) return invalid;
@@ -100,6 +136,9 @@ pub const Edit = struct {
         out.reader_model = null;
         out.reader_revision = null;
         if (@hasField(doc.Unit, "reader_provenance_json")) out.reader_provenance_json = null;
+        out.ocr_failure_stage = null;
+        out.ocr_failure_retryable = null;
+        out.grounded_page_json = null;
         out.ocr_confidence = null;
         out.ocr_bbox = null;
         out.text_regions = &.{};
@@ -174,6 +213,52 @@ test "content aware OCR publishes only bound corrections and clears displaced sp
     try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
     saved.text = @constCast("different");
     try std.testing.expectError(invalid, e.apply(a, saved));
+}
+
+test "content aware OCR failed page disposition is explicit and preserves obscured evidence" {
+    const a = std.testing.allocator;
+    const sha: [64]u8 = @splat('a');
+    const prior = "EFTA00000123";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(prior, &digest, .{});
+    var e = Edit{ .generation = 1, .page = 1, .pdf_sha256 = &sha, .text_sha256 = &std.fmt.bytesToHex(digest, .lower), .event = &sha, .text = prior };
+    var page = doc.Unit{ .page_number = 1, .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .method = @constCast("pdf_text"), .source_sha256 = @constCast(&sha), .text = @constCast(prior), .ocr_attempted = true, .extraction_status = @constCast("failed_ocr"), .ocr_failure_stage = @constCast("read"), .ocr_failure_retryable = false };
+    try std.testing.expectError(invalid, e.apply(a, page));
+    e.disposition = .obscured;
+    var h = @import("document_extraction_completion.zig").ManifestHeader{
+        .unit_count = 2,
+        .merge_status = "converged",
+        .route_type = "pdf",
+        .ocr_attempted_count = 2,
+        .incomplete_unit_count = 1,
+        .ocr_failed_count = 1,
+        .ocr_failed_page_numbers = &.{1},
+    };
+    try std.testing.expect(try e.acceptsManifest(&h));
+    h.retryable_incomplete_unit_count = 1;
+    try std.testing.expect(!try e.acceptsManifest(&h));
+    h.retryable_incomplete_unit_count = 0;
+    h.ocr_failed_page_numbers = &.{2};
+    try std.testing.expect(!try e.acceptsManifest(&h));
+    h.ocr_failed_page_numbers = &.{};
+    try std.testing.expect(!try e.acceptsManifest(&h));
+    page.ocr_failure_retryable = true;
+    try std.testing.expectError(invalid, e.apply(a, page));
+    page.ocr_failure_retryable = false;
+    const copy = try e.apply(a, page);
+    defer a.free(copy.ocr_output_quality.?);
+    try std.testing.expect(!copy.ocr_used and copy.ocr_failure_stage == null and copy.ocr_failure_retryable == null);
+    try std.testing.expectEqualStrings(prior, copy.text);
+    try std.testing.expect(try e.alreadyApplied(a, copy));
+    try std.testing.expectError(invalid, e.apply(a, copy));
+    e.text = "Recovered line\n" ++ prior;
+    try std.testing.expectError(invalid, e.apply(a, page));
+    e.disposition = .corrected;
+    const fixed = try e.apply(a, page);
+    defer a.free(fixed.ocr_output_quality.?);
+    try std.testing.expectEqualStrings(e.text, fixed.text);
+    page.extraction_status = @constCast("completed");
+    try std.testing.expectError(invalid, e.apply(a, page));
 }
 
 test "content aware OCR retained hidden layer requires review even after reading a scan" {

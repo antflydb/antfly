@@ -519,14 +519,25 @@ def _region_window_pdf(
 
 
 @pytest.mark.parametrize(
-    "hidden_layer,corroborate", [(False, False), (True, False), (True, True)]
+    "hidden_layer,corroborate,disposition",
+    [
+        (False, False, None),
+        (True, False, None),
+        (True, True, None),
+        (False, False, "corrected"),
+        (False, False, "obscured"),
+        (False, False, "redacted"),
+    ],
 )
 def test_pdf_transcript_edit_republishes_without_reader(
-    stateful_api, pdf_ocr_e2e_server, hidden_layer, corroborate
+    stateful_api, pdf_ocr_e2e_server, hidden_layer, corroborate, disposition
 ):
     from hashlib import sha256
 
     server = pdf_ocr_e2e_server
+    # Retain an adjacent failed page without retrying or clearing it.
+    count = 2 if disposition else 1
+    server.truncate_reads = bool(disposition)
     server.whole_page_text = "![text](10,10,990,990) AB12345678"
     table = f"pdf_quality_{time.time_ns()}"
     artifact = _document_units_asset_enrichment()
@@ -557,7 +568,10 @@ def test_pdf_transcript_edit_republishes_without_reader(
             "other_text": index,
         },
     )
-    pdf = _region_window_pdf(1, footer="AB12345678", hidden_layer=hidden_layer)
+    pdf = _region_window_pdf(count, footer="AB12345678", hidden_layer=hidden_layer)
+    if disposition:
+        # Keep the PDF byte offsets intact and give only the target a searchable token.
+        pdf = pdf.replace(b"CONTROL 1", b"AB1234567")
     if hidden_layer and not corroborate:
         # An out-of-bounds run makes the native scan ineligible for
         # corroboration. Keep PDF offsets intact for both fixtures.
@@ -583,7 +597,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
         except requests.HTTPError:
             return {}
 
-    def page():
+    def page(index=0):
         response = stateful_api.post(
             f"/tables/{table}/query",
             {
@@ -596,17 +610,21 @@ def test_pdf_transcript_edit_republishes_without_reader(
                         "artifact": DOCUMENT_UNITS_ARTIFACT,
                     }
                 },
-                "limit": 1,
+                "limit": count,
             },
         )
-        return response["responses"][0]["hits"]["hits"][0]["_source"]
+        return response["responses"][0]["hits"]["hits"][index]["_source"]
 
-    assert wait_until(lambda: published().get("unit_count") == 1, timeout_s=60)
+    assert wait_until(lambda: published().get("unit_count") == count, timeout_s=60)
     old = page()
     generation = published()["generation"]
     reads = server.stats()["png_requests"]
     attempted = not hidden_layer or corroborate
-    if hidden_layer:
+    if disposition:
+        assert published().get("ocr_failed_count") == 2, old
+        assert old["provenance"]["extraction_status"] == "failed_ocr"
+        sibling = page(1)
+    elif hidden_layer:
         assert reads == int(corroborate), old
         assert old["provenance"]["quality"]["reasons"] == ["unverified_text_layer"], old
         assert old["provenance"]["tasks"]["ocr"] == (
@@ -627,6 +645,10 @@ def test_pdf_transcript_edit_republishes_without_reader(
         "event": "a" * 64,
         "text": "reviewedlabel\n" + old["text"],
     }
+    if disposition:
+        edit["disposition"] = disposition
+        if disposition != "corrected":
+            edit["text"] = old["text"]
     guard = {
         "generation": generation,
         "source_fingerprint": published()["source_fingerprint"],
@@ -655,6 +677,12 @@ def test_pdf_transcript_edit_republishes_without_reader(
 
     rejected()
     transform["expected_version"] = version
+    if disposition:
+        del edit["disposition"]
+        rejected()
+        edit["disposition"] = "obscured" if disposition == "corrected" else "corrected"
+        rejected()
+        edit["disposition"] = disposition
     prior_hash = edit["text_sha256"]
     edit["text_sha256"] = "b" * 64
     rejected()
@@ -681,12 +709,27 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert wait_until(
         lambda: published().get("generation") == generation + 1, timeout_s=60
     ), stateful_api.debug_logs()[-4000:]
-    assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
+    assert wait_until(
+        lambda: (
+            page()["provenance"]["method"] == "reviewed_transcript"
+            and page()["text"] == edit["text"]
+        ),
+        timeout_s=30,
+    )
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
     assert proof["tasks"]["ocr"] == ("partial" if attempted else "not_applicable")
     assert proof["ocr_attempted"] is attempted
-    assert published()["ocr_attempted_count"] == int(attempted)
+    assert published()["ocr_attempted_count"] == count * int(attempted)
+    if disposition:
+        assert published()["ocr_failed_count"] == 1
+        assert not proof.get("ocr_failure_stage") and not proof.get(
+            "ocr_failure_retryable"
+        )
+        delta = len(edit["text"].encode()) - len(old["text"].encode())
+        for offset in ("char_start", "char_end"):
+            sibling["provenance"][offset] += delta
+        assert page(1) == sibling
     assert proof["quality"]["human_verified"] is False
     assert json.loads(proof["ocr_output_quality"])["correction"] == {
         "generation": generation,
@@ -702,13 +745,54 @@ def test_pdf_transcript_edit_republishes_without_reader(
             f"/tables/{table}/query",
             {
                 "full_text_index": "primary_text",
-                "full_text_search": {"field": "text", "match": "reviewedlabel"},
+                "full_text_search": {
+                    "field": "text",
+                    "match": "reviewedlabel"
+                    if disposition in (None, "corrected")
+                    else "AB1234567",
+                },
                 "limit": 2,
             },
         )
         return bool(response["responses"][0]["hits"]["hits"])
 
     assert wait_until(searchable, timeout_s=30)
+    if disposition:
+        if disposition != "corrected":
+            return
+        # Resolve the last failure against its new offsets. The earlier
+        # correction and receipt must survive without another reader call.
+        prior_page = page()
+        guard["generation"] = generation + 1
+        seed["units"][0]["page_number"] = 2
+        edit.update(
+            disposition="obscured",
+            text=sibling["text"],
+            text_sha256=sha256(sibling["text"].encode()).hexdigest(),
+            event="c" * 64,
+        )
+        second = stateful_api.post(
+            batch, {"transforms": [transform], "sync_level": "write"}
+        )
+        assert not second.get("errors"), second
+        assert wait_until(
+            lambda: published().get("generation") == generation + 2, timeout_s=45
+        )
+        assert published()["ocr_failed_count"] == 0
+        assert wait_until(
+            lambda: page(1)["provenance"]["method"] == "reviewed_transcript",
+            timeout_s=30,
+        )
+        assert page() == prior_page
+        assert page(1)["text"] == sibling["text"]
+        assert (
+            json.loads(page(1)["provenance"]["ocr_output_quality"])["correction"][
+                "event"
+            ]
+            == edit["event"]
+        )
+        assert server.stats()["png_requests"] == reads
+        return
     # A rerun under the same producer cannot replace the reviewer with a
     # fresh reader guess. The changed reader must not even be invoked.
     server.whole_page_text = "![text](10,10,990,990) wrong AB12345678"

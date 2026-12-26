@@ -1133,6 +1133,7 @@ pub const BatchExecutionOptions = struct {
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
     extraction_selection: ExtractionSelection = .all,
+    model_replay_guard: ?*const @import("model_replay_guard.zig").Guard = null,
     /// Attempt-local result populated from the stamped intent in this write.
     reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,

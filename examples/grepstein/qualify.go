@@ -158,6 +158,7 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	SolidPanel   bool   `json:"solid_panel,omitempty"`
 	V1Labels     string `json:"v1_contact_labels,omitempty"`
 	V2Labels     string `json:"v2_contact_labels,omitempty"`
 	Interruption string `json:"recovery_interruption,omitempty"`
@@ -168,37 +169,43 @@ type literalIssue struct {
 }
 
 type extractionQualification struct {
-	ReviewIssues       int                `json:"review_issues,omitempty"`
-	Baseline           string             `json:"baseline_units,omitempty"`
-	SecondaryCompared  int                `json:"v2_compared_pages,omitempty"`
-	Compared           int                `json:"compared_pages,omitempty"`
-	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
-	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
-	RetainedFailures   int                `json:"still_failed_pages,omitempty"`
-	CaptionedPages     int                `json:"captioned_pages,omitempty"`
-	AbstainedPages     int                `json:"abstained_pages,omitempty"`
-	SkippedPages       int                `json:"skipped_pages,omitempty"`
-	Quality            pageQualitySummary `json:"page_quality"`
-	ReviewRecords      int                `json:"needs_review_records"`
-	UnknownRecords     int                `json:"unknown_quality_records"`
-	PendingRecords     int                `json:"pending_records"`
-	UnitsArtifact      string             `json:"units_artifact"`
-	PublicationSHA256  string             `json:"publication_sha256"`
-	Profile            string             `json:"profile"`
-	At                 string             `json:"at"`
-	Complete           bool               `json:"complete"`
-	Records            int                `json:"records"`
-	Pages              int                `json:"pages"`
-	Units              int                `json:"units"`
-	AudioRecords       int                `json:"audio_records"`
-	ImageRecords       int                `json:"image_records"`
-	GroundedBlocks     int                `json:"grounded_blocks"`
-	TranscriptSegments int                `json:"transcript_segments"`
-	OCRAttempted       int                `json:"ocr_attempted"`
-	OCRFailed          int                `json:"ocr_failed"`
-	IncompleteUnits    int                `json:"incomplete_units"`
-	Concurrency        int                `json:"concurrency"`
-	Seconds            float64            `json:"seconds"`
+	Unverified          int                `json:"unverified_records,omitempty"`
+	RedactedPages       int                `json:"reviewer_redacted_pages,omitempty"`
+	ObscuredPages       int                `json:"reviewer_obscured_pages,omitempty"`
+	RepairedFailures    int                `json:"reviewer_transcribed_failures,omitempty"`
+	SolidPanelFailures  int                `json:"failed_solid_panel_candidates,omitempty"`
+	PendingVerification int                `json:"pending_literal_verification_pages,omitempty"`
+	ReviewIssues        int                `json:"review_issues,omitempty"`
+	Baseline            string             `json:"baseline_units,omitempty"`
+	SecondaryCompared   int                `json:"v2_compared_pages,omitempty"`
+	Compared            int                `json:"compared_pages,omitempty"`
+	VerifiedPages       int                `json:"verified_literal_pages,omitempty"`
+	BaselineFailures    int                `json:"baseline_failed_pages,omitempty"`
+	RetainedFailures    int                `json:"still_failed_pages,omitempty"`
+	CaptionedPages      int                `json:"captioned_pages,omitempty"`
+	AbstainedPages      int                `json:"abstained_pages,omitempty"`
+	SkippedPages        int                `json:"skipped_pages,omitempty"`
+	Quality             pageQualitySummary `json:"page_quality"`
+	ReviewRecords       int                `json:"needs_review_records"`
+	UnknownRecords      int                `json:"unknown_quality_records"`
+	PendingRecords      int                `json:"pending_records"`
+	UnitsArtifact       string             `json:"units_artifact"`
+	PublicationSHA256   string             `json:"publication_sha256"`
+	Profile             string             `json:"profile"`
+	At                  string             `json:"at"`
+	Complete            bool               `json:"complete"`
+	Records             int                `json:"records"`
+	Pages               int                `json:"pages"`
+	Units               int                `json:"units"`
+	AudioRecords        int                `json:"audio_records"`
+	ImageRecords        int                `json:"image_records"`
+	GroundedBlocks      int                `json:"grounded_blocks"`
+	TranscriptSegments  int                `json:"transcript_segments"`
+	OCRAttempted        int                `json:"ocr_attempted"`
+	OCRFailed           int                `json:"ocr_failed"`
+	IncompleteUnits     int                `json:"incomplete_units"`
+	Concurrency         int                `json:"concurrency"`
+	Seconds             float64            `json:"seconds"`
 }
 
 // Index readiness and successful document extraction are separate milestones.
@@ -396,6 +403,8 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 					// A changed window invalidates every observation made in it.
 					// Never include provider errors or unbound transcript text.
 					window = []literalIssue{{ID: record.ID, Reason: "unverified_record"}}
+					result = extractionQualification{}
+					q.Unverified++
 					err = nil
 				}
 				for _, issue := range window {
@@ -409,6 +418,11 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.Compared += result.Compared
 			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
+			q.RedactedPages += result.RedactedPages
+			q.ObscuredPages += result.ObscuredPages
+			q.RepairedFailures += result.RepairedFailures
+			q.SolidPanelFailures += result.SolidPanelFailures
+			q.PendingVerification += result.PendingVerification
 			q.BaselineFailures += result.BaselineFailures
 			q.RetainedFailures += result.RetainedFailures
 			q.Records += result.Records
@@ -623,11 +637,15 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	var visit literalVisitor
 	var comparisons comparisonSet
+	var panelFailures, pendingVerification int
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
-			report = &failureReport{pages: failedPages, add: func(n int, reason string) {
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason})
+			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool) {
+				if solidPanel {
+					panelFailures++
+				}
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel})
 			}}
 		}
 		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report)
@@ -660,6 +678,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		check := review
 		review = func(n int, text, reason string, proof reviewProof) error {
 			if check == nil || check(n, text, reason, proof) != nil {
+				pendingVerification++
 				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
 				if proof.Change != "" {
 					issue.V1Labels = comparisons.primary.contactHint(n, text)
@@ -748,6 +767,8 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, err
 	}
 	q.VerifiedPages = receipts.pages
+	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
+	q.RedactedPages, q.ObscuredPages, q.RepairedFailures = receipts.redacted, receipts.obscured, receipts.corrected
 	q.Records++
 	q.Units = *artifact.Units
 	return q, nil

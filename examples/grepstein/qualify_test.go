@@ -617,7 +617,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
 	record := corpusRecord{ID: "pdf", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "hybrid", "retryable", "changed", "bad_page", "unexpected_failure"} {
+	for _, problem := range []string{"", "solid_panel", "hybrid", "retryable", "changed", "bad_page", "unexpected_failure"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -660,6 +660,12 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 							}
 						}
 						p := map[string]any{"method": method, "source_url": source, "source_sha256": digest, "page_number": page, "ocr_attempted": true, "ocr_used": used, "extraction_status": state, "tasks": map[string]any{"ocr": task}, "quality": map[string]any{"status": "accepted"}}
+						if problem == "solid_panel" && page == 1 {
+							text = "EFTA00001234"
+							if candidate {
+								p["ocr_trigger_reasons"] = "too_short,panel_footer:0:672:512:800"
+							}
+						}
 						if problem == "hybrid" && page == 2 {
 							text = "IMG_01.CR2 IMG_02.JPG IMG_03.CR2 IMG_04.psd"
 							if !candidate {
@@ -692,6 +698,12 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 					view.Primary != "One two three four" || view.Secondary != view.Primary {
 					t.Fatalf("sibling repair preview: %+v %+v %v", view, view.Repair, err)
 				}
+			}
+			if problem == "solid_panel" {
+				if err != nil || q.Complete || q.SolidPanelFailures != 1 || q.PendingVerification != 1 || q.OCRFailed != 1 || len(issues) != 2 || issues[0].Reason != "failed_ocr" || !issues[0].SolidPanel || issues[1].SolidPanel {
+					t.Fatalf("queue=%+v counts=%+v error=%v", issues, q, err)
+				}
+				return
 			}
 			if problem == "hybrid" {
 				if err != nil || q.Complete || len(issues) != 2 || issues[1].V1Labels != "repeated_layer_labels" ||

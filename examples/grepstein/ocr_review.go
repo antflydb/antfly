@@ -74,6 +74,7 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
+	Disposition          string            `json:"disposition,omitempty"`
 	AcknowledgeDisplaced bool              `json:"acknowledge_displaced,omitempty"`
 	Transcript           string            `json:"transcript,omitempty"`
 	Acknowledge          bool              `json:"acknowledge_difference,omitempty"`
@@ -356,7 +357,11 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		if r.Method == "GET" {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
-				response["verification"], response["text"] = candidate, transcript
+				if comparison.Repair != nil {
+					response["repair_required"] = comparison.Repair
+				} else {
+					response["verification"], response["text"] = candidate, transcript
+				}
 				if advisor, ok := configuredAdvisor(); ok && artifact == correctedUnits && !pending && !head.matches(candidate) {
 					response["advisor_model"] = advisor.model
 				}
@@ -382,7 +387,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
-		if cmd.Action != "advise" && cmd.Advisor != "" {
+		if cmd.Action != "correct" && cmd.Disposition != "" || cmd.Action != "advise" && cmd.Advisor != "" {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
@@ -402,6 +407,10 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				return
 			}
 			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advice": note, "verification": candidate})
+			return
+		}
+		if comparison.Repair != nil && (cmd.Action != "correct" || !reflect.DeepEqual(cmd.Verification, candidate)) {
+			conflict()
 			return
 		}
 		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||

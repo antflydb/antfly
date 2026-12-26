@@ -302,8 +302,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		if p.Repair == nil || !slices.Equal(p.Repair.FailedPages, []int{3}) || p.Repair.Generation != "9007199254740993" ||
 			p.Repair.Text != text || p.Repair.Suggestions == nil || p.Repair.Suggestions.Items[0].Text != "OPEN" ||
 			p.Comparison.Primary != baseline || p.Comparison.Secondary != secondary ||
-			p.Binding != nil || p.Verified || p.Row != "" || p.Decision.Event != "" {
-			t.Fatalf("incorrect read-only preview: %+v", p)
+			p.Binding != nil || p.Verified || p.Row != "42" || p.Decision.Event != "" || p.Repair.Binding == nil || p.Repair.Binding.Reason != "failed_ocr" {
+			t.Fatalf("incorrect failed page preview: %+v", p)
 		}
 		for _, action := range []string{"correct", "verify", "publish"} {
 			request(path, &reviewCommand{Action: action, Version: version, Row: "42", Verification: &pageVerification{}}, 409)
@@ -318,6 +318,58 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		failedReads, staleFailure = 0, true
 		request(path, nil, 409)
 	})
+	for _, disposition := range []string{"obscured", "redacted", "corrected"} {
+		t.Run("repair failed page "+disposition, func(t *testing.T) {
+			artifact, route, failed = correctedUnits, route+"_preserved", true
+			defer func() {
+				failed = false
+				pending = nil
+				ledger = map[string]reviewEvent{}
+				commits, current, text = 0, generation, baseline
+				artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
+			}()
+			p := request(route, nil, 200)
+			cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Repair.Binding}
+			request(route, &cmd, 409)
+			cmd.Action, cmd.Disposition = "correct", disposition
+			cmd.Transcript = text
+			if disposition != "corrected" {
+				cmd.Transcript += " new"
+			}
+			request(route, &cmd, 400)
+			cmd.Transcript = text
+			if disposition == "corrected" {
+				cmd.Transcript += " recovered"
+			}
+			secondary = "A B C C"
+			request(route, &cmd, 409)
+			secondary = "A B C"
+			request(route, &cmd, 200)
+			if pending == nil || pending.Disposition != disposition || ledger[headKey].Disposition != disposition || pending.Event != ledger[headKey].Event {
+				t.Fatal("missing bound disposition")
+			}
+			if state := request(route, nil, 200); !state.Pending || state.Verified {
+				t.Fatal("correction must await publication")
+			}
+			failed = false
+			current++
+			text = pending.Text
+			p = request(route, nil, 200)
+			if p.Binding == nil || p.Binding.Correction != pending.Event || p.Verified {
+				t.Fatalf("wrong correction receipt %+v", p)
+			}
+			var issues []literalIssue
+			unverified, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues)
+			if err != nil || unverified.PendingVerification != 1 || unverified.VerifiedPages+unverified.RedactedPages+unverified.ObscuredPages+unverified.RepairedFailures != 0 {
+				t.Fatalf("premature disposition count %v %+v", err, unverified)
+			}
+			request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: p.Binding.Change != ""}, 200)
+			q, err := inspectRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits)
+			if err != nil || q.VerifiedPages != 1 || q.RedactedPages+q.ObscuredPages+q.RepairedFailures != 1 || map[string]int{"redacted": q.RedactedPages, "obscured": q.ObscuredPages, "corrected": q.RepairedFailures}[disposition] != 1 {
+				t.Fatalf("qualification %v %+v", err, q)
+			}
+		})
+	}
 	t.Run("legacy acceptance checks alternate before both baselines", func(t *testing.T) {
 		original, primary, other := text, baseline, secondary
 		defer func() {
@@ -639,5 +691,13 @@ func TestFrozenLiteralSpacing(t *testing.T) {
 		if sameFrozenLiteral(pair[0], pair[1]) {
 			t.Errorf("missed %q", pair)
 		}
+	}
+}
+
+func TestSolidPanelHintNeedsBothGeometryAndStamp(t *testing.T) {
+	const box = "too_short,panel_footer:0:672:512:800"
+	const stamp = "EFTA00001234"
+	if !solidPanelHint(box, stamp) || solidPanelHint(box, "Label "+stamp) || solidPanelHint("too_short,panel_footer:0:120:512:800", stamp) || solidPanelHint("too_short", stamp) {
+		t.Fatal("expected only a bounded panel with an isolated footer stamp")
 	}
 }

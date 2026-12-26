@@ -11434,6 +11434,20 @@ pub const DB = struct {
         selection: execution_resources.ExtractionSelection,
         sequence_out: ?*u64,
     ) !bool {
+        return self.reprocessGuardedArtifact(alloc, doc_key, artifact_name, wait_for_completion, selection, sequence_out, null);
+    }
+
+    fn reprocessGuardedArtifact(
+        self: *DB,
+        alloc: Allocator,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+        wait_for_completion: bool,
+        selection: execution_resources.ExtractionSelection,
+        sequence_out: ?*u64,
+        guard: ?*const ModelReplayGuard,
+    ) !bool {
+        if (guard) |fence| if (fence.generation != self.core.index_manager.writePlanGeneration()) return error.EnrichmentSourceChanged;
         const only_incomplete = selection == .incomplete or selection == .needs_review or selection == .page_digests or selection == .previous_model;
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse {
             if (only_incomplete) return error.InvalidArgument;
@@ -11462,6 +11476,28 @@ pub const DB = struct {
         var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
         defer producer.deinit(alloc);
         if (only_incomplete and producer.type != .document_extraction) return error.InvalidArgument;
+        // On replicated stores, rewriting a source document locally would
+        // bypass ordered input capture and could overwrite a concurrent edit.
+        // Schedule only the named producer through the same durable replay
+        // journal as an index backfill. Its output still requires ordered
+        // publication against the current source and producer catalog.
+        if (guard != null and !wait_for_completion and producer.type != .document_extraction and try self.maintenanceRequiresOrderedApply()) {
+            const runtime = self.enrichment_runtime orelse return error.ArtifactPublicationPending;
+            if (self.local_execution.artifact_publication_dispatcher == null) return error.ArtifactPublicationPending;
+            // Borrow this one row through synchronous encoding. The replay
+            // admission checks the generation again under the apply mutex.
+            var documents = [_][]const u8{doc_key};
+            const appended = try self.appendStoredReplayBatch(alloc, .{
+                .documents = &documents,
+            }, &force_artifacts, false, .{ .catalog_generation = guard.?.generation, .select_producers = true, .model_replay_guard = guard });
+            if (appended.generated_ref_count == 0) return false;
+            const sequence = appended.target_sequence;
+            self.executor.notifySequence(sequence);
+            runtime.notifySequence(sequence);
+            self.notifyResolverReplayRuntimes(sequence);
+            if (sequence_out) |out| out.* = sequence;
+            return true;
+        }
         // Document extraction persists a config-fenced target generation with
         // this source mutation. Replay owns provider work, including cold starts
         // and retries; accepting it must never wait for remote OCR. Other asset
@@ -11476,6 +11512,7 @@ pub const DB = struct {
             .wait_for_sync_level = wait_for_completion,
             .force_generated_artifact_names = &force_artifacts,
             .extraction_selection = selection,
+            .model_replay_guard = guard,
             .reprocess_sequence_out = sequence_out,
         });
         return true;
@@ -20508,33 +20545,43 @@ pub const DB = struct {
         try failures.append(alloc, .{ .key = key, .error_code = code });
     }
 
-    /// Select an existing publication before touching its source. A single
-    /// snapshot and one decoded page at a time bound memory and avoid a
-    /// source fetch or a generation bump for wholly unrelated documents.
-    fn matchesPriorInvocation(self: *DB, alloc: Allocator, doc: []const u8, name: []const u8, outgoing: ?*const [32]u8) !bool {
-        const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", name);
-        defer alloc.free(key);
+    const ModelReplayGuard = @import("model_replay_guard.zig").Guard;
+
+    // Allocate only the point keys for this document. Never cache a page of
+    // outputs or hold the scan transaction open across provider work.
+    fn selectModelReplay(self: *DB, a: Allocator, generation: u64, doc: []const u8, name: []const u8, direct: bool, req: types.DocumentArtifactTableReprocessRequest) !?ModelReplayGuard {
+        const seeds = @import("artifact_seed_chunks.zig");
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, doc, "asset", name);
+        var guard: ModelReplayGuard = .{
+            .generation = generation,
+            .document = doc,
+            .output = key,
+            .evidence = if (direct) try assetStateKeyAlloc(a, doc, name) else try seeds.repairKeyAlloc(a, doc, name),
+        };
         var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
-        const value = read.get(key) catch |err| switch (err) {
-            error.NotFound => return outgoing == null,
-            else => return err,
+        const value = try ModelReplayGuard.optional(&read, key);
+        const state = try ModelReplayGuard.optional(&read, guard.evidence);
+        const marker = if (guard.marker) |k| try ModelReplayGuard.optional(&read, k) else null;
+        if (direct) switch (req.selection) {
+            .incomplete => if (value != null) return null,
+            .previous_model => {
+                const target = req.model_binding.?[1..33];
+                const output = value orelse return null;
+                if (self.local_execution.artifact_publication_dispatcher != null) {
+                    var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(a, &read, key, output)) orelse return null;
+                    defer proof.deinit();
+                    if (!std.mem.eql(u8, &(proof.proof.execution_identity orelse return null), target)) return null;
+                } else if (!asset_producer_mod.ModelReceipt.matches(state orelse return null, target, output)) return null;
+            },
+            .all => {},
+            else => return error.InvalidArgument,
         };
-        const target = outgoing orelse return false;
-        if (self.local_execution.artifact_publication_dispatcher != null) {
-            var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(alloc, &read, key, value)) orelse return false;
-            defer proof.deinit();
-            return std.mem.eql(u8, &(proof.proof.execution_identity orelse return false), target);
-        }
-        const state_key = try assetStateKeyAlloc(alloc, doc, name);
-        defer alloc.free(state_key);
-        const state = read.get(state_key) catch |err| switch (err) {
-            error.NotFound => return false,
-            else => return err,
-        };
-        return asset_producer_mod.ModelReceipt.matches(state, target, value);
+        guard.expected = try guard.observe(a, &read, value, state, marker);
+        return guard;
     }
 
+    /// Select one decoded page at a time, without fetching the original.
     fn hasPreviousModel(self: *DB, alloc: Allocator, doc: []const u8, name: []const u8, binding: types.ModelRotation.Binding, manifest: []const u8) !bool {
         const published = try @import("enrichment/document_extraction_completion.zig").parseHeader(alloc, manifest);
         defer published.deinit();
@@ -20596,6 +20643,7 @@ pub const DB = struct {
                 return error.ArtifactPublicationPending;
             }
         }
+        const replay_generation = self.core.index_manager.writePlanGeneration();
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse
             (try self.getEnrichment(alloc, .embedding, artifact_name)) orelse return error.NotFound;
         defer cfg.deinit(alloc);
@@ -20606,14 +20654,14 @@ pub const DB = struct {
         }
         if (req.reasons.len != 0 and req.selection != .needs_review and req.selection != .preview_review) return error.InvalidArgument;
         var direct_rotation = false;
-        if (req.selection != .all) {
+        if (req.selection != .all or req.model_binding != null) {
             if (@import("../../privacy/document.zig").isArtifactName(artifact_name)) return error.InvalidArgument;
             if (cfg.kind != .asset) return error.InvalidArgument;
             var producer = try asset_producer_mod.parseProducerConfig(alloc, cfg.producer_json);
             defer producer.deinit(alloc);
             if (producer.type != .document_extraction) {
                 const binding = req.model_binding orelse return error.InvalidArgument;
-                if (binding[0] != types.ModelRotation.invocation or (req.selection != .incomplete and req.selection != .previous_model)) return error.InvalidArgument;
+                if (binding[0] != types.ModelRotation.invocation or (req.selection != .all and req.selection != .incomplete and req.selection != .previous_model)) return error.InvalidArgument;
                 direct_rotation = true;
             }
         }
@@ -20679,13 +20727,16 @@ pub const DB = struct {
         if (effective_req.selection == .preview_review) result.review_preview = .{};
         for (scanned.hashes[0..process_len]) |doc| {
             result.scanned += 1;
-            if (direct_rotation) {
-                const outgoing = if (effective_req.selection == .previous_model) effective_req.model_binding.?[1..33] else null;
-                if (!try self.matchesPriorInvocation(alloc, doc.id, artifact_name, outgoing)) {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            const guard: ?ModelReplayGuard = if (effective_req.model_binding != null)
+                try self.selectModelReplay(scratch.allocator(), replay_generation, doc.id, artifact_name, direct_rotation, effective_req) orelse {
                     result.skipped += 1;
                     continue;
                 }
-            } else if (review or effective_req.selection == .page_digests or effective_req.selection == .previous_model) {
+            else
+                null;
+            if (!direct_rotation and (review or effective_req.selection == .page_digests or effective_req.selection == .previous_model)) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc.id, "asset", artifact_name);
                 defer alloc.free(key);
                 const manifest = (try self.core.getStoreValue(alloc, key)) orelse {
@@ -20759,7 +20810,8 @@ pub const DB = struct {
                     }
                 }
             }
-            const handled = self.reprocessDocumentArtifactWithSequence(alloc, doc.id, artifact_name, false, if (direct_rotation) .all else if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else if (effective_req.selection == .previous_model) .{ .previous_model = effective_req.model_binding.? } else .all, null) catch |err| switch (err) {
+            const handled = self.reprocessGuardedArtifact(alloc, doc.id, artifact_name, false, if (direct_rotation) .all else if (review) .{ .needs_review = review_mask } else if (effective_req.selection == .incomplete) .incomplete else if (effective_req.selection == .page_digests) .page_digests else if (effective_req.selection == .previous_model) .{ .previous_model = effective_req.model_binding.? } else .all, null, if (guard) |*g| g else null) catch |err| switch (err) {
+                error.ModelReplaySuperseded => false,
                 error.OutOfMemory => return err,
                 else => {
                     result.failed += 1;
@@ -39775,6 +39827,7 @@ pub const DB = struct {
         // Capture before resolving the producer names. A catalog change
         // while scanning must not pair an old path with newer templates.
         catalog_generation: ?u64 = null,
+        model_replay_guard: ?*const ModelReplayGuard = null,
         select_producers: bool = false,
         receipt_index: ?[]const u8 = null,
         // Source recovery must advance a physical key even when a cold read
@@ -40127,7 +40180,7 @@ pub const DB = struct {
         const payload = try change_journal_mod.prepareProducerReplay(&page, refs.items, if (scoped) .{ .producers = options.receipt_index } else .document);
         var ctx = self.batchContext();
         const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = refs.items }, .{
-            .replay = .{ .manager = manager, .generation = view.generation, .payload = payload },
+            .replay = .{ .manager = manager, .generation = view.generation, .payload = payload, .guard = options.model_replay_guard },
         });
         return .{ .generated_ref_count = refs.items.len, .target_sequence = sequence };
     }
@@ -59903,6 +59956,7 @@ const ReplayAdmission = union(enum) {
         manager: *const index_manager_mod.IndexManager,
         generation: u64,
         payload: []u8,
+        guard: ?*const DB.ModelReplayGuard = null,
     },
 };
 
@@ -59935,7 +59989,10 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     var apply_mutex_held = true;
     errdefer if (apply_mutex_held) ctx.apply_mutex.unlockExclusive();
     if (admission == .ordinary and admission.ordinary) try requireArtifactProducerMutableContext(ctx);
-    if (replay) |page| if (page.manager.writePlanGeneration() != page.generation) return error.EnrichmentSourceChanged;
+    if (replay) |page| {
+        if (page.manager.writePlanGeneration() != page.generation) return error.EnrichmentSourceChanged;
+        if (page.guard) |guard| try guard.check(ctx.alloc, ctx.store, ctx.index_manager.writePlanGeneration());
+    }
     if (work) |required| if (ctx.index_manager.writePlanGeneration() != required.plan_generation) return error.EnrichmentSourceChanged;
     if (unit_work) |required| if (ctx.index_manager.writePlanGeneration() != required.plan_generation) return error.EnrichmentSourceChanged;
     if (admission != .ordinary) try requireProducerRequestsOnly(batch);

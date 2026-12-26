@@ -46,11 +46,11 @@ type literalBaseline struct {
 	failures     int
 }
 
-// Only diagnostic scans and read-only previews supply this sink. Newly failed pages stay fatal
-// for qualification, partial publication and review decisions.
+// Only diagnostics and private repair comparisons supply this sink.
+// Failures remain fatal for qualification and whole-page verification.
 type failureReport struct {
 	pages   []int
-	add     func(page int, reason string)
+	add     func(page int, reason string, solidPanel bool)
 	preview *repairPreview
 }
 

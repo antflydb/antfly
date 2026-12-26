@@ -37,6 +37,9 @@ comptime {
     _ = @import("antfly_local_sources").storage_engine;
     _ = @import("antfly_local_sources").storage_logical_source;
     _ = @import("antfly_local_sources").storage_document_projection;
+    _ = @import("antfly_local_sources").storage_owner_slabs;
+    _ = @import("antfly_local_sources").storage_linked_allocation_probe;
+    _ = @import("antfly_local_sources").storage_lifetime_memory;
     _ = @import("antfly_local_sources").storage_db_artifact_graph_completion;
     _ = @import("antfly_local_sources").storage_db_artifact_input_test;
     _ = @import("antfly_local_sources").storage_db_entity_alias_curation;
@@ -562,6 +565,9 @@ comptime {
     _ = @import("memory_budget.zig");
     _ = @import("antfly_local_sources").storage_test_allocator;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_readiness;
+    _ = @import("antfly_local_sources").storage_db_model_replay_guard;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_corroboration;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_transcript;
     _ = @import("antfly_local_sources").storage_db_artifact_reprocess_intent;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_provenance;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_retry;

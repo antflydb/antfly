@@ -229,7 +229,8 @@ function reviewControls(side, original, page, version, pipeline) {
       const {data} = await request(suffix);
       if (id !== loadID) return;
       if (data.version !== version) throw new Error("Source changed. Search again.");
-      if (data.repair_required) {
+      const failure = data.repair_required;
+      if (failure && !failure.binding) {
         const repair = data.repair_required;
         message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
           " and reload before correcting or verifying this record.";
@@ -248,14 +249,31 @@ function reviewControls(side, original, page, version, pipeline) {
         reading("Compare with v2", data.comparison.v2);
         return;
       }
-      if (!data.verification || !data.text) throw new Error("Source changed. Search again.");
+      const receipt = failure?.binding || data.verification, head = data.decision;
+      if (failure) {
+        if (receipt.reason !== "failed_ocr" || receipt.original_page !== page ||
+            !failure.failed_pages.includes(page) || receipt.generation !== failure.generation)
+          throw Error("Failure changed. Reload the page.");
+        data.text = failure.text;
+      }
+      if (!receipt || !data.text) throw new Error("Source changed. Search again.");
       const info = document.createElement("p"), text = document.createElement("pre");
-      const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
         (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
+      if (failure) {
+        const notice = document.createElement("p");
+        notice.textContent = (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
+          "OCR failed. Check the whole original, including margins, against both readings. Keep all visible text. Never infer what was hidden.";
+        verification.append(notice);
+        for (const item of failure.review_evidence?.candidates || []) {
+          const suggestion = document.createElement("pre");
+          suggestion.textContent = "Unverified suggestion · box [" + item.box.join(", ") + "] in image pixels\n" + item.text;
+          verification.append(suggestion);
+        }
+      }
       if (data.advisor_model && !data.verified) {
         const note = document.createElement("pre");
         note.style.whiteSpace = "pre-wrap";
@@ -360,7 +378,7 @@ function reviewControls(side, original, page, version, pipeline) {
             if (id !== loadID) return;
             if (!changed()) throw Error("Edit the transcript before publishing.");
             if (!confirm("Replace this entire page in the candidate search index? Keep the page stamp and redactions. Verify the indexed result separately.")) return;
-            const {repair} = await request(suffix, {action:"correct", transcript:edit.value, version,
+            const {repair} = await request(suffix, {action:"correct", ...(failure ? {disposition:"corrected"} : {}), transcript:edit.value, version,
               row_version:data.row_version, previous:head.event, verification:receipt});
             if (id !== loadID) return;
             verification.replaceChildren();
@@ -375,6 +393,28 @@ function reviewControls(side, original, page, version, pipeline) {
             return;
           }
         }
+      }
+      if (failure) {
+        const help = document.createElement("p");
+        help.textContent = "If the transcript already includes every visible word, record why the rest is unreadable. Leave uncertain pages unresolved. Repair other failed pages in this window before verifying.";
+        verification.append(help);
+        const retain = ["redacted", "obscured"].map(disposition =>
+          button(verification, "Keep visible text · " + disposition, async () => {
+            if (id !== loadID || changed()) throw Error("Discard edits before keeping the existing text.");
+            if (!confirm("Have you checked every visible word and confirmed the rest of this page is " + disposition + "? This republishes the current text for separate verification.")) return;
+            const result = await request(suffix, {action:"correct", disposition, transcript:data.text, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            verification.replaceChildren();
+            token.value = "";
+            message.textContent = result.repair ? "Decision committed. Contact the operator for repair." :
+              "Visible text retained. Reload after indexing and verify the new generation separately.";
+          }, edit));
+        edit.oninput = () => {
+          publish.disabled = !changed();
+          for (const control of retain) control.disabled = changed();
+        };
+        return;
       }
       const verify = button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
         if (id !== loadID) return;

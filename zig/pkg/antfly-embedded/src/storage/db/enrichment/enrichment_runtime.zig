@@ -22769,7 +22769,7 @@ fn processDocumentExtractionAsset(
         return error.EnrichmentSourceChanged;
     const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
     const force_reprocess = reprocess.pending or pending_repair;
-    if (pending_repair and (!reprocess.pending or reprocess.only_incomplete or published.pdf_sha256 == null or !published.complete() or published.failed_ocr != 0 or
+    if (pending_repair and (!reprocess.pending or reprocess.only_incomplete or published.pdf_sha256 == null or prior.mergeState() != .complete or
         !prior.matches(request.doc_key, artifact_name, prior.source_fingerprint) or !std.mem.eql(u8, prior.source_url, source_url))) return error.OcrEvidenceRegression;
     // Incomplete-only repair must never replace a partial publication with a
     // failure manifest, or implicitly turn a recipe change into a full rerun.
@@ -22972,7 +22972,7 @@ fn processDocumentExtractionAsset(
     const change = if (pending_repair) try records.transcript((edit orelse return error.OcrEvidenceRegression).value, true) else null;
     if (pending_repair) {
         const guard = try records.extractionRepair(edit.?.value) orelse return error.OcrEvidenceRegression;
-        if (!source_is_pdf or guard.generation != from_generation or !std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) or
+        if (!source_is_pdf or !try change.?.acceptsManifest(prior) or guard.generation != from_generation or !std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) or
             change.?.page > prior.unit_count or !std.mem.eql(u8, change.?.pdf_sha256, &pdf_sha256)) return error.OcrEvidenceRegression;
     }
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
@@ -23119,7 +23119,10 @@ fn processDocumentExtractionAsset(
     defer previous_state.deinit(runtime.alloc);
     const resume_pdf = (pending_repair or reprocess.only_incomplete) and source_is_pdf and same_pdf and existing_state != null and existing_manifest != null and
         try documentExtractionStateMatches(runtime.alloc, existing_state.?, source_fingerprint) and
-        (if (reprocess.digest_only or pending_repair)
+        (if (pending_repair)
+            (try extraction_completion.repairPageCount(collection_alloc, existing_manifest, source_url, source_fingerprint)) != null and
+                try extraction_completion.repairStateMatches(collection_alloc, existing_state, source_fingerprint, std.math.cast(u32, prior.unit_count) orelse return error.InvalidDocumentExtractionState)
+        else if (reprocess.digest_only)
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
@@ -31102,12 +31105,18 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
 }
 
 fn repairablePage(a: Allocator, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, verified: usize, digest: ?[64]u8) !bool {
+    return retainedPage(a, saved, native, verified, digest, false);
+}
+
+fn retainedPage(a: Allocator, saved: document_extraction_mod.Unit, native: document_extraction_mod.Unit, verified: usize, digest: ?[64]u8, allow_failure: bool) !bool {
     if (digest == null or (saved.page_number orelse return false) != verified + 1 or saved.page_number != native.page_number or
         !std.mem.eql(u8, saved.unit_type, "page") or !std.mem.eql(u8, native.unit_type, "page") or
         !std.mem.eql(u8, saved.unit_id, native.unit_id) or saved.page_bbox == null or !std.meta.eql(saved.page_bbox, native.page_bbox) or
         !document_extraction_mod.sameRotation(saved.page_rotation, native.page_rotation)) return false;
     if (saved.source_sha256) |prior| if (!std.mem.eql(u8, prior, &digest.?)) return false;
     if (@hasField(document_extraction_mod.Unit, "page_review")) if (saved.page_review != null) return false;
+    if (allow_failure and std.mem.eql(u8, saved.extraction_status orelse "", "failed_ocr"))
+        return saved.ocr_attempted and !saved.ocr_used and saved.source_sha256 != null and std.mem.eql(u8, saved.method, "pdf_text");
     if (saved.ocr_attempted or std.mem.eql(u8, saved.method, "reviewed_transcript")) return resumableOcrPage(a, saved);
     if (saved.ocr_used or saved.ocr_failure_stage != null or saved.ocr_failure_retryable != null or !std.mem.eql(u8, saved.method, "pdf_text")) return false;
     const status = saved.extraction_status orelse return true;
@@ -31629,7 +31638,11 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
 }
 
 pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.Binding, unit: document_extraction_mod.Unit) !bool {
-    if ((@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) or std.mem.eql(u8, unit.method, "reviewed_transcript")) return false;
+    // A supplied reader name describes the seed's origin. It cannot
+    // establish a dispatch by this producer, for any role.
+    if ((@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) or
+        std.mem.eql(u8, unit.method, "reviewed_transcript") or std.mem.eql(u8, unit.method, "seeded") or
+        std.mem.eql(u8, unit.method, "ocr_repair")) return false;
     if (binding[0] == types.ModelRotation.detector) {
         const page = try std.json.parseFromSlice(struct { detector: []const u8 = "" }, a, unit.grounded_page_json orelse return false, .{ .ignore_unknown_fields = true });
         defer page.deinit();
@@ -31695,8 +31708,12 @@ test "content aware OCR model rotation requires exact evidence for the selected 
     try std.testing.expect(try matchesPreviousModel(a, fallback, page));
     page.grounded_page_json = @constCast("{\"reader\":\"owner/read@2\"}");
     try std.testing.expect(!try matchesPreviousModel(a, primary, page));
-    page.method = @constCast("reviewed_transcript");
-    try std.testing.expect(!try matchesPreviousModel(a, fallback, page));
+    page.grounded_page_json = null;
+    for ([_][]const u8{ "reviewed_transcript", "seeded", "ocr_repair" }) |method| {
+        page.method = @constCast(method);
+        try std.testing.expect(!try matchesPreviousModel(a, primary, page));
+        try std.testing.expect(!try matchesPreviousModel(a, fallback, page));
+    }
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
@@ -31895,9 +31912,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
             // Every retained page was decoded against its descriptor and
             // the fetched PDF. Never enter the generated-text pipeline,
             // even for pages the current classifier would send to OCR.
-            if (!try repairablePage(a, saved.unit, unit.*, self.verified_pages, self.fresh_pdf_sha256))
+            if (!try retainedPage(a, saved.unit, unit.*, self.verified_pages, self.fresh_pdf_sha256, self.correction != null))
                 return error.OcrResumeRequiresFullReprocess;
-            if (saved.unit.ocr_attempted) self.resumed += 1;
+            // Count the source snapshot, including the selected failure.
+            // The publication summary below counts the post-edit units.
+            if (std.mem.eql(u8, saved.unit.extraction_status orelse "", "failed_ocr"))
+                self.reconciled_failed_pages += 1
+            else if (saved.unit.ocr_attempted) self.resumed += 1;
             if (self.correction) |change| {
                 if (saved.unit.source_sha256 == null) return error.OcrEvidenceRegression;
                 if (number == change.page) {

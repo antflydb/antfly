@@ -325,8 +325,7 @@ pub fn prepare(a: Allocator, core: anytype, op: types.TransformOp, rows: []const
     const manifest_key = try internal_keys.artifactNamedPrefixAlloc(a, row.key, "asset", name);
     const manifest = try core.getStoreValue(a, manifest_key) orelse return error.VersionConflict;
     const h = (try completion.parseHeader(a, manifest)).value;
-    const snapshot = try completion.snapshotFromHeader(&h);
-    if (h.generation != edit.generation or !snapshot.complete() or snapshot.failed_ocr != 0 or
+    if (h.generation != edit.generation or !try edit.acceptsManifest(&h) or
         !std.mem.eql(u8, h._parent_doc_key, row.key) or !std.mem.eql(u8, h._artifact_name, name) or
         !std.mem.eql(u8, h.pdf_sha256 orelse return error.VersionConflict, edit.pdf_sha256)) return error.VersionConflict;
     const pages = try completion.repairPageCount(a, manifest, url, guard.source_fingerprint) orelse return error.VersionConflict;
