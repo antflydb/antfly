@@ -9924,8 +9924,9 @@ Results go to `<dir>/results.jsonl` and `<dir>/table.md`, profiles to
 
 ### Not done (this section)
 
-- No gap above was fixed: none had a wrong default or a missing route
-  that a switch or a one-line change closes. Probed and ruled out: the
+- No gap was fixed in this pass; the diarizer, GLiNER2.5 and the
+  EmbeddingGemma 2 896 image are fixed in Encoder attention fixes on the
+  GB10 below. Probed and ruled out: the
   diarizer's plan (`ANTFLY_INFERENCE_PLAN=0`, same times).
 - Whisper base and medium were not downloaded.
 - Gemma 4 video has no llama.cpp reference on this host (no video input
@@ -9934,16 +9935,115 @@ Results go to `<dir>/results.jsonl` and `<dir>/table.md`, profiles to
 - NeMo is not installed: Parakeet and the diarizer are against the
   transformers ports. NeMo's TDT decoder uses CUDA graphs and may be
   faster than the transformers loop.
-- The diarizer has no meeting-length row for ours: `/ai/v1/chunk`
-  answers 413 `PAYLOAD_TOO_LARGE` to 300 s (9.6 MB), 480 s and 600 s of
-  WAV with `--http-max-body-mb 256` (180 s, 5.8 MB, is served); the limit
-  that refuses it was not found. At the 180 s rate it would take about
-  20 s against PyTorch's 188 ms (inferred).
+- The diarizer's meeting-length rows and the 413 are in Encoder attention
+  fixes on the GB10 below (the sweep passed no body limit).
 - Why main returns no speaker spans past 10 s was not looked into.
 - Whisper large-v3 at 3 min has no profile (the report's export did not
   finish) and no main number.
 - Gemma 4 rows were taken at one image, one 2.5 s clip and one video; not
   at maximum context.
+
+### Encoder attention fixes on the GB10, 2026-12-26
+
+The diarizer, GLiNER2.5 and EmbeddingGemma 2 image gaps above, fixed by
+routing to existing tensor-core programs (no kernel source or CUDA image
+changed, so the Q4 evidence receipts stand). Measured with one ReleaseFast
+`-Dstrip=true` build of 08942f5325's tree (the route switches pinned to the
+committed defaults) back to back with the references under the GPU lock,
+15:35 to 15:41 UTC, GPU utilization 0 to 2% around every arm. Before is the
+same session's sweep build (5d7a12d0be) for EmbeddingGemma 2 and GLiNER2.5,
+and the morning table for the diarizer (300 s and 600 s from 13:16 UTC):
+the diarizer keeps results on disk keyed by the audio bytes, and the before
+arm of the final run reread the after arm's results (3.7 to 104 ms), so it
+is not a number.
+
+| Model | Case | Before ms | After ms | Fastest reference ms | After / reference | Agreement after |
+|-------|------|-----------|----------|----------------------|-------------------|-----------------|
+| Nemotron 3 diarizer | 10 s | 61.0 | 16.9 | 18.6 PyTorch bf16 | 0.91 | DER 6.52% (same as before) |
+| | 60 s | 1,370 | 54.8 | 48.7 PyTorch bf16 | 1.12 | DER 8.77% (same) |
+| | 180 s | 6,863 | 164 | 113 PyTorch bf16 | 1.44 | DER 9.23% (same) |
+| | 300 s | 12,088 | 278 | 184 PyTorch bf16 | 1.51 | DER 8.91% (same) |
+| | 600 s | 25,640 | 573 | 362 PyTorch bf16 | 1.58 | DER 9.31% (9.30% before) |
+| GLiNER2.5 | 80 words, 4 labels | 12.4 | 8.3 | 8.3 PyTorch bf16 | 1.00 | F1 1.000 (f32 1.000) |
+| | 384 words, 32 labels | 44.2 | 15.7 | 17.3 PyTorch bf16 | 0.90 | F1 1.000 (f32 1.000) |
+| | 4,096 words, 4 labels | 2,617 | 201 | 1,359 PyTorch bf16 | 0.15 | F1 0.971 (f32 1.000) |
+| | 8 x 384 words | 254 | 90.0 | 108 PyTorch bf16 | 0.84 | F1 0.998 (f32 1.000) |
+| EmbeddingGemma 2 | image, 896 | 126 | 72.5 | 86.5 PyTorch bf16 | 0.84 | cosine 0.999842 (f32 0.999804; PyTorch bf16 to f32 0.999784) |
+| | image, 5,600 | 331 | 192 | 376 PyTorch bf16 | 0.51 | cosine 0.999759 (f32 0.999530; PyTorch bf16 to f32 0.999487) |
+
+The text rows of EmbeddingGemma 2 are unchanged (7.8, 69.5 and 648 ms
+against 7.9, 69.2 and 638; cosine as before). Peak device memory: the
+diarizer 689 MiB against PyTorch bf16's 555 and f32's 821 (unchanged from
+before, still 24% over bf16); GLiNER2.5 1,172 against 4,951; EmbeddingGemma
+2 2,486 against 2,631 before and PyTorch bf16's 4,223 over the same rows
+(the image rows alone: 2,003 against 2,148 before and 1,847, from 8 to 16%
+over).
+
+- **Diarizer.** Steps over 256 rows call the new optional
+  `unmaskedAttentionQueryTiles` (`ops.zig`); CUDA serves it with the F16
+  tensor-core encoder tile (`antfly_gliner_encoder_attention_tc_f16`, 32
+  query rows by 64 keys, F16 operands, F32 scores, softmax and
+  accumulation), so the 684-row steps no longer fall to
+  `antfly_attention_f32`. `ANTFLY_INFERENCE_CUDA_QUERY_TILE_ATTENTION`
+  selects `vendor_f32` (cuBLASLt F32 GEMMs and the row softmax), `warp_f32`
+  (the F32 encoder kernel) or `off`. The encoder's projections take
+  cuBLASLt `CUBLAS_COMPUTE_32F_FAST_TF32` at every row count
+  (`tf32_projections`, set by the diarizer runtime;
+  `ANTFLY_DIARIZATION_CUDA_TF32=0` keeps F32 compute); below 128 rows they
+  were the one-thread-per-output `antfly_linear_f32`. A Debug build at 180
+  s (host costs inflate every arm alike): off 7,458 ms; `vendor_f32` 980;
+  `warp_f32` 980; `tensor_core_f16` 754; `vendor_f32` with TF32 922;
+  `tensor_core_f16` with TF32 695. Every variant gave the same DER against
+  both PyTorch references at 10, 60 and 180 s.
+- **GLiNER2.5.** F32 boundary models (not decision or specialty bundles,
+  which keep their qualified F32 arithmetic) select the boundary
+  attention's F16 tensor-core tiles that the mixed-precision profile
+  already used (`antfly_gliner_boundary_attention_tc_f16`, `_m64` from 512
+  tokens, `_compact` from 2,048) without its F16 projection mirrors, and
+  TF32 projections. `ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION=0`
+  and `ANTFLY_INFERENCE_CUDA_GLINER_TF32=0` restore F32. Debug build at
+  4,096 words: 2,680 → 340 ms (attention) → 297 (with TF32), F1 1.000
+  against PyTorch f32 on every row. The SM89 F32 GEMM attention still runs
+  first where it applies (up to 512 tokens on SM89).
+- **EmbeddingGemma 2 images.** The register-output BF16 prefix-key program
+  (`antfly_attention_bf16_bshd_prefix_rf_q64_k64_hd64`, already in the
+  image as an opt-in) is the default where its native code exists; it
+  allocates no score workspace (145 MiB less on the images). Its cosine to
+  PyTorch f32 is closer than PyTorch bf16's own.
+  `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled schedule
+  (`docs/reference/inference-runtime.md`).
+- **The 413.** The sweep never passed a body limit to our server: a 300 s
+  WAV is a 12.8 MB base64 body and the default limit is 10 MiB, so the
+  transport refused it (the 413 body is the router's JSON). With
+  `--http-max-body-mb 256` the 300 s request is served; the sweep now starts
+  the diarizer with `--http-max-body-mb 64` and has a 600 s meeting. The
+  default is documented (`--http-max-body-mb`, default 10) and is not a
+  bug; multipart attachments avoid the base64 growth.
+
+Remaining in the diarizer's 180 s request (nsys, after): kernels 82 of 154
+ms, so about 70 ms is host or idle between steps; of the kernels, the F16
+attention tile 23.6 ms (217 launches), the TF32 cutlass GEMMs about 30 ms,
+`antfly_conv2d_f32` 8.8 ms (7 launches) and `antfly_elementwise_f32` 6.2
+ms (658). At 10 s the step still runs the dense block kernel
+(`antfly_attention_f32_block`, 31 launches, 8.1 of 11.9 ms); whether its
+row count is under the 256-row threshold was not checked. That row is ahead
+of PyTorch anyway.
+
+Measured: every time, memory figure, DER, F1 and cosine above, and the
+Debug variant times. Inferred: that the diarizer's 70 ms outside kernels is
+host work (nsys traced CUDA only).
+
+Not done (this subsection):
+
+- The diarizer at 60 s and longer is 1.12 to 1.58 times PyTorch bf16 (ahead
+  of PyTorch f32 at every length): the host gap between steps, the F16
+  attention tile (a wider query tile or the paged flash kernels may be
+  faster at 684 rows; not measured) and the F32 conv2d front end.
+- Diarizer device memory is 24% over PyTorch bf16 (689 against 555 MiB).
+- The TF32 and tensor-core defaults were measured on the GB10 only; SM89
+  takes the same routes untimed.
+- The Debug test build covers the new routes' unit tests; the unfiltered
+  suite was not run.
 
 ## Gemma 4 on Metal: image attention on A4B, multimodal requests and the short-prompt gaps, 2026-12-26
 
@@ -11019,10 +11119,9 @@ Debug CUDA builds on the GB10, filtered (`zig build test -Dstrip=true
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
   float32 one-row projections and encoder attention), the Nemotron 3
-  diarizer (3 to 60 times; steps above 512 rows fall to the
-  one-thread-per-output attention kernel), Parakeet with 4 or 8 requests
-  at once (2.7 and 3.7 times; served in turn), GLiNER2.5 (1.65 to 2.6
-  times PyTorch bfloat16), EmbeddingGemma 2's 896 image (1.44),
+  diarizer from 60 s (1.12 to 1.58 times PyTorch bf16 after the encoder
+  attention fixes; host gaps between steps), Parakeet with 4 or 8 requests
+  at once (2.7 and 3.7 times; served in turn),
   LightOnOCR-3 0.8B (1.09 and 1.27 times vLLM) and Gemma 4 A4B's image
   request (3.56 to the first token, 1.91 whole), E2B's image and audio
   first tokens (1.11, 1.29).
