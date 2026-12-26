@@ -8126,6 +8126,27 @@ def test_local_recovery_reads_refresh_service_identity(monkeypatch):
     assert attempts == [("a", "first"), ("a", "retry"), ("b", "next-row")]
 
 
+# Only fixed error and rejection names can leave a recovery log. Producer
+# names and table names on these lines may contain tenant data.
+_REPLAY_CAUSES = {
+    "apply_deferred": frozenset(
+        b"RaftApplyWriterUnavailable WriterLocked StorageOwnerAdmissionPending "
+        b"ArtifactCatalogDrift RetainedEffectsFull HistoryFull RowPolicyReadersActive "
+        b"OnlineSourcePinPending StorageBusy StorageReadTemporarilyUnavailable "
+        b"ResourceBudgetExceeded NoSpaceLeft DiskQuota RestoreProjectionCatchUpPending "
+        b"PersistentDescriptorAdmissionExhausted StorageDescriptorPressure "
+        b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
+    ),
+    "publication_deferred": frozenset(
+        b"NotLeader ArtifactCatalogDrift ResourceLimitExceeded Canceled InvalidBatchRequest".split()
+    ),
+    "publication_rejected": frozenset(
+        b"stale_source stale_catalog sealed_source invalid_output baseline_pending "
+        b"graph_cycle graph_constraint_capacity graph_constraint_pending".split()
+    ),
+}
+
+
 def _replay_observation(path, offset=0):
     """Report replica progress without returning document keys or log payloads."""
     counts = {}
@@ -8186,8 +8207,34 @@ def _replay_observation(path, offset=0):
                 event = "publication_rejected"
             else:
                 continue
+            if event in _REPLAY_CAUSES:
+                _, _, cause = line.rstrip().rpartition(b"=")
+                if cause in _REPLAY_CAUSES[event]:
+                    label = f"{event}_{cause.decode('ascii')}"
+                    counts[label] = counts.get(label, 0) + 1
             counts[event] = counts.get(event, 0) + 1
     return counts
+
+
+def test_replay_observation_classifies_only_known_causes(tmp_path):
+    path = tmp_path / "replica.log"
+    path.write_bytes(
+        b"data raft document apply deferred group_id=4 index=42 table=private attempts=1 suppressed_since_last_log=0 err=WriterLocked\n"
+        b"artifact publication admission deferred group_id=4 error=NotLeader\n"
+        b"artifact publication admission deferred group_id=4 error=private\n"
+        b"artifact publication rejected mode=publish producer=private index=41 reason=stale_source\n"
+        b"artifact publication rejected mode=publish producer=private index=43 reason=private\n"
+    )
+    assert _replay_observation(path) == {
+        "apply_deferred": 1,
+        "apply_deferred_WriterLocked": 1,
+        "first_deferred_index": 42,
+        "last_deferred_index": 42,
+        "publication_deferred": 2,
+        "publication_deferred_NotLeader": 1,
+        "publication_rejected": 2,
+        "publication_rejected_stale_source": 1,
+    }
 
 
 def test_replay_observation_excludes_old_attempts_and_private_data(tmp_path):
