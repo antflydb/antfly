@@ -2778,6 +2778,30 @@ pub const RaftTableApplyStateMachine = struct {
         self.read_barriers.retireGroup(group_id);
     }
 
+    // Only committed, entry-identified batches can resume an atomic owner
+    // write this way. A transient descriptor refusal must not make the
+    // QuePaxa result uncertain or retire the Raft progress driver.
+    fn committedBatchDeferred(err: anyerror) bool {
+        return switch (err) {
+            error.RaftApplyWriterUnavailable,
+            error.WriterLocked,
+            error.StorageOwnerAdmissionPending,
+            error.ArtifactCatalogDrift,
+            error.RetainedEffectsFull,
+            error.HistoryFull,
+            error.RowPolicyReadersActive,
+            error.OnlineSourcePinPending,
+            error.StorageBusy,
+            error.StorageReadTemporarilyUnavailable,
+            error.ResourceBudgetExceeded,
+            error.NoSpaceLeft,
+            error.DiskQuota,
+            error.RestoreProjectionCatchUpPending,
+            => true,
+            else => @import("../api/storage_descriptor_errors.zig").isPressure(err),
+        };
+    }
+
     /// Per-mounted-group outcome observer. Keep it alive until the peer
     /// drains, then deinitialize it before closing the table delegate.
     pub const QuePaxaResults = struct {
@@ -2884,10 +2908,8 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         fn normalizeProjectionRetry(err: anyerror) anyerror {
-            return switch (err) {
-                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
-                else => err,
-            };
+            if (err == error.SplitSourceProjectionNotReady or committedBatchDeferred(err)) return error.RaftApplyWriterUnavailable;
+            return err;
         }
 
         pub fn rejection(name: []const u8) anyerror {
@@ -3151,21 +3173,7 @@ pub const RaftTableApplyStateMachine = struct {
                                 if (decoded.batch.req.transaction) |transaction| @tagName(transaction) else "none",
                                 @errorName(err),
                             });
-                        } else if (err == error.RaftApplyWriterUnavailable or
-                            err == error.WriterLocked or
-                            err == error.StorageOwnerAdmissionPending or
-                            err == error.ArtifactCatalogDrift or
-                            err == error.RetainedEffectsFull or
-                            err == error.HistoryFull or
-                            err == error.RowPolicyReadersActive or
-                            err == error.OnlineSourcePinPending or
-                            err == error.StorageBusy or
-                            err == error.StorageReadTemporarilyUnavailable or
-                            err == error.ResourceBudgetExceeded or
-                            err == error.NoSpaceLeft or
-                            err == error.DiskQuota or
-                            err == error.RestoreProjectionCatchUpPending)
-                        {
+                        } else if (committedBatchDeferred(err)) {
                             // Owner publication/lease and resource admission
                             // can fail before or during an
                             // atomic local DB batch. The Raft entry remains
@@ -64367,13 +64375,21 @@ fn consumerTests() type {
                 .{ .online_source = .{ .reclaim = .{ .scope = source_scope, .frame_limit = 1, .byte_limit = 1 } } },
                 .{ .timestamp_ns = 303, .writes = &.{.{ .key = "doc:tail", .value = "{\"title\":\"continued\"}" }} },
             };
-            apply_sm.test_faults.semantic_rejection_once = .{ .index = 18, .reason = error.RetainedEffectsFull };
             for (source_commands, 0..) |request, offset| {
                 const index: u64 = 16 + @as(u64, @intCast(offset));
                 const encoded = try data_raft_batch.encodeWithStorageOwnerDescriptor(alloc, "docs", request, if (descriptor) |*value| value.view() else null);
                 defer alloc.free(encoded);
                 const entry = [_]raft_engine.core.Entry{.{ .term = 2, .index = index, .entry_type = .normal, .data = encoded }};
                 try apply_sm.registerApplyOutcomeWaiter(group_id, index, 2);
+                if (index == 17) {
+                    for (@import("../api/storage_descriptor_errors.zig").failures) |failure| {
+                        apply_sm.test_faults.semantic_rejection_once = .{ .index = index, .reason = failure };
+                        try std.testing.expectError(error.RaftApplyWriterUnavailable, RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entry, &.{}));
+                        try std.testing.expectEqual(@as(u64, 16), apply_sm.appliedIndex(group_id));
+                        try std.testing.expectEqual(error.RaftApplyWriterUnavailable, RaftTableApplyStateMachine.QuePaxaResults.normalizeProjectionRetry(failure));
+                    }
+                    apply_sm.test_faults.semantic_rejection_once = .{ .index = 18, .reason = error.RetainedEffectsFull };
+                }
                 try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entry, &.{});
                 const outcome = apply_sm.takeApplyOutcome(group_id, index).?;
                 if (index == 18) try std.testing.expectEqual(error.RetainedEffectsFull, outcome.failed.toError()) else try std.testing.expectEqual(.succeeded, outcome);
