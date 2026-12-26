@@ -1042,12 +1042,9 @@ pub fn Replica(comptime voters: usize) type {
                         return error.DurableCompactionRequired;
                 }
             }
-            const generation_dir = if (generation) |selected| try selected.openDir(io, self.genesis.dir) else null;
+            if (generation == null) try voter_wal.checkInitialWal(io, self.genesis.dir, self.genesis.pending);
+            const generation_dir = if (generation) |selected| try selected.openForReplay(io, self.genesis.dir) else null;
             errdefer if (generation_dir) |dir| dir.close(io);
-            if (generation_dir) |dir| {
-                const existing_wal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
-                existing_wal.close(io);
-            }
             const wal_path = if (generation) |selected|
                 try selected.walPath(a, options.root)
             else
