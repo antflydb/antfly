@@ -5191,6 +5191,7 @@ pub const NativeGenerationPipeline = struct {
             .plan = plan,
             .attention_mask = prepared.attn_or_mask,
             .frame_visibility_on_sliding_layers = prepared.frame_visibility_on_sliding_layers,
+            .visible_spans = prepared.visible_spans,
         });
         errdefer if (logits.last_logits) |values| self.allocator.free(values);
         errdefer if (logits.last_hidden) |hidden| self.cb.free(hidden);
@@ -8783,6 +8784,18 @@ pub const NativeGenerationPipeline = struct {
                 prepared.frame_visibility_on_sliding_layers = true;
             }
         };
+        // An image's soft tokens see each other on the sliding layers of the
+        // checkpoints whose reference does so. Metal applies the runs in its
+        // prefill attention; other backends keep the causal mask until they
+        // are qualified with it.
+        if (image_rows != null and prepared.attn_or_mask == null and self.cb.kind() == .metal and
+            gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config) and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY", true))
+        {
+            const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
+            const spans = try gemma4_mm.frameVisibleSpans(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
+            if (spans.len == 0) allocator.free(spans) else prepared.visible_spans = spans;
+        }
         return prepared;
     }
 

@@ -864,6 +864,8 @@ pub const CompiledPrefillOptions = struct {
     /// On a request's first chunk, the token count its sequence is known to
     /// reach; 0 otherwise.
     kv_backing_tokens: usize = 0,
+    /// See `model_runtime.PrefillRequest.visible_spans`.
+    visible_spans: ?[]const [2]u32 = null,
 };
 
 pub fn graphForwardCompiledModelOutputWithInputs(
@@ -877,6 +879,8 @@ pub fn graphForwardCompiledModelOutputWithInputs(
 ) !?model_runtime.ModelOutput {
     if (options.prepared_rows != null and (batch != 1 or decode_context.attention_mode != .paged_prefill)) return error.UnsupportedPreparedRows;
     const backend = pipeline.compiled_partition_backend orelse return null;
+    // Only the Metal whole-model runtime applies visible spans.
+    if (options.visible_spans != null and backend != .metal) return error.UnsupportedPreparedRows;
     if (pipeline.compiled_attachment_target != .whole_model) return null;
     const backend_def = compiledBackendDefinition(backend) orelse return null;
     if (backend_def.model_runtime_strategy == .none) return null;
@@ -898,7 +902,8 @@ pub fn graphForwardCompiledModelOutputWithInputs(
         request.prefill.kv_only = options.output_intent == .kv_only;
         request.prefill.prefer_greedy_token = options.output_intent.isGreedy();
         request.prefill.kv_backing_capacity_hint = options.kv_backing_tokens;
-    }
+        request.prefill.visible_spans = options.visible_spans;
+    } else if (options.visible_spans != null) return error.UnsupportedPreparedRows;
     switch (request) {
         inline else => |*value| {
             value.backend_operation = pipeline.cb.operationToken();

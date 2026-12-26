@@ -902,21 +902,59 @@ fn frameGroupsFit(mask: ?[]const u8, rows: usize, limit: usize) !bool {
     return true;
 }
 
+fn spansFit(spans: ?[]const [2]u32, limit: usize) bool {
+    for (spans orelse return true) |span| if (span[1] - span[0] > limit) return false;
+    return true;
+}
+
+/// The square mask of visible spans: a query inside `[first, end)` sees every
+/// row of it. For a backend that does not take the spans.
+fn spansVisibilityMask(allocator: std.mem.Allocator, spans: []const [2]u32, rows: usize) ![]u8 {
+    const bytes = try @import("../architectures/gemma4_multimodal.zig").frameVisibilityMaskBytes(rows);
+    const mask = try allocator.alloc(u8, bytes);
+    @memset(mask, 0);
+    for (spans) |span| {
+        if (span[0] >= span[1] or span[1] > rows) {
+            allocator.free(mask);
+            return error.InvalidPreparedPrompt;
+        }
+        for (span[0]..span[1]) |query| @memset(mask[query * rows + span[0] ..][0 .. span[1] - span[0]], 1);
+    }
+    return mask;
+}
+
 /// Keep a frame's mutually visible patch rows in one forward pass. The
 /// published KV prefix contains every future peer that this chunk can read.
-fn nextEmbeddingWindow(window: *FixedWindow, limit: usize, frame_mask: ?[]const u8) !?FixedWindow.Chunk {
+fn nextEmbeddingWindow(window: *FixedWindow, limit: usize, frame_mask: ?[]const u8, spans: ?[]const [2]u32) !?FixedWindow.Chunk {
     window.limit = limit;
-    if (frame_mask) |mask| {
-        const n = window.query_rows;
-        const end = window.processed + @min(limit, n - window.processed);
-        if (end < n) {
-            var cut = end;
+    const n = window.query_rows;
+    const end = window.processed + @min(limit, n - window.processed);
+    if (end < n) {
+        var cut = end;
+        if (frame_mask) |mask| {
             while (cut > window.processed and mask[(cut - 1) * n + end] != 0) cut -= 1;
-            if (cut == window.processed) return error.InvalidPreparedPrompt;
-            window.limit = cut - window.processed;
         }
+        if (spans) |runs| for (runs) |span| {
+            if (span[0] < cut and span[1] > cut) cut = @max(span[0], window.processed);
+        };
+        if (cut == window.processed) return error.InvalidPreparedPrompt;
+        window.limit = cut - window.processed;
     }
     return window.next();
+}
+
+test "span prefill windows end before a span they would split" {
+    const spans = [_][2]u32{.{ 1, 4 }};
+    try std.testing.expect(spansFit(&spans, 3));
+    try std.testing.expect(!spansFit(&spans, 2));
+    var window = try FixedWindow.init(5, 0, 3);
+    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, null, &spans)).?.end);
+    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, null, &spans)).?.end);
+    try std.testing.expect((try nextEmbeddingWindow(&window, 3, null, &spans)).?.final);
+    const mask = try spansVisibilityMask(std.testing.allocator, &spans, 5);
+    defer std.testing.allocator.free(mask);
+    const expected = [_]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualSlices(u8, &expected, mask);
 }
 
 test "frame prefill windows retain future peers at the query boundary" {
@@ -924,9 +962,9 @@ test "frame prefill windows retain future peers at the query boundary" {
     try std.testing.expect(try frameGroupsFit(&mask, 5, 3));
     try std.testing.expect(!try frameGroupsFit(&mask, 5, 2));
     var window = try FixedWindow.init(5, 0, 3);
-    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
-    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
-    try std.testing.expect((try nextEmbeddingWindow(&window, 3, &mask)).?.final);
+    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, &mask, null)).?.end);
+    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, &mask, null)).?.end);
+    try std.testing.expect((try nextEmbeddingWindow(&window, 3, &mask, null)).?.final);
 }
 
 pub const CompiledPromptPlan = struct { chunk_rows: usize, bounded_swa: bool };
@@ -1373,6 +1411,7 @@ pub const Runtime = struct {
         /// On a request's first chunk, the token count its sequence is known
         /// to reach; 0 otherwise.
         kv_backing_tokens: usize = 0,
+        visible_spans: ?[]const [2]u32 = null,
 
         pub const Intent = enum { kv_only, last_logits, greedy_token };
     };
@@ -1419,7 +1458,7 @@ pub const Runtime = struct {
         var inherited = if (supplied_cleanup == null and cleanup_operation != null) try cleanup_operation.?.retainCleanupEpoch() else null;
         defer if (inherited) |*epoch| epoch.release();
         const cleanup = @import("cleanup_context.zig").Context{ .boundary = supplied_cleanup orelse if (inherited) |*epoch| epoch else null, .operation = cleanup_operation };
-        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .kv_backing_tokens = request.kv_backing_tokens, .output_intent = switch (request.output) {
+        var output = (forward_fn(&self.forward.context, cache, request.token_ids, 1, request.total_sequence_length, &context, .{ .prepared_rows = request.prepared_rows, .kv_backing_tokens = request.kv_backing_tokens, .visible_spans = request.visible_spans, .output_intent = switch (request.output) {
             .kv_only => .kv_only,
             .last_logits => .last_logits,
             .greedy_token => .greedy_token,
@@ -1565,6 +1604,11 @@ pub const Runtime = struct {
         route: EmbeddingRoute = .prepared_last_row,
         attention_mask: ?[]const u8 = null,
         frame_visibility_on_sliding_layers: bool = false,
+        /// Runs `[first, end)` of rows that see each other on sliding-window
+        /// layers, for a backend that applies them in its own prefill
+        /// attention. A backend that declines gets them as a square mask on
+        /// the sliding layers. Not with `attention_mask`.
+        visible_spans: ?[]const [2]u32 = null,
         positions: ?[]const u32 = null,
         visual_mask: ?[]const bool = null,
         deepstack_embeddings: ?[]const f32 = null,
@@ -1583,17 +1627,45 @@ pub const Runtime = struct {
         return @import("invocation_observation.zig").callContextOperation(&self.forward.context, .prefill, @This().runEmbeddingsOwnedUnobserved, .{ self, request });
     }
 
-    fn runEmbeddingsOwnedUnobserved(self: *Runtime, request: EmbeddingRequest) !Output {
+    fn runEmbeddingsOwnedUnobserved(self: *Runtime, given: EmbeddingRequest) !Output {
+        var request = given;
         if (request.plan.output_intent == .kv_only or (request.route == .ordinary_last_row and request.plan.output_intent != .last_logits)) return error.InvalidPreparedPrompt;
+        if (request.visible_spans != null and request.attention_mask != null) return error.InvalidPreparedPrompt;
+        const cb = self.forward.context.cb;
+        // Spans the backend applies leave the attention contexts causal; spans
+        // it declines become the square mask on the sliding layers.
+        var spans_on_backend = false;
+        defer if (spans_on_backend) {
+            _ = cb.decoderRuntimeSetPrefillVisibleSpans(&.{});
+        };
+        var spans_mask: ?[]u8 = null;
+        defer if (spans_mask) |mask| self.forward.context.allocator.free(mask);
+        if (request.visible_spans) |spans| {
+            if (spans.len == 0) {
+                request.visible_spans = null;
+            } else if (self.usesCompiledEmbeddings(request.route)) {
+                // The whole-model runtime takes the spans with each chunk.
+                debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
+            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
+                spans_on_backend = true;
+                debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
+            } else {
+                spans_mask = try spansVisibilityMask(self.forward.context.allocator, spans, request.sequence_length);
+                request.attention_mask = spans_mask;
+                request.frame_visibility_on_sliding_layers = true;
+                request.visible_spans = null;
+                debugGenerationStage("prefill visible spans as mask count={d}", .{spans.len});
+            }
+        }
         const original = request.owner.* orelse return error.InvalidPreparedPrompt;
         request.owner.* = null;
-        const cb = self.forward.context.cb;
         const embeddings = if (request.ensure_device_resident) try cb.ensureDeviceResidentOwned(original) else original;
         var owned = true;
         errdefer if (owned) cb.free(embeddings);
         if (self.usesCompiledEmbeddings(request.route)) {
             if (request.plan.output_intent.capturesHidden() or request.attention_mask != null or request.positions != null or request.visual_mask != null or request.deepstack_embeddings != null or request.token_ids.len != request.sequence_length) return error.UnsupportedPreparedRows;
             const rows = if (request.plan.chunk_rows == 0) compiled_embedding_chunk_limit else @min(compiled_embedding_chunk_limit, request.plan.chunk_rows);
+            if (!spansFit(request.visible_spans, rows)) return error.MemoryBudgetExceeded;
             owned = false;
             defer cb.free(embeddings);
             return self.runEmbeddingChunks(embeddings, request, rows);
@@ -1605,7 +1677,7 @@ pub const Runtime = struct {
         {
             const rows = nativeChunkRows(cb, self.forward.context.gpt_config.*, request.sequence_length, request.plan.chunk_rows);
             if (rows) |bounded_rows| if (request.sequence_length > bounded_rows) {
-                if (!try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows))
+                if (!try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows) or !spansFit(request.visible_spans, bounded_rows))
                     return error.MemoryBudgetExceeded;
                 owned = false;
                 defer cb.free(embeddings);
@@ -1647,7 +1719,7 @@ pub const Runtime = struct {
             if (mask.len != try std.math.mul(usize, request.sequence_length, request.sequence_length))
                 return error.InvalidPreparedPrompt;
         }
-        while (try nextEmbeddingWindow(&window, rows, request.attention_mask)) |chunk| {
+        while (try nextEmbeddingWindow(&window, rows, request.attention_mask, request.visible_spans)) |chunk| {
             if (cb.execution_control) |active| try active.check();
             const count = chunk.rows();
             const end = chunk.total_end;
@@ -1661,6 +1733,7 @@ pub const Runtime = struct {
                     .prepared_rows = .{ .source = cb, .tensor = part, .rows = count, .width = config.hidden_size },
                     .total_sequence_length = end,
                     .output = if (!chunk.final) .kv_only else if (request.plan.output_intent.isGreedy()) .greedy_token else .last_logits,
+                    .visible_spans = request.visible_spans,
                 }, self.forward.graph_cache.?, graph_mod.execution.graphForwardCompiledModelOutputWithInputs);
                 if (chunk.final) return result;
                 continue;

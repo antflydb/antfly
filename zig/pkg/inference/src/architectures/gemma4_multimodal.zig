@@ -237,6 +237,64 @@ test "unified vision visibility grants peers only within a single soft frame" {
     };
 }
 
+/// Whether a Gemma 4 checkpoint lets an image's soft tokens attend to each
+/// other on its sliding-window layers. The reference implementation does so
+/// for `use_bidirectional_attention: "vision"` (transformers'
+/// `create_masks_for_vision_model`: global layers stay causal), which the
+/// 26B-A4B and 31B checkpoints set and E2B and E4B leave null. GGUF files do
+/// not carry the field; it goes with the layout, and the checkpoints that set
+/// it are the ones without per-layer input embeddings.
+pub fn imageVisibilityOnSlidingLayers(config: gpt_mod.Config) bool {
+    return config.gemma4_channel_protocol and !config.hasPle() and config.sliding_window != 0;
+}
+
+/// The runs of soft tokens `frameVisibilityMask` makes mutually visible, as
+/// `[first, end)` positions, without the square mask.
+pub fn frameVisibleSpans(allocator: std.mem.Allocator, ids: []const i32, image_id: i32) ![][2]u32 {
+    if (ids.len > std.math.maxInt(u32)) return error.InvalidPreparedPrompt;
+    var spans: std.ArrayListUnmanaged([2]u32) = .empty;
+    errdefer spans.deinit(allocator);
+    var first: usize = 0;
+    while (first < ids.len) {
+        if (ids[first] != image_id) {
+            first += 1;
+            continue;
+        }
+        var end = first + 1;
+        while (end < ids.len and ids[end] == image_id) : (end += 1) {}
+        if (end - first > 1) try spans.append(allocator, .{ @intCast(first), @intCast(end) });
+        first = end;
+    }
+    return spans.toOwnedSlice(allocator);
+}
+
+test "visible spans are the runs the frame visibility mask joins" {
+    const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4, 2, 5 };
+    const spans = try frameVisibleSpans(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(spans);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 3 }, .{ 4, 7 } }, spans);
+    const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(mask);
+    for (0..ids.len) |q| for (0..ids.len) |k| {
+        var joined = false;
+        for (spans) |span| joined = joined or (q >= span[0] and q < span[1] and k >= span[0] and k < span[1]);
+        // A lone soft token sees only itself, which the causal mask already gives.
+        try std.testing.expectEqual(joined or (q == k and mask[q * ids.len + k] != 0), mask[q * ids.len + k] != 0);
+    };
+}
+
+test "image visibility on sliding layers follows the layout without per-layer embeddings" {
+    const a4b = gpt_mod.Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024 };
+    try std.testing.expect(imageVisibilityOnSlidingLayers(a4b));
+    var e4b = a4b;
+    e4b.ple_hidden_size = 256;
+    e4b.sliding_window = 512;
+    try std.testing.expect(!imageVisibilityOnSlidingLayers(e4b));
+    var gemma3 = a4b;
+    gemma3.gemma4_channel_protocol = false;
+    try std.testing.expect(!imageVisibilityOnSlidingLayers(gemma3));
+}
+
 pub fn copyMediaPromptRows(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,

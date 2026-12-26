@@ -52,12 +52,17 @@ pub const PreparedPrompt = struct {
     input_embeddings: ?ops.CT,
     attn_or_mask: ?[]u8,
     frame_visibility_on_sliding_layers: bool = false,
+    /// Runs of soft tokens that see each other on sliding-window layers, as
+    /// `[first, end)` positions, in place of a square mask (see
+    /// `decoder_prefill.Runtime.EmbeddingRequest.visible_spans`).
+    visible_spans: ?[][2]u32 = null,
 
     pub fn deinit(self: *PreparedPrompt, cb: *const ComputeBackend) void {
         self.allocator.free(self.token_ids);
         if (self.ple_token_ids) |ids| self.allocator.free(ids);
         if (self.input_embeddings) |embeddings| cb.free(embeddings);
         if (self.attn_or_mask) |mask| self.allocator.free(mask);
+        if (self.visible_spans) |spans| self.allocator.free(spans);
     }
 };
 

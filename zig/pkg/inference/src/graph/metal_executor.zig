@@ -2651,9 +2651,18 @@ fn runtimePrefill(
         runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
         return .{ .logits = logits };
     }
+    // Visible spans reach only the routed-expert Gemma forward below, whose
+    // sliding-window prefill attention reads them from this runtime.
+    if (request.visible_spans != null and (request.prepared_rows == null or !gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)))
+        return error.UnsupportedPreparedRows;
     if (request.prepared_rows) |rows| {
         if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
             const cb = &runtime_ctx.cb;
+            const spans_set = if (request.visible_spans) |spans| cb.decoderRuntimeSetPrefillVisibleSpans(spans) else false;
+            if (request.visible_spans != null and !spans_set) return error.UnsupportedPreparedRows;
+            defer if (spans_set) {
+                _ = cb.decoderRuntimeSetPrefillVisibleSpans(&.{});
+            };
             // The embedding forward consumes its input. Keep the caller's
             // resident slice alive through its existing cleanup boundary.
             const owned = try cb.sliceRows2D(allocator, rows.tensor, 0, rows.rows, rows.width);
