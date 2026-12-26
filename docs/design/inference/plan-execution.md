@@ -9584,6 +9584,341 @@ generation holds and asked again after it changes.
   partition executor does; no test exercises a slot rebound by another
   model between two requests on a real Metal provider.
 
+### BERT against the references, 2026-12-26
+
+The rows above compared planned and eager BERT with each other only. This
+round adds the references (PyTorch and llama.cpp's embedding server), a
+larger BERT (BAAI/bge-base-en-v1.5, 12 layers of 768, head width 64), its
+quantized GGUFs (Q8_0 and Q4_K, exported with `antfly inference quantize`;
+the community GGUFs of the same checkpoint carry no `tokenizer.json` and
+fail to load with `NoTokenizerFound`), a BERT cross-encoder
+(cross-encoder/ms-marco-MiniLM-L-6-v2, classifier task) and each model's
+maximum length. BGE-M3 is on no host and was not measured.
+
+Shapes: one text of 15 tokens; 32 texts of 16; 8 texts of 56; one and
+eight texts of 510 tokens (the 512-token maximum less the two special
+tokens); and two padded batches, which take the masked attention: 32 texts
+of 16 to 140 tokens ("32 mixed") and 8 texts of 16 to 506 ("8 mixed"). Ours
+is request to response through the warm server, medians of 20 after 3
+warm-up requests, two rounds; PyTorch is in process (tokenize, forward,
+pool, normalize, synchronized); llama.cpp is request to response through
+`llama-server --embedding` (`-ngl 99 -np 32 -b 8192 -ub 8192`, the pooling
+the model's sentence-transformers config names) or `--reranking`. Cold is
+the first request of a shape on a fresh server.
+
+#### Fixed
+
+- **Planned one-text embeddings on Metal differed from eager.** The md5 of
+  one-text responses differed in every Metal model (5e-8 at most); the
+  other shapes matched. With `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` the
+  planned hash equalled eager, so the frame was the cause: a plan frame
+  turns on the parallel row kernels (`decoderRuntimeSetParallelRowKernels`),
+  and with them an F16 slot projection of 2 to 16 rows takes the four-row
+  GEMV and one of 17 to 127 rows the encoder MPP tile, where the eager
+  encoder takes the vendor product. Per-request encoder plans
+  (`plan.runOnce`/`runDetached`) now open frames without them
+  (`Options.parallel_row_kernels`); decoder plans keep them. After:
+  identical hashes at every shape for all-MiniLM-L6-v2, bge-base and its
+  Q8_0 GGUF; one-text latency unchanged (3.70 to 3.76 ms).
+- **BERT cross-encoders scored every pair as one segment.** The reranking
+  pipeline builds token types (0 for the query, 1 for the document), but the
+  architecture session advertised only `input_ids` and `attention_mask`, so
+  `text_inputs.build` dropped them and the forward used zeros. Our score for
+  the one-pair request was 0.0301, the sigmoid of PyTorch's logit with zero
+  token types; the reference gives 0.9819. A BERT classifier with more than
+  one token type now takes `token_type_ids`; after, our scores equal the
+  sigmoid of PyTorch's fp32 logits within 7.5e-6 (one pair) to 7.7e-5
+  (8 x 510). Embedders keep two inputs. This is a correctness fix on every
+  backend; it changes rerank scores.
+- **32 rerank pairs ran as four forwards.** The server bounds rerank
+  batches to eight items so a cancelled client releases the model between
+  batches (723885a345); 32 short pairs took four forwards (24 forwards for 6
+  requests in the plan stats). A cross-encoder batch is now bounded by the
+  tokens of eight full-length pairs (`RerankingConfig.max_batch_tokens`,
+  rows times the chunk's padded width; admission is sized the same way), so
+  short pairs share one forward and full-length pairs keep eight rows. 32
+  pairs: 19.2 to 30.6 ms before, 9.3 to 9.6 after.
+- **CUDA graph frames were declined** (below).
+
+#### Attention, the long rows on Metal
+
+`ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` (new), with plan stats and
+`ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0`, waits for the device after each
+entry, so each `plan: op` line is device time (plus about 0.4 ms of
+submission each, which dominates the short shapes); a rewritten chain is
+charged to its last entry (`layerNorm` holds the fused FFN and the attention
+output projection, `linearTriple` the Q/K/V projection). all-MiniLM-L6-v2,
+one forward, milliseconds:
+
+| Shape | Attention | FFN and output projection chains | Q/K/V | Embeddings | Forward |
+|---|---|---|---|---|---|
+| 1 text | 0.83 | 2.67 | 3.06 | 0.47 | 7.3 |
+| 32 texts | 1.10 | 3.31 | 2.97 | 0.88 | 8.7 |
+| 1 x 510 | 8.61 | 3.50 | 2.96 | 0.42 | 15.7 |
+| 8 x 510 | 61.2 | 12.1 | 6.58 | 1.20 | 81.7 |
+
+BERT's attention takes the generic one-query kernel (`sdpa_f32_tg`,
+policy 0): three quarters of the long forward. The F32 TensorOps row
+schedule (`antfly_sdpa_f32_hd64_online_tensor_rows`: 16 queries by 128 keys
+per step, Q/K/V read in place, online softmax in F32, declared by the
+Nemotron 3 diarizer through `MetalPolicy.f32_tensor_attention`) existed for
+unmasked attention at head width 64. It now has a head width 32 entry
+(`antfly_sdpa_f32_hd32_online_tensor_rows`, four SIMD groups of 32 keys and
+eight value columns) and both take an optional per-token key mask (one F32
+per token; the diarizer passes none and its kernel's arithmetic is
+unchanged). `ANTFLY_METAL_BERT_TENSOR_ATTENTION=1` routes BERT's attention,
+masked or not, through them ("tensor" below). It is opt-in: its online
+softmax sums keys in another order than the default kernel, so outputs are
+not bit-identical to eager (cosine 1.000000 to PyTorch fp32 at every shape
+and model, rerank scores within 1.7e-5 of PyTorch's).
+
+#### Results on Metal
+
+stinkbug (M4 Max, 36 GB), ReleaseFast at 120aca6005, PyTorch 2.16 MPS in
+the same session; llama.cpp 1.2.0 on wolfspider (also an M4 Max, 36 GB,
+another session). Milliseconds, warm medians of two rounds (one number:
+both rounds within 0.05 ms). "Default" is BERT on Metal's plan default,
+identical to eager at every shape; the fastest reference is in bold.
+
+all-MiniLM-L6-v2 (F32, head width 32):
+
+| Request | Eager | Default | Default cold | Tensor (opt-in) | Tensor cold | PyTorch fp32 | PyTorch fp16 | llama.cpp F32 |
+|---|---|---|---|---|---|---|---|---|
+| 1 text | 4.32 / 4.60 | 3.73 / 3.70 | 83.9 | 3.74 / 3.79 | 84.3 | 2.16 | 2.14 | **1.90** |
+| 32 texts | 6.46 / 6.51 | 5.51 / 5.53 | 17.3 | 6.16 / 5.71 | 15.7 | 3.38 | **3.25** | 6.43 |
+| 8 x 56 | 6.05 / 5.98 | 4.93 | 16.7 | 4.47 / 4.50 | 15.7 | 3.30 | **3.13** | 4.12 |
+| 1 x 510 | 13.84 / 13.87 | 12.67 | 25.8 | 5.10 / 5.11 | 15.7 | 3.58 | **3.42** | 4.59 |
+| 8 x 510 | 77.41 / 77.49 | 75.22 / 75.17 | 86.9 | 18.21 / 18.22 | 32.3 | 16.50 | **14.25** | 38.39 |
+| 32 mixed | 34.16 / 34.21 | 31.17 / 31.21 | 43.0 | 18.01 / 17.96 | 29.5 | 16.69 | **14.29** | |
+| 8 mixed | 73.10 / 73.08 | 70.84 / 70.76 | 81.6 | 18.62 | 29.7 | 16.74 | **14.50** | |
+
+BAAI/bge-base-en-v1.5 (F32, head width 64):
+
+| Request | Eager | Default | Default cold | Tensor (opt-in) | Tensor cold | PyTorch fp32 | PyTorch fp16 | llama.cpp F16 | llama.cpp Q8_0 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 text | 7.30 / 7.37 | 5.58 / 5.69 | 137.7 | 5.76 / 5.48 | 140.0 | 3.49 | 3.31 | 3.09 | **2.89** |
+| 32 texts | 18.07 / 18.09 | 15.16 / 15.20 | 29.4 | 14.86 / 14.83 | 27.3 | 12.84 | **11.68** | 17.54 | 18.21 |
+| 8 x 56 | 18.02 / 18.06 | 15.28 / 15.27 | 29.3 | 13.65 / 13.70 | 26.2 | 12.45 | **11.24** | 13.48 | 14.09 |
+| 1 x 510 | 36.78 / 36.73 | 34.20 / 34.24 | 48.7 | 14.81 / 14.78 | 29.3 | 14.20 | **12.47** | 14.93 | 15.26 |
+| 8 x 510 | 240.6 / 240.1 | 229.9 / 229.7 | 242.9 | 88.28 / 88.30 | 104.6 | 91.42 | **76.04** | 116.9 | 121.7 |
+| 32 mixed | 139.9 / 139.6 | 128.3 / 128.4 | 141.1 | 90.82 | 102.5 | 94.06 | **80.23** | | |
+| 8 mixed | 210.8 / 209.8 | 200.6 / 200.7 | 210.6 | 89.19 / 89.25 | 100.3 | 92.15 | **77.43** | | |
+
+bge-base GGUFs, default only (ours exported with `antfly inference
+quantize`, llama.cpp's are CompendiumLabs' of the same checkpoint; the Q4_K
+rows are from the first session, before the one-text fix, the Q8_0 rows
+after it):
+
+| Request | Q8_0 eager | Q8_0 default | Q4_K eager | Q4_K default | llama.cpp Q8_0 | llama.cpp Q4_K_M |
+|---|---|---|---|---|---|---|
+| 1 text | 9.17 / 9.06 | 6.88 / 6.55 | 9.15 / 9.26 | 7.23 / 7.21 | **2.89** | 3.05 |
+| 32 texts | 19.33 | 16.42 / 16.45 | 19.66 / 19.60 | 16.64 / 16.62 | **18.21** | 18.72 |
+| 8 x 56 | 19.24 / 19.27 | 16.44 / 16.46 | 19.45 / 19.53 | 16.54 / 16.58 | **14.09** | 14.57 |
+| 1 x 510 | 38.14 / 38.19 | 35.74 | 38.35 / 38.31 | 35.80 / 35.91 | **15.26** | 16.05 |
+| 8 x 510 | 241.2 / 241.0 | 231.1 | 242.3 / 242.2 | 231.4 | **121.7** | 125.3 |
+
+Our quantized BERT is a little slower than F32 at every shape: the eager
+encoder prepares the same F16 mirrors from the dequantized weights.
+
+ms-marco-MiniLM-L-6-v2, one query against the same texts (rerankers stay
+eager by default); "before" is the first session with the token-type fix
+and before the batch bound:
+
+| Request | Eager before | Eager | Tensor (opt-in) | PyTorch fp32 | PyTorch fp16 | llama.cpp F32 |
+|---|---|---|---|---|---|---|
+| 1 pair | 5.29 / 5.03 | 5.33 / 5.39 | 5.29 / 5.30 | 2.24 | 2.21 | **1.97** |
+| 32 pairs | 19.2 / 30.6 | 9.31 / 9.56 | 10.13 / 9.35 | 4.42 | **4.11** | 5.74 |
+| 8 x 56 | 7.06 / 7.51 | 6.99 / 7.07 | 6.35 / 6.40 | 3.40 | 3.22 | **3.77** |
+| 8 x 510 | 78.2 / 78.0 | 78.30 / 78.16 | 21.14 / 21.02 | 16.60 | **14.30** | refused (517 > 512 tokens) |
+| 32 mixed | | 34.32 / 34.28 | 23.59 / 23.60 | 16.99 | **14.45** | |
+
+(llama.cpp's 8 x 56 is slower than PyTorch fp16 there: 3.77 against 3.22.)
+`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert` (planned rerankers) was
+slower than eager at one pair (7.2 against 5.3 ms) and gave another hash at
+32 pairs; rerankers stay eager.
+
+#### Memory on Metal
+
+Physical footprint (vmmap) of the inference worker after each server's
+requests, both rounds; PyTorch MPS's driver allocation was 1,033 to 1,049
+MiB in every row; llama.cpp's footprint, which counts its Metal buffers, was
+315 MiB (all-MiniLM-L6-v2 F32), 336 to 340 (bge-base in every format) and 224
+(ms-marco).
+
+| Model | Eager | Default | Tensor | Peak eager | Peak default |
+|---|---|---|---|---|---|
+| all-MiniLM-L6-v2 | 436 MiB | 300 | 293 / 382 | 538 to 556 | 419 |
+| bge-base F32 | 1.1 GiB | 704 / 705 | 527 / 707 | 1.3 GiB | 798 / 993 |
+| bge-base Q8_0 GGUF | 1.1 GiB | 520 / 521 | | 1.2 GiB | 771 / 773 |
+| ms-marco (rerank) | 448 | | 443 / 448 | 600 | |
+
+The planned default holds less than eager, and bge-base's eager path holds
+about 1.6 times its planned footprint (not traced). Against llama.cpp the
+default is about 1 to 2 times the footprint; against PyTorch's driver
+allocation it is smaller.
+
+#### CUDA graph frames for BERT's plans
+
+Verified cause, from the plan stats of the earlier session's server log:
+the second guided 32-text forward opened its frame and failed with
+`CudaGraphCaptureUnsafeHostCopy at embeddingLookup`, three times in a row
+(each rerunning the forward), after which the segment ran unframed for good
+(`frameRefused`). Under a plan whose frames are device recordings,
+`ComputeBackend.embeddingLookup` uploads host ids as a `fromInt32Shape` node
+ahead of the frame and looks them up with `embeddingLookupTensor`, but only
+for 256 ids or fewer (a stack buffer): 32 texts of 15 (480 ids) and 8 of 56
+(448) kept the lookup's own host copy, which a capture refuses. The one-text
+request (15 ids) was framed all along. The cap is gone (a heap buffer past
+256 ids). After, every guided forward of every shape is one submission with
+no decline (`1 as one submission ... 0 declined`, measured for 32 texts,
+8 x 56, one text and 32 mixed). None is relaunched yet ("static segment did
+not relaunch", no differing recording logged; not traced), so each request
+captures and updates its graph.
+
+The frames do not make planned BERT faster on CUDA: the request is bound by
+the device's kernels (below), and the host side the graph saves is about
+0.35 ms. Planned and eager outputs are identical at every shape; the plan
+holds 30 MiB (all-MiniLM-L6-v2) to 58 MiB (bge-base) more device memory (its
+planned arena beside the allocation cache; graphs off measured the same
+513 MiB), and its one-text request was slower in this session (5.8 against
+4.1 ms in both rounds; 3.7 in the stats server, where it was not the first
+shape). BERT on CUDA stays off `plan_safe_architectures`.
+
+#### Where the time goes on CUDA
+
+`ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` with `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0`,
+milliseconds of device time in one forward (a declined rewrite charges its
+nodes twice, so the projection rows are upper bounds):
+
+| Model, shape | Attention | Projections (linear, Q/K/V) | GELU, norms, rest | Request |
+|---|---|---|---|---|
+| all-MiniLM-L6-v2, 32 texts | 1.05 | 2.55 | 0.24 | 8.09 |
+| all-MiniLM-L6-v2, 8 x 56 | 3.37 | 3.06 | 0.27 | 10.93 |
+| all-MiniLM-L6-v2, 32 mixed | 81.99 | 9.57 | 2.44 | 99.6 |
+| all-MiniLM-L6-v2, 8 x 510 | 265.8 | 8.35 | 2.16 | 282.5 |
+| bge-base, 32 texts | 2.18 | 14.55 | 0.74 | 21.96 |
+| bge-base, 8 x 510 | 553.6 | 60.4 | 8.87 | 628.1 |
+
+BERT's attention takes the generic dense kernel (`attention_f32_block`:
+one block per query row and head, every key and value read from global
+memory for each row, no reuse), 88 to 94 percent of the long forwards; the
+tuned BERT prefill kernels take only unmasked head-major rows of 256 at
+width 64. `ANTFLY_CUDA_VENDOR_ATTENTION=1` (new, opt-in) runs token-major
+attention of 128 rows or more (`ANTFLY_CUDA_VENDOR_ATTENTION_MIN_ROWS`) as,
+per sequence, a strided-batched SGEMM of the scaled scores of every head
+over the interleaved operands, the row softmax in place and a second SGEMM
+into the token-major output; a right-padded mask shortens the key extent,
+any other mask or a bias keeps the kernels, and a capture declines it (the
+segment reruns unframed). Results below. The projections are the second
+gap at bge-base's width: 14.6 ms of a 22 ms 32-text request, where PyTorch
+fp32 takes 11.6 ms in all.
+
+#### Results on CUDA
+
+glowworm (GB10, CUDA 13.2, shared with other users' jobs; every server and
+reference under `~/gpu-timing.lock`), ReleaseFast at 76f1394b5a, PyTorch 2.14
+(cu132) in the same session, llama.cpp 1.2.0 (same session). Milliseconds,
+warm medians of two rounds; "plan" is
+`ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert`, identical outputs to eager.
+Cosine of ours to PyTorch fp32: 1.000000 at every shape and model; fp16
+0.999999 to 1.000000; bf16 0.99991 to 0.99996.
+
+all-MiniLM-L6-v2:
+
+| Request | Eager | Plan | Eager cold | Plan cold | PyTorch fp32 | PyTorch fp16 | PyTorch bf16 | llama.cpp F32 |
+|---|---|---|---|---|---|---|---|---|
+| 1 text | 4.11 / 4.02 | 5.77 / 5.85 | 746.0 | 746.9 | 1.04 | 1.01 | **0.98** | 1.49 |
+| 32 texts | 8.05 / 8.14 | 8.28 / 8.13 | 136.9 | 136.3 | 4.82 | 2.85 | **2.83** | 8.18 |
+| 8 x 56 | 10.33 / 9.86 | 10.01 / 9.99 | 22.6 | 23.0 | 4.47 | 2.65 | **2.57** | 3.83 |
+| 1 x 510 | 41.67 / 41.61 | 41.65 / 41.54 | 54.1 | 54.2 | 3.50 | **1.64** | 1.71 | 3.15 |
+| 8 x 510 | 287.6 / 287.4 | 287.1 / 288.3 | 301.2 | 300.9 | 17.32 | 6.83 | **6.65** | 139.0 |
+| 32 mixed | 101.2 / 101.3 | 101.1 / 101.2 | 114.8 | 114.6 | 17.49 | 8.45 | **8.03** | 64.2 |
+| 8 mixed | 289.6 / 289.5 | 289.2 / 290.7 | 301.5 | 301.7 | 18.13 | 9.21 | **8.52** | 48.9 |
+
+BAAI/bge-base-en-v1.5:
+
+| Request | Eager | Plan | PyTorch fp32 | PyTorch fp16 | PyTorch bf16 | llama.cpp F16 | llama.cpp F32 |
+|---|---|---|---|---|---|---|---|
+| 1 text | 7.02 / 7.12 | 6.82 / 6.52 | 2.76 | **1.74** | 1.75 | 2.78 | 3.32 |
+| 32 texts | 22.53 / 22.58 | 21.73 / 21.68 | 11.62 | **6.77** | 7.47 | 13.25 | 17.30 |
+| 8 x 56 | 25.73 / 25.78 | 25.34 / 25.76 | 10.57 | **5.84** | 6.94 | 8.34 | 9.86 |
+| 1 x 510 | 89.24 / 90.71 | 89.26 / 89.71 | 10.97 | **5.63** | 6.00 | 7.65 | 8.71 |
+| 8 x 510 | 631.6 / 636.6 | 634.2 / 634.2 | 77.91 | 19.75 | **19.52** | 92.84 | 92.14 |
+| 32 mixed | 254.9 / 255.4 | 253.0 / 253.0 | 82.27 | **24.53** | 24.56 | 49.92 | 50.68 |
+| 8 mixed | 634.9 / 635.3 | 633.3 / 633.6 | 79.78 | **23.22** | 23.53 | 38.72 | 38.25 |
+
+bge-base Q8_0 GGUF (ours, eager / plan): 9.81 / 9.96 ms for one text, 24.5 /
+25.0 for 32, 27.8 / 28.4 for 8 x 56, 92.7 / 92.8 for 1 x 510, 699 / 697 for
+8 x 510, 325 / 324 for 32 mixed and 699 / 700 for 8 mixed: slower than F32
+at every shape (the Q8_0 projections dequantize on the fly), and the same
+attention.
+
+ms-marco-MiniLM-L-6-v2 (eager; plan identical outputs; with the token-type
+fix and the batch bound):
+
+| Request | Eager | Plan | PyTorch fp32 | PyTorch fp16 | llama.cpp F32 |
+|---|---|---|---|---|---|
+| 1 pair | 2.61 / 3.91 | 4.09 / 2.62 | 1.17 | **1.01** | 1.30 |
+| 32 pairs | 7.46 / 7.40 | 7.66 / 7.51 | 4.83 | **2.65** | 8.63 |
+| 8 x 56 | 9.37 / 9.24 | 9.35 / 9.36 | 3.98 | **2.74** | 3.27 |
+| 8 x 510 | 286.4 / 286.5 | 286.1 / 286.2 | 17.21 | **7.00** | |
+| 32 mixed | 95.8 / 96.1 | 95.4 / 95.7 | | | |
+
+Our scores equal the sigmoid of PyTorch fp32's logits within 1.2e-7 to
+1.2e-6 on CUDA.
+
+Device memory (nvidia-smi, the worker, after all shapes): all-MiniLM-L6-v2
+485 MiB eager, 515 planned; bge-base 1,027 and 1,085; its Q8_0 GGUF 816
+and 874; ms-marco 393 and 437. PyTorch's reserved peak: 224 to 232 MiB
+(all-MiniLM-L6-v2 fp32), 668 to 728 (bge-base fp32), 348 to 356 (bge-base
+fp16); llama.cpp's server 776 MiB (bge-base F16) to 912 (F32), 3.7 GiB for
+the small models (32 slots of 1,024 tokens).
+
+#### Tests
+
+Debug: `zig build test-plan -Dstrip=true -- --test-filter "plan compute"` on
+stinkbug (Metal) ran 132 tests, 117 passed, 15 skipped, none failed;
+`zig build test-embeddinggemma2 -Dstrip=true -- --test-filter "cross encoder"
+--test-filter "BERT cross-encoder" --test-filter "native CLIP and CLAP expose"`
+ran 7 tests, all passed (new: a BERT cross-encoder takes token types and an
+embedder does not; cross-encoder batches bounded by padded tokens);
+`zig build test-tile-kernels -Dstrip=true` on the laptop ran 109 tests, all
+passed. `zig build check -Dstrip=true` with and without `-Dcuda=true` passes
+at the final tree; the CUDA test binary was not run (the vendor attention's
+mask test is CPU-only and compiles with the CUDA tests).
+
+#### Not done
+
+- **CUDA attention.** The generic kernel is 88 to 94 percent of the long
+  forwards and 10 to 30 times PyTorch's; the opt-in vendor path (above) is
+  the stopgap. A key-tiled F32 attention description (16 or more queries a
+  block sharing K/V tiles, online softmax, key mask, widths 32 and 64) in
+  the CUDA attention family, with the PTX regenerated and the Q4 receipts
+  re-bound on glowworm, is the real fix; it would also let BERT take a CUDA
+  plan default.
+- **CUDA projections** at width 768 (bge-base): 14.6 ms of 22 for 32 texts
+  against 11.6 for PyTorch's whole fp32 forward; not traced beyond the
+  per-op time.
+- **The short requests on both backends** are 1.5 to 4 times the fastest
+  reference (one text: 3.7 ms on Metal against 1.9 for llama.cpp, 4.0 on
+  CUDA against 1.0 for PyTorch). The one-text forward is 15 rows; the time
+  is per-dispatch and per-request overhead, not traced past the per-op
+  profile, which is dominated by submission at that size.
+- **Defaults.** `ANTFLY_METAL_BERT_TENSOR_ATTENTION` and
+  `ANTFLY_CUDA_VENDOR_ATTENTION` are opt-in because their outputs differ in
+  the last bits from the default kernels' (reference-validated, cosine
+  1.000000 to PyTorch fp32). Making them the default is a decision for the
+  owner; on Metal it would put every BERT row within 1.3 times PyTorch fp16
+  and ahead of PyTorch fp32 at bge-base's long rows.
+- **Quantized BERT** is slower than F32 on both backends (the eager Metal
+  encoder mirrors dequantized F16, CUDA dequantizes per projection) and
+  uses more memory than llama.cpp's; not worked on.
+- **CUDA plans are never relaunched** ("static segment did not relaunch"),
+  so each request captures and updates its graphs; not traced.
+- The bge-base eager Metal footprint (1.1 GiB against 0.7 planned) and
+  planned rerankers' different hash at 32 pairs were not traced.
+- BGE-M3, ModernBERT and NomicBERT checkpoints are on no host; not measured.
+
 ## Whisper on Metal: failed windows, a half cross-attention cache, base and medium, concurrency, 2026-12-26
 
 One M4 Max (36 GB, shared; load average 2 to 9 while timing, noted per
