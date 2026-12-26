@@ -4437,6 +4437,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
                 index_name="profiles",
                 envelope_sha256=row["envelope_sha256"],
             )
+            row["manifest_sha256"] = item["manifest_sha256"] = "ac" * 32
             row.update(lsm_scope=item["lsm_scope"], index_name=item["index_name"])
         copies.append(row)
 
@@ -4448,6 +4449,14 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         return evidence.reconcile(write(), lambda: now)
 
     assert reconcile()["status"] == evidence.CLEAR
+    if index and change == "manifest":
+        row["manifest_sha256"] = "bc" * 32
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item["manifest_sha256"] = row["manifest_sha256"]
+        # Even matching inventory and receipt cannot supply two manifest
+        # digests for mirrors of the same authenticated checkpoint.
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item["manifest_sha256"] = row["manifest_sha256"] = "ac" * 32
     if index == "graph_forward" and change == "mirror":
         # A mirrored checkpoint cannot change direction, even if both the
         # inventory and the corresponding report claim the new scope.
@@ -11413,7 +11422,11 @@ def test_mounted_checkpoint_replays_native_commitment(
         status="verified_other_key",
     )
     if index:
-        identity = dict(lsm_scope="graph_reverse", index_name="profiles")
+        identity = dict(
+            lsm_scope="graph_reverse",
+            index_name="profiles",
+            manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        )
         item.update(
             envelope=scope + "/directory.key",
             envelope_sha256=original["expected_sha256"],
@@ -11466,7 +11479,11 @@ def test_mounted_checkpoint_replays_native_commitment(
     elif fault == "duplicate":
         proof["run_ids"][1] = 31
     elif fault == "manifest":
-        manifest.write_bytes(b"other manifest")
+        if index:
+            # Leave the original aggregate and mounted bytes intact.
+            item["manifest_sha256"] = proof["manifest_sha256"] = "fe" * 32
+        else:
+            manifest.write_bytes(b"other manifest")
     elif fault == "run":
         (cut / "runs" / "18.tbl").write_bytes(b"other run")
     elif fault == "extra":

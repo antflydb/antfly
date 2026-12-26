@@ -245,7 +245,9 @@ def verify_directory_checkpoint(
         if not stat.S_ISDIR(root.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
         observed.append((source, file_generation(root)))
-        paths = [envelope, source / "manifest.bin"]
+        manifest = source / "manifest.bin"
+        component = manifest if is_index else envelope
+        paths = [envelope, manifest]
         runs = source / "runs"
         try:
             run_directory = runs.lstat()
@@ -265,8 +267,8 @@ def verify_directory_checkpoint(
             if args.max_input_bytes is not None and total > args.max_input_bytes:
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             observed.append((path, file_generation(info)))
-            if path == envelope:
-                envelope_pin = observed[-1]
+            if path == component:
+                component_pin = observed[-1]
         command = [
             args.antfly,
             "storage",
@@ -285,11 +287,9 @@ def verify_directory_checkpoint(
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
         report = native_report(command, args.timeout)
-        # The primary checkpoint digest covers its embedded directory.key.
-        # Record that component separately while its file generation is pinned
-        # so the fleet verifier can join it to independently audited copies.
-        if not is_index:
-            envelope_digest = digest_pinned([envelope_pin])
+        # Pin the component needed by rolling recovery while the native
+        # verifier's aggregate inputs are still held at the same generation.
+        component_digest = digest_pinned([component_pin])
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:
@@ -297,9 +297,10 @@ def verify_directory_checkpoint(
         if (
             report["sha256"] != copy["sha256"]
             or (is_index and report["envelope_sha256"] != copy["envelope_sha256"])
+            or (is_index and copy["manifest_sha256"] != component_digest)
             or (
                 not is_index
-                and report.get("envelope_sha256", envelope_digest) != envelope_digest
+                and report.get("envelope_sha256", component_digest) != component_digest
             )
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
@@ -353,12 +354,14 @@ def verify_directory_checkpoint(
             "run_cipher_counts": counts,
             **order,
             **(
-                {
-                    field: report[field]
-                    for field in ("envelope_sha256", "lsm_scope", "index_name")
-                }
+                dict(
+                    manifest_sha256=component_digest,
+                    envelope_sha256=report["envelope_sha256"],
+                    lsm_scope=report["lsm_scope"],
+                    index_name=report["index_name"],
+                )
                 if is_index
-                else {"envelope_sha256": envelope_digest}
+                else {"envelope_sha256": component_digest}
             ),
         },
     )

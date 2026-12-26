@@ -451,6 +451,7 @@ def inventory(raw):
             "directory_primary_checkpoint": ("owner",),
             "directory_index_checkpoint": (
                 "owner",
+                "manifest_sha256",
                 "envelope",
                 "envelope_sha256",
                 "lsm_scope",
@@ -628,10 +629,11 @@ def inventory(raw):
                 raise ValueError(f"invalid index name at index {i}")
             if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")
-        if fmt == "directory_index_checkpoint" and not re.fullmatch(
-            "[0-9a-f]{64}", copy["envelope_sha256"]
+        if fmt == "directory_index_checkpoint" and any(
+            not re.fullmatch("[0-9a-f]{64}", copy[field])
+            for field in ("envelope_sha256", "manifest_sha256")
         ):
-            raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
+            raise ValueError(f"invalid index checkpoint digest at index {i}")
         if "lsm_scope" in copy:
             if not valid_lsm_scope(copy):
                 raise ValueError(f"invalid index LSM scope at index {i}")

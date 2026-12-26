@@ -1380,7 +1380,6 @@ def test_restart_rechecks_frozen_wal_controls(
     voter, tmp_path, journal, change, monkeypatch
 ):
     from recovery.generations import current_generations
-    from recovery.restart_files import RestartFiles
 
     _, group, collect = voter
     frozen, _, _ = history(group)
@@ -1403,34 +1402,7 @@ def test_restart_rechecks_frozen_wal_controls(
             row for row in rows if Path(row["path"]) == store / "wal.protection"
         )
         marker["envelope"] = str(group / "table-db/directory.key")
-    inventory = tmp_path / "frozen.json"
-    inventory.write_text(json.dumps(document))
-    scope = dict(
-        id="disk",
-        audit="retained-backup-keys",
-        inventory=inventory.name,
-        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
-    )
-    files = RestartFiles(tmp_path, [scope])
-    index = {
-        "key": [
-            dict(
-                cluster="cluster",
-                voter="4",
-                scope_id="disk",
-                ref=row["ref"],
-                envelope_sha256=row["sha256"],
-                retained="frozen" in Path(row["path"]).relative_to(group).as_posix(),
-            )
-            for row in rows
-            if row["format"] == "directory_key"
-            and Path(row["path"]).is_relative_to(group)
-            and Path(row["path"]).relative_to(group).parts[0].startswith("table-db")
-        ]
-    }
-
-    def check():
-        return files.check("cluster", ["4"], index)
+    check = frozen_restart_reader(tmp_path, group, document)
 
     if change == "wrong_key":
         with pytest.raises(ValueError, match="differs from approved store"):
@@ -1505,3 +1477,229 @@ def test_frozen_restart_requires_physical_leases_and_enrollment(voter, fault):
         assert not current_generations(pins)
     except FileNotFoundError:
         assert fault.startswith("missing_")
+
+
+def frozen_restart_reader(tmp_path, group, document):
+    from recovery.restart_files import RestartFiles
+
+    rows = document["copies"]
+    inventory = tmp_path / "frozen.json"
+    inventory.write_text(json.dumps(document))
+    scope = dict(
+        id="disk",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [scope])
+    index = {
+        "key": [
+            dict(
+                cluster="cluster",
+                voter="4",
+                scope_id="disk",
+                ref=row["ref"],
+                envelope_sha256=row["sha256"],
+                retained="frozen" in Path(row["path"]).relative_to(group).as_posix(),
+            )
+            for row in rows
+            if row["format"] == "directory_key"
+            and Path(row["path"]).is_relative_to(group)
+            and Path(row["path"]).relative_to(group).parts[0].startswith("table-db")
+        ]
+    }
+
+    def check():
+        return files.check("cluster", ["4"], index)
+
+    return check
+
+
+@pytest.mark.parametrize("generation", ["import", "image", "archive"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "repair",
+        "locator",
+        "directory_marker",
+        "manifest",
+        "generation",
+        "graph",
+        "sparse",
+        "text",
+        "new",
+        "unlisted",
+        "missing",
+        "wrong_owner",
+        "swapped",
+        "link",
+    ],
+)
+def test_restart_frozen_index_publication(voter, tmp_path, generation, fault):
+    from recovery.generations import current_generations
+    from recovery.index_controls import ROOT_POINTER, GENERATION, REPAIR
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    primary = {"import": frozen, "image": image, "archive": archive}[generation]
+    shadow = primary / ".repair-shadow-12-0/indexes/links"
+    graph = shadow / "forward"
+    sparse = primary / "indexes/terms"
+    text = primary / "indexes/body/wal"
+    targets = {
+        "repair": primary / REPAIR,
+        "locator": primary / "indexes/links" / ROOT_POINTER,
+        "manifest": graph / "manifest.bin",
+        "generation": shadow / GENERATION,
+        "graph": graph / "wal.protection",
+        "sparse": sparse / "wal/index",
+        "text": text / "wal/replay.index",
+    }
+    for name in ("repair", "locator", "generation"):
+        targets[name].parent.mkdir(parents=True, exist_ok=True)
+        targets[name].write_bytes(name.encode())
+    for store in (graph, sparse, text):
+        (store / "wal").mkdir(parents=True)
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "wal/index").write_bytes(bytes(68))
+    targets["text"].write_bytes(bytes(84))
+    generation_marker = shadow.parent / ".antfly-generation-directory"
+    generation_marker.touch()
+    targets["manifest"].write_bytes(b"AFDMCK04" + bytes(80))
+    document = collect()
+    rows = document["copies"]
+    row = next(r for r in rows if Path(r["path"]) == targets["graph"])
+    if fault == "unlisted":
+        rows.remove(row)
+    elif fault == "wrong_owner":
+        row["envelope"] = str(group / "table-db/directory.key")
+    elif fault == "swapped":
+        row["envelope_sha256"] = "ab" * 32
+    check = frozen_restart_reader(tmp_path, group, document)
+    if fault in ("unlisted", "wrong_owner", "swapped"):
+        with pytest.raises(
+            ValueError, match="unlisted frozen index|differs from audited primary"
+        ):
+            check()
+        return
+
+    # Active publication on the live table is independent of a retained cut.
+    check()
+    (group / "table-db" / REPAIR).write_bytes(b"new live checkpoint")
+    pins = check()
+    assert set(targets.values()) <= {path for path, _ in pins}
+    if fault == "new":
+        (graph / "wal/checkpoint.index").write_bytes(bytes(68))
+    elif fault == "missing":
+        targets["generation"].unlink()
+    elif fault == "directory_marker":
+        generation_marker.write_bytes(b"changed")
+        assert not current_generations(pins)
+    elif fault == "link":
+        graph.rename(shadow / "former")
+        graph.symlink_to(shadow / "former", target_is_directory=True)
+    else:
+        target = targets[fault]
+        target.write_bytes(b"x" * target.stat().st_size)
+        assert not current_generations(pins)
+    with pytest.raises(ValueError, match="frozen index|differs from audit"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "change", ["posting", "authority", "source", "new", "duplicate", "wrong_profile"]
+)
+def test_frozen_restart_rechecks_vector_controls(voter, tmp_path, change):
+    from recovery.generations import current_generations
+    from recovery.index_controls import native_member
+
+    _, group, collect = voter
+    _, image, _ = history(group)
+    document = collect()
+    rows = document["copies"]
+    key = next(row for row in rows if Path(row["path"]) == image / "directory.key")
+    shadow = image / ".repair-shadow-9-1"
+    posting = shadow / "indexes/profiles/posting-segments/CURRENT"
+    source = shadow / "source-vectors/SOURCE_CHECKPOINT"
+    authority = posting.with_name("AUTHORITY")
+    for path in (posting, source, authority):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(32))
+    # Pin the same control identities used by native vector collection.
+    for path in (source, posting):
+        row = dict(
+            **native_member(path),
+            ref=path.name,
+            path=str(path),
+            envelope=key["path"],
+            envelope_sha256=key["sha256"],
+            owner=key["owner"],
+            recovery_profile=key["recovery_profile"],
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        if path == posting:
+            row.update(
+                index_name="profiles",
+                authority_sha256=hashlib.sha256(authority.read_bytes()).hexdigest(),
+            )
+        rows.append(row)
+    if change == "duplicate":
+        rows.append(dict(rows[-1], ref="other"))
+    elif change == "wrong_profile":
+        rows[-1]["recovery_profile"] = "other"
+    check = frozen_restart_reader(tmp_path, group, document)
+    if change in ("duplicate", "wrong_profile"):
+        with pytest.raises(
+            ValueError, match="duplicate restart|differs from audited primary"
+        ):
+            check()
+        return
+    pins = check()
+    assert {posting, authority, source} <= {path for path, _ in pins}
+    target = {
+        "posting": posting,
+        "authority": authority,
+        "source": source,
+        "new": source.with_name("GC_DEADLINE"),
+    }[change]
+    target.write_bytes(b"x" * 32)
+    assert not current_generations(pins)
+    with pytest.raises(ValueError, match="unlisted frozen index|differs from audit"):
+        check()
+
+
+def test_frozen_restart_observes_sealed_index_manifest(voter, tmp_path, monkeypatch):
+    from collect_vector_inventory import ReplicaIndexes
+    from recovery.generations import current_generations
+
+    _, group, collect = voter
+    _, _, archive = history(group)
+    store = archive / "indexes/graph/reverse"
+    store.mkdir(parents=True)
+    manifest = store / "manifest.bin"
+    manifest.write_bytes(b"AFDMCK04" + bytes(80))
+    # The checkpoint digest is over the aggregate, never the manifest alone.
+    monkeypatch.setattr(ReplicaIndexes, "sealed_digest", lambda *_: "ab" * 32)
+    document = collect()
+    (cut,) = [
+        row
+        for row in document["copies"]
+        if row["format"] == "directory_index_checkpoint"
+    ]
+    digest = cut.pop("manifest_sha256")
+    assert digest == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="requires manifest_sha256"):
+        frozen_restart_reader(tmp_path, group, document)()
+    cut["manifest_sha256"] = "invalid"
+    with pytest.raises(ValueError, match="invalid index checkpoint digest"):
+        frozen_restart_reader(tmp_path, group, document)()
+    cut["manifest_sha256"] = digest
+    check = frozen_restart_reader(tmp_path, group, document)
+    pins = check()
+    manifest.write_bytes(b"x" * 88)
+    assert not current_generations(pins)
+    with pytest.raises(ValueError, match="differs from audit"):
+        check()
+    manifest.unlink()
+    with pytest.raises(ValueError, match="missing frozen index control"):
+        check()

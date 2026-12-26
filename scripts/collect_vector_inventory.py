@@ -266,6 +266,10 @@ class ReplicaIndexes:
             )
             if identity["format"] == "directory_index_checkpoint":
                 digest = self.sealed_digest(path, parent, identity)
+                manifest = path / "manifest.bin"
+                identity["manifest_sha256"] = pin_inventory_file(
+                    manifest, generations[manifest], self.secondary_files
+                )[1]
             else:
                 _, digest = pin_inventory_file(
                     path, generations[path], self.secondary_files

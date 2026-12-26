@@ -1282,8 +1282,12 @@ the conflicting copies have been reconciled and audited again.
 For a sealed index LSM checkpoint, run
 `antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
 Use a `directory_index_checkpoint` inventory entry with `owner`,
-`envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
-`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
+`envelope`, `envelope_sha256`, `lsm_scope`, `index_name`, `manifest_sha256`
+and the reported checkpoint `sha256`. Compute `manifest_sha256` over the
+exact encrypted `manifest.bin` bytes from the same immutable checkpoint.
+The inventory collector records this digest automatically. Regenerate
+inventories and audit reports that lack it before requesting retirement.
+Supported scopes are `text_catalog`, `text_wal`, `sparse`,
 `hbc_compatibility`, `graph_forward`, `graph_reverse` and `change_journal`. The keyring must open the retained parent envelope.
 The verifier binds the scope and name to the evidence and authenticates
 the manifest and every run. Both use AES-256-GCM.

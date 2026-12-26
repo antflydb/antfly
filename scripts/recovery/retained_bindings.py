@@ -345,7 +345,12 @@ def local_copy_bindings(copy):
             ),
         )
         # Compare manifest and run evidence even on key-only audits.
-        for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
+        for field in (
+            "manifest_sha256",
+            "manifest_cipher",
+            "run_cipher_counts",
+            "run_ids",
+        ):
             if field in copy:
                 yield (field, copy["expected_sha256"]), copy[field]
         return

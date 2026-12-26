@@ -31,7 +31,12 @@ from .evidence import (
     unique_fields,
 )
 from .generations import ReservedDirectories, current_generations, path_absent
-from .index_controls import WAL_CONTROLS, WAL_RECEIPTS
+from .index_controls import (
+    WAL_CONTROLS,
+    WAL_RECEIPTS,
+    frozen_index_controls,
+    index_restart_controls,
+)
 from .key_dependency import quepaxa_package_digest, validate_wal_owner
 from .quepaxa import (
     Shard,
@@ -280,6 +285,7 @@ class RestartFiles:
         self.loaded = {}
         self.packages = {}
         self.frozen_controls = {}
+        self.index_controls = {}
         self.cache = {}
         for entry in scopes:
             if entry["audit"] != "retained-backup-keys":
@@ -562,6 +568,17 @@ class RestartFiles:
                     if table:
                         table_groups.add(directory.parents[table["table"].count("/")])
                         primary = directory.parent if table["journal"] else directory
+                        if table["frozen"] and not table["journal"]:
+                            scope = use["scope_id"]
+                            if scope not in self.index_controls:
+                                self.index_controls[scope] = index_restart_controls(
+                                    base, copies.values()
+                                )
+                            controls = self.index_controls[scope].get(path, {})
+                            for control, digest in frozen_index_controls(
+                                base, item, controls, observed
+                            ).items():
+                                expect(control, digest)
                         if table["frozen"] and mutable_table_primary(primary):
                             self._frozen_wal(
                                 use["scope_id"], directory, item, expect, observed

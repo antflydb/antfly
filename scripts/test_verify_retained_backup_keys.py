@@ -1475,7 +1475,17 @@ def test_directory_checkpoint_audits_manifest_and_runs(
                         "format": checkpoint_format,
                         "owner": "primary",
                         "sha256": "ab" * 32,
-                        **({"envelope": envelope.name, **identity} if scope else {}),
+                        **(
+                            {
+                                "envelope": envelope.name,
+                                "manifest_sha256": hashlib.sha256(
+                                    b"manifest"
+                                ).hexdigest(),
+                                **identity,
+                            }
+                            if scope
+                            else {}
+                        ),
                     }
                 ],
             }
@@ -1540,6 +1550,16 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert result["matched_archive_ciphers"] == (
             [retiring] if exit_code == 1 else []
         )
+        if scope:
+            assert result["manifest_sha256"] == hashlib.sha256(b"manifest").hexdigest()
+            # Keep the aggregate receipt unchanged. A different manifest
+            # component must independently fail the pinned-file check.
+            document = json.loads(inventory.read_bytes())
+            document["copies"][0]["manifest_sha256"] = "ff" * 32
+            inventory.write_text(json.dumps(document))
+            assert retention.main([*args, "--retiring-key", "key"]) == 2
+            mismatch = json.loads(capsys.readouterr().out)["copies"][0]
+            assert mismatch["reason"] == "digest_mismatch"
     else:
         assert "run_cipher_counts" not in result
         if mode == "missing_envelope_cipher":
@@ -6914,6 +6934,7 @@ def test_local_checkpoint_mirrors_bind_envelope_and_index_identity(
             )
             item.update(
                 format="directory_index_checkpoint",
+                manifest_sha256=hashlib.sha256(b"manifest").hexdigest(),
                 envelope=str(envelope),
                 envelope_sha256=digest,
                 **identity,

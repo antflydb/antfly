@@ -2287,10 +2287,18 @@ local inventory audit with a CLI that reports `run_ids` in authenticated
 manifest order. The order can differ from numeric and filesystem order.
 Mounted verification streams the encrypted files and recomputes the
 checkpoint digest using the envelope, manifest, run IDs and run digests.
-An index checkpoint also binds the LSM scope and index name. Reaudit old
-reports missing `run_ids` before requesting mounted verification, even for
-a checkpoint with no runs. Offline reconciliation remains available for
-older reports.
+An index checkpoint also binds the LSM scope and index name. Both the
+inventory and the audit report must include the separate `manifest_sha256`
+for each index checkpoint, including offline reconciliation. Regenerate
+both documents if this field is missing. Reaudit reports missing `run_ids`
+before requesting mounted verification, even for a checkpoint with no runs.
+
+Before a rolling restart, the verifier rechecks frozen table index controls
+against that audit, including sealed manifests, publication pointers, repair
+generations, WAL controls, vector checkpoints and posting authorities. Live
+indexes can advance between observations. The restart check reuses the full
+audit for bulk runs and segments. Keep frozen copies immutable throughout
+the rollout.
 
 For `artifact_root` and `pgwire_spool`, the scan recomputes the native
 inventory digest over relative paths and ciphertext digests, including

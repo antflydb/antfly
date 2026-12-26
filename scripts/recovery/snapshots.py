@@ -282,6 +282,8 @@ class MountedCheckpoints:
             # managed_primary_transfer.verifyCheckpointWithAnchor.
             digest = hashlib.sha256()
             if item["format"] == "directory_index_checkpoint":
+                if self.members[root / "manifest.bin"].hex() != item["manifest_sha256"]:
+                    raise ValueError("mounted index manifest differs from audit")
                 digest.update(b"antfly/directory-index-checkpoint/digest/v1\0")
                 digest.update(item["lsm_scope"].encode() + b"\0")
                 digest.update(hashlib.sha256(item["index_name"].encode()).digest())

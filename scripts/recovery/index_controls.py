@@ -853,6 +853,130 @@ def _verify_index_parent(base, parent, item):
         raise ValueError("index member differs from audited primary")
 
 
+def index_restart_controls(base, copies):
+    """Group small publication controls by physical key once per pinned inventory."""
+    groups = defaultdict(dict)
+    for item in copies:
+        fmt = item["format"]
+        if "disposition" in item:
+            continue
+        if fmt == "directory_index_artifact":
+            if item["kind"] not in (
+                "active_index_root",
+                "index_generation",
+                "index_repair",
+            ):
+                continue
+        elif fmt == "directory_manifest_artifact":
+            if "lsm_scope" not in item or (
+                item["kind"] not in WAL_RECEIPTS
+                and item["kind"] not in ("descriptor", "sealed")
+            ):
+                continue
+        elif fmt not in (
+            "directory_index_control",
+            "directory_source_control",
+            "directory_index_checkpoint",
+        ):
+            continue
+        path = base / item["path"]
+        for envelope in secondary_envelopes(path):
+            members = groups[envelope]
+            if path in members:
+                raise ValueError("duplicate restart index control")
+            members[path] = item
+    return groups
+
+
+def frozen_index_controls(base, key, controls, observed):
+    """Reconcile control locations without listing payload or segment lanes."""
+    root = (base / key["path"]).parent
+    expected = {}
+    for path, item in controls.items():
+        _verify_index_parent(base, key, item)
+        if item["format"] == "directory_index_checkpoint":
+            # The aggregate digest includes all runs. The full audit pins
+            # the manifest separately so restart needs only this control.
+            expected[path / "manifest.bin"] = item["manifest_sha256"]
+        else:
+            expected[path] = item["sha256"]
+        if "authority_sha256" in item:
+            expected[path.with_name("AUTHORITY")] = item["authority_sha256"]
+
+    def directory(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # The pinned parent listing covers new children.
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid frozen index directory")
+        observed.add((path, file_generation(info)))
+        return True
+
+    def check(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or path not in expected:
+            raise ValueError("unlisted frozen index control")
+        found.add(path)
+
+    def vector(path):
+        if directory(path):
+            check(path / "CURRENT")
+            if path.name == "posting-segments":
+                check(path / "AUTHORITY")
+            elif path.name == "source-vectors":
+                for name in SOURCE_CONTROL_NAMES:
+                    check(path / name)
+
+    def store(path):
+        check(path / "manifest.bin")
+        check(path / "wal.protection")
+        if directory(path / "wal"):
+            for name in WAL_CONTROLS:
+                check(path / "wal" / name)
+
+    found = set()
+    if not directory(root):
+        raise ValueError("missing frozen index primary")
+    roots = [root]
+    for path in root.iterdir():
+        if repair_candidate(path.name):
+            check(path)
+        elif path.name.startswith(".repair-shadow-") and directory(path):
+            roots.append(path)
+    for parent in roots:
+        for name in ("vector-blocks", "source-vectors"):
+            vector(parent / name)
+        indexes = parent / "indexes"
+        if not directory(indexes):
+            continue
+        for index in indexes.iterdir():
+            if index.name == ".antfly-generation-directory":
+                marker = index.lstat()
+                if parent == root or not stat.S_ISREG(marker.st_mode) or marker.st_size:
+                    raise ValueError("invalid frozen index generation marker")
+                observed.add((index, file_generation(marker)))
+                continue
+            if not directory(index):
+                raise ValueError("changed frozen index directory")
+            check(index / ROOT_POINTER)
+            check(index / GENERATION)
+            for name in INDEX_DIRECTORIES:
+                vector(index / name)
+            store(index)
+            for name in LSM_SUBDIRECTORIES:
+                child = index / name
+                if directory(child):
+                    store(child)
+    if found != expected.keys():
+        raise ValueError("missing frozen index control")
+    return expected
+
+
 def _check_leann_identity(item, relative, sealed):
     # Sealed snapshots name both authenticated writer roles leann.store.
     # A retained live generation preserves the original writer filename.

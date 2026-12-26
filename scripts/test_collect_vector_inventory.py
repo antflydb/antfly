@@ -799,6 +799,26 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     assert required == {row["ref"] for row in copies if row["owner"] == "retained"}
     fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
 
+    # The retained table owns its posting authority even when the live
+    # table has an index with the same name and generation.
+    from recovery.index_controls import frozen_index_controls, index_restart_controls
+
+    members = index_restart_controls(root, copies)[frozen / "directory.key"]
+    pinned = frozen_index_controls(root, primaries[frozen], members, set())
+    (posting,) = [
+        path
+        for path in pinned
+        if path.name == "CURRENT" and path.parent.name == "posting-segments"
+    ]
+    assert posting.with_name("AUTHORITY") in pinned
+    assert frozen / "vector-blocks/CURRENT" in pinned
+    assert all(path.is_relative_to(frozen) for path in pinned)
+    assert all(
+        collector.file_sha256(path).hex() == digest for path, digest in pinned.items()
+    )
+    with pytest.raises(ValueError, match="differs from audited primary"):
+        frozen_index_controls(root, primaries[primary], members, set())
+
 
 def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
     root = tmp_path.resolve()
