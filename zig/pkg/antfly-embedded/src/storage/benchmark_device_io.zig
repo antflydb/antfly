@@ -20,6 +20,30 @@ const std = @import("std");
 /// report independently. These are charged bytes, not device request counts.
 pub const Maintenance = struct {
     const platform = @import("antfly_platform");
+    const Manager = @import("resource_manager.zig").ResourceManager;
+    /// Label the selected branch of the outer step. It can include mandatory
+    /// pressure relief and publication. Never add a second, nested I/O span.
+    pub const Work = enum { cleanup, manifest, wal, reconcile, bulk, flush, compaction };
+    const Memory = struct {
+        anonymous: ?u64 = null,
+        charged: ?u64 = null,
+        cache: ?u64 = null,
+        scratch: ?u64 = null,
+
+        fn sample(manager: ?*Manager) Memory {
+            const proc = platform.process_memory.snapshot();
+            var result: Memory = .{ .anonymous = if (proc.available) proc.anonymous_bytes else null };
+            const m = manager orelse return result;
+            if (!m.mutex.tryLock()) return result;
+            defer m.mutex.unlock();
+            result.charged = m.memory.used_bytes;
+            const Slice = @import("resource_manager.zig").Slice;
+            result.cache = m.slices[@backingInt(Slice.lsm_block_table_cache)].used_bytes;
+            result.scratch = m.lifetimes.current.load(.monotonic);
+            return result;
+        }
+    };
+    const Detail = struct { work: Work = .cleanup, before: Memory, after: Memory = .{} };
     const Kind = enum { posting_checkpoint, posting_rebase, vector_checkpoint, text_merge, lsm, source, posting_refresh };
     const Counters = struct {
         reads: u64,
@@ -41,6 +65,21 @@ pub const Maintenance = struct {
     kind: Kind,
     before: Counters,
     start_unix_ns: u64,
+    manager: ?*Manager = null,
+    lsm: ?Detail = null,
+
+    pub fn beginLsm(manager: ?*Manager) ?Maintenance {
+        var trace = begin(.lsm) orelse return null;
+        trace.manager = manager;
+        trace.lsm = .{ .before = Memory.sample(manager) };
+        trace.before = Counters.capture();
+        trace.start_unix_ns = platform.time.realtimeNs();
+        return trace;
+    }
+
+    pub fn select(trace: *?Maintenance, work: Work) void {
+        if (trace.*) |*t| t.lsm.?.work = work;
+    }
 
     pub fn begin(kind: Kind) ?Maintenance {
         if (comptime @import("builtin").os.tag != .linux) return null;
@@ -56,14 +95,17 @@ pub const Maintenance = struct {
         const now = Counters.capture();
         const end = platform.time.realtimeNs();
         if (std.meta.eql(self.before, now)) return;
+        var lsm = self.lsm;
+        if (lsm) |*detail| detail.after = Memory.sample(self.manager);
         std.debug.print("maintenance_io {f}\n", .{std.json.fmt(.{
             .kind = @tagName(self.kind),
+            .lsm = lsm,
             .start_unix_ns = self.start_unix_ns,
             .end_unix_ns = end,
             .thread_read_bytes = now.reads -| self.before.reads,
             .thread_written_bytes = now.writes -| self.before.writes,
             .major_faults = now.faults -| self.before.faults,
-        }, .{})});
+        }, .{ .emit_null_optional_fields = false })});
     }
 };
 

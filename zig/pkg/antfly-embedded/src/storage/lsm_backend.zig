@@ -49,6 +49,7 @@ const managed_directory = @import("lsm_backend/managed_directory.zig");
 const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
 const resource_manager_mod = @import("resource_manager.zig");
+const MaintenanceTrace = @import("benchmark_device_io.zig").Maintenance;
 const platform_time = @import("antfly_platform").time;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -3624,41 +3625,41 @@ pub const Backend = struct {
     }
 
     pub fn runMaintenanceStep(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
-        return try self.runMaintenanceStepLocked(false);
+        return try self.runMaintenanceStepLocked(false, &maintenance_io);
     }
 
     /// An explicitly requested rewrite must make progress under sustained
     /// query traffic. It still uses ordinary I/O/memory admission and yields
     /// inside streaming work; only the optional idle-grace deferral is bypassed.
     pub fn runValueReclamationStep(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
-        return try self.runMaintenanceStepLocked(true);
+        return try self.runMaintenanceStepLocked(true, &maintenance_io);
     }
 
     pub fn runMaintenanceStepBestEffort(self: *Backend) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
-        return try self.runMaintenanceStepLocked(false);
+        return try self.runMaintenanceStepLocked(false, &maintenance_io);
     }
 
     /// Keep the readiness recheck, attempt, and any stale-debt refresh in
     /// the same lock acquisition. Contention never falls through to scoring.
     pub fn runReadyMaintenanceStepBestEffort(self: *Backend, due_only: bool) !bool {
-        const maintenance_io = @import("benchmark_device_io.zig").Maintenance.begin(.lsm);
+        var maintenance_io = MaintenanceTrace.beginLsm(self.options.resource_manager);
         defer if (maintenance_io) |trace| trace.finish();
         if (!self.mu.tryLock()) return false;
         defer self.unlockWithReclamation();
         if (self.readyMaintenanceScoreLocked(due_only) == 0) return false;
-        const progressed = try self.runMaintenanceStepLocked(false);
+        const progressed = try self.runMaintenanceStepLocked(false, &maintenance_io);
         if (!progressed and self.maintenanceDebtHint() != 0) {
             _ = self.refreshCachedMaintenanceHintLocked();
         }
@@ -3673,7 +3674,7 @@ pub const Backend = struct {
         self.last_wal_retention_enforce_ns = 0;
     }
 
-    fn runMaintenanceStepLocked(self: *Backend, required_gc: bool) !bool {
+    fn runMaintenanceStepLocked(self: *Backend, required_gc: bool, trace: *?MaintenanceTrace) !bool {
         // Cleanup is safe even after a durability fence or under pressure.
         // The unlock path executes one bounded FIFO reclamation turn.
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return true;
@@ -3696,9 +3697,11 @@ pub const Backend = struct {
         const bulk_retired = self.retireUnneededBulkPlanLocked();
         compaction_mod.retireObsoleteAdmissions(self);
         if (!self.manifest_checkpoint_build_in_flight and self.manifest_journal.sequence != null and self.manifest_journal.checkpointDue()) {
+            MaintenanceTrace.select(trace, .manifest);
             return try self.manifest_journal.runCheckpoint(self);
         }
         if (self.wal_checkpoint_pending and self.walCheckpointRetryDueLocked()) {
+            MaintenanceTrace.select(trace, .wal);
             if (try self.runWalPressureMaintenanceStepLocked()) return true;
         }
         self.maintenance_io_budget_remaining = if (self.options.background_io_budget_bytes > 0)
@@ -3712,6 +3715,7 @@ pub const Backend = struct {
         if (self.tombstone_reconcile_turn % 2 == 1 and !self.tombstone_reconcile_in_flight and
             (self.tombstoneReconcileDelayLocked() orelse 1) == 0)
         {
+            MaintenanceTrace.select(trace, .reconcile);
             return try compaction_mod.reconcileTombstonesStep(self);
         }
         // Ordinary leveled compaction remains deferred during bulk ingest, but
@@ -3721,6 +3725,7 @@ pub const Backend = struct {
         if (self.bulkIngestActive()) {
             if (!self.bulkTieredL0MaintenanceDueLocked() or self.optionalMaintenanceDeferredLocked())
                 return bulk_retired or (self.tombstoneReconcileDelayLocked() orelse 1) == 0;
+            MaintenanceTrace.select(trace, .bulk);
             const compacted = try compaction_mod.compactBulkL0TierScheduledBeforeSequence(
                 Backend,
                 self,
@@ -3741,6 +3746,7 @@ pub const Backend = struct {
         const before_obsolete_paths = self.obsolete_paths.count();
 
         if (self.root_dir != null and self.hasReclaimableObsoletePathsLocked()) {
+            MaintenanceTrace.select(trace, .manifest);
             try self.persistManifestLocked();
             _ = self.refreshCachedMaintenanceHintLocked();
             return self.write_stats.manifest_writes != before_manifest_writes or
@@ -3755,6 +3761,7 @@ pub const Backend = struct {
             mutable_size_flush_required or
             mutable_wal_flush_required;
         const immutable_flush_required = self.shouldFlushImmutableForIdleLocked();
+        MaintenanceTrace.select(trace, .flush);
         if (mutable_flush_required) {
             try self.rotateMutableToImmutable();
         }
@@ -3771,6 +3778,7 @@ pub const Backend = struct {
                 immutable_flush_required;
             _ = try self.flushImmutableMemtableWindow(force_partial_window);
         } else {
+            MaintenanceTrace.select(trace, .compaction);
             const score = self.maintenanceScoreLocked();
             // Compare L0 pressure against every lower level even when L0 is
             // above its soft bound. The old L0-only branch bypassed normalized

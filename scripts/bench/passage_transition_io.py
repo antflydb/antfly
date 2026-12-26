@@ -94,6 +94,35 @@ def transition_io(lines, maintenance=None):
     return windows
 
 
+def add_lsm_detail(group, event):
+    detail = event["lsm"]
+    work = detail.get("work")
+    if work not in (
+        "cleanup",
+        "manifest",
+        "wal",
+        "reconcile",
+        "bulk",
+        "flush",
+        "compaction",
+    ):
+        raise ValueError("unknown LSM maintenance work")
+    part = group.setdefault("by_work", {}).setdefault(work, {"operations": 0})
+    part["operations"] += 1
+    for key in ("thread_read_bytes", "thread_written_bytes", "major_faults"):
+        part[key] = part.get(key, 0) + metric(event, key)
+    # Process gauges can overlap across workers. Retain the largest observed
+    # change within one span, never a sum over simultaneous intervals.
+    for key in ("anonymous", "charged", "cache", "scratch"):
+        if key not in detail["before"] or key not in detail["after"]:
+            continue
+        delta = metric(detail["after"], key) - metric(detail["before"], key)
+        gauge = part.setdefault(key, dict(samples=0, min_delta=delta, max_delta=delta))
+        gauge["samples"] += 1
+        gauge["min_delta"] = min(gauge["min_delta"], delta)
+        gauge["max_delta"] = max(gauge["max_delta"], delta)
+
+
 def maintenance_summary(lines, bounds):
     """Attribute whole same-thread spans, retaining boundary crossings separately."""
     timeline = []
@@ -141,6 +170,8 @@ def maintenance_summary(lines, bounds):
         group["operations"] += 1
         for key in ("thread_read_bytes", "thread_written_bytes", "major_faults"):
             group[key] = group.get(key, 0) + metric(event, key)
+        if kind == "lsm" and "lsm" in event:
+            add_lsm_detail(group, event)
     if not seen:
         raise ValueError("no maintenance I/O events recorded")
     return groups

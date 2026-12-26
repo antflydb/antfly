@@ -20,6 +20,35 @@ from passage_transition_io import maintenance_summary, transition_io, verify_int
 
 
 class PhaseTests(unittest.TestCase):
+    def test_lsm_paths_do_not_double_count_shared_memory_or_device_bytes(self):
+        def sample(a, b):
+            return "maintenance_io " + json.dumps(
+                dict(
+                    kind="lsm",
+                    start_unix_ns=3,
+                    end_unix_ns=9,
+                    thread_read_bytes=123,
+                    thread_written_bytes=1,
+                    major_faults=0,
+                    lsm=dict(work="compaction", before=a, after=b),
+                )
+            )
+
+        events = [
+            sample(dict(anonymous=1), dict(anonymous=9, cache=4)),
+            sample(dict(anonymous=3), dict(anonymous=1)),
+        ]
+        data = maintenance_summary(events, {"quiet": (1, 10)})["quiet"]["lsm"]
+        self.assertEqual(data["thread_read_bytes"], 246)
+        work = data["by_work"]["compaction"]
+        self.assertEqual(work["thread_read_bytes"], 246)
+        self.assertEqual(work["anonymous"], dict(samples=2, min_delta=-2, max_delta=8))
+        self.assertNotIn("cache", work)
+        with self.assertRaises(ValueError):
+            maintenance_summary(
+                [events[0].replace("compaction", "unknown")], {"quiet": (1, 10)}
+            )
+
     def test_whole_operations_and_crossing_are_disjoint(self):
         def event(begin, end, kind="lsm"):
             return "worker maintenance_io " + json.dumps(

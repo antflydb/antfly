@@ -97,6 +97,10 @@ pub const Ledger = struct {
     sampled_ns: Atomic = .init(0),
     admission_level: Atomic = .init(0),
     adaptive_blocks: bool = false,
+    merge_scratch: bool = false,
+    // Only the synthetic observer can opt its counting wrapper into the
+    // separate page ledger. Never bypass a quota or failing allocator.
+    test_merge_parent: if (builtin.is_test) ?Allocator else void = if (builtin.is_test) null else {},
     flex_windows: bool = false,
     io_signal: bool = false,
     enabled: [3]bool = @splat(false),
@@ -113,6 +117,7 @@ pub const Ledger = struct {
         return .{
             .io_signal = perf.enabled("ANTFLY_EXPERIMENT_IO_PRESSURE"),
             .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
+            .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
             .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH") orelse all,
@@ -286,11 +291,43 @@ pub const Region = struct {
     }
 
     pub fn init(manager: ?*rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
+        if (manager == null or !manager.?.lifetimes.enabled[@backingInt(domain)]) return .{ .fallback = parent };
+        return acquire(manager.?, domain, parent, requested);
+    }
+
+    /// One reservation per merge. Each input keeps a decoded block alive while
+    /// the heap advances its peers, so a single shared bump pointer is unsafe.
+    pub fn forMerge(manager: ?*rm.ResourceManager, parent: Allocator, streams: usize) Region {
         const ordinary: Region = .{ .fallback = parent };
         const m = manager orelse return ordinary;
+        if (!m.lifetimes.merge_scratch or streams == 0) return ordinary;
+        if (!canRedirect(parent)) {
+            if (!builtin.is_test) return ordinary;
+            const observer = m.lifetimes.test_merge_parent orelse return ordinary;
+            if (observer.vtable != parent.vtable or observer.ptr != parent.ptr) return ordinary;
+        }
+        return acquire(m, .checkpoint, parent, streams *| (128 * KiB));
+    }
+
+    /// A view borrows the parent's pages and spill counters. It owns no
+    /// reservation. The parent must outlive all views and cannot allocate
+    /// from or reset the buffer while the views are in use.
+    pub fn mergeStream(self: *const Region, index: usize, streams: usize) ?Region {
+        if (self.usage == null) return null;
+        std.debug.assert(index < streams);
+        const stride = self.buffer.buffer.len / streams;
+        return .{
+            .fallback = self.fallback,
+            .buffer = .init(self.buffer.buffer[index * stride ..][0..stride]),
+            .usage = self.usage,
+        };
+    }
+
+    fn acquire(m: *rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
+        const ordinary: Region = .{ .fallback = parent };
         const ledger = &m.lifetimes;
         const i = @backingInt(domain);
-        if (!ledger.enabled[i] or requested == 0) return ordinary;
+        if (requested == 0) return ordinary;
         const usage = &ledger.usage[i];
         var accepted = false;
         defer if (!accepted) {

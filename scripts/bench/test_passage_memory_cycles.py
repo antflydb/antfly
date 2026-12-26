@@ -28,6 +28,7 @@ from passage_memory_cycles import (
     exact_matches,
     history_summary,
     main,
+    merge_environment,
     ordinal_environment,
     paired_admission,
     pressure_counts,
@@ -68,6 +69,22 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_merge_flags_are_independent_in_all_four_cases(self):
+        reads = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
+        scratch = "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"
+        inherited = {reads: "1", scratch: "1", "other": "keep"}
+        for name, x, y in (
+            ("collect", "0", "0"),
+            ("merge_reads", "1", "0"),
+            ("merge_scratch", "0", "1"),
+            ("merge_both", "1", "1"),
+        ):
+            self.assertEqual(
+                merge_environment(inherited, name),
+                {reads: x, scratch: y, "other": "keep"},
+            )
+        self.assertEqual(inherited[scratch], "1")
+
     def test_order_check_skips_non_dense_cases_and_compares_all_dense_cases(self):
         def response(order, held_out=None):
             samples = receipt()
