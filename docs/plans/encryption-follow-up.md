@@ -1709,3 +1709,27 @@ before touching mounted files. It rejects duplicated roles, mismatched
 packages or generations, zero digest placeholders and empty package
 digests. Optional role removal is detectable against the original
 approved plan. A replacement plan alone cannot prove prior presence.
+
+### Native restore interruptions, semantic admission and SQL binary codecs
+
+After merging main through `18c8f10f4b`, native restore tests at
+`edbb745b6e` and `2b3f0cf970` covered a process exit between directory
+syncs, a partial first write followed by ENOSPC, and a short return
+from the writer. Metadata and blob retries reuse the persisted prefix.
+The retained-backup suite passed 820 tests with prebuilt artifacts.
+
+At `9390a3d77e`, authenticated public semantic queries check the selected
+index's source grants before invoking the query embedder. The full query
+still checks grants after embedding. Before this change, a denied retry
+could send caller-supplied query text to the embedder. The Raft probe
+observed a 403 and no downstream reranking. All 31 artifact HTTP tests
+and 65 authorization architecture checks passed. The new bearer and
+password retry scenario still needs a rebuilt CLI on Raft and QuePaxa.
+
+At `9f58e3c7fb`, 59 pgcrypto and 20 managed relation tests passed.
+The SQL and HTTP tests used Zig Debug on spiderbeetle with
+`-Dstrip=true -Dcpu=baseline -Dmetal=false -Dcuda=false -j1`.
+PostgreSQL 18.7 supplied reference cases for hex, base64 and escape,
+including wrapping, padding, malformed input and strict NULL behavior.
+Running those reference comparisons against Antfly over pgwire and
+checking the protected join on a rebuilt cluster remain pending.
