@@ -9381,9 +9381,291 @@ that way with the variable unset. Tile kernel tests and `zig build
 check` passed on the laptop; tile codegen was run twice and the Metal
 artifacts regenerated (779 pipelines in each shader library).
 
+## CUDA reference rows on the GB10, 2026-12-26
+
+The tier 1 rows that had no CUDA reference, measured on the GB10 (SM 12.1,
+CUDA 13.2, driver 580, unified memory) with one ReleaseFast `-Dstrip=true`
+build of 5d7a12d0be and, where it ran, `origin/main` at 2fd5922bae built the
+same way. Ours is a warm server over HTTP; each reference runs back to back
+with it in the same session, one model at a time under the GPU lock:
+
+- whisper.cpp v1.9.6 (96ec4d9823) built with CUDA for sm_121, warm
+  `whisper-server -fa -bs 1 -bo 1`, float16 ggml files, over HTTP.
+- PyTorch 2.14.0+cu132 with transformers 5.25.1, in process (no request
+  cost): Whisper in float16 with SDPA, the float32 checkpoints in float32
+  and bfloat16; GLiNER2.5 through the publisher's `gliner2` 2.1.0.
+- vLLM 0.35.0, served, one sequence. Its bundled flash attention does not
+  load on sm_121 (`cudaErrorUnsupportedPtxVersion`), so the vision tower
+  runs `--mm-encoder-attn-backend TORCH_SDPA` and the decoder
+  `--attention-backend FLASHINFER` (2.5 times faster than `TRITON_ATTN`
+  here: 5.0 against 12.8 s for the 1,024 page).
+- llama.cpp v1.2.0 (`llama-server -ngl 99 -c 8192 --jinja`, prompt cache
+  off), served; it has no video input on this host.
+
+Medians of warm requests (Whisper 10, 7 or 10, 3 to 5 by clip; the other
+rows 5 to 20 short, 2 to 5 long; the 4B dense page 1). Every audio request
+carries different bytes (a per-run salt and the request index in the last
+samples), because the diarizer keeps its results on disk across processes.
+GPU utilization (nvidia-smi, sampled before and after each arm) was 0 to
+5% for every arm except Whisper large-v3 (another tenant reached 96% as
+our arm ended; the references after it read 0 to 4%). The session ran
+10:33 to 12:41 UTC, Parakeet, the diarizer and GLiNER2.5 again from 11:54 (the
+first pass sent Parakeet a language it refuses, parsed the diarizer's
+spans wrongly and named GLiNER2.5 by an ambiguous identifier). Memory is the peak
+of nvidia-smi's per-process device MiB summed over the arm's session (our
+server and its worker); on this unified-memory device pinned host memory
+is not in that number, so the peak resident MiB is given too. vLLM's
+device number is its preallocated pool; its fair figure is the start-up
+log's weights + non-torch + peak activation + CUDA graphs plus the KV of
+the full-attention layers for the tokens the rows used.
+
+### The table
+
+Ratio is ours over the fastest reference in that session (below 1 is
+ahead). Agreement is against the fastest reference unless named.
+
+| Model | Case | Ours ms | Fastest reference ms | Ratio | main ms | Ours / reference peak MiB (device, resident) | Agreement |
+|-------|------|---------|----------------------|-------|---------|-----------------------------------------------|-----------|
+| Whisper tiny | 5 s | 171 | 27.8 whisper.cpp | 6.14 | 165 | 391, 551 / 528, 731 | same words |
+| | 30 s | 226 | 57.5 whisper.cpp | 3.93 | 238 | | same words |
+| | 3 min | 2,849 | 732 whisper.cpp | 3.89 | 2,766 | | 93.0% (PyTorch 89.2%) |
+| Whisper small | 5 s | 519 | 94.9 whisper.cpp | 5.47 | 556 | 1,297, 549 / 1,008, 737 | same words |
+| | 30 s | 1,517 | 268 whisper.cpp | 5.66 | 1,546 | | same words |
+| | 3 min | 10,881 | 1,916 whisper.cpp | 5.68 | 10,792 | | 95.1% (PyTorch 97.2%) |
+| Whisper large-v3-turbo | 5 s | 850 | 160 PyTorch f16 | 5.31 | 842 | 3,465, 1,321 / 2,058, 2,469 | same words |
+| | 30 s | 1,511 | 362 PyTorch f16 | 4.18 | 1,489 | | same words |
+| | 3 min | 10,756 | 2,451 whisper.cpp | 4.39 | 10,569 | | 99.8% (PyTorch 100%) |
+| Whisper large-v3 | 5 s | 2,149 | 409 PyTorch f16 | 5.26 | – | 6,771, 2,715 / 3,788, 3,864 | same words |
+| | 30 s | 6,463 | 1,308 whisper.cpp | 4.94 | – | | same words |
+| | 3 min | 55,342 | 11,131 PyTorch f16 | 4.97 | – | | 99.6% (whisper.cpp 30.0%, a repeated passage) |
+| Parakeet TDT 0.6B v3 | 10 s | 76.0 | 76.7 PyTorch bf16 | 0.99 | 94.8 | 4,044, 2,729 / 3,085, 4,668 (f32 5,829) | same words |
+| | 60 s | 340 | 306 PyTorch bf16 | 1.11 | 437 | | 98.8% |
+| | 180 s | 944 | 1,000 PyTorch bf16 | 0.94 | 1,222 | | 97.4% |
+| | 30 s, 1 at once | 162 | 166 PyTorch bf16 | 0.97 | 208 | | same words |
+| | 30 s, 4 at once | 618 | 228 PyTorch bf16 batch | 2.71 | 503 (retryable) | | same words |
+| | 30 s, 8 at once | 1,222 | 329 PyTorch bf16 batch | 3.71 | 503 (retryable) | | same words |
+| Nemotron 3 diarizer | 10 s | 61.0 | 20.2 PyTorch bf16 | 3.02 | 67.3 | 689, 690 / 539, 2,367 (f32 789) | DER 6.52% |
+| | 60 s | 1,370 | 50.4 PyTorch bf16 | 27.2 | no spans | | DER 8.77% |
+| | 180 s | 6,863 | 114 PyTorch bf16 | 60.1 | no spans | | DER 9.24% |
+| | 300 s | refused, 413 | 188 PyTorch bf16 | – | connection reset | | – |
+| GLiNER2.5 | 80 words, 4 labels | 12.4 | 7.5 PyTorch bf16 | 1.65 | 12.9 | 1,172, 1,109 / 4,951, 2,346 (f32 7,943) | F1 1.000 |
+| | 384 words, 32 labels | 44.2 | 16.8 PyTorch bf16 | 2.62 | 45.2 | | F1 1.000 |
+| | 4,096 words, 4 labels | 2,617 | 1,352 PyTorch bf16 | 1.94 | 2,631 | | F1 0.971 (f32: 1.000) |
+| | 8 x 384 words | 254 | 107 PyTorch bf16 | 2.37 | 255 | | F1 0.998 (f32: 1.000) |
+| EmbeddingGemma 2 | 16 tokens | 7.9 | 11.0 PyTorch f32 | 0.72 | 8.1 | 2,631, 1,324 / 4,223, 2,680 (f32 5,631) | cosine 0.99997 |
+| | 2,048 tokens | 69.1 | 75.1 PyTorch bf16 | 0.92 | 69.5 | | cosine 1.000000 |
+| | 8,192 tokens | 645 | 650 PyTorch bf16 | 0.99 | 645 | | cosine 1.000000 |
+| | image, 896 | 126 | 87.6 PyTorch bf16 | 1.44 | 128 | | cosine 0.9998 (f32 0.9999) |
+| | image, 5,600 | 333 | 378 PyTorch bf16 | 0.88 | 346 | | cosine 0.9995 |
+| LightOnOCR-3 0.8B | 1,024 page, 541 tokens | 5,420 | 4,985 vLLM | 1.09 | 5,443 | 3,325, 921 / 13,135 pool, fair 4,433 | same words |
+| | dense 4,096 rows, about 7,200 tokens | 86,780 | 68,577 vLLM | 1.27 | refused (2.3 GB scratch over 2 GiB) | | 99.8% |
+| LightOnOCR-3 4B | 1,024 page | 22,428 | 26,608 vLLM | 0.84 | – | 12,391, 7,464 / 20,187 pool, fair 12,406 | same words |
+| | dense 4,096 rows | 335,302 | 361,286 vLLM | 0.93 | – | | same words |
+| Gemma 4 E2B | image (290 tokens), first token | 118 | 107 llama.cpp | 1.11 | 120 | 3,357, 4,717 / 2,984, 3,543 | same first token |
+| | image, 64 tokens | 622 | 633 llama.cpp | 0.98 | 717 | | same text |
+| | audio (82 tokens), first token | 63.7 | 49.6 llama.cpp | 1.29 | not served | | same first token |
+| | audio, 64 tokens | 561 | 566 llama.cpp | 0.99 | not served | | first 44 characters |
+| | video, first token / 64 tokens | 167 / 691 | none | – | 196 / 799 | | – |
+| Gemma 4 E4B | image, first token | 148 | 153 llama.cpp | 0.97 | 157 | 7,031, 7,408 / 4,507, 4,223 | same first token |
+| | image, 64 tokens | 1,070 | 1,098 llama.cpp | 0.97 | 1,189 | | first 68 characters |
+| | audio, first token | 66.6 | 99.2 llama.cpp | 0.67 | not served | | same first token |
+| | audio, 64 tokens | 999 | 1,014 llama.cpp | 0.99 | not served | | first 44 characters |
+| | video, first token / 64 tokens | 242 / 1,180 | none | – | 253 / 1,314 | | – |
+| Gemma 4 A4B | image (294 tokens), first token | 1,367 | 384 llama.cpp | 3.56 | 1,749 | 16,590, 14,523 / 16,100, 1,978 | same first token |
+| | image, 64 tokens | 2,318 | 1,212 llama.cpp | 1.91 | 2,804 | | first 25 characters |
+| | video, first token / 64 tokens | 1,267 / 2,130 | none | – | 2,063 / 3,207 | | – |
+
+main ran in its own session, ours beside it (ours' numbers there were
+within 6% of the table's). Its "not served" rows are main answering 400
+`unsupported content part type` to an `input_audio` part; its 503 rows are
+main's serial Parakeet admission refusing the extra requests retryably.
+The E2B/E4B whole rows differ from llama.cpp after 25 to 68 characters,
+which is where greedy decoding on two different Q4_0 kernels can part
+(the first tokens agree on every row); outputs were not validated past
+that.
+
+### What is behind, by kernel
+
+Per-kernel time from `nsys` over three warm requests of each row that was
+behind (`--cuda-graph-trace=node`, interactive session around the timed
+requests only), per request. "Kernels" is the summed kernel time; the
+rest of the wall is host time and gaps.
+
+**Whisper, every size and clip, 3.9 to 6.1 times the fastest reference.**
+The request is kernel-bound (kernels 116 of 171 ms for tiny at 5 s, 6,344
+of 6,463 for large-v3 at 30 s), and the kernels are float32 throughout:
+
+| Row | Kernels ms | Top kernels (ms a request, launches) |
+|-----|-----------|--------------------------------------|
+| tiny 5 s | 116 | `antfly_linear_bias_f32` 32.9 (532); `antfly_cross_attention_f32` 31.2 (4); `antfly_linear_f32` 17.1 (100); `antfly_cross_attention_q1_f32` 14.4 (152); `antfly_gliner_encoder_attention_f32` 13.6 (4) |
+| small 30 s | 1,430 | `antfly_linear_bias_f32` 915 (7,308); `antfly_cross_attention_q1_f32` 202 (2,088); `antfly_cross_attention_f32` 102 (12); `antfly_gliner_encoder_attention_f32` 82 (12); `antfly_linear_f32_tiled` 76 (1,144) |
+| large-v3-turbo 5 s | 812 | `antfly_gliner_encoder_attention_f32` 381 (32); `magma_sgemmEx_kernel` 177 (200); `antfly_linear_bias_f32` 127 (532) |
+| large-v3 30 s | 6,344 | `antfly_linear_bias_f32` 4,486 (19,488); `antfly_cross_attention_q1_f32` 704 (5,568); `antfly_gliner_encoder_attention_f32` 374 (32); `antfly_cross_attention_f32` 266 (32) |
+
+- `antfly_linear_bias_f32` is the one-thread-per-output kernel: each
+  thread walks a whole float32 weight row (`cuda_quant_cuda_dense_f32.zig`).
+  It serves every one-row decoder projection with a bias:
+  `linearF32BiasInto` (`cuda_compute.zig`) sends `rows >= 2` to the tiled
+  kernel and the rest, when cuBLASLt declines (it does below its row gate),
+  to this one. It is 28 to 71% of the request.
+- The encoder's self-attention runs `antfly_gliner_encoder_attention_f32`
+  (the GLiNER float32 encoder kernel) and its cross attention
+  `antfly_cross_attention_f32`; the projections are cuBLAS float32
+  (`magma_sgemmEx`). whisper.cpp and PyTorch run all of it in float16 with
+  flash attention.
+- Device peak is 1.3 to 1.8 times the references' (float32 weights).
+- main is the same speed (within 4%): this is not a regression of the
+  branch.
+
+**Nemotron 3 diarizer: 3.0 times PyTorch at 10 s, 27 at 60 s, 60 at
+180 s.** Kernels are 49 of 61 ms at 10 s, 1,336 of 1,370 at 60 s and 6,739
+of 6,863 at 180 s; at 180 s one kernel is 97.6% of them:
+`antfly_attention_f32`, 6,577 ms over 65 launches. A stage trace
+(`ANTFLY_DIARIZATION_STAGE_TRACE=1`, 60 s) shows why: the offline profile's
+steps are 374, 380 and then 684 rows (speaker cache, FIFO, a 340-row chunk
+and 40 of right context). A 380-row step takes 82 ms; the 684-row step
+takes 1,170 ms. `launchAttentionF32` (`ops/cuda/kernels.zig`) sends up to
+512 rows to `antfly_attention_f32_block`, whose scores live in a fixed
+`scores[512]` (`ops/cuda/kernels/block_local_attention.cuh`), and anything
+longer to `antfly_attention_f32`, one thread per output element
+recomputing the row's scores. Every step after the speaker cache fills is
+684 rows, so the time grows with the recording. On Metal the same steps
+take the F32 query-tile schedule (the `tiled_unmasked_attention` trait in
+`ops/ops.zig`, through `scaledDotProductAttentionEmbeddingGemma2Vision`);
+CUDA has neither the trait nor that entry. `ANTFLY_INFERENCE_PLAN=0`
+measured the same (1,370 and 6,832 ms), so it is not the plan. The 10 s
+row (one 374-row step on the block kernel) is mostly the `antfly_linear_f32`
+one-thread-per-output projections, 32 of 49 ms. Agreement with PyTorch is
+6.5 to 9.2% DER over 10 ms frames without a collar (at 10 s both find the
+same two turns with the boundary 0.1 s apart). main answers the 10 s
+recording in 67 ms with the same spans as ours and returns no speaker
+spans at 60 s and 180 s, so its times there are not a comparison.
+
+**Parakeet, 4 and 8 requests at once: 2.7 and 3.7 times PyTorch's batch.**
+Ours takes 4 and 8 times one request (618 and 1,222 ms against 162): the
+CUDA path serves concurrent requests in turn. Single requests are level
+(0.94 to 1.11). The 60 s row (1.11) and the concurrent rows have the same
+kernel mix: cuBLAS `gemv2T_kernel_val` float32 25 to 28% (522 launches at
+60 s, the TDT decoder's one-row products), cutlass SIMT float32 GEMMs and
+`magma_sgemmEx` 33%, `antfly_linear_bias_f32` 9 to 10%, `antfly_conv2d_f32`
+8 to 9%. Kernels are 271 of 340 ms at 60 s. Against PyTorch bfloat16 the
+float32 encoder GEMMs are the gap; against PyTorch float32 ours is level
+or ahead.
+
+**GLiNER2.5: 1.65 to 2.62 times PyTorch bfloat16, 1.04 to 1.33 times
+float32.** `antfly_gliner_boundary_attention_f32` is 14% of 80 words, 65%
+at 384 words (25.2 ms of 39), 68% of 8 x 384 and 96% at 4,096 words
+(2,341 of 2,428 ms, four launches); the projections are cutlass SIMT
+float32 GEMMs and `magma_sgemmEx`. PyTorch's bfloat16 runs SDPA and
+tensor-core GEMMs. main is the same speed. Device peak is a quarter of
+PyTorch's.
+
+**EmbeddingGemma 2, 896 image: 1.44 times PyTorch bfloat16** (ahead of
+float32, 0.75). Kernels 112 of 126 ms: `antfly_softmax_scores_bf16_prefix`
+36.2 ms (48 launches) is the largest, then the cutlass bfloat16 GEMMs
+(21.3 and 16.5 ms) and the local flash attention 5.7 ms. The vision
+attention materializes its scores and runs a separate softmax where the
+local layers already have a flash kernel.
+
+**LightOnOCR-3 0.8B: 1.09 (page) and 1.27 (dense) times vLLM.** Kernels
+5,081 of 5,420 ms on the page, 82 of 87 s on the dense page; 171,719
+launches for 541 tokens (317 a token). The page's decode is cutlass
+`wmma` bfloat16 GEMMs at 32x32 and 16x16 tiles (3.0 s of 5.1) and cuBLAS
+`gemvx` bfloat16 (0.7 s) for one-row products, then
+`antfly_gqa_attention_decode_turboquant_split_stage1_f32` 0.33 s and
+`antfly_argmax_last_row_f32` 0.21 s. On the dense page (4,110 prompt
+tokens, 7,203 output) the turboquant decode attention grows to 19.0 s of
+82 (23%): it is the depth term. The 4B is ahead on both pages. main
+refuses the dense page (2.3 GB of scratch over its 2 GiB budget). Device
+peak is below vLLM's fair figure on both sizes.
+
+**Gemma 4 A4B image: 3.56 times llama.cpp to the first token, 1.91 for 64
+tokens.** Kernels are 564 of 1,367 ms to the first token: 800 ms is host
+or idle. Of the kernels, the vision tower runs float32:
+`antfly_embedding_gemma2_training_softmax_f32` 135 ms (513 launches),
+cutlass SIMT `sgemm_128x32` 107 ms and `magma_sgemmEx` 78 ms; the routed
+experts' prefill (`antfly_routed_gate_up/down_q4_0_q8_1_mma`) 79 ms. The
+whole request adds the decode (Q4_0 GEMV tiles and the Q6_K argmax head,
+the decode route of the A4B text rows). main is slower (1,749 and 2,804)
+and uses 5.4 GB more device memory. E2B's image and audio first tokens
+(1.11 and 1.29) are the remaining small gaps: E2B image's kernels are 104
+of 118 ms with `scalar_clamp` 20.4 ms (224 launches) and the vision
+attention 20.2 ms; E2B audio's are 21 of 48 to 58 ms, so its first token is
+host-bound.
+
+**Memory over the reference.** Whisper (1.3 to 1.8 times device), Gemma 4
+E2B and E4B (1.1 and 1.6 times device, 1.3 and 1.8 times resident) and
+Parakeet against PyTorch bfloat16 (1.3 times) are over the 10 to 15% bar.
+A4B's device peak is level with llama.cpp but its resident memory is 14.5
+GB against 2.0 (on this unified-memory host, the host-side copies count).
+
+### Measured and inferred
+
+Measured: every time, memory figure, agreement and kernel table above.
+Inferred, not measured: that Whisper's gap is float32 against float16
+(from the kernel names and the references' settings); that the A4B image
+first token's 800 ms outside kernels is host work (nsys traced CUDA only);
+that E2B audio's first token is host-bound (kernels 21 ms of 48 to 58).
+The first request collected after `nsys start` is slow (1.3 to 33 s) in
+every profile; it is the collection starting and is not in the table.
+
+### Reproducing
+
+```sh
+# references, once (whisper.cpp CUDA, ggml and HF Whisper checkpoints, gliner2)
+bash zig/pkg/inference/scripts/reference/install_extras.sh whispercpp-cuda
+bash zig/pkg/inference/scripts/reference/install_extras.sh whisper-models
+bash zig/pkg/inference/scripts/reference/install_extras.sh gliner2
+# all groups; profiles the rows that are behind by more than 3%
+VLLM_CPATH=~/ref/python-dev/usr/include/python3.12:~/ref/python-dev/usr/include \
+python3 zig/pkg/inference/scripts/reference/sweep/sweep.py \
+  --ours <build>/bin/antfly-inference-dev [--main <main build>/bin/antfly-inference-dev] \
+  --inputs <inputs> --work <dir> [--groups whisper-tiny,diarizer,...] [--arms ours,pytorch-bf16]
+```
+
+`--inputs` holds the Metal maximum-input rows' inputs (`t1/`), the
+synthetic four-voice meeting at 10, 60 and 180 s (`diar/`) and the Gemma 4
+media (`gemma/image.png` 1,440 x 432, `audio.wav` 2.5 s, `video.mp4`).
+`SWEEP_OURS_ENV='{"NAME":"value"}'` sets a route switch on our server only.
+Results go to `<dir>/results.jsonl` and `<dir>/table.md`, profiles to
+`<dir>/profiles/`.
+
+### Not done (this section)
+
+- No gap above was fixed: none had a wrong default or a missing route
+  that a switch or a one-line change closes. Probed and ruled out: the
+  diarizer's plan (`ANTFLY_INFERENCE_PLAN=0`, same times).
+- Whisper base and medium were not downloaded.
+- Gemma 4 video has no llama.cpp reference on this host (no video input
+  in llama.cpp v1.2.0 without ffmpeg); vLLM serves Gemma 4 with video but
+  was not run for it.
+- NeMo is not installed: Parakeet and the diarizer are against the
+  transformers ports. NeMo's TDT decoder uses CUDA graphs and may be
+  faster than the transformers loop.
+- The diarizer has no meeting-length row for ours: `/ai/v1/chunk`
+  answers 413 `PAYLOAD_TOO_LARGE` to 300 s (9.6 MB), 480 s and 600 s of
+  WAV with `--http-max-body-mb 256` (180 s, 5.8 MB, is served); the limit
+  that refuses it was not found. At the 180 s rate it would take about
+  20 s against PyTorch's 188 ms (inferred).
+- Why main returns no speaker spans past 10 s was not looked into.
+- Whisper large-v3 at 3 min has no profile (the report's export did not
+  finish) and no main number.
+- Gemma 4 rows were taken at one image, one 2.5 s clip and one video; not
+  at maximum context.
+
 ## Not done
 
 
+- **CUDA reference rows on the GB10** (see that section): behind the
+  fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
+  float32 one-row projections and encoder attention), the Nemotron 3
+  diarizer (3 to 60 times; steps above 512 rows fall to the
+  one-thread-per-output attention kernel), Parakeet with 4 or 8 requests
+  at once (2.7 and 3.7 times; served in turn), GLiNER2.5 (1.65 to 2.6
+  times PyTorch bfloat16), EmbeddingGemma 2's 896 image (1.44),
+  LightOnOCR-3 0.8B (1.09 and 1.27 times vLLM) and Gemma 4 A4B's image
+  request (3.56 to the first token, 1.91 whole), E2B's image and audio
+  first tokens (1.11, 1.29).
 - **Parakeet and the Nemotron 3 diarizer on Metal** (see Parakeet and
   the Nemotron 3 diarizer at depth on Metal):
   - Eight concurrent 30 s Parakeet requests: 644 ms against PyTorch's
