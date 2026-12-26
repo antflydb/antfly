@@ -2922,7 +2922,81 @@ def _check_promoted_source_revocation(client, verify, denied, check_revoked):
     check_revoked(client, denied)
 
 
+@pytest.fixture
+def check_retrieval(request):
+    """Observe the model boundary independently of the enrichment provider."""
+    from test_context_sources import EchoGenerator
+
+    generator = EchoGenerator()
+    request.addfinalizer(generator.stop)
+    prompts = []
+    answer = "restricted standby answer"
+
+    def reply(payload):
+        prompts.append(json.dumps(payload))
+        return json.dumps(
+            {
+                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+        ).encode()
+
+    generator.reply = reply
+
+    def check(client, query, ids, *, allowed):
+        for stream in (False, True):
+            before = len(prompts)
+            response = client.request_raw(
+                "POST",
+                "/agents/retrieval",
+                timeout=30,
+                json={
+                    "query": "summarize the results",
+                    "stream": stream,
+                    "generator": {
+                        "provider": "openai",
+                        "model": "gpt-4.1",
+                        "url": generator.url,
+                        "api_key": "fixture-key",
+                    },
+                    "steps": {"generation": {}},
+                    "queries": [{"table": "outputs", **query}],
+                },
+            )
+            assert not generator.errors
+            content = response.text
+            if not allowed:
+                assert len(prompts) == before
+                if stream and response.status_code == 200:
+                    assert "event: error" in content and '"Forbidden"' in content
+                else:
+                    assert response.status_code == 403, content
+                for marker in (
+                    *ids,
+                    answer,
+                    "event: hit",
+                    "event: generation",
+                    "event: done",
+                ):
+                    assert marker not in content, content
+                continue
+            assert response.status_code == 200, content
+            assert len(prompts) == before + 1, content
+            for identity in ids:
+                assert "id=" + identity in prompts[-1], prompts[-1]
+            if stream:
+                assert response.headers["Content-Type"].startswith("text/event-stream")
+                assert "event: hit" in content and "event: generation" in content
+                assert answer in content and "event: done" in content
+                assert "event: error" not in content
+            else:
+                assert response.json()["generation"] == answer
+
+    return check
+
+
 def test_standby_promotion_preserves_context_vectors(
+    check_retrieval,
     ha_cluster,
     monkeypatch,
     echo_generator,
@@ -3151,6 +3225,8 @@ def test_standby_promotion_preserves_context_vectors(
         _as(client, "both_tables", "both_tables")
         for query in (search, sparse, alias):
             assert ready(client, keys, expected_ids, query=query)
+        for query in (alias, sparse):
+            check_retrieval(client, query, expected_ids, allowed=True)
         for query in (derived_rank, sparse_rank, ranked_facets):
             assert_reranked(client, query)
         for query in aggregated:
@@ -3188,6 +3264,8 @@ def test_standby_promotion_preserves_context_vectors(
     def denied(client):
         for key in keys:
             assert projection(client, key) == {"body": key}
+        for query in (alias, sparse):
+            check_retrieval(client, query, expected_ids, allowed=False)
         # A public text match stays readable, but adding restricted chunk
         # candidates must deny the whole ranking, its counts and its buckets.
         visible = client.post(path, public)["responses"][0]["hits"]["hits"]
@@ -3232,7 +3310,7 @@ def test_standby_promotion_preserves_context_vectors(
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
-    ha_cluster, monkeypatch, echo_generator, inference_reranker_server
+    check_retrieval, ha_cluster, monkeypatch, echo_generator, inference_reranker_server
 ):
     """Both the ranked corpus and the graph behind its hits survive promotion."""
     from index_alias_qualification import swap
@@ -3364,6 +3442,17 @@ def test_standby_promotion_preserves_ranked_graph_grants(
             assert inference_reranker_server.requests_received == before
             for marker in ("moon", '"_highlights"', '"profile"', '"total"', '"hits"'):
                 assert marker not in ranked.text, ranked.text
+        check_retrieval(
+            client,
+            {
+                "full_text_index": "live",
+                "full_text_search": {"field": "statement", "match": "moon"},
+                "fields": ["body"],
+                "limit": 10,
+            },
+            ["af1:asset:" + _artifact_identity(key, "brief") for key in keys],
+            allowed=status == 200,
+        )
         for index in ("lookup", "live"):
             for count in (False, True):
                 query = {

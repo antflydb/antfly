@@ -722,3 +722,19 @@ the component digest check, 68 checkpoint tests passed separately.
 Both backend fixtures also passed the focused checks for missing and
 malformed manifest pins. These results use Python 3.12.11 and the
 existing local CLI and embedded library. They do not qualify cloud mounts.
+
+### Generated answers after standby promotion
+
+On base `ed725bd2c5`, the extended
+`test_standby_promotion_preserves_ranked_graph_grants` and
+`test_standby_promotion_preserves_context_vectors` passed together in
+93.28 seconds on macOS with Python 3.12.11, two encrypted APFS images
+per case and local CLI SHA-256
+`6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`.
+Both tests exercise JSON and streaming retrieval before and after
+promotion. A separate loopback generator observes the authorized
+artifact or chunk identities for ranked graph, dense alias and sparse
+queries. Readers denied by source permissions or row filters receive
+no protected hits or generated answers and cause no model requests.
+These cases exercise permissions in effect when retrieval starts.
+They do not simulate a grant change during promotion.
