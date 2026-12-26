@@ -6246,6 +6246,7 @@ with staging.NativeStage(root, "plan", False, None).locked():
             str(root),
         ],
         cwd=Path(__file__).resolve().parent,
+        check=False,
         timeout=15,
     )
     assert result.returncode == 75
@@ -6272,7 +6273,11 @@ with staging.NativeStage(root, "plan", False, None).locked():
     assert not resumed.marker.exists()
 
 
-def test_native_staging_resumes_partial_first_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metadata", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_native_staging_resumes_partial_first_write(
+    tmp_path, monkeypatch, metadata, short
+):
     import errno
     from contextlib import contextmanager
 
@@ -6295,6 +6300,8 @@ def test_native_staging_resumes_partial_first_write(tmp_path, monkeypatch):
             def partial(chunk):
                 write(chunk[:3])
                 stream.flush()
+                if short:
+                    return 3
                 raise OSError(errno.ENOSPC, "partial write")
 
             stream.write = partial
@@ -6302,13 +6309,20 @@ def test_native_staging_resumes_partial_first_write(tmp_path, monkeypatch):
 
     monkeypatch.setattr(first, "output", interrupted)
     with pytest.raises(OSError, match="partial write"), first.locked():
-        first.blob("archive", pins, len(data))
+        if metadata:
+            first.metadata("archive", data)
+        else:
+            first.blob("archive", pins, len(data))
     assert first.marker.is_dir()
     assert (root / "archive").read_bytes() == data[:3]
     resumed = staging.NativeStage(root, "plan", True, len(data) - 3)
     with resumed.locked():
-        assert resumed.blob("archive", pins, len(data))
-        assert resumed.copied == len(data) - 3
+        if metadata:
+            resumed.metadata("archive", data)
+            assert resumed.copied == 0
+        else:
+            assert resumed.blob("archive", pins, len(data))
+            assert resumed.copied == len(data) - 3
     assert (root / "archive").read_bytes() == data
 
 

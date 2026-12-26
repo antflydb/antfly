@@ -164,6 +164,13 @@ class NativeStage:
                 stream.flush()
                 os.fsync(fd)
 
+    def _write(self, stream, data):
+        # Buffered I/O can persist a prefix even when the first call raises.
+        # Never advance the copy receipt past an incomplete chunk.
+        self._copy_started = True
+        if stream.write(data) != len(data):
+            raise OSError(errno.EIO, "partial write")
+
     def metadata(self, relative, data):
         with self.output(relative, len(data)) as stream:
             # Validate a resumed prefix in bounded chunks. A full manifest
@@ -181,7 +188,7 @@ class NativeStage:
                         raise ValueError("staged metadata differs")
                     offset += count
             if prefix < len(view):
-                stream.write(view[prefix:])
+                self._write(stream, view[prefix:])
         return self.root / relative
 
     def blob(self, relative, pins, size):
@@ -200,10 +207,7 @@ class NativeStage:
                         count = reader.readinto(buffer[: end - offset])
                         if not count:
                             raise ValueError("short object")
-                        # A buffered write can persist a prefix and then raise
-                        # before we can count even the first complete chunk.
-                        self._copy_started = True
-                        stream.write(buffer[:count])
+                        self._write(stream, buffer[:count])
                         offset += count
                         self.copied += count
         return offset == size
