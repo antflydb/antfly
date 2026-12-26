@@ -1677,3 +1677,35 @@ with the same local CLI. Fourteen partial-listing cases failed before
 the change. KMS alias pagination, multipart starting markers, incomplete
 EC2 and Backup listings and invalid CloudTrail response metadata now
 prevent acceptance. No AWS resources or Colony configuration changed.
+
+### One-frame rotation and restart admission
+
+At `b2ef41a87b` on spiderbeetle, Zig 0.17.0 passed 15 focused stream
+tests in Debug and ReleaseFast with `-Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+Two new cases previously ran out of memory. Rekey now handles a mixture
+of short and full frames with 320 KiB of codec allocation, and a 1 MiB
+private manifest with that budget plus its own size. The tests reject a
+damaged final tag, trailing bytes, short limits and failed writes.
+
+The stripped ReleaseFast [file benchmark](../../zig/BACKUPS.md#backup-stream-benchmark)
+rotated 1,074,004,039 logical bytes, preserving all content through the
+first key epoch. The rewrap took 515 ms and the rekey took 894 ms with
+file sync. Recovery checks took 1.116 and 1.120 seconds respectively.
+Both trials rejected the old keyring and a wrong key under the successor
+ID. They verified the entire plaintext digest with the successor.
+A repeat with test binary
+`4dc8c8b3c5508d989a9af02bd624fe3ab1e7c109eaa217eb2156e389e2e4dff5`
+passed with peak RSS of 3,653,632 bytes. This measures local codec
+rotation and excludes replicated rollout, remote providers and SDK
+restore.
+
+At `dc85be8967`, 283 managed lifecycle tests and three retained-fleet
+cases passed. Replay checks physical generation presence again after
+active dependency verification. A changed inventory leaves cancellation
+pending. At `f8e66a3f7e`, 1,778 rolling, retained-copy and QuePaxa
+inventory tests passed with CLI `6d7a4a1181e9` and library `09083e75f644`.
+The pre-stop gate checks the required roles for each selected snapshot
+before touching mounted files. It rejects duplicated roles, mismatched
+packages or generations, zero digest placeholders and empty package
+digests. Optional role removal is detectable against the original
+approved plan. A replacement plan alone cannot prove prior presence.
