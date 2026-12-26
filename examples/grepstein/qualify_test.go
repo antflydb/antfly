@@ -605,3 +605,81 @@ func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing.T) {
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "")
+	digest := strings.Repeat("a", 64)
+	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
+	record := corpusRecord{ID: "pdf", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0}}}
+	profile, _ := processingProfile("pdf")
+	for _, problem := range []string{"", "retryable", "changed", "bad_page", "unexpected_failure"} {
+		t.Run(problem, func(t *testing.T) {
+			loads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/documents/pdf":
+					json.NewEncoder(w).Encode(record.Document)
+				case strings.Contains(r.URL.Path, "/artifacts/"):
+					_, name, _ := strings.Cut(r.URL.Path, "/artifacts/")
+					m := map[string]any{"source_url": source, "source_fingerprint": "f", "generation": 3, "unit_count": 2, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": digest, "ocr_attempted_count": 2, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+					if name == correctedUnits {
+						loads++
+						m["ocr_failed_count"], m["incomplete_unit_count"], m["ocr_failed_page_numbers"] = 1, 1, []int{1}
+						if problem == "retryable" {
+							m["retryable_incomplete_unit_count"] = 1
+						}
+						if problem == "changed" && loads > 1 {
+							m["generation"] = 4
+						}
+						if problem == "bad_page" {
+							m["ocr_failed_page_numbers"] = []int{3}
+						}
+					}
+					raw, _ := json.Marshal(m)
+					m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
+					json.NewEncoder(w).Encode(m)
+				case r.URL.Path == "/query":
+					payload, _ := io.ReadAll(r.Body)
+					candidate := strings.Contains(string(payload), correctedUnits)
+					var hits []any
+					for page := 1; page <= 2; page++ {
+						text := "One two three four"
+						method, state, task, used := "ocr_text", "completed", "completed", true
+						if candidate && page == 1 {
+							method, state, task, used = "pdf_text", "failed_ocr", "failed", false
+						}
+						if candidate && page == 2 {
+							text = "One two"
+							if problem == "unexpected_failure" {
+								state = "failed_ocr"
+							}
+						}
+						p := map[string]any{"method": method, "source_url": source, "source_sha256": digest, "page_number": page, "ocr_attempted": true, "ocr_used": used, "extraction_status": state, "tasks": map[string]any{"ocr": task}, "quality": map[string]any{"status": "accepted"}}
+						hits = append(hits, map[string]any{"_id": fmt.Sprint(page), "_source": map[string]any{"text": text, "provenance": p}})
+					}
+					json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			var issues []literalIssue
+			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			if problem != "" {
+				if err == nil {
+					t.Fatalf("invalid window passed %+v", issues)
+				}
+				return
+			}
+			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression"}) {
+				t.Fatalf("queue=%+v counts=%+v error=%v", issues, q, err)
+			}
+			for _, available := range []bool{false, true} {
+				if _, err := inspectRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, available, corpusUnits); err == nil {
+					t.Fatalf("new failure eligible for publication, available=%t", available)
+				}
+			}
+		})
+	}
+}

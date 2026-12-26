@@ -417,6 +417,17 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if err != nil {
 							return 0, err
 						}
+						if report := comparisons[0].report; report.includes(units + 1) {
+							// The terminal failure and a possible loss of literal
+							// evidence are independent. Neither is reviewable until
+							// the failed extraction has been repaired.
+							report.add(units+1, "failed_ocr")
+							if change != "" {
+								report.add(units+1, change)
+							}
+							units++
+							continue
+						}
 						proof.Comparison = binding
 						if change != "" {
 							proof.Change = change

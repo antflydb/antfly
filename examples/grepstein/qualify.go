@@ -585,7 +585,12 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, fmt.Errorf("%s: extraction completion coverage is unknown or invalid", record.ID)
 	}
 	q.IncompleteUnits += *coverage.Incomplete
-	if *coverage.Failed != 0 && !available {
+	// A private v3 work list can show failed pages and their siblings
+	// together. Validate the same terminal, exhaustive failure inventory
+	// as partial coverage, but never issue a receipt or allow verification
+	// of a failed reading.
+	diagnostic := issues != nil && unitsArtifact == correctedUnits && profile.Evidence == pdfPageEvidence
+	if *coverage.Failed != 0 && !available && !diagnostic {
 		var hint string
 		for _, failure := range coverage.Failures {
 			if hint = failure.guidance(); hint != "" {
@@ -594,7 +599,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		}
 		return q, fmt.Errorf("%s: generation %d has %d OCR failures%s", record.ID, artifact.Generation, *coverage.Failed, hint)
 	}
-	if *coverage.Incomplete != 0 && !available {
+	if *coverage.Incomplete != 0 && !available && !diagnostic {
 		return q, fmt.Errorf("%s: %d extraction units remain incomplete", record.ID, *coverage.Incomplete)
 	}
 	if artifact.Route != profile.Route || artifact.Merge != "converged" || artifact.LastError != "" {
@@ -606,7 +611,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	if unitsArtifact != corpusUnits {
 		record.unitsArtifact = unitsArtifact
-		if err = validatePDFCoverage(raw, record, available, &failedPages); err != nil {
+		if err = validatePDFCoverage(raw, record, available || diagnostic, &failedPages); err != nil {
 			return q, err
 		}
 	}
@@ -617,7 +622,13 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	var visit func(int, string) error
 	var comparisons comparisonSet
 	if baseline != "" || unitsArtifact == correctedUnits {
-		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw)
+		var report *failureReport
+		if diagnostic && len(failedPages) != 0 {
+			report = &failureReport{pages: failedPages, add: func(n int, reason string) {
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason})
+			}}
+		}
+		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report)
 		if err != nil {
 			return q, err
 		}
