@@ -36,6 +36,7 @@
 //!
 //! The prefill takes what the environment selects, so the arithmetic arms are
 //! run as separate processes (`ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE`,
+//! which A4B's runtime takes by default, so `=0` gives the ordered pair;
 //! `ANTFLY_INFERENCE_METAL_Q4_PAIR_SIMDGROUP`). `--grouped-flash` turns on
 //! the CLI long-prefill lane's runtime configuration, which the F16 pair
 //! tile requires.

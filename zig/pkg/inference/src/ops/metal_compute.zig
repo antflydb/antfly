@@ -2979,6 +2979,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return config.residency_mode == .resident;
     }
 
+    /// The model's choices for the runtime its provider owns. A4B (the
+    /// routed-expert geometry, resident or streamed) takes the F32-tile K/V
+    /// pair for many-row prefill chunks: its logits are nearest Google's BF16
+    /// with it and its prefill passes llama.cpp's. Other models keep the
+    /// ordered pair, whose sums repeat the one-row kernel's bit for bit.
+    fn configureModelRuntime(raw: ?*metal_runtime.RawMetalDecodeRuntime, a4b: ?backend_contracts.A4bInferenceConfig) void {
+        const config = a4b orelse return;
+        if (config.residency_mode == .resident) metal_runtime.antfly_metal_decode_runtime_set_resident_experts(raw, true);
+        _ = metal_runtime.antfly_metal_configure_q4_pair_f32_tile(raw, 1);
+    }
+
     /// Initialize directly in the caller's allocation. Embedded callers may
     /// have small foreign-language stacks, so do not pass the large context
     /// through several value-returning initialization frames.
@@ -3014,8 +3025,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const created = try std.heap.c_allocator.create(MetalNativeProvider);
             errdefer std.heap.c_allocator.destroy(created);
             created.* = try MetalNativeProvider.createWithKernelJitOptionsAndPipelineFormats(kernel_jit_options, modelPipelineFormats(data, kernel_jit_options));
-            if (data.a4b_inference) |config| if (config.residency_mode == .resident)
-                metal_runtime.antfly_metal_decode_runtime_set_resident_experts(created.raw_decode_runtime, true);
+            configureModelRuntime(created.raw_decode_runtime, data.a4b_inference);
             data.shared_metal_native_provider = created;
             break :blk created;
         };
@@ -45027,6 +45037,32 @@ test "metal_compute: Q4_0 F32-tile pair sums unrounded activations" {
         }
         // The two kernels are different programs: some sums differ in order.
         try std.testing.expect(reordered != 0);
+    }
+}
+
+test "metal_compute: A4B's runtime takes the F32-tile K/V pair by default and other models the ordered pair" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    // The environment decides over the owner either way; unset, the owner.
+    try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_q4_pair_f32_tile_resolve(null, 1));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_q4_pair_f32_tile_resolve(null, 0));
+    try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_q4_pair_f32_tile_resolve("0", 1));
+    try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_q4_pair_f32_tile_resolve("1", 0));
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    if (!metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const environment = platform.env.getenvZ("ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE");
+    const geometry = backend_contracts.qualified_a4b_geometries[0];
+    const streamed = try backend_contracts.buildA4bInferenceConfig(.{ .residency_mode = .streamed, .memory_budget_mb = 2048 }, geometry);
+    // E2B and E4B load without an A4B config; A4B's loader sets one.
+    for ([_]?backend_contracts.A4bInferenceConfig{ null, streamed }) |a4b| {
+        var store = testMetalWeightStoreInit(allocator);
+        defer store.lazy_weights.deinit(allocator);
+        store.a4b_inference = a4b;
+        var compute = try MetalCompute.init(allocator, &store, null);
+        defer compute.deinit();
+        const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+        const expected = metal_runtime_mod.antfly_metal_q4_pair_f32_tile_resolve(environment, @intFromBool(a4b != null));
+        try std.testing.expectEqual(expected, metal_runtime_mod.antfly_metal_q4_pair_f32_tile_selected(runtime));
     }
 }
 

@@ -20398,6 +20398,8 @@ pub extern fn antfly_metal_decode_runtime_pop_planned_compute_barrier_suppressio
 pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_q4_pair_f32_tile(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
+pub extern fn antfly_metal_q4_pair_f32_tile_selected(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_q4_pair_f32_tile_resolve(environment_value: ?[*:0]const u8, owner_default: c_int) c_int;
 pub extern fn antfly_metal_configure_prefill_sg(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_high_row_mm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 // Process-wide, monotonic (never reset) counters: command buffers completed

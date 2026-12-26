@@ -2296,6 +2296,8 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_pair_f32_tile_pipeline;
     // 0 until asked, 1 on, 2 off.
     uint8_t q4_0_pair_f32_tile_mode;
+    // The runtime owner's default when the environment does not decide.
+    BOOL q4_0_pair_f32_tile_owner_default;
     id<MTLBuffer> routed_prefill_directory;
     BOOL routed_prefill_packed_rows_reported;
     BOOL routed_prefill_packed_activation_reported;
@@ -28983,19 +28985,27 @@ static id<MTLComputePipelineState> antfly_metal_q4_0_ordered_pair_pipeline(antfl
 // The F32-tile pair keeps the one-row pair's operands (unrounded activations,
 // weights exact in F32) and changes only the order its F32 sums are taken in.
 // That is enough to move a greedy token that two candidates nearly tie for,
-// so it is off unless ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1 or the
-// runtime's owner asks for it; chunks then stay on the ordered pair, which
-// repeats the one-row sums bit for bit.
+// so a runtime keeps the ordered pair, which repeats the one-row sums bit for
+// bit, unless its owner asks for the tile. Gemma 4 A4B's owner does (its
+// logits sit nearest Google's BF16 with it, and its prefill passes
+// llama.cpp's); E2B and E4B do not. ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE
+// decides either way over the owner (=1 on, =0 off).
+int antfly_metal_q4_pair_f32_tile_resolve(const char *environment_value, int owner_default) {
+    if (environment_value == NULL) return owner_default != 0;
+    return antfly_metal_env_flag_enabled(environment_value) ? 1 : 0;
+}
+
 int antfly_metal_configure_q4_pair_f32_tile(antfly_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
-    runtime->q4_0_pair_f32_tile_mode = enable ? 1 : 2;
+    runtime->q4_0_pair_f32_tile_owner_default = enable ? YES : NO;
+    runtime->q4_0_pair_f32_tile_mode = 0;
     return 0;
 }
 
 static id<MTLComputePipelineState> antfly_metal_q4_0_pair_f32_tile_pipeline(antfly_metal_decode_runtime *runtime) {
     if (runtime->q4_0_pair_f32_tile_mode == 0) {
-        runtime->q4_0_pair_f32_tile_mode =
-            antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE")) ? 1 : 2;
+        runtime->q4_0_pair_f32_tile_mode = antfly_metal_q4_pair_f32_tile_resolve(
+            getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE"), runtime->q4_0_pair_f32_tile_owner_default) ? 1 : 2;
     }
     if (runtime->q4_0_pair_f32_tile_mode != 1 || !runtime->apple_simdgroup_device) return nil;
     if (runtime->q4_0_pair_f32_tile_pipeline == nil) {
@@ -29003,6 +29013,12 @@ static id<MTLComputePipelineState> antfly_metal_q4_0_pair_f32_tile_pipeline(antf
             runtime->device, runtime->library, @"q4_0_f32_dense_pair_f32_tile_32x64");
     }
     return runtime->q4_0_pair_f32_tile_pipeline;
+}
+
+// Whether many-row Q4_0 pairs would take the F32 tile on this runtime.
+int antfly_metal_q4_pair_f32_tile_selected(antfly_metal_decode_runtime *runtime) {
+    if (runtime == NULL) return 0;
+    return antfly_metal_q4_0_pair_f32_tile_pipeline(runtime) != nil;
 }
 
 static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runtime *runtime) {
