@@ -36,8 +36,11 @@ const MediaRequest = struct {
     geometries: std.ArrayList(projector_mod.Geometry) = .empty,
     video: ?[]const u8 = null,
     allowance: usize = 0,
+    /// Host and device bytes the media need while they are decoded and projected.
     host: usize = 0,
     workspace: usize = 0,
+    /// Encoded media bytes, held for the whole request.
+    retained: usize = 0,
     explicit_scratch_limit: usize = 0,
 
     fn deinit(self: *@This(), a: std.mem.Allocator) void {
@@ -55,6 +58,7 @@ const MediaRequest = struct {
                 if (self.images.items.len != 0 or images.len != 0) return error.UnsupportedMixedVideoInput;
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
+                self.retained +|= bytes.len;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
                 const plan = try media.videoPlan(source, backend);
                 self.workspace = plan.workspace;
@@ -70,6 +74,7 @@ const MediaRequest = struct {
                 if (self.video != null) return error.UnsupportedMixedVideoInput;
                 const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, backend);
                 try self.images.append(a, bytes);
+                self.retained +|= bytes.len;
                 try self.rows.append(a, plan.tokens);
                 try self.geometries.append(a, plan.geometry);
                 if (backend == .cuda) {
@@ -504,8 +509,22 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
             const source_scratch = estimate.scratch_bytes - text_scratch;
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
-            estimate.host_metadata_bytes +|= prepared.host;
-            estimate.scratch_bytes +|= prepared.workspace;
+            if (backend_kind == .metal) {
+                // The tower (or the clip's decode and frame projection) runs
+                // and frees its workspace before the text request allocates
+                // anything: KV, prefill and refinement scratch, logits. Each
+                // phase needs its own peak, so a component is charged the
+                // larger of the two, plus the encoded media that outlive the
+                // tower. Summing them refused 8 images (7.29 GB against the
+                // 7.25 GB cap, host scratch included) though neither phase
+                // came near it. CUDA keeps the sum: the tower's widened
+                // temporary cache outlives the tower.
+                estimate.scratch_bytes = @max(estimate.scratch_bytes, prepared.workspace);
+                estimate.host_metadata_bytes = @max(estimate.host_metadata_bytes, prepared.host) +| prepared.retained;
+            } else {
+                estimate.host_metadata_bytes +|= prepared.host;
+                estimate.scratch_bytes +|= prepared.workspace;
+            }
             if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
             if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
                 std.log.info("diffusion admission prompt_rows={d} kv={d} scratch={d} (text {d}, source arithmetic {d}, media {d}) host={d} (media {d})", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, text_scratch, source_scratch, prepared.workspace, estimate.host_metadata_bytes, prepared.host });

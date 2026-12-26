@@ -122,6 +122,25 @@ def content(kind, files, question):
 
 
 def call(kind, url, model, parts):
+    """One request; a request the server refuses as busy (a shared host's
+    memory pressure, retryable) is retried every 30 s for up to an hour and
+    timed from its last attempt."""
+    for _ in range(120):
+        r = call_once(kind, url, model, parts)
+        if not any(
+            m in r.get("error", "")
+            for m in (
+                "MODEL_RESOURCE_BUSY",
+                "inference_capacity",
+                "insufficient inference capacity",
+            )
+        ):
+            return r
+        time.sleep(30)
+    return r
+
+
+def call_once(kind, url, model, parts):
     body = {
         "model": model,
         "max_tokens": max_tokens,
@@ -146,7 +165,11 @@ def call(kind, url, model, parts):
             line = raw.decode("utf8", "replace").strip()
             if not line.startswith("data:") or line.endswith("[DONE]"):
                 continue
-            j = json.loads(line[5:])
+            try:
+                j = json.loads(line[5:])
+            except json.JSONDecodeError:
+                r["error"] = line[:400]
+                continue
             if j.get("error"):
                 r["error"] = str(j["error"])[:400]
             for c in j.get("choices") or []:
