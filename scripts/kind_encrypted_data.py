@@ -199,8 +199,10 @@ class DataDrill(Drill):
         self.wait_for_registration()
 
     def wait_for_registration(self):
-        # A ready pod and its forwarding socket can precede admission of the
-        # store report. Retry only the read, leaving table creation single-shot.
+        # Initial admission can precede local root recovery. Require another
+        # report from every store after seeing the full live set. Table
+        # creation stays single-shot even when it returns repair debt.
+        baseline = None
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             try:
@@ -215,11 +217,15 @@ class DataDrill(Drill):
                 status = 503
             if status == 200:
                 live = {
-                    int(store["store_id"])
+                    int(store["store_id"]): int(store["status_generation"])
                     for store in json.loads(body)["stores"]
                     if store["live"] is True and store["status_generation"]
                 }
-                if live == set(DATA):
+                if set(live) != set(DATA):
+                    baseline = None
+                elif baseline is None or any(live[n] < baseline[n] for n in DATA):
+                    baseline = live
+                elif all(live[n] > baseline[n] for n in DATA):
                     return
             elif status not in (409, 503):
                 raise RuntimeError(f"data registration check failed with HTTP {status}")

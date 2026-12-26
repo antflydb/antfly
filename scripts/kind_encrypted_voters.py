@@ -31,7 +31,13 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.kind import control_digest, main, rotation_evidence, rotation_scripts
+from recovery.kind import (
+    control_digest,
+    main,
+    rotation_evidence,
+    rotation_receipt_digest,
+    rotation_scripts,
+)
 from recovery.kind_receipts import verify_reopened
 from recovery.kind_rotation import Rotation
 from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
@@ -485,18 +491,20 @@ class Drill:
         after = rotation.checked_logs("rotate", resumed, 0, binding=binding)
         rotation.check_binding(binding)
         receipts = rotation_evidence(before, after, node, targets, checkpoint=True)
-        self.restarts.append(
-            dict(
-                voter=node,
-                pvc_uid=self.claims[node],
-                inventory_pod_uid=prepared,
-                interrupted_pod_uid=interrupted,
-                worker_stops=stops,
-                resumed_pod_uid=resumed,
-                checkpoint_sha256=binding,
-                wal_controls_sha256=control_digest(receipts, node),
-            )
+        restart = dict(
+            voter=node,
+            pvc_uid=self.claims[node],
+            inventory_pod_uid=prepared,
+            interrupted_pod_uid=interrupted,
+            worker_stops=stops,
+            resumed_pod_uid=resumed,
+            checkpoint_sha256=binding,
+            wal_controls_sha256=control_digest(receipts, node),
         )
+        restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+            receipts, restart, self.binary
+        )
+        self.restarts.append(restart)
         return receipts
 
     def rotate_catalog(self, *, write_during_rotation):

@@ -139,6 +139,24 @@ def test_lite_requires_complete_recovery(section, field, value):
         qualify_report(row, None)
 
 
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("archive", "key_dependencies", [{"key_reference": "retired"}]),
+        ("original_archive", "wrappers", [{"wrapping_key_id": "retired"}]),
+        ("archive", "archive_cipher", "unexpected"),
+        ("file_protection", "payload_key_id", "retired"),
+    ],
+)
+def test_lite_rejects_out_of_scope_retained_evidence(section, field, value):
+    report = lite_report()
+    report[section][field] = value
+    if section == "file_protection":
+        report["lite_restore"][section][field] = value
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
 def test_kind_lite_rewrap_does_not_prove_rekey():
     row = lite_report()
     original = row["original_archive"]
@@ -515,12 +533,18 @@ def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
             rows[0]["live"] = False
         if len(seen) == 5:
             rows[0]["status_generation"] = 0
+        if len(seen) >= 7:
+            rows[0]["status_generation"] = 2
+        if len(seen) >= 8:
+            rows[1]["status_generation"] = 2
+        if len(seen) >= 9:
+            rows[2]["status_generation"] = 2
         return 200, json.dumps({"stores": rows})
 
     monkeypatch.setattr(data, "request", snapshot)
     monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
     drill.wait_for_registration()
-    assert len(seen) == 6
+    assert len(seen) == 9
     monkeypatch.setattr(data, "request", lambda *args: (403, b""))
     with pytest.raises(RuntimeError, match="HTTP 403"):
         drill.wait_for_registration()
@@ -1194,6 +1218,40 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     assert restart["resumed_pod_uid"] == "replacement"
     assert restart["pvc_uid"] == "claim"
     assert len(restart["checkpoint_sha256"]) == 64
+    from recovery.kind import rotation_receipt_digest
+
+    assert restart["rotation_receipts_sha256"] == rotation_receipt_digest(
+        check(report(1), report(2)), restart, drill.binary
+    )
+
+
+@pytest.mark.parametrize("field", ["store_id", "envelope_sha256"])
+@pytest.mark.parametrize("section", ["rotations", "catalog_rotations"])
+def test_saved_fleet_rejects_transposed_successors(section, field):
+    report = fleet_report()
+    rows = report[section]
+    first = rows[0]
+    other = next(row for row in rows if row["voter"] != first["voter"])
+    first[field], other[field] = other[field], first[field]
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "audit,field",
+    [
+        ("kind-catalog-rotation", "volumes"),
+        ("kind-catalog-rotation", "post_recovery_checkpoints"),
+        ("kind-data-rotation", "archive"),
+        ("kind-volume-recovery", "original_archive"),
+        ("kind-lite-recovery", "rotations"),
+    ],
+)
+def test_drill_cannot_include_unverified_recovery_scopes(audit, field):
+    report = lite_report() if audit == "kind-lite-recovery" else fleet_report(audit)
+    report[field] = [{"wrapping_key_id": "retired"}]
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
 
 
 def test_saved_fleet_rejects_substituted_control():
@@ -1412,7 +1470,14 @@ def test_reject_inconsistent_volume_recovery(section, field, value):
 def test_restart_report_covers_rolling_inventory(audit):
     report = fleet_report(audit)
     qualify_report(report, None)
+    report["rotations"].reverse()
     qualify_report(json.loads(json.dumps(report)), None)
+    missing = json.loads(json.dumps(report))
+    del missing["rotation_restarts"][0]["rotation_receipts_sha256"]
+    with pytest.raises(ValueError, match="rotation receipts"):
+        qualify_report(missing, None)
+    with pytest.raises(ValueError, match="rotation receipts"):
+        qualify_report(dict(report, binary_sha256="ed" * 32), None)
     for field, value in (
         ("voter", 2),
         ("voter", True),
@@ -1421,6 +1486,9 @@ def test_restart_report_covers_rolling_inventory(audit):
             "worker_stops",
             list(reversed(report["rotation_restarts"][0]["worker_stops"])),
         ),
+        ("rotation_receipts_sha256", "8" * 64),
+        ("checkpoint_sha256", "9" * 64),
+        ("resumed_pod_uid", "unrelated"),
         ("checkpoint_sha256", "2" * 64),
         ("checkpoint_sha256", ""),
         ("resumed_pod_uid", "old-2"),

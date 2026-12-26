@@ -281,6 +281,24 @@ def control_digest(rows, voter):
     )
 
 
+def rotation_receipt_digest(rows, restart, binary):
+    """Commit each observed successor to the checkpoint that produced it."""
+    # Record order is incidental. Include all fields of every store receipt
+    # so swapping two envelope pins cannot preserve a voter's commitment.
+    stores = sorted(
+        (row for row in rows if row["voter"] == restart["voter"]),
+        key=lambda row: row["store"],
+    )
+    return canonical_json_sha256(
+        [
+            "antfly/kind-rotation-receipts/v1",
+            binary,
+            {k: v for k, v in restart.items() if k != "rotation_receipts_sha256"},
+            stores,
+        ]
+    )
+
+
 # Each worker exits at exactly one durable boundary. Preserve the order
 # in the report so offline replay can distinguish a full restart drill.
 ROTATION_STOPS = (
@@ -299,6 +317,7 @@ def verify_restarts(report, voters):
     checks = report.get("rolling_checks", [])
     if len(restarts) != len(voters) or len(checks) != len(voters):
         raise ValueError("incomplete restart inventory")
+    rows = report["rotations"] + report.get("catalog_rotations", [])
     pods = set()
     bindings = set()
     claims = {}
@@ -322,10 +341,12 @@ def verify_restarts(report, voters):
         if not valid_source_pin(binding) or binding in bindings:
             raise ValueError("invalid rotation checkpoint binding")
         bindings.add(binding)
-        if restart.get("wal_controls_sha256") != control_digest(
-            report["rotations"] + report.get("catalog_rotations", []), voter
-        ):
+        if restart.get("wal_controls_sha256") != control_digest(rows, voter):
             raise ValueError("rotation WAL control inventory changed")
+        if restart.get("rotation_receipts_sha256") != rotation_receipt_digest(
+            rows, restart, report["binary_sha256"]
+        ):
+            raise ValueError("rotation receipts differ from restart checkpoint")
         for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
             uid = restart[field]
             if not isinstance(uid, str) or not uid or uid in pods:
@@ -365,12 +386,78 @@ LITE_REJECTIONS = {
 }
 
 
+# A drill only verifies evidence emitted by its own scenario. In particular,
+# a catalog restart cannot qualify a data disk or a retained volume archive.
+_FLEET = {
+    "rolling_checks",
+    "rotation_restarts",
+    "offline_writes",
+    "rotations",
+    "cold_catalog",
+}
+_DATA = _FLEET | {
+    "group",
+    "groups",
+    "writes",
+    "catalog_rotations",
+    "isolated_reopens",
+    "post_recovery_writes",
+    "data_placement",
+    "placement_sha256",
+    "post_recovery_placement",
+    "post_recovery_checkpoints",
+}
+_DRILL_FIELDS = {
+    "kind-lite-recovery": {
+        "archive",
+        "original_archive",
+        "archive_sha256",
+        "document_sha256",
+        "lite_restore",
+        "file_protection",
+        "rejections",
+    },
+    "kind-catalog-rotation": _FLEET | {"backend", "catalog_writes"},
+    "kind-data-rotation": _DATA,
+    "kind-volume-recovery": _DATA
+    | {
+        "volumes",
+        "post_restore_writes",
+        "restored_envelopes",
+        "restored_checkpoints",
+        "post_restore_checkpoints",
+        "post_restore_placement",
+    },
+}
+_REPORT_FIELDS = {
+    "audit",
+    "status",
+    "binary_sha256",
+    "environment",
+    "started_at",
+    "completed_at",
+}
+_LITE_PROTECTION = {
+    "sha256",
+    "key_dependency",
+    "cipher",
+    "envelope_cipher",
+    "wrapping_key_id",
+}
+
+
 def _verify_lite(report):
     archive = report["archive"]
     file = report["file_protection"]
     restore = report["lite_restore"]
     original = report["original_archive"]
     for stream, key in ((original, "original"), (archive, "replacement")):
+        if stream.keys() != _LITE_PROTECTION | {
+            "stream_id",
+            "size_bytes",
+            "payload_format",
+        }:
+            raise ValueError("unexpected kind archive evidence")
         EnvelopeDependency.read(stream, "afe", required=True)
         binary_digest(stream["sha256"])
         if (
@@ -380,6 +467,8 @@ def _verify_lite(report):
             or stream["wrapping_key_id"] != key
         ):
             raise ValueError("invalid kind archive rotation input")
+    if file.keys() != _LITE_PROTECTION | {"file_id", "documents"}:
+        raise ValueError("unexpected kind file evidence")
     EnvelopeDependency.read(file, "aflite", required=True)
     if (
         report["rejections"] != LITE_REJECTIONS
@@ -487,18 +576,6 @@ def _verify_fleet(report, audit):
         progress.sample(report.get("restored_checkpoints"), (4, 5, 6))
         progress.after_write(report.get("post_restore_checkpoints"))
         _verify_volumes(report, claims)
-    elif any(
-        field in report
-        for field in (
-            "volumes",
-            "post_restore_writes",
-            "restored_envelopes",
-            "restored_checkpoints",
-            "post_restore_checkpoints",
-            "post_restore_placement",
-        )
-    ):
-        raise ValueError("unexpected volume recovery evidence")
 
 
 def qualify_report(report, expected, *, shards=None):
@@ -510,6 +587,10 @@ def qualify_report(report, expected, *, shards=None):
         raise ValueError("kind recovery ran against a different Antfly binary")
     audit = report.get("audit")
     try:
+        if audit not in _DRILL_FIELDS:
+            raise ValueError("unknown kind recovery drill")
+        if report.keys() - _REPORT_FIELDS - _DRILL_FIELDS[audit]:
+            raise ValueError("out-of-scope kind recovery evidence")
         if shards is not None and (
             audit not in ("kind-data-rotation", "kind-volume-recovery")
             or len(data_groups(report)) != shards
@@ -517,14 +598,8 @@ def qualify_report(report, expected, *, shards=None):
             raise ValueError("unexpected kind shard count")
         if audit == "kind-lite-recovery":
             _verify_lite(report)
-        elif audit in (
-            "kind-catalog-rotation",
-            "kind-data-rotation",
-            "kind-volume-recovery",
-        ):
-            _verify_fleet(report, audit)
         else:
-            raise ValueError("unknown kind recovery drill")
+            _verify_fleet(report, audit)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError("malformed kind recovery report") from exc
 
