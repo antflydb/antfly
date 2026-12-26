@@ -325,6 +325,10 @@ def test_volume_reads_are_bounded_by_file_and_block_size(tmp_path, monkeypatch, 
         assert read_bytes(cipher, reader, b"identity") == data
         calls = reader.open.return_value.__enter__.return_value.read.call_args_list
         assert all(0 < call.args[0] <= min(size, volumes.BLOCK) for call in calls)
+        fills = reader.open.return_value.__enter__.return_value.readinto.call_args_list
+        assert sum(len(call.args[0]) for call in fills) == length
+        assert all(0 < len(call.args[0]) <= volumes.BLOCK for call in fills)
+        assert len({id(call.args[0].obj) for call in fills}) == 1
     monkeypatch.setattr(volumes, "LIMIT", 3)
     with pytest.raises(ValueError, match="fixture size"):
         read_bytes(cipher, path, b"identity")
@@ -519,3 +523,76 @@ def test_physical_volume_bindings_survive_replacement(monkeypatch, fault):
     with pytest.raises(RuntimeError):
         drill.bound_volumes()
     assert len(drill.volume_history) == len(before)
+
+
+@pytest.mark.parametrize(
+    "change", ["tag", "identity", "digest", "size", "source", None]
+)
+def test_capture_verification_uses_only_a_streaming_digest(
+    tmp_path, monkeypatch, change
+):
+    import hashlib
+
+    path = tmp_path / "archive"
+    key = AESGCM.generate_key(bit_length=256)
+    identity = volumes.binding("cluster", 5, "claim")
+
+    def blocks():
+        yield from (bytes([i]) * volumes.BLOCK for i in range(9))
+        yield b"last"
+
+    size, digest, original = volumes.seal(key, path, blocks(), identity)
+    if change == "tag":
+        # Keep the ciphertext digest consistent to exercise GCM finalization.
+        with path.open("r+b") as out:
+            out.seek(-1, 2)
+            tag = out.read(1)
+            out.seek(-1, 2)
+            out.write(bytes([tag[0] ^ 1]))
+            out.seek(0)
+            digest = hashlib.file_digest(out, "sha256").hexdigest()
+    if change == "identity":
+        identity = volumes.binding("cluster", 4, "claim")
+    if change == "source":
+        original = bytes(32)
+    if change == "digest":
+        digest = "0" * 64
+    if change == "size":
+        size -= 1
+    receipt = dict(archive_bytes=size, sha256=digest)
+    monkeypatch.setattr(
+        volumes, "encrypted_spool", lambda *args: pytest.fail("spooled")
+    )
+    if change is None:
+        assert volumes.verify_capture(key, path, identity, receipt, original) is None
+    else:
+        error = InvalidTag if change in ("tag", "identity") else RuntimeError
+        with pytest.raises(error):
+            volumes.verify_capture(key, path, identity, receipt, original)
+
+
+def test_failed_capture_sync_keeps_all_source_volumes(tmp_path, monkeypatch):
+    import errno
+
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    drill.claims = {node: str(node) for node in drill.diagnostic_nodes}
+    bindings = {n: (str(n), f"pv-{n}") for n in drill.diagnostic_nodes}
+    syncs = []
+
+    def sync(fd):
+        syncs.append(fd)
+        if len(syncs) == len(bindings):
+            raise OSError(errno.ENOSPC, "capture sync failed")
+
+    monkeypatch.setattr(volumes.os, "fsync", sync)
+    monkeypatch.setattr(volumes, "run", lambda args: '{"items":[]}')
+    monkeypatch.setattr(
+        volumes, "delete_resource", lambda *args: pytest.fail("deleted source")
+    )
+    monkeypatch.setattr(drill, "bound_volumes", lambda: bindings.copy())
+    monkeypatch.setattr(drill, "helpers", lambda capture: [])
+    monkeypatch.setattr(drill, "disconnect", lambda node: None)
+    monkeypatch.setattr(drill, "archive", lambda node: (b"copy" for _ in range(1)))
+    with pytest.raises(OSError, match="capture sync failed"):
+        drill.replace_volumes(tmp_path)
+    assert len(syncs) == len(bindings)

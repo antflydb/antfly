@@ -66,6 +66,8 @@ def seal(key, path, chunks, identity):
             raise ValueError("invalid fixture size")
         write(encryptor.finalize())
         write(encryptor.tag)
+        out.flush()
+        os.fsync(out.fileno())
     return size + VOLUME_OVERHEAD, digest.hexdigest(), original.digest()
 
 
@@ -77,13 +79,14 @@ def _decrypt(source, key, identity, size, receipt):
     decryptor.authenticate_additional_data(identity)
     digest = hashlib.sha256(nonce)
     remaining = size - VOLUME_OVERHEAD
+    buffer = memoryview(bytearray(min(BLOCK, remaining)))
     while remaining:
-        chunk = source.read(min(BLOCK, remaining))
-        if not chunk:
+        count = source.readinto(buffer[:remaining])
+        if not count:
             raise RuntimeError("physical archive changed")
-        remaining -= len(chunk)
-        digest.update(chunk)
-        yield decryptor.update(chunk)
+        remaining -= count
+        digest.update(buffer[:count])
+        yield decryptor.update(buffer[:count])
     tag = source.read(17)
     if len(tag) != 16:
         raise RuntimeError("physical archive changed")
@@ -93,6 +96,24 @@ def _decrypt(source, key, identity, size, receipt):
     ):
         raise RuntimeError("physical archive changed")
     decryptor.finalize_with_tag(tag)
+
+
+def verify_capture(key, path, identity, receipt, expected_digest):
+    # Only a local digest sees provisional bytes. Exhaust the decoder to
+    # validate the receipt and GCM tag before accepting the stream. Restore
+    # requires a rewindable, fully authenticated reader and uses unseal.
+    observed = hashlib.sha256()
+    with path.open("rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        if size != receipt["archive_bytes"] or not (
+            VOLUME_OVERHEAD < size <= LIMIT + VOLUME_OVERHEAD
+        ):
+            raise RuntimeError("physical archive changed")
+        for chunk in _decrypt(source, key, identity, size, receipt):
+            observed.update(chunk)
+            del chunk  # Release the plaintext before decrypting the next block.
+    if observed.digest() != expected_digest:
+        raise RuntimeError("backup verification failed")
 
 
 @contextmanager
@@ -357,9 +378,9 @@ class VolumeDrill(DataDrill):
             path = directory / str(node)
             with closing(self.archive(node)) as chunks:
                 size, digest, original = seal(key, path, chunks, identity)
-            with unseal(key, path, identity) as verified:
-                if hashlib.file_digest(verified, "sha256").digest() != original:
-                    raise RuntimeError("backup verification failed")
+            verify_capture(
+                key, path, identity, dict(archive_bytes=size, sha256=digest), original
+            )
             evidence.append(
                 dict(
                     voter=node,
