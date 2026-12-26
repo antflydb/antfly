@@ -323,7 +323,7 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
 }
 
 test "QuePaxa quota probe waits for writable WAL storage even when free blocks stay constant" {
-    const canAttemptRecovery = @import("quepaxa_voter_wal").canAttemptRecovery;
+    const canAttemptRecovery = @import("wal").voter_wal.canAttemptRecovery;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -361,8 +361,8 @@ test "QuePaxa quota probe waits for writable WAL storage even when free blocks s
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const Generation = @import("quepaxa_voter_wal").Generation;
-    const voter_wal = @import("quepaxa_voter_wal");
+    const Generation = @import("wal").voter_wal.Generation;
+    const voter_wal = @import("wal").voter_wal;
     const Log = qp.ReplicaLog(3, WAL);
     const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
     var tmp = std.testing.tmpDir(.{});
