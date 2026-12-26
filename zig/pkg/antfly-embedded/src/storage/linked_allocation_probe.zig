@@ -100,31 +100,74 @@ pub const Probe = struct {
         return current;
     }
 
-    fn accountOrigin(self: *Probe, ptr: [*]u8, len: usize, origin: Origin) void {
+    fn accountOrigin(self: *Probe, ptr: [*]u8, len: usize, origin: ?Origin) void {
         if (len <= 32 * 1024 or self.address_table == null) return;
-        const tag: usize = @backingInt(origin);
-        const word = (@intFromPtr(ptr) & ~@as(usize, 255)) | (tag + 1);
-        for (self.originBucket(ptr)) |*cell| {
-            if (cell.cmpxchgStrong(0, word, .monotonic, .monotonic) != null) continue;
-            _ = self.origin_bytes[tag + @as(usize, if (len > 1024 * 1024) 8 else 0)].fetchAdd(len, .monotonic);
-            return;
+        // Once a bucket spills, the allocating scope is unknown. Retrying
+        // a resize cannot recover it, even if a slot has since opened.
+        if (origin) |known| {
+            const tag: usize = @backingInt(known);
+            const word = (@intFromPtr(ptr) & ~@as(usize, 255)) | (tag + 1);
+            for (self.originBucket(ptr)) |*cell| {
+                if (cell.cmpxchgStrong(0, word, .monotonic, .monotonic) != null) continue;
+                _ = self.originCounter(tag, len).fetchAdd(len, .monotonic);
+                return;
+            }
         }
         _ = self.unclassified.fetchAdd(len, .monotonic);
     }
 
-    fn forgetOrigin(self: *Probe, ptr: [*]u8, len: usize) Origin {
-        if (len <= 32 * 1024 or self.address_table == null) return current;
+    fn originCounter(self: *Probe, tag: usize, len: usize) *Atomic {
+        return &self.origin_bytes[tag + @as(usize, if (len > 1024 * 1024) 8 else 0)];
+    }
+
+    const OriginSlot = struct {
+        cell: *Atomic,
+        word: usize,
+
+        fn tag(self: OriginSlot) usize {
+            return (self.word & 255) - 1;
+        }
+
+        fn origin(self: OriginSlot) Origin {
+            return @fromBackingInt(@as(u8, @intCast(self.tag())));
+        }
+
+        // A nonzero word with no tag reserves the cell without matching
+        // another allocation that immediately reuses the old address.
+        const pending: usize = 256;
+    };
+
+    fn findOrigin(self: *Probe, ptr: [*]u8) ?OriginSlot {
         const mask = ~@as(usize, 255);
         for (self.originBucket(ptr)) |*cell| {
             const word = cell.load(.monotonic);
-            if (word == 0 or (word & mask) != (@intFromPtr(ptr) & mask)) continue;
-            const tag = (word & 255) - 1;
-            _ = self.origin_bytes[tag + @as(usize, if (len > 1024 * 1024) 8 else 0)].fetchSub(len, .monotonic);
-            cell.store(0, .monotonic);
-            return @fromBackingInt(@as(u8, @intCast(tag)));
+            if (word & 255 == 0 or (word & mask) != (@intFromPtr(ptr) & mask)) continue;
+            return .{ .cell = cell, .word = word };
         }
-        _ = self.unclassified.fetchSub(len, .monotonic);
-        return .other;
+        return null;
+    }
+
+    fn forgetOrigin(self: *Probe, ptr: [*]u8, len: usize) void {
+        if (len <= 32 * 1024 or self.address_table == null) return;
+        self.changeOrigin(self.findOrigin(ptr), len, 0);
+    }
+
+    // A resize in the same size class only needs one atomic delta.
+    fn changeOrigin(self: *Probe, slot: ?OriginSlot, len: usize, next: usize) void {
+        const saved = slot orelse {
+            _ = self.unclassified.fetchAdd(next -% len, .monotonic);
+            return;
+        };
+        const prior = self.originCounter(saved.tag(), len);
+        if (next == 0) {
+            _ = prior.fetchSub(len, .monotonic);
+            saved.cell.store(0, .monotonic);
+        } else if (prior == self.originCounter(saved.tag(), next)) {
+            _ = prior.fetchAdd(next -% len, .monotonic);
+        } else {
+            _ = prior.fetchSub(len, .monotonic);
+            _ = self.originCounter(saved.tag(), next).fetchAdd(next, .monotonic);
+        }
     }
 
     pub fn allocator(self: *Probe) Allocator {
@@ -210,35 +253,46 @@ pub const Probe = struct {
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *Probe = @ptrCast(@alignCast(ctx));
-        _ = self.forgetOrigin(buf.ptr, buf.len);
+        self.forgetOrigin(buf.ptr, buf.len);
         self.record(buf.ptr, buf.len, false);
         self.backing.rawFree(buf, alignment, ra);
     }
 
     fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
-        const self: *Probe = @ptrCast(@alignCast(ctx));
-        // A shrink below the address tag granularity can immediately
-        // recycle the rest of the first 256 bytes on a different worker.
-        const origin = self.forgetOrigin(buf.ptr, buf.len);
-        if (!self.backing.rawResize(buf, alignment, len, ra)) {
-            self.accountOrigin(buf.ptr, buf.len, origin);
-            return false;
-        }
-        self.accountOrigin(buf.ptr, len, if (buf.len <= 32 * 1024) self.allocationOrigin(len) else origin);
-        self.record(buf.ptr, len, true);
-        self.record(buf.ptr, buf.len, false);
-        return true;
+        return changeSize(ctx, buf, alignment, len, ra, false) != null;
     }
 
     fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return changeSize(ctx, buf, alignment, len, ra, true);
+    }
+
+    fn changeSize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize, comptime may_move: bool) ?[*]u8 {
         const self: *Probe = @ptrCast(@alignCast(ctx));
-        // An old address may be immediately reused by another worker.
-        const origin = self.forgetOrigin(buf.ptr, buf.len);
-        const next = self.backing.rawRemap(buf, alignment, len, ra) orelse {
-            self.accountOrigin(buf.ptr, buf.len, origin);
+        const tracked = buf.len > 32 * 1024 and self.address_table != null;
+        const slot = if (tracked) self.findOrigin(buf.ptr) else null;
+        // A move or a shrink below the tag granularity can recycle the
+        // address before the allocator returns. Keep the slot on failure.
+        const hide = may_move or len < 256;
+        if (hide) if (slot) |saved| saved.cell.store(OriginSlot.pending, .monotonic);
+        const result = if (may_move)
+            self.backing.rawRemap(buf, alignment, len, ra)
+        else if (self.backing.rawResize(buf, alignment, len, ra))
+            buf.ptr
+        else
+            null;
+        const next = result orelse {
+            if (hide) if (slot) |saved| saved.cell.store(saved.word, .monotonic);
             return null;
         };
-        self.accountOrigin(next, len, if (buf.len <= 32 * 1024) self.allocationOrigin(len) else origin);
+        if (tracked) {
+            if (next == buf.ptr and len > 32 * 1024) {
+                if (hide) if (slot) |saved| saved.cell.store(saved.word, .monotonic);
+                self.changeOrigin(slot, buf.len, len);
+            } else {
+                self.changeOrigin(slot, buf.len, 0);
+                if (len > 32 * 1024) self.accountOrigin(next, len, if (slot) |saved| saved.origin() else null);
+            }
+        } else if (len > 32 * 1024) self.accountOrigin(next, len, self.allocationOrigin(len));
         self.record(next, len, true);
         self.record(buf.ptr, buf.len, false);
         return next;
@@ -306,13 +360,111 @@ test "linked owner allocation probe keeps origin across nested lifetimes and spi
     for (probe.originBucket(ptr)) |*cell| cell.store(1, .monotonic);
     probe.accountOrigin(ptr, 65536, .source);
     try std.testing.expectEqual(65536, probe.snapshot().origin_missed);
-    _ = probe.forgetOrigin(ptr, 65536);
+    probe.forgetOrigin(ptr, 65536);
     try std.testing.expectEqual(0, probe.snapshot().origin_missed);
 }
 
-test "linked owner allocation probe preserves the allocating scope across failed resize" {
+test "linked owner allocation probe keeps spilled origins unclassified through resize and remap" {
     var arena: [66000]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&arena);
+    var probe: Probe = .{ .backing = fixed.allocator() };
+    try probe.enableOrigins(std.testing.allocator);
+    defer probe.releaseOrigins(std.testing.allocator);
+    const a = probe.allocator();
+    const bucket = probe.originBucket(&arena);
+    for (bucket) |*slot| slot.store(1, .monotonic);
+    const scope = Probe.enter(.checkpoint);
+    defer scope.leave();
+    var block = try a.alloc(u8, 65536);
+    defer a.free(block);
+    try std.testing.expectEqual(block.len, probe.snapshot().origin_missed);
+    // A different allocation releases its slot. The remaining block
+    // still has no recorded scope, even if a retry can now fit a tag.
+    bucket[0].store(0, .monotonic);
+    try std.testing.expect(!a.resize(block, 70000));
+    try std.testing.expectEqual(block.len, probe.snapshot().origin_missed);
+    try std.testing.expect(a.remap(block, 70000) == null);
+    try std.testing.expectEqual(block.len, probe.snapshot().origin_missed);
+    try std.testing.expect(a.resize(block, 60000));
+    block = block[0..60000];
+    try std.testing.expectEqual(block.len, probe.snapshot().origin_missed);
+    block = a.remap(block, 48000) orelse return error.RemapFailed;
+    try std.testing.expectEqual(block.len, probe.snapshot().origin_missed);
+    try std.testing.expectEqual(@as([16]u64, @splat(0)), probe.snapshot().origins);
+    try std.testing.expect(a.resize(block, 32));
+    block = block[0..32];
+    try std.testing.expectEqual(0, probe.snapshot().origin_missed);
+}
+
+test "linked owner allocation probe retains a tag when a colliding remap fails" {
+    const Contention = struct {
+        fn refuse(ctx: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            const probe: *Probe = @ptrCast(@alignCast(ctx));
+            // Simulate another allocation taking every vacant slot while
+            // the underlying allocator is deciding whether to move.
+            for (probe.originBucket(buf.ptr)) |*slot| _ = slot.cmpxchgStrong(0, 1, .monotonic, .monotonic);
+            return null;
+        }
+    };
+    var probe: Probe = .{ .backing = std.testing.allocator };
+    try probe.enableOrigins(std.testing.allocator);
+    defer probe.releaseOrigins(std.testing.allocator);
+    const a = probe.allocator();
+    const scope = Probe.enter(.ingestion);
+    defer scope.leave();
+    const block = try a.alloc(u8, 65536);
+    defer a.free(block);
+    var table = probe.backing.vtable.*;
+    table.remap = Contention.refuse;
+    probe.backing = .{ .vtable = &table, .ptr = &probe };
+    defer probe.backing = std.testing.allocator;
+    try std.testing.expect(a.remap(block, 70000) == null);
+    try std.testing.expectEqual(block.len, probe.snapshot().origins[1]);
+    try std.testing.expectEqual(0, probe.snapshot().origin_missed);
+}
+
+test "linked owner allocation probe allows immediate reuse of a moved address" {
+    const Recycling = struct {
+        fn move(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const probe: *Probe = @ptrCast(@alignCast(ctx));
+            const next = std.testing.allocator.rawAlloc(len, alignment, ra) orelse return null;
+            @memcpy(next[0..buf.len], buf);
+            // Another worker gets the old address and releases it before
+            // this worker learns where the block moved.
+            probe.accountOrigin(buf.ptr, buf.len, .source);
+            probe.forgetOrigin(buf.ptr, buf.len);
+            std.testing.allocator.rawFree(buf, alignment, ra);
+            return next;
+        }
+    };
+    var probe: Probe = .{ .backing = std.testing.allocator };
+    try probe.enableOrigins(std.testing.allocator);
+    defer probe.releaseOrigins(std.testing.allocator);
+    const a = probe.allocator();
+    const scope = Probe.enter(.ingestion);
+    defer scope.leave();
+    var block = try a.alloc(u8, 65536);
+    defer a.free(block);
+    {
+        var table = probe.backing.vtable.*;
+        table.remap = Recycling.move;
+        probe.backing = .{ .vtable = &table, .ptr = &probe };
+        defer probe.backing = std.testing.allocator;
+        const query = Probe.enter(.query);
+        defer query.leave();
+        block = a.remap(block, 70000) orelse return error.RemapFailed;
+    }
+    const snap = probe.snapshot();
+    try std.testing.expectEqual(block.len, snap.origins[1]);
+    try std.testing.expectEqual(0, snap.origins[7]);
+    try std.testing.expectEqual(0, snap.origin_missed);
+}
+
+test "linked owner allocation probe preserves the allocating scope across failed resize" {
+    const large = 1024 * 1024 + 1;
+    const arena = try std.testing.allocator.alloc(u8, large);
+    defer std.testing.allocator.free(arena);
+    var fixed = std.heap.FixedBufferAllocator.init(arena);
     var probe: Probe = .{ .backing = fixed.allocator() };
     try probe.enableOrigins(std.testing.allocator);
     defer probe.releaseOrigins(std.testing.allocator);
@@ -324,11 +476,20 @@ test "linked owner allocation probe preserves the allocating scope across failed
     };
     const scope = Probe.enter(.query);
     defer scope.leave();
-    try std.testing.expect(!a.resize(block, 70000));
+    try std.testing.expect(!a.resize(block, large + 1));
     try std.testing.expectEqual(65536, probe.snapshot().origins[4]);
-    try std.testing.expect(a.resize(block, 32));
+    var live = block;
+    for ([_]usize{ 48000, 70000, large, 65536 }) |len| {
+        try std.testing.expect(a.resize(live, len));
+        live = live.ptr[0..len];
+        const snap = probe.snapshot();
+        try std.testing.expectEqual(if (len == large) 0 else len, snap.origins[4]);
+        try std.testing.expectEqual(if (len == large) len else 0, snap.origins[12]);
+        try std.testing.expectEqual(0, snap.origin_missed);
+    }
+    try std.testing.expect(a.resize(live, 32));
     try std.testing.expectEqual(0, probe.snapshot().origins[4]);
-    a.free(block[0..32]);
+    a.free(live[0..32]);
     try std.testing.expectEqual(0, probe.snapshot().live);
 }
 
