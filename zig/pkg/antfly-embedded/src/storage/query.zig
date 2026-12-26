@@ -573,6 +573,7 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
 /// Immutable interpretation of materialized rows. Owned by the statement
 /// arena. Always use the same primary transaction for the physical cells.
 pub const TemporalProjection = struct {
+    primary_total: ?u64 = null,
     delta_after: ?u64 = null,
     changes: ?[]const db_mod.algebraic.index.TemporalChange = null,
     name: []const u8,
@@ -640,7 +641,7 @@ pub const TemporalProjection = struct {
             if (@import("db/write_stall_trace.zig").enabled())
                 std.log.info("antfly_temporal_delta keys={d} cells={d}", .{ changes.len, total_cells });
         }
-        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials }, .{});
+        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials, .primary_total = projection.primary_total }, .{ .emit_null_optional_fields = false });
         if (response.len > contract.temporal_max_bytes) {
             alloc.free(response);
             return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});

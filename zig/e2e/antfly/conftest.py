@@ -442,8 +442,9 @@ def _start_stateful_server_with_retry(
                     binary,
                     "127.0.0.1",
                     port,
-                    metadata_auth_enabled=bool(
-                        os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
+                    metadata_auth_enabled=(
+                        bool(os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"))
+                        or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
                     ),
                 )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)

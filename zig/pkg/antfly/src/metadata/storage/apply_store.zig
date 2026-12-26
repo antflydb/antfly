@@ -70367,17 +70367,17 @@ const TransitionTag = enum(u8) {
     apply_extension_lifecycle_v2 = 51,
     create_restore_job = 52,
     remove_restore_job_if_matches = 53,
-    publish_statement_frontier = 116,
-    activate_statement_timeline = 118,
-    activate_mounted_timeline = 125,
-    legacy_statement_split_step = 121,
-    retire_statement_split_v3 = 122,
-    advance_statement_split = 123,
-    reserve_statement_split = 126,
-    publish_statement_split = 120,
-    decide_statement_split = 119,
-    prepare_statement_timeline = 117,
-    prepare_mounted_timeline = 124,
+    publish_statement_frontier = 134,
+    activate_statement_timeline = 136,
+    activate_mounted_timeline = 143,
+    legacy_statement_split_step = 139,
+    retire_statement_split_v3 = 140,
+    advance_statement_split = 141,
+    reserve_statement_split = 144,
+    publish_statement_split = 138,
+    decide_statement_split = 137,
+    prepare_statement_timeline = 135,
+    prepare_mounted_timeline = 142,
     compare_and_set_backup_cohort = 61,
     compare_and_set_online_merge = 62,
     admit_online_merge = 63,
@@ -77557,11 +77557,11 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) break true;
     } else false;
     if (has_checkpoint_policy) {
-        var activation_buf: [160]u8 = undefined;
-        const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        var checkpoint_key_buf: [160]u8 = undefined;
+        const bytes = seen.get(try ApplyStore.topologyActivationKeyForGroup(&checkpoint_key_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
-        const raw_cluster = seen.get(try metadataIncarnationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        const raw_cluster = seen.get(try metadataIncarnationKeyForGroup(&checkpoint_key_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
         const cluster = (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation;
         if (activation.value.version < topology_protocol.managed_checkpoint_pq_version or
             activation.value.version > topology_protocol.current_version or
@@ -77580,13 +77580,6 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         }
     }
     var root_enrollment_buf: [96]u8 = undefined;
-    const ReferenceReader = struct {
-        values: *const std.StringHashMapUnmanaged([]const u8),
-        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
-            return self.values.get(key) orelse error.NotFound;
-        }
-    };
-    var reference_reader: ReferenceReader = .{ .values = &seen };
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
@@ -111226,16 +111219,16 @@ fn runManagedHiddenTableRecovery() !void {
             var admission: raft_engine.runtime.storage_iface.PersistenceAdmission = .{ .max_bytes = 1024 * 1024 };
             var wrong_receipt = local_receipt;
             wrong_receipt.digest[0] ^= 1;
-            try std.testing.expectError(error.SnapshotPayloadIdentityConflict, wal_owner.beginCohortCompaction(local_metadata, wrong_receipt, &admission, null));
+            try std.testing.expectError(error.SnapshotPayloadIdentityConflict, wal_owner.beginCohortCompaction(second_group, local_metadata, wrong_receipt, &admission, null));
             try std.testing.expectEqual(checkpoint_index, wal_owner.store.compactedIndex());
             // Refusing a fold must leave the sealed receipt reusable. A retry
             // with the exact reported budget can publish the same cut.
             admission.max_bytes = 0;
-            try std.testing.expect((try wal_owner.beginCohortCompaction(local_metadata, local_receipt, &admission, null)) == null);
+            try std.testing.expect((try wal_owner.beginCohortCompaction(second_group, local_metadata, local_receipt, &admission, null)) == null);
             try std.testing.expect(admission.observed_bytes > 0);
             try std.testing.expectEqual(checkpoint_index, wal_owner.store.compactedIndex());
             admission.max_bytes = admission.observed_bytes;
-            const compact = (try wal_owner.beginCohortCompaction(local_metadata, local_receipt, &admission, null)) orelse return error.TestUnexpectedResult;
+            const compact = (try wal_owner.beginCohortCompaction(second_group, local_metadata, local_receipt, &admission, null)) orelse return error.TestUnexpectedResult;
             defer compact.deinit();
             try std.testing.expectEqual(admission.max_bytes, compact.owned_bytes);
             for (0..500) |_| {

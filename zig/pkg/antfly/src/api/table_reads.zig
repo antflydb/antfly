@@ -12746,6 +12746,8 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const identities = try a.alloc(?u64, ids.len);
     const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
     errdefer alloc.free(observations);
+    const unfiltered = req.filter_text == null and req.filter_query_json.len == 0;
+    var primary_total: u64 = 0;
     const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, null, io_impl);
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
@@ -12753,6 +12755,9 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         const data = payloads[i];
         shards[i] = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         try checkQueryDeadline(req);
+        if (unfiltered) {
+            primary_total = try std.math.add(u64, primary_total, shards[i].primary_total orelse return error.StatementScanRequired);
+        } else if (shards[i].primary_total != null) return error.InvalidRemoteResponse;
         // Signatures cover the accelerator name and config only.
         // Schema, range and permission failures still propagate.
         if (!std.mem.eql(u8, shards[0].signature, shards[i].signature)) return error.StatementProjectionMismatch;
@@ -12774,7 +12779,9 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     if (meta.aggregation_results.len == 0 or meta.aggregation_results.len != shards[0].partials.len) return error.InvalidRemoteResponse;
     var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
     errdefer result.deinit();
-    for (meta.aggregation_results, 0..) |histogram, i| {
+    if (unfiltered) {
+        result.total_hits = std.math.cast(@TypeOf(result.total_hits), primary_total) orelse return error.QueryCandidateBudgetExceeded;
+    } else for (meta.aggregation_results, 0..) |histogram, i| {
         var count: u64 = 0;
         for (histogram.buckets, 0..) |bucket, index| {
             if (index % 64 == 0) try checkQueryDeadline(req);
@@ -37057,13 +37064,14 @@ fn implementationTests() type {
 
         test "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" {
             const Pin = struct {
-                pub fn temporalReduceTraced(_: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
+                primary_total: ?u64 = null,
+                pub fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
                     if (body != null) return a.dupe(u8,
                         \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"0","count":1}]}]
                     );
                     const signature = try a.alloc(u8, 256 * 1024);
                     @memset(signature, 'x');
-                    return std.json.Stringify.valueAlloc(a, .{ .signature = signature, .partials = .{.{}} }, .{});
+                    return std.json.Stringify.valueAlloc(a, .{ .signature = signature, .primary_total = self.primary_total, .partials = .{.{}} }, .{});
                 }
                 pub fn identity(_: *@This()) ?u64 {
                     return 1;
@@ -37079,11 +37087,15 @@ fn implementationTests() type {
             var meta = query_api.QueryResponseMeta{};
             defer meta.deinit(a);
             var budget = local_query_contract.TemporalTransferBudget{};
+            // A legacy response carries no evidence for rows missing the field.
+            try std.testing.expectError(error.StatementScanRequired, reducePinnedTemporal(.{}, null, a, .{}, &.{21}, &readers, &budget, &meta));
+            readers[0].value.primary_total = 2;
             var result = try reducePinnedTemporal(.{}, null, a, .{}, &.{21}, &readers, &budget, &meta);
             defer result.deinit();
             try std.testing.expect(request.queryCapacity() < 64 * 1024);
             try std.testing.expectEqualStrings("h", meta.aggregation_results[0].name);
-            try std.testing.expectEqual(1, result.total_hits);
+            try std.testing.expectEqual(2, result.total_hits);
+            try std.testing.expectEqual(1, meta.aggregation_results[0].buckets[0].count);
         }
 
         test "aggregation completeness over pinned ranked rows releases partial and malformed remote folds" {

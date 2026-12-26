@@ -5798,6 +5798,9 @@ const QuePaxaWorkHandoff = struct {
         const original_port = original_dispatch.server.artifactPublicationPort();
         const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
         const suspended = try original.acquireWork(group, .none);
+        // Negotiate the context decoder on the original mount before its
+        // work token is superseded, so the stale-owner check is exercised.
+        if (!drain_only) try std.testing.expectEqualDeep(suspended, try original.acquireContextWork(group, .none));
         try std.testing.expectEqual(suspended.encode(), producer_before);
         // An unowned control job obtains authority when it runs. Queue
         // this result with the producer's current token before the handoff.
@@ -6394,13 +6397,15 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
         try voters[1].expectRow(io, "{\"count\":2}");
 
+        try std.testing.expectEqualDeep(replacement, try successor.acquireContextWork(group, .none));
         const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
         const inbox: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .inbox = &.{"context-notice"} } };
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none));
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
 
         const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
             .action = .begin,

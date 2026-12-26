@@ -8704,7 +8704,7 @@ pub const ManagedRaftRanges = struct {
         const mount = source.mount;
         const host = mount.host.raft.host;
         var reservation: raft_engine.runtime.storage_iface.PersistenceAdmission = .{ .max_bytes = host.cfg.runtime.max_single_persistence_bytes };
-        const operation = (try mount.host.replica.wal.beginCohortCompaction(.{
+        const operation = (try mount.host.replica.wal.beginCohortCompaction(mount.plan.group.group_id, .{
             .index = manifest.cut.index,
             .term = manifest.cut.term,
             .conf_state = source.cut.metadata.conf_state,
@@ -30762,7 +30762,7 @@ pub const DataServer = struct {
         if (!plan.routes_complete) return false;
         var released = false;
         for (plan.peers) |peer| {
-            const version = self.probeDataRaftBatchProtocolVersion(a, peer.node_id, peer.raft_url, deadline, signal);
+            const version = self.probeDataRaftCapabilities(a, peer.node_id, peer.raft_url, deadline, signal).data_raft_batch_protocol_version;
             if (version == released_row_decoder) {
                 released = true;
             } else if (version < @import("../common/data_raft_protocol.zig").batch_row_producer_protocol_version) return false;
@@ -32930,6 +32930,8 @@ pub const DataServer = struct {
     ) DataRaftBatchProtocolPreflight {
         if (!plan.routes_complete) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unavailable };
         const protocol = @import("../common/data_raft_protocol.zig");
+        if (required_version > protocol.raft_portable_native_snapshot_protocol_version and !protocol.isMountedStatementFloor(required_version))
+            return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
         // Mounted barriers require the named profile on every peer.
         const mounted = protocol.isMountedStatementFloor(required_version);
         const minimum_peer_version = if (mounted)
@@ -32943,6 +32945,9 @@ pub const DataServer = struct {
             const capabilities = self.probeDataRaftCapabilities(alloc, peer.node_id, peer.raft_url, deadline_ns, cancellation);
             compatible = compatible and capabilities.statement_v1 == @import("../common/data_raft_protocol.zig").statement_v1_profile;
             const version = capabilities.data_raft_batch_protocol_version;
+            // The directory transfer capability is distinct from statement and successor probes.
+            if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
+                return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (mounted and !compatible and version != 0) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
         }
@@ -75579,6 +75584,13 @@ fn consumerTests() type {
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
                 fake.decoders[2] = Fake.profile;
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, protocol.raft_portable_native_snapshot_protocol_version, deadline, null).activatable_version);
+                const checkpoint = protocol.raft_portable_native_snapshot_protocol_version;
+                fake.versions = @splat(checkpoint);
+                try std.testing.expectEqual(checkpoint, server.dataRaftBatchProtocolPreflight(alloc, plan, checkpoint, deadline, null).activatable_version);
+                for ([_]u16{ protocol.quepaxa_generation_successor_decoder_version, mounted, mounted + 1 }) |other| {
+                    fake.versions[2] = other;
+                    try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, checkpoint, deadline, null).activatable_version);
+                }
             }
             // A previously activated group can still have a profile-12
             // voter. Changing the voter set requires a fresh backup probe

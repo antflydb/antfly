@@ -30,6 +30,7 @@ import pytest
 import requests
 from conftest import finish_create_table
 from test_hourly_statement import (
+    COMMIT_FIELDS,
     acquisition_profile,
     activated_read,
     admission_wait_counts,
@@ -178,6 +179,62 @@ def test_measured_window_excludes_seed_and_incomplete_records(tmp_path):
     assert workload_slow_operations(path, start + 1, len(data) - 2) == {
         "transaction_commit": {"wall_ns": 12, "commit_decision_ns": 12}
     }
+
+
+def slow_commit_breakdown(windows):
+    """Count each matched coordinator interval once, even with nested timing."""
+    phases = Counter()
+    delivery = Counter()
+    matched = paired = 0
+    for window in windows:
+        event = window["overlap"].get("transaction_commit", {})
+        if not event.get("matched_write"):
+            continue
+        matched += 1
+        for field in COMMIT_FIELDS:
+            if field.endswith("_ns") and "commit_" + field in event:
+                phases[field] += event["commit_" + field]
+        ack = event.get("commit_delivery_ack_ns")
+        total = event.get("commit_delivery_ns")
+        if ack is not None and total is not None:
+            assert 0 <= ack <= total
+            paired += 1
+            delivery["ack_ns"] += ack
+            delivery["other_ns"] += total - ack
+    return dict(
+        windows=len(windows),
+        matched=matched,
+        phases=dict(phases),
+        paired=paired,
+        paired_delivery=dict(delivery),
+    )
+
+
+def test_slow_commit_breakdown_keeps_nested_ack_out_of_totals():
+    def window(**event):
+        return {"overlap": {"transaction_commit": event}}
+
+    result = slow_commit_breakdown(
+        [
+            window(
+                matched_write=True, commit_delivery_ns=30, commit_delivery_ack_ns=12
+            ),
+            window(matched_write=True, commit_delivery_ns=20, commit_decision_ns=7),
+            window(matched_write=False, commit_delivery_ns=400),
+            {"overlap": {}},
+        ]
+    )
+    assert result == dict(
+        windows=4,
+        matched=2,
+        phases={"delivery_ns": 50, "decision_ns": 7},
+        paired=1,
+        paired_delivery={"ack_ns": 12, "other_ns": 18},
+    )
+    with pytest.raises(AssertionError):
+        slow_commit_breakdown(
+            [window(matched_write=True, commit_delivery_ns=1, commit_delivery_ack_ns=2)]
+        )
 
 
 def admission_evidence(path):
@@ -1780,6 +1837,7 @@ def test_hourly_comparison(stateful_api):
             )
             for phase, values in bins.items()
         }
+    report["slow_commits"] = slow_commit_breakdown(report["slow_write_windows"])
     report["p99_observations"] = p99_observations(report)
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)

@@ -1908,16 +1908,20 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     versions_lock = Lock()
     if (tagged or mode == "restart_indexed") and not api.supports_restart:
         pytest.skip("requires an isolated, restartable fixture")
-    qualified = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
-    if qualified:
-        assert os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
-        assert os.environ.get("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
-        assert not os.environ.get("ANTFLY_STATEFUL_URL")
-        assert re.fullmatch(r"hourly_[a-z0-9_]+", qualified) and shards > 1
-    name = qualified or f"hourly_{mode}_{time.time_ns()}"
+    requested = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
+    if requested:
+        assert re.fullmatch(r"hourly_[a-z0-9_]+", requested) and shards > 1
+    name = requested or f"hourly_{mode}_{time.time_ns()}"
     table = f"/tables/{name}"
     config, recipe = hourly_config(shards, mode)
-    if qualified:
+    # Fresh-by-default builds need enrollment even without a fixed table name.
+    # Check distributed revision proofs for every multi-shard case.
+    enroll = bool(requested) or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
+    qualified = enroll and shards > 1
+    if enroll:
+        assert not os.getenv("ANTFLY_STATEFUL_URL")
+        assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+        assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
     boundaries = []
@@ -2461,7 +2465,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     proof=exact,
                 )
                 assert successful(sample), sample
-                assert exact == materialized, (exact, materialized)
+                assert same_versions(exact, materialized), (exact, materialized)
+        # The primary count includes the sparse row, but no timestamp
+        # bucket may include it. Verify this on the replacement index.
+        if qualified:
+            confirm_batch(api, name, {"a_missing": {"other": hours[0]}}, indexed=True)
+            n += 1
+            unbounded = read(api.s, restrict=False)
+            assert unbounded == ("materialized_temporal",), unbounded
         return
     if mode == "backfill":
         api._request("POST", table + "/indexes/counts", recipe).raise_for_status()

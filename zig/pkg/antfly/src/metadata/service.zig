@@ -14400,6 +14400,8 @@ pub const MetadataHttpService = struct {
     }
 
     fn activateStatementFor(self: anytype, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
+        var phase: enum { admission, capture, validate, prepare, confirm_prepare, drain, collect, activate, confirm_activation } = .admission;
+        errdefer std.log.debug("statement activation deferred phase={s}", .{@tagName(phase)});
         const Driver = ActivationDriverFor(@TypeOf(self.*));
         const request = try context.platformDeadline();
         try request.ensureActive();
@@ -14435,10 +14437,14 @@ pub const MetadataHttpService = struct {
             // Recheck the authoritative record after the leader read barrier.
             // The scan and the catalog binding are only discovery hints.
             if (!ActivationCursor.Selection.configured().allowsInitial(current)) return error.InvalidTableTransitionFence;
+            phase = .capture;
             const intent = try driver.captureOwners(a, table_id, current.name, expected.incarnation, budget, null);
+            phase = .validate;
             try expected.check(intent);
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
+            phase = .prepare;
             try driver.submit(Driver.timelineCommand(intent, .prepare, encoded));
+            phase = .confirm_prepare;
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
             const actual = try TimelineActivation.decode(a, TimelineActivation.Intent, pending orelse return error.InvalidTableTransitionFence);
             if (!std.meta.eql(try actual.digest(a), try intent.digest(a))) return error.InvalidTableTransitionFence;
@@ -14450,9 +14456,13 @@ pub const MetadataHttpService = struct {
         // draining anyone, even when the initial CAS is already durable.
         if (plan.usesQuePaxa() and !metadata_api.mounted_timeline_decoder_ready)
             return error.TableTopologyProtocolUpgradeRequired;
+        phase = .drain;
         try driver.drainOwners(a, plan);
+        phase = .collect;
         const command = try TimelineActivation.collect(a, group, table_id, bytes, &driver);
+        phase = .activate;
         try driver.submit(Driver.timelineCommand(plan, .activate, command));
+        phase = .confirm_activation;
         // Both proposals use compare-and-swap. An applied log index alone
         // does not imply that metadata accepted this exact transition.
         if (try store.getStatementPreparationWithBudget(a, group, table_id, budget) != null) return error.InvalidTableTransitionFence;

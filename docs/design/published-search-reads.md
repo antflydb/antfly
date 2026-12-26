@@ -8,6 +8,24 @@ together and independently qualify the release branch. Check a release gate only
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
+### Main integration and qualification
+
+- [x] Run 1857 after merging through 2fd5922bae passed 144 build steps
+  and 213 Zig tests. The handoff fixture negotiates context ownership
+  before testing stale tokens. The unfiltered temporal fold requires a
+  pinned primary total from every owner. Missing evidence must fall back
+  to an exact scan. The sparse-row unit case counts two hits and one bin entry.
+- [ ] Run the ordinary hourly suite on isolated fresh Raft tables with
+  `ANTFLY_HOURLY_ENROLL_LOCAL=1`, `ANTFLY_E2E_STATEFUL_RAFT=1` and
+  `ANTFLY_E2E_DISABLE_PROCESS_REUSE=1`. Verify sparse totals and buckets
+  after backfill and replacement. Investigate the run 1856 seed failures
+  (409 apply timeout and 500 MembershipChangeFenced). Never replay a
+  mutation with unknown outcome. Diagnose the run 1845 scoped restore
+  timeout separately even though the later suite passed.
+- [ ] Requalify after upstream updates. Recheck the 120k workload with
+  no competing compilers. Use `slow_commits.paired_delivery` to isolate
+  acknowledgment time from remaining delivery time on matched writes.
+
 ### Native diagnostics before performance tuning
 
 - [ ] At the default 1 s threshold, capture every slow query and record

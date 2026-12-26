@@ -66331,6 +66331,7 @@ pub const DB = struct {
         project: bool,
         policy: ?row_policy_gate_mod.Gate.Lease = null,
         aggregates: []const aggregations_mod.SearchAggregationRequest,
+        temporal_planned: bool = false,
         temporal: ?@import("../query.zig").TemporalProjection = null,
         temporal_decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index,
         constraints: []const aggregations_mod.FixedConstraint = &.{},
@@ -66359,7 +66360,7 @@ pub const DB = struct {
             const reader = &statement.reader;
             const req = reader.request;
             if (statement.graph_authority == null) {
-                if (statement.constraints.len != 0 or statement.temporal != null or req.document_authority_mode != .none or
+                if (statement.temporal_planned or statement.temporal != null or req.document_authority_mode != .none or
                     req.resolved_doc_filter != null or req.resolved_text_doc_filter != null) return error.UnsupportedQueryRequest;
                 var access = req;
                 access.filter_query_json = req.authorization_filter_query_json;
@@ -66389,7 +66390,7 @@ pub const DB = struct {
         pub fn bindScope(statement: *@This(), req: types.SearchRequest) !void {
             try statement.validateCurrent();
             if (statement.scope_bound or statement.scope_used or statement.scope != null) return error.RetainedReadSequenceMismatch;
-            if (statement.constraints.len != 0 or statement.temporal != null) return error.UnsupportedQueryRequest;
+            if (statement.temporal_planned or statement.temporal != null) return error.UnsupportedQueryRequest;
             const a = statement.arena.allocator();
             var next = statement.reader.request;
             // A rewrite may replace predicates only for reserved components.
@@ -66526,7 +66527,7 @@ pub const DB = struct {
                 }
             }
             var projection = statement.temporal orelse {
-                if (statement.constraints.len == 0 or shards != null) return error.UnsupportedQueryRequest;
+                if (!statement.temporal_planned or shards != null) return error.UnsupportedQueryRequest;
                 return std.json.Stringify.valueAlloc(a, statement.temporal_decline, .{});
             };
             const reader = &statement.reader;
@@ -66539,6 +66540,13 @@ pub const DB = struct {
             var delta = std.heap.ArenaAllocator.init(a);
             defer delta.deinit();
             if (shards == null) {
+                if (statement.constraints.len == 0) {
+                    const decline = @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_materialization_declined;
+                    if (reader.needs_visibility or statement.scope != null or statement.graph_authority != null)
+                        return std.json.Stringify.valueAlloc(a, decline, .{});
+                    projection.primary_total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
+                        return std.json.Stringify.valueAlloc(a, decline, .{});
+                }
                 if (projection.delta_after) |after| projection.changes = try statement.temporalChanges(delta.allocator(), after);
             }
             const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
@@ -67126,7 +67134,7 @@ pub const DB = struct {
             try statement.validateCurrent();
             const reader = &statement.reader;
             try reader.db.enforcePortableRuntimeGate();
-            const temporal = statement.constraints.len != 0;
+            const temporal = statement.temporal_planned;
             const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
@@ -68128,7 +68136,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .reserved_vectors = reserved_vectors, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .reserved_vectors = reserved_vectors, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {

@@ -8052,6 +8052,15 @@ pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.Sear
         if (!std.mem.eql(u8, h.type, "date_histogram") or h.min_doc_count > 1 or h.size != 0 or h.from != 0 or
             h.algebraic_join != null or h.aggregations.len != 0) return null;
     }
+    // An unfiltered histogram can omit documents without timestamps.
+    // An empty plan requires independent pinned primary counts on every owner.
+    if (req.query == .match_all and req.filter_text == null and req.filter_query_json.len == 0 and
+        req.authorization_filter_query_json.len == 0 and req.document_authority_mode == .none and
+        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and req.hierarchy_children == null)
+    {
+        for (requests) |h| if (h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or h.bucket_origin.len != 0) return null;
+        return &.{};
+    }
     return temporalMaterializedConstraintsAlloc(a, req);
 }
 
@@ -8271,6 +8280,7 @@ fn collectTemporalTextPredicate(a: std.mem.Allocator, query: db_mod.types.TextQu
 /// Private coarse protocol: planners and physical index handles stay at the
 /// storage owner. Shards export complete algebraic states, never local top-N.
 pub const TemporalShard = struct {
+    primary_total: ?u64 = null,
     signature: []const u8,
     partials: [][]const db_mod.algebraic.distributed.Partial,
 };

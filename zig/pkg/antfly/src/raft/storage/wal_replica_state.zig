@@ -1173,7 +1173,7 @@ pub const WalReplicaState = struct {
     /// snapshot directory. The cohort owner must verify the manifest and its
     /// rollout authority before calling, and adopt the new decoder base before
     /// resuming apply. Regular snapshot writers cannot use this path.
-    pub fn beginCohortCompaction(self: *WalReplicaState, metadata: raft_engine.core.types.SnapshotMetadata, receipt: snapshot_payload_store.PayloadReceipt, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
+    pub fn beginCohortCompaction(self: *WalReplicaState, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, receipt: snapshot_payload_store.PayloadReceipt, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         if (!self.cfg.managed_row_log or !self.managed_wal) return error.ManagedApplySnapshotProtectionRequired;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -1194,6 +1194,7 @@ pub const WalReplicaState = struct {
             return error.SnapshotPayloadIdentityConflict;
         const task = try self.alloc.create(AppendTask);
         task.* = .{
+            .group_id = group_id,
             .owner = self,
             .encoded = &.{},
             .checkpoint = true,
