@@ -9116,6 +9116,9 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         // published. The fenced read is intentionally rejected; retrying the
         // next control round obtains a snapshot from the new cache generation.
         error.MetadataSnapshotHeadMismatch,
+        // On a cold restart the first store report can race the catalog
+        // quorum. Defer registration until a fresh read proves ownership.
+        error.ReadUnavailable,
         // Catalog refresh can race a restore owner publication during cold
         // startup. Keep the stale descriptor fenced and recapture on retry.
         error.StorageKernelOwnerStaleDescriptor,
@@ -39338,11 +39341,11 @@ pub const DataServer = struct {
     fn handleStoreStatusReportError(self: *DataServer, err: anyerror) !void {
         switch (err) {
             error.StoreReportBaselinePending, error.StoreReportRepairRequired => {},
-            // A deadline or interrupted TLS response during listener rotation
+            // A failed authority read, deadline or interrupted TLS response
             // cannot confirm inventory authority. Schedule another observation
             // after backoff without replaying the HTTP request or changing TLS
             // policy. Authentication and protocol errors still propagate.
-            error.DeadlineExceeded, error.TlsTransportReadFailed => {
+            error.ReadUnavailable, error.DeadlineExceeded, error.TlsTransportReadFailed => {
                 self.markStoreStatusDirtyImmediate();
                 self.deferMetadataBootstrapRetry();
             },
@@ -61753,6 +61756,7 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ProposalDropped));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.LeaderTransferInProgress));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataLinearizableReadTimeout));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.ReadUnavailable));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.StorageKernelOwnerStaleDescriptor));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ReconcileLeaseNotHeld));
@@ -80121,9 +80125,10 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
 
             var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{
-                // A rebase runs the signed catalog read on the report worker's
-                // stack, including the HTTP executor and grant verification.
-                .tasks = .{ .stack_size = thread_config.minimum_partitioned_stack_size },
+                // Borrowed I/O bypasses acquireWorkers' thread allocation.
+                // Match the production report worker stack for a signed
+                // catalog rebase, including HTTP and grant verification.
+                .tasks = .{ .stack_size = (backend_runtime_mod.BackendRuntime.WorkerOptions{}).stack_size },
                 .required = .of(&.{ .clock_read, .synchronization }),
                 .monotonic_ns = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s,
             });
@@ -80333,7 +80338,7 @@ fn implementationTests() type {
 
             // A lost response from the report worker must leave the data
             // process serving without treating the report as acknowledged.
-            for ([_]anyerror{ error.DeadlineExceeded, error.TlsTransportReadFailed }) |failure| {
+            for ([_]anyerror{ error.ReadUnavailable, error.DeadlineExceeded, error.TlsTransportReadFailed }) |failure| {
                 server.store_report_failure.store(@intFromError(failure), .release);
                 const requests = metadata_transport.requests;
                 const started = server.backgroundMonotonicMs();
