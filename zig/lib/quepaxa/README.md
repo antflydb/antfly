@@ -342,7 +342,9 @@ The [relational drain test](../../e2e/antfly/test_relational_integrity_recovery.
 writes before and after publication, replaces a voter, restarts the
 catalog and forces reads and a new write through a quorum that includes
 the replacement. It checks that the first row survives a copy and stays
-absent after truncation.
+absent after truncation. The refresh case checks that the public view ID
+survives a backing table change and that later source writes stay invisible
+until the next refresh.
 
 A backup coordinator can run on a gateway without a local shard. It sends
 checkpoint pin and cleanup requests to the capture node recorded at admission.

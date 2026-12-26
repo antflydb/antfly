@@ -2811,12 +2811,14 @@ def test_truncate_child_retires_external_parent_references(
     indirect=True,
 )
 @pytest.mark.usefixtures("policy_credentials")
-@pytest.mark.parametrize("operation", ["truncate", "ctas"])
+@pytest.mark.parametrize("operation", ["truncate", "ctas", "refresh"])
 def test_quepaxa_drain_relocates_published_relation(
     three_by_three_backup_cluster, operation
 ):
     cluster = three_by_three_backup_cluster
-    table = "drained_source"
+    source = "drained_source"
+    table = source
+    view_id = None
     base = cluster.data_api_urls[0]
     with requests.Session() as session, ExitStack() as stack:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
@@ -2830,6 +2832,11 @@ def test_quepaxa_drain_relocates_published_relation(
                 restart_read_snapshot=statement.startswith("SELECT "),
                 timeout_s=60,
             )
+
+        def publish(statement):
+            receipt = sql(statement)["ddl_receipt"]
+            wait_for_ddl_restore(cluster, session, statement, receipt)
+            return int(receipt["table_id"])
 
         def observations():
             return [
@@ -2850,8 +2857,20 @@ def test_quepaxa_drain_relocates_published_relation(
             ]
 
         def topology(previous_id=None):
-            # TRUNCATE publishes a new physical owner under the same SQL name.
-            if not cluster.refresh_table_identity(table, session):
+            if view_id is not None:
+                # A view keeps its public ID when REFRESH replaces its backing table.
+                snapshot = cluster.metadata_snapshots()[0]
+                if snapshot is None:
+                    return None
+                owners = [
+                    int(record["table_id"])
+                    for record in snapshot["tables"]
+                    if int(record.get("sql_materialized_view_id") or 0) == view_id
+                ]
+                if len(owners) != 1:
+                    return None
+                cluster.table_ids[table] = owners[0]
+            elif not cluster.refresh_table_identity(table, session):
                 return None
             if cluster.table_ids[table] == previous_id:
                 return None
@@ -2870,13 +2889,24 @@ def test_quepaxa_drain_relocates_published_relation(
         if operation == "truncate":
             statement = f"TRUNCATE TABLE {table}"
             expected = [["2"]]
-        else:
-            source = table
+        elif operation == "ctas":
             table = "drained_copy"
             statement = f"CREATE TABLE {table} AS SELECT id FROM {source}"
             expected = [["1"], ["2"]]
-        wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
-        sql(f"INSERT INTO {table} VALUES (2)")
+        else:
+            table = "drained_view"
+            create = f"CREATE MATERIALIZED VIEW {table} AS SELECT id FROM {source}"
+            view_id = publish(create)
+            before = wait_until(topology, timeout_s=30)
+            assert before, (observations(), cluster.debug_logs())
+            sql(f"INSERT INTO {source} VALUES (2)")
+            statement = f"REFRESH MATERIALIZED VIEW {table}"
+            expected = [["1"], ["2"]]
+        published_id = publish(statement)
+        if operation == "refresh":
+            assert published_id == view_id
+        else:
+            sql(f"INSERT INTO {table} VALUES (2)")
         after = wait_until(lambda: topology(before[0]), timeout_s=30)
         assert after and after[1].isdisjoint(before[1]), (
             before,
@@ -2892,5 +2922,13 @@ def test_quepaxa_drain_relocates_published_relation(
         cluster.restart_cold_majority(metadata=False, voters=(1,))
         select = f"SELECT id FROM {table} ORDER BY id"
         assert sql(select)["rows"] == expected, drain.diagnostics()
-        sql(f"INSERT INTO {table} VALUES (3)")
-        assert sql(select)["rows"] == expected + [["3"]], drain.diagnostics()
+        if operation == "refresh":
+            # Updating the source cannot change the recovered view until REFRESH.
+            sql(f"INSERT INTO {source} VALUES (3)")
+            assert sql(f"SELECT id FROM {source} ORDER BY id")["rows"] == expected + [
+                ["3"]
+            ]
+            assert sql(select)["rows"] == expected, drain.diagnostics()
+        else:
+            sql(f"INSERT INTO {table} VALUES (3)")
+            assert sql(select)["rows"] == expected + [["3"]], drain.diagnostics()
