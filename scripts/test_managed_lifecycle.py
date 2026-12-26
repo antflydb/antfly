@@ -1555,6 +1555,31 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert preview["targets"][0]["progress"]["phase"] == "complete"
     assert preview["targets"][1]["progress"]["phase"] == "verified"
     assert preview["requested_action"] == "reclaim"
+    # An interrupted reclaim can advance the phase of the current receipt.
+    # Neither that member nor an untouched peer may change its dependency
+    # report under the previously verified coordinator decision.
+    for index, path in enumerate((current, peer)):
+        original = path.read_bytes()
+        changed = json.loads(original)
+        del changed["tag"]
+        changed["active_dependencies_sha256"] = "ff" * 32
+        path.write_bytes(
+            lifecycle._checkpoint_bytes(
+                changed, (tmp_path / f"secret{index}").read_bytes()
+            )
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                managed_fleet.Member,
+                "step",
+                Mock(side_effect=AssertionError("unexpected store open")),
+            )
+            for flags in (("--dry-run", "--reclaim"), ("--reclaim",)):
+                with pytest.raises(
+                    ValueError, match="published fleet member receipts changed"
+                ):
+                    retire(*flags)
+        path.write_bytes(original)
     approval.write_text(json.dumps(preview))
     assert retire("--reclaim", "--expect-progress", str(approval))["cursor"] == 1
     assert retire("--reclaim")["phase"] == "confirming"
@@ -1682,16 +1707,26 @@ def mock_fleet(tmp_path):
     return call, rows, state
 
 
+def published_receipts(state, count):
+    receipts = []
+    for index in range(count):
+        record = json.loads((state / "members" / f"{index}.json").read_bytes())
+        del record["tag"]
+        receipts.append(record)
+    return canonical_json_sha256(receipts)
+
+
 def fleet_receipt(root, store, path, **progress):
     from recovery import lifecycle, managed
 
     identity = managed.store_identity(root / store, None)
     state = lifecycle._initial(rotation(), "rotate", identity)
     state.update(progress)
-    if state["phase"] == "complete":
+    if state["phase"] in ("complete", "cancelled"):
         state["active_dependencies_sha256"] = "ab" * 32
     path.write_bytes(lifecycle._checkpoint_bytes(state, (root / "secret").read_bytes()))
     path.chmod(0o600)
+    return state
 
 
 @pytest.mark.parametrize(
@@ -1701,6 +1736,8 @@ def fleet_receipt(root, store, path, **progress):
         {"phase": "running", "cursor": -1},
         {"phase": "running", "cursor": True},
         {"phase": "running", "cursor": 2},
+        {"phase": "running", "cursor": 1},
+        {"phase": "running", "cursor": 1, "receipts_sha256": "invalid"},
         {"phase": "running", "pending": True, "pending_rows": 0},
         {"phase": "running", "pending": True, "pending_rows": True},
         {"phase": "running", "pending": True, "pending_rows": 2**64},
@@ -1782,8 +1819,25 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
 
     # A lost fleet reply leaves the member ahead. The coordinator can resume.
     fleet_receipt(tmp_path, "left", current, phase="copying", rows=6)
-    step.side_effect = None
-    step.return_value = {"phase": "cancelled"} if cancel else {"phase": "complete"}
+
+    def terminal(**kwargs):
+        result = fleet_receipt(
+            tmp_path,
+            "left",
+            current,
+            rows=6,
+            **(
+                dict(phase="cancelled", cancelled_version="dd" * 16)
+                if cancel
+                else dict(phase="complete", file_id="dd" * 16)
+            ),
+        )
+        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
+            current
+        ).generation
+        return result
+
+    step.side_effect = terminal
     resumed = call(*(["--cancel"] if cancel else []))
     assert resumed["phase"] == ("cancelled" if cancel else "running")
     assert "pending_rows" not in resumed
@@ -1923,9 +1977,10 @@ def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch
 
     # Reconcile a lost response for the active member, then resume the next
     # member in the middle of a copy without reopening the previous store.
-    fleet_receipt(tmp_path, "left", first, phase="complete", rows=4, file_id="cd" * 16)
     step.side_effect = None
-    step.return_value = {"phase": "complete"}
+    step.return_value = fleet_receipt(
+        tmp_path, "left", first, phase="complete", rows=4, file_id="cd" * 16
+    )
     assert call()["cursor"] == 1
     verify = Mock(return_value=(first, CheckpointPin(first).generation))
     monkeypatch.setattr(managed_fleet.Member, "verify", verify)
@@ -2581,6 +2636,7 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
         cursor=cursor,
         pending=False,
     )
+    control["receipts_sha256"] = "bc" * 32
     secret = (tmp_path / "secret").read_bytes()
 
     def save(path, value):
@@ -2623,10 +2679,6 @@ def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
         pending=False,
     )
     path = state / "fleet.json"
-    path.write_bytes(
-        lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
-    )
-    path.chmod(0o600)
     (state / "members").mkdir(mode=0o700)
     later = state / "members/1.json"
     for i, store in enumerate(("left", "right")):
@@ -2638,6 +2690,11 @@ def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
             rows=4,
             file_id="cd" * 16,
         )
+    control["receipts_sha256"] = published_receipts(state, 2)
+    path.write_bytes(
+        lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
+    )
+    path.chmod(0o600)
     original = path.read_bytes()
 
     def swap(member, **kwargs):
@@ -3057,6 +3114,7 @@ def test_managed_verify_rechecks_receipt_without_progress(
         ("rotate", "running", 1, dict(pending=True, pending_rows=4)),
         ("retire", "verifying", 3, dict(phase="complete")),
         ("retire", "verified", 0, dict(phase="reclaiming", cursor=1)),
+        ("retire", "verified", 0, dict(phase="reclaiming", receipts_sha256="ad" * 32)),
         ("retire", "reclaiming", 1, dict(phase="verified", cursor=0)),
         ("retire", "reclaiming", 1, dict(phase="confirming", cursor=3)),
         ("recover", "complete", 3, dict(phase="running", cursor=1)),
@@ -3075,6 +3133,7 @@ def test_fleet_publication_preserves_last_valid_cursor(
         version=1, operation="fleet", plan_sha256="ab" * 32, phase="planned", cursor=0
     )
     state = dict(initial, phase=phase, cursor=cursor, pending=False)
+    state["receipts_sha256"] = "cc" * 32
     if update.get("pending"):
         state.update(pending=True, pending_rows=4)
     data = lifecycle._checkpoint_bytes(state, secret)
@@ -3660,8 +3719,6 @@ def test_fleet_verification_requires_the_approved_terminal_cut(tmp_path, monkeyp
     )
     path = state / "fleet.json"
     secret = (tmp_path / "secret").read_bytes()
-    path.write_bytes(lifecycle._checkpoint_bytes(pending, secret))
-    path.chmod(0o600)
     (state / "members").mkdir(mode=0o700)
     for i, store in enumerate(("left", "right")):
         fleet_receipt(
@@ -3672,6 +3729,9 @@ def test_fleet_verification_requires_the_approved_terminal_cut(tmp_path, monkeyp
             rows=3,
             file_id="cd" * 16,
         )
+    pending["receipts_sha256"] = published_receipts(state, 2)
+    path.write_bytes(lifecycle._checkpoint_bytes(pending, secret))
+    path.chmod(0o600)
     approved = tmp_path / "approval"
     approved.write_text(json.dumps(call("--dry-run")))
     with pytest.raises(ValueError, match="unexpected fleet checkpoint phase"):
@@ -3710,8 +3770,6 @@ def test_fleet_verification_distinguishes_cancelled_and_untouched(
     )
     secret = (tmp_path / "secret").read_bytes()
     path = state / "fleet.json"
-    path.write_bytes(lifecycle._checkpoint_bytes(control, secret))
-    path.chmod(0o600)
     (state / "members").mkdir(mode=0o700)
     fleet_receipt(
         tmp_path,
@@ -3721,6 +3779,9 @@ def test_fleet_verification_distinguishes_cancelled_and_untouched(
         rows=3,
         file_id="cd" * 16,
     )
+    control["receipts_sha256"] = published_receipts(state, 1)
+    path.write_bytes(lifecycle._checkpoint_bytes(control, secret))
+    path.chmod(0o600)
     step = Mock(return_value={"phase": "complete"})
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     result = call("--verify-phase", "cancelled")
@@ -3740,3 +3801,50 @@ def test_unpublished_checkpoint_stays_bound_to_lock_directory(tmp_path):
     parent.mkdir()
     with pytest.raises(ValueError, match="checkpoint directory changed"):
         pin.check()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(rows=5),
+        dict(file_id="d1" * 16),
+        dict(active_dependencies_sha256="aa" * 32),
+    ],
+)
+def test_fleet_rechecks_confirmed_receipt_content_on_resume(
+    tmp_path, monkeypatch, change
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    current = state / "members/0.json"
+    secret = (tmp_path / "secret").read_bytes()
+
+    def complete(member, **kwargs):
+        fleet_receipt(
+            tmp_path, "left", current, phase="complete", rows=4, file_id="cc" * 16
+        )
+        kwargs["checkpoint_pin"].generation = lifecycle.CheckpointPin(
+            current
+        ).generation
+        return member.progress()
+
+    monkeypatch.setattr(managed_fleet.Member, "step", complete)
+    assert call()["cursor"] == 1
+    control = (state / "fleet.json").read_bytes()
+    original = current.read_bytes()
+    # Another signed receipt has the right plan, store and terminal phase.
+    # Substitution must stop even a new preview before opening any store.
+    receipt = json.loads(original)
+    del receipt["tag"]
+    current.write_bytes(lifecycle._checkpoint_bytes(dict(receipt, **change), secret))
+    step = Mock(side_effect=AssertionError("unexpected native operation"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    for flags in (("--dry-run",), (), ("--cancel",)):
+        with pytest.raises(ValueError, match="published fleet member receipts changed"):
+            call(*flags)
+    step.assert_not_called()
+    assert (state / "fleet.json").read_bytes() == control
+    current.write_bytes(original)
+    assert call("--dry-run")["cursor"] == 1

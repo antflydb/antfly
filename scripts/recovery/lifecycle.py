@@ -170,6 +170,15 @@ def _validate_member(state, initial):
         )
 
 
+def confirmed_members(progress, count):
+    """Return the acknowledged prefix independently of the reclaim cursor."""
+    if progress["phase"] in {"verified", "reclaiming", "confirming", "complete"}:
+        return count
+    return progress["cursor"] + int(
+        progress["phase"] == "cancelled" and progress["cancelled_member"]
+    )
+
+
 def _validate_fleet(progress, initial, kind, count):
     """Validate the authenticated cursor before any indexing or native work."""
     if progress == initial and type(progress.get("cursor")) is int:
@@ -213,6 +222,13 @@ def _validate_fleet(progress, initial, kind, count):
         valid = kind == "retire" and cursor == count
     else:
         valid = False
+    if valid and confirmed_members(progress, count):
+        fields.add("receipts_sha256")
+        _require(
+            isinstance(progress.get("receipts_sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", progress["receipts_sha256"]),
+            "invalid fleet checkpoint receipt digest",
+        )
     if not valid or set(progress) != fields:
         raise ValueError("invalid fleet checkpoint phase")
 
@@ -535,6 +551,14 @@ class LockedCheckpoint:
         _validate_checkpoint(progress, self._initial)
         if self.fleet is not None:
             _validate_fleet(progress, self._initial, *self.fleet)
+            if confirmed_members(self._state, self.fleet[1]) == confirmed_members(
+                progress, self.fleet[1]
+            ):
+                _require(
+                    self._state.get("receipts_sha256")
+                    == progress.get("receipts_sha256"),
+                    "published fleet member receipts changed",
+                )
             if self._state["phase"] == "verifying" and self.fleet[0] == "retire":
                 _require(
                     progress["phase"] == "verified",

@@ -186,6 +186,19 @@ def _check_pending(progress, member):
     return receipt
 
 
+def _confirmed_digest(receipts, count):
+    # The signed coordinator stays constant size. Retirement advances only
+    # the phase of a verified receipt, preserving the approved dependencies.
+    return canonical_json_sha256(
+        [
+            dict(receipt, phase="verified")
+            if receipt["operation"] == "retire"
+            else receipt
+            for receipt in receipts[:count]
+        ]
+    )
+
+
 def _admit_members(members, progress, *, cancel):
     """Authenticate the whole checkpoint cut before opening any store."""
     phase = progress["phase"]
@@ -241,6 +254,11 @@ def _admit_members(members, progress, *, cancel):
             continue
         if actual != expected:
             raise ValueError("published fleet member checkpoint regressed")
+    confirmed = lifecycle.confirmed_members(progress, len(members))
+    if confirmed and progress["receipts_sha256"] != _confirmed_digest(
+        receipts, confirmed
+    ):
+        raise ValueError("published fleet member receipts changed")
     return pins, receipts
 
 
@@ -535,6 +553,20 @@ def run(argv=None):
                     updated["pending_file_sha256"] = step["staged_file_sha256"]
             if phase == "cancelled":
                 updated["cancelled_member"] = step is not None
+            confirmed = lifecycle.confirmed_members(updated, len(members))
+            if confirmed > lifecycle.confirmed_members(progress, len(members)):
+                # Only one new terminal receipt can extend the prefix. Load
+                # the authenticated member file under its updated generation
+                # pin before acknowledging the step in the coordinator.
+                member = members[confirmed - 1]
+                receipt = member.progress()
+                check_roster()
+                if receipt != step:
+                    raise ValueError("fleet member publication differs from receipt")
+                receipts[confirmed - 1] = receipt
+                updated["receipts_sha256"] = _confirmed_digest(receipts, confirmed)
+            elif confirmed:
+                updated["receipts_sha256"] = progress["receipts_sha256"]
             saved = checkpoint.save(updated, before_publish=check_inputs)
             check_roster()
             return dict(saved, count=len(members), kind=kind, step=step)
