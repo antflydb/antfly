@@ -418,6 +418,82 @@ def test_cipher_must_be_pinned_and_observed(inputs, side, invalid):
         verify(*inputs, NOW)
 
 
+def test_tls_termination_binds_each_negotiated_protocol_and_server_key(rotation):
+    plan, evidence = rotation
+    for doc in rotation:
+        ingress, upstream = doc["hops"]
+        ingress.update(alpn_protocol="h2", server_spki_sha256="1a" * 32)
+        upstream.update(alpn_protocol="http/1.1", server_spki_sha256="2b" * 32)
+    evidence["hops"].reverse()
+    incoming, outgoing = verify(plan, evidence, NOW)["verified_hops"]
+    assert incoming["alpn_protocol"] == "h2"
+    assert outgoing["alpn_protocol"] == "http/1.1"
+    assert incoming["server_spki_sha256"] == "1a" * 32
+    assert outgoing["server_spki_sha256"] == "2b" * 32
+    assert "issuer_rotation" in outgoing
+    # An approved issuer is insufficient to identify this particular service.
+    evidence["hops"][0]["server_spki_sha256"] = outgoing["issuer_rotation"][
+        "active_spki_sha256"
+    ]
+    with pytest.raises(ValueError, match="server_spki_sha256"):
+        verify(plan, evidence, NOW)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("alpn_protocol", "postgresql"),
+        ("server_spki_sha256", "1a" * 32),
+    ],
+)
+@pytest.mark.parametrize("side", [0, 1])
+def test_endpoint_pin_cannot_move_between_proxy_legs(inputs, field, value, side):
+    for doc in inputs:
+        doc["hops"][0][field] = value
+    incoming, upstream = verify(*inputs, NOW)["verified_hops"]
+    assert incoming[field] == value and field not in upstream
+    first, second = inputs[side]["hops"]
+    second[field] = first.pop(field)
+    with pytest.raises(ValueError, match=field):
+        verify(*inputs, NOW)
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("server_spki_sha256", "a" * 63),
+        ("server_spki_sha256", "A" * 64),
+        ("server_spki_sha256", None),
+        ("server_spki_sha256", []),
+        ("alpn_protocol", None),
+        ("alpn_protocol", ""),
+        ("alpn_protocol", ["h2"]),
+        ("alpn_protocol", "h2,http/1.1"),
+        ("alpn_protocol", "pg wire"),
+        ("alpn_protocol", "h2\x00"),
+        ("alpn_protocol", "pöstgresql"),
+        ("alpn_protocol", "a" * 256),
+    ],
+)
+def test_endpoint_identity_requires_exact_normalized_observation(
+    inputs, field, invalid
+):
+    for doc in inputs:
+        doc["hops"][1][field] = invalid
+    with pytest.raises(ValueError, match=field):
+        verify(*inputs, NOW)
+
+
+def test_pgwire_route_cannot_use_http_proof_at_same_authority(inputs):
+    plan, evidence = inputs
+    for doc in inputs:
+        for hop in doc["hops"]:
+            hop.update(channel="pgwire", alpn_protocol="postgresql")
+    evidence["hops"][1]["alpn_protocol"] = "h2"
+    with pytest.raises(ValueError, match="alpn_protocol"):
+        verify(plan, evidence, NOW)
+
+
 def test_transport_pins_each_side_of_a_rolling_proxy(inputs):
     plan, data = inputs
     for doc in inputs:

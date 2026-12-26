@@ -21,6 +21,9 @@ a unique run_id and the complete list of links, including both sides of each
 terminating proxy. Each connection_id identifies a distinct observed session.
 A hop's observed_at is the oldest observation in its handshake and negative
 controls. An endpoint is the expected TLS authority including its port.
+For virtual hosts, pin server_spki_sha256 (lowercase SHA-256 of the leaf's
+DER SubjectPublicKeyInfo) and alpn_protocol (the selected protocol, such as
+postgresql or h2). Supply independent observations on each applicable hop.
 
 This offline check cannot authenticate unsigned telemetry, discover omitted
 paths, or establish that an untested client enforces the same policy.
@@ -51,13 +54,14 @@ _GROUPS = {
     "require_mlkem1024_mldsa87": HYBRID_GROUPS["require_mlkem1024"],
 }
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
-_BUILDS = ("client_build_sha256", "server_build_sha256")
+_DIGESTS = ("client_build_sha256", "server_build_sha256", "server_spki_sha256")
 _INSTANCES = ("client_instance_id", "server_instance_id")
 _OPTIONAL_PINS = {
     "issuer_rotation",
     "cipher_suite",
     "mutual_tls",
-    *_BUILDS,
+    "alpn_protocol",
+    *_DIGESTS,
     *_INSTANCES,
 }
 _OBSERVATION = (
@@ -132,9 +136,9 @@ def _hops(data, plan=False):
 
 
 def _verified_endpoints(hop, row, instances):
-    """Do not credit a probe of a different binary at the same endpoint."""
+    """A shared authority may serve several binaries, leaf keys and protocols."""
     pins = {}
-    for field in _BUILDS:
+    for field in _DIGESTS:
         if field not in hop and field not in row:
             continue
         digest = hop.get(field)
@@ -145,6 +149,20 @@ def _verified_endpoints(hop, row, instances):
         ):
             raise ValueError(f"unverified {field} for {hop['id']}")
         pins[field] = digest
+    # Record the negotiated value, not a list of offered protocols. A
+    # terminating proxy may negotiate a different protocol on each leg.
+    if "alpn_protocol" in hop or "alpn_protocol" in row:
+        protocol = hop.get("alpn_protocol")
+        if (
+            not _text(protocol)
+            or not protocol.isascii()
+            or len(protocol) > 255
+            or "," in protocol
+            or " " in protocol
+            or row.get("alpn_protocol") != protocol
+        ):
+            raise ValueError(f"unverified alpn_protocol for {hop['id']}")
+        pins["alpn_protocol"] = protocol
     for field in _INSTANCES:
         if field not in hop and field not in row:
             continue

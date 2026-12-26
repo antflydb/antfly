@@ -841,14 +841,8 @@ def test_handoff_preflight_rejects_bad_observations(handoff, count, voter, fault
         check(count, pending)
 
 
-@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
-def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, voter):
-    from types import SimpleNamespace
-
-    recovery, observed, _, check, _ = handoff
-    pin = recovery["rolling"]["primary"]
-    transition = observed["primary", voter]["restart"]["transition"]
-    key_index = {
+def _handoff_key_index(pin):
+    return {
         "new": [
             dict(
                 cluster="primary",
@@ -862,6 +856,16 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
             for i, node in enumerate(pin["order"])
         ]
     }
+
+
+@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
+def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, voter):
+    from types import SimpleNamespace
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    transition = observed["primary", voter]["restart"]["transition"]
+    key_index = _handoff_key_index(pin)
     step = check(count, {"primary": transition}, key_index=key_index)
     sample = dict(
         processes=transition["processes"],
@@ -886,6 +890,83 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
     ):
         with pytest.raises(ValueError):
             require_restart_ready(step | change, pin, **gate)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lost_joint",
+        "lost_exit",
+        "extra_transition",
+        "malformed_handoff",
+        "reused_handoff",
+        "bad_receipt",
+        "reused_receipt",
+        "receipt_as_handoff",
+        "unresolved",
+        "pending_reads",
+        "missing_final",
+        "premature_final",
+    ],
+)
+def test_stop_after_handoff_requires_complete_restart_history(handoff, fault):
+    from unittest.mock import Mock
+
+    recovery, _, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    key_index = _handoff_key_index(pin)
+    # Both transitions are behind the next stop. Neither can disappear from
+    # the prefix merely because the current group has returned to stable.
+    step = check(3, key_index=key_index)
+    sample = dict(
+        processes=step["expected_processes"],
+        membership_sha256=step["membership_sha256"],
+        ready=pin["order"],
+        keyrings=pin["keyrings"],
+    )
+    files = Mock()
+    files.check.return_value = []
+    observe = Mock(return_value=sample)
+    gate = dict(
+        voter="d",
+        cluster="primary",
+        key_index=key_index,
+        restart_files=files,
+        observe=observe,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    files.reset_mock()
+    observe.reset_mock()
+    transitions = step["transition_sha256"]
+    receipts = step["receipt_sha256"]
+    if fault == "lost_joint":
+        del transitions["b"]
+    elif fault == "lost_exit":
+        del transitions["c"]
+    elif fault == "extra_transition":
+        transitions["d"] = digest("future")
+    elif fault == "malformed_handoff":
+        transitions["b"] = "unverified"
+    elif fault == "reused_handoff":
+        transitions["c"] = transitions["b"]
+    elif fault == "bad_receipt":
+        receipts[0] = None
+    elif fault == "reused_receipt":
+        receipts[2] = receipts[1]
+    elif fault == "receipt_as_handoff":
+        transitions["b"] = receipts[1]
+    elif fault == "unresolved":
+        step["from_membership_sha256"] = pin["membership_sha256"]
+    elif fault == "pending_reads":
+        step["required_live_inputs"] = pin["order"]
+    elif fault == "missing_final":
+        del step["final_sha256"]
+    elif fault == "premature_final":
+        step["final_sha256"] = digest("premature")
+    with pytest.raises(ValueError, match="history|digest"):
+        require_restart_ready(step, pin, **gate)
+    files.check.assert_not_called()
+    observe.assert_not_called()
 
 
 def test_resume_across_both_membership_changes(handoff):

@@ -19,6 +19,7 @@ import json
 import os
 import re
 import stat
+from itertools import chain
 
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.evidence import (
@@ -624,12 +625,48 @@ class MountedCheckpoints:
             )
 
 
+def _restart_history(step, order, schedule, index):
+    """Require exactly the receipt and handoff history for this stop boundary."""
+    receipts = step.get("receipt_sha256")
+    transitions = step.get("transition_sha256", {})
+    # A joint entry and exit at one boundary share a single proof digest.
+    # Earlier handoffs remain part of the cut after their voters restart.
+    expected = {order[n] for n in schedule if 0 < n <= index}
+    if (
+        not isinstance(receipts, list)
+        or len(receipts) != index
+        or not isinstance(transitions, dict)
+        or transitions.keys() != expected
+        or "final_sha256" not in step
+        or step["final_sha256"] is not None
+        or not step.keys().isdisjoint(
+            {
+                "from_membership_sha256",
+                "joint_membership_sha256",
+                "required_local_reads",
+                "required_live_inputs",
+            }
+        )
+    ):
+        raise ValueError("inconsistent restart receipt or membership history")
+    seen = set()
+    for value in chain(receipts, transitions.values()):
+        if (
+            not isinstance(value, str)
+            or not re.fullmatch("[0-9a-f]{64}", value)
+            or value in seen
+        ):
+            raise ValueError("invalid or repeated restart evidence digest")
+        seen.add(value)
+
+
 def _restart_stage(step, pin, voter, cluster):
     """Reconstruct the restart boundary for every consensus and placement mode."""
     order = pin["order"]
     voters = string_set(order)
     schedule = membership_schedule(pin, voters, cluster=cluster)
     index = order.index(voter)
+    _restart_history(step, order, schedule, index)
     stage = schedule[max(n for n in schedule if n <= index)][-1][0]
     initial = pin["initial_processes"]
     processes = step["expected_processes"]
@@ -639,12 +676,6 @@ def _restart_stage(step, pin, voter, cluster):
     if (
         stage["membership_sha256"] != step["membership_sha256"]
         or step["completed"] != order[:index]
-        or len(step["receipt_sha256"]) != index
-        or (
-            index > 0
-            and index in schedule
-            and not step.get("transition_sha256", {}).get(voter)
-        )
         or step["required_ready"] != sorted(voters)
         or step["voter_count"] != len(voters)
         or step["group_quorums"]
