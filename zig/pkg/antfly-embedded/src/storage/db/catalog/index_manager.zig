@@ -53660,8 +53660,7 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     {
         try std.testing.expect(pool.mutex.tryLock());
         defer pool.mutex.unlock();
-        resources.foreground_write_quiet_until_ns.store(1, .release);
-        try std.testing.expectEqual(0, resources.trimAfterIngest());
+        try std.testing.expectEqual(0, resources.trimAfterIdleForTest(1));
         try std.testing.expectEqual(1, pool.idle_count);
     }
     const second = try pool.acquire();
@@ -53672,9 +53671,7 @@ test "native read scratch pool reuses pages and reclaims only idle leases" {
     try std.testing.expectEqual(@as(u64, 0), pool.reclaim(std.math.maxInt(u64)));
     for (reused) |byte| try std.testing.expectEqual(@as(u8, 41), byte);
     pool.release(second);
-    resources.foreground_write_quiet_until_ns.store(2, .release);
-    resources.trim_resume_ns.store(0, .release);
-    try std.testing.expect(resources.trimAfterIngest() > 0);
+    try std.testing.expect(resources.trimAfterIdleForTest(2) > 0);
     try std.testing.expectEqual(@as(u64, 0), resources.sliceStats(.dense_search_working_set).used_bytes);
 }
 

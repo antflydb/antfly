@@ -1794,15 +1794,13 @@ test "post-ingest trim frees real charged blocks under uninterrupted search with
     try std.testing.expectEqual(start, cache.currentBytes());
     manager.post_ingest_read_trim = true;
     var total: u64 = 0;
-    for (0..12) |_| {
-        // Simulate successive worker ticks without a wall-clock sleep.
-        manager.trim_resume_ns.store(0, .release);
+    for (0..12) |tick| {
         for (blocks - 32..blocks) |i| {
             var hot = cache.retainRunTableBlock("ingest", 1, 1, i * block_len, block_len).?;
             defer hot.release();
             try std.testing.expectEqual(@as(u8, @truncate(i)), hot.runTableBlock()[0]);
         }
-        const freed = manager.trimDuringQueries();
+        const freed = manager.trimDuringQueriesForTest(tick);
         try std.testing.expect(freed <= 2 * mib + block_len + 1024);
         total += freed;
         try std.testing.expectEqual(start - total, manager.sliceStats(.lsm_block_table_cache).used_bytes);
@@ -1869,11 +1867,9 @@ test "shared LSM resource reclaimer drops both locks before idle frees" {
         var neighbor = try cache.putRunTableBlock("path", 1, 1, offset, 4, try alloc.dupe(u8, "cold"));
         neighbor.release();
         const before = cache.resource_accounted_bytes;
-        manager.foreground_write_quiet_until_ns.store(epoch, .release);
-        manager.trim_resume_ns.store(0, .release);
         probe.mutex = mutex;
         probe.charge = &cache.resource_accounted_bytes;
-        try std.testing.expectEqual(before - pinned_bytes, manager.trimAfterIngest());
+        try std.testing.expectEqual(before - pinned_bytes, manager.trimAfterIdleForTest(epoch));
         try probe.expectUnlocked();
         try std.testing.expectEqual(before, probe.charge_at_free);
         try std.testing.expectEqual(pinned_bytes, manager.sliceStats(.lsm_block_table_cache).used_bytes);
