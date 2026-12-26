@@ -17446,8 +17446,9 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
     var best_len: usize = std.math.maxInt(usize);
     const scan_sample = self.temp_scan_profile.begin(0);
     // Under request high-water reuse a temporary takes an idle buffer at
-    // most an eighth larger than it asked for: a much larger one would raise
-    // the bytes in use, and with them the peak the request may keep.
+    // most `fit_eighths` eighths larger than it asked for (twice its size by
+    // default): a much larger one would raise the bytes in use, and with
+    // them the peak the request may keep.
     const tight_fit = highWaterActive(self);
     if (reuse_cached) {
         for (self.temp_buffers.buffers.items, 0..) |buffer, i| {
@@ -17457,7 +17458,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
                     break;
                 }
             } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len) and
-                (!tight_fit or request_high_water.fits(buffer.len, len)))
+                (!tight_fit or request_high_water.fits(buffer.len, len, self.request_high_water.fit_eighths)))
             {
                 best_index = i;
                 best_len = buffer.len;

@@ -1096,6 +1096,8 @@ pub fn prepareWithOptions(
     // in-use peak (`request_high_water.zig`).
     cuda_compute.request_high_water.enabled = model_manifest.glide_declared and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
+    cuda_compute.request_high_water.fit_eighths = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_HIGH_WATER_FIT_EIGHTHS") orelse
+        @import("../ops/cuda/request_high_water.zig").default_fit_eighths;
     cuda_compute.glide.grouped_chunk16 = model_manifest.decider_joint and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and (model_manifest.glide_midloop or model_manifest.decider_joint) and !glide_fp32;

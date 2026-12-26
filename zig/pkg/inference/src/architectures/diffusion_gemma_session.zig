@@ -377,6 +377,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.device = try initDevice(a);
             if (backend_kind == .cuda) self.device.request_high_water.enabled =
                 @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
+            if (backend_kind == .cuda) self.device.request_high_water.fit_eighths = @import("antfly_platform").env.getenvUsize("ANTFLY_INFERENCE_CUDA_HIGH_WATER_FIT_EIGHTHS") orelse
+                @import("../ops/cuda/request_high_water.zig").default_fit_eighths;
             errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
             if (backend_kind == .cuda and allow_automatic_plan and !host_funded) {
