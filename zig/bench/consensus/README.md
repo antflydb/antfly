@@ -587,10 +587,11 @@ after its ready receipt. The surviving voters must adopt a different
 physical root, preserve the accepted progress, and publish both partitions.
 
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
-Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
-QuePaxa metadata. The harness enrolls the signed store roots, submits the schema
-change on a populated table, and cold-restarts a metadata majority immediately
-after admission. It waits for publication and restarts the majority again to
+the backend selectors shown for `--sql-session` to check distributed
+`ALTER COLUMN … SET NOT NULL`. The harness enrolls the signed store roots,
+submits the schema change on a populated table, stops the Raft leader or
+QuePaxa catalog worker, and cold-restarts the other two metadata voters.
+It waits for publication and restarts the majority again to
 verify the publication receipt. It then reads the original row and verifies
 that the published schema rejects a new NULL value.
 

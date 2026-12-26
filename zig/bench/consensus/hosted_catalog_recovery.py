@@ -3663,9 +3663,9 @@ def assert_public_sql_recovery(
     ingress = 100
     api = apis[ingress] + "/db/v1/sql"
 
-    def restart_metadata():
+    def restart_metadata(voters=(2, 3)):
         restart_catalog_majority(
-            cluster, placement_backend, metadata_backend=metadata_backend
+            cluster, placement_backend, metadata_backend=metadata_backend, voters=voters
         )
 
     def execute_sql(endpoint, statement, timeout, database, *, connection=None):
@@ -4141,7 +4141,15 @@ def assert_public_sql_recovery(
         return
 
     if sql_validation_cli:
-        original_generation = await_catalog_work_generation(cluster, 1)
+        if metadata_backend == "raft":
+            owner = await_raft_metadata_leader(cluster)
+        else:
+            owner = await_quepaxa_catalog_worker(cluster)
+            original_generation = await_catalog_work_generation(cluster, owner)
+        survivors = tuple(
+            voter for voter in sorted(cluster.processes) if voter != owner
+        )
+        assert len(survivors) == 2
         statement = f"ALTER TABLE {name} ALTER COLUMN score SET NOT NULL"
         status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
         reply = json.loads(body)
@@ -4172,11 +4180,18 @@ def assert_public_sql_recovery(
                 time.sleep(0.4)
 
         # Recover the admitted job on the replacement catalog owner.
-        cluster.stop(1)
-        restart_metadata()
-        assert await_catalog_work_generation(cluster, 2) > original_generation
+        cluster.stop(owner)
+        restart_metadata(survivors)
+        if metadata_backend == "raft":
+            assert await_raft_metadata_leader(cluster) in survivors
+        else:
+            successor = await_quepaxa_catalog_worker(cluster)
+            assert successor in survivors
+            assert (
+                await_catalog_work_generation(cluster, successor) > original_generation
+            )
         published = wait_for_publication()
-        restart_metadata()
+        restart_metadata(survivors)
         recovered = wait_for_publication()
         assert recovered["active_schema_version"] == published["active_schema_version"]
         read([["a", "10"]])
@@ -6004,7 +6019,9 @@ def assert_initial_placement(
             grouped_source
             or mixed_catalog_creates
             or voter_replacement == "coordinator"
+            or sql_fk
             or sql_fk_partition
+            or sql_validation_cli
             or sql_sequence
             or journaled_ddl
             or sql_temp_cli
@@ -12620,7 +12637,6 @@ def exercise(
     quepaxa_data=False,
     worker_probe=None,
     *,
-    sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_row_lifecycle=False,
@@ -12635,17 +12651,14 @@ def exercise(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
             ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
         )
-        qualify_placement = sql_validation_cli is not None
 
         def provision(node):
             cluster.start(
                 node,
                 "provision",
                 catalog=True,
-                initial_placement=qualify_placement,
-                placement_backend="quepaxa"
-                if qualify_placement and quepaxa_data
-                else "raft",
+                initial_placement=False,
+                placement_backend="raft",
             )
 
         provision(1)
@@ -12653,17 +12666,6 @@ def exercise(
         for node in (2, 3):
             provision(node)
         await_ready(cluster, (1, 2, 3))
-        if qualify_placement:
-            assert_initial_placement(
-                cluster,
-                data_binary,
-                2,
-                "/internal/v1/catalog/linearizable-snapshot",
-                quepaxa_data,
-                sql_validation_cli=sql_validation_cli,
-                follower_data_binary=follower_data_binary,
-            )
-            return
 
         original_work_generation = await_catalog_work_generation(cluster, 1)
         head_route = "/metadata/v1/head"
@@ -14655,7 +14657,7 @@ if __name__ == "__main__":
         "--sql-schema-validation",
         type=Path,
         metavar="ANTFLY_CLI",
-        help="Enroll signed data roots and verify SQL SET NOT NULL after QuePaxa metadata worker handoff",
+        help="Enroll signed data roots and verify SQL SET NOT NULL after a metadata owner handoff",
     )
     qualification.add_argument(
         "--mixed-rows",
@@ -14950,6 +14952,7 @@ if __name__ == "__main__":
     matching_backend_scenario = bool(
         args.grouped_source
         or args.sql_ddl
+        or args.sql_schema_validation
         or args.sql_drop
         or args.sql_fk
         or args.sql_session
@@ -15032,6 +15035,7 @@ if __name__ == "__main__":
             args.metadata_backend == "quepaxa"
             and not args.quepaxa_data
             and not args.sql_fk_partition
+            and not args.sql_schema_validation
         )
     ):
         parser.error(
@@ -15053,12 +15057,6 @@ if __name__ == "__main__":
         )
     if args.follower_data_binary and args.data_binary is None:
         parser.error("--follower-data-binary requires --data-binary")
-    if args.sql_schema_validation and (
-        args.data_binary is None or args.metadata_backend != "quepaxa"
-    ):
-        parser.error(
-            "--sql-schema-validation requires QuePaxa metadata and --data-binary"
-        )
     if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
         parser.error("--mixed-rows requires --data-binary and two positive counts")
     if not 0 <= args.mixed_catalog_creates <= 64 or (
@@ -15229,6 +15227,9 @@ if __name__ == "__main__":
                     else bool(args.sql_fk_partition)
                 ),
                 sql_session=args.sql_session,
+                sql_validation_cli=args.sql_schema_validation.resolve()
+                if args.sql_schema_validation
+                else None,
                 sql_sequence=args.sql_sequence,
                 sql_temp_cli=args.sql_temp.resolve() if args.sql_temp else None,
                 native_fk_image_loss=args.native_fk_image_loss,
@@ -15341,9 +15342,6 @@ if __name__ == "__main__":
                 Path(root),
                 args.data_binary.resolve() if args.data_binary else None,
                 args.quepaxa_data,
-                sql_validation_cli=args.sql_schema_validation.resolve()
-                if args.sql_schema_validation
-                else None,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,
@@ -15382,7 +15380,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if args.sql_schema_validation:
         print(
-            "SQL SET NOT NULL published after QuePaxa catalog worker handoff. "
+            f"SQL SET NOT NULL published after {args.metadata_backend} catalog handoff. "
             "Cold metadata majorities recovered the admitted job and published schema, "
             f"and {'QuePaxa' if args.quepaxa_data else 'Raft'} data rejected NULL."
         )
