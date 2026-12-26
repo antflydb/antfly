@@ -29,7 +29,34 @@ from itertools import pairwise
 from pathlib import Path
 
 PREFIX = "ANTFLY_BENCH_MEMORY_"
+ORDINAL_CASES = {
+    "ordinal_control": (),
+    "ordinal_expand": ("EXPAND",),
+    "ordinal_fill": ("EXPAND", "FIRST_FILL"),
+    "ordinal_cursor": ("EXPAND", "FIRST_FILL", "INTERLEAVED"),
+    "ordinal_prefix": ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"),
+}
+
+
+def ordinal_environment(base, name):
+    if name not in ORDINAL_CASES:
+        return base
+    # The control always uses the binary defaults, including the Linux
+    # window setting. Preserve unrelated benchmark and storage settings.
+    env = {
+        k: v
+        for k, v in base.items()
+        if not k.startswith(
+            ("ANTFLY_EXPERIMENT_ORDINAL_", "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_")
+        )
+    }
+    for k in ORDINAL_CASES[name]:
+        env["ANTFLY_EXPERIMENT_ORDINAL_" + k] = "1"
+    return env
+
+
 CASES = {
+    **{name: {"SYNC": "1", "COLLECT": "1"} for name in ORDINAL_CASES},
     "primary": {"NO_TEXT": "1", "NO_VECTOR": "1"},
     "text": {"NO_VECTOR": "1"},
     "dense": {"NO_TEXT": "1"},
@@ -265,13 +292,14 @@ def summarize(
     return report
 
 
-def transition_summary(lines, count, release):
+def transition_summary(lines, count, release, *, interleaved_rows=None):
     from passage_transition_io import maintenance_summary, verify_intervals
 
     intervals = []
     maintenance = []
     truth = []
     passes = []
+    filters = []
     event = None
     for line in lines:
         if "maintenance_io {" in line:
@@ -280,6 +308,8 @@ def transition_summary(lines, count, release):
             intervals.append(json.loads(line.split("memory_interval ", 1)[1]))
         elif "memory_transition_truth {" in line:
             truth.append(json.loads(line.split("memory_transition_truth ", 1)[1]))
+        elif "memory_filtered {" in line:
+            filters.append(json.loads(line.split("memory_filtered ", 1)[1]))
         elif "memory_transition {" in line:
             passes.append(json.loads(line.split("memory_transition ", 1)[1]))
         elif "memory_purge {" in line:
@@ -312,6 +342,35 @@ def transition_summary(lines, count, release):
         times = [p.get(k) for k in ("p50_us", "p95_us", "p99_us")]
         if any(type(t) is not int or t < 0 for t in times) or times != sorted(times):
             raise ValueError("invalid transition latency")
+    if interleaved_rows is not None:
+        if [m.get("phase") for m in filters] != [p["phase"] for p in passes]:
+            raise ValueError("missing interleaved database measurements")
+        expected = count * (interleaved_rows // 10)
+        for item, sample in zip(filters, passes, strict=True):
+            work = item.get("work")
+            fields = (
+                "positions",
+                "hits",
+                "windows",
+                "ranges",
+                "resolution_ns",
+                "hbc_ns",
+            )
+            if not isinstance(work, dict) or any(
+                type(work.get(k)) is not int or work[k] < 0 for k in fields
+            ):
+                raise ValueError("invalid interleaved counters")
+            if (
+                work["positions"] != expected
+                or work["windows"] > expected
+                or work["hits"] + work["ranges"] > expected
+            ):
+                raise ValueError("inconsistent interleaved work")
+            sample["ordinal_work"] = work
+        if not truth:
+            raise ValueError("missing filtered exhaustive reference")
+    elif filters:
+        raise ValueError("unexpected interleaved run")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
     measurements = verify_intervals(intervals, truth, count)
     if maintenance:
@@ -644,6 +703,16 @@ def main():
     )
     parser.add_argument("--idle-ms", type=int, default=3000)
     parser.add_argument(
+        "--interleaved",
+        action="store_true",
+        help="Cycle six equally selective predicates during the transition and check filtered exhaustive recall",
+    )
+    parser.add_argument(
+        "--mapping-slots",
+        type=int,
+        help="Scale mapping capacity in the test process only (power of two from 2 to 2048)",
+    )
+    parser.add_argument(
         "--transition-queries",
         type=int,
         default=0,
@@ -703,6 +772,27 @@ def main():
         parser.error("--check-order requires at least one dense case")
     if not 0 <= args.idle_ms <= 300000:
         parser.error("expected 0 to 300000 idle milliseconds")
+    if args.interleaved and (
+        args.rows % 5120 or not args.transition_queries or args.transition_queries % 6
+    ):
+        parser.error(
+            "--interleaved requires complete groups of 5120 rows and six transition queries"
+        )
+    ordinal_comparison = any(case in ORDINAL_CASES for case in args.cases)
+    if ordinal_comparison and (
+        not args.interleaved or not set(args.cases) <= ORDINAL_CASES.keys()
+    ):
+        parser.error(
+            "use --interleaved and only ordinal cases for a mapping comparison"
+        )
+    if args.mapping_slots is not None and (
+        not args.interleaved
+        or not 2 <= args.mapping_slots <= 2048
+        or args.mapping_slots & (args.mapping_slots - 1)
+    ):
+        parser.error(
+            "--mapping-slots requires --interleaved and a power of two from 2 to 2048"
+        )
     if "slabs_release" in args.cases and not args.transition_queries:
         parser.error("slabs_release requires --transition-queries")
     if not 0 <= args.transition_queries <= 512 or (
@@ -763,7 +853,7 @@ def main():
         (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
     )
     for arm, name in cases:
-        compare_order = args.check_order or arm is not None
+        compare_order = ordinal_comparison or args.check_order or arm is not None
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
@@ -774,13 +864,17 @@ def main():
             TRANSITION_QUERIES=str(args.transition_queries),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.interleaved:
+            config["INTERLEAVED"] = "1"
+            if args.mapping_slots is not None:
+                config["MAPPING_SLOTS"] = str(args.mapping_slots)
         if args.history:
             config["HISTORY"] = "1"
         if name == "small_collect" and args.exact_small is not None:
             config["EXACT_SMALL"] = str(args.exact_small)
         if args.paired_admission:
             config["PAIRED"] = "1"
-        if args.compare_geometry or args.cycle_truth:
+        if ordinal_comparison or args.compare_geometry or args.cycle_truth:
             config["TRUTH"] = "1"
         if args.filtered:
             if "NO_TEXT" in config or "NO_VECTOR" in config:
@@ -795,13 +889,13 @@ def main():
         if args.sites:
             config["SITES"] = "1"
         env = {
-            **scratch_environment(base, arm),
+            **ordinal_environment(scratch_environment(base, arm), name),
             **{PREFIX + k: v for k, v in config.items()},
         }
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
-        if name in ("collect", "merge_reads"):
+        if name in ("collect", "merge_reads") or ordinal_comparison:
             env["ANTFLY_EXPERIMENT_LSM_MERGE_READS"] = (
                 "1" if name == "merge_reads" else "0"
             )
@@ -844,8 +938,13 @@ def main():
         )
         if args.transition_queries:
             transition = transition_summary(
-                result.stdout.splitlines(), args.transition_queries, "PURGE" in config
+                result.stdout.splitlines(),
+                args.transition_queries,
+                "PURGE" in config,
+                interleaved_rows=args.rows if args.interleaved else None,
             )
+            if args.interleaved:
+                transition["mapping_slots_override"] = args.mapping_slots
             event = transition["intervention"]
             if name == "purge" and not event["libc_supported"]:
                 raise ValueError("process allocator purge requires GNU/Linux")
@@ -906,6 +1005,16 @@ def main():
                         "TRANSIENT_ADMISSION",
                         "FLEX_REPLAY",
                         "LSM_MERGE_READS",
+                        "SNAPSHOT_ORDINAL_RANGES",
+                        "SNAPSHOT_ORDINAL_WINDOWS",
+                        "ORDINAL_EXPAND",
+                        "ORDINAL_FIRST_FILL",
+                        "ORDINAL_INTERLEAVED",
+                        "ORDINAL_WINDOW_PREFIX",
+                        "ORDINAL_MIB",
+                        "ORDINAL_PARTIAL",
+                        "ORDINAL_SCOPE",
+                        "ORDINAL_TWO_WAY",
                     )
                 }
             }

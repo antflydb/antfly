@@ -211,6 +211,49 @@ density requirement and admission policy still apply. Compare against
 `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` separately. All new settings are off
 by default.
 
+### Filtered searches across the database lifecycle
+
+Run the embedded comparison on Linux. Each case starts with a fresh store.
+The driver fixes the initial small tree and subsequent replay boundary,
+then checks ordered results across cases. The example uses 66,560 vectors.
+With 32 test slots, the 61,440-position aligned span ends inside the dataset.
+Use 56,320 rows for a comparison below capacity.
+
+```sh
+zig build -Doptimize=fast -Dstrip=true install-memory-cycle-bench
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 66560 --cycles 1 --idle-ms 0 --filtered --transition-queries 96 \
+  --interleaved --mapping-slots 32 --cases ordinal_control ordinal_expand \
+  ordinal_fill ordinal_cursor ordinal_prefix ordinal_prefix ordinal_cursor \
+  ordinal_fill ordinal_expand ordinal_control
+```
+
+The first case clears inherited ordinal overrides. The subsequent cases
+add expanded windows, first fill, the three-position cursor and the
+bounded prefix in succession. All five use the same collection settings.
+The test-only slot mask scales the placement of ordinal mappings while
+leaving file pages, page size, memory accounting and eviction intact.
+Omit `--mapping-slots` to use the real cache capacity. The allowed override
+is a power of two from 2 through 2,048. The shipped binary has no override.
+
+Each 5,120-row period contains six disjoint groups of 512 documents plus
+distractors. The groups exercise local strides of three or two. Each query
+uses the text index to filter to one group, then runs four-bit cosine HBC
+at effort 0.50 and requests the page and revision. Use multiples of six
+held-out queries. Each run compares scores and ordered IDs after indexing,
+after consolidation and the idle interval, on an immediate repeat, after
+reopening the database and on a warm repeat. The zero idle interval in
+the example skips waiting. Set `--idle-ms 300000` for five minutes.
+
+Each phase reports logical ordinal positions, cache hits, aligned window
+positions, cursor reads, ordinal resolution time and HBC time. Window
+positions can include both hits and reads. The driver verifies every
+phase's counts and the ordered ID digest. The Zig fixture independently
+checks group membership and the projected fields on every hit, then
+calculates recall@10 against exhaustive cosine search within each group.
+These filters exercise the mapping path. Authorization with two API keys
+is a separate lifecycle test.
+
 ## DB route controls
 
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.
