@@ -417,18 +417,16 @@ def argument_count(ts, pairs, opening):
 
 
 def root_signing_calls(source):
-    """Review use of a loaded classical identity even without key construction."""
+    """Review loaded identities and receipt signers, including static calls."""
     if "sign" not in source or not re.search(r"\bsign\b(?!\s*\.)", source):
         return
     ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     skip = -1
-    owner = None
-    # Zig permits both identity.sign(message) and State.sign(identity, message).
-    # Track State aliases within the file, including forward references.
-    states = {"State"}
+    functions = []
+    signer_types = {"State", "PqIdentity", "Proof"}
     aliases = []
-    calls = []
+    references = []
     for i, token in enumerate(ts):
         if i <= skip:
             continue
@@ -439,24 +437,45 @@ def root_signing_calls(source):
             if ts[body].value == "{":
                 skip = pairs[body]
             continue
-        if token.value == "fn":
-            owner = ts[i + 1].value
+        if token.value == "fn" and ts[i + 2].value == "(":
+            # A nested helper must not own a later callback in its parent.
+            body = pairs[i + 2] + 1
+            while body < len(ts) and ts[body].value not in {"{", ";"}:
+                body += 1
+            if body < len(ts) and ts[body].value == "{":
+                functions.append((pairs[body], ts[i + 1].value))
         if token.value == "const":
             target = namespace_alias_target(ts, pairs, i)
             if target is not None:
                 aliases.append((ts[i + 1].value, ts[target].value))
         if token.value != "sign" or i < 2 or ts[i - 1].value != ".":
             continue
-        arity = argument_count(ts, pairs, i + 1) if ts[i + 1].value == "(" else None
-        calls.append((owner, ts[i - 2].value, arity))
+        while functions and functions[-1][0] < i:
+            functions.pop()
+        owner = functions[-1][1] if functions else None
+        # State.sign takes one argument, Proof.sign and PqIdentity.sign
+        # take two. An explicit self adds one more, including through an
+        # alias. Counting by arity also covers inferred receiver types.
+        if ts[i + 1].value == "(":
+            arity = argument_count(ts, pairs, i + 1)
+            if 1 <= arity <= 3:
+                yield owner, ts[i - 2].value, arity
+            continue
+        # A function pointer can be invoked under any name. Include bound
+        # references and callbacks but skip unrelated numeric sign fields.
+        j = i - 2
+        while j >= 2 and ts[j - 1].value == ".":
+            j -= 2
+        bound = j > 0 and ts[j - 1].value == "=" and ts[i + 1].value in {";", ",", "}"}
+        references.append((owner, ts[i - 2].value, bound))
     while True:
-        before = len(states)
-        states.update(name for name, target in aliases if target in states)
-        if len(states) == before:
+        before = len(signer_types)
+        signer_types.update(name for name, target in aliases if target in signer_types)
+        if len(signer_types) == before:
             break
-    for owner, receiver, arity in calls:
-        if arity == 1 or receiver in states:
-            yield owner, receiver
+    for owner, receiver, bound in references:
+        if bound or receiver in signer_types:
+            yield owner, receiver, None
 
 
 def raw_proof_operations(source):
@@ -644,23 +663,45 @@ class HybridProofPolicy(unittest.TestCase):
                 _ = try Alias.sign(key, message);
                 const issueFn = Identity.sign;
                 _ = try pq.sign(message, domain);
+                _ = try @field(self.proof, "sign")(root, hash(a, b),);
+                _ = try Holder.sign(self.proof, root, digest);
+                const issuePq = @field(signer.PqIdentity, "sign");
+                _ = .{ .callback = Holder.sign };
+                const Nested = struct {
+                    fn helper() void { register(State.sign); }
+                };
+                register(Alias.sign);
+                return Identity.sign;
                 _ = .sign;
             }
         """
         self.assertEqual(
             list(root_signing_calls(source)),
-            [("issue", name) for name in ("root", "key", "Alias", "Identity")],
+            [
+                ("issue", "root", 1),
+                ("issue", "key", 1),
+                ("issue", "Alias", 2),
+                ("issue", "pq", 2),
+                ("issue", "proof", 2),
+                ("issue", "Holder", 3),
+                ("issue", "Identity", None),
+                ("issue", "PqIdentity", None),
+                ("issue", "Holder", None),
+                ("helper", "State", None),
+                ("issue", "Alias", None),
+                ("issue", "Identity", None),
+            ],
         )
 
     def test_loaded_root_signer_inventory(self):
         # Counting primitive KeyPair references alone misses new proof issuance
-        # via an existing signing identity. Include every one-argument sign
-        # call regardless of receiver type, including delegated signers.
-        actual = [
-            (path.relative_to(ROOT).as_posix(), owner, receiver)
+        # via an existing signing identity. Pin the calling adapter as well
+        # as the shared primitive that ultimately issues the signature.
+        actual = Counter(
+            (path.relative_to(ROOT).as_posix(), owner, receiver, arity)
             for path in ROOT.glob("*/src/**/*.zig")
-            for owner, receiver in root_signing_calls(path.read_text())
-        ]
+            for owner, receiver, arity in root_signing_calls(path.read_text())
+        )
         server = "antfly/src/"
         meta = server + "metadata/"
         lifecycle = meta + "sql/relation_lifecycle/"
@@ -731,23 +772,223 @@ class HybridProofPolicy(unittest.TestCase):
             lifecycle + "restore_terminal.zig": [
                 ("testTerminalReopen", "replacement"),
                 ("testTerminalReopen", "last"),
-                ("get", "before"),
-                ("get", "before"),
-                ("get", "other"),
+                ("testTerminalReopen", "before"),
+                ("testTerminalReopen", "before"),
+                ("testTerminalReopen", "other"),
             ],
             lifecycle + "target_images.zig": [
                 ("testArchiveAcceptance", receiver)
                 for receiver in ("adopted", "later", "reused", "invalid")
             ],
         }
-        self.assertCountEqual(
-            actual,
-            [
-                (path, owner, receiver)
-                for path, calls in reviewed.items()
-                for owner, receiver in calls
-            ],
+        expected = Counter(
+            (path, owner, receiver, 1)
+            for path, calls in reviewed.items()
+            for owner, receiver in calls
         )
+        # A fresh Proof.sign(root, digest) only issues the classical component.
+        # Track both its use and the ML-DSA dispatch, even when a caller uses
+        # an already loaded identity. Entries pin function, receiver, argument
+        # count (None for a callback), and number of occurrences.
+        adapters = {
+            server + "api/distributed_txn.zig": [
+                ("boot", "SignedBinding", 2, 1),
+            ],
+            server + "api/kernel_owner_source.zig": [
+                ("initializeRelationBindingForDescriptor", "SignedBinding", 2, 1),
+                ("adoptedRelationBindingForDescriptorAtRoot", "SignedBinding", 2, 1),
+                ("replaceNativeEmptyImageAtRoot", "SignedBinding", 2, 1),
+                ("attestNativeSchemaOwnerAtRoot", "SignedNativeObservation", 3, 1),
+                ("attestMode", "SignedRaftObservation", 3, 1),
+                ("attestNativeFkReceiptOnLease", "template", 2, 1),
+                ("attestNativeInitialChildReceipt", "template", 2, 1),
+                ("attestNativeRestoreAcceptance", "proof", 2, 1),
+            ],
+            server + "api/logical_replication_publisher_attestation.zig": [
+                ("countersign", "family", 2, 1),
+                ("sign", "proof", 2, 7),
+            ],
+            server + "api/native_backup_repository.zig": [
+                ("publish", "Invocation", None, 1),
+            ],
+            server + "api/relational_fk_generation_publication.zig": [
+                ("countersignNative", "generation_family", 2, 2),
+            ],
+            server + "api/relational_index/claim_delivery_test.zig": [
+                ("splitDelivery", ")", 2, 1),
+                ("splitDelivery", "proof", 2, 2),
+            ],
+            server + "api/relational_index/owner_execution.zig": [
+                ("signClassical", ")", 2, 7),
+                ("signNative", ")", 2, 2),
+                ("signNative", "template", 2, 2),
+                ("controlDirect", "proof", 2, 1),
+                ("testSchedulerDeliveryFault", ")", 2, 1),
+            ],
+            server + "api/replication_source_apply_attestation.zig": [
+                ("countersignReceipt", "family", 2, 1),
+                ("sign", "proof", 2, 2),
+            ],
+            server + "api/sql/catalog/relation_lifetimes.zig": [
+                ("ownerMinter", "Bridge", None, 1),
+            ],
+            server
+            + "api/sql/testing/lifecycle/sql_security_label_lifecycle_integration_test.zig": [
+                ("verifySelinuxChallengeWire", "Approval", 2, 1),
+            ],
+            server + "api/sql/triggers/authority.zig": [
+                ("minter", "Bridge", None, 1),
+            ],
+            server + "data/managed_replica.zig": [
+                ("ticketRequest", "request", 2, 1),
+            ],
+            server + "data/runtime.zig": [
+                ("resolveCheckpointAuthority", ")", 2, 1),
+                ("approveCheckpointActivation", ")", 2, 1),
+                ("runManagedCheckpointProofRollout", ")", 2, 1),
+                ("resolveManagedCohortPeer", ")", 2, 1),
+                ("signedPublicationCollection", ")", 2, 1),
+                ("signedPublicationCapture", ")", 2, 2),
+                ("observeSignedReplicationStage", ")", 2, 1),
+                ("observeSignedReplicationAck", ")", 2, 1),
+                ("signedPublicationOutbox", ")", 2, 1),
+                ("signedPublicationTerminal", ")", 2, 2),
+                ("signedPublicationCapacity", ")", 2, 1),
+                ("signedOrderedPublicationCapture", ")", 2, 2),
+                ("register", "Request", 2, 1),
+            ],
+            meta + "consensus_proof_fixture.zig": [
+                ("enrollment", "Request", 2, 2),
+                ("enrollment", "pq", 2, 1),
+            ],
+            meta + "detached_proof.zig": [
+                ("signRaw", "root", 2, 1),
+            ],
+            meta + "fk_initial_retirement_ack.zig": [
+                ("testHybridRetirement", "SignedReceipt", 2, 1),
+            ],
+            meta + "fk_initial_retirement_auth.zig": [
+                ("signHybrid", "fk_ack", 2, 1),
+            ],
+            meta + "fk_initial_retirement_wire.zig": [
+                ("sign", "fk_page", 2, 1),
+            ],
+            meta + "managed_replica_cohort.zig": [
+                ("sign", "cohort", 2, 1),
+            ],
+            meta + "managed_table_file.zig": [
+                ("countersign", "install", 2, 1),
+                ("fromOwner", "unsigned", 2, 1),
+                ("offer", "offer", 2, 1),
+                ("countersignRead", "read", 2, 1),
+            ],
+            meta + "native_primary_readiness.zig": [
+                ("sign", "family", 2, 1),
+            ],
+            meta + "native_restore_acceptance.zig": [
+                ("countersign", "restore", 2, 1),
+            ],
+            meta + "owner_root_attestation.zig": [
+                ("signHybrid", "family", 2, 1),
+            ],
+            meta + "relational_index/publication.zig": [
+                ("signOrdered", "proof", 2, 1),
+                ("signPhysical", "proof", 2, 1),
+                ("signOrderedDelivery", "proof", 2, 1),
+                ("signRaftAudit", ")", 2, 1),
+                ("signedHistoricalReceipt", ")", 2, 1),
+                ("fencedAck", ")", 2, 1),
+            ],
+            meta + "replication_initialization_attestation.zig": [
+                ("signHybrid", "cdc", 2, 1),
+            ],
+            meta + "schema_validation/attestation.zig": [
+                ("countersign", "proof", 2, 1),
+                ("countersign", "family", 2, 1),
+                ("signPinned", "proof", 2, 1),
+                ("sign", "proof", 2, 2),
+                ("signEvidence", "proof", 2, 1),
+            ],
+            meta + "schema_validation/bootstrap.zig": [
+                ("sign", "proof", 2, 1),
+                ("signQuePaxa", "proof", 2, 1),
+            ],
+            meta + "schema_validation/ledger.zig": [
+                ("signed", "SignedNativeObservation", 3, 1),
+                ("signed", "SignedRaftObservation", 3, 1),
+            ],
+            lifecycle + "boot_wire.zig": [
+                ("countersignBoot", "boot", 2, 1),
+            ],
+            lifecycle + "recovery_store.zig": [
+                ("testRetainedNativeLossCustody", "SignedBinding", 2, 1),
+            ],
+            lifecycle + "restore_terminal.zig": [
+                ("testTerminalReopen", "SignedBinding", 2, 1),
+            ],
+            lifecycle + "target_images.zig": [
+                ("testArchiveAcceptance", "proof", 2, 3),
+            ],
+            lifecycle + "unpublished_retirement.zig": [
+                ("testRetainedCancellation", "SignedBinding", 2, 1),
+            ],
+            meta + "standalone_native_owner.zig": [
+                ("signHybrid", "native_reporter", 2, 1),
+            ],
+            meta + "storage/apply_store.zig": [
+                ("resignSchemaReceipt", "proof", 2, 1),
+                ("testSchemaValidationProof", "proof", 2, 9),
+                ("testNativeClaimDelivery", "proof", 2, 7),
+                ("testIndexClaimActivation", "proof", 2, 1),
+                ("testRaftSourceAcceptance", "proof", 2, 6),
+                ("testNativeAcceptance", "proof", 2, 14),
+                ("testDurableSourceCompletion", "proof", 2, 4),
+                ("testNativeCancellationWitness", "proof", 2, 1),
+                ("testNativeCancellationWitness", "cleanup_proof", 2, 1),
+                ("testNativeCancellationWitness", "current", 2, 1),
+                ("testNativeInstallationAck", "proof", 2, 2),
+                ("testNativeInstallationAck", "installation_proof", 2, 1),
+                ("testNativeValidationAck", "proof", 2, 3),
+                ("resignOwnerAck", "proof", 2, 1),
+                ("runOwnerAcks", ")", 2, 1),
+                ("runOwnerAcks", "Request", 2, 1),
+                ("testInitialFkHiddenPlacement", "SignedReceipt", 2, 1),
+                ("testInitialFkHiddenPlacement", "Request", 2, 1),
+                ("runManagedHiddenTableRecovery", "Request", 2, 1),
+                ("runManagedHiddenTableRecovery", "request_ticket", 2, 1),
+            ],
+            transport + "managed_cohort.zig": [
+                ("requestCheckpointActivation", "authority", 3, 1),
+                ("signRotationReadiness", "authority", 3, 1),
+                ("signCheckpointOffer", "authority", 3, 1),
+            ],
+            server + "replication/handoff.zig": [
+                ("signSource", "Receipt", 3, 1),
+            ],
+            server + "standalone/runtime.zig": [
+                ("ensureNativeReporterVerifier", "proof", 3, 1),
+            ],
+            "antfly-embedded/src/sql/trigger_native_admission_test.zig": [
+                ("ownerAuthorityFixture", "DynamicSigner", None, 1),
+                ("checkPreparationAuthority", "Signer", None, 1),
+                ("checkStatementOnlyReceipt", "Signer", None, 1),
+            ],
+            "antfly-embedded/src/storage/db/relational/schema_change/schema_root_contract.zig": [
+                ("signQualified", "pq", 2, 1),
+            ],
+            "antfly-embedded/src/storage/db/root_signing_identity.zig": [
+                ("sign", "pair", 2, 1),
+                ("signWithPublic", "codec", 3, 1),
+            ],
+            "antfly-embedded/src/system_catalog/security_labels.zig": [
+                ("sign", "codec", 3, 1),
+                ("approve", "Approval", 2, 1),
+            ],
+        }
+        for path, calls in adapters.items():
+            for owner, receiver, arity, count in calls:
+                expected[path, owner, receiver, arity] += count
+        self.assertCountEqual(actual.elements(), expected.elements())
 
     def test_primitive_signer_inventory(self):
         # Test blocks are skipped. Pin out-of-line fixtures individually so
@@ -1114,8 +1355,8 @@ class HybridProofPolicy(unittest.TestCase):
                 # The existing primitive signer inventory covers all of pkg.
                 if tree != ROOT:
                     observed.extend(
-                        (name, owner, "sign:" + receiver)
-                        for owner, receiver in root_signing_calls(source)
+                        (name, owner, f"sign:{receiver}/{arity}")
+                        for owner, receiver, arity in root_signing_calls(source)
                     )
                     observed.extend(
                         (name, owner, "sign:" + kind)
@@ -1133,9 +1374,9 @@ class HybridProofPolicy(unittest.TestCase):
                 (tls, "verifyEd25519", "ed25519"),
                 # Conditional cursors use a scoped HMAC. The tile operation
                 # is the numeric sign function.
-                ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self"),
-                ("lib/objectstore/src/conditional_root.zig", "replace", "sign:self"),
-                ("lib/tile/src/vmath.zig", "erfF64", "sign:math"),
+                ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self/1"),
+                ("lib/objectstore/src/conditional_root.zig", "replace", "sign:self/1"),
+                ("lib/tile/src/vmath.zig", "erfF64", "sign:math/1"),
             ],
         )
 
