@@ -2571,7 +2571,8 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
         from recovery.standby import validate_pin, verify_standby
-        from recovery.generations import current_generations, recovery_generation
+        from recovery.authority import pin_file
+        from recovery.generations import current_generations
 
     row = dict(
         ref="captured",
@@ -2592,8 +2593,9 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     observed = []
 
     def observe(path):
-        observed.append(recovery_generation(path))
-        return observed[-1][1]
+        pins = pin_file(path)
+        observed.extend(pins)
+        return pins
 
     validate_pin(pin)
     report = verify_standby(pin, raw, binary, observe)
@@ -3234,79 +3236,27 @@ def test_standby_promotion_preserves_ranked_graph_grants(
 ):
     """Both the ranked corpus and the graph behind its hits survive promotion."""
     from index_alias_qualification import swap
-    from test_context_sources_auth import _artifact_identity
+    from test_context_sources_auth import (
+        _artifact_identity,
+        _ranked_graph_source,
+        _check_ranked_graph_path,
+    )
 
     cluster = ha_cluster
     sources = ("notes",)
     api = _start_context_primary(cluster, monkeypatch, sources=sources)
+    ranking = _ranked_graph_source(api, echo_generator)
+    api.put(
+        "/tables/outputs/artifacts/brief/enrichment",
+        _enrichment(echo_generator, {"reference": ranking}),
+    )
     api.post(
-        "/tables/inputs/indexes/links",
-        {"type": "graph", "edge_types": [{"name": "cites"}]},
-    )
-    rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
-    for start, target in (("start", "middle"), ("middle", "end")):
-        rows[start] = {
-            "org": "restricted" if start == "middle" else "permitted",
-            "_edges": {"links": {"cites": [{"target": target}]}},
-        }
-    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
-    walk = {
-        "table": "inputs",
-        "graph_queries": {
-            "walk": {
-                "index": "links",
-                "traverse": {
-                    "start": {"keys": [{"$source": "/start"}]},
-                    "edge_types": ["cites"],
-                    "max_depth": 2,
-                },
-            }
-        },
-    }
-    ranking = {
-        "table": "notes",
-        "full_text_index": "lookup",
-        "full_text_search": {"field": "statement", "match": "moon"},
-        "limit": 1,
-    }
-
-    def configure(table, artifact, query, field):
-        api.put(
-            f"/tables/{table}/artifacts/{artifact}/enrichment",
-            _enrichment(
-                echo_generator, {"reference": {"query": query, "fields": [field]}}
-            ),
-        )
-        api.post(
-            f"/tables/{table}/indexes/lookup",
-            {
-                "type": "full_text",
-                "sources": [{"artifact": artifact, "field": "statement"}],
-            },
-        )
-
-    configure("notes", "note", walk, "title")
-    api.batch_write(
-        "notes",
+        "/tables/outputs/indexes/lookup",
         {
-            "inserts": {"note": {"body": "context", "start": "start"}},
-            "sync_level": "full_index",
+            "type": "full_text",
+            "sources": [{"artifact": "brief", "field": "statement"}],
         },
     )
-
-    def ready():
-        result = api.request_raw(
-            "POST",
-            "/tables/notes/query",
-            json={k: v for k, v in ranking.items() if k != "table"},
-        )
-        if result.status_code == 503:
-            return False
-        assert result.status_code == 200, result.text
-        return "protected moon reference" in result.text
-
-    assert _wait_until(ready, timeout=30)
-    configure("outputs", "brief", ranking, "statement")
 
     def batch(key):
         return {"inserts": {key: {"body": key}}, "sync_level": "enrichments"}
@@ -3452,12 +3402,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         check(client, status=403)
 
     def check_filtered(client):
-        for key in ("start", "end"):
-            assert client.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
-        assert (
-            client.request_raw("GET", "/tables/inputs/documents/middle").status_code
-            == 404
-        )
+        _check_ranked_graph_path(client, middle=False)
         check(client, status=404)
 
     def verify(client):
@@ -3468,7 +3413,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
         check_filtered(client)
         bearer(client)
-        assert client.get("/tables/inputs/documents/middle")["org"] == "restricted"
+        _check_ranked_graph_path(client, middle=True)
         denied(client)
 
     verify(api)

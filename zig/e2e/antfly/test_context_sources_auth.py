@@ -149,20 +149,33 @@ _replicated_artifact_backends = pytest.mark.parametrize(
     _artifact_backends,
     indirect=True,
 )
-_projection_backends = pytest.mark.parametrize(
-    ("num_shards", "derived_artifact_auth_api", "populated"),
-    [
-        pytest.param(shards, backend, False, id=f"{shards}-{backend}")
+
+
+def _projection_cases(*, ranked_graph=False):
+    fields = ("num_shards", "derived_artifact_auth_api", "populated")
+    cases = [
+        (shards, backend, False, f"{shards}-{backend}")
         for shards in (1, NUM_SHARDS)
         for backend in _artifact_backends
     ]
-    + [
+    cases.append(
+        (NUM_SHARDS, "encrypted-quepaxa", True, "3-populated-encrypted-quepaxa")
+    )
+    params = [
         pytest.param(
-            NUM_SHARDS, "encrypted-quepaxa", True, id="3-populated-encrypted-quepaxa"
+            shards, backend, populated, *((False,) if ranked_graph else ()), id=name
         )
-    ],
-    indirect=["derived_artifact_auth_api"],
-)
+        for shards, backend, populated, name in cases
+    ]
+    if ranked_graph:
+        fields += ("ranked_graph",)
+        params.extend(
+            pytest.param(1, backend, False, True, id=f"ranked-graph-{backend}")
+            for backend in ("encrypted-raft", "encrypted-quepaxa")
+        )
+    return pytest.mark.parametrize(
+        fields, params, indirect=["derived_artifact_auth_api"]
+    )
 
 
 class _ProjectionTable:
@@ -2497,7 +2510,7 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@_projection_backends
+@_projection_cases()
 def test_artifact_vector_search_requires_source_access(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -3575,8 +3588,102 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
                 assert result["computed"] == [{"found": True}], result
 
 
+def _ranked_graph_source(api, generator):
+    """Generate one ranked note from a walk whose middle hop can be revoked."""
+    api.post(
+        "/tables/inputs/indexes/links",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
+    rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
+    for start, target in (("start", "middle"), ("middle", "end")):
+        rows[start] = {
+            "org": "restricted" if start == "middle" else "permitted",
+            "_edges": {"links": {"cites": [{"target": target}]}},
+        }
+    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
+    walk = {
+        "table": "inputs",
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": [{"$source": "/start"}]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+    }
+    ranking = {
+        "table": "notes",
+        "full_text_index": "lookup",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "limit": 1,
+    }
+
+    api.put(
+        "/tables/notes/artifacts/note/enrichment",
+        _enrichment(generator, {"reference": {"query": walk, "fields": ["title"]}}),
+    )
+    api.post(
+        "/tables/notes/indexes/lookup",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "note", "field": "statement"}],
+        },
+    )
+    api.batch_write(
+        "notes",
+        {
+            "inserts": {"note": {"body": "context", "start": "start"}},
+            "sync_level": "full_index",
+        },
+    )
+
+    def ready():
+        result = api.request_raw(
+            "POST",
+            "/tables/notes/query",
+            json={k: v for k, v in ranking.items() if k != "table"},
+        )
+        if result.status_code == 503:
+            return False
+        assert result.status_code == 200, result.text
+        return "protected moon reference" in result.text
+
+    assert _wait_until(ready, timeout=30)
+    return {"query": ranking, "fields": ["statement"]}
+
+
+def _check_ranked_graph_path(api, *, middle):
+    """Distinguish loss of the intermediate hop from loss of the ranking table."""
+    for key in ("start", "end"):
+        assert api.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
+    point = api.request_raw("GET", "/tables/inputs/documents/middle")
+    if middle:
+        assert point.status_code == 200 and point.json()["org"] == "restricted"
+    else:
+        assert point.status_code == 404, point.text
+    query = {
+        "graph_queries": {
+            "path": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": ["start"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    result = api.post("/tables/inputs/query", query)["responses"][0]
+    nodes = result["graph_results"]["path"]["nodes"]
+    assert {node["key"] for node in nodes} == ({"middle", "end"} if middle else set())
+
+
 @pytest.mark.e2e_resource("antfly_process")
-@_projection_backends
+@_projection_cases(ranked_graph=True)
 def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -3585,6 +3692,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     inference_embedder,
     num_shards,
     populated,
+    ranked_graph,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3599,17 +3707,21 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             }
         },
     )
+    sources = {
+        "source": {
+            "document": {"table": "edge_inputs", "key_from": "/source"},
+            "fields": ["title"],
+        }
+    }
+    grants = [("edge_inputs", "read"), ("edge_outputs", "read")]
+    if ranked_graph:
+        for table in ("inputs", "notes"):
+            api.create_table(table, {"num_shards": num_shards})
+            grants.append((table, "read"))
+        sources["reference"] = _ranked_graph_source(api, echo_generator)
     api.put(
         "/tables/edge_outputs/artifacts/brief/enrichment",
-        _enrichment(
-            echo_generator,
-            {
-                "source": {
-                    "document": {"table": "edge_inputs", "key_from": "/source"},
-                    "fields": ["title"],
-                }
-            },
-        ),
+        _enrichment(echo_generator, sources),
     )
     output.create_index(
         "relations",
@@ -3667,7 +3779,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             {"type": "embeddings", "sparse": sparse, "sources": [{"artifact": index}]},
         )
     reader = "generated_reader"
-    _create_user(api, reader, [("edge_inputs", "read"), ("edge_outputs", "read")])
+    _create_user(api, reader, grants)
     keys = f"/auth/v1/users/{reader}/api-keys"
     inherited = api.post(keys, {"name": "inherit-source"})
     output_only = api.post(
@@ -4118,6 +4230,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
     await_statement("origin", "classified comet")
     await_statement("fact", "public")
+    if ranked_graph:
+        swap(api.s, api.url, "edge_outputs", "brief_search", "ranked-graph")
+        inherited_tables = {
+            "srv:" + str(api.get(f"/tables/{table}")["table_id"])
+            for table in ("inputs", "notes")
+        }
     visible()
 
     # The same owner can alternate keys on a warm connection. A key
@@ -4128,6 +4246,81 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         _assert_artifact_highlight(result, "origin", "brief", "classified")
         walk = result["responses"][0]["graph_results"]["walk"]
         assert [node["key"] for node in walk["nodes"]] == ["fact"]
+
+    def check_ranked_chain(status):
+        api.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        anchor = api.get(path)
+        assert anchor["body"] == "public document"
+        assert api.get("/tables/edge_outputs/documents/fact?fields=body") == {
+            "body": "public target"
+        }
+        report = api.request_raw(
+            "GET", "/tables/edge_outputs/documents/origin/artifacts/brief/dependencies"
+        )
+        assert report.status_code == status, report.text
+        if status == 200:
+            assert "protected moon reference" in str(anchor["_artifacts"]["brief"])
+            assert inherited_tables <= set(
+                report.json()["versions"][-1]["inherited_source_table_ids"]
+            )
+        else:
+            assert "brief" not in anchor.get("_artifacts", {})
+            assert "versions" not in report.text and "moon" not in report.text
+        # The public manual edge still works. A generated edge, even when
+        # read independently of the ranked page, requires both upstream grants.
+        public = api.post(query_path, manual_public)["responses"][0]
+        assert [n["key"] for n in public["graph_results"]["walk"]["nodes"]] == ["fact"]
+        for query in (
+            graph,
+            {**search, "full_text_index": "live"},
+            {**ranked_walk, "full_text_index": "live"},
+        ):
+            result = api.request_raw("POST", query_path, json=query)
+            if status != 200:
+                assert result.status_code == 403, result.text
+                for marker in (
+                    "moon",
+                    "classified",
+                    '"_highlights"',
+                    '"hits"',
+                    '"graph_results"',
+                ):
+                    assert marker not in result.text
+                continue
+            assert result.status_code == 200, result.text
+            if "full_text_index" in query:
+                _assert_artifact_highlight(
+                    result.json(), "origin", "brief", "classified"
+                )
+            if "graph_queries" in query:
+                walk = result.json()["responses"][0]["graph_results"]["walk"]
+                assert [node["key"] for node in walk["nodes"]] == ["fact"]
+
+    if ranked_graph:
+        # Keep one warmed key and all destination grants. Revoke each
+        # upstream dependency in isolation and restore it before the next.
+        check_ranked_chain(200)
+        policy = f"/auth/v1/users/{reader}/row-filters/inputs"
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.put(policy, {"term": {"org": "permitted"}})
+        check_ranked_chain(404)
+        _check_ranked_graph_path(api, middle=False)
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.delete(policy)
+        check_ranked_chain(200)
+        permissions = f"/auth/v1/users/{reader}/permissions"
+        for table in ("notes", "inputs"):
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.delete(f"{permissions}?resource={table}&resourceType=table")
+            check_ranked_chain(403)
+            if table == "notes":
+                _check_ranked_graph_path(api, middle=True)
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.post(
+                permissions,
+                {"resource": table, "resource_type": "table", "type": "read"},
+            )
+            check_ranked_chain(200)
 
     inherited_visible()
     denied(output_only)
@@ -4204,6 +4397,9 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     _restart_artifact_cluster(api)
     denied(cold=isinstance(api, _QuePaxaArtifactApi))
     denied(inherited)
+    if ranked_graph:
+        check_ranked_chain(403)
+        _check_ranked_graph_path(api, middle=True)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
         permissions,
@@ -4211,6 +4407,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     )
     visible()
     inherited_visible()
+    if ranked_graph:
+        check_ranked_chain(200)
     denied(output_only)
     denied(filtered_source)
 
