@@ -104,6 +104,17 @@ pub fn add(
             // on the test process's main thread, like the Debug CLI.
             if (index == 1 and optimize == .debug) tests.executable.stack_size = 32 * 1024 * 1024;
             if (index == 1) @import("../../../build_support/antfly/test_support.zig").addTestCheckStep(b, tests.object, "antfly-storage-owner-source-check", "Type-check the owning provisioned source tests without emitting their binary");
+            if (index == 1) {
+                // Callback fixtures drive the real C ABI hooks without opening
+                // a kernel. Keep teardown and handoff checks independently runnable.
+                const callbacks = b.addTest(.{
+                    .root_module = tests.object.root_module,
+                    .filters = &.{"enrichment callback"},
+                    .test_runner = tests.object.test_runner,
+                });
+                b.step("antfly-storage-owner-callback-test", "Verify storage owner callback handoff and cancellation")
+                    .dependOn(&b.addRunArtifact(callbacks).step);
+            }
             runs[index] = tests.run(b);
             if (index == 0) b.step("history-resolution-owner-test", "Verify compiled immutable resolution reads and qualified cuts").dependOn(&runs[index].step);
             if (index == 1) b.step("history-resolution-routed-test", "Verify frozen routed completion receipt reads").dependOn(&runs[index].step);

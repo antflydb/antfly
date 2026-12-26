@@ -1077,3 +1077,23 @@ The digest, rolling, GCS and local restore, retirement and managed
 lifecycle suites passed 2,901 tests with the local embedded Python SDK,
 CLI `6d7a4a1181e9` and library `09083e75f644`. Provider calls were
 simulated. The binaries predate the storage owner cancellation changes.
+
+### Owner handoff during discovery
+
+At `75fc5196b3`, QuePaxa admission checks cancellation and the routing
+deadline before starting a peer task and after joining a successful
+task. This covers a task that finishes before the waiter enters its
+loop. Completed row writes still return the decided index. The focused
+`quepaxa-admission-test` passed on spiderbeetle in stripped Debug,
+including cancellation during discovery, uncertain votes and completed
+decisions. Both data runtime roots passed `antfly-data-runtime-check`
+with the voter transfer and ordered artifact upload filters.
+
+`antfly-storage-owner-callback-test` ran the three enrichment callback
+tests without opening a native storage kernel. The owner close fixture
+uses both the artifact and entity work hooks. Both refused a paused
+owner, canceled interrupted acquisition, discarded a late successful
+token and accepted a subsequent active acquisition. The storage ABI
+and QuePaxa inventory, journal and history checks passed 316 tests and
+18 subtests. Linked engine cleanup and the rebuilt cluster restart
+remain separate checks.

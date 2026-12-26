@@ -16708,6 +16708,10 @@ test "enrichment callback cancels owner waits and discards late artifact tokens"
         paused: *std.atomic.Value(bool),
         calls: usize = 0,
 
+        fn unexpectedUpsert(_: *anyopaque, _: std.mem.Allocator, _: []const runtime_callbacks.EntityUpsert, _: runtime_callbacks.EntitySink.PromotionSource) !void {
+            unreachable;
+        }
+
         fn acquire(ptr: *anyopaque, _: u64, cancellation: db_types.CancellationToken) !?abi.ArtifactWorkToken {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -16725,19 +16729,25 @@ test "enrichment callback cancels owner waits and discards late artifact tokens"
     var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(true) };
     var harness = Harness{ .paused = &callback.proposals_paused };
     source.artifact_publications = .{ .ptr = &harness, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
+    source.entity_sink = .{ .ptr = &harness, .vtable = &.{ .upsert = undefined, .upsert_owned_batch = Harness.unexpectedUpsert } };
     const hooks = source.runtimeHooksConfig(&callback);
-    const acquire = hooks.artifact_work.acquire.?;
-    const sentinel: abi.ArtifactWorkToken = @splat(17);
-    var out = sentinel;
-    for (0..3) |calls| {
-        try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(acquire(hooks.artifact_publication_ctx, 7, &out)));
-        try std.testing.expectEqual(calls, harness.calls);
-        try std.testing.expectEqualSlices(u8, &sentinel, &out);
-        callback.proposals_paused.store(false, .release);
+    inline for (.{ false, true }) |entity| {
+        callback.proposals_paused.store(true, .release);
+        harness.calls = 0;
+        const acquire = if (entity) hooks.entity_sink.acquire_work_fn.? else hooks.artifact_work.acquire.?;
+        const ctx = if (entity) hooks.entity_sink.callback_ctx else hooks.artifact_publication_ctx;
+        const sentinel: abi.ArtifactWorkToken = @splat(17);
+        var out = sentinel;
+        for (0..3) |calls| {
+            try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(acquire(ctx, 7, &out)));
+            try std.testing.expectEqual(calls, harness.calls);
+            try std.testing.expectEqualSlices(u8, &sentinel, &out);
+            callback.proposals_paused.store(false, .release);
+        }
+        try kernel_error_identity.statusToError(acquire(ctx, 7, &out));
+        const expected: abi.ArtifactWorkToken = @splat(42);
+        try std.testing.expectEqualSlices(u8, &expected, &out);
     }
-    try kernel_error_identity.statusToError(acquire(hooks.artifact_publication_ctx, 7, &out));
-    const expected: abi.ArtifactWorkToken = @splat(42);
-    try std.testing.expectEqualSlices(u8, &expected, &out);
 }
 
 test "enrichment callback preserves work handoff across the storage owner ABI" {
