@@ -12432,13 +12432,6 @@ const RoutedRankedPin = struct {
         self.* = undefined;
     }
 
-    pub fn samplePlacement(self: *@This(), until: u64) !?Native.Placement {
-        return switch (self.owner) {
-            .local => |read| read.retainedPlacement(),
-            .remote => |*read| read.placementUntil(until),
-        };
-    }
-
     pub fn retainedPlacement(self: *@This()) !?Native.Placement {
         return switch (self.owner) {
             .local => |read| read.retainedPlacement(),

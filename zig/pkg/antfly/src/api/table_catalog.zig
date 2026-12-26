@@ -61,16 +61,6 @@ fn cloneGroupIdsUntil(
 }
 
 pub const CatalogSource = struct {
-    const Issuance = @import("search_cohort.zig").Issuance;
-
-    /// Only a trusted metadata owner can prepare a durable candidate.
-    /// The caller retains the range scratch through fence acquisition.
-    pub fn statementIssuance(self: CatalogSource, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []Issuance.Range, request_budget: RoutingBudget) !?Issuance {
-        const owner = decisionCatalog(self);
-        const prepare = owner.vtable.statement_base orelse return null;
-        return prepare(owner.ptr, group, incarnation, table, ids, ranges, request_budget);
-    }
-
     pub fn statementRecovery(self: CatalogSource) ?@import("search_cohort.zig").Recovery {
         const owner = decisionCatalog(self);
         return .{ .ptr = owner.ptr, .lookup = owner.vtable.statement_frontier orelse return null };
@@ -149,7 +139,6 @@ pub const CatalogSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         linearizable_table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Fresh metadata barrier with a fixed-size result, independent of jobs.
-        statement_base: ?*const fn (*anyopaque, u64, [32]u8, u64, []const u64, []Issuance.Range, RoutingBudget) anyerror!?Issuance = null,
         statement_frontier: ?*const fn (*anyopaque, std.mem.Allocator, u64, u64, RoutingBudget) anyerror!?[]u8 = null,
         validate_identity_snapshot: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, bool, RoutingBudget) anyerror!void = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
@@ -403,7 +392,6 @@ pub const CatalogSource = struct {
                 .linearizable_table_routing_snapshot = metadataServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServiceOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_service.MetadataService).lookup,
-                .statement_base = readStatementFrontier(metadata_service.MetadataService).prepare,
                 .decision_admission = metadataServiceDecisionAdmission,
                 .privacy_policy_binding = metadataServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServiceFreeRoutingSnapshot,
@@ -435,7 +423,6 @@ pub const CatalogSource = struct {
                 .linearizable_table_routing_snapshot = metadataHttpServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_service.MetadataHttpService).lookup,
-                .statement_base = readStatementFrontier(metadata_service.MetadataHttpService).prepare,
                 .decision_admission = metadataHttpServiceDecisionAdmission,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
@@ -467,7 +454,6 @@ pub const CatalogSource = struct {
                 .linearizable_table_routing_snapshot = metadataServerLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServerOwnerReadiness,
                 .statement_frontier = readStatementFrontier(metadata_server.MetadataServer).lookup,
-                .statement_base = readStatementFrontier(metadata_server.MetadataServer).prepare,
                 .decision_admission = metadataServerDecisionAdmission,
                 .privacy_policy_binding = metadataServerPrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServerFreeRoutingSnapshot,
@@ -638,7 +624,7 @@ pub fn repairFenceDigest(topology_epoch: u64, table_id: u64) std.hash.Wyhash {
     return digest;
 }
 
-test "retained read client search cohort uses the serving metadata group for both frontier operations" {
+test "retained read client search cohort uses the serving metadata group for legacy frontier recovery" {
     var service: metadata_service.MetadataHttpService = undefined;
     service.metadata_group_id = 9;
     var server: metadata_server.MetadataServer = undefined;
@@ -647,10 +633,8 @@ test "retained read client search cohort uses the serving metadata group for bot
     for ([_]CatalogSource{ CatalogSource.fromMetadataHttpService(&service), CatalogSource.fromMetadataServer(&server) }) |source| {
         const recovery = source.statementRecovery() orelse return error.MissingStatementFrontier;
         try std.testing.expectError(error.CatalogGenerationChanged, recovery.lookup(recovery.ptr, std.testing.allocator, 8, 2, .{}));
-        try std.testing.expectError(error.CatalogGenerationChanged, source.statementIssuance(8, @splat(1), 2, &.{}, &.{}, .{}));
         const expired = RoutingBudget{ .deadline_ns = 0 };
         try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, recovery.lookup(recovery.ptr, std.testing.allocator, 9, 2, expired));
-        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementIssuance(9, @splat(1), 2, &.{}, &.{}, expired));
     }
 }
 
@@ -940,23 +924,17 @@ test "retained read client search cohort reaches metadata owner through nested r
             self.calls += 1;
             return null;
         }
-        fn prepare(raw: *anyopaque, _: u64, _: [32]u8, _: u64, _: []const u64, _: []CatalogSource.Issuance.Range, _: RoutingBudget) !?CatalogSource.Issuance {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return null;
-        }
     };
     var fixture = Fixture{};
     var first: RoutingSession = undefined;
-    first.base = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free, .statement_frontier = Fixture.read, .statement_base = Fixture.prepare } };
+    first.base = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free, .statement_frontier = Fixture.read } };
     var second: RoutingSession = undefined;
     second.base = first.catalog();
     const projected = second.catalog();
     const recovery = projected.statementRecovery() orelse return error.MissingStatementFrontier;
     try std.testing.expect(recovery.ptr == @as(*anyopaque, &fixture));
     try std.testing.expect(try recovery.lookup(recovery.ptr, std.testing.allocator, 1, 2, .{}) == null);
-    try std.testing.expect(try projected.statementIssuance(1, @splat(1), 2, &.{}, &.{}, .{}) == null);
-    try std.testing.expectEqual(2, fixture.calls);
+    try std.testing.expectEqual(1, fixture.calls);
     first.base.vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free };
     try std.testing.expect(projected.statementRecovery() == null);
 }
@@ -4097,18 +4075,6 @@ fn metadataServiceLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: 
 
 fn readStatementFrontier(comptime Service: type) type {
     return struct {
-        fn prepare(ptr: *anyopaque, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []CatalogSource.Issuance.Range, budget: RoutingBudget) !?CatalogSource.Issuance {
-            const owner: *Service = @ptrCast(@alignCast(ptr));
-            const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;
-            if (svc.metadata_group_id != group) return error.CatalogGenerationChanged;
-            try budget.checkpoint();
-            try svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
-            try budget.checkpoint();
-            const store = svc.projectedStore() orelse return null;
-            const base = try store.statementBase(group, incarnation, table, ids, ranges, budget) orelse return null;
-            return CatalogSource.Issuance.fromBase(base);
-        }
-
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: u64, budget: RoutingBudget) !?[]u8 {
             const owner: *Service = @ptrCast(@alignCast(ptr));
             const svc = if (Service == metadata_server.MetadataServer) owner.svc else owner;

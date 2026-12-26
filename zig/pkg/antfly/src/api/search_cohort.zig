@@ -21,12 +21,13 @@ const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const time = @import("antfly_platform").time;
 
+const max_statement_lag = @import("antfly_local_sources").storage_statement_read_fence.max_statement_lag;
+
 /// A witness describes primary versions coexisting under all owner fences.
 /// The engine has already bound each index, scope and document reader to
 /// that owner's primary version. No query plans, readers or grants live here.
 pub const Frontier = struct {
     const Witness = struct { ordinal: u128, digest: [32]u8 };
-    const max_lag = @import("antfly_local_sources").storage_statement_read_fence.max_statement_lag;
 
     alloc: std.mem.Allocator,
     mutex: std.atomic.Mutex = .unlocked,
@@ -95,7 +96,7 @@ pub const Frontier = struct {
             try opts.check();
             const p = entry.proof;
             if (p.read_revision > p.target_revision) return error.CatalogGenerationChanged;
-            if (p.target_revision - p.read_revision > max_lag) return error.IndexRebuilding;
+            if (p.target_revision - p.read_revision > max_statement_lag) return error.IndexRebuilding;
             observed_key += p.read_revision;
             target_key += p.target_revision;
             if (p.publication == null or p.range_digest == null) {
@@ -115,10 +116,10 @@ pub const Frontier = struct {
         observed.hash.final(&wanted);
         target.hash.final(&fenced);
         // The sum is only a sparse ring address. Every owner can lag by
-        // max_lag commits. Even if they all advance independently, no
+        // max_statement_lag commits. Even if they all advance independently, no
         // two distinct sums in the recoverable window alias a slot.
         // Only an exact ordered digest can prove a read, never arithmetic.
-        const span = @as(u128, max_lag) * readers.len + 1;
+        const span = @as(u128, max_statement_lag) * readers.len + 1;
         while (!self.mutex.tryLock()) {
             try opts.check();
             std.atomic.spinLoopHint();
@@ -180,7 +181,7 @@ pub const Recovery = struct {
         for (readers) |entry| {
             const proof = entry.proof;
             if (proof.publication == null or proof.range_digest == null or proof.sequence_domain == null or
-                proof.target_revision - proof.read_revision > Frontier.max_lag) return false;
+                proof.target_revision - proof.read_revision > max_statement_lag) return false;
             lagging = lagging or proof.target_revision > proof.read_revision;
         }
         if (!lagging) return false;
@@ -223,86 +224,6 @@ pub const Recovery = struct {
         }
         try budget.checkpoint();
         return true;
-    }
-};
-
-/// Supplied by the route owner from one metadata read before fencing.
-/// No revision, placement or identity may come from the route cache.
-pub const Issuance = struct {
-    pub const Range = durable.Base.Range;
-
-    generation: u64,
-    definition: [32]u8,
-    predecessor: ?[32]u8,
-    ranges: []const Range,
-
-    pub fn fromBase(base: durable.Base) Issuance {
-        return .{ .generation = base.generation, .definition = base.definition, .predecessor = base.predecessor, .ranges = base.ranges };
-    }
-
-    // The original overlapping fence identifies the cut even after replay alignment.
-    // A declined participant discards the entire candidate. Only return
-    // bytes to the owner after successful statement admission.
-    fn capture(self: Issuance, alloc: std.mem.Allocator, readers: anytype, opts: Options) !?[]u8 {
-        if (comptime !@hasDecl(@TypeOf(readers[0].value), "retainedPlacement")) return null;
-        const incarnation = opts.metadata_incarnation orelse return null;
-        const budget = opts.replay_budget orelse return null;
-        if (self.ranges.len != readers.len or readers.len > 4096) return null;
-        // Suppress duplicate and stale publications before allocating the
-        // proposal or requesting any owner placement attestations. Apply
-        // still validates the complete predecessor and every placement.
-        if (self.predecessor != null) {
-            var advanced = false;
-            for (self.ranges, readers) |route, *entry| {
-                try opts.check();
-                try budget.checkpoint();
-                const previous = route.previous orelse return null;
-                const domain = entry.proof.sequence_domain orelse return null;
-                const original = entry.fenced orelse return null;
-                if (route.group != entry.proof.group_id or !std.mem.eql(u8, &previous.domain, &domain)) return null;
-                if (original.revision < previous.revision) return null;
-                if (original.revision == previous.revision and original.identity != previous.identity) return null;
-                advanced = advanced or original.revision > previous.revision;
-            }
-            if (!advanced) return null;
-        }
-        const vector = try alloc.alloc(durable.Participant, readers.len);
-        defer alloc.free(vector);
-        for (readers, self.ranges, vector) |*entry, route, *item| {
-            try opts.check();
-            try budget.checkpoint();
-            const proof = entry.proof;
-            const original = entry.fenced orelse return null;
-            if (proof.group_id != route.group or proof.publication == null or
-                !std.meta.eql(proof.range_digest, @as(?[32]u8, route.bounds))) return null;
-            item.* = .{
-                .group = route.group,
-                .shard = route.shard,
-                .range = route.range,
-                .bounds = route.bounds,
-                .domain = proof.sequence_domain orelse return null,
-                .revision = original.revision,
-                .identity = original.identity,
-                .placement = (if (comptime @hasDecl(@TypeOf(entry.value), "samplePlacement"))
-                    try entry.value.samplePlacement(opts.deadline_ns orelse return null)
-                else
-                    try entry.value.retainedPlacement()) orelse return null,
-            };
-        }
-        try opts.check();
-        try budget.checkpoint();
-        const head = durable.Head{
-            .incarnation = incarnation,
-            .metadata_group = opts.metadata_group_id,
-            .table = opts.table_id,
-            .generation = self.generation,
-            .definition = self.definition,
-            .schema_version = readers[0].proof.schema_version,
-            .predecessor = self.predecessor,
-            .participants = vector,
-        };
-        try head.validate(alloc);
-        return try std.json.Stringify.valueAlloc(alloc, head, .{});
     }
 };
 
@@ -766,7 +687,6 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         if (failure) |err| return err;
         for (readers[start..end]) |*entry| {
             if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
-            entry.fenced = .{ .revision = entry.proof.target_revision, .identity = try entry.proof.fencedIdentity() };
         }
     }
 }
@@ -1168,7 +1088,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
         // Validate later owners even if this component rules out a cut.
         const span = window.interval(domain) catch return error.CatalogGenerationChanged;
         if (proof.publication == null or proof.range_digest == null) return error.CatalogGenerationChanged;
-        const usable = span != null and proof.target_revision - proof.read_revision <= Frontier.max_lag;
+        const usable = span != null and proof.target_revision - proof.read_revision <= max_statement_lag;
         if (span) |value| spans[i] = value;
         components[i] = .{
             .lineage = window.lineage,
@@ -1236,10 +1156,6 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 entry.* = try captureWindow(Pin, alloc, part, opts, intervals, !intervals);
                 pinned += 1;
                 if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
-                entry.fenced = .{
-                    .revision = entry.proof.target_revision,
-                    .identity = try entry.proof.fencedIdentity(),
-                };
             }
         }
         if (intervals) {
@@ -1345,12 +1261,6 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             try fence.validate_fn(fence.ptr);
         }
         try opts.check();
-        for (readers) |*entry| {
-            entry.fenced = .{
-                .revision = entry.proof.target_revision,
-                .identity = try entry.proof.fencedIdentity(),
-            };
-        }
         batch.release();
     }
     // Replay, durable proof lookup and query execution are independent.
@@ -1385,6 +1295,12 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     }
 
     // Only legacy owners use physical fence alignment and witnesses.
+    for (readers) |*entry| {
+        entry.fenced = .{
+            .revision = entry.proof.target_revision,
+            .identity = try entry.proof.fencedIdentity(),
+        };
+    }
     if (opts.frontier == null and opts.replay_budget == null) {
         for (readers) |entry| {
             if (entry.proof.read_revision < entry.proof.target_revision) return error.IndexRebuilding;
@@ -1403,7 +1319,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         // and indexes. Explicit freshness still wins over a lagging cut.
         const first = readers[0].proof;
         const single = readers.len == 1 and first.publication != null and first.range_digest != null and
-            first.target_revision - first.read_revision <= Frontier.max_lag;
+            first.target_revision - first.read_revision <= max_statement_lag;
         if (!single) frontier.verify(readers, opts) catch |err| {
             if (err != error.IndexRebuilding) return err;
             needs_target = true;
@@ -1483,7 +1399,6 @@ fn validateReplacement(comptime Pin: type, prior: Proof, replacement: *Reader(Pi
         next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
         return error.CatalogGenerationChanged;
     if (next.read_revision < prior.read_revision) return error.IndexRebuilding;
-    replacement.fenced = .{ .revision = next.target_revision, .identity = try next.fencedIdentity() };
 }
 
 /// Capture only the sparse set of incompatible windows. Join all tasks
@@ -1524,7 +1439,7 @@ const Alignment = struct {
             if (upper == 0) {
                 result.empty += 1;
                 if (result.empty > 1) continue;
-            } else if (lag > Frontier.max_lag) {
+            } else if (lag > max_statement_lag) {
                 result.replay += 1;
                 if (result.empty != 0 or lag <= result.lag) continue;
             } else {
@@ -1600,7 +1515,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             const prior = entry.proof;
             const upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
             const lag = prior.target_revision - prior.read_revision;
-            if (lag <= Frontier.max_lag and upper > round.lower) continue;
+            if (lag <= max_statement_lag and upper > round.lower) continue;
             try opts.check();
             try budget.checkpoint();
             if (opts.capture_turn) |turn| {
@@ -1609,7 +1524,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 turn.window_retries +|= 1;
                 if (upper == 0) {
                     turn.alignment_empty +|= 1;
-                } else if (lag > Frontier.max_lag) {
+                } else if (lag > max_statement_lag) {
                     turn.alignment_replay_lag +|= 1;
                 } else if (upper <= floor) {
                     turn.alignment_floor +|= 1;
@@ -1986,6 +1901,7 @@ const Fixture = struct {
         defer cohort.deinit();
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(2, state.validated);
+        if (state.windows != null) for (cohort.readers) |reader| try std.testing.expect(reader.fenced == null);
         if (state.windows != null) try std.testing.expectEqual(@backingInt(visibility_clock.Time.tick(8)) - 1, @backingInt(cohort.read_time orelse return error.MissingVisibility));
         try std.testing.expectEqual(1230, (try cohort.reader(10)).revision);
         try std.testing.expectEqual(492, (try cohort.reader(4)).revision);
@@ -2071,7 +1987,7 @@ test "retained read client search cohort only rewards progress of limiting windo
     const floor = @backingInt(T.tick(8));
     owners[0].proof.visibility_window = empty;
     try std.testing.expectEqual(stride, pace.next(Alignment.inspect(&owners, floor)));
-    owners[1].proof.target_revision = Frontier.max_lag + 3;
+    owners[1].proof.target_revision = max_statement_lag + 3;
     const stalled = Alignment.inspect(&owners, floor);
     try std.testing.expectEqual(1, stalled.group);
     try std.testing.expectEqual(2 * stride, pace.next(stalled));
@@ -2768,7 +2684,7 @@ test "retained read client search cohort remembers fenced primaries through repl
     rows[1].proof.read_revision = 3;
     try frontier.verify(&rows, opts);
     // Wrap the retention horizon and reject a stale collision.
-    const capacity = 2 * Frontier.max_lag + 1;
+    const capacity = 2 * max_statement_lag + 1;
     for (64..capacity + 70) |step| {
         rows[0].proof.target_revision = step;
         rows[0].proof.read_revision = step;
@@ -2776,7 +2692,7 @@ test "retained read client search cohort remembers fenced primaries through repl
         try frontier.verify(&rows, opts);
     }
     try std.testing.expect(frontier.observations.count() <= capacity);
-    rows[0].proof.read_revision -= Frontier.max_lag + 1;
+    rows[0].proof.read_revision -= max_statement_lag + 1;
     try std.testing.expectError(error.IndexRebuilding, frontier.verify(&rows, opts));
 }
 
@@ -2822,6 +2738,79 @@ test "retained read client search cohort never splices lagging owners from two a
     try cold.verify(&rows, opts);
 }
 
+// Test-only encoder for recovery of records produced by legacy servers.
+// Production reads have no metadata publication capability.
+const LegacyRecordFixture = struct {
+    pub const Range = durable.Base.Range;
+
+    generation: u64,
+    definition: [32]u8,
+    predecessor: ?[32]u8,
+    ranges: []const Range,
+
+    // The original overlapping fence identifies the cut even after replay alignment.
+    // A declined participant discards the entire candidate. Only return
+    // bytes to the owner after successful statement admission.
+    fn capture(self: LegacyRecordFixture, alloc: std.mem.Allocator, readers: anytype, opts: Options) !?[]u8 {
+        if (comptime !@hasDecl(@TypeOf(readers[0].value), "retainedPlacement")) return null;
+        const incarnation = opts.metadata_incarnation orelse return null;
+        const budget = opts.replay_budget orelse return null;
+        if (self.ranges.len != readers.len or readers.len > 4096) return null;
+        // Suppress duplicate and stale publications before allocating the
+        // proposal or requesting any owner placement attestations. Apply
+        // still validates the complete predecessor and every placement.
+        if (self.predecessor != null) {
+            var advanced = false;
+            for (self.ranges, readers) |route, *entry| {
+                try opts.check();
+                try budget.checkpoint();
+                const previous = route.previous orelse return null;
+                const domain = entry.proof.sequence_domain orelse return null;
+                const original = entry.fenced orelse return null;
+                if (route.group != entry.proof.group_id or !std.mem.eql(u8, &previous.domain, &domain)) return null;
+                if (original.revision < previous.revision) return null;
+                if (original.revision == previous.revision and original.identity != previous.identity) return null;
+                advanced = advanced or original.revision > previous.revision;
+            }
+            if (!advanced) return null;
+        }
+        const vector = try alloc.alloc(durable.Participant, readers.len);
+        defer alloc.free(vector);
+        for (readers, self.ranges, vector) |*entry, route, *item| {
+            try opts.check();
+            try budget.checkpoint();
+            const proof = entry.proof;
+            const original = entry.fenced orelse return null;
+            if (proof.group_id != route.group or proof.publication == null or
+                !std.meta.eql(proof.range_digest, @as(?[32]u8, route.bounds))) return null;
+            item.* = .{
+                .group = route.group,
+                .shard = route.shard,
+                .range = route.range,
+                .bounds = route.bounds,
+                .domain = proof.sequence_domain orelse return null,
+                .revision = original.revision,
+                .identity = original.identity,
+                .placement = (try entry.value.retainedPlacement()) orelse return null,
+            };
+        }
+        try opts.check();
+        try budget.checkpoint();
+        const head = durable.Head{
+            .incarnation = incarnation,
+            .metadata_group = opts.metadata_group_id,
+            .table = opts.table_id,
+            .generation = self.generation,
+            .definition = self.definition,
+            .schema_version = readers[0].proof.schema_version,
+            .predecessor = self.predecessor,
+            .participants = vector,
+        };
+        try head.validate(alloc);
+        return try std.json.Stringify.valueAlloc(alloc, head, .{});
+    }
+};
+
 test "retained read client search cohort transfers an issued asymmetric frontier without coordinator state" {
     const a = std.testing.allocator;
     const Lookup = struct {
@@ -2846,7 +2835,7 @@ test "retained read client search cohort transfers an issued asymmetric frontier
     var state = Fixture{ .width = 3, .alignment = .recover };
     var owners: [3]Fixture.Owner = undefined;
     var parts: [3]Participant(Fixture.Pin) = undefined;
-    var route: [3]Issuance.Range = undefined;
+    var route: [3]LegacyRecordFixture.Range = undefined;
     for (ids, 0..) |id, i| {
         owners[i] = .{ .state = &state, .id = id, .initial = cut[i], .lag = 0 };
         parts[i] = owners[i].participant(keys[i], if (i + 1 == keys.len) null else keys[i + 1]);
@@ -2859,7 +2848,7 @@ test "retained read client search cohort transfers an issued asymmetric frontier
     const bytes = capture: {
         // Construct a legacy record explicitly. Routed acquisition and
         // reader teardown have no callback for writing such records.
-        const legacy = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = &route };
+        const legacy = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = null, .ranges = &route };
         var cohort = try acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
         defer cohort.deinit();
         break :capture (try legacy.capture(a, cohort.readers, opts)) orelse return error.MissingStatementFrontier;
@@ -2873,7 +2862,7 @@ test "retained read client search cohort transfers an issued asymmetric frontier
         range.previous = .{ .domain = @splat(@intCast(range.group)), .revision = revision, .identity = revision + 1000 };
     for (0..5) |trial| {
         state = .{ .width = 3, .alignment = .recover };
-        const issuer = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
+        const issuer = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = durable.digest(bytes), .ranges = &route };
         const saved = route[2];
         defer route[2] = saved;
         owners[0].initial = cut[0] + @as(u64, @intFromBool(trial != 0));
@@ -2947,13 +2936,13 @@ test "retained read client search cohort cold recovery checks the exact vector a
     opts.metadata_group_id = 1;
     opts.metadata_incarnation = lookup.head.incarnation;
     opts.replay_budget = .init(null);
-    var route = [_]Issuance.Range{
+    var route = [_]LegacyRecordFixture.Range{
         .{ .group = 10, .shard = 10, .range = 10, .bounds = @splat(10) },
         .{ .group = 4, .shard = 4, .range = 4, .bounds = @splat(4) },
     };
     for (&route, vector) |*range, row|
         range.previous = .{ .domain = row.domain, .revision = row.revision, .identity = row.identity };
-    const issuer = Issuance{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
+    const issuer = LegacyRecordFixture{ .generation = 3, .definition = @splat(1), .predecessor = @splat(17), .ranges = &route };
     for (0..8) |trial| {
         route[1].bounds = @splat(if (trial == 6) 99 else 4);
         // The request policy controls recovery. A cacheless routing
