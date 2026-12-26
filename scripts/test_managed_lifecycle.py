@@ -1729,6 +1729,69 @@ def fleet_receipt(root, store, path, **progress):
     return state
 
 
+def publish_member_receipt(member, pin, **progress):
+    from recovery import lifecycle
+
+    initial = lifecycle._initial(
+        member.plan, member.plan["operation"], member.store.identity
+    )
+    receipt = dict(initial, **progress)
+    secret = member.operator.read_bytes()
+    pin.path.write_bytes(lifecycle._checkpoint_bytes(receipt, secret))
+    pin.path.chmod(0o600)
+    pin.generation = lifecycle.CheckpointPin(pin.path).generation
+    return receipt
+
+
+def copy_receipt(root, store, pin, rows):
+    from recovery.lifecycle import CheckpointPin
+
+    receipt = fleet_receipt(root, store, pin.path, phase="copying", rows=rows)
+    pin.generation = CheckpointPin(pin.path).generation
+    return receipt
+
+
+@pytest.mark.parametrize("fault", ["missing", "ahead", "stale", "numeric"])
+def test_fleet_pending_copy_requires_durable_member_progress(
+    tmp_path, monkeypatch, fault
+):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    control = state / "fleet.json"
+    original = None
+
+    def copy(**kwargs):
+        nonlocal original
+        original = control.read_bytes()
+        if fault == "missing":
+            return dict(phase="copying", rows=4)
+        receipt = copy_receipt(tmp_path, "left", kwargs["checkpoint_pin"], 4)
+        return dict(receipt, rows={"ahead": 6, "stale": 2, "numeric": 4.0}[fault])
+
+    monkeypatch.setattr(managed_fleet.Member, "step", Mock(side_effect=copy))
+    with pytest.raises(ValueError, match="publication differs from receipt"):
+        call()
+    assert control.read_bytes() == original
+    preview = call("--dry-run")
+    assert preview["phase"] == "planned"
+    progress = preview["targets"][0]["progress"]
+    if fault == "missing":
+        assert progress is None
+    else:
+        assert progress == {"phase": "copying", "rows": 4}
+
+    # A durable member can be ahead of the coordinator after interruption.
+    # Restart from the actual count, ignoring the unconfirmed reply.
+    def resume(**kwargs):
+        return copy_receipt(
+            tmp_path, "left", kwargs["checkpoint_pin"], 2 if progress is None else 6
+        )
+
+    monkeypatch.setattr(managed_fleet.Member, "step", Mock(side_effect=resume))
+    assert call()["pending_rows"] == (2 if progress is None else 6)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1784,11 +1847,7 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
     current = state / "members/0.json"
 
     def copy_page(**kwargs):
-        fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
-        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
-            current
-        ).generation
-        return {"phase": "copying", "rows": 4}
+        return copy_receipt(tmp_path, "left", kwargs["checkpoint_pin"], 4)
 
     step = Mock(side_effect=copy_page)
     monkeypatch.setattr(managed_fleet.Member, "step", step)
@@ -1841,6 +1900,38 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
     resumed = call(*(["--cancel"] if cancel else []))
     assert resumed["phase"] == ("cancelled" if cancel else "running")
     assert "pending_rows" not in resumed
+
+
+@pytest.mark.parametrize("fault", ["rows", "file_id", "staged_file_sha256"])
+def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        schema={"storage_mode": "protected_document"},
+        source=str(source),
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+    stage = dict(
+        phase="staged", rows=5, file_id="ab" * 16, staged_file_sha256="cd" * 32
+    )
+
+    def stage_member(member, *, checkpoint_pin, **kwargs):
+        receipt = publish_member_receipt(member, checkpoint_pin, **stage)
+        receipt[fault] = 6 if fault == "rows" else "0" * len(receipt[fault])
+        return receipt
+
+    monkeypatch.setattr(managed_fleet.Member, "step", stage_member)
+    with pytest.raises(ValueError, match="publication differs from receipt"):
+        call()
+    preview = call("--dry-run")
+    assert preview["phase"] == "planned"
+    assert preview["targets"][0]["progress"] == stage
 
 
 @pytest.mark.parametrize("phase", ["staged", "complete"])
@@ -1984,8 +2075,7 @@ def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch
     assert call()["cursor"] == 1
     verify = Mock(return_value=(first, CheckpointPin(first).generation))
     monkeypatch.setattr(managed_fleet.Member, "verify", verify)
-    fleet_receipt(tmp_path, "right", later, phase="copying", rows=2)
-    step.return_value = {"phase": "copying", "rows": 2}
+    step.return_value = fleet_receipt(tmp_path, "right", later, phase="copying", rows=2)
     assert call()["pending"]
     pending = control.read_bytes()
     fleet_receipt(tmp_path, "left", first, phase="copying", rows=2)
@@ -2169,7 +2259,9 @@ def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypa
     import managed_fleet
 
     call, rows, state = mock_fleet(tmp_path)
-    step = Mock(return_value=dict(phase="copying", rows=2))
+    step = Mock(
+        side_effect=lambda **kw: copy_receipt(tmp_path, "left", kw["checkpoint_pin"], 2)
+    )
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     rows[1]["directory"] = "left"
     with pytest.raises(ValueError, match="duplicate"):
@@ -2247,7 +2339,9 @@ def test_fleet_restarts_interrupted_first_intent(tmp_path, monkeypatch, length):
             ]
         )
 
-    step = Mock(return_value=dict(phase="copying", rows=2))
+    step = Mock(
+        side_effect=lambda **kw: copy_receipt(tmp_path, "db", kw["checkpoint_pin"], 2)
+    )
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     # Keep a copy of the actual private staging file as it would appear
     # after process death. Normal exception cleanup removes the original.
@@ -2660,6 +2754,42 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
         with pytest.raises(ValueError, match="fleet member checkpoint"):
             call(*opts)
     step.assert_not_called()
+
+
+def test_fleet_reclaim_preserves_verified_dependencies(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=None,
+        envelope_sha256="cd" * 32,
+    )
+    (tmp_path / "rotate").write_text(json.dumps(plan))
+
+    def step(member, *, checkpoint_pin, reclaim=False, **kwargs):
+        return publish_member_receipt(
+            member,
+            checkpoint_pin,
+            phase="complete" if reclaim else "verified",
+            active_dependencies_sha256=("cd" if reclaim else "ab") * 32,
+        )
+
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    monkeypatch.setattr(managed_fleet.Member, "verify", Mock())
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    verified = call()
+    assert verified["phase"] == "verified"
+    with pytest.raises(ValueError, match="fleet reclaim changed verified dependencies"):
+        call("--reclaim")
+    intent = json.loads((state / "fleet.json").read_bytes())
+    assert intent["phase"] == "reclaiming" and intent["cursor"] == 0
+    assert intent["receipts_sha256"] == verified["receipts_sha256"]
+    with pytest.raises(ValueError, match="published fleet member receipts changed"):
+        call("--dry-run", "--reclaim")
 
 
 @pytest.mark.parametrize("phase", ["verifying", "complete"])
@@ -3263,8 +3393,9 @@ def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch,
     child.mkdir(mode=0o700)
     current = child / "0.json"
     # A lost reply left the active member one page ahead of the coordinator.
-    fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
-    step = Mock(return_value=dict(phase="copying", rows=4))
+    step = Mock(
+        return_value=fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
+    )
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     sync = os.fsync
 
@@ -3624,11 +3755,7 @@ def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch
 
     def copy_page(**kwargs):
         rows = (step.call_count + 1) * 2
-        fleet_receipt(tmp_path, "left", current, phase="copying", rows=rows)
-        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
-            current
-        ).generation
-        return {"phase": "copying", "rows": rows}
+        return copy_receipt(tmp_path, "left", kwargs["checkpoint_pin"], rows)
 
     step = Mock(side_effect=copy_page)
     monkeypatch.setattr(managed_fleet.Member, "step", step)

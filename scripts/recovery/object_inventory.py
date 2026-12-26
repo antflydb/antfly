@@ -13,12 +13,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reconcile overlapping object inventories after per-provider validation."""
+"""Shared object identity rules and overlapping inventory reconciliation."""
 
 from bisect import bisect_left, bisect_right
 
-from .gcs_inventory import identity as gcs_identity
 from .retirement_targets import GCS, S3
+
+
+def valid_object_text(value, *, allow_empty=False):
+    """Keep opaque provider names exact, including whitespace and path separators.
+
+    JSON can represent unpaired surrogates and embedded NULs that cannot
+    round-trip through the recovery clients. Check empty scopes as well.
+    """
+    if not isinstance(value, str) or (not value and not allow_empty) or "\0" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def generation_key(row):
+    """Keep the same GCS identity in the approved inventory and prefix sweep."""
+    return row["name"], row["generation"], row.get("restore_token") or "", row["state"]
 
 
 def object_observations(provider, report):
@@ -34,7 +53,7 @@ def object_observations(provider, report):
             yield row["object_key"], "copy", row["version_id"]
     else:
         for row in report["copies"]:
-            yield (*gcs_identity(row), row.get("deleted_at"))
+            yield (*generation_key(row), row.get("deleted_at"))
 
 
 def conflicting_object_versions(reports):

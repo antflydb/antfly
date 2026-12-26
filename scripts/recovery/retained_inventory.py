@@ -762,8 +762,14 @@ def primary_spool_member(path):
     """Track all encrypted parts, even outside a full payload walk."""
     if PRIMARY_SPOOL in path.parts[-3:]:
         return True
-    if path.name == "progress-primary.enc":
-        return path.parent.name.startswith("table-db.restore-source-")
+    # A released decoder or materialization is a tombstone. Include even
+    # unrecognized immediate children so a stale payload cannot be hidden by
+    # omitting it from the envelope-only inventory or the mounted projection.
+    if path.parent.name.startswith("table-db.restore-source-"):
+        if path.name == "progress-primary.enc" or RESTORE_SOURCE.fullmatch(
+            path.parent.name
+        ):
+            return True
     if path.name not in {
         "directory.key",
         "restore-source.scope",
@@ -921,26 +927,48 @@ def rewrite_frame_owners(generations):
         yield source.parent / "table-db" / "directory.key"
 
 
+def _check_restore_scope(marker, scope, generations):
+    generation = generations.get(marker)
+    if (
+        generation is None
+        or generation[2] != 32
+        or pin_inventory_file(marker, generation, {})[0] != bytes.fromhex(scope)
+    ):
+        raise ValueError("invalid restore source scope")
+
+
+def _restore_directories(generations, *, materializing, group=None):
+    """Match releaseSourceAt, which publishes a fresh tree with only a tombstone."""
+    released = set()
+    for path in generations:
+        if group is not None and path.parent != group:
+            continue
+        match = RESTORE_SOURCE.fullmatch(path.name)
+        if not match or bool(match[2]) != materializing:
+            continue
+        marker = path / "restore-source.released"
+        if marker in generations:
+            _check_restore_scope(marker, match[1], generations)
+            released.add(path)
+        else:
+            yield path, match[1]
+    if released and any(
+        member.name != "restore-source.released" and member.parent in released
+        for member in generations
+    ):
+        raise ValueError("released restore directory still contains retained members")
+
+
 def restore_spool_inventory(generations):
     """Require a committed key for each unfinished protected materialization."""
     pending = {path for path in generations if path.name.startswith("source.spool.key")}
     tables = {}
-    for path in generations:
-        match = RESTORE_SOURCE.fullmatch(path.name)
-        if not match or not match[2]:
-            continue
-        released = path / "restore-source.released"
+    for path, scope in _restore_directories(generations, materializing=True):
         key = path / "source.spool.key"
-        if released in generations:
-            if key in generations or pin_inventory_file(
-                released, generations[released], {}
-            )[0] != bytes.fromhex(match[1]):
-                raise ValueError("invalid released restore spool")
-        elif key in generations:
-            pending.remove(key)
-            tables.setdefault(path.parent / "table-db", {})[match[1]] = key
-        else:
+        if key not in generations:
             raise ValueError("missing restore spool key")
+        pending.remove(key)
+        tables.setdefault(path.parent / "table-db", {})[scope] = key
     if pending:
         raise ValueError("unaccounted restore spool key")
     return tables
@@ -948,26 +976,14 @@ def restore_spool_inventory(generations):
 
 def restore_source_envelopes(group, generations):
     """Bind decoder caches to their physical scopes, never to the live owner."""
-    for path in generations:
-        if group is not None and path.parent != group:
-            continue
-        match = RESTORE_SOURCE.fullmatch(path.name)
-        if not match or match[2]:
-            continue
-        active = path / "restore-source.scope"
-        released = path / "restore-source.released"
-        if (active in generations) == (released in generations):
-            raise ValueError("ambiguous restore source state")
-        marker = active if active in generations else released
-        if pin_inventory_file(marker, generations[marker], {})[0] != bytes.fromhex(
-            match[1]
-        ):
-            raise ValueError("invalid restore source scope")
+    for path, scope in _restore_directories(
+        generations, materializing=False, group=group
+    ):
+        _check_restore_scope(path / "restore-source.scope", scope, generations)
         key = path / "directory.key"
-        if (marker == active) != (key in generations):
+        if key not in generations:
             raise ValueError("restore source key differs from release state")
-        if marker == active:
-            yield key
+        yield key
 
 
 def table_sibling_snapshot(table):
@@ -1007,6 +1023,10 @@ def verify_reopened_envelopes(root, authenticated, rotated):
     if not rotated.items() <= authenticated.items():
         raise ValueError("reopened store differs from rotation completion")
     physical, required, generations, _ = directory_envelope_members(root)
+    # Completed cold-reopen receipts authenticate directory envelopes only.
+    # A pending transfer has a separate wrapping key and needs a spool audit.
+    if restore_spool_inventory(generations):
+        raise ValueError("reopened store contains an unaudited restore spool")
     if not required <= physical or physical != authenticated.keys():
         raise ValueError("incomplete reopened envelope inventory")
     cache = {}
@@ -1108,6 +1128,8 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+    if not siblings_only:
+        required.update(restore_source_envelopes(None, generations))
     required.update(key for _, _, key in restore_primary_envelopes(generations))
     owners = set(rewrite_frame_owners(generations))
     if siblings_only:

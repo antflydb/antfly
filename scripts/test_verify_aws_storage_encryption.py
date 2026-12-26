@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from recovery.aws import aws, bounded_request
+from recovery.aws_inventory import s3_retirement_inventory, validate_s3_heads
 from recovery.cloudtrail import _LogReader
 from verify_aws_storage_encryption import (
     VerificationError,
@@ -46,6 +47,42 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_historical_s3_versions_are_validated_even_below_delete_markers(self):
+        key = "tenant/a/../é"
+        report = dict(
+            prefix="tenant/",
+            latest_versions=[
+                dict(object_key=key, version_id="deleted", delete_marker=True)
+            ],
+            pending_multipart_uploads=0,
+            delete_marker_count=1,
+        )
+        validate_s3_heads(report, {(key, "old+/=")})
+        for version in ("", " ", "null", "old\0id", "old\ud800id", None):
+            with self.subTest(version=version):
+                with self.assertRaises(VerificationError):
+                    validate_s3_heads(report, {(key, version)})
+
+    def test_unusable_s3_prefix_cannot_clear_an_empty_inventory(self):
+        for prefix in ("tenant/\0", "tenant/\ud800"):
+            with self.subTest(prefix=prefix):
+                scope = dict(
+                    bucket="bucket", bucket_owner="123456789012", prefix=prefix
+                )
+                raw = json.dumps(dict(scope, version=1, copies=[]))
+                with self.assertRaises(VerificationError):
+                    s3_retirement_inventory(raw, SimpleNamespace(**scope))
+                with self.assertRaises(ValueError):
+                    validate_s3_heads(
+                        dict(
+                            prefix=prefix,
+                            latest_versions=[],
+                            pending_multipart_uploads=0,
+                            delete_marker_count=0,
+                        ),
+                        set(),
+                    )
+
     def test_aws_adapter_rejects_ambiguous_responses_and_redacts_timeouts(self):
         for body in (b'{"keys":[{"id":"a","id":"b"}]}', b"[]"):
             with patch(

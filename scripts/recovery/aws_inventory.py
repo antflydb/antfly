@@ -21,6 +21,7 @@ import re
 from .archives import managed_table_inventory
 from .evidence import VerificationError, unique_fields
 from .key_dependency import evidence_rows
+from .object_inventory import valid_object_text
 from .retirement_targets import KMS_KEY_ARN
 
 
@@ -178,9 +179,9 @@ def backup_vault_inventory(raw, account, region):
 
 
 def s3_version_ref(prefix, key, version):
-    if not isinstance(key, str) or not key.startswith(prefix) or "\0" in key:
+    if not valid_object_text(key) or not key.startswith(prefix):
         raise VerificationError("invalid object key in S3 retirement scope")
-    if not isinstance(version, str) or version in ("", "null") or "\0" in version:
+    if not valid_object_text(version) or version == "null" or not version.strip():
         raise VerificationError("expected a non-null S3 version ID")
     return key, version
 
@@ -189,7 +190,12 @@ def validate_s3_heads(report, identities):
     pending = report.get("pending_multipart_uploads")
     if type(pending) is not int or pending != 0:
         raise ValueError("missing or nonempty S3 multipart upload inventory")
-    keys = {key for key, _ in identities}
+    # A latest delete marker can hide every archived version of a key.
+    # Apply the same identity rules to each retained version as to its head.
+    prefix = report["prefix"]
+    if not valid_object_text(prefix, allow_empty=True):
+        raise ValueError("invalid S3 inventory prefix")
+    keys = {s3_version_ref(prefix, key, version)[0] for key, version in identities}
     heads = set()
     deleted = set()
     for row in evidence_rows(report["latest_versions"]):
@@ -236,6 +242,7 @@ def s3_retirement_inventory(raw, args):
         or inventory["version"] != 1
         or (inventory["bucket"], inventory["bucket_owner"], inventory["prefix"])
         != (args.bucket, args.bucket_owner, args.prefix)
+        or not valid_object_text(inventory["prefix"], allow_empty=True)
         or not isinstance(inventory["copies"], list)
     ):
         raise VerificationError("expected a version 1 inventory for the exact S3 scope")

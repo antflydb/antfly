@@ -544,6 +544,22 @@ def run(argv=None):
 
         def publish(phase, cursor, step=None):
             check_roster()
+            if step is not None:
+                # Every acknowledged page must be recoverable from the member
+                # file, including a staged migration or a partial rotation.
+                # Read the member that ran, even when the new cursor moved on.
+                index = progress["cursor"]
+                receipt = members[index].progress()
+                check_roster()
+                if canonical_json_sha256(receipt) != canonical_json_sha256(step):
+                    raise ValueError("fleet member publication differs from receipt")
+                if progress["phase"] in {"verified", "reclaiming"}:
+                    # Reclaim advances a previously confirmed receipt. The same
+                    # prefix digest must still be usable after a lost reply.
+                    if receipt != dict(receipts[index], phase="complete"):
+                        raise ValueError("fleet reclaim changed verified dependencies")
+                receipts[index] = receipt
+                step = receipt
             pending = bool(step and step["phase"] in {"copying", "staged"})
             updated = dict(initial, phase=phase, cursor=cursor, pending=pending)
             if pending:
@@ -555,15 +571,9 @@ def run(argv=None):
                 updated["cancelled_member"] = step is not None
             confirmed = lifecycle.confirmed_members(updated, len(members))
             if confirmed > lifecycle.confirmed_members(progress, len(members)):
-                # Only one new terminal receipt can extend the prefix. Load
-                # the authenticated member file under its updated generation
-                # pin before acknowledging the step in the coordinator.
-                member = members[confirmed - 1]
-                receipt = member.progress()
-                check_roster()
-                if receipt != step:
-                    raise ValueError("fleet member publication differs from receipt")
-                receipts[confirmed - 1] = receipt
+                # Only one terminal receipt can extend the confirmed prefix.
+                if step is None or confirmed != progress["cursor"] + 1:
+                    raise ValueError("missing fleet member publication")
                 updated["receipts_sha256"] = _confirmed_digest(receipts, confirmed)
             elif confirmed:
                 updated["receipts_sha256"] = progress["receipts_sha256"]
@@ -648,7 +658,7 @@ def run(argv=None):
             checkpoint_pin=active,
         )
         before_reclaim()
-        if receipt["phase"] != "complete" or members[cursor].progress() != receipt:
+        if receipt["phase"] != "complete":
             raise ValueError("fleet reclaim did not complete")
         cursor += 1
         return publish(

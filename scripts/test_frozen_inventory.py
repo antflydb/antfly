@@ -408,6 +408,62 @@ def test_decoder_envelope_needs_its_own_audit(voter):
         table_sibling_snapshot(table)
 
 
+@pytest.mark.parametrize("suffix", ["", ".materializing"])
+@pytest.mark.parametrize("stale", ["progress.enc", "files"])
+def test_restore_release_requires_a_marker_only_generation(tmp_path, suffix, stale):
+    from recovery.retained_inventory import (
+        table_sibling_snapshot,
+        verify_reopened_envelopes,
+    )
+    from recovery.snapshots import verify_mounted_files
+
+    group = tmp_path / "group-8"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    primary = table / "directory.key"
+    primary.write_bytes(b"primary")
+    digest = hashlib.sha256(primary.read_bytes()).hexdigest()
+    scope = bytes(range(32))
+    source = group / f"table-db.restore-source-{scope.hex()}{suffix}"
+    source.mkdir()
+    (source / "restore-source.released").write_bytes(scope)
+
+    def mounted(root):
+        return verify_mounted_files({root: "restore"}, {"restore"}, {primary: digest})
+
+    checks = (
+        lambda: table_sibling_snapshot(table),
+        lambda: verify_reopened_envelopes(group, {primary: ("primary", digest)}, {}),
+        lambda: mounted(group),
+        lambda: mounted(table),
+    )
+    for check in checks:
+        check()
+    if stale == "files":
+        (source / stale).mkdir()
+        (source / stale / "part").write_bytes(b"retained data")
+    else:
+        (source / stale).write_bytes(b"retained progress")
+    for check in checks:
+        with pytest.raises(ValueError, match="released restore directory"):
+            check()
+
+
+def test_reopened_directory_receipts_cannot_cover_an_unfinished_spool(tmp_path):
+    from recovery.retained_inventory import verify_reopened_envelopes
+
+    table = tmp_path / "group-4" / "table-db"
+    table.mkdir(parents=True)
+    primary = table / "directory.key"
+    primary.write_bytes(b"primary")
+    pins = {primary: ("primary", hashlib.sha256(primary.read_bytes()).hexdigest())}
+    work = table.parent / f"table-db.restore-source-{'ac' * 32}.materializing"
+    work.mkdir()
+    (work / "source.spool.key").write_bytes(b"independent transfer envelope")
+    with pytest.raises(ValueError, match="unaudited restore spool"):
+        verify_reopened_envelopes(table.parent, pins, pins)
+
+
 def test_spool_materialization_requires_one_committed_key(voter):
     from recovery.retained_inventory import (
         table_sibling_snapshot,
@@ -1136,7 +1192,10 @@ def test_mounted_rewrite_requires_live_owner_and_decoder(tmp_path, narrow, chang
             verify_mounted_files(owners, {"restore"}, keys)["verified_envelopes"] == 2
         )
     else:
-        with pytest.raises(ValueError, match="rewrite frame"):
+        reason = (
+            "released restore directory" if change == "released" else "rewrite frame"
+        )
+        with pytest.raises(ValueError, match=reason):
             verify_mounted_files(owners, {"restore"}, keys)
 
 

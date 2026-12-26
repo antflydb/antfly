@@ -1433,3 +1433,29 @@ suite passed 185 tests and 865 subtests. The additional absent-key retry
 guard and existing withdrawal guard then passed together. The ranked graph
 standby test now checks HTTP 404 on retry after synchronous withdrawal.
 It collected successfully and still requires a rebuilt CLI for execution.
+
+### Credential preflight and durable recovery receipts
+
+At `9481db976c` local startup validates the full set of account identities
+and API key ownership before writing released-store upgrades. It rejects
+duplicate identities. The manager rejects request-scoped exclusions when
+creating durable grants, and portable seed inspection checks permission
+and resource types against the manager's vocabulary. The stripped Debug
+user-manager suite on spiderbeetle passed 79 tests without skips or leaks.
+The new cold-open case uses an LSM fixture. The v0.3.10 HTTP baseline
+above still needs repetition with this revision.
+
+The fleet coordinator reads each authenticated member checkpoint back
+before acknowledging a page or a terminal step. Reclaim must preserve
+verified dependencies. Released decoder and materialization directories
+must contain only their 32-byte scope marker. A tenant reopen receipt
+covering directory envelopes cannot clear an unfinished spool. Offline
+provider checks now share object name validation and check historical
+S3 version identifiers even when the current head is a delete marker.
+
+The combined local run passed 832 tests and 244 subtests across fleet
+lifecycle, frozen inventory, simulated GCS and AWS verification and query
+authorization. Another 40 overlapping-scope and retained restore checks
+passed. These runs used CLI `6d7a4a1181e9` and library `09083e75f644`.
+The broader retained inventory and rotation run passed 1,971 tests.
+No hosted restores, physical erasure checks or cloud key retirements ran.

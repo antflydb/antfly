@@ -18,6 +18,7 @@
 import re
 from datetime import datetime
 
+from .object_inventory import generation_key, valid_object_text
 from .retirement_targets import NUMBER
 
 
@@ -56,13 +57,12 @@ def identity(row):
     )
     if (
         state not in ("live", "noncurrent", "soft_deleted")
-        or not isinstance(name, str)
-        or not name
+        or not valid_object_text(name)
         or not isinstance(generation, str)
         or not NUMBER.fullmatch(generation)
         or (
             token is not None
-            and (state != "soft_deleted" or not isinstance(token, str) or not token)
+            and (state != "soft_deleted" or not valid_object_text(token))
         )
     ):
         raise ValueError("invalid GCS generation identity")
@@ -70,10 +70,12 @@ def identity(row):
         if state == "live":
             raise ValueError("live GCS generation has a deletion time")
         _deletion_time(row["deleted_at"])
-    return name, generation, token or "", state
+    return generation_key(row)
 
 
 def generation_identities(rows, prefix):
+    if not valid_object_text(prefix, allow_empty=True):
+        raise ValueError("invalid GCS inventory prefix")
     identities = set()
     live = set()
     for row in rows:

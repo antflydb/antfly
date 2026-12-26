@@ -101,6 +101,29 @@ def provider(monkeypatch):
     return inventory, versions, soft, recovery_buckets, failed_modes
 
 
+@pytest.mark.parametrize("invalid", ["\0", "\ud800"])
+@pytest.mark.parametrize("field", ["prefix", "name", "restore_token"])
+def test_gcs_inventory_rejects_unusable_provider_identity(provider, field, invalid):
+    inventory = provider[0]
+    if field == "prefix":
+        inventory.update(prefix="tenant/" + invalid, copies=[])
+    else:
+        inventory["copies"][-1][field] += invalid
+    with pytest.raises(ValueError, match="invalid GCS"):
+        gcs.inventory_copies(inventory)
+
+
+def test_gcs_inventory_preserves_opaque_unicode_names_and_tokens(provider):
+    inventory = provider[0]
+    inventory["prefix"] = ""
+    row = inventory["copies"][-1]
+    row.update(name=" /tenant/a/../é", restore_token=" +/=")
+    inventory["copies"].append(dict(row, name=" /tenant/a/../e\u0301"))
+    identities = gcs.inventory_copies(inventory)
+    for name in (" /tenant/a/../é", " /tenant/a/../e\u0301"):
+        assert (name, "3", " +/=", "soft_deleted") in identities
+
+
 def test_gcs_rejects_two_live_generations_for_one_name(provider):
     inventory = provider[0]
     inventory["copies"][0]["state"] = "live"
