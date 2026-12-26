@@ -10035,6 +10035,195 @@ and "Gemma 4 frame visibility is omitted only on global layers": 6 selected,
 matches none of the filters).
 `zig build check` passed with and without `-Dcuda=true`.
 
+## Gemma 4 on Metal: A4B prefill at depth by kernel, and the remaining short-request gaps, 2026-12-26
+
+stinkbug (M4 Max, 36 GB, shared; load average 0.2 to 2 while timing
+except where noted), ReleaseFast with `-Dstrip=true`, llama.cpp at
+0da2b84. Depth rows are our CLI (`generate`, one request after a warm-up
+run in the same session, greedy, 16 tokens) against llama-server's
+`prompt_ms` for the same prompt files (`mc-32000.txt`, 31,932 prompt
+tokens on llama.cpp, the doc's 31,938-token row; `mc-64000.txt`, 63,847);
+llama-server ran with `-c 40960` or `-c 70000`. The standing rows are
+warm servers, three warm-ups and ten timed requests (medians), the
+harness of the section above (`g4bench.py`, plus a `long` case on the
+3,487-token prompt), one server at a time in the order after, F32 tile,
+before, llama.cpp, after, F32 tile, before. "Before" is the final build
+with `ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK=1
+ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD=1`, which restores the base
+tree's (1b3f3ca3ad) attention arithmetic and loads; its response hashes
+equal the base's. The timed build also held the staged ordered-pair
+entries dropped below; every row ran it with
+`ANTFLY_METAL_Q4_ORDERED_PAIR_SCHEDULE=shuffle4`, the committed tree's
+dispatches.
+
+### Where A4B's prefill time goes at 31,932 tokens
+
+The earlier fit put A4B's depth gap in the global layers' attention. It
+is not there. Per kernel family, in place, both runtimes in the same
+session: a family's dispatches issued twice
+(`ANTFLY_METAL_TRACE_DISPATCH_REPEAT=<label>=2`; llama.cpp through a build
+that repeats a named pipeline's dispatches, `LLPROF_REPEAT=<substring>=2`)
+add its cost once with the outputs unchanged (the ids stay the same), and
+issued zero times remove it, which leaves the downstream activations and
+so the routing wrong. Where the two agree the row is firm; where they do
+not, the family overlaps other work and neither number is its cost.
+
+| family at 31,932 tokens (ms in place, twice / removed) | ours before | ours after | llama.cpp |
+| --- | ---: | ---: | ---: |
+| global attention (`dsplit_hd512`; `flash_attn_ext_f16_dk512`) | about 11,100 (inferred) | 10,330 / 10,370 with the skip; 9,940 / 9,592 with direct loads too | 11,190 / 11,000 |
+| sliding-window attention (`dsplit_hd256`; `..._dk256`) | | 1,826 / 1,413 | 4,549 / 606 |
+| K/V pair, ordered (default; `q4_0_f32_ordered_pair_4x32`) | | 3,559 / 3,485 | inside the dense row |
+| K/V pair, F32 tile (opt-in) | | — / 1,776 | |
+| Q4_0 matrix kernels (ours `q4_0_linear_mm_sg*`, direct dispatches; llama.cpp `mul_mm_q4_0`) | | 8,061 / 8,206 | 9,280 / 8,372 |
+| routed experts (llama.cpp `mul_mm_id`) | | not split (see below) | 13,690 / 10,046 |
+| prefill total | 37,128 | 35,389 to 35,551 | 34,671 to 34,714 |
+
+Our routed-expert projections run as indirect dispatches through a
+projection directory, which the repeat switch does not reach, so ours
+were not split from the rest of the step. The firm rows: global attention
+was level with llama.cpp's before this round and is 10 to 14% faster
+after; the ordered K/V pair costs 3.5 s, and the F32 tile in its place
+(the user's pending decision) takes 1.6 s off the request. The
+sliding-window rows disagree by a factor of seven on llama.cpp's side and
+settle nothing.
+
+### What changed
+
+- **The rescale of a chunk that raises no maximum is skipped.** The
+  split-head-dim prefill multiplied its output tiles by the correction
+  diagonal on every 32-key chunk: sixteen matrix multiplies a simdgroup
+  a chunk, an eighth of the kernel's. A chunk that raises no row's running
+  maximum has a correction of exactly 1.0 for every row, and the multiply
+  then returns its input; both schedules (`lib/tile`
+  `prefill_attention.zig`) now skip it when `simd_all(corr == 1)`. Every
+  output bit is the same: the test below holds the skipping pipeline
+  equal to one specialized with `antfly_prefill_rescale_every_chunk`
+  (function constant 5, `ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK=1`)
+  at head widths 512, 256 and 128 with a late key that does raise a
+  maximum, and every response hash below is the base's. Global attention
+  at 31,932 tokens: 11.1 s to 10.35 s.
+- **Head-width-512 prefill reads contiguous pages directly.** The paged
+  lookup costs a division by the page size and a dependent table load
+  per eight-key tile. Qwen3's prefill already read K/V at the contiguous
+  base when a request's pages are physically contiguous; head-width-512
+  prefill now does the same by default
+  (the runtime's `prefill_hd512_direct_kv`;
+  `ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD=1` keeps the lookup).
+  A4B's five global layers take it on every chunk (180 of 1,080 prefill
+  attention calls at 31,932 tokens): 10.35 s to 9.59 s. The output is the
+  page lookup's bit for bit (test below).
+
+### Results
+
+A4B at depth (ms; one request each, ours second in its session):
+
+| prompt tokens | before | after | F32 tile (opt-in) | llama.cpp | after against llama.cpp |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 31,932 | 37,128 | 35,419 | 33,852 | 34,671 | **2.2% behind** (F32 tile 2.4% ahead) |
+| 63,847 | 98,174 | 93,887 | 90,477 | 92,386 | **1.6% behind** (F32 tile 2.1% ahead) |
+
+The first run of a session (the model's 13 GB paged in again after other
+tenants) took 39 to 44 s at 31,932 tokens on ours and 40.7 s on
+llama.cpp; those runs are left out. The response ids at each depth are
+the same before and after.
+
+The standing rows (ms, two passes each, medians of ten):
+
+| request | before | after | F32 tile (opt-in) | llama.cpp |
+| --- | --- | --- | --- | --- |
+| A4B short (25, 64 out) | 692.2, 690.3 | 680.9, 691.5 | 690.4, 691.1 | 695.2 |
+| A4B 187 tokens, first token | 205.8, 205.7 | 205.2, 205.7 | 199.2, 199.1 | 199.5 |
+| A4B 187 tokens, 64 out | 854.7, 854.1 | 842.8, 855.1 | 848.1, 848.5 | 822.9 |
+| A4B long (3,487, 60 out) | 3,585.1, 3,583.8 | 3,562.3, 3,561.8 | 3,389.1, 3,388.9 | 3,412.9 |
+| A4B image (294, 32 out) | 989.8, 990.6 | 990.2, 991.0 | 979.5, 978.5 | 1,070.0 |
+| A4B image, first token | 672.0, 672.8 | 671.2, 672.4 | 661.2, 661.2 | 762.0 |
+| E4B short (21, 64 out) | 788.4, 788.0 | 787.8, 786.5 | | 779.3 |
+| E4B short, first token | 39.6, 39.6 | 39.6, 39.5 | | 34.8 |
+| E4B image (290, 32 out) | 694.3, 694.0 | 694.4, 692.7 | | 689.0 |
+| E4B image, first token | 321.6, 321.6 | 322.2, 321.4 | | 320.8 |
+| E2B image (290, 32 out) | 426.0, 419.5 | 425.3, 419.5 | | 414.3 |
+| E2B image, first token | 205.2, 205.3 | 205.7, 205.1 | | 201.8 (195.5 to 230.7) |
+| E2B short (21, 64 out) | 411.6, 419.9 | 424.5, 417.2 | | 460.2 |
+
+Response hashes: after equals before on every row. The F32 tile changes
+A4B's 187-token and image texts (as in The F32 tile against llama.cpp);
+llama.cpp's equal ours on the A4B long and first-token rows and on all
+E2B and E4B rows. The E2B rows ran while another tenant drove the load
+average from 1 to 15; the A4B pass started at 15 and fell to 1 within
+its first server. The A4B long request is 4.4% behind llama.cpp by
+default and 0.7% ahead with the F32 tile; at 187 tokens the F32 tile
+brings the first token level (199.1 against 199.5). E2B and E4B take
+both changes on their global layers; at these prompt lengths neither
+moves them, and they are where the section above left them.
+
+### Tried and dropped
+
+- **Double-buffered partial scores** (`dsplit`, one threadgroup barrier
+  a chunk instead of two, the partial-score area twice over): 36,186 and
+  35,991 ms against 36,170 and 35,953 at 31,932 tokens, the same ids. Not
+  kept.
+- **The ordered K/V pair with two or four outputs a lane** (one group's
+  shuffles feeding 64 or 128 outputs): slower, 38,558 and 41,183 ms
+  against 35,388 (same ids). Not kept.
+- **The ordered pair with its inputs staged in threadgroup memory**
+  (broadcast float4 loads in place of shuffles, four or eight rows a
+  thread): 35,756 and 35,847 ms against 35,419 for the shuffle schedule
+  (same ids). The ordered pair is bound by its per-lane weight loads, not
+  its shuffles. Not kept.
+
+### Measured and inferred
+
+Measured: every time above, the in-place family costs, the hashes and
+ids. Inferred: the before-build global attention (about 11.1 s, from the
+skip-only cost plus the skip's gain in prefill: 36,875 to 36,913 ms
+before against 35,953 to 36,170 with the skip alone); that the ordered
+K/V pair is the largest firm part of what is left (the F32 tile switch
+removes 1.6 s, more than the 0.75 s gap at this depth).
+
+### Not done
+
+- A4B's prefill at depth is 1.6 to 2.2% behind llama.cpp by default
+  (5.3 to 5.7% before) and its long request 4.4%. The ordered K/V pair
+  costs 3.5 s at 31,932 tokens against 1.8 s for the F32 tile; making the
+  ordered pair faster without changing its bits was tried three ways
+  above and not found. The F32 tile's default is the user's decision; with
+  it every A4B depth and long row is ahead of llama.cpp.
+- The sliding-window attention could not be compared: removed, ours
+  costs 1.41 s against llama.cpp's 0.61; doubled, 1.83 against 4.55. At
+  head width 256 the split-head-dim kernel's per-chunk softmax (computed
+  by each of its four simdgroups) and two barriers weigh twice what they
+  do at 512, so it is the next kernel to look at; not changed.
+- Ours were not split into routed experts and the rest of the step (the
+  experts' indirect dispatches are outside the repeat switch).
+- E4B's first token on a short prompt (39.5 against 34.8 ms), E2B's
+  image first token (205 against 202) and A4B's 187-token whole request
+  (843 to 855 against 823; its decode, 623 to 654 ms for 63 tokens in two
+  modes) are unchanged and were not attributed further this round. E4B's
+  21-row prefill frame is one coalesced encoder that neither the scope
+  trace nor the per-layer scopes split; a per-family attribution needs
+  the dispatch-repeat switch on a warm server.
+
+### Tests
+
+Debug, stinkbug, filtered, on the final tree: "Metal prefill attention
+skipping the rescale of chunks that raise no maximum keeps every output
+bit" (new; head widths 512, 256 and 128, 300 keys on reversed pages, a
+partial key and query tile), "Metal head-width-512 prefill reads
+contiguous pages directly by default and matches the page lookup" (new),
+"Metal sliding-window prefill attention lets a visible span see its
+later keys and keeps causal rows", "metal native flash prefill direct KV
+is bounded, counted, and disable-wins", "metal prefill direct KV is
+selected-only, bounded, rollback-safe, and counted", "metal prefill
+scratch reserved for the widest attention is kept by narrower layers",
+"metal_compute: Q4_0 prefill pair keeps its two-chain block order bit
+for bit" and "metal_compute: Q4_0 F32-tile pair sums unrounded
+activations": 8 selected, 8 passed (the run exits 1 for the finetune
+binary, which matches none of the filters). The two dropped ordered-pair
+schedules gave the shuffle schedule's ids at 31,932 tokens but were
+removed before a Debug run of the two-chain test. On the laptop: `zig build check`,
+`test-tile-kernels`, tile codegen twice and
+`regen-metal-artifacts.sh --write`.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -10042,6 +10231,10 @@ matches none of the filters).
   gaps): E4B's first token on a 21-token prompt is 12% behind llama.cpp,
   E2B's image first token 3%, A4B's 187-token prefill 4%; A4B's image
   spans are Metal-only.
+- **A4B prefill at depth on Metal** (see Gemma 4 on Metal: A4B prefill at
+  depth by kernel): 2.2% behind llama.cpp at 31,932 tokens and 1.6% at
+  63,847, the long request 4.4%; the ordered K/V pair is the firm part of
+  it, and the F32 tile (the user's decision) puts every row ahead.
 
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
