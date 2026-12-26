@@ -462,6 +462,73 @@ pub const Enforcer = struct {
         return try self.removeFilteredNamedPolicy("g", field_index, field_values);
     }
 
+    fn removalCommitted(self: *Enforcer, prior: Rule, prefix: []const []const u8) !bool {
+        const loaded = try self.adapter.loadPolicies(self.alloc);
+        defer {
+            for (loaded) |*rule| rule.deinit(self.alloc);
+            self.alloc.free(loaded);
+        }
+        const current = try singleton(loaded, prior.ptype, prefix) orelse return true;
+        if (!rulesEqual(current.*, prior)) return error.PolicyConflict;
+        return false;
+    }
+
+    /// A pending removal owns only the exact key prefix. A pending set
+    /// always includes a value, so neither operation can resolve the other.
+    pub fn removeNamedSingleton(self: *Enforcer, ptype: []const u8, prefix: []const []const u8) !bool {
+        if (prefix.len == 0) return error.InvalidPolicyKey;
+        for (prefix) |field| if (field.len == 0) return error.InvalidPolicyKey;
+        const pending = for (self.unconfirmed.items, 0..) |rule, i| {
+            if (!ruleMatchesFilter(rule, ptype, 0, prefix)) continue;
+            if (!self.auto_save or rule.fields.len != prefix.len) return error.PolicyOutcomeUnknown;
+            break i;
+        } else null;
+        const prior = try singleton(self.policies.items, ptype, prefix) orelse return false;
+        if (prior.fields.len <= prefix.len) return error.InvalidPolicyKey;
+        if (self.auto_save) {
+            const confirmed = if (pending != null)
+                self.removalCommitted(prior.*, prefix) catch return error.PolicyOutcomeUnknown
+            else
+                false;
+            if (!confirmed) {
+                var marker: ?Rule = null;
+                defer if (marker) |*rule| rule.deinit(self.alloc);
+                if (pending == null and !self.adapter.vtable.failure_preserves_policy) {
+                    try self.unconfirmed.ensureUnusedCapacity(self.alloc, 1);
+                    marker = try Rule.initOwned(self.alloc, ptype, prefix);
+                }
+                self.adapter.removePolicies(&.{prior.*}) catch |err| {
+                    if (self.adapter.vtable.failure_preserves_policy) return err;
+                    const removed = self.removalCommitted(prior.*, prefix) catch {
+                        if (marker) |rule| {
+                            self.unconfirmed.appendAssumeCapacity(rule);
+                            marker = null;
+                        }
+                        return error.PolicyOutcomeUnknown;
+                    };
+                    if (!removed) {
+                        if (pending) |i| {
+                            var resolved = self.unconfirmed.swapRemove(i);
+                            resolved.deinit(self.alloc);
+                        }
+                        return err;
+                    }
+                };
+            }
+        }
+        if (pending) |i| {
+            var resolved = self.unconfirmed.swapRemove(i);
+            resolved.deinit(self.alloc);
+        }
+        for (self.policies.items, 0..) |*rule, i| {
+            if (rule != prior) continue;
+            var removed = self.policies.swapRemove(i);
+            removed.deinit(self.alloc);
+            return true;
+        }
+        unreachable;
+    }
+
     pub fn removeFilteredNamedPolicy(self: *Enforcer, ptype: []const u8, field_index: usize, field_values: []const []const u8) !bool {
         try self.requireConfirmed(ptype, field_index, field_values);
         const present = for (self.policies.items) |rule| {

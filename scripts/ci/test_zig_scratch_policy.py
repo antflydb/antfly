@@ -3393,12 +3393,79 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         export = function_flow(manager, "exportPortableSeedWithLease")
         self.assertIn('tryself.enforcer.requireConfirmed("p2",0,&.{})', export)
         handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
-        self.assertEqual(
-            handler.count(
-                "error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx)"
+        for endpoint in (
+            "deleteUser",
+            "listAuthSubjects",
+            "listRowFilters",
+            "getRowFilter",
+            "setRowFilter",
+            "removeRowFilter",
+            "listSubjectRowFilters",
+            "getSubjectRowFilter",
+            "setSubjectRowFilter",
+            "removeSubjectRowFilter",
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn(
+                    "error.PolicyOutcomeUnknown=>returnrowFilterUnconfirmed(ctx)",
+                    function_flow(handler, endpoint),
+                )
+
+    def test_auth_management_reads_clone_under_lease_and_free_with_owner(self):
+        handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        for endpoint, read, cleanup in (
+            ("listUsers", "listUsers", "freeOwnedStrings(manager.alloc,users)"),
+            (
+                "getUserPermissions",
+                "getPermissionsForUser",
+                "freePermissions(manager.alloc,permissions)",
             ),
-            9,
-        )
+            (
+                "listUserRoles",
+                "getRolesForUser",
+                "freeOwnedStrings(manager.alloc,roles)",
+            ),
+            (
+                "listAuthSubjects",
+                "listAuthSubjects",
+                "freeAuthSubjects(manager.alloc,subjects)",
+            ),
+            (
+                "listRowFilters",
+                "listRowFilters",
+                "freeRowFilters(manager.alloc,row_filters)",
+            ),
+            ("getRowFilter", "getRowFilter", "manager.alloc.free(filter_json)"),
+            (
+                "listSubjectRowFilters",
+                "listSubjectRowFilters",
+                "freeRowFilters(manager.alloc,row_filters)",
+            ),
+            (
+                "getSubjectRowFilter",
+                "getSubjectRowFilter",
+                "manager.alloc.free(filter_json)",
+            ),
+            ("listApiKeys", "listApiKeys", "freeApiKeys(manager.alloc,keys)"),
+        ):
+            with self.subTest(endpoint=endpoint):
+                body = function_flow(handler, endpoint)
+                position = 0
+                for step in (
+                    "copy:{varlease=trymanager.acquireSnapshotLease();",
+                    "deferlease.release();break:copy",
+                    f"manager.{read}(",
+                    ";};",
+                    cleanup,
+                    "ctx.openApiJson(",
+                ):
+                    position = body.index(step, position) + len(step)
+        for endpoint in ("createUser", "createApiKey"):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn(
+                    "defercreated.deinit(manager.alloc);",
+                    function_flow(handler, endpoint),
+                )
 
     def test_ha_absent_key_retries_require_standby_confirmation(self):
         manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()

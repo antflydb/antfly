@@ -124,6 +124,8 @@ fn instanceId(value: []const u8) ![16]u8 {
 // per account, never the API secrets, until both halves have been seen.
 pub const Identities = struct {
     alloc: std.mem.Allocator,
+    // Input need not be sorted. Keep the identity prefix only, never the predicate.
+    filters: std.StringHashMapUnmanaged(void) = .{},
     accounts: std.StringHashMapUnmanaged(Account) = .{},
     instances: std.AutoHashMapUnmanaged([16]u8, void) = .{},
 
@@ -132,6 +134,9 @@ pub const Identities = struct {
     }
 
     pub fn deinit(self: *Identities) void {
+        var filters = self.filters.keyIterator();
+        while (filters.next()) |key| self.alloc.free(key.*);
+        self.filters.deinit(self.alloc);
         var names = self.accounts.keyIterator();
         while (names.next()) |name| self.alloc.free(name.*);
         self.accounts.deinit(self.alloc);
@@ -150,8 +155,14 @@ pub const Identities = struct {
     pub fn observe(self: *Identities, namespace: []const u8, key: []const u8, value: []const u8) !void {
         if (!validKey(namespace, key)) return error.InvalidPortableAuthSeed;
         if (std.mem.eql(u8, namespace, casbin_namespace)) {
-            if (std.mem.startsWith(u8, key, "p2::"))
-                _ = rowFilterFields(self.alloc, key) catch return error.InvalidPortableAuthSeed;
+            if (std.mem.startsWith(u8, key, "p2::")) {
+                const fields = rowFilterFields(self.alloc, key) catch return error.InvalidPortableAuthSeed;
+                const prefix = key[0 .. key.len - fields[2].len];
+                if (self.filters.contains(prefix)) return error.InvalidPortableAuthSeed;
+                const owned = try self.alloc.dupe(u8, prefix);
+                errdefer self.alloc.free(owned);
+                try self.filters.putNoClobber(self.alloc, owned, {});
+            }
             return;
         }
         if (std.mem.eql(u8, key, "bootstrap:admin-instance")) {

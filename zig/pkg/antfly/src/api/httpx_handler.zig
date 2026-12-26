@@ -16586,8 +16586,12 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const users = try manager.listUsers();
-        defer http_server_mod.freeOwnedStrings(alloc, users);
+        const users = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy try manager.listUsers();
+        };
+        defer http_server_mod.freeOwnedStrings(manager.alloc, users);
         const listed_users = try http_server_mod.makeListedUsers(alloc, users);
         defer alloc.free(listed_users);
         return ctx.openApiJson(listed_users);
@@ -16647,7 +16651,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer created.deinit(alloc);
+        defer created.deinit(manager.alloc);
         _ = ctx.status(201);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
@@ -16712,14 +16716,19 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const permissions = manager.getPermissionsForUser(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getPermissionsForUser(user_name);
+        };
+        const permissions = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freePermissions(alloc, permissions);
+        defer http_server_mod.freePermissions(manager.alloc, permissions);
         const generated_permissions = try http_server_mod.clonePermissionsToOpenApi(alloc, permissions);
         defer alloc.free(generated_permissions);
         return ctx.openApiJson(generated_permissions);
@@ -16793,19 +16802,23 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const alloc = ctx.allocator;
         const manager = self.api_server.cfg.user_manager orelse {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const roles = manager.getRolesForUser(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getRolesForUser(user_name);
+        };
+        const roles = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freeOwnedStrings(alloc, roles);
+        defer http_server_mod.freeOwnedStrings(manager.alloc, roles);
         return ctx.openApiJson(roles);
     }
 
@@ -16871,8 +16884,16 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const subjects = try manager.listAuthSubjects();
-        defer http_server_mod.freeAuthSubjects(alloc, subjects);
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listAuthSubjects();
+        };
+        const subjects = snapshot catch |err| switch (err) {
+            error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
+            else => return err,
+        };
+        defer http_server_mod.freeAuthSubjects(manager.alloc, subjects);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         return ctx.openApiJson(try http_server_mod.authSubjectsToResponse(arena_impl.allocator(), subjects));
@@ -16892,7 +16913,12 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const row_filters = manager.listRowFilters(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listRowFilters(user_name);
+        };
+        const row_filters = snapshot catch |err| switch (err) {
             error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound => {
                 _ = ctx.status(404);
@@ -16900,7 +16926,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer http_server_mod.freeRowFilters(alloc, row_filters);
+        defer http_server_mod.freeRowFilters(manager.alloc, row_filters);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -16922,7 +16948,12 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const filter_json = manager.getRowFilter(user_name, table) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getRowFilter(user_name, table);
+        };
+        const filter_json = snapshot catch |err| switch (err) {
             error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.UserNotFound, error.RowFilterNotFound => {
                 _ = ctx.status(404);
@@ -16930,7 +16961,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer alloc.free(filter_json);
+        defer manager.alloc.free(filter_json);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.rowFilterEntryToOpenApi(arena_impl.allocator(), .{
@@ -17013,11 +17044,16 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const row_filters = manager.listSubjectRowFilters(subject) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listSubjectRowFilters(subject);
+        };
+        const row_filters = snapshot catch |err| switch (err) {
             error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             else => return err,
         };
-        defer http_server_mod.freeRowFilters(alloc, row_filters);
+        defer http_server_mod.freeRowFilters(manager.alloc, row_filters);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -17039,7 +17075,12 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const filter_json = manager.getSubjectRowFilter(subject, table) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.getSubjectRowFilter(subject, table);
+        };
+        const filter_json = snapshot catch |err| switch (err) {
             error.PolicyOutcomeUnknown => return rowFilterUnconfirmed(ctx),
             error.RowFilterNotFound => {
                 _ = ctx.status(404);
@@ -17047,7 +17088,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer alloc.free(filter_json);
+        defer manager.alloc.free(filter_json);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.rowFilterEntryToOpenApi(arena_impl.allocator(), .{
@@ -17124,14 +17165,19 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(503);
             return ctx.text("user management not configured");
         };
-        const keys = manager.listApiKeys(user_name) catch |err| switch (err) {
+        const snapshot = copy: {
+            var lease = try manager.acquireSnapshotLease();
+            defer lease.release();
+            break :copy manager.listApiKeys(user_name);
+        };
+        const keys = snapshot catch |err| switch (err) {
             error.UserNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
             else => return err,
         };
-        defer http_server_mod.freeApiKeys(alloc, keys);
+        defer http_server_mod.freeApiKeys(manager.alloc, keys);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -17177,7 +17223,7 @@ pub const AntflyApiHandler = struct {
             },
             else => return err,
         };
-        defer created.deinit(alloc);
+        defer created.deinit(manager.alloc);
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const generated = try http_server_mod.createdApiKeyToOpenApi(arena_impl.allocator(), created);

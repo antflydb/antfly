@@ -416,6 +416,13 @@ pub const StorageCasbinAdapter = struct {
         while (entry_opt) |entry| : (entry_opt = try cur.next()) {
             try out.ensureUnusedCapacity(alloc, 1);
             out.appendAssumeCapacity(try ruleFromKey(alloc, entry.key));
+            // Ordered keys place all predicates for one subject and table together.
+            if (out.items.len > 1) {
+                const current = out.items[out.items.len - 1];
+                if (std.mem.eql(u8, current.ptype, "p2") and
+                    ruleMatchesFilter(out.items[out.items.len - 2], "p2", 0, current.fieldSlice()[0..2]))
+                    return error.PolicyConflict;
+            }
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -423,6 +430,7 @@ pub const StorageCasbinAdapter = struct {
     fn addPolicies(ptr: *anyopaque, alloc: Allocator, rules: []const casbin.Rule) !void {
         const self: *StorageCasbinAdapter = @ptrCast(@alignCast(ptr));
         _ = alloc;
+        if (try self.writeRowFilter(rules, true)) return;
         var txn = try self.store.beginBatch();
         errdefer txn.abort();
         for (rules) |rule| {
@@ -431,6 +439,39 @@ pub const StorageCasbinAdapter = struct {
             try txn.put(casbin_namespace, key, "1");
         }
         try txn.commit();
+    }
+
+    // Blind batches cannot distinguish retries from stale writers.
+    fn writeRowFilter(self: *StorageCasbinAdapter, rules: []const casbin.Rule, insert: bool) !bool {
+        for (rules) |rule| {
+            if (!std.mem.eql(u8, rule.ptype, "p2")) continue;
+            if (rules.len != 1) return error.InvalidPolicyKey;
+            const key = try keyFromRule(self.alloc, rule);
+            defer self.alloc.free(key);
+            var txn = try self.store.beginWrite();
+            errdefer txn.abort();
+            if (try rowFilterPresent(&txn, key, rule.fields[2].len) == insert) {
+                txn.abort();
+                return true;
+            }
+            if (insert) try txn.put(casbin_namespace, key, "1") else try txn.delete(casbin_namespace, key);
+            try txn.commit();
+            return true;
+        }
+        return false;
+    }
+
+    fn rowFilterPresent(txn: *backend_erased.NamespaceWriteTxn, key: []const u8, predicate_len: usize) !bool {
+        const prefix = key[0 .. key.len - predicate_len];
+        var cursor = try txn.openCursor(casbin_namespace);
+        defer cursor.close();
+        const first = try cursor.seekAtOrAfter(prefix) orelse return false;
+        if (!std.mem.startsWith(u8, first.key, prefix)) return false;
+        if (!std.mem.eql(u8, first.key, key)) return error.PolicyConflict;
+        if (try cursor.next()) |second| {
+            if (std.mem.startsWith(u8, second.key, prefix)) return error.PolicyConflict;
+        }
+        return true;
     }
 
     fn replacePolicy(ptr: *anyopaque, previous: casbin.Rule, replacement: casbin.Rule) !void {
@@ -460,6 +501,7 @@ pub const StorageCasbinAdapter = struct {
 
     fn removePolicies(ptr: *anyopaque, rules: []const casbin.Rule) !void {
         const self: *StorageCasbinAdapter = @ptrCast(@alignCast(ptr));
+        if (try self.writeRowFilter(rules, false)) return;
         var txn = try self.store.beginBatch();
         errdefer txn.abort();
         for (rules) |rule| {
@@ -530,6 +572,7 @@ fn ruleFromKey(alloc: Allocator, key: []const u8) !casbin.Rule {
         const fields = try portable_seed_contract.rowFilterFields(alloc, key);
         return casbin.Rule.initOwned(alloc, "p2", &fields);
     }
+    if (std.mem.eql(u8, key, "p2")) return error.InvalidCasbinKey;
     var parts = std.ArrayList([]const u8).empty;
     defer parts.deinit(alloc);
     var iter = std.mem.splitSequence(u8, key, "::");
@@ -1678,4 +1721,82 @@ test "usermgr.unconfirmed filters fence credentials mapped roles and seed captur
     defer lease.release();
     const seed = try manager.exportPortableSeedWithLease(a, "confirmed", &lease);
     defer a.free(seed);
+}
+
+test "usermgr.exact restriction removal resolves lost replies and never masks a later restore" {
+    const Fault = struct {
+        fn lost(ptr: *anyopaque, rules: []const casbin.Rule) !void {
+            try StorageCasbinAdapter.removePolicies(ptr, rules);
+            return error.ReplyLost;
+        }
+        fn offline(_: *anyopaque, _: Allocator) ![]casbin.Rule {
+            return error.PolicyUnavailable;
+        }
+        fn refused(_: *anyopaque, _: []const casbin.Rule) !void {
+            return error.PolicyUnavailable;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var users = StorageUserStore.init(a, runtime);
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    var adapter = policies.iface();
+    var injected = adapter.vtable.*;
+    adapter.vtable = &injected;
+    const filter = "{\"tenant\":1}";
+    {
+        var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, adapter));
+        defer manager.deinit();
+        try std.testing.expectError(error.InvalidPolicyKey, manager.createUser("", "test", &.{}));
+        try manager.setSubjectRowFilter("reader", "docs", filter);
+        try manager.setSubjectRowFilter("reader", "docs2", filter);
+        try std.testing.expectError(error.InvalidPolicyKey, manager.removeSubjectRowFilter("reader", ""));
+        try std.testing.expectError(error.InvalidPolicyKey, manager.removeSubjectRowFilter("", "docs"));
+        try std.testing.expectError(error.InvalidPolicyKey, manager.getSubjectRowFilter("reader", ""));
+        try std.testing.expectError(error.InvalidPolicyKey, manager.listSubjectRowFilters(""));
+        var stale = try casbin.Rule.initOwned(a, "p2", &.{ "reader", "docs", "null" });
+        defer stale.deinit(a);
+        try std.testing.expectError(error.PolicyConflict, adapter.addPolicies(a, &.{stale}));
+        try std.testing.expectError(error.PolicyConflict, adapter.removePolicies(&.{stale}));
+        injected.remove_policies = Fault.lost;
+        try manager.removeSubjectRowFilter("reader", "docs");
+        try manager.setSubjectRowFilter("reader", "docs", filter);
+        for ([_]bool{ false, true }) |committed| {
+            injected.load_policies = Fault.offline;
+            injected.remove_policies = if (committed) Fault.lost else Fault.refused;
+            try std.testing.expectError(error.PolicyOutcomeUnknown, manager.removeSubjectRowFilter("reader", "docs"));
+            try std.testing.expectError(error.PolicyOutcomeUnknown, manager.getSubjectRowFilter("reader", "docs"));
+            try std.testing.expectError(error.PolicyOutcomeUnknown, manager.setSubjectRowFilter("reader", "docs", filter));
+            const other = try manager.getSubjectRowFilter("reader", "docs2");
+            defer a.free(other);
+            injected.load_policies = StorageCasbinAdapter.loadPolicies;
+            injected.remove_policies = Fault.refused;
+            if (committed) {
+                try manager.removeSubjectRowFilter("reader", "docs");
+                try manager.setSubjectRowFilter("reader", "docs", filter);
+            } else {
+                try std.testing.expectError(error.PolicyUnavailable, manager.removeSubjectRowFilter("reader", "docs"));
+            }
+        }
+    }
+    var reopened = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, adapter));
+    defer reopened.deinit();
+    const restored = try reopened.getSubjectRowFilter("reader", "docs");
+    defer a.free(restored);
+    try std.testing.expectEqualStrings(filter, restored);
+    var ids = portable_seed_contract.Identities.init(a);
+    defer ids.deinit();
+    try ids.observe(portable_seed_contract.casbin_namespace, "p2::reader::docs::{}", "1");
+    try ids.observe(portable_seed_contract.casbin_namespace, "p2::reader::docs2::{}", "1");
+    try std.testing.expectError(error.InvalidPortableAuthSeed, ids.observe(portable_seed_contract.casbin_namespace, "p2::reader::docs::null", "1"));
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try txn.put(casbin_namespace, "p2::reader::docs::null", "1");
+        try txn.commit();
+    }
+    try std.testing.expectError(error.PolicyConflict, user_manager.initDefaultEnforcer(a, adapter));
 }

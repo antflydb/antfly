@@ -931,6 +931,7 @@ pub const UserManager = struct {
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
+        if (username.len == 0) return error.InvalidPolicyKey;
         if (present or self.pending_user_deletes.contains(username)) return error.UserExists;
         for (initial_policies) |permission| try permission.requireGrant();
 
@@ -950,6 +951,8 @@ pub const UserManager = struct {
         };
         errdefer stored.deinit(self.alloc);
 
+        var result = try stored.clone(self.alloc);
+        errdefer result.deinit(self.alloc);
         try self.store.saveUser(self.alloc, &stored);
         errdefer {
             if (self.user_instances.fetchRemove(username)) |removed| self.alloc.free(removed.key);
@@ -986,7 +989,6 @@ pub const UserManager = struct {
             _ = try self.enforcer.addPolicies(policy_fields);
         }
 
-        const result = try stored.clone(self.alloc);
         stored.deinit(self.alloc);
         self.role_revision +|= 1;
         return result;
@@ -1263,6 +1265,7 @@ pub const UserManager = struct {
     }
 
     pub fn deleteUser(self: *UserManager, username: []const u8) !void {
+        if (username.len == 0) return error.InvalidPolicyKey;
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         try self.lockLocalAuthWrite(io);
@@ -1401,6 +1404,7 @@ pub const UserManager = struct {
     }
 
     pub fn removePermissionIfCurrent(self: *UserManager, username: []const u8, resource_name: []const u8, resource_type: ResourceType, expected: ?[]const u8) !void {
+        if (username.len == 0 or resource_name.len == 0) return error.InvalidPolicyKey;
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         try self.lockPolicyEdit(io, username, expected);
@@ -1419,6 +1423,7 @@ pub const UserManager = struct {
     }
 
     pub fn getPermissionsForSubject(self: *const UserManager, username: []const u8) ![]Permission {
+        if (username.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getPermissionsForUser(self.alloc, username);
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -1553,6 +1558,7 @@ pub const UserManager = struct {
     }
 
     fn removeRoleFromSubjectUnlocked(self: *UserManager, subject: []const u8, role: []const u8) !void {
+        if (subject.len == 0 or role.len == 0) return error.InvalidRole;
         const removed = try self.enforcer.removeFilteredNamedPolicy("g", 0, &.{ subject, role });
         if (!removed) return error.RoleNotFound;
         self.role_revision +|= 1;
@@ -1577,6 +1583,7 @@ pub const UserManager = struct {
     }
 
     pub fn getRolesForSubject(self: *const UserManager, username: []const u8) ![][]u8 {
+        if (username.len == 0) return error.InvalidRole;
         var queue = std.ArrayList([]const u8).empty;
         defer queue.deinit(self.alloc);
         var visited = std.StringHashMapUnmanaged(void){};
@@ -1610,6 +1617,7 @@ pub const UserManager = struct {
             for (rules) |rule| {
                 if (rule.fields.len < 2) continue;
                 const role = rule.fields[1];
+                if (role.len == 0) return error.InvalidRole;
                 if (visited.contains(role)) continue;
                 const owned_role = try self.alloc.dupe(u8, role);
                 visited.put(self.alloc, owned_role, {}) catch |err| {
@@ -2034,12 +2042,14 @@ pub const UserManager = struct {
         const io = receiver.io();
         try self.lockLocalAuthWrite(io);
         const count = self.enforcer.policies.items.len;
-        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
+        const unresolved = self.enforcer.unconfirmed.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len or unresolved != self.enforcer.unconfirmed.items.len) subject else null);
         return try self.removeSubjectRowFilterUnlocked(subject, table);
     }
 
     fn removeSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8) !void {
-        const removed = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{ subject, table });
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
+        const removed = try self.enforcer.removeNamedSingleton("p2", &.{ subject, table });
         if (!removed) return error.RowFilterNotFound;
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
     }
@@ -2054,6 +2064,7 @@ pub const UserManager = struct {
     }
 
     pub fn getSubjectRowFilter(self: *const UserManager, subject: []const u8, table: []const u8) ![]u8 {
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getFilteredNamedPolicy(self.alloc, "p2", 0, &.{ subject, table });
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -2069,6 +2080,7 @@ pub const UserManager = struct {
     }
 
     pub fn listSubjectRowFilters(self: *const UserManager, subject: []const u8) ![]RowFilterEntry {
+        if (subject.len == 0) return error.InvalidPolicyKey;
         const rules = try self.enforcer.getFilteredNamedPolicy(self.alloc, "p2", 0, &.{subject});
         defer {
             for (rules) |*rule| rule.deinit(self.alloc);
@@ -3464,6 +3476,13 @@ test "usermgr permissions and row filters mirror go semantics" {
     try manager.addPermissionToUser("bob", extra);
     try std.testing.expect(try manager.enforce("bob", .table, "docs", .write));
 
+    try std.testing.expectError(error.InvalidPolicyKey, manager.removePermissionFromUser("bob", "", .table));
+    try std.testing.expectError(error.InvalidPolicyKey, manager.getPermissionsForSubject(""));
+    try std.testing.expectError(error.InvalidRole, manager.getRolesForSubject(""));
+    try manager.addRoleToSubject("bob", "role:staff");
+    try std.testing.expectError(error.InvalidRole, manager.removeRoleFromSubject("", "role:staff"));
+    try std.testing.expectError(error.InvalidRole, manager.removeRoleFromSubject("bob", ""));
+    try manager.removeRoleFromSubject("bob", "role:staff");
     const perms = try manager.getPermissionsForUser("bob");
     defer {
         for (perms) |*perm| perm.deinit(alloc);
