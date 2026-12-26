@@ -1,0 +1,2088 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import base64
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import antfly_embedded as af
+from antfly_embedded._sql import SQLStateError
+
+
+def _policy_hex(value: str | list[int]) -> str:
+    # Zig JSON emits byte arrays as strings when their bytes are valid UTF-8.
+    return (value.encode("utf-8") if isinstance(value, str) else bytes(value)).hex()
+
+
+def test_policy_hex_preserves_binary_and_utf8_identifiers():
+    assert _policy_hex([0, 255, 128]) == "00ff80"
+    assert _policy_hex("\x00é") == "00c3a9"
+
+
+def _proof(
+    secret,
+    policy,
+    grants,
+    access,
+    *,
+    relational,
+    auth_revision=7,
+    catalog_epoch=None,
+    principal="test-user",
+    sql_projection=None,
+    document_projection=None,
+):
+    payload = {
+        "principal": principal,
+        "roles": ["$antfly.sql.role:" + role if relational else role for role in grants],
+        "sql_roles": grants if relational else [],
+        "auth_revision": auth_revision,
+        "table_id": policy["table_id"],
+        "table": policy["table"],
+        "database": policy["database"],
+        "policy_generation": policy["generation"],
+        "catalog_epoch": policy["catalog_epoch"] if catalog_epoch is None else catalog_epoch,
+        "access": access,
+        "expires": int(time.time()) + 25,
+    }
+    if sql_projection is not None:
+        payload["sql_projection"] = sql_projection
+    if document_projection is not None:
+        payload["document_projection"] = document_projection
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
+    derived = hmac.digest(secret, b"antfly/row-policy-principal/key/v1", "sha256")
+    if binding := policy.get("proof_binding"):
+        prefix = b"m1:"
+        domain = (
+            b"antfly/managed-policy-principal/v1\x00"
+            + bytes.fromhex(_policy_hex(policy["id"]))
+            + binding["namespace"].encode()
+            + b"\x00"
+            + binding["physical_name"].encode()
+            + b"\x00"
+        )
+    else:
+        prefix = b"v1:"
+        domain = b"antfly/row-policy-principal/v1"
+    tag = hmac.new(derived, domain + b"hospital\x00" + body, hashlib.sha256)
+    return prefix + body + b":" + tag.hexdigest().encode()
+
+
+def _signed_table_schema(relational):
+    roles = ["1" * 32, "2" * 32, "3" * 32] if relational else ["reader", "writer", "decryptor"]
+    schema = {
+        "storage_mode": "protected_relational" if relational else "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": roles[0],
+            "write_role": roles[1],
+            "decrypt_role": roles[2],
+        },
+    }
+    if relational:
+        row_schema = {
+            "type": "object",
+            "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+            "required": ["visits", "notes"],
+            "additionalProperties": False,
+        }
+        schema.update(version=1, default_type="row", document_schemas={"row": {"schema": row_schema}})
+    return roles, schema
+
+
+def _migration_config(tmp_path):
+    secret = secrets.token_bytes(32)
+    options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    for provider in ("file_keyring", "field_keyring"):
+        keyring = tmp_path / provider
+        with os.fdopen(os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}, stream)
+        options[provider] = str(keyring)
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "decryptor",
+        },
+    }
+    return secret, options, schema
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["staged", "installed-before-publication"])
+def test_resume_verified_field_migration(require_native, tmp_path, installed):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    grants = {
+        "fields": ["patient.notes", "patient.diagnosis"],
+        "read_role": "reader",
+        "write_role": "writer",
+        "decrypt_roles": ["notes", "diagnosis"],
+    }
+    schema = {"storage_mode": "protected_document", "managed_encryption": grants}
+    row = {"patient": {"notes": "treatment", "diagnosis": "condition", "visits": 2}}
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": {"entry": row}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["rows"] == 1
+        with pytest.raises(af.errors.AntflyError):
+            db.pending_plaintext_migrations(operator_secret=secrets.token_bytes(32))
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["table"] == "reports"
+        assert job["source_sha256"] == digest
+        assert job["file_id"] == receipt["file_id"]
+        assert job["rows"] == receipt["rows"]
+        assert "reports" not in db.list_tables()
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        inventory = table.file_inventory(operator_secret=secret)
+        assert inventory["file_generations"] == [{"role": "pending", "presence": "file", "version": None}]
+        with pytest.raises(af.errors.AntflyError):
+            db.backup()
+    # Simulate a crash on either side of rename. The original media is
+    # unavailable when the operator authenticates the pending copy.
+    source.rename(tmp_path / "offline.aflite")
+    tables = path / "embedded" / "tables"
+    (candidate,) = tables.glob(".antfly-protected-*/table.aflite")
+    if installed:
+        candidate = candidate.rename(tables / f"{inventory['table_id']}.aflite")
+    original = candidate.read_bytes()
+    assert hashlib.sha256(original).hexdigest() == job["file_sha256"]
+    offline = dict(options, field_keyring=str(tmp_path / "offline.keyring"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(offline, signing_secret=secret)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").key_dependencies(operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        assert "reports" not in db.list_tables()
+    candidate.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        assert "reports" not in db.list_tables()
+    candidate.write_bytes(original)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.create_table("reports", schema)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+        for changed in (
+            dict(grants, fields=list(reversed(grants["fields"]))),
+            dict(grants, decrypt_roles=list(reversed(grants["decrypt_roles"]))),
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table("reports", dict(schema, managed_encryption=changed), **request)
+        assert "reports" not in db.list_tables()
+        assert db.migrate_plaintext_table("reports", schema, stage_only=True, **request) == receipt
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+    assert not list(tables.glob(".antfly-protected-*"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+        assert table.file_inventory(operator_secret=secret)["file_generations"][0]["role"] == "active"
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        policy = table.policy()["policy"]
+        notes = _proof(secret, policy, ["notes", "reader"], "read", relational=False)
+        both = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False)
+        assert table.get(notes, "entry", decrypt=True) == ({"patient": {"notes": "treatment", "visits": 2}}, None)
+        assert table.get(both, "entry", decrypt=True) == (row, None)
+
+
+def test_pending_migration_inventory_survives_independent_publication(require_native, tmp_path):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": {"entry": {"notes": "private-value"}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        first = db.migrate_plaintext_table("first", schema, stage_only=True, **request)
+        second = db.migrate_plaintext_table("second", schema, stage_only=True, **request)
+        assert first["file_id"] != second["file_id"]
+        jobs = db.pending_plaintext_migrations(operator_secret=secret)
+        assert [job["table"] for job in jobs] == ["first", "second"]
+    wrong = secrets.token_bytes(32)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=wrong)
+        with pytest.raises(af.errors.AntflyError):
+            db.pending_plaintext_migrations(operator_secret=wrong)
+    tables = path / "embedded" / "tables"
+    staged = {
+        hashlib.sha256(file.read_bytes()).hexdigest(): file for file in tables.glob(".antfly-protected-*/table.aflite")
+    }
+    first_path, second_path = (staged[job["file_sha256"]] for job in jobs)
+    spare = tmp_path / "spare"
+    first_path.rename(spare)
+    second_path.rename(first_path)
+    spare.rename(second_path)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        for name in ("first", "second"):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table(name, schema, **request)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs
+    first_path.rename(spare)
+    second_path.rename(first_path)
+    spare.rename(second_path)
+    unexpected = second_path.parent / "unrelated"
+    unexpected.write_bytes(b"preserve")
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("second", schema, **request) == second
+        assert db.pending_plaintext_migrations(operator_secret=secret) == jobs[:1]
+        assert "first" not in db.list_tables()
+        assert "second" in db.list_tables()
+        assert unexpected.read_bytes() == b"preserve"
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("first", schema, **request) == first
+        assert db.pending_plaintext_migrations(operator_secret=secret) == []
+
+
+def _interrupt_copy(path, source, digest, options, schema, secret, *, watch="table.aflite", growth=2 * 1024 * 1024):
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, sys
+import antfly_embedded as af
+path, source, digest, options, schema, key = json.load(sys.stdin)
+secret = bytes.fromhex(key)
+with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    db.migrate_plaintext_table("reports", schema, source=source, source_sha256=digest,
+                               operator_secret=secret, stage_only=True)
+""",
+        ],
+        stdin=subprocess.PIPE,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(af.__file__).resolve().parent.parent)
+            + os.pathsep
+            + os.environ.get("PYTHONPATH", ""),
+        },
+    )
+    try:
+        child.stdin.write(json.dumps([str(path), str(source), digest, options, schema, secret.hex()]).encode())
+        child.stdin.close()
+        tables = path / "embedded" / "tables"
+        deadline = time.monotonic() + 60
+        initial = None
+        while time.monotonic() < deadline and child.poll() is None:
+            candidate = next(tables.glob(f".antfly-protected-*/{watch}"), None)
+            if candidate:
+                size = candidate.stat().st_size
+                if initial is None:
+                    initial = size
+                if size >= initial + growth:
+                    break
+            time.sleep(0.005)
+        else:
+            pytest.fail(f"copy did not reach interruption point (exit={child.poll()})")
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["resume", "cancel"])
+def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
+    source = tmp_path / "input.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    total = 4096 if cancel else int(os.environ.get("ANTFLY_PLAINTEXT_COPY_ROWS", "4096"))
+    assert total >= 4096
+    width = len(str(total)) + 1
+
+    def key(i):
+        return f"visit-{i:0{width}}"
+
+    def row(i):
+        if cancel and i == total - 1:
+            # A deterministic conversion error after multiple durable pages.
+            return {"count": i}
+        return {"count": i, "notes": f"private-{i}-" + "x" * 1024}
+
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        for start in range(0, total, 256):
+            writer.batch_json({"inserts": {key(i): row(i) for i in range(start, min(start + 256, total))}})
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    _interrupt_copy(path, source, digest, options, schema, secret)
+
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["state"] == "copying"
+        assert job["file_sha256"] is None
+        assert job["rows"] == 0
+        pending = db.protected_table("reports")
+        assert pending.key_dependencies(operator_secret=secret)["file_id"] == job["file_id"]
+        assert "reports" not in db.list_tables()
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+        offline = source.rename(tmp_path / "offline.aflite")
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        with af.create(source, storage=af.Storage.LITE) as other:
+            other.batch_json({"inserts": {"different": row(0)}})
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", schema, **request)
+        offline.replace(source)
+        if cancel:
+            _cancel_interrupted_copy(db, path, job, secret, options, schema, request)
+            return
+        receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert receipt["file_id"] == job["file_id"]
+        assert receipt["rows"] == total
+        assert 0 < receipt["resumed_rows"] < total
+        assert receipt["resumed_rows"] % 256 == 0
+        (verified,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert verified["state"] == "verified"
+        with pytest.raises(af.errors.AntflyError):
+            db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
+        source.rename(offline)
+        assert db.migrate_plaintext_table("reports", schema, **request) == receipt
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for start in range(0, total, 256):
+            # Renew the short-lived grants during long qualification runs.
+            read = _proof(secret, policy, ["reader"], "read", relational=False)
+            decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+            stop = min(start + 256, total)
+            for i in range(start, stop):
+                assert table.get(decrypt, key(i), decrypt=True) == (row(i), None)
+            for i in (start, stop - 1):
+                assert table.get(read, key(i)) == ({"count": i}, None)
+    with offline.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
+
+
+def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
+    file_id = job["file_id"]
+    source = Path(request["source"])
+    with pytest.raises(af.errors.AntflyError):
+        db.migrate_plaintext_table("reports", schema, **request)
+    for key, candidate_id in ((secrets.token_bytes(32), file_id), (secret, "0" * 32), (secret, "bad")):
+        with pytest.raises(af.errors.AntflyError):
+            db.cancel_plaintext_copy("reports", file_id=candidate_id, operator_secret=key)
+    assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    (candidate,) = (path / "embedded" / "tables").glob(".antfly-protected-*/table.aflite")
+    # Absence alone cannot authorize forgetting an unverified reservation.
+    installed = candidate.rename(candidate.parent.parent / f"{job['table_id']}.aflite")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    saved = installed.rename(candidate.parent / "saved")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    candidate.symlink_to(source)
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    assert candidate.is_symlink()
+    saved.replace(candidate)
+    assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+    # An unknown sibling blocks rmdir after unlink. Reopen to exercise
+    # the durable cancellation state without granting recursive deletion.
+    unknown = candidate.parent / "unexpected"
+    unknown.write_bytes(b"preserve")
+    with pytest.raises(af.errors.AntflyError):
+        db.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+    assert not candidate.exists()
+    assert unknown.read_bytes() == b"preserve"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == request["source_sha256"]
+    db.close()
+    with af.open(path, storage=af.Storage.DIRECTORY) as reopened:
+        reopened.configure_protected_tables(options, signing_secret=secret)
+        (pending,) = reopened.pending_plaintext_migrations(operator_secret=secret)
+        assert pending == dict(job, state="cancelling")
+        with pytest.raises(af.errors.AntflyError):
+            reopened.migrate_plaintext_table("reports", schema, **request)
+        unknown.rename(path / "preserved")
+        reopened.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+        assert reopened.pending_plaintext_migrations(operator_secret=secret) == []
+        assert not candidate.parent.exists()
+        replacement = path.parent / "corrected.aflite"
+        with af.create(replacement, storage=af.Storage.LITE) as writer:
+            writer.batch_json({"inserts": {"a": {"notes": "corrected"}}})
+        receipt = reopened.migrate_plaintext_table(
+            "reports",
+            schema,
+            source=str(replacement),
+            source_sha256=hashlib.sha256(replacement.read_bytes()).hexdigest(),
+            operator_secret=secret,
+        )
+        assert receipt["rows"] == 1
+        assert receipt["file_id"] != file_id
+        with pytest.raises(af.errors.AntflyError):
+            reopened.cancel_plaintext_copy("reports", file_id=file_id, operator_secret=secret)
+        assert "reports" in reopened.list_tables()
+
+
+def released_field_export():
+    # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
+    # using lite init and lite batch, then ran lite export on the closed file.
+    source = Path(__file__).with_name("data") / "field-v0.3.10.afb"
+    digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    return source, digest
+
+
+def test_released_plaintext_field_migration(require_native, tmp_path):
+    source, digest = released_field_export()
+    path = tmp_path / "recovered"
+    secret, options, schema = _migration_config(tmp_path)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        receipt = db.migrate_plaintext_table(
+            "reports", schema, source=str(source), source_sha256=digest, operator_secret=secret
+        )
+        assert receipt["rows"] == 1
+        assert receipt["source_sha256"] == digest
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+        assert table.get(read, "a") == ({"count": 1}, None)
+        assert table.get(decrypt, "a", decrypt=True) == ({"count": 1, "notes": "released-test-value"}, None)
+    assert not list(path.rglob(".antfly-protected-*"))
+    for file in path.rglob("*"):
+        if file.is_file():
+            assert b"released-test-value" not in file.read_bytes()
+
+
+def _column_schemas():
+    plain = {
+        "version": 1,
+        "storage_mode": "relational",
+        "default_type": "row",
+        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+                    "required": ["visits", "notes"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+    }
+    roles = ["1" * 32, "2" * 32, "3" * 32]
+    schema = {
+        "storage_mode": "protected_relational",
+        **{k: v for k, v in plain.items() if k != "storage_mode"},
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": roles[0],
+            "write_role": roles[1],
+            "decrypt_role": roles[2],
+            "index_read_roles": [{"index": "by_visits", "role": "4" * 32}],
+        },
+    }
+    return plain, roles, schema
+
+
+def released_column_export(tmp_path):
+    # v0.3.10 Darwin arm64 CLI 158465942293. Reproduce with lite init,
+    # lite schema set (_column_schemas()[0]), one lite batch containing
+    # the rows below (notes as Base64), then lite check and lite export.
+    archive = Path(__file__).with_name("data") / "columns-v0.3.10.afb.gz"
+    digest = "497c37941b18e543a2910f643e74f020c6c7fa69988d57dd3f8961b7cdd12105"
+    source = tmp_path / "released.afb"
+    source.write_bytes(gzip.decompress(archive.read_bytes()))
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    return source, digest
+
+
+@pytest.mark.parametrize("phase", ["import", "copy", "cancel"])
+def test_released_portable_column_interruption(require_native, tmp_path, phase):
+    source, digest = released_column_export(tmp_path)
+    secret, options, _ = _migration_config(tmp_path)
+    _, roles, schema = _column_schemas()
+    path = tmp_path / "main"
+    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    if phase == "copy":
+        _interrupt_copy(path, source, digest, options, schema, secret)
+    else:
+        _interrupt_copy(path, source, digest, options, schema, secret, watch="import.aflite", growth=512 * 1024)
+    (stage,) = path.rglob(".antfly-protected-*")
+    assert (stage / "table.aflite").is_file()
+    assert (stage / "import.aflite").is_file()
+    marker = b"binary-private-legacy-"
+    for file in stage.iterdir():
+        if file.is_file():
+            data = file.read_bytes()
+            assert marker not in data and base64.b64encode(marker[:21]) not in data
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["state"] == "copying" and job["source_sha256"] == digest
+        assert "reports" not in db.list_tables()
+        if phase == "cancel":
+            if os.name == "posix":
+                # Refuse to clean a substituted scratch path. The same
+                # reservation must remain cancellable after repair.
+                scratch = stage / "import.aflite"
+                saved = scratch.rename(tmp_path / "saved.aflite")
+                scratch.symlink_to(source)
+                with pytest.raises(af.errors.AntflyError):
+                    db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
+                assert scratch.is_symlink()
+                saved.replace(scratch)
+            db.cancel_plaintext_copy("reports", file_id=job["file_id"], operator_secret=secret)
+            assert db.pending_plaintext_migrations(operator_secret=secret) == []
+            assert not stage.exists()
+            assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+            return
+        # Scratch is never trusted for recovery. Rebuild it from the pinned
+        # original, including when the candidate already has a copy cursor.
+        (stage / "import.aflite").write_bytes(b"partial")
+        staged = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+        assert staged["file_id"] == job["file_id"] and staged["rows"] == 1025
+        if phase == "copy":
+            assert 0 < staged["resumed_rows"] < 1025 and staged["resumed_rows"] % 256 == 0
+        else:
+            assert staged["resumed_rows"] == 0
+        assert not list(stage.glob("import.aflite*"))
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+        source.unlink()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.migrate_plaintext_table("reports", schema, **request) == staged
+        assert not list(path.rglob(".antfly-protected-*"))
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for i in range(1025):
+            if i % 256 == 0:
+                read = _proof(secret, policy, roles[:1], "read", relational=True)
+                decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+            key = f"row-{i:05d}"
+            value = marker + b"\x00\xff" + i.to_bytes(4, "little") + b"x" * 1024
+            assert table.get(read, key) == ({"visits": i}, None)
+            assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, value)
+
+
+def test_plaintext_column_migration(require_native, tmp_path):
+    source = tmp_path / "columns.aflite"
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    plain, roles, schema = _column_schemas()
+    value = b"binary-private-legacy-\x00\xff"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.set_schema(plain)
+        writer.batch_json({"inserts": {"first": {"visits": 5, "notes": base64.b64encode(value).decode()}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table(
+                "reports",
+                dict(schema, relational_indexes=[]),
+                source=str(source),
+                source_sha256=digest,
+                operator_secret=secret,
+            )
+        assert "reports" not in db.list_tables()
+        request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+        staged = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        changed = dict(schema["managed_encryption"], index_read_roles=[{"index": "by_visits", "role": "5" * 32}])
+        with pytest.raises(af.errors.AntflyError):
+            db.migrate_plaintext_table("reports", dict(schema, managed_encryption=changed), **request)
+        assert "reports" not in db.list_tables()
+        receipt = db.migrate_plaintext_table("reports", schema, **request)
+        assert staged == receipt
+        assert receipt["rows"] == 1
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        read = _proof(secret, policy, roles[:1], "read", relational=True)
+        decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+        assert table.get(read, "first") == ({"visits": 5}, None)
+        assert table.get(decrypt, "first", decrypt=True) == ({"visits": 5}, value)
+
+
+def test_plaintext_table_migration(require_native, tmp_path):
+    source = tmp_path / "source.aflite"
+    path = tmp_path / "main"
+    secret, options, schema = _migration_config(tmp_path)
+    rows = {f"visit-{i:05}": {"count": i, "notes": f"legacy-private-{i}"} for i in range(4097)}
+    items = list(rows.items())
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        for start in range(0, len(rows), 256):
+            writer.batch_json({"inserts": dict(items[start : start + 256])})
+    named = tmp_path / "named.aflite"
+    with af.create(named, storage=af.Storage.LITE) as writer:
+        writer.create_table("child", {})
+    invalid = tmp_path / "incomplete.aflite"
+    with af.create(invalid, storage=af.Storage.LITE) as writer:
+        writer.batch_json({"inserts": dict(items[:256])})
+        writer.batch_json({"inserts": {"zz": {"count": -1}}})
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+
+        def migrate(pin=digest, credential=secret):
+            return db.migrate_plaintext_table(
+                "reports", schema, source=str(source), source_sha256=pin, operator_secret=credential
+            )
+
+        with pytest.raises(af.errors.AntflyError):
+            migrate(credential=secrets.token_bytes(32))
+        with pytest.raises(af.errors.AntflyError):
+            migrate(pin="0" * 64)
+        for rejected in (named, invalid):
+            with pytest.raises(af.errors.AntflyError):
+                db.migrate_plaintext_table(
+                    "reports",
+                    schema,
+                    source=str(rejected),
+                    source_sha256=hashlib.sha256(rejected.read_bytes()).hexdigest(),
+                    operator_secret=secret,
+                )
+        assert "reports" not in db.list_tables()
+        assert not list((path / "embedded" / "tables").rglob("*.aflite"))
+        receipt = migrate()
+        assert receipt["source_sha256"] == digest
+        assert receipt["rows"] == len(rows)
+        with pytest.raises(af.errors.AntflyError):
+            migrate()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == receipt["file_id"]
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "decryptor"], "read", relational=False)
+        for key, value in rows.items():
+            assert table.get(decrypt, key, decrypt=True) == (value, None)
+            if value["count"] % 256 == 0:
+                assert table.get(read, key) == ({"count": value["count"]}, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.get(read, "visit-00000", decrypt=True)
+    for file in path.rglob("*"):
+        if file.is_file():
+            assert b"legacy-private-" not in file.read_bytes()
+
+
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+@pytest.mark.parametrize("sql_ddl", [False, True], ids=["schema", "sql-ddl"])
+def test_named_protected_tables_with_signed_grants(require_native, tmp_path, relational, sql_ddl):
+    path = tmp_path / "main"
+    secret = secrets.token_bytes(32)
+    options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    for provider in ("file_keyring", "field_keyring"):
+        keyring = tmp_path / provider
+        with os.fdopen(os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}, stream)
+        options[provider] = str(keyring)
+    roles, schema = _signed_table_schema(relational)
+    columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL" if relational else ""
+    grants = json.dumps(schema["managed_encryption"])
+    statement = f"CREATE TABLE reports({columns}) WITH (antfly.storage_mode='{schema['storage_mode']}', antfly.managed_encryption='{grants}')"
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        if sql_ddl:
+            with pytest.raises(SQLStateError) as unavailable:
+                db.sql(statement)
+            assert unavailable.value.sqlstate == "0A000"
+            assert "reports" not in db.list_tables()
+        db.configure_protected_tables(options, signing_secret=secret)
+        if sql_ddl:
+            result = db.sql(statement)
+            assert result["command_tag"] == "CREATE TABLE"
+            receipt = result["ddl_receipt"]
+            assert (receipt["state"], receipt["database"], receipt["namespace"], receipt["table"]) == (
+                "ready",
+                "main",
+                "public",
+                "reports",
+            )
+            with pytest.raises(SQLStateError) as ambiguous:
+                db.sql(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            assert ambiguous.value.sqlstate == "0A000"
+        else:
+            db.create_table("reports", schema)
+        assert "reports" in db.list_tables()
+        table = db.protected_table("reports")
+        enrollment = table.policy()
+        assert len(bytes(enrollment["enrollment_tag"])) == 32
+        policy = enrollment["policy"]
+        assert table.key_dependencies(operator_secret=secret) == {
+            "file_id": _policy_hex(enrollment["enrolled_file_id"]),
+            "policy_id": _policy_hex(policy["id"]),
+            "file_wrapping_key_id": "key",
+            "field_wrapping_key_id": "key",
+            "file_cipher": "aes256-gcm",
+            "file_envelope_cipher": "aes256-gcm",
+            "file_scope_cipher": "aes256-gcm",
+            "field_envelope_cipher": "aes256-gcm",
+            "field_value_cipher": "aes256-gcm",
+        }
+        with pytest.raises(af.errors.AntflyError):
+            table.key_dependencies(operator_secret=secrets.token_bytes(32))
+        if sql_ddl:
+            assert int(receipt["table_id"]) == policy["table_id"]
+            assert receipt["enrolled_file_id"] == _policy_hex(enrollment["enrolled_file_id"])
+            assert receipt["schema_version"] == (1 if relational else 0)
+        assert policy["proof_binding"] == {
+            "namespace": "public",
+            "physical_name": f"embedded/tables/{policy['table_id']}",
+        }
+        separate = {**policy, "id": list(secrets.token_bytes(16))}
+        historical = dict(policy)
+        del historical["proof_binding"]
+        wrong_owner = {**policy, "proof_binding": {**policy["proof_binding"], "physical_name": "embedded/tables/99"}}
+        for scope in (historical, separate, wrong_owner):
+            wrong_scope = _proof(secret, scope, roles[:1], "read", relational=relational)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get(wrong_scope, "unreadable")
+        author = _proof(secret, policy, roles[1:2], "write", relational=relational)
+        read = _proof(secret, policy, roles[:1], "read", relational=relational)
+        decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
+        public = {"visits": 2}
+        value = b"private-sdk-marker\x00\xff" if relational else "private-sdk-marker"
+        if relational:
+            table.put(author, "key", public, private_bytes=value)
+        else:
+            table.put(author, "key", {**public, "notes": value})
+        if not relational:
+            payload = {**public, "notes": value}
+            table.batch(author, [("another", payload), ("third", payload)])
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.batch(author, [af.WriteIntent("another", delete=True), ("invalid", public)])
+            assert table.get(decrypt, "another", decrypt=True) == (payload, None)
+            table.batch(author, [af.WriteIntent("third", delete=True), ("fourth", payload)])
+            with pytest.raises(af.errors.NotFoundError):
+                table.get(read, "third")
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.open_table("reports")
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.backup()
+        assert b"private-sdk-marker" not in (path / "embedded" / "tables" / f"{policy['table_id']}.aflite").read_bytes()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        wrong_signer = secrets.token_bytes(32)
+        db.configure_protected_tables(options, signing_secret=wrong_signer)
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").policy()
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").rewrap_key("file", "key", operator_secret=wrong_signer)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        table = db.protected_table("reports")
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(read, "key")
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert table.get(read, "key") == (public, None)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(read, "key", decrypt=True)
+        expected = (public, value) if relational else ({**public, "notes": value}, None)
+        assert table.get(decrypt, "key", decrypt=True) == expected
+        if relational:
+            assert table.select(read, "SELECT visits FROM reports WHERE visits = $1", [2])["rows"] == [["2"]]
+        table.delete(author, "key")
+        with pytest.raises(af.errors.NotFoundError):
+            table.get(read, "key")
+        db.set_protected_table_revisions(8, 5)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.delete(author, "key")
+        renewed = _proof(
+            secret,
+            policy,
+            roles[1:2],
+            "write",
+            relational=relational,
+            auth_revision=8,
+            catalog_epoch=5 if relational else policy["catalog_epoch"],
+        )
+        if relational:
+            table.put(renewed, "after-revision", public, private_bytes=value)
+        else:
+            table.put(renewed, "after-revision", {**public, "notes": value})
+
+
+@pytest.mark.parametrize("independent_roles", [False, True], ids=["shared-role", "separate-roles"])
+def test_named_relational_columns_survive_archive_and_restore(require_native, tmp_path, independent_roles):
+    from test_file_encryption import write_ring
+
+    source = tmp_path / "source"
+    archive = tmp_path / "report.afe"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor, notes_role = (digit * 32 for digit in "1234")
+    grant_shape = {"decrypt_roles": [decryptor, notes_role]} if independent_roles else {"decrypt_role": decryptor}
+    grants = json.dumps({"fields": ["attachment", "notes"], "read_role": reader, "write_role": writer, **grant_shape})
+    notes = b"private-note-\x00\xff" + secrets.token_bytes(32)
+    private = {"notes": notes, "attachment": b""}
+    public = {"visits": 4}
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL, attachment BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert policy["fields"] == ["attachment", "notes"]
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        read = _proof(secret, policy, [reader], "read", relational=True)
+        full_roles = [reader, decryptor, notes_role] if independent_roles else [reader, decryptor]
+        decrypt = _proof(secret, policy, full_roles, "read", relational=True)
+        attachment_only = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        notes_only = _proof(secret, policy, [reader, notes_role], "read", relational=True)
+        first = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=1)
+        second = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=2)
+        table.put_columns(write, "row", public, private_columns=private)
+        with pytest.raises(ValueError, match="match the enrolled columns"):
+            table.put_columns(write, "row", {"visits": 5}, private_columns={"notes": b"replacement"})
+        with pytest.raises(af.errors.AntflyError):
+            table.put(write, "row", {"visits": 5}, private_bytes=notes)
+        with pytest.raises(af.errors.AntflyError):
+            table.get_columns(read, "row", decrypt=True)
+        assert table.get_columns(read, "row") == (public, None)
+        assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        assert table.get_columns(first, "row", decrypt=True) == (public, {"attachment": b""})
+        assert table.get_columns(second, "row", decrypt=True) == (public, {"notes": notes})
+        if independent_roles:
+            assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
+            assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+        # Even a correctly signed mixed-format grant cannot authorize a read.
+        mixed = _proof(
+            secret, policy, full_roles, "read", relational=True, sql_projection=1, document_projection=["attachment"]
+        )
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(mixed, "row", decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(first, "row")
+        for mask in (0, 4, 5):
+            invalid = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=mask)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get_columns(invalid, "row", decrypt=True)
+        if independent_roles:
+            partial = _proof(secret, policy, [reader, decryptor], "read", relational=True, sql_projection=3)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get_columns(partial, "row", decrypt=True)
+        selected = table.select(read, "SELECT * FROM reports")
+        columns = [column["name"] for column in selected["columns"]]
+        assert {"attachment", "notes"}.isdisjoint(columns)
+        assert [row[columns.index("visits")] for row in selected["rows"]] == ["4"]
+        query = "SELECT notes, octet_length(notes) FROM reports WHERE visits = $1"
+        expected = [[r"\x" + notes.hex(), str(len(notes))]]
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(decrypt, "SELECT notes FROM reports")
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(read, query, [4], decrypt=True)
+        assert table.select(second, query, [4], decrypt=True)["rows"] == expected
+        assert table.select(first, "SELECT attachment FROM reports", decrypt=True)["rows"] == [[r"\x"]]
+        filtered = "SELECT visits FROM reports WHERE octet_length(notes) > 0"
+        assert table.select(decrypt, filtered, decrypt=True)["rows"] == [["4"]]
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(first, filtered, decrypt=True)
+        if independent_roles:
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(attachment_only, "SELECT notes FROM reports", decrypt=True)
+        db.backup_to_file(archive, keyring=archive_key)
+
+    encoded = archive.read_bytes()
+    assert notes not in encoded and base64.b64encode(notes) not in encoded
+    legacy_env = "ANTFLY_PRE_FIELD_ROLES_LIBRARY" if independent_roles else "ANTFLY_PRE_COLUMN_LIST_LIBRARY"
+    if legacy := os.environ.get(legacy_env):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """import json, sys
+import antfly_embedded as af
+
+path, options, secret, proof = json.load(sys.stdin)
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        db.protected_table("reports").get(proof, "row", decrypt=True)
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("previous owner opened a newer protected row policy")
+""",
+            ],
+            input=json.dumps([str(source), options, secret.hex(), decrypt.decode()]),
+            text=True,
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
+            check=True,
+            timeout=60,
+        )
+    shutil.rmtree(source)
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(archive, keyring=archive_key)
+        table = db.protected_table("reports")
+        assert table.get_columns(read, "row") == (public, None)
+        assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        assert table.get_columns(first, "row", decrypt=True) == (public, {"attachment": b""})
+        assert table.get_columns(second, "row", decrypt=True) == (public, {"notes": notes})
+        if independent_roles:
+            assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
+            assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+        raw = table.select(second, query, [4], decrypt=True, raw=True)
+        assert isinstance(raw, bytes) and json.loads(raw)["rows"] == expected
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_columns(second, "row", decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(second, query, [4], decrypt=True)
+        renewed = _proof(secret, policy, full_roles, "read", relational=True, sql_projection=2, auth_revision=8)
+        assert table.select(renewed, query, [4], decrypt=True)["rows"] == expected
+
+
+def test_document_decryption_redacts_independently_protected_siblings(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table(
+            "reports",
+            {
+                "storage_mode": "protected_document",
+                "managed_encryption": {
+                    "fields": ["patient.notes", "patient.diagnosis"],
+                    "read_role": "reader",
+                    "write_role": "writer",
+                    "decrypt_roles": ["notes", "diagnosis"],
+                },
+            },
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        writer = _proof(secret, policy, ["writer"], "write", relational=False)
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        notes = _proof(secret, policy, ["notes", "reader"], "read", relational=False)
+        both = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False)
+        row = {"patient": {"notes": "treatment", "diagnosis": "condition", "visits": 2}}
+        table.put(writer, "row", row)
+        assert table.get(read, "row") == ({"patient": {"visits": 2}}, None)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(read, "row", decrypt=True)
+        assert table.get(notes, "row", decrypt=True) == ({"patient": {"notes": "treatment", "visits": 2}}, None)
+        assert table.get(both, "row", decrypt=True) == (row, None)
+        projected = _proof(
+            secret,
+            policy,
+            ["diagnosis", "notes", "reader"],
+            "read",
+            relational=False,
+            document_projection=["patient.*", "-patient.diagnosis"],
+        )
+        expected = {"patient": {"notes": "treatment", "visits": 2}}
+        assert table.get(projected, "row", decrypt=True) == (expected, None)
+        value, version = table.get_versioned(projected, "row", decrypt=True)
+        assert value == expected and version > 0
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(projected, "row")
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get_versioned(projected, "row", decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(both, "row", decrypt=True)
+        diagnosis = _proof(secret, policy, ["diagnosis", "reader"], "read", relational=False, auth_revision=8)
+        assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
+
+
+def test_named_relational_index_roles_survive_archive_and_restore(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    archive = tmp_path / "report.afe"
+    archive_keys = write_ring(tmp_path / "archive.keys")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor, index_reader = (digit * 32 for digit in "1234")
+    index_grants = [{"index": "by_visits", "role": index_reader}]
+    schema = {
+        "storage_mode": "protected_relational",
+        "version": 1,
+        "default_type": "row",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": reader,
+            "write_role": writer,
+            "decrypt_role": decryptor,
+            "index_read_roles": index_grants,
+        },
+        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+                    "required": ["visits", "notes"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+    source = tmp_path / "source"
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert policy["index_read_roles"] == index_grants
+        read = _proof(secret, policy, [reader], "read", relational=True)
+        indexed_read = _proof(secret, policy, [reader, index_reader], "read", relational=True)
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        table.put(write, "one", {"visits": 3}, private_bytes=b"private")
+        query = "SELECT visits FROM reports WHERE visits = $1"
+        for proof in (read, indexed_read):
+            assert table.select(proof, query, [3])["rows"] == [["3"]]
+        db.backup_to_file(archive, keyring=archive_keys)
+
+    if legacy := os.environ.get("ANTFLY_PRE_INDEX_ROLES_LIBRARY"):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """import json, sys
+import antfly_embedded as af
+
+path, options, secret, proof = json.load(sys.stdin)
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        db.protected_table("reports").select(proof, "SELECT visits FROM reports WHERE visits = 3")
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("previous owner opened a protected index without its role policy")
+""",
+            ],
+            input=json.dumps([str(source), options, secret.hex(), read.decode()]),
+            text=True,
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
+            check=True,
+            timeout=60,
+        )
+
+    shutil.rmtree(source)
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(archive, keyring=archive_keys)
+        table = db.protected_table("reports")
+        assert table.policy()["policy"]["index_read_roles"] == index_grants
+        for proof in (read, indexed_read):
+            assert table.select(proof, query, [3])["rows"] == [["3"]]
+
+
+def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    root = tmp_path / "source"
+    recovery = tmp_path / "interrupted"
+    file_keys = tmp_path / "disk.keys"
+    field_keys = write_ring(tmp_path / "field.keys")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(file_keys),
+        "field_keyring": str(field_keys),
+    }
+    grants = {"field": "notes", "read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    statement = f"""CREATE TABLE reports() WITH (antfly.storage_mode='protected_document',
+        antfly.managed_encryption='{json.dumps(grants)}')"""
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        # The file provider is temporarily unavailable after durable reservation.
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+        assert db.list_tables() == ["default"]
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(tmp_path / "incomplete.afe", keyring=field_keys)
+        assert not (tmp_path / "incomplete.afe").exists()
+        # An unrelated table can still publish, advancing the allocator.
+        db.create_table("other", {"storage_mode": "document"})
+        selected = tmp_path / "ordinary.afe"
+        db.backup_to_file(selected, tables=["other"], keyring=field_keys)
+    shutil.copytree(root, recovery)
+    # Older releases must not create a same-name ordinary table over a
+    # reservation that their catalog schema cannot represent.
+    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY")
+    if baseline:
+        check_old_catalog = """
+import sys
+import antfly_embedded as af
+try:
+    with af.open(sys.argv[1], storage=af.Storage.DIRECTORY) as db:
+        db.create_table("reports", {"storage_mode": "document"})
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("legacy reader reclaimed a pending managed name")
+"""
+        subprocess.run(
+            [sys.executable, "-c", check_old_catalog, str(recovery)],
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(baseline).resolve())},
+            check=True,
+            timeout=60,
+        )
+    write_ring(file_keys)
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(selected, keyring=field_keys)
+        with pytest.raises(af.errors.AntflyError):
+            db.create_table("reports", {"storage_mode": "document"})
+        with pytest.raises(SQLStateError):
+            db.sql(statement.replace("doctor", "other-role"))
+        receipt = db.sql(statement)["ddl_receipt"]
+        assert receipt["state"] == "ready"
+        assert int(receipt["table_id"]) == 2
+        enrolled = db.protected_table("reports").policy()
+        assert receipt["enrolled_file_id"] == _policy_hex(enrolled["enrolled_file_id"])
+        # A second genuine child has valid providers, but a different reservation.
+        db.create_table("alternate", {"storage_mode": "protected_document", "managed_encryption": grants})
+        alternate_id = db.protected_table("alternate").policy()["policy"]["table_id"]
+    installed = root / "embedded" / "tables" / "2.aflite"
+    interrupted = recovery / "embedded" / "tables" / "2.aflite"
+    shutil.copyfile(installed.with_name(f"{alternate_id}.aflite"), interrupted)
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+        assert db.list_tables() == ["default", "other"]
+    shutil.copyfile(installed, interrupted)
+    # The child is now durable, while the root still holds its exact reservation.
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secrets.token_bytes(32))
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.sql(statement)["ddl_receipt"] == receipt
+        assert db.protected_table("reports").policy() == enrolled
+        assert db.list_tables() == ["default", "other", "reports"]
+
+
+def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    path = tmp_path / "main"
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "row.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    grants = {"field": "patient.notes", "read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        for invalid_path in ("patient.", "$.patient.notes", "patient..notes", "node." * 16 + "notes"):
+            with pytest.raises(af.errors.AntflyError):
+                db.create_table(
+                    "invalid",
+                    {"storage_mode": "protected_document", "managed_encryption": {**grants, "field": invalid_path}},
+                )
+            assert "invalid" not in db.list_tables()
+        db.create_table("reports", {"storage_mode": "protected_document", "managed_encryption": grants})
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        write = _proof(secret, policy, ["writer"], "write", relational=False)
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        document = {"patient": {"notes": "original", "visits": 2}, "public": {"notes": "public"}}
+        table.batch(write, [("one", document), ("two", document)])
+        public, version = table.get_versioned(read, "one")
+        assert public == {"patient": {"visits": 2}, "public": {"notes": "public"}}
+        deep = {}
+        for _ in range(16):
+            deep = {"node": deep}
+        for invalid in (
+            {"patient.notes": "alias"},
+            {"patient": {"notes": "original", "notes.alias": "bogus"}},
+            {"patient": [{"notes": "original"}]},
+            {"patient": {"visits": 2}},
+            {**document, "other": deep},
+            {**document, "other": {f"f{i}": i for i in range(256)}},
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                table.batch(write, [af.WriteIntent("two", delete=True), ("one", invalid)])
+        assert table.get(decrypt, "two", decrypt=True) == (document, None)
+        for op, field, value in (
+            ("$set", "$.patient", {"notes": "alias"}),
+            ("$unset", "patient", None),
+            ("$set", "patient.notes.leaf", "alias"),
+            ("$inc", "patient.notes", 1),
+            ("$set", "patient..notes", "alias"),
+            ("$set", "patient['notes']", "alias"),
+            ("$set", "$.$.patient.notes", "alias"),
+            ("$set", "public", {"patient.notes": "alias"}),
+        ):
+            change = {"op": op, "path": field}
+            if op != "$unset":
+                change["value"] = value
+            with pytest.raises(af.errors.AntflyError):
+                table.patch(write, "one", [change], expected_version=version)
+        assert table.get_versioned(read, "one") == (public, version)
+        table.patch(
+            write, "one", [{"op": "$set", "path": "$.patient.notes", "value": "replacement"}], expected_version=version
+        )
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables({k: v for k, v in options.items() if k != "field_keyring"}, signing_secret=secret)
+        table = db.protected_table("reports")
+        table.patch(
+            write,
+            "one",
+            [
+                {"op": "$inc", "path": "patient.visits", "value": 1},
+                {"op": "$set", "path": "public", "value": {"notes": "updated"}},
+            ],
+        )
+        assert table.get(read, "one") == ({"patient": {"visits": 3}, "public": {"notes": "updated"}}, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.patch(write, "one", [{"op": "$set", "path": "patient.notes", "value": "denied"}])
+        with pytest.raises(af.errors.AntflyError):
+            table.get(decrypt, "one", decrypt=True)
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.protected_table("reports").get(decrypt, "one", decrypt=True) == (
+            {"patient": {"visits": 3, "notes": "replacement"}, "public": {"notes": "updated"}},
+            None,
+        )
+
+
+@pytest.mark.parametrize("file_cipher", [None, "aes256-gcm"])
+def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path, file_cipher):
+    path = tmp_path / "main"
+    secret = secrets.token_bytes(32)
+    options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    if file_cipher is not None:
+        options["file_cipher"] = file_cipher
+    keys = {scope: {version: secrets.token_hex(32) for version in ("old", "new")} for scope in ("field", "file")}
+
+    def deploy(scope, active, ids):
+        location = tmp_path / (scope + ".json")
+        temporary = tmp_path / (scope + ".next")
+        with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            entries = [{"id": i, "key": keys[scope][i]} for i in ids]
+            for entry in entries:
+                if entry["id"] == "new":
+                    entry["cipher"] = "aes256-gcm"
+            json.dump({"active": active, "keys": entries}, stream)
+        temporary.replace(location)
+        options[scope + "_keyring"] = str(location)
+
+    for scope in keys:
+        deploy(scope, "old", ["old"])
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "doctor",
+        },
+    }
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        enrolled = table.policy()
+        assert enrolled.get("file_cipher") == ("aes256_gcm" if file_cipher else None)
+        policy = enrolled["policy"]
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", {"notes": "secret", "v": 9})
+        before = table.key_dependencies(operator_secret=secret)
+        # The outer Lite envelope keeps its own suite as each inner key
+        # record moves to AES, independently of the data page cipher.
+        assert before["file_cipher"] == (file_cipher or "aes256-gcm")
+        assert before["file_envelope_cipher"] == "aes256-gcm"
+        assert before["file_scope_cipher"] == "aes256-gcm"
+        assert before["field_envelope_cipher"] == "aes256-gcm"
+        assert before["field_value_cipher"] == "aes256-gcm"
+        expected = dict(before)
+        for scope in keys:
+            # The keys used for the preceding write are cached. The custody
+            # check still has to obtain both historical keys from the providers.
+            deploy(scope, "new", ["new"])
+            with pytest.raises(af.errors.AntflyError):
+                table.key_dependencies(operator_secret=secret)
+            deploy(scope, "old", ["old"])
+            assert table.key_dependencies(operator_secret=secret) == expected
+            assert not table.rewrap_key(scope, "old", operator_secret=secret)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.rewrap_key(scope, "new", operator_secret=b"not the operator")
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.rewrap_key(scope, "new", operator_secret=secret)
+            deploy(scope, "old", ["old", "new"])
+            if scope == "file":
+                first_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+                deploy("field", "old", ["old"])
+            assert table.rewrap_key(scope, "new", operator_secret=secret)
+            if scope == "file":
+                deploy("field", "new", ["new"])
+            assert json.loads(Path(options[scope + "_keyring"]).read_text())["active"] == "old"
+            deploy(scope, "new", ["new"])
+            expected[scope + "_wrapping_key_id"] = "new"
+            expected["file_scope_cipher" if scope == "file" else "field_envelope_cipher"] = "aes256-gcm"
+            assert table.key_dependencies(operator_secret=secret) == expected
+            assert not table.rewrap_key(scope, "new", operator_secret=secret)
+        enrollment = table.policy()
+        assert enrollment["policy"] == policy
+        assert enrollment["file_rotation"]["wrapping_key_id"] == "new"
+        (predecessor,) = enrollment["retired_generations"]["files"]
+        assert predecessor["version"] is None
+        assert _policy_hex(predecessor["keys"]["file_id"]) == before["file_id"]
+        assert predecessor["keys"]["file_wrapping_key_id"] == "old"
+        assert predecessor["keys"]["field_wrapping_key_id"] == "new"
+        first_pair = first_report["key_dependencies"]
+        assert first_pair["file_envelope_sha256"] == _policy_hex(predecessor["keys"]["file_envelope_sha256"])
+        prefix = str(policy["table_id"])
+        files = path / "embedded" / "tables"
+        assert (files / (prefix + ".aflite")).exists()
+        assert len(list(files.glob(prefix + "-*.aflite"))) == 1
+        if file_cipher is not None:
+            for physical in files.glob(f"{prefix}*.aflite"):
+                with physical.open("rb") as file:
+                    assert b"antfly/lite-file-key/aes256-gcm/v1" in file.read(65536)
+    options.pop("file_cipher", None)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy() == enrollment
+        assert table.key_dependencies(operator_secret=secret) == expected
+        assert all(not table.rewrap_key(scope, "new", operator_secret=secret) for scope in keys)
+        proof = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+    deploy("file", "old", ["old"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").get(proof, "one", decrypt=True)
+    deploy("file", "old", ["old", "new"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        second_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+        assert table.rewrap_key("file", "old", operator_secret=secret)
+        assert table.key_dependencies(operator_secret=secret) == {
+            **expected,
+            "file_wrapping_key_id": "old",
+            "file_scope_cipher": "aes256-gcm",
+        }
+        first, second = table.policy()["retired_generations"]["files"]
+        assert first == predecessor
+        assert second["version"] == enrollment["file_rotation"]["version"]
+        assert second["keys"]["file_wrapping_key_id"] == "new"
+        second_pair = second_report["key_dependencies"]
+        assert second_pair["file_envelope_sha256"] == _policy_hex(second["keys"]["file_envelope_sha256"])
+        current = table.key_dependencies(operator_secret=secret, include_descriptors=True)["key_dependencies"]
+        assert current["file"] == first_pair["file"]
+        assert current["file_envelope_sha256"] != first_pair["file_envelope_sha256"]
+        assert current["field_envelope_sha256"] == first_pair["field_envelope_sha256"]
+    deploy("file", "old", ["old"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy()["retired_generations"]["files"] == [first, second]
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+        active = _policy_hex(table.policy()["file_rotation"]["version"])
+        previous = _policy_hex(second["version"])
+        table.verify_retired_file(None, operator_secret=secret)
+        assert table.retired_key_dependencies(None, operator_secret=secret) == first_report
+        for version in (previous, active):
+            with pytest.raises(af.errors.AntflyError):
+                table.retired_key_dependencies(version, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secrets.token_bytes(32))
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(previous, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(active, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secrets.token_bytes(32))
+        deploy("file", "old", ["old", "new"])
+        table.verify_retired_file(previous, operator_secret=secret)
+        assert table.retired_key_dependencies(previous, operator_secret=secret) == second_report
+        deploy("field", "old", ["old"])
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secret)
+        deploy("field", "new", ["new"])
+        unexpected = "a3" * 16
+        candidate = "b4" * 16
+        (files / f"{prefix}-{unexpected}.aflite").mkdir()
+        (files / f"{prefix}-{candidate}.aflite").touch()
+        decoy = files / f"{int(prefix) + 1}-{unexpected}.aflite"
+        decoy.touch()
+        first_path = files / f"{prefix}.aflite"
+        moved_path = first_path.with_suffix(".saved")
+        first_path.replace(moved_path)
+        # Two physical generations can share the same file ID and wrap IDs.
+        # Copying the active file to the old name must still fail verification.
+        shutil.copyfile(files / f"{prefix}-{active}.aflite", first_path)
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(None, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
+        first_path.unlink()
+        expected_inventory = {
+            "table_id": int(prefix),
+            "file_generations": [
+                {"version": active, "role": "active", "presence": "file"},
+                {"version": None, "role": "retired", "presence": "missing"},
+                {"version": previous, "role": "retired", "presence": "file"},
+                {"version": unexpected, "role": "untracked", "presence": "unexpected_type"},
+                {"version": candidate, "role": "untracked", "presence": "file"},
+            ],
+        }
+        with pytest.raises(af.errors.AntflyError):
+            table.file_inventory(operator_secret=secrets.token_bytes(32))
+        names = set(files.iterdir())
+        assert table.file_inventory(operator_secret=secret) == expected_inventory
+        assert set(files.iterdir()) == names
+        if os.name != "nt":
+            first_path.symlink_to(moved_path.name)
+            expected_inventory["file_generations"][1]["presence"] = "unexpected_type"
+            assert table.file_inventory(operator_secret=secret) == expected_inventory
+            with pytest.raises(af.errors.AntflyError):
+                table.verify_retired_file(None, operator_secret=secret)
+            first_path.unlink()
+        moved_path.replace(first_path)
+        table.verify_retired_file(None, operator_secret=secret)
+        digest = bytes(first["keys"]["file_envelope_sha256"])
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(active, envelope_sha256=digest, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret)
+        assert first_path.exists()
+        if os.name != "nt":
+            import fcntl
+
+            with first_path.open("rb") as reader:
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with pytest.raises(af.errors.AntflyError):
+                    table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+                assert first_path.exists()
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert not first_path.exists()
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.policy()["retired_generations"]["files"] == [first, second]
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1]["presence"] == "missing"
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert not db.protected_table("reports").reclaim_retired_file(
+            None,
+            envelope_sha256=digest,
+            operator_secret=secret,
+        )
+
+
+@pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
+def test_ordinary_schema_setter_rejects_managed_declarations(require_native, tmp_path, storage):
+    path = tmp_path / ("records.aflite" if storage == af.Storage.LITE else "records")
+    ordinary = {
+        "default_type": "record",
+        "document_schemas": {
+            "record": {"schema": {"type": "object", "properties": {"managed_encryption": {"type": "string"}}}}
+        },
+    }
+    policy = {"field": "notes", "read_role": "reader", "write_role": "author", "decrypt_role": "clinician"}
+    create = af.create if storage == af.Storage.LITE else af.open
+    with create(path, storage=storage) as db:
+        initial = db.get_schema()
+        for declaration in (
+            {"storage_mode": "protected_document", "managed_encryption": policy},
+            {"storage_mode": "document", "managed_encryption": policy},
+            {"managed_encryption": policy},
+            {"schema": {"managed_encryption": policy}},
+            {"managed_encryption": None},
+        ):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.set_schema(declaration)
+            assert db.get_schema() == initial
+        db.set_schema(ordinary)
+    with af.open(path, storage=storage) as reopened:
+        assert reopened.get_schema() == ordinary
+
+
+@pytest.mark.parametrize(
+    ("relational", "multiple_columns", "file_cipher"),
+    [
+        pytest.param(False, False, None, id="nested-document"),
+        pytest.param(True, False, None, id="relational-bytea"),
+        pytest.param(True, True, None, id="relational-multiple-bytea"),
+        pytest.param(False, False, "aes256-gcm", id="aes-nested-document"),
+        pytest.param(True, True, "aes256-gcm", id="aes-relational-multiple-bytea"),
+    ],
+)
+def test_field_rekey_resumes_across_reopen_and_restores_successor(
+    require_native, tmp_path, relational, multiple_columns, file_cipher
+):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    roles = ["1" * 32, "2" * 32, "3" * 32] if relational else ["reader", "writer", "doctor"]
+    fields = (
+        {"fields": ["attachment", "notes"]}
+        if multiple_columns
+        else {"field": "notes" if relational else "patient.notes"}
+    )
+    grants = {**fields, "read_role": roles[0], "write_role": roles[1], "decrypt_role": roles[2]}
+    mode = "protected_relational" if relational else "protected_document"
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    if file_cipher is not None:
+        options["file_cipher"] = file_cipher
+    path = tmp_path / "main"
+    archive = tmp_path / "successor.afe"
+    prior_archive = tmp_path / "predecessor.afe"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    keys = {scope: {v: secrets.token_hex(32) for v in ("old", "new")} for scope in ("file", "field")}
+
+    def deploy(active, retained):
+        for scope, versions in keys.items():
+            provider = tmp_path / scope
+            with os.fdopen(os.open(provider, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as stream:
+                json.dump(
+                    {
+                        "active": active,
+                        "keys": [{"id": i, "key": versions[i]} for i in retained],
+                    },
+                    stream,
+                )
+            options[scope + "_keyring"] = str(provider)
+
+    def token(access, grants):
+        return _proof(secret, policy, grants, access, relational=relational)
+
+    def check_projection(owner):
+        grants = [roles[0], roles[2]]
+        if multiple_columns:
+            proof = _proof(secret, policy, grants, "read", relational=True, sql_projection=2)
+            assert owner.get_columns(proof, "1", decrypt=True) == ({"visits": 1}, {"notes": b"private\x00\x01"})
+        elif not relational:
+            proof = _proof(secret, policy, grants, "read", relational=False, document_projection=["-patient.notes"])
+            assert owner.get(proof, "1", decrypt=True) == ({"patient": {"visits": 1}}, None)
+
+    deploy("old", ["old"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL" if relational else ""
+        if multiple_columns:
+            columns += ", attachment BYTEA NOT NULL"
+        db.sql(
+            f"CREATE TABLE reports({columns}) WITH (antfly.storage_mode='{mode}', antfly.managed_encryption='{json.dumps(grants)}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        row_count = int(os.environ.get("ANTFLY_FIELD_REKEY_ROWS", "3"))
+        assert row_count >= 3
+
+        def suffix(i):
+            return i.to_bytes(max(1, (i.bit_length() + 7) // 8), "big")
+
+        for i in reversed(range(row_count)):
+            if multiple_columns:
+                table.put_columns(
+                    token("write", roles[1:2]),
+                    str(i),
+                    {"visits": i},
+                    private_columns={"notes": b"private\x00" + suffix(i), "attachment": b"binary\xff" + suffix(i)},
+                )
+            elif relational:
+                table.put(
+                    token("write", roles[1:2]),
+                    str(i),
+                    {"visits": i},
+                    private_bytes=b"private\x00" + suffix(i),
+                )
+            else:
+                table.put(
+                    token("write", roles[1:2]),
+                    str(i),
+                    {"patient": {"notes": str(i), "visits": i}},
+                )
+        if not relational:
+            versions = [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)]
+            assert versions[0] > versions[1] > versions[2]
+            public, version = table.get_versioned(token("read", roles[:1]), "1")
+            assert public == {"patient": {"visits": 1}}
+        db.backup_to_file(prior_archive, keyring=archive_key, tables=["reports"])
+        original = table.key_dependencies(operator_secret=secret)
+        original_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+        assert original["file_cipher"] == (file_cipher or "aes256-gcm")
+        request = dict(
+            operation_id=secrets.token_hex(16),
+            expected_file_id=original["file_id"],
+            file_key_id="new",
+            field_key_id="new",
+            max_rows=1,
+            operator_secret=secret,
+        )
+    child = path / "embedded" / "tables" / f"{policy['table_id']}.aflite"
+    options.pop("file_cipher", None)
+    original_image = tmp_path / "before-freeze.aflite"
+    shutil.copyfile(child, original_image)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        # Admission with missing successor wrappers leaves the verified source available.
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**request)
+        assert table.key_dependencies(operator_secret=secret) == original
+        assert table.rekey_field(**request, cancel=True)["cancelled"]
+        request["operation_id"] = secrets.token_hex(16)
+        deploy("old", ["old", "new"])
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**{**request, "operator_secret": secrets.token_bytes(32)})
+        assert table.rekey_field(**request) == dict(
+            rows_copied=1, complete=False, cancelled=False, file_id=original["file_id"]
+        )
+        inventory = table.file_inventory(operator_secret=secret)["file_generations"]
+        assert [(item["role"], item["presence"]) for item in inventory] == [
+            ("active", "file"),
+            ("pending", "file"),
+        ]
+        abandoned_version = inventory[1]["version"]
+        abandoned_path = child.parent / f"{policy['table_id']}-{abandoned_version}.aflite"
+        deploy("old", ["old"])
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "deferred"
+        assert abandoned_path.is_file()
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+            "version": abandoned_version,
+            "role": "cancelled",
+            "presence": "file",
+        }
+        table.delete(token("write", roles[1:2]), "absent")
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        deploy("old", ["old", "new"])
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**request)
+        with pytest.raises(af.errors.AntflyError):
+            table.rekey_field(**{**request, "field_key_id": "old"}, cancel=True)
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "removed"
+        assert not abandoned_path.exists()
+        assert table.rekey_field(**request, cancel=True)["cleanup"] == "absent"
+        cancelled_request = request.copy()
+        request["operation_id"] = secrets.token_hex(16)
+        assert table.rekey_field(**request)["rows_copied"] == 1
+
+    # A valid older image has the same file ID and keys, but is missing this operation's freeze.
+    frozen_image = tmp_path / "frozen.aflite"
+    child.replace(frozen_image)
+    shutil.copyfile(original_image, child)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError, match="SourceFileChanged"):
+            db.protected_table("reports").rekey_field(**request)
+    frozen_image.replace(child)
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret) == original
+        assert table.get(token("read", roles[:1]), "1")[1] is None
+        for action in (
+            lambda: table.delete(token("write", roles[1:2]), "1"),
+            lambda: table.rewrap_key("field", "new", operator_secret=secret),
+            lambda: table.rekey_field(**{**request, "operation_id": secrets.token_hex(16)}),
+            lambda: table.rekey_field(**{**request, "expected_file_id": secrets.token_hex(16)}),
+            lambda: db.backup_to_file(archive, keyring=archive_key, tables=["reports"]),
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                action()
+        assert not archive.exists()
+        assert table.rekey_field(**request)["rows_copied"] == 2
+        copied = 2
+        while True:
+            result = table.rekey_field(**{**request, "max_rows": 128})
+            assert copied <= result["rows_copied"] <= min(copied + 128, row_count)
+            if result["complete"]:
+                break
+            assert result["rows_copied"] > copied
+            copied = result["rows_copied"]
+        assert result["rows_copied"] == row_count and result["file_id"] != original["file_id"]
+        assert table.rekey_field(**request) == result
+        cleanup_retry = table.rekey_field(**cancelled_request, cancel=True)
+        assert cleanup_retry["cleanup"] == "absent" and cleanup_retry["file_id"] == result["file_id"]
+        successor = {
+            **original,
+            "file_id": result["file_id"],
+            "file_wrapping_key_id": "new",
+            "field_wrapping_key_id": "new",
+        }
+        assert table.key_dependencies(operator_secret=secret) == successor
+        abandoned, predecessor = table.policy()["retired_generations"]["files"]
+        assert _policy_hex(abandoned["version"]) == abandoned_version
+        assert predecessor["version"] is None
+        assert _policy_hex(predecessor["keys"]["file_id"]) == original["file_id"]
+        assert predecessor["keys"]["file_wrapping_key_id"] == "old"
+        assert predecessor["keys"]["field_wrapping_key_id"] == "old"
+        table.verify_retired_file(None, operator_secret=secret)
+        assert table.retired_key_dependencies(None, operator_secret=secret) == original_report
+        db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
+
+    deploy("new", ["new"])
+    shutil.rmtree(path)
+    prior = tmp_path / "prior"
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(prior_archive, keyring=archive_key)
+        assert "reports" not in db.list_tables()
+    deploy("old", ["old"])
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(prior_archive, keyring=archive_key)
+    with af.open(prior, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret) == original
+        check_projection(table)
+    deploy("new", ["new"])
+    restored = tmp_path / "restored"
+    with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(archive, keyring=archive_key)
+    archive.unlink()
+    archive_key.unlink()
+    with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.rekey_field(**request) == result
+        assert table.policy()["policy"] == policy
+        assert "retired_generations" not in table.policy()
+        assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
+        assert table.key_dependencies(operator_secret=secret) == successor
+        check_projection(table)
+        if multiple_columns:
+            assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
+                {"visits": 1},
+                {"notes": b"private\x00\x01", "attachment": b"binary\xff\x01"},
+            )
+        elif relational:
+            assert table.get(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
+                {"visits": 1},
+                b"private\x00\x01",
+            )
+        else:
+            assert table.get_versioned(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
+                {"patient": {"visits": 1, "notes": "1"}},
+                version,
+            )
+            assert [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)] == versions
+        for i in range(row_count):
+            proof = token("read", [roles[0], roles[2]])
+            if multiple_columns:
+                assert table.get_columns(proof, str(i), decrypt=True) == (
+                    {"visits": i},
+                    {"notes": b"private\x00" + suffix(i), "attachment": b"binary\xff" + suffix(i)},
+                )
+            elif relational:
+                assert table.get(proof, str(i), decrypt=True) == ({"visits": i}, b"private\x00" + suffix(i))
+            else:
+                assert table.get(proof, str(i), decrypt=True) == ({"patient": {"visits": i, "notes": str(i)}}, None)
+        table.delete(token("write", roles[1:2]), "1")
+
+
+def test_document_rekey_with_independent_grants_and_retained_archives(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    count = int(os.environ.get("ANTFLY_DOCUMENT_REKEY_ROWS", "129"))
+    note_bytes = int(os.environ.get("ANTFLY_DOCUMENT_REKEY_NOTE_BYTES", "4096"))
+    assert note_bytes > 0
+    assert count > 128
+    source = tmp_path / "source"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    prior, current = tmp_path / "prior.afe", tmp_path / "current.afe"
+    options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    keys = {
+        scope: {stage: {"id": f"{scope}-{stage}", "key": secrets.token_hex(32)} for stage in ("old", "new", "final")}
+        for scope in ("file", "field")
+    }
+
+    def deploy(file, field):
+        for scope, versions in (("file", file), ("field", field)):
+            ring = tmp_path / f"{scope}.json"
+            with os.fdopen(os.open(ring, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as stream:
+                json.dump(
+                    {"active": keys[scope][versions[0]]["id"], "keys": [keys[scope][v] for v in versions]}, stream
+                )
+            options[scope + "_keyring"] = str(ring)
+
+    def document(i):
+        return {"patient": {"visits": i, "notes": f"note-{i}-" + "n" * note_bytes, "diagnosis": f"condition-{i}"}}
+
+    def proof(*roles):
+        return _proof(secret, policy, list(roles), "read", relational=False)
+
+    def check_grants(table, i):
+        key = str(i)
+        assert table.get(proof("reader"), key) == ({"patient": {"visits": i}}, None)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(proof("reader"), key, decrypt=True)
+        for allowed, omitted in (("notes", "diagnosis"), ("diagnosis", "notes")):
+            expected = document(i)
+            del expected["patient"][omitted]
+            assert table.get(proof("reader", allowed), key, decrypt=True) == (expected, None)
+            scoped = _proof(
+                secret,
+                policy,
+                ["reader", "notes", "diagnosis"],
+                "read",
+                relational=False,
+                document_projection=[f"patient.{allowed}"],
+            )
+            assert table.get(scoped, key, decrypt=True) == (expected, None)
+
+    deploy(["old", "new"], ["old", "new", "final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table(
+            "reports",
+            {
+                "storage_mode": "protected_document",
+                "managed_encryption": {
+                    "fields": ["patient.notes", "patient.diagnosis"],
+                    "read_role": "reader",
+                    "write_role": "writer",
+                    "decrypt_roles": ["notes", "diagnosis"],
+                },
+            },
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for top in range(count, 0, -128):
+            batch = [(str(i), document(i)) for i in reversed(range(max(0, top - 128), top))]
+            table.batch(_proof(secret, policy, ["writer"], "write", relational=False), batch)
+        before = table.key_dependencies(operator_secret=secret)
+        versions = [table.get_versioned(proof("reader"), str(i))[1] for i in range(count)]
+        db.backup_to_file(prior, keyring=archive_key, tables=["reports"])
+
+    # Commit a page in a separate process. Only the request and the on-disk
+    # cursor are available when the operator resumes the same rotation.
+    request = dict(
+        operation_id=secrets.token_hex(16),
+        expected_file_id=before["file_id"],
+        file_key_id="file-new",
+        field_key_id="field-new",
+        max_rows=128,
+    )
+    worker = """
+import json, sys
+import antfly_embedded as af
+path, options, secret, request = json.load(sys.stdin)
+secret = bytes.fromhex(secret)
+with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    print(json.dumps(db.protected_table("reports").rekey_field(**request, operator_secret=secret)))
+"""
+    first = subprocess.run(
+        [sys.executable, "-c", worker],
+        input=json.dumps([str(source), options, secret.hex(), request]),
+        env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert first.returncode == 0, first.stderr
+    progress = json.loads(first.stdout)
+    assert progress["rows_copied"] == 128 and not progress["complete"]
+
+    # A new operator may have retired either field key too soon. Opening
+    # both file envelopes alone must not allow the frozen copy to advance.
+    pending = None
+    # A missing requested successor fails keyring validation. A missing
+    # predecessor fails when the engine unwraps the existing field key.
+    for field, expected_error in (
+        ("old", r": InvalidArgument$"),
+        ("new", "protected table wrapping key unavailable"),
+    ):
+        deploy(["new", "old"], [field])
+        with af.open(source, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            inventory = table.file_inventory(operator_secret=secret)
+            if pending is None:
+                pending = inventory
+                assert [(f["role"], f["presence"]) for f in inventory["file_generations"]] == [
+                    ("active", "file"),
+                    ("pending", "file"),
+                ]
+            assert inventory == pending
+            with pytest.raises(af.errors.InvalidArgumentError, match=expected_error):
+                table.rekey_field(**request, operator_secret=secret)
+            assert table.file_inventory(operator_secret=secret) == pending
+            if field == "old":
+                check_grants(table, 0)
+            else:
+                with pytest.raises(af.errors.InvalidArgumentError, match="protected table wrapping key unavailable"):
+                    table.get(proof("reader", "notes"), "0", decrypt=True)
+
+    deploy(["new", "old"], ["new", "old", "final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        check_grants(table, 0)
+        check_grants(table, count - 1)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("field", "field-final", operator_secret=secret)
+        # Neither failed retry may reset the cursor or consume a row.
+        progress = table.rekey_field(**dict(request, max_rows=1), operator_secret=secret)
+        assert progress["rows_copied"] == 129
+        while not progress["complete"]:
+            copied = progress["rows_copied"]
+            progress = table.rekey_field(**request, operator_secret=secret)
+            assert copied <= progress["rows_copied"] <= min(count, copied + 128)
+            assert progress["complete"] or progress["rows_copied"] > copied
+        assert progress["rows_copied"] == count and progress["file_id"] != before["file_id"]
+        assert table.rewrap_key("field", "field-final", operator_secret=secret)
+        after = table.key_dependencies(operator_secret=secret)
+        assert after == {
+            **before,
+            "file_id": progress["file_id"],
+            "file_wrapping_key_id": "file-new",
+            "field_wrapping_key_id": "field-final",
+        }
+        db.backup_to_file(current, keyring=archive_key, tables=["reports"])
+        (retired,) = table.policy()["retired_generations"]["files"]
+        assert retired["version"] is None
+        assert retired["keys"]["field_wrapping_key_id"] == "field-old"
+        assert retired["keys"]["file_wrapping_key_id"] == "file-old"
+        digest = bytes(retired["keys"]["file_envelope_sha256"])
+
+    # The live table now needs only successor keys. Local reclamation must
+    # authenticate the predecessor separately, even with its exact digest.
+    deploy(["new", "old"], ["final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.key_dependencies(operator_secret=secret) == after
+        check_grants(table, 128)
+        with pytest.raises(af.errors.InvalidArgumentError, match="protected table wrapping key unavailable"):
+            table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+            "version": None,
+            "role": "retired",
+            "presence": "file",
+        }
+        deploy(["new", "old"], ["final", "old"])
+        table.verify_retired_file(None, operator_secret=secret)
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+
+    deploy(["new"], ["final"])
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.file_inventory(operator_secret=secret)["file_generations"][1]["presence"] == "missing"
+        assert table.key_dependencies(operator_secret=secret) == after
+        check_grants(table, count - 1)
+    shutil.rmtree(source)
+
+    for archive, expected, file, field, wrong in (
+        (prior, before, "old", "old", "final"),
+        (current, after, "new", "final", "new"),
+    ):
+        restored = tmp_path / archive.stem
+        # A correct archive and file key alone must not publish any rows.
+        deploy([file], [wrong])
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            with pytest.raises(af.errors.AntflyError):
+                db.import_encrypted_file(archive, keyring=archive_key)
+            assert "reports" not in db.list_tables()
+        deploy([file], [field])
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            db.import_encrypted_file(archive, keyring=archive_key)
+        archive.unlink()
+        with af.open(restored, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            assert table.key_dependencies(operator_secret=secret) == expected
+            for i in (0, 127, 128, count - 1):
+                check_grants(table, i)
+            for i, version in enumerate(versions):
+                assert table.get_versioned(proof("reader", "notes", "diagnosis"), str(i), decrypt=True) == (
+                    document(i),
+                    version,
+                )

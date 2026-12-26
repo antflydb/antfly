@@ -170,6 +170,11 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         const io = std.testing.io;
         const limit = 4 * 1024 * 1024;
         const backup_key = worker.voter.peer.config.key;
+        try tmp.dir.writeFile(io, .{ .sub_path = "agent-keyring", .data =
+            \\{"active":"backup","keys":[{"id":"backup","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        agent_backup.TestKeys.path = try tmp.dir.realPathFileAlloc(io, "agent-keyring", a);
+        defer agent_backup.TestKeys.path = null;
         try std.testing.expectError(error.SnapshotTooLarge, servers[0].writeAgentBackup(tmp.dir, "agent-backup", 1, .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "agent-backup", .{}));
         try servers[0].writeAgentBackup(tmp.dir, "agent-backup", limit, .{});
@@ -184,8 +189,12 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectError(error.AgentBackupCatalogChanged, first.verifyAgentBackupCatalog(cut.catalog, .{}));
 
         const encoded_backup = try tmp.dir.readFileAlloc(io, "agent-backup", a, .limited(limit));
-        try std.testing.expectEqualStrings("AFAGBKP5", encoded_backup[0..8]);
-        const package = try agent_backup.Package.open(encoded_backup, grant, backup_key, limit);
+        try std.testing.expectEqualStrings("ANTFLYE\n", encoded_backup[0..8]);
+        try std.testing.expect(std.mem.indexOf(u8, encoded_backup, row_key) == null);
+        const backup_path = try tmp.dir.realPathFileAlloc(io, "agent-backup", a);
+        var image = try agent_backup.Package.openFile(alloc, io, backup_path, grant, backup_key, limit);
+        defer image.deinit();
+        const package = image.package;
         // Both pins must still describe the original cut after the live mutation.
         // A failure in the last history entry must leave no published artifact.
         try std.testing.expectError(error.SnapshotTooLarge, cut.write(alloc, io, tmp.dir, "short", backup_key, encoded_backup.len - 1, .{}));
@@ -222,22 +231,14 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectError(error.Canceled, servers[0].writeAgentBackup(tmp.dir, "stopped", limit, stopping));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stopped", .{}));
         try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
-        try std.testing.expectEqualSlices(u8, encoded_backup, try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit)));
+        const exact = try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit));
+        try std.testing.expectEqual(encoded_backup.len, exact.len);
+        try std.testing.expect(!std.mem.eql(u8, encoded_backup, exact));
         {
-            // Older backups put both lengths before the catalog.
-            const legacy = try a.dupe(u8, encoded_backup);
-            const trailer = legacy.len - 48;
-            @memcpy(legacy[0..8], "AFAGBKP3");
-            @memcpy(legacy[144..160], encoded_backup[trailer..][0..16]);
-            @memcpy(legacy[160 .. legacy.len - 32], encoded_backup[144..trailer]);
-            var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&backup_key);
-            mac.update("Antfly paired agent backup v1");
-            mac.update(legacy[0 .. legacy.len - 32]);
-            @memcpy(legacy[legacy.len - 32 ..], &mac.finalResult());
-            const previous = try agent_backup.Package.open(legacy, grant, backup_key, limit);
-            try std.testing.expectEqualSlices(u8, package.catalog_payload, previous.catalog_payload);
-            try std.testing.expectEqualSlices(u8, package.jobs.payload, previous.jobs.payload);
-            try std.testing.expectEqual(package.catalog_members, previous.catalog_members);
+            var duplicate = try agent_backup.Package.openFile(alloc, io, try tmp.dir.realPathFileAlloc(io, "exact", a), grant, backup_key, limit);
+            defer duplicate.deinit();
+            try std.testing.expectEqualSlices(u8, package.catalog_payload, duplicate.package.catalog_payload);
+            try std.testing.expectEqualSlices(u8, package.jobs.payload, duplicate.package.jobs.payload);
         }
         try std.testing.expectEqual(cut.catalog.index, package.catalog_index);
         try std.testing.expectEqual(cut.catalog.term, package.catalog_term);
@@ -250,9 +251,9 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectEqual(job_history.members, package.catalog_members.?);
         {
             const staged = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/staged-agent-recovery", .{tmp.sub_path});
-            try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 99));
-            try agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3);
-            try std.testing.expectError(error.PathAlreadyExists, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3));
+            try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.stageFreshVoter(alloc, io, &image, staged, 99, @splat(1)));
+            try agent_backup.stageFreshVoter(alloc, io, &image, staged, 3, @splat(1));
+            try std.testing.expectError(error.PathAlreadyExists, agent_backup.stageFreshVoter(alloc, io, &image, staged, 3, @splat(1)));
             const Wal = @import("../storage/wal_runtime.zig").WAL;
             const Log = @TypeOf(worker.log);
             const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/catalog.quepaxa-agents/wal", .{staged}, 0);
@@ -285,10 +286,11 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
                 .snapshots = staged_catalog,
             }, group, null, .recover));
         }
-        try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.open(encoded_backup, mismatched, backup_key, limit));
-        encoded_backup[encoded_backup.len - 35] ^= 1;
-        try std.testing.expectError(error.InvalidAgentBackup, agent_backup.Package.open(encoded_backup, grant, backup_key, limit));
-        encoded_backup[encoded_backup.len - 35] ^= 1;
+        try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.openFile(alloc, io, backup_path, mismatched, backup_key, limit));
+        try std.testing.expectError(error.InvalidAgentBackup, agent_backup.Package.openFile(alloc, io, backup_path, grant, @splat(0), limit));
+        encoded_backup[encoded_backup.len - 1] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = "tampered", .data = encoded_backup });
+        try std.testing.expectError(error.InvalidEncryptedBackup, agent_backup.Package.openFile(alloc, io, try tmp.dir.realPathFileAlloc(io, "tampered", a), grant, backup_key, limit));
         var restored_catalog = try metadata_storage.ApplyStore.init(alloc, .{
             .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup-catalog", .{tmp.sub_path}),
         });
@@ -425,19 +427,21 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             opened -= 1;
             servers[opened].deinit();
         }
-        const authority = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(41));
-        const public_key = authority.public_key.toBytes();
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const seed: [32]u8 = @splat(41);
+        const public_key = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        const authority = signing.PqIdentity{ .seed = seed, .key_id = signing.pqKeyId(&public_key), .root_incarnation = 1 };
         var replacements: [2][]const u8 = undefined;
         for (&replacements, 1..) |*replacement, node| {
             replacement.* = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/admitted-{d}", .{ tmp.sub_path, node });
-            try agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node);
+            try agent_backup.stageFreshVoter(alloc, io, &image, replacement.*, node, authority.key_id);
             const challenge = try agent_backup.admissionChallenge(io, replacement.*);
-            const signature = (try authority.sign(&challenge, null)).toBytes();
+            const signature = try @import("detached_proof.zig").Family.agent_backup_admission.signRaw(&authority, &challenge);
             var wrong = signature;
             wrong[0] ^= 1;
-            try std.testing.expectError(error.InvalidAgentBackupAdmission, agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, wrong));
-            try agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, signature);
-            try agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, signature);
+            try std.testing.expectError(error.InvalidAgentBackupAdmission, agent_backup.admitFreshVoter(alloc, io, &image, replacement.*, node, public_key, wrong));
+            try agent_backup.admitFreshVoter(alloc, io, &image, replacement.*, node, public_key, signature);
+            try agent_backup.admitFreshVoter(alloc, io, &image, replacement.*, node, public_key, signature);
         }
         for (replacements, 0..) |replacement, index| {
             var config = configs[index];

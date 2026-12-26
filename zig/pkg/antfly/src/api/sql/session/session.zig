@@ -505,6 +505,9 @@ pub const Adapter = struct {
             .search_path_committed = self.connection_search_path,
         } }, self.node_id, if (scope.principal.len == 0) null else scope.principal, self.connection_overlay, self.connection_id, txn_id) catch |err| {
             if (self.connection_id) |connection| self.connectionMutation(scope, .{ .abort_begin = .{ .id = connection, .txn_id = txn_id } }) catch {};
+            // The replicated registry rejected admission before BEGIN. Use
+            // the shared retryable capacity diagnostic for both SQL frontends.
+            if (err == error.SessionLimitExceeded) return error.SqlWriteCapacityUnavailable;
             return err;
         };
         if (self.connection_id) |connection| self.connectionMutation(scope, .{ .bind = .{ .id = connection, .txn_id = info.txn_id } }) catch |err| {

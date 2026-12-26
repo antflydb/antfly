@@ -209,7 +209,17 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .link_libc = link_libc,
     });
 
-    const platform_test_step = b.step("lib-platform-test", "Run supervisor unit and process-lifecycle tests (Python 3 on POSIX)");
+    const platform_test_step = b.step("lib-platform-test", "Run scratch, supervisor and process-lifecycle tests (Python 3 on POSIX)");
+    const scratch_tests = b.addTest(.{
+        .name = "platform-scratch-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("lib/platform/src/scratch.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        }),
+    });
+    platform_test_step.dependOn(&b.addRunArtifact(scratch_tests).step);
     platform_test_step.dependOn(&platform_tests.unit.step);
     if (platform_tests.process) |process| platform_test_step.dependOn(process);
     platform_test_step.dependOn(&platform_tests.one_shot_unit.step);
@@ -1126,7 +1136,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     aws_tests_mod.addImport("httpx", httpx_mod);
     aws_tests_mod.addImport("antfly_cancellation", cancellation_mod);
     aws_tests_mod.addImport("antfly_platform", platform_mod);
-    const aws_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = aws_tests_mod });
+    const aws_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = aws_tests_mod,
+        .filters = antfly_tests_build.selectTestFilters(b, &.{}),
+    });
     b.step("aws-credentials-test", "Test shared AWS discovery and credential cache ownership")
         .dependOn(&b.addRunArtifact(aws_tests).step);
     const cache_budget_mod = b.createModule(.{

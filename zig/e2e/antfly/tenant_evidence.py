@@ -38,16 +38,16 @@ def _timestamp(value):
 
 def read_key(key_path):
     try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
         from cryptography.hazmat.primitives.serialization import load_pem_public_key
     except ImportError as error:
         raise ValueError(
-            "use uv run --with cryptography to verify signed records"
+            "use uv run --with 'cryptography>=51' to verify signed records"
         ) from error
 
     key = load_pem_public_key(key_path.read_bytes())
-    if not isinstance(key, Ed25519PublicKey):
-        raise TypeError("expected an Ed25519 public key")
+    if not isinstance(key, MLDSA87PublicKey):
+        raise TypeError("expected an ML-DSA-87 public key")
     return key
 
 
@@ -56,7 +56,9 @@ def signed_record(key, path, kind):
 
     data = path.read_bytes()
     try:
-        key.verify(Path(str(path) + ".sig").read_bytes(), data)
+        key.verify(
+            Path(str(path) + ".sig").read_bytes(), data, context=kind.encode("ascii")
+        )
     except InvalidSignature as error:
         raise ValueError(f"signature rejected for {path}") from error
     record = json.loads(data, object_pairs_hook=_unique_object)
@@ -66,12 +68,12 @@ def signed_record(key, path, kind):
 
 
 def load_signer(path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
     key = load_pem_private_key(path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise TypeError("expected an Ed25519 signing key")
+    if not isinstance(key, MLDSA87PrivateKey):
+        raise TypeError("expected an ML-DSA-87 signing key")
     return key
 
 
@@ -82,7 +84,9 @@ def kind(name, local_processes=False):
 
 def write_record(path, record, signer):
     raw = (json.dumps(record, indent=2, allow_nan=False) + "\n").encode()
-    signature = signer.sign(raw) if signer else None
+    signature = (
+        signer.sign(raw, context=record["kind"].encode("ascii")) if signer else None
+    )
     with path.open("xb") as output:
         output.write(raw)
     if signature:

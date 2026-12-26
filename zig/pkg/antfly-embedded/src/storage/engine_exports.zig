@@ -23,7 +23,7 @@ fn portableExportToWriterWithOptions(alloc: Allocator, store: *@import("docstore
     var receiving_writer = writer.receive();
     var spool_receiver: ?@import("antfly_runtime_abi").io_abi.Receiver = if (options.spool) |spool| spool.io.receive() catch |err| return .{ .failure = .init(@errorName(err)) } else null;
     var received_options = options.value;
-    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .file = options.spool.?.file };
+    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .directory = options.spool.?.directory, .max_bytes = options.spool.?.max_bytes };
     @import("portable_backup.zig").exportPortableToWriterWithOptions(alloc, store, receiving_writer.writer(), received_options) catch |err| return .{ .failure = .init(@errorName(err)) };
     receiving_writer.finish() catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };
@@ -1165,6 +1165,10 @@ fn split(self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir
     return .{ .value = self.split(curr_range, split_key, dest_dir1, dest_dir2, prepare_only) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn splitWithOptions(self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir1: []const u8, dest_dir2: []const u8, options: DB.SplitOptions) engine.Outcome(void) {
+    return .{ .value = self.splitWithOptions(curr_range, split_key, dest_dir1, dest_dir2, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn drainSnapshotMaintenance(self: *DB, deadline_ns: u64) engine.Outcome(void) {
     return .{ .value = self.drainSnapshotMaintenance(deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1181,7 +1185,7 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     var receiving_writer = writer.receive();
     var spool_receiver: ?@import("antfly_runtime_abi").io_abi.Receiver = if (options.spool) |spool| spool.io.receive() catch |err| return .{ .failure = .init(@errorName(err)) } else null;
     var received_options = options.value;
-    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .file = options.spool.?.file };
+    if (spool_receiver) |*receiver| received_options.spool = .{ .io = receiver.io(), .directory = options.spool.?.directory, .max_bytes = options.spool.?.max_bytes };
     self.exportBackupCohortPortable(handle, receiving_writer.writer(), received_options, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) };
     receiving_writer.finish() catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = {} };
@@ -1199,12 +1203,21 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
     return .{ .value = DB.restoreSnapshotToStagedGeneration(staged_generation, alloc, snapshot_root, path, opts) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn restoreIdentityPreservingSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions, expected_namespace: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
     return .{ .value = DB.restoreIdentityPreservingSnapshotToStagedGeneration(staged_generation, alloc, snapshot_root, path, opts, expected_namespace) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn restoreEncryptedDatabasePathToDirectory(alloc: Allocator, io: native.IoBorrow, options: @import("../capi/db.zig").EncryptedDirectoryRestore) engine.Outcome(void) {
+    var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = @import("../capi/db.zig").restoreEncryptedDatabasePathToDirectory(alloc, receiver.io(), options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn materializeRestoreSourceDecoder(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: Allocator, io: native.IoBorrow, path: []const u8, opts: db.OpenOptions, plan: @import("restore_decoder_contract.zig").Plan) engine.Outcome(void) {
@@ -2077,6 +2090,11 @@ fn importPortableRestoreFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Alloc
     return .{ .value = self.importPortableRestoreFileIntoUnpublishedEmpty(alloc, receiver.io(), file, file_size, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace, source_sha256: ?[32]u8) engine.Outcome(void) {
+    var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmpty(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
     const received_io = receiver.io();
@@ -2590,6 +2608,12 @@ const aggregation_descriptor: aggregation_contract.Descriptor = .{
 fn getAggregationDescriptor() callconv(.c) *const aggregation_contract.Descriptor {
     return &aggregation_descriptor;
 }
+const publication_lease = @import("db/generation_lifecycle.zig").PublicationLeaseBoundary;
+const publication_lease_descriptor: publication_lease.Descriptor = .{ .dispatch = engine.Boundary.local_dispatch };
+fn getPublicationLeaseDescriptor() callconv(.c) *const publication_lease.Descriptor {
+    return &publication_lease_descriptor;
+}
+
 fn getCAllocator() callconv(.c) ?*const Allocator {
     if (comptime @import("builtin").link_libc) return &std.heap.c_allocator;
     return null;
@@ -2631,6 +2655,7 @@ comptime {
     @export(&errorDetail, .{ .name = "antfly_storage_error_detail_v1", .visibility = .hidden });
     @export(&setError, .{ .name = "antfly_storage_error_set_v1", .visibility = .hidden });
     @export(&getAggregationDescriptor, .{ .name = "antfly_storage_engine_get_aggregation_descriptor_v1", .visibility = .hidden });
+    @export(&getPublicationLeaseDescriptor, .{ .name = "antfly_storage_engine_get_publication_lease_descriptor_v1", .visibility = .hidden });
     @export(&getDescriptor, .{ .name = "antfly_storage_engine_get_descriptor_v37", .visibility = .hidden });
     @export(&getCAllocator, .{ .name = "antfly_storage_engine_c_allocator_v1", .visibility = .hidden });
 }

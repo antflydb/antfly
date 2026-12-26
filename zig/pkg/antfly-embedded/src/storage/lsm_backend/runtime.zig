@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
@@ -1186,6 +1187,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         test_seek_sources: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
         current_visible_source: ?usize = null,
         upper_bound: ?[]const u8 = null,
+        forward_positions_stale: bool = false,
         backend_locked: bool = false,
         record_scan_value_stats: bool = true,
         keys_only: bool = false,
@@ -1432,6 +1434,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn setUpperBound(self: *@This(), upper: ?[]const u8) void {
+            // A bounded seek can omit entire runs and blocks. Replacing
+            // that borrowed bound (including clearing it between prefixes)
+            // invalidates the heap's proof that all sources are positioned.
+            // Retain the current key so next() resumes strictly after it.
+            if (self.upper_bound != null) self.forward_positions_stale = true;
             self.upper_bound = upper;
         }
 
@@ -1451,8 +1458,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn next(self: *@This()) !?backend_adapter.Entry {
-            if (self.current_key == null) return null;
-            try self.advanceForwardSources();
+            const key = self.current_key orelse return null;
+            if (self.forward_positions_stale)
+                try self.initForwardPositions(key, false)
+            else
+                try self.advanceForwardSources();
             const entry = try self.selectVisibleForward();
             self.current_key = if (entry) |e| e.key else null;
             return entry;
@@ -1466,7 +1476,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         pub fn seekAtOrAfter(self: *@This(), key: []const u8) !?backend_adapter.Entry {
             const restart = if (comptime builtin.is_test) self.test_full_forward_seek else false;
-            if (!restart and self.current_key != null) {
+            if (!restart and !self.forward_positions_stale and self.current_key != null) {
                 const current = self.current_key.?;
                 if (byte_copy.orderBytes(key, current) != .lt) {
                     try self.skipForwardTo(key);
@@ -1524,6 +1534,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 try self.setSourceAtOrAfter(source_index, stable_target, inclusive);
             }
             self.rebuildForwardHeap();
+            self.forward_positions_stale = false;
         }
 
         fn selectVisibleForward(self: *@This()) !?backend_adapter.Entry {
@@ -7075,7 +7086,7 @@ fn prepareAsyncPointBlockRead(
 
     backend.recordSharedBlockCacheMiss();
     @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
-    var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
+    var future = try run_reads.storage(backend).?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
         .candidate = candidate,
@@ -7932,7 +7943,7 @@ fn decodeRunTableIndexWithStats(backend: anytype, allocator: Allocator, bytes: [
 
 fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []const u8) !lsm_table_file.TableIndex {
     const start_ns = backend.readStatsNowNs();
-    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(backend.storage.?, allocator, path);
+    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(run_reads.storage(backend).?, allocator, path);
     backend.recordTableIndexLoad(backend.readStatsElapsedNs(start_ns));
     return try loaded;
 }
@@ -7942,8 +7953,8 @@ fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []co
     @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
     const ranges = @import("../projection_ranges.zig");
     const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
-        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
-    else if (ranges.supported)
+        run_reads.storage(backend).?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported and run_reads.view(backend) == null)
         ranges.read(backend, allocator, path, absolute_offset, len)
     else
         backend.readRunRangeAlloc(allocator, path, absolute_offset, len);

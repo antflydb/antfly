@@ -32,6 +32,16 @@ func TestParseBackupMetadataUnavailableResponses(t *testing.T) {
 		assertTypedVariant func(*testing.T, BackupMetadataUnavailable)
 	}{
 		{
+			name: "decoder",
+			body: `{"code":"backup_decoder_unavailable","error":"backup decoder unavailable","message":"check voter health"}`,
+			assertTypedVariant: func(t *testing.T, value BackupMetadataUnavailable) {
+				decoded, err := value.AsBackupDecoderUnavailableError()
+				if err != nil || decoded.Code != BackupDecoderUnavailableErrorCodeBackupDecoderUnavailable {
+					t.Fatalf("decoder response = %+v, err = %v", decoded, err)
+				}
+			},
+		},
+		{
 			name:       "capability",
 			body:       `{"code":"metadata_capability_unavailable","error":"metadata capability unavailable","message":"upgrade metadata nodes","required_capability":"linearizable_snapshot","retryable":true,"retry_after_ms":5000}`,
 			retryAfter: "5",
@@ -67,7 +77,9 @@ func TestParseBackupMetadataUnavailableResponses(t *testing.T) {
 			newResponse := func() *http.Response {
 				header := http.Header{
 					"Content-Type": []string{"application/json"},
-					"Retry-After":  []string{test.retryAfter},
+				}
+				if test.retryAfter != "" {
+					header.Set("Retry-After", test.retryAfter)
 				}
 				if test.notLeader != "" {
 					header.Set("X-Antfly-Metadata-Not-Leader", test.notLeader)
@@ -86,9 +98,12 @@ func TestParseBackupMetadataUnavailableResponses(t *testing.T) {
 			if response.JSON503 == nil || response.Headers503 == nil {
 				t.Fatal("typed 503 response was not decoded")
 			}
-			expectedRetryAfter, err := strconv.Atoi(test.retryAfter)
-			if err != nil {
-				t.Fatalf("parse Retry-After fixture: %v", err)
+			expectedRetryAfter := 0
+			if test.retryAfter != "" {
+				expectedRetryAfter, err = strconv.Atoi(test.retryAfter)
+				if err != nil {
+					t.Fatalf("parse Retry-After fixture: %v", err)
+				}
 			}
 			if response.Headers503.RetryAfter != expectedRetryAfter {
 				t.Fatalf("Retry-After = %d", response.Headers503.RetryAfter)
@@ -112,18 +127,38 @@ func TestParseBackupMetadataUnavailableResponses(t *testing.T) {
 				t.Fatalf("table backup metadata leader header = %q", tableResponse.Headers503.XAntflyMetadataNotLeader)
 			}
 			test.assertTypedVariant(t, *tableResponse.JSON503)
+
+			scoped, err := ParseBackupNamespaceTableResponse(newResponse())
+			if err != nil || scoped.JSON503 == nil || scoped.Headers503 == nil {
+				t.Fatalf("namespace backup 503 was not decoded: %v", err)
+			}
+			if scoped.Headers503.RetryAfter != expectedRetryAfter || scoped.Headers503.XAntflyMetadataNotLeader != test.notLeader {
+				t.Fatalf("namespace backup headers = %+v", scoped.Headers503)
+			}
+			test.assertTypedVariant(t, *scoped.JSON503)
 		})
 	}
 }
 
 func TestParseTableBackupAmbiguousConflict(t *testing.T) {
-	response, err := ParseBackupTableResponse(&http.Response{
-		StatusCode: http.StatusConflict,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body: io.NopCloser(strings.NewReader(
-			`{"code":"backup_outcome_ambiguous","error":"backup outcome is ambiguous; inspect the backup id before retrying","message":"backup outcome is ambiguous; inspect the backup id and artifact id before retrying","retryable":false,"backup_id":"snap","artifact_backup_id":"generation-7"}`,
-		)),
-	})
+	newConflict := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusConflict,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"code":"backup_outcome_ambiguous","error":"backup outcome is ambiguous; inspect the backup id before retrying","message":"backup outcome is ambiguous; inspect the backup id and artifact id before retrying","retryable":false,"backup_id":"snap","artifact_backup_id":"generation-7"}`,
+			)),
+		}
+	}
+	scoped, err := ParseBackupNamespaceTableResponse(newConflict())
+	if err != nil || scoped.JSON409 == nil {
+		t.Fatalf("namespace backup conflict was not decoded: %v", err)
+	}
+	outcome, err := scoped.JSON409.AsBackupOutcomeAmbiguousConflict()
+	if err != nil || outcome.BackupId != "snap" || outcome.ArtifactBackupId != "generation-7" {
+		t.Fatalf("namespace backup conflict = %+v, err = %v", outcome, err)
+	}
+	response, err := ParseBackupTableResponse(newConflict())
 	if err != nil {
 		t.Fatalf("parse table backup conflict: %v", err)
 	}

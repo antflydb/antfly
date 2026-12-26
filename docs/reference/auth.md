@@ -1550,6 +1550,22 @@ after the SDK succeeds and the output is durably flushed and closed.
   exactly the same file after an interruption. Use `FollowTenantLog`
   with the saved cursor for subsequent replication.
 
+**Migrating an in-memory archive.** Use
+`sdk.MigrateTenantBackup(ctx, writer, archive, tenantID, source, key, sourceSHA256)`
+to convert a complete plaintext archive from `BackupTenantDocuments`
+or `AdvanceTenantBackup` into the encrypted `WriteTenantSnapshot` format.
+Supply the trusted lowercase SHA-256 of the exact input bytes recorded
+at export. The embedded checksum alone cannot establish provenance.
+The SDK validates the tenant, source and checksum before writing the
+first frame. It sorts the keys in memory and preserves the log cursor.
+Keep room for the input and decoded archive. No plaintext staging file
+is required. Clear caller-owned plaintext and key buffers after use.
+
+Discard partial output on any error. Record the ciphertext digest
+separately, verify the durable file with `VerifyTenantBackupInventory`,
+and perform a cold restore before retiring the original. Start a new
+incremental chain from that encrypted file.
+
 **Incremental recovery with bounded memory.** Start with a file from
 `WriteTenantSnapshot`. With source replication permission and
 `raw_changes` enabled on the table and grant, call
@@ -1672,7 +1688,9 @@ including grants created by new provisioning. The Go SDK exposes
 `TenantGrant.GrantEpoch` and retains it when rotating publications.
 
 Ask the current permission issuer to sign the exact UTF-8 bytes of a
-JSON manifest like the one below with its Ed25519 key. Pin its public
+JSON manifest like the one below using pure ML-DSA-87 with ASCII context
+`antfly-grant-recovery-v1`. Live confirmations sign the 64-byte challenge
+with context `antfly-grant-current-v1`. Pin the issuer’s public
 key independently. Supply the recovered table ID and the
 `X-Antfly-Version` of each existing grant to the issuer. The issuer
 chooses the full current grant from its own records, including any
@@ -1714,7 +1732,7 @@ from the current authority using the same envelope. Each entry must
 contain `tenant`, `principal` and the full current `grant` without
 `grant_epoch`. Omit revoked identities and include any contribution
 withdrawals in continuing grants. Supply the target URL, ID and epoch
-independently. Keep the Ed25519 private key on the issuer.
+independently. Keep the ML-DSA-87 private key on the issuer.
 
 ```sh
 uv run zig/scripts/tenant_grant_recovery.py proposal.json \
@@ -1755,10 +1773,16 @@ identities through the normal issuer path.
 
 For recoveries that must observe changes during reissue, run
 `zig/scripts/tenant_grant_authority.py` on a separate issuer. Keep its
-SQLite database, its directory and its Ed25519 private key private to
+SQLite database, its directory and its ML-DSA-87 private key private to
 the permission administrator. Use one database and key per grant domain.
 Maintain this database independently of cluster backups. Rolling it
 back could revive old decisions and permit reuse of an epoch.
+
+Live confirmation requires ML-DSA-87 for both loaded key objects and PEM
+files. Preserve the 64-byte challenge (32-byte manifest digest and 32-byte
+nonce) and the 4,627-byte signature through any TLS proxy. Send one
+explicit Content-Length in each direction and disable chunked transfer
+encoding for this endpoint.
 
 Initialize once with the highest epoch ever assigned in this domain.
 Supply a complete `approved.json` from your permission system. It has
@@ -1814,7 +1838,7 @@ list requires a higher epoch. The earlier expiry of the proposal and approvals w
 
 The confirmation service listens on `127.0.0.1`. Use a private HTTPS
 reverse proxy on the issuer to forward `POST /current` to it. Preserve
-the 64-byte request and response bodies and their content lengths.
+the 64-byte request, 4,627-byte response and their content lengths.
 Transfer the signed list and detached signature to the recovery
 host. There, set `ANTFLY_RECOVERY_PASSWORD` and use the pinned public key.
 
@@ -1829,8 +1853,10 @@ uv run zig/scripts/tenant_grant_recovery.py current.json \
 Live manifests require the confirmation URL. The client sends a digest
 and fresh random challenge over a separate connection without database
 credentials. It verifies the signed answer at startup, immediately
-before each commit and after the last readback. An unreachable issuer,
-a changed decision, a stale answer or an expired list stops recovery.
+before each commit and after the last readback. It checks the local
+manifest, signature and issuer public key on both sides of each request.
+An unreachable issuer, a changed decision, a stale answer or an expired
+list stops recovery.
 Keep the target private if any check fails.
 
 On the issuer, use `revoke` to remove one principal or supply
@@ -2460,8 +2486,11 @@ Dense or high-dimensional collections can hit memory limits first. The
 original `SEARCH TENANT` command retains its 4,095-row limit.
 
 Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
-same cluster, one bearer credential and a per-host timeout. Its two
-search methods retry a failed connection or retryable service error
+same cluster, one bearer credential and a per-host timeout. A nil transport
+requires TLS 1.3 and hybrid ML-KEM key exchange on every attempt. If you
+supply a transport, you control its TLS policy and connection lifetime.
+The tenant indexer and the authorizer's upstream HTTPS connection use
+the same hybrid requirement. Both reader search methods retry a failed connection or retryable service error
 on the next endpoint. They do not replay writes, authorization denials
 or quota errors. Redirects are disabled. Failover can observe newer data
 or a newer grant. Each host independently authorizes the new attempt.
@@ -2973,14 +3002,15 @@ target deployment's results for provisioning decisions.
 
 Use `--qualify-deployment controller.pem` for a run that requires an
 independent controller's signed inventory and fault records. Obtain the
-controller's Ed25519 public key over a trusted channel. The private key
+controller's ML-DSA-87 public key over a trusted channel. The private key
 stays with the controller. Sign the exact bytes of each JSON file and
-place the raw 64-byte detached signature beside it, for example
+use the exact ASCII `kind` value as the ML-DSA-87 context. Place the
+raw 4,627-byte detached signature beside it, for example
 `inventory.json.sig` and `events.json.sig`. Keep the signed files with
 the report. For an independently verifiable report, also include
 `revision` in the signed inventory envelope. Use the deployed commit or
 immutable build digest. Supply `--report-signing-key` as shown below with
-a separate Ed25519 private key on the measurement host. Omit this option
+a separate ML-DSA-87 private key on the measurement host. Omit this option
 for unsigned local output. From `zig/`, run
 `uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_capacity.py`
 to exercise the verifier with synthetic records without contacting a cluster.
@@ -3139,7 +3169,8 @@ deployment separately to establish capacity and host fault tolerance.
 
 #### Checking deployed search endpoints
 
-To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
+The probe requires hybrid TLS on both origins and verifies certificates
+against system roots. To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
 to a test reader's bearer credential. Only supply trusted endpoints of
 the same cluster. Save a reference from an isolated dataset as
 `reference.json`. For the single-contribution example above, use
@@ -3407,6 +3438,8 @@ Choose exactly one source in `antfly.oauth.config`.
 | `"jwks_file": "/etc/antfly/issuer.jwks"` | Install a trusted file and replace it atomically. Each login rereads the file and reuses parsed keys only when the file contents match. |
 | `"discovery": true` | Fetch `/.well-known/openid-configuration` below the issuer over HTTPS. The returned issuer must match exactly and `jwks_uri` must have the same host and port. |
 | `"jwks_uri": "https://keys.example.com/jwks"` | Fetch a fixed HTTPS endpoint, including when keys use a different host. |
+
+Discovery and remote key downloads require hybrid TLS by default. The optional `jwks_tls_key_exchange` setting applies to both HTTPS requests. Use `require_hybrid` for the default, `require_mlkem1024` to require SecP384r1MLKEM1024, or `require_mlkem1024_mldsa87` to additionally require ML-DSA-87 server authentication. Omit this setting for local `jwks_file` verification. These policies protect the key download. The OAuth verifier still requires RS256 access tokens.
 
 Remote URLs disallow credentials, queries, fragments and redirects. Configure an absolute `jwks_ca_file` for a private CA. The verifier refreshes on demand after `jwks_refresh_seconds` (60 by default) or for an unknown key ID. Attempts are separated by at least five seconds. A failed refresh can reuse the last successful set only until `jwks_max_age_seconds` (300 by default). Configure 5 ≤ refresh ≤ maximum age ≤ 3600. An empty valid set removes all keys immediately on refresh. Concurrent logins share a single refresh. A usable cached key remains available during refresh. Requests without a matching usable key wait up to seven seconds for the in-flight fetch. Temporary key unavailability returns HTTP 503 or SQLSTATE `57P03`. Invalid credentials still fail authentication. The limit is 128 KiB and 256 keys per set.
 

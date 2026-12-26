@@ -23,6 +23,8 @@ const jobs = local.storage_db_relational_index_owner_job;
 const delivery = jobs.private_claims.delivery;
 const Source = jobs.private_claims.SourceStream;
 const publication = @import("publication.zig");
+const hybrid_proof = @import("../hybrid_proof.zig");
+const keys = local.storage_db_root_signing_identity;
 const Digest = [32]u8;
 pub const max_parts = jobs.private_claims.max_claims;
 // Preserve the full ordinary 128-destination envelope, then account for the
@@ -50,7 +52,8 @@ const quepaxa_prefix_property_bytes: usize = blk: {
     std.json.Stringify.value(.{ .quepaxa_prefix = cut }, .{}, &writer) catch @compileError("QuePaxa prefix exceeds its bounded JSON accounting buffer");
     break :blk writer.buffered().len - 1;
 };
-pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * @as(usize, @max(native_pin_property_bytes, quepaxa_prefix_property_bytes));
+pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * @as(usize, @max(native_pin_property_bytes, quepaxa_prefix_property_bytes)) +
+    max_parts * hybrid_proof.Family.index_target_claim.jsonBytes() + hybrid_proof.Family.index_source_closure.jsonBytes();
 
 pub const Delivered = struct { index: u16, signed: publication.SignedClaimDelivery };
 
@@ -63,10 +66,13 @@ pub const Targets = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         var items: std.ArrayList(Delivered) = .empty;
         var limited = options;
-        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), 128);
+        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            try items.append(alloc, try std.json.innerParse(Delivered, alloc, source, limited));
+            const item = try std.json.innerParse(Delivered, alloc, source, limited);
+            // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
+            if (item.signed.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
+            try items.append(alloc, item);
         }
         _ = try source.next();
         return .{ .items = try items.toOwnedSlice(alloc) };
@@ -105,10 +111,13 @@ pub const Parts = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         var items: std.ArrayList(Part) = .empty;
         var limited = options;
-        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), 128);
+        limited.max_value_len = @min(options.max_value_len orelse std.math.maxInt(usize), publication.SignedClaimDelivery.signature_bytes);
         while (try source.peekNextTokenType() != .array_end) {
             if (items.items.len >= max_parts) return error.LengthMismatch;
-            try items.append(alloc, try std.json.innerParse(Part, alloc, source, limited));
+            const item = try std.json.innerParse(Part, alloc, source, limited);
+            // Borrowed unescaped JSON strings bypass the scanner's allocation limit.
+            if (item.target.claim_mldsa87) |bytes| if (bytes.len > limited.max_value_len.?) return error.ValueTooLong;
+            try items.append(alloc, item);
         }
         _ = try source.next();
         return .{ .items = try items.toOwnedSlice(alloc) };
@@ -195,11 +204,49 @@ pub const Data = struct {
 pub const Owned = struct {
     alloc: std.mem.Allocator,
     data: Data,
+    closure_mldsa87: ?[]const u8 = null,
+
+    pub fn countersign(self: *Owned, proof: publication.RootProof, pq: *const keys.PqIdentity) !void {
+        if (self.closure_mldsa87 != null) return error.InvalidPrivateIndexClaimReceipt;
+        const logical = try self.data.digest();
+        self.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, self.alloc, pq, proof, logical, logical);
+    }
+
+    pub fn clearSignature(self: *Owned) void {
+        if (self.closure_mldsa87) |bytes| self.alloc.free(bytes);
+        self.closure_mldsa87 = null;
+    }
+
+    pub fn signed(self: *const Owned, proof: publication.RootProof) Signed {
+        return .{ .data = self.data, .proof = proof, .closure_mldsa87 = self.closure_mldsa87 };
+    }
+
     pub fn deinit(self: *Owned) void {
+        self.clearSignature();
+        for (self.data.parts.items) |part| part.target.freeCountersignature(self.alloc);
         self.alloc.free(self.data.parts.items);
         self.* = undefined;
     }
 };
+
+/// Retain detached signatures independently of the decoded transport arena.
+pub fn own(alloc: std.mem.Allocator, data: Data) !Owned {
+    const parts = try alloc.dupe(Part, data.parts.items);
+    errdefer alloc.free(parts);
+    return ownParts(alloc, data, parts);
+}
+
+fn ownParts(alloc: std.mem.Allocator, data: Data, parts: []Part) !Owned {
+    var count: usize = 0;
+    errdefer for (parts[0..count]) |part| part.target.freeCountersignature(alloc);
+    for (parts) |*part| {
+        part.target = try part.target.clone(alloc);
+        count += 1;
+    }
+    var result = data;
+    result.parts.items = parts;
+    return .{ .alloc = alloc, .data = result };
+}
 
 pub fn prepare(alloc: std.mem.Allocator, read: *const native.SourceRead, routes: *const delivery.Subset, request: Request, context: local.api_operation.RequestContext) !Owned {
     try context.ensureActive();
@@ -229,12 +276,31 @@ pub fn prepare(alloc: std.mem.Allocator, read: *const native.SourceRead, routes:
     for (used[0..routes.targets.len]) |present| if (!present) return error.InvalidPrivateIndexClaimReceipt;
     const data: Data = .{ .source = read.binding, .header = batch.header, .routes_digest = routes.digest, .parts = .{ .items = parts } };
     _ = try data.digest();
-    return .{ .alloc = alloc, .data = data };
+    return ownParts(alloc, data, parts);
 }
 
 pub const Signed = struct {
     data: Data,
     proof: publication.RootProof,
+    closure_mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return hybrid_proof.Family.index_source_closure.skipAbsent(self, field);
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("../store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn commitment(self: Signed) !Digest {
+        const legacy = try self.proof.commitment(try self.data.digest());
+        return hybrid_proof.deliveryCommitment(.index_source_closure, legacy, self.closure_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+
+    pub fn requireVerifier(self: Signed, public: ?*const keys.PqPublicKey) !void {
+        hybrid_proof.requireVerifier(self.closure_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
+    }
+
     pub fn hasQuePaxaPrefix(self: Signed) bool {
         if (self.proof.quepaxa_prefix != null) return true;
         for (self.data.parts.items) |part| if (part.target.proof.quepaxa_prefix != null) return true;
@@ -245,6 +311,6 @@ pub const Signed = struct {
         if (self.proof.quepaxa_prefix) |prefix| if (!prefix.covers(try self.data.header.orderedPosition())) return error.InvalidPrivateIndexClaimReceipt;
         if ((self.proof.authority == .native) != (self.data.source.authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (publication.NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
-        self.proof.verify(try self.data.digest()) catch return error.InvalidPrivateIndexClaimReceipt;
+        hybrid_proof.verifyDelivery(.index_source_closure, self.proof, try self.data.digest(), self.closure_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 };

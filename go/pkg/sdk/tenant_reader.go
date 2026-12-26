@@ -35,17 +35,24 @@ type TenantReader struct {
 	preferred atomic.Uint32
 	closed    atomic.Bool
 	timeout   time.Duration
+	owned     *http.Client
 }
 
 // NewTenantReader authenticates every attempt with the same bearer token.
+// A nil transport requires hybrid TLS. A supplied transport owns TLS policy.
 // Hosts are trusted operator configuration, never supplied by a query.
 func NewTenantReader(hosts []string, transport http.RoundTripper, token string, perHost time.Duration) (*TenantReader, error) {
 	token = strings.TrimSpace(token)
 	if len(hosts) == 0 || len(hosts) > 16 || token == "" || perHost <= 0 {
 		return nil, errors.New("invalid tenant reader configuration")
 	}
-	h := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	reader := &TenantReader{timeout: perHost}
+	h := &http.Client{Transport: transport}
+	if transport == nil {
+		h = NewHybridTLSHTTPClient(nil)
+		reader.owned = h
+	}
+	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	seen := map[string]bool{}
 	for _, host := range hosts {
 		u, err := url.Parse(host)
@@ -73,6 +80,9 @@ func (r *TenantReader) Close() error {
 	var err error
 	for _, client := range r.clients {
 		err = errors.Join(err, client.Close())
+	}
+	if r.owned != nil {
+		r.owned.CloseIdleConnections()
 	}
 	return err
 }

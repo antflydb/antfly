@@ -50,7 +50,7 @@ pub const Capture = struct {
     allocator: ?std.mem.Allocator = null,
     checked: bool = false,
     selected: ?publication.Authority = null,
-    documents: std.StringHashMapUnmanaged(void) = .empty,
+    documents: std.StringHashMapUnmanaged(bool) = .empty,
     artifacts: std.StringHashMapUnmanaged(void) = .empty,
     artifact_owners: std.StringHashMapUnmanaged(void) = .empty,
     raft_marker: ?[16]u8 = null,
@@ -318,6 +318,8 @@ pub const Capture = struct {
         errdefer alloc.free(document);
         const result = try self.documents.getOrPut(alloc, document);
         if (result.found_existing) alloc.free(document);
+        if (!result.found_existing) result.value_ptr.* = false;
+        if (value == null and keys.isStoredDocumentRowKey(key)) result.value_ptr.* = true;
     }
 
     /// Collect the final topology-relevant preimages and afterimages from
@@ -545,11 +547,27 @@ pub const Capture = struct {
         // helpers. Keep projection frontiers in this same writer transaction.
         // An unsequenced mutation invalidates the shortcut conservatively.
         if (self.documents.count() != 0) try stageReplayFrontier(txn, &keys.primary_source_revision_key, replay_sequence);
-        var iter = self.documents.keyIterator();
-        while (iter.next()) |document| {
+        const Layout = @import("db/artifact_coverage_layout.zig").Layout;
+        var layout: ?Layout = null;
+        defer if (layout) |*value| value.deinit();
+        var iter = self.documents.iterator();
+        while (iter.next()) |entry| {
+            const document = entry.key_ptr;
             try txn.put(&publication.inputRevisionKey(expected.namespace, document.*), &encoded);
             try txn.put(&publication.materializationRevisionKey(expected.namespace, document.*), &materialization);
             _ = try @import("db/artifact_producer_obligations.zig").mark(self.allocator orelse return error.ArtifactCatalogCorrupt, txn, expected, document.*, position);
+            if (entry.value_ptr.*) {
+                // A delete can be followed by a replacement in this same
+                // transaction. Validate absence of both row representations.
+                const alloc = self.allocator orelse return error.ArtifactCatalogCorrupt;
+                const tombstone = publication.capturePrimaryTombstoneSource(alloc, txn, expected.namespace, document.*) catch |err| switch (err) {
+                    error.EnrichmentSourceChanged => continue,
+                    else => return err,
+                };
+                defer alloc.free(tombstone.document_key);
+                if (layout == null) layout = try Layout.prepare(alloc, try @import("db/artifact_inventory.zig").catalogs(txn), expected);
+                try layout.?.retire(alloc, txn, tombstone.document_key);
+            }
         }
         var invalidated = self.invalidate_empty_windows.keyIterator();
         while (invalidated.next()) |key| txn.delete(key) catch |err| switch (err) {
@@ -847,6 +865,22 @@ test "ordered artifact inventory input capture requires same transaction authori
 
         // A direct physical primary deletion, outside a DB append helper,
         // still fences consumers at its exact replay sequence.
+        // No embedding artifact exists for a skipped source. The primary
+        // delete must withdraw its credit even without a producer mutation.
+        const inventory = @import("db/artifact_inventory.zig");
+        const epoch = @import("db/artifact_coverage_epoch.zig");
+        const catalog = "AIDX\x02\x00\x00\x00\x01\x00\x00\x00" ++
+            "\x01\x00\x00\x00g\x01\x02\x00\x00\x00{}\x07\x00\x00\x00\x00\x00\x00\x00";
+        try txn.put(inventory.index_key, catalog);
+        var layout = try @import("db/artifact_coverage_layout.zig").Layout.prepare(alloc, .{ .indexes = catalog }, active);
+        defer layout.deinit();
+        try std.testing.expect(try layout.initializeEmpty(&txn));
+        const skip_key = try epoch.marker(alloc, active, "g", 7, "doc");
+        defer alloc.free(skip_key);
+        const skip_count = try epoch.counter(alloc, active, "g", 7, "skipped");
+        defer alloc.free(skip_count);
+        try txn.put(skip_key, "skipped");
+        try txn.put(skip_count, &.{ 2, 0, 0, 0, 0, 0, 0, 0 });
         var deletion: Capture = .{};
         defer deletion.deinit(alloc);
         std.mem.writeInt(u64, &replay_next, 44, .little);
@@ -862,6 +896,9 @@ test "ordered artifact inventory input capture requires same transaction authori
             try deletion.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
         }
         try deletion.stage(&txn, false);
+        try std.testing.expectError(error.NotFound, txn.get(skip_key));
+        try layout.retire(alloc, &txn, "doc");
+        try std.testing.expectEqual(@as(u64, 1), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(skip_count)));
         try std.testing.expectEqual(@as(u64, 43), std.mem.readInt(u64, (try txn.get(&keys.primary_source_revision_key))[0..8], .big));
         // The earlier unsequenced write to the same stream revoked its
         // marker; a later primary event cannot manufacture that proof.
@@ -870,6 +907,9 @@ test "ordered artifact inventory input capture requires same transaction authori
         // An unsequenced replacement must revoke the scoped shortcut.
         var replacement: Capture = .{};
         defer replacement.deinit(alloc);
+        try txn.put(skip_key, "skipped");
+        try txn.put(skip_count, &.{ 2, 0, 0, 0, 0, 0, 0, 0 });
+        try replacement.touch(alloc, &txn, document, null);
         try replacement.touch(alloc, &txn, document, "replacement");
         try txn.put(document, "replacement");
         if (kind == .raft) {
@@ -879,6 +919,8 @@ test "ordered artifact inventory input capture requires same transaction authori
             try replacement.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
         }
         try replacement.stage(&txn, false);
+        try std.testing.expectEqualStrings("skipped", try txn.get(skip_key));
+        try std.testing.expectEqual(@as(u64, 2), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(skip_count)));
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
 
         // Seed-only replacement and removal leave the primary row unchanged.

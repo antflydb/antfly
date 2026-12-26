@@ -90,13 +90,24 @@ pub fn applyCallback(ctx: *anyopaque, record: record_mod.RecordView) !void {
 /// Preserve envelope provenance precedence after version-specific validation.
 /// DB receives one receipt rather than interpreting the wire's optional fields.
 pub fn normalizeBatch(payload: effects.BatchMutationPayload) !@import("replicated_mutation.zig").Batch {
+    if (payload.dag_authority_activation) |frame| return .{ .request = .{}, .dag_authority_activation = frame };
+    if (payload.dag_authority_terminal) |frame| return .{ .request = .{}, .dag_authority_terminal = frame };
+    if (payload.dag_receipt_release) |frame| return .{ .request = .{}, .dag_receipt_release = frame };
+    if (payload.dag_authority_vote) |frame| return .{ .request = .{}, .dag_authority_vote = frame };
+    if (payload.dag_publication_preseal_abort) |frame| return .{ .request = .{}, .dag_publication_preseal_abort = frame };
+    if (payload.dag_publication_resolution) |frame| return .{ .request = .{}, .dag_publication_resolution = frame };
+    if (payload.dag_publication_activation) |frame| return .{ .request = .{}, .dag_publication_activation = frame };
+    if (payload.dag_publication_seal) |frame| return .{ .request = .{}, .dag_publication_seal = frame };
+    if (payload.context_dependency_effects) |frame| {
+        return .{ .request = .{}, .context_dependency_effects = frame };
+    }
     if (payload.index_owner_control) |frame| {
         try effects.validateIndexOwnerPayload(payload);
         return .{ .request = .{}, .index_owner_control = frame, .receipt = .{ .native = frame.position } };
     }
-    return .{ .request = payload.request, .receipt = if (payload.native_topology_position) |position|
+    return .{ .request = payload.request, .journaled_finalize_outcome = payload.journaled_finalize_outcome, .accepted_inherited_publication = payload.accepted_inherited_publication != null, .receipt = if (payload.native_topology_position) |position|
         .{ .native = position }
-    else if (payload.ordinary_raft_entry orelse payload.artifact_publication_raft_entry orelse payload.artifact_publication_transport_raft_entry orelse payload.merge_proof_adoption_raft_entry orelse payload.artifact_catalog_raft_entry orelse payload.initial_child_raft_entry orelse payload.graph_retirement_raft_entry orelse payload.restore_generation_admission_raft_entry) |entry|
+    else if (payload.ordinary_raft_entry orelse payload.artifact_publication_raft_entry orelse payload.artifact_publication_transport_raft_entry orelse payload.merge_proof_adoption_raft_entry orelse payload.artifact_catalog_raft_entry orelse payload.initial_child_raft_entry orelse payload.graph_retirement_raft_entry orelse payload.restore_generation_admission_raft_entry orelse payload.dag_source_fence_raft_entry) |entry|
         .{ .ordered = entry }
     else if (payload.request.online_source != null)
         .{ .online_source = payload.online_source_applied_index orelse return error.InvalidOnlineSourceCommand }

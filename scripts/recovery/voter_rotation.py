@@ -1,0 +1,730 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile the approved stopped-voter roster with detached audit evidence."""
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import consensus_rotation
+from .consensus_rotation import RotatedConsensus
+from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
+from .index_controls import WAL_CONTROLS
+from .evidence import (
+    check_catalog_generation,
+    validate_data_root,
+    validate_voter_generation,
+    frozen_checkpoint,
+    mutable_table_primary,
+    string_set,
+    unique_fields,
+)
+from .key_dependency import EnvelopeDependency
+from .replica_directories import (
+    raft_catalog_mount_digest,
+    raft_catalog_stores,
+    replica_table_path,
+    transaction_sessions,
+    table_directories,
+    table_owners,
+)
+from .replica_roster import planned_node
+from .quepaxa import (
+    DataLineage,
+    catalog_targets,
+    metadata_mount_digest,
+    consensus_mount_digest,
+)
+
+
+def validate_pins(pins, base, seen):
+    if not isinstance(pins, list) or not pins:
+        raise ValueError("missing voter rotation pins")
+    for pin in pins:
+        if not isinstance(pin, dict) or pin.keys() != {
+            "root",
+            "plan",
+            "plan_sha256",
+            "completion",
+            "completion_sha256",
+        }:
+            raise ValueError("invalid voter rotation pins")
+        root = Path(pin["root"])
+        if not root.is_absolute() or ".." in root.parts or root in seen:
+            raise ValueError("invalid or repeated voter rotation root")
+        seen.add(root)
+        for document in ("plan", "completion"):
+            if (
+                not isinstance(pin[document], str)
+                or not pin[document].strip()
+                or not DIGEST.fullmatch(pin[document + "_sha256"])
+            ):
+                raise ValueError("invalid voter rotation document pin")
+            pin[document] = (base / pin[document]).absolute()
+
+
+def rotation_document(pin, field, read):
+    raw = read(pin[field])
+    if hashlib.sha256(raw).hexdigest() != pin[field + "_sha256"]:
+        raise ValueError("voter rotation document changed")
+    value = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("invalid voter rotation document")
+    return value
+
+
+def _owners(plan):
+    identity = plan["root_id"]
+    groups = plan["groups"]
+    if (
+        type(plan["version"]) is not int
+        or plan["version"] != 2
+        or not re.fullmatch("[0-9a-f]{32}", identity)
+        or not int(identity, 16)
+        or not isinstance(groups, list)
+        or not groups
+        or any(type(g) is not int or not 0 < g < 2**64 for g in groups)
+        or groups != sorted(set(groups))
+    ):
+        raise ValueError("invalid voter rotation roster")
+    return store_owners(plan["backend"], identity, groups)
+
+
+def _rotation_keys(plan, fingerprints):
+    current = keyring_ids(plan["current"], fingerprints)
+    successor = keyring_ids(plan["successor"], fingerprints)
+    if current == successor:
+        raise ValueError("repeated rotation keyring")
+    if "retained_stores" not in plan and "retained_keyring" not in plan:
+        return frozenset()
+    if not isinstance(plan.get("retained_stores"), dict) or not plan["retained_stores"]:
+        raise ValueError("missing retained voter stores")
+    return keyring_ids(plan.get("retained_keyring"), fingerprints, retained=True)
+
+
+def store_owners(backend, identity, groups):
+    """Derive the same complete roster at execution and fleet verification."""
+    sessions = transaction_sessions(identity)
+    owners = {sessions.path: sessions.owner}
+    for group in groups:
+        for target in table_directories(backend, identity, group):
+            if target.path in owners:
+                raise ValueError("duplicate active voter group")
+            owners[target.path] = target.owner
+    return owners
+
+
+def _retained_owners(plan):
+    """Only frozen copies can be exempted from the live rewrap roster."""
+    retained = plan.get("retained_stores", {})
+    groups = {f"group-{group}": group for group in plan["groups"]}
+    frozen = {}
+    for name, receipt in retained.items():
+        normalized, role = replica_table_path(name)
+        group = groups.get(name.partition("/")[0])
+        if (
+            not isinstance(receipt, dict)
+            or group is None
+            or normalized != name
+            or not role
+            or role.start() != 0
+            or not role["frozen"]
+        ):
+            raise ValueError("unexpected retained voter path")
+        journal = bool(role["journal"])
+        primary = Path(name).parent if journal else Path(name)
+        if mutable_table_primary(primary):
+            if (
+                str(primary) not in retained
+                or str(primary / "change_journal") not in retained
+            ):
+                raise ValueError("incomplete frozen voter pair")
+        elif journal or not frozen_checkpoint(primary):
+            raise ValueError("unexpected retained voter role")
+        elif primary.parent.name.endswith(".generation-images"):
+            # Match the stopped-voter walk: an image belongs to one frozen
+            # import, whose primary and change journal have separate keys.
+            # Installed frozen-archive copies instead live under table-db.
+            source = primary.parent.with_suffix("")
+            if str(source) not in retained:
+                raise ValueError("retained generation image lacks its frozen import")
+        if group not in frozen:
+            frozen[group] = table_owners(
+                plan["backend"], plan["root_id"], group, frozen=True
+            )
+        yield name, frozen[group][journal]
+
+
+@dataclass(frozen=True)
+class RotatedVoter:
+    predecessor: str
+    successor: str
+    plan_sha256: str
+    refs: frozenset[str]
+    history_keys: frozenset[str] = frozenset()
+
+    @property
+    def predecessors(self):
+        return (self.predecessor,)
+
+
+@dataclass(frozen=True)
+class RotatedMetadata:
+    predecessors: frozenset[str]
+    successors: dict[str, str]
+    plan_sha256: str
+    root: Path
+    identity: tuple[int, int]
+    mount_sha256: str
+    voter_generation: str | None = None
+    backend: str = "quepaxa"
+    incarnation: str | None = None
+
+    @property
+    def refs(self):
+        return self.successors.keys()
+
+
+def check_rotation_mounts(rotations, observed):
+    """Use the same scan that verified the envelopes and is rechecked at publication."""
+    for identity, voter in rotations.items():
+        if isinstance(voter, RotatedConsensus):
+            validate_data_root(voter.root, observed, {}, identity)
+            if (
+                observed.get(voter.root, ())[:2] != voter.identity
+                or consensus_mount_digest(voter.root, observed, voter.directories)
+                != voter.mount_sha256
+            ):
+                raise ValueError(
+                    "mounted consensus directories differ from approved rotation"
+                )
+            continue
+        if not isinstance(voter, RotatedMetadata):
+            continue
+        if voter.backend == "raft":
+            mount = raft_catalog_mount_digest(voter.root, observed, identity[1])
+        else:
+            check_catalog_generation(voter.root, observed, voter.voter_generation)
+            mount = metadata_mount_digest(voter.root, observed)
+        if (
+            observed.get(voter.root, ())[:2] != voter.identity
+            or mount != voter.mount_sha256
+        ):
+            raise ValueError(
+                "mounted metadata directories differ from approved rotation"
+            )
+
+
+def member_identity(member):
+    if member.get("data_root_id") is not None:
+        return member["data_root_id"]
+    return ("metadata", planned_node(member))
+
+
+def require_live_roster(rotations, members, *, rolling=None):
+    """One complete, live recovery observation must cover each rotated root."""
+    remaining = dict(rotations)
+    for member in members:
+        node = planned_node(member)
+        voter = remaining.pop(member_identity(member), None)
+        if isinstance(voter, RotatedConsensus):
+            if node != voter.node or member["stores"] != (
+                voter.successors | voter.unchanged
+            ):
+                raise ValueError("consensus recovery differs from approved rotation")
+            continue
+        if isinstance(voter, RotatedMetadata):
+            if voter.backend == "raft" and member.get("cluster") != voter.incarnation:
+                raise ValueError("Raft catalog rotation differs from approved cluster")
+            if member["stores"] != voter.successors:
+                raise ValueError("metadata recovery differs from approved rotation")
+            continue
+        if (
+            node is None
+            or not 0 < node < 2**64
+            or voter is None
+            or member["stores"].keys() != voter.refs
+            or any(key != voter.successor for key in member["stores"].values())
+        ):
+            raise ValueError("recovery member differs from approved voter rotation")
+        if rolling is not None and voter.history_keys:
+            # On-disk frozen generations reopen under the replica provider.
+            # Detached backups elsewhere do not impose a local mount requirement.
+            available = rolling[member["cluster"]]["keyrings"][member["voter"]]
+            if not voter.history_keys <= string_set(available):
+                raise ValueError("restart keyring omits a frozen voter dependency")
+    if remaining:
+        raise ValueError("rotated voter missing from live recovery")
+
+
+@dataclass
+class RotationBindings:
+    """Validated claims from one local rotation scope, excluding retained store IDs."""
+
+    keyrings: dict = field(default_factory=dict)
+    roots: set = field(default_factory=set)
+    stores: set = field(default_factory=set)
+    catalog_generations: dict = field(default_factory=dict)
+    catalog_backends: dict = field(default_factory=dict)
+    data_voters: set = field(default_factory=set)
+    raft_wals: set = field(default_factory=set)
+    placements: dict = field(default_factory=dict)
+
+
+def conflicting_scopes(scopes):
+    """Reject duplicate live identities and inconsistent keyring pins across disks."""
+    owners = {}
+    fingerprints = {}
+    versions_by_identity = {}
+    conflicts = set()
+    for scope, bindings in scopes.items():
+        for kind, ids in (
+            ("root", bindings.roots),
+            ("store", bindings.stores),
+            ("data_voter", bindings.data_voters),
+            ("raft_wal", bindings.raft_wals),
+        ):
+            for identity in ids:
+                previous = owners.setdefault((kind, identity), scope)
+                if previous != scope:
+                    conflicts.update((previous, scope))
+        for kind, claims in (
+            ("catalog", bindings.catalog_generations),
+            ("catalog_backend", bindings.catalog_backends),
+            ("placement", bindings.placements),
+        ):
+            for identity, version in claims.items():
+                versions_by_identity.setdefault((kind, identity), {}).setdefault(
+                    version, set()
+                ).add(scope)
+        for digest, ring in bindings.keyrings.items():
+            fingerprints.setdefault(digest, (ring, set()))[1].add(scope)
+    for versions in versions_by_identity.values():
+        if len(versions) > 1:
+            conflicts.update(*versions.values())
+    # Include later voters that reused a disputed digest, even if they
+    # agreed with its first claimant.
+    for digest, (ring, sources) in fingerprints.items():
+        if any(scopes[scope].keyrings[digest] != ring for scope in sources):
+            conflicts.update(sources)
+    return conflicts
+
+
+def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, fingerprints):
+    """Bind each role to its own approved key change and independent audit."""
+    root = Path(pin["root"])
+    raft = plan.get("backend") == "raft"
+    roles = {"wal", "apply"} if raft else {"wal", "metadata"}
+    ring_roles = {"metadata"} if raft else roles
+    if "voter_generation" in plan:
+        validate_voter_generation(plan["voter_generation"])
+        if plan.get("agent_group") is not None:
+            raise ValueError("unexpected catalog generation on agent rotation")
+    if (
+        plan.keys() - (set() if raft else {"voter_generation"})
+        != {
+            "version",
+            "root",
+            "device",
+            "inode",
+            "incarnation",
+            "node",
+            "backend" if raft else "agent_group",
+            "rings",
+            "payload_generation_sha256",
+            "mount_sha256",
+            "wal_protection",
+            "stores",
+        }
+        or type(plan["version"]) is not int
+        or plan["version"] != 1
+        or plan["root"] != str(root)
+        or any(type(plan[k]) is not int or plan[k] < 0 for k in ("device", "inode"))
+        or not re.fullmatch("[0-9a-f]{32}", plan["incarnation"])
+        or not DIGEST.fullmatch(plan["payload_generation_sha256"])
+        or not DIGEST.fullmatch(plan["mount_sha256"])
+        or plan["inode"] == 0
+        or final.get("pending") != []
+        or final.get("plan_sha256") != pin["plan_sha256"]
+        or not isinstance(plan["rings"], dict)
+        or plan["rings"].keys() != ring_roles
+        or any(
+            not isinstance(rows, dict) or rows.keys() != roles
+            for rows in (
+                plan["stores"],
+                final["stores"],
+                plan["wal_protection"],
+            )
+        )
+    ):
+        raise ValueError("invalid metadata rotation plan or completion")
+    expected = dict(
+        plan, stores=final["stores"], pending=[], plan_sha256=pin["plan_sha256"]
+    )
+    if json.dumps(final, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("metadata completion differs from plan")
+    targets = (
+        raft_catalog_stores(plan["node"])
+        if raft
+        else {
+            t.role: t
+            for t in catalog_targets(
+                plan["node"],
+                plan["incarnation"].encode().hex(),
+                agent_group=plan["agent_group"],
+            )
+        }
+    )
+    predecessors = set()
+    successors = {}
+    for label, target in targets.items():
+        rings = plan["rings"][target.role]
+        if not isinstance(rings, list) or len(rings) != 2:
+            raise ValueError("invalid metadata keyring pair")
+        for ring in rings:
+            keyring_ids(ring, fingerprints)
+        old, new = (ring["id"] for ring in rings)
+        store = root / target.path
+        path = store / "directory.key"
+        key = members[path]
+        row = receipts[key["ref"]]
+        after = final["stores"][label]
+        before = plan["stores"][label]
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ValueError("invalid metadata receipt")
+        EnvelopeDependency.directory_rotation(
+            before,
+            after,
+            owner=target.owner,
+            path=store,
+            predecessor=old,
+            successor=new,
+        )
+        audit_envelope(key, row, target.owner, after, new)
+        marker = plan["wal_protection"][label]
+        if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
+            raise ValueError("invalid metadata WAL protection pin")
+        if (
+            check_store_controls(store, "wal_protection", key, members, receipts)
+            != marker
+        ):
+            raise ValueError("voter control differs from approved store")
+        if row["object_id"] in stores or path in keys:
+            raise ValueError("duplicate metadata store")
+        keys.add(path)
+        stores.add(row["object_id"])
+        predecessors.add(old)
+        successors[key["ref"]] = new
+    if len(predecessors.union(successors.values())) != 2 * len(ring_roles):
+        raise ValueError("repeated metadata rotation key")
+    return RotatedMetadata(
+        frozenset(predecessors),
+        successors,
+        pin["plan_sha256"],
+        root,
+        (plan["device"], plan["inode"]),
+        plan["mount_sha256"],
+        plan.get("voter_generation"),
+        "raft" if raft else "quepaxa",
+        plan["incarnation"],
+    )
+
+
+def reconcile(entry, copies, report, read, *, bindings=None):
+    """Require an exact set of active roots and independently audited stores."""
+    members = {Path(item["path"]): item for item in copies}
+    if (
+        len(members) != len(copies)
+        or any("disposition" in item for item in copies)
+        or any(".." in path.parts for path in members)
+    ):
+        raise ValueError("expected unique live voter members")
+    receipts = {row["ref"]: row for row in report["copies"]}
+    roots, keys, stores = set(), set(), set()
+    rotations = {}
+    fingerprints = {}
+    summaries = []
+    metadata_group = None
+    consensus_nodes = set()
+    consensus_catalog = None
+    lineage = DataLineage()
+    for pin in entry["voter_rotations"]:
+        plan = rotation_document(pin, "plan", read)
+        final = rotation_document(pin, "completion", read)
+        if "shards" in plan:
+            rotation = consensus_rotation.validate(
+                pin, plan, final, members, receipts, keys, stores, fingerprints
+            )
+            identity = plan["root_id"]
+            if (
+                identity in rotations
+                or rotation.node in consensus_nodes
+                or (rotations and consensus_catalog != plan["incarnation"])
+            ):
+                raise ValueError("mixed or duplicate consensus rotation roster")
+            consensus_catalog = plan["incarnation"]
+            consensus_nodes.add(rotation.node)
+            for shard in plan["shards"]:
+                lineage.live(consensus_catalog, **shard)
+            # Require a complete physical disk audit even though this plan
+            # never authorizes changes to table, journal or session keys.
+            primary = store_owners(
+                "quepaxa", identity, [shard["group"] for shard in plan["shards"]]
+            )
+            for name, owner in primary.items():
+                path = rotation.root / name / "directory.key"
+                item = members.get(path)
+                if (
+                    not item
+                    or item["owner"] != owner
+                    or item["format"] != "directory_key"
+                ):
+                    raise ValueError(
+                        "missing or mismatched primary store during consensus rotation"
+                    )
+                row = receipts[item["ref"]]
+                if path in keys or row["object_id"] in stores:
+                    raise ValueError(
+                        "duplicate primary store during consensus rotation"
+                    )
+                keys.add(path)
+                stores.add(row["object_id"])
+                rotation.unchanged[item["ref"]] = row["wrapping_key_id"]
+            # Retained archives are audited but never counted as active
+            # recovery stores. Their envelopes must survive rotation verbatim.
+            if "retained_primary" in plan:
+                retained = plan["retained_primary"]
+                if not isinstance(retained, dict) or not retained:
+                    raise ValueError("invalid retained consensus inventory")
+                history = dict(
+                    backend="quepaxa",
+                    root_id=identity,
+                    groups=[shard["group"] for shard in plan["shards"]],
+                    retained_stores=retained,
+                )
+                for name, owner in _retained_owners(history):
+                    path = rotation.root / name / "directory.key"
+                    item = members.get(path)
+                    approved = retained[name]
+                    if (
+                        not item
+                        or item["format"] != "directory_key"
+                        or item["owner"] != owner
+                        or approved != {"owner": owner, "sha256": item["sha256"]}
+                        or not DIGEST.fullmatch(item["sha256"])
+                    ):
+                        raise ValueError(
+                            "retained consensus envelope differs from plan"
+                        )
+                    row = receipts[item["ref"]]
+                    if path in keys or row["expected_sha256"] != approved["sha256"]:
+                        raise ValueError("invalid retained consensus receipt")
+                    # Immutable images may retain the source store ID.
+                    keys.add(path)
+            rotations[identity] = rotation
+            roots.add(str(rotation.root))
+            summaries.append(
+                dict(
+                    backend="quepaxa",
+                    node=rotation.node,
+                    root_id=identity,
+                    incarnation=consensus_catalog,
+                    stores=len(rotation.successors),
+                    plan_sha256=pin["plan_sha256"],
+                    completion_sha256=pin["completion_sha256"],
+                )
+            )
+            continue
+        if consensus_nodes:
+            raise ValueError("mixed consensus rotation roster")
+        if "rings" in plan:
+            rotation = _metadata_rotation(
+                pin, plan, final, members, receipts, keys, stores, fingerprints
+            )
+            identity = ("metadata", plan["node"])
+            group = (
+                plan["incarnation"],
+                plan.get("agent_group"),
+                rotation.voter_generation,
+                rotation.backend,
+            )
+            if identity in rotations or (rotations and metadata_group != group):
+                raise ValueError("mixed or duplicate metadata rotation roster")
+            metadata_group = group
+            rotations[identity] = rotation
+            roots.add(str(pin["root"]))
+            summaries.append(
+                dict(
+                    backend=rotation.backend,
+                    node=plan["node"],
+                    incarnation=group[0],
+                    agent_group=group[1],
+                    stores=2,
+                    plan_sha256=pin["plan_sha256"],
+                    completion_sha256=pin["completion_sha256"],
+                )
+            )
+            continue
+        if metadata_group is not None:
+            raise ValueError("mixed voter rotation roster")
+        owners = _owners(plan)
+        retained_keys = _rotation_keys(plan, fingerprints)
+        if (
+            plan["root_id"] in rotations
+            or type(final["version"]) is not int
+            or final["version"] != 1
+            or final["plan_sha256"] != pin["plan_sha256"]
+            or final["phase"] != "rewrapped"
+            or final["pending"] != []
+            or any(
+                not isinstance(rows, dict) or rows.keys() != owners.keys()
+                for rows in (plan["stores"], plan["storage_modes"], final["stores"])
+            )
+        ):
+            raise ValueError("incomplete or repeated voter rotation")
+        root = Path(pin["root"])
+        refs = set()
+        for name, owner in owners.items():
+            store = root / name
+            path = store / "directory.key"
+            key = members[path]
+            row = receipts[key["ref"]]
+            mode = plan["storage_modes"][name]
+            after = final["stores"][name]
+            if not isinstance(after, dict) or not isinstance(
+                plan["stores"][name], dict
+            ):
+                raise ValueError("invalid voter rotation receipt")
+            dependency = EnvelopeDependency.directory_rotation(
+                plan["stores"][name],
+                after,
+                owner=owner,
+                path=store,
+                predecessor=plan["current"]["id"],
+                successor=plan["successor"]["id"],
+            )
+            audit_envelope(key, row, owner, after, dependency.key_reference)
+            if row["object_id"] in stores or path in keys:
+                raise ValueError("duplicate voter store")
+            refs.add(key["ref"])
+            stores.add(row["object_id"])
+            keys.add(path)
+            if store.name != "change_journal":
+                roots.add(str(store))
+            elif mode["kind"] != plan["storage_modes"][str(Path(name).parent)]["kind"]:
+                raise ValueError("inconsistent voter table and journal modes")
+            if (
+                check_store_controls(store, mode["kind"], key, members, receipts)
+                != mode["sha256"]
+            ):
+                raise ValueError("voter control differs from approved store")
+        # Sealed copies can share a store ID with their source. Verify
+        # their exact bytes and owner separately, never as live recovery.
+        history_keys = set()
+        retained_controls = {}
+        for name, owner in _retained_owners(plan):
+            store = root / name
+            path = store / "directory.key"
+            receipt = plan["retained_stores"][name]
+            dependency = EnvelopeDependency.directory_receipt(
+                receipt, owner=owner, path=store
+            )
+            if path in keys or dependency.key_reference not in retained_keys:
+                raise ValueError("unexpected retained voter dependency")
+            key = members[path]
+            audit_envelope(
+                key, receipts[key["ref"]], owner, receipt, dependency.key_reference
+            )
+            if mutable_table_primary(store) or store.name == "change_journal":
+                mode = members[store / "wal.protection"]["kind"]
+                pins = {}
+                check_store_controls(store, mode, key, members, receipts, pins=pins)
+                if (
+                    store.name == "change_journal"
+                    and mode != members[store.parent / "wal.protection"]["kind"]
+                ):
+                    raise ValueError("inconsistent frozen table and journal modes")
+                retained_controls[name] = pins
+            history_keys.add(dependency.key_reference)
+            keys.add(path)
+            # Installed archives already fall under the live primary walk.
+            if store.name != "change_journal" and store.parent.name != "table-db":
+                roots.add(str(store))
+        if retained_controls != plan.get("retained_wal_controls", {}):
+            raise ValueError("frozen WAL controls differ from approved voter plan")
+        rotations[plan["root_id"]] = RotatedVoter(
+            plan["current"]["id"],
+            plan["successor"]["id"],
+            pin["plan_sha256"],
+            frozenset(refs),
+            frozenset(history_keys),
+        )
+        summaries.append(
+            dict(
+                root_id=plan["root_id"],
+                backend=plan["backend"],
+                stores=len(owners),
+                retained_stores=len(plan.get("retained_stores", {})),
+                plan_sha256=pin["plan_sha256"],
+                completion_sha256=pin["completion_sha256"],
+            )
+        )
+    if metadata_group is not None:
+        metadata_paths = {key.parent / "wal.protection" for key in keys}
+        metadata_paths.update(
+            key.parent / "wal" / name
+            for key in keys
+            for name, spec in WAL_CONTROLS.items()
+            if spec
+        )
+    if (
+        (
+            metadata_group is not None
+            and (
+                not members.keys() <= (keys | metadata_paths)
+                or (metadata_group[1] is not None and len(rotations) != 3)
+            )
+        )
+        or roots != set(entry["scope"]["directory_envelope_roots"])
+        or keys
+        != {p for p, item in members.items() if item["format"] == "directory_key"}
+        or any(not any(str(p) in roots for p in path.parents) for path in members)
+    ):
+        raise ValueError("rotated voter coverage differs from approved roster")
+    if bindings is not None:
+        bindings.keyrings.update(fingerprints)
+        if metadata_group is None:
+            bindings.roots.update(rotations)
+            # A node has one live root per catalog. Split inventories
+            # still need one application and serving epoch per group.
+            bindings.data_voters.update(
+                (consensus_catalog, node) for node in consensus_nodes
+            )
+            bindings.placements.update(
+                {
+                    key: (application, lineage.live_epochs[key])
+                    for key, application in lineage.applications.items()
+                }
+            )
+        else:
+            bindings.roots.update((*metadata_group[:2], node) for _, node in rotations)
+            if metadata_group[1] is None:
+                bindings.catalog_generations[metadata_group[0]] = metadata_group[2]
+                bindings.catalog_backends[metadata_group[0]] = metadata_group[3]
+        bindings.stores.update(stores)
+    return summaries, rotations

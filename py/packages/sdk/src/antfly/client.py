@@ -3,6 +3,7 @@
 import base64
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -18,6 +19,8 @@ from antfly.client_generated.client import AuthenticatedClient
 from antfly.client_generated.models import (
     AntflyEmbedderConfig,
     AntflyEmbedderConfigProvider,
+    BackupRequest,
+    BackupTableResponse201,
     BatchRequest,
     BatchRequestInserts,
     BatchResponse,
@@ -25,6 +28,9 @@ from antfly.client_generated.models import (
     ChunkEmbeddingContext,
     ChunkEmbeddingObject,
     ChunkEmbeddingResponse,
+    ClusterBackupRequest,
+    ClusterBackupResponse,
+    ClusterRestoreRequest,
     CommitRequires,
     CreateAlgebraicIndexRequest,
     CreatedAlgebraicIndex,
@@ -62,6 +68,8 @@ from antfly.client_generated.models import (
     OllamaEmbedderConfig,
     OpenAIEmbedderConfig,
     QueryResponses,
+    RestoreJob,
+    RestoreRequest,
     SchemaValidationState,
     SchemaValidationStatus,
     SQLCatalogOperationReceipt,
@@ -90,6 +98,7 @@ from .exceptions import (
     AntflyHTTPError,
     AntflyNotFoundError,
     AntflyResponseError,
+    BackupError,
     ClientCapacityError,
     IndexMutationTemporarilyUnavailableError,
     InferenceAPIError,
@@ -1004,13 +1013,31 @@ class AntflyClient:
 
     @contextmanager
     def _stream(self, method: str, path: str, **kwargs: Any) -> Iterator[Response]:
+        # A shared HTTPX client can carry cookies and redirect defaults from
+        # unrelated calls. Apply recovery policy after merging client headers.
+        recovery = path.startswith("/db/v1/") and re.fullmatch(
+            r"/db/v1/(?:backups?|restore(?:/jobs(?:/[^/]+)?)?|(?:databases/[^/]+/namespaces/[^/]+/)?tables/[^/]+/(?:backup|restore))",
+            path,
+        )
+        if recovery:
+            kwargs["follow_redirects"] = False
         if not self._bounded:
             if encode_content := kwargs.pop("_encode_content", None):
                 kwargs["content"] = encode_content()
             with self._transport_lock:
                 transport = self._client.get_httpx_client()
-            with transport.stream(method, path, **kwargs) as response:
-                yield response
+            if recovery:
+                send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
+                request = transport.build_request(method, path, **kwargs)
+                request.headers.pop("cookie", None)
+                response = transport.send(request, stream=True, **send_options)
+                try:
+                    yield response
+                finally:
+                    response.close()
+            else:
+                with transport.stream(method, path, **kwargs) as response:
+                    yield response
             return
         limits = Timeout(kwargs.pop("timeout", self._request_timeout))
         phases = (limits.connect, limits.read, limits.write, limits.pool)
@@ -1028,6 +1055,8 @@ class AntflyClient:
             # remaining budget after that work, immediately before transmission.
             send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
             request = transport.build_request(method, path, **kwargs)
+            if recovery:
+                request.headers.pop("cookie", None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ClientCapacityError("deadline_exceeded")
@@ -1052,6 +1081,7 @@ class AntflyClient:
         *,
         _max_response_bytes: int | None = None,
         _expected_status: int | None = None,
+        _backup: bool = False,
         _response_headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -1092,6 +1122,11 @@ class AntflyClient:
                         msg = text
                     if not msg:
                         msg = response.reason_phrase or f"HTTP {response.status_code}"
+                    if _backup and error_body is not None:
+                        detail = error_body.get("message")
+                        raise BackupError(
+                            response.status_code, detail if isinstance(detail, str) and detail else msg, error_body
+                        )
                     if (path == "/db/v1/sql" or path.startswith("/db/v1/sql/")) and error_body is not None:
                         receipt_body = error_body.get("catalog_receipt")
                         if isinstance(receipt_body, dict):
@@ -1482,6 +1517,73 @@ class AntflyClient:
             yield _iter_chunk_embeddings(response, body.get("continuation"), body["embedding"].get("model_identity"))
 
     # Table operations
+
+    def backup_table(self, table: str, request: BackupRequest) -> BackupTableResponse201:
+        """Submit once. On an ambiguous BackupError, reconcile the retained artifact before retrying."""
+        body = self._request(
+            "POST",
+            f"/db/v1/tables/{quote(table, safe='')}/backup",
+            json=request.to_dict(),
+            _expected_status=201,
+            _backup=True,
+        )
+        if not isinstance(body, dict):
+            raise AntflyResponseError("invalid table backup response", 201)
+        return BackupTableResponse201.from_dict(body)
+
+    def backup_cluster(self, request: ClusterBackupRequest) -> ClusterBackupResponse:
+        """Inspect the overall status and each table outcome even on HTTP 200."""
+        body = self._request("POST", "/db/v1/backup", json=request.to_dict(), _expected_status=200, _backup=True)
+        try:
+            result = ClusterBackupResponse.from_dict(body)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise AntflyResponseError("invalid cluster backup response", 200) from exc
+        if result.backup_id != request.backup_id:
+            raise AntflyResponseError("cluster backup ID mismatch. Reconcile the original backup before retrying", 200)
+        return result
+
+    def restore_table(self, table: str, request: RestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
+        """For encrypted document restores, supply the destination policy ID in the request."""
+        policy = request.destination_primary_key_policy_id
+        if not isinstance(policy, Unset) and (
+            not isinstance(policy, str)
+            or len(policy) != 32
+            or policy == "0" * 32
+            or any(c not in "0123456789abcdef" for c in policy)
+        ):
+            raise ValueError("invalid destination primary key policy ID")
+        job = self._start_restore(f"/db/v1/tables/{quote(table, safe='')}/restore", request, idempotency_key)
+        if not isinstance(policy, Unset) and job.destination_primary_key_policy_id != policy:
+            raise AntflyResponseError(
+                "restore job destination key policy mismatch. Reconcile the original restore before retrying", 202
+            )
+        return job
+
+    def restore_cluster(self, request: ClusterRestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
+        """Submit a restore job once. Reuse the same key after a lost response."""
+        return self._start_restore("/db/v1/restore", request, idempotency_key)
+
+    def _start_restore(self, path: str, request: RestoreRequest | ClusterRestoreRequest, key: str | None) -> RestoreJob:
+        headers = {"Idempotency-Key": key} if key is not None else {}
+        body = self._request("POST", path, json=request.to_dict(), headers=headers, _expected_status=202)
+        return self._restore_job(body, 202)
+
+    def get_restore_job(self, job_id: str) -> RestoreJob:
+        """Observe a durable restore job without resubmitting the restore."""
+        body = self._request("GET", f"/db/v1/restore/jobs/{quote(job_id, safe='')}", _expected_status=200)
+        job = self._restore_job(body, 200)
+        if job.job_id != job_id:
+            raise AntflyResponseError("restore job ID mismatch", 200)
+        return job
+
+    @staticmethod
+    def _restore_job(body: object, status: int) -> RestoreJob:
+        if not isinstance(body, dict):
+            raise AntflyResponseError("invalid restore job response", status)
+        try:
+            return RestoreJob.from_dict(body)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise AntflyResponseError("invalid restore job response", status) from exc
 
     def create_table(
         self,
@@ -1940,14 +2042,31 @@ class AntflyClient:
             query_table=table,
         )
 
-    def get(self, table: str, key: str, *, fields: list[str] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _lookup_params(fields: list[str] | None, decrypt: bool) -> dict[str, str]:
+        if not isinstance(decrypt, bool):
+            raise TypeError("decrypt must be a boolean")
+        params = {"consistency": "read_index"}
+        if decrypt:
+            params["decrypt"] = "true"
+        if fields is not None:
+            if decrypt and (
+                not isinstance(fields, list) or not fields or any(not field.strip() or "," in field for field in fields)
+            ):
+                raise ValueError("decrypted lookups require one nonempty path per field")
+            params["fields"] = ",".join(fields)
+        return params
+
+    def get(self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False) -> dict[str, Any]:
         """
         Get a single record by key.
 
         Args:
             table: Table name
             key: Record key
-            fields: Optional projection; ``["_embeddings"]`` includes persisted vectors.
+            fields: Optional projection with one path per list entry.
+            decrypt: Request authorized protected fields on managed document tables.
+                Omitting fields requests every protected field allowed by your roles.
 
         Returns:
             Record data
@@ -1958,16 +2077,18 @@ class AntflyClient:
         return self._request(
             "GET",
             f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params={"consistency": "read_index", **({"fields": ",".join(fields)} if fields is not None else {})},
+            params=self._lookup_params(fields, decrypt),
         )
 
-    def get_with_version(self, table: str, key: str) -> tuple[dict[str, Any], str]:
+    def get_with_version(
+        self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False
+    ) -> tuple[dict[str, Any], str]:
         """Read a document and its exact OCC version token without coercion."""
         headers: dict[str, str] = {}
         body = self._request(
             "GET",
             f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params={"consistency": "read_index"},
+            params=self._lookup_params(fields, decrypt),
             _response_headers=headers,
         )
         version = headers.get("x-antfly-version")

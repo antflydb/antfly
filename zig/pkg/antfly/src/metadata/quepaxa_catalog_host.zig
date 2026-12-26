@@ -16,6 +16,7 @@
 //! Mount a durable catalog replica on a metadata peer listener.
 const catalog = @import("quepaxa_catalog.zig");
 const topology_protocol = @import("topology_protocol.zig");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const replica = @import("quepaxa_replica_host.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 
@@ -71,4 +72,22 @@ pub fn Host(comptime voters: usize) type {
 
 fn activateCatalog(host: anytype) !void {
     try host.voter.catalog.activate();
+}
+
+test "QuePaxa proof decoder advertisement matches catalog admission" {
+    const testing = @import("std").testing;
+    const expected = @import("topology_protocol.zig").quepaxa_generation_successor_version;
+    try testing.expectEqual(expected, Application.decoder_version);
+    for (ProofPolicy.enrollment_versions) |version| {
+        const admitted = catalog.catalogDecoderVersion(version);
+        if (version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version() or
+            version == ProofPolicy.index_publication.version() or version == ProofPolicy.fk_generation.version() or
+            version == ProofPolicy.schema_validation.version() or version == ProofPolicy.logical_capture.version() or
+            version == ProofPolicy.logical_collection.version())
+        {
+            try testing.expectEqual(@as(?u16, version), admitted);
+        } else {
+            try testing.expectEqual(@as(?u16, null), admitted);
+        }
+    }
 }

@@ -26,6 +26,7 @@ const bootstrap = @import("bootstrap.zig");
 const Digest = [32]u8;
 const WorkToken = @import("../../replication/shard_work_routing.zig").Token;
 const RootIdentity = local.storage_db_root_signing_identity;
+const ConsensusProof = @import("../detached_proof.zig").ConsensusProof;
 pub const Lineage = union(enum) {
     retained_parent: Digest,
     /// The serving replica has independently audited its native state and
@@ -36,7 +37,7 @@ pub const Lineage = union(enum) {
     /// shard assignment observed by the enrolled voter.
     quepaxa_replay: struct {
         work: WorkToken.Encoded,
-        signature: [64]u8,
+        proof: ConsensusProof,
     },
     /// Current standalone-primary binding and the actual durable native
     /// namespace clock. Native sequences never stand in for Raft positions.
@@ -169,7 +170,7 @@ pub const Request = struct {
     }
     fn quepaxaReplayDigest(self: @This()) !Digest {
         var request = self;
-        request.lineage.quepaxa_replay.signature = @splat(0);
+        request.lineage.quepaxa_replay.proof = std.mem.zeroes(ConsensusProof);
         var state = std.crypto.hash.Blake3.init(.{});
         state.update("antfly/schema-validation-quepaxa-replay-assignment/v1");
         var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(state, &.{});
@@ -179,13 +180,22 @@ pub const Request = struct {
         return result;
     }
 
-    pub fn signQuePaxaReplay(self: *@This(), root: RootIdentity.State) !void {
+    pub fn signQuePaxaReplay(self: *@This(), root: RootIdentity.State, pq: *const RootIdentity.PqIdentity) !void {
         try self.validateShape();
         if (self.lineage != .quepaxa_replay) return error.InvalidGenerationPublication;
         const identity = try self.quepaxaSigner(self.binding());
         if (identity.root_incarnation != root.root_incarnation or !std.mem.eql(u8, &identity.public_key, &root.public_key))
             return error.SchemaValidationJobChanged;
-        self.lineage.quepaxa_replay.signature = try root.sign(&try self.quepaxaReplayDigest());
+        self.lineage.quepaxa_replay.proof = try ConsensusProof.sign(.quepaxa_schema_replay, root, pq, try self.quepaxaReplayDigest());
+    }
+
+    pub fn verifyReplayEnrollment(self: *const @This(), reader: anytype, group: u64) !void {
+        if (self.lineage != .quepaxa_replay) return;
+        const signer = try self.quepaxaSigner(self.binding());
+        var scratch: [16 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const public = try @import("../hybrid_proof.zig").retainedRootVerifier(fixed.allocator(), reader, group, signer, true) orelse return error.InvalidGenerationPublication;
+        if (!self.lineage.quepaxa_replay.proof.matchesEnrollment(public)) return error.InvalidGenerationPublication;
     }
 
     fn quepaxaSigner(self: @This(), expected: contract.Binding) !@import("../store_root_enrollment.zig").Identity {
@@ -310,7 +320,7 @@ pub const Request = struct {
         const scope = if (self.lineage == .quepaxa_replay) null else try self.attestedScope();
         const identity = if (scope) |raft| raft.identity else quepaxa: {
             const signer = try self.quepaxaSigner(owner.binding);
-            RootIdentity.verify(signer.public_key, &try self.quepaxaReplayDigest(), self.lineage.quepaxa_replay.signature) catch return error.InvalidGenerationPublication;
+            self.lineage.quepaxa_replay.proof.verify(.quepaxa_schema_replay, signer.public_key, try self.quepaxaReplayDigest()) catch return error.InvalidGenerationPublication;
             break :quepaxa signer;
         };
         if (self.proposal == .bootstrap) {

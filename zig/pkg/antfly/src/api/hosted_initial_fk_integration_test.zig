@@ -180,15 +180,19 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
     // Hosted owner receipts require explicit administrator enrollment of the
     // physical store key; ordinary service registration cannot authorize it.
-    const signing_root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, data_root);
-    const proof = try @import("../metadata/store_root_enrollment.zig").Request.sign(.{
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var signing_root = try signing.load(alloc, io, data_root);
+    defer std.crypto.secureZero(u8, &signing_root.seed);
+    var expected_root: @import("../metadata/store_root_enrollment.zig").Identity = .{
         .metadata_incarnation = (try metadata.server.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
         .node_id = 9,
         .store_id = 9,
         .root_incarnation = signing_root.root_incarnation,
         .public_key = signing_root.public_key,
-    }, signing_root.seed);
-    const proof_body = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, proof);
+    };
+    var pq = try signing.preparePqIdentity(alloc, io, data_root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const proof_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, expected_root, signing_root, pq);
     defer alloc.free(proof_body);
     const enrollment_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/store-roots/enroll", .{base});
     defer alloc.free(enrollment_uri);
@@ -200,7 +204,8 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
         return err;
     };
     defer enrolled_identity.deinit();
-    try std.testing.expectEqual(proof.identity, try enrolled_identity.value.toDomain());
+    expected_root.pq_key_id = pq.key_id;
+    try std.testing.expectEqualDeep(expected_root, try enrolled_identity.value.toDomain());
     const parent_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/parents", .{base});
     defer alloc.free(parent_uri);
     const parent_body =
@@ -331,6 +336,11 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_activated.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_acknowledged.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.child_released.len);
+                {
+                    const store = metadata.server.svc.projectedStore() orelse return error.MissingMetadataStore;
+                    const activation = (try store.topologyActivation(2193)) orelse return error.TableTopologyProtocolUpgradeRequired;
+                    try std.testing.expect(activation.version >= @import("../metadata/topology_protocol.zig").initial_child_mldsa87_version);
+                }
                 published = true;
                 break;
             }

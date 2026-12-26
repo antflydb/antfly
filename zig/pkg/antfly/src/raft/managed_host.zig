@@ -78,14 +78,26 @@ pub const ManagedHttpHostDeps = struct {
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    data_apply_protection: ?DataApplyProtection = null,
     raft_returns: []const return_admission.Binding = &.{},
     native_raft_returns: []const return_admission.NativeAuthorization = &.{},
+};
+
+pub const DataApplyProtection = struct {
+    node_wal: ?storage.wal_provider.NodeWalProtection = null,
+    keyring_path: ?[]const u8,
+    transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
 };
 
 pub const ManagedSyncResult = struct {
     reconcile: reconciler.ReconcileResult,
     runtime: raft_engine.runtime.multi_raft.HostRound,
 };
+
+fn controlledMembershipChangeAllowed(_: *anyopaque, _: u64, _: []const u64, _: []const u64) bool {
+    // Dedicated storage-only placements cannot authorize a Raft reconfiguration.
+    return false;
+}
 
 fn metadataMembershipChangePermit(store: *metadata_storage.RaftApplyStore) reconciler.MembershipChangePermit {
     return .{
@@ -151,12 +163,39 @@ pub const ManagedHost = struct {
     reconciler_loop: reconciler.Reconciler,
 
     pub fn init(alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps) !ManagedHost {
+        return initStorage(false, alloc, cfg, deps, null);
+    }
+
+    pub fn initControlled(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica) !ManagedHost {
+        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null, null, null);
+    }
+
+    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, snapshot_transport: ?raft_engine.runtime.SnapshotTransport, observer: ?state_machine.ReadStateObserver) !ManagedHost {
+        try replica.placement.requireStorageOnly();
+        const needs_transport = if (replica.voterIds()) |voters| replica.native_writer == null or voters.len > 1 else false;
+        if (needs_transport != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
+        return initStorage(true, alloc, .{ .host = .{
+            .metadata_group_id = replica.placement.authority.metadata_group_id,
+            .local_node_id = replica.placement.record.local_node_id,
+            .runtime = runtime,
+            .replica_root_dir = root,
+            .replica_state_backend = .wal,
+        } }, .{ .host = .{
+            .io = io,
+            .descriptor_factory = factory,
+            .data_proposal_admission = replica.proposalAdmission(),
+            .runtime_hooks = .{ .transport = transport, .snapshot_transport = snapshot_transport },
+        }, .read_state_observer = observer }, replica);
+    }
+
+    fn initStorage(comptime storage_only: bool, alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps, controlled: ?*@import("../data/managed_replica.zig").Replica) !ManagedHost {
         const view = try alloc.create(metadata_view.MetadataView);
         errdefer alloc.destroy(view);
         view.* = metadata_view.MetadataView.init(alloc);
         errdefer view.deinit();
 
         var prepared_deps = try prepareHostDeps(
+            storage_only,
             alloc,
             cfg.host,
             cfg.wal_replica_state,
@@ -169,7 +208,9 @@ pub const ManagedHost = struct {
             deps.data_snapshot_builder,
             deps.read_state_observer,
             deps.data_apply_storage_context,
+            null,
             deps.native_snapshot_delegate,
+            controlled,
             deps.raft_returns,
             deps.native_raft_returns,
         );
@@ -180,6 +221,10 @@ pub const ManagedHost = struct {
         var host_deps = prepared_deps.host;
         host_deps.peer_resolver = view.peerResolver();
         host.* = host_mod.Host.init(alloc, cfg.host, host_deps);
+        host.storage_only = storage_only;
+        if (controlled) |replica| {
+            if (replica.voterIds() != null) host.controlled_cohort = replica;
+        }
         errdefer host.deinit();
         if (host_deps.replica_catalog != null) _ = try host.restoreReplicasFromCatalog(alloc);
 
@@ -207,7 +252,9 @@ pub const ManagedHost = struct {
                 .alloc = alloc,
                 .host = host,
                 .provider = view.placementProvider(),
-                .membership_change_permit = if (prepared_deps.owned_metadata_store) |store|
+                .membership_change_permit = if (storage_only)
+                    .{ .ptr = controlled.?, .vtable = &.{ .allows = controlledMembershipChangeAllowed } }
+                else if (prepared_deps.owned_metadata_store) |store|
                     metadataMembershipChangePermit(store)
                 else
                     null,
@@ -259,6 +306,7 @@ pub const ManagedHost = struct {
     }
 
     pub fn apply(self: *ManagedHost, update: metadata_view.MetadataUpdate) !void {
+        if (self.host.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.view.apply(update);
         try self.applyRuntimeUpdate(update);
     }
@@ -327,6 +375,7 @@ pub const ManagedHost = struct {
     }
 
     pub fn replacePlacementIntents(self: *ManagedHost, intents: []const reconciler.PlacementIntent) !void {
+        if (self.host.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.view.replaceReplicaIntents(intents);
     }
 
@@ -486,6 +535,7 @@ pub const ManagedHttpHost = struct {
         errdefer view.deinit();
 
         var prepared_deps = try prepareHostDeps(
+            false,
             alloc,
             cfg.http.host,
             cfg.wal_replica_state,
@@ -498,7 +548,9 @@ pub const ManagedHttpHost = struct {
             deps.data_snapshot_builder,
             deps.read_state_observer,
             deps.data_apply_storage_context,
+            deps.data_apply_protection,
             deps.native_snapshot_delegate,
+            null,
             deps.raft_returns,
             deps.native_raft_returns,
         );
@@ -832,9 +884,129 @@ pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBu
     return dataApplySnapshotBuilderWithHistory(store, .prune);
 }
 
-pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: DataApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
-    return store.snapshotBuilderWithHistory(history);
+pub fn dataApplySnapshotBuilderWithHistory(store: *DataApplyStore, comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) state_machine.SnapshotBuilder {
+    return if (comptime linked_storage)
+        (DataApplySnapshotBuilder(history){ .store = store }).builder()
+    else
+        store.snapshotBuilderWithHistory(if (history == .prune) .prune else .retain);
 }
+
+fn DataApplySnapshotBuilder(comptime history: data_apply_client.RaftApplyStore.SnapshotSourceHistory) type {
+    return struct {
+        store: *data_apply_client.RaftApplyStore,
+
+        fn builder(self: @This()) state_machine.SnapshotBuilder {
+            return .{
+                .ptr = self.store,
+                .vtable = &.{
+                    .build_snapshot = buildSnapshot,
+                    .prepare_snapshot = prepareSnapshot,
+                    .install_snapshot = installSnapshot,
+                    .apply_batch = applyBatch,
+                    .requires_apply_delegate = requiresApplyDelegate,
+                },
+            };
+        }
+
+        fn requiresApplyDelegate(ptr: *anyopaque) bool {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return store.native_source_delegate;
+        }
+
+        fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            return try store.buildSnapshot(alloc, group_id);
+        }
+
+        fn prepareSnapshot(
+            ptr: *anyopaque,
+            group_id: u64,
+            applied_index: u64,
+        ) !?raft_engine.runtime.storage_iface.SnapshotSource {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            var prepared = (try store.prepareSnapshotWithHistory(group_id, applied_index, history)) orelse return null;
+            errdefer prepared.deinit();
+            if (prepared.requiresNative()) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                const capture = try delegate.capture(delegate.ptr, group_id, applied_index);
+                errdefer kernel_owner_abi.antfly_storage_snapshot_capture_destroy(capture);
+                try prepared.attachNative(capture);
+            }
+            const source = try std.heap.page_allocator.create(DataApplyPreparedSnapshotSource);
+            source.* = .{ .prepared = prepared };
+            return source.source();
+        }
+
+        fn installSnapshot(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            group_id: u64,
+            commit_index: u64,
+            snapshot: []const u8,
+        ) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            const image = try @import("../replication/native_snapshot_delegate.zig").Image.classify(snapshot);
+            if (image != .projection) {
+                const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
+                const install = if (history != .prune) delegate.install_quepaxa orelse delegate.install else delegate.install;
+                return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
+            }
+            try store.installSnapshot(group_id, commit_index, snapshot);
+        }
+
+        fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
+            const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
+            try store.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
+        }
+    };
+}
+
+const DataApplyPreparedSnapshotSource = struct {
+    prepared: data_apply_client.RaftApplyStore.PreparedSnapshot,
+
+    fn source(self: *@This()) raft_engine.runtime.storage_iface.SnapshotSource {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .materialize = materialize,
+                .cancel = cancel,
+                .deinit = deinit,
+            },
+        };
+    }
+
+    fn materialize(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+    ) !raft_engine.runtime.storage_iface.SnapshotMaterialization {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var file = try self.prepared.materializeFile(alloc);
+        errdefer file.deinit(alloc);
+        const artifact = try storage.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
+            alloc,
+            std.Options.debug_io,
+            file.path,
+            file.size,
+            file.application_manifest,
+        );
+        // The artifact duplicated the path and now owns deletion of the file.
+        alloc.free(file.path);
+        alloc.free(file.application_manifest);
+        file = undefined;
+        return .{ .artifact = artifact };
+    }
+
+    fn cancel(ptr: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.prepared.cancel();
+    }
+
+    pub fn deinit(ptr: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.prepared.deinit();
+        std.heap.page_allocator.destroy(self);
+    }
+};
 
 const PreparedHostDeps = struct {
     host: host_mod.HostDeps,
@@ -881,6 +1053,7 @@ const PreparedHostDeps = struct {
 };
 
 const ReplicaBackupRestoreBootstrapper = struct {
+    storage_context: ?*anyopaque = null,
     replica_root_dir: []u8,
     open_options: backups_api.OpenOptions,
 
@@ -914,8 +1087,13 @@ const ReplicaBackupRestoreBootstrapper = struct {
         const restore = record.backup_restore_bootstrap orelse return;
         if (comptime control_only_storage_sources) {
             try kernel_owner_client.Snapshot.applyRestoreBootstrap(.{
+                .context = self.storage_context,
                 .replica_root_dir = kernel_owner_abi.BorrowedBytes.fromSlice(self.replica_root_dir),
                 .group_id = record.group_id,
+                .destination_table_name = .fromSlice(restore.destination_table_name),
+                .destination_table_id = restore.destination_table_id,
+                .destination_shard_id = restore.destination_shard_id,
+                .destination_range_id = restore.destination_range_id,
                 .backup_id = kernel_owner_abi.BorrowedBytes.fromSlice(restore.backup_id),
                 .artifact_backup_id = kernel_owner_abi.BorrowedBytes.fromSlice(restore.artifact_backup_id),
                 .location = kernel_owner_abi.BorrowedBytes.fromSlice(restore.location),
@@ -942,6 +1120,7 @@ const ReplicaBackupRestoreBootstrapper = struct {
 };
 
 fn prepareHostDeps(
+    comptime storage_only: bool,
     alloc: std.mem.Allocator,
     cfg: host_mod.HostConfig,
     wal_replica_state_cfg: storage.WalReplicaStateConfig,
@@ -954,10 +1133,21 @@ fn prepareHostDeps(
     data_snapshot_builder: ?state_machine.SnapshotBuilder,
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
+    data_apply_protection: ?DataApplyProtection,
     native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate,
+    controlled: ?*@import("../data/managed_replica.zig").Replica,
     raft_returns: []const return_admission.Binding,
     native_raft_returns: []const return_admission.NativeAuthorization,
 ) !PreparedHostDeps {
+    // The projection can enroll before the first WAL opens. Reject a
+    // foreign catalog identity before touching either root.
+    if (wal_replica_state_cfg.wal.directory_keyring) |keys| {
+        if (try @import("../storage/replica_protection.zig").RaftCatalog.parseJournal(keys.owner)) |catalog_owner| {
+            if (storage_only or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
+                cfg.metadata_group_id != catalog_owner.group or cfg.local_node_id != catalog_owner.node)
+                return error.InvalidReplicaEnrollment;
+        }
+    }
     if (native_raft_returns.len != 0) {
         if (!linked_storage or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
             wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or base.runtime_hooks.apply_queue != null or
@@ -1005,7 +1195,7 @@ fn prepareHostDeps(
     }
 
     if (cfg.replica_root_dir) |replica_root_dir| {
-        if (prepared.host.backup_restore_bootstrapper == null) {
+        if (!storage_only and prepared.host.backup_restore_bootstrapper == null) {
             const bootstrapper = try alloc.create(ReplicaBackupRestoreBootstrapper);
             errdefer alloc.destroy(bootstrapper);
             bootstrapper.* = try ReplicaBackupRestoreBootstrapper.init(
@@ -1013,44 +1203,49 @@ fn prepareHostDeps(
                 replica_root_dir,
                 restore_open_options,
             );
+            bootstrapper.storage_context = data_apply_storage_context;
             prepared.owned_backup_restore_bootstrapper = bootstrapper;
             prepared.host.backup_restore_bootstrapper = bootstrapper.iface();
         }
-        if (effective_metadata_builder == null) {
+        if (!storage_only and effective_metadata_builder == null) {
             const owned_store = try alloc.create(metadata_storage.RaftApplyStore);
             errdefer alloc.destroy(owned_store);
-            owned_store.* = if (comptime linked_storage)
-                try metadata_storage.RaftApplyStore.init(alloc, .{
-                    .root_dir = replica_root_dir,
-                    .no_sync = replica_apply_store_no_sync,
-                    .context = data_apply_storage_context,
-                })
-            else
-                try metadata_storage.RaftApplyStore.init(alloc, .{
-                    .root_dir = replica_root_dir,
-                    .no_sync = replica_apply_store_no_sync,
-                });
+            var options: metadata_storage.RaftApplyStoreConfig = .{
+                .root_dir = replica_root_dir,
+                .no_sync = replica_apply_store_no_sync,
+            };
+            if (comptime linked_storage) options.context = data_apply_storage_context;
+            owned_store.* = try @import("../metadata/raft_protection.zig").openProjection(alloc, options, wal_replica_state_cfg);
             prepared.owned_metadata_store = owned_store;
             effective_metadata_builder = owned_store.snapshotBuilder();
         }
-        if (effective_data_builder == null) {
+        if (storage_only) {
+            effective_data_builder = controlled.?.projectionBuilder();
+        } else if (effective_data_builder == null) {
             const owned_store = try alloc.create(DataApplyStore);
             errdefer alloc.destroy(owned_store);
-            owned_store.* = if (comptime linked_storage)
-                try data_apply_client.RaftApplyStore.init(alloc, .{
+            owned_store.* = if (comptime linked_storage) blk: {
+                const options: data_apply_client.RaftApplyStoreConfig = .{
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                     .context = data_apply_storage_context,
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
-                })
-            else
-                try data_storage.RaftApplyStore.init(alloc, .{
+                };
+                if (data_apply_protection) |keys|
+                    break :blk try DataApplyStore.initNodeWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                break :blk try DataApplyStore.init(alloc, options);
+            } else blk: {
+                const options: data_storage.RaftApplyStoreConfig = .{
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                     .io = if (backend_runtime) |runtime| runtime.apiIo() else null,
                     .backend_runtime = backend_runtime,
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
-                });
+                };
+                if (data_apply_protection) |keys|
+                    break :blk try DataApplyStore.initNodeWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                break :blk try DataApplyStore.init(alloc, options);
+            };
             prepared.owned_data_store = owned_store;
             if (comptime linked_storage) owned_store.native_snapshot_delegate = native_snapshot_delegate;
             effective_data_builder = dataApplySnapshotBuilder(owned_store);
@@ -1074,6 +1269,15 @@ fn prepareHostDeps(
                 errdefer alloc.destroy(owned_provider);
                 owned_provider.* = try storage.WalReplicaProvider.init(alloc, .{
                     .root_dir = replica_root_dir,
+                    .controlled = if (controlled) |replica| .{
+                        .record = replica.placement.record,
+                        .state = &replica.wal,
+                        .cohort_voters = replica.voterIds(),
+                        .recovered_checkpoint = try replica.recoveredCheckpointReceipt(),
+                        .validator_context = replica,
+                        .validate_recovered_entry = @import("../data/managed_replica.zig").Replica.validateRecoveredEntry,
+                    } else null,
+                    .node_wal = if (data_apply_protection) |keys| keys.node_wal else null,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
                     .raft_returns = raft_returns,
@@ -2063,6 +2267,22 @@ test "managed host defaults metadata and data apply stores when durable state is
     var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
     var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
+
+    // Each owner is canonical but belongs to a different group or
+    // voter. The host must reject it before consulting the keyring.
+    for ([_][]const u8{ "antfly/metadata-raft/wal/v1/1101/1", "antfly/metadata-raft/wal/v1/1100/2" }) |owner| {
+        try std.testing.expectError(error.InvalidReplicaEnrollment, ManagedHost.init(std.testing.allocator, .{
+            .host = .{
+                .local_node_id = 1,
+                .metadata_group_id = 1100,
+                .replica_root_dir = replica_root,
+                .replica_state_backend = .wal,
+            },
+            .wal_replica_state = .{ .wal = .{ .directory_keyring = .{ .owner = owner, .keyring_path = "missing" } } },
+        }, .{
+            .host = .{ .descriptor_factory = factory.iface() },
+        }));
+    }
 
     var managed = try ManagedHost.init(std.testing.allocator, .{
         .host = .{

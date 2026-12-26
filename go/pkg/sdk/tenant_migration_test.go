@@ -18,9 +18,14 @@ package sdk
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestTenantFenceTransitions(t *testing.T) {
@@ -259,4 +264,93 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 	t.Log("tenant_migration protected source, filtered absence and occupied destination verified")
 	t.Log("tenant_migration write fence and sealed replay verified")
 	t.Log("tenant_migration checkpoint, replay, mirror, tombstones and stale-writer rejection verified")
+}
+
+func TestTenantFenceObservationRetries(t *testing.T) {
+	const unavailable = `{"error":"migration fence unavailable"}`
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantCalls int32
+		recover   bool
+	}{
+		{"transient", 503, unavailable, 2, true},
+		{"persistent", 503, unavailable, 5, false},
+		{"denied", 403, unavailable, 1, false},
+		{"other", 503, `{"error":"unknown"}`, 1, false},
+		{"malformed", 200, `{}`, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req SQLRequest
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Statement != "SHOW TENANT MIGRATION FENCE $1 ON $2" || len(req.Parameters) != 2 || string(req.Parameters[0]) != `"17"` || string(req.Parameters[1]) != `"docs"` {
+					t.Error("expected read of original physical table")
+				}
+				if calls.Add(1) > 1 && tc.recover {
+					w.Write([]byte(`{"columns":[{"name":"migration_fence"}],"rows":[["filtered_fenced"]]}`))
+					return
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client, err := NewAntflyClient(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := TenantMigration{client: client, spec: TenantMigrationPlan{SourceID: 17, Source: "docs"}}
+			status, err := m.SourceFence(t.Context())
+			if calls.Load() != tc.wantCalls || (err == nil) != tc.recover || (tc.recover && status != "filtered_fenced") || errors.Is(err, errMigrationFenceUnavailable) != (tc.name == "persistent") {
+				t.Fatal(calls.Load(), status, err)
+			}
+		})
+	}
+}
+
+func TestTenantMigrationPendingReadback(t *testing.T) {
+	var commits, images, checkpoints atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "POST" {
+			commits.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			w.Write([]byte(`{"status":"committed_recovery_pending","tables":{}}`))
+			return
+		}
+		w.Header().Set("X-Antfly-Version", "42")
+		switch strings.TrimPrefix(r.URL.Path, "/db/v1/tables/") {
+		case "src":
+			w.Write([]byte(`{"table_id":"1"}`))
+		case "dst":
+			w.Write([]byte(`{"table_id":"2"}`))
+		case migrationControl:
+			w.Write([]byte(`{"table_id":"3"}`))
+		case migrationControl + "/documents/checkpoint":
+			checkpoints.Add(1)
+			w.Write([]byte(`{"plan":"plan","sequence":1,"next":0,"sealed":false}`))
+		case "src/documents/key":
+			if images.Add(1) == 1 {
+				w.Write([]byte(`{"label":"old"}`))
+				return
+			}
+			w.Write([]byte(`{"label":"new"}`))
+		default:
+			t.Error(r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	client, err := NewAntflyClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := TenantMigration{client: client, spec: TenantMigrationPlan{Source: "src", SourceID: 1, Target: "dst", TargetID: 2, GrantsTableID: 3}, key: "checkpoint", digest: "plan"}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s, err := m.commit(ctx, client.NewTransaction(), TenantMigrationProgress{Plan: "plan"}, map[string]BatchRequest{"src": {Inserts: map[string]any{"key": map[string]any{"label": "new"}}}})
+	if err != nil || s.Sequence != 1 || commits.Load() != 1 || images.Load() != 2 || checkpoints.Load() != 3 {
+		t.Fatal(s, err, commits.Load(), images.Load(), checkpoints.Load())
+	}
 }

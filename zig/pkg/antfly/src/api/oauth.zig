@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 const Mapping = struct { group: []const u8, role: []const u8 };
 const TableGrant = struct { role: []const u8, table: []const u8, operation: enum { read, write } };
+pub const JwksTls = enum { require_hybrid, require_mlkem1024, require_mlkem1024_mldsa87 };
 pub const Config = struct {
     issuer: []const u8,
     audience: []const u8,
@@ -28,6 +29,7 @@ pub const Config = struct {
     jwks_uri: ?[]const u8 = null,
     discovery: bool = false,
     jwks_ca_file: ?[]const u8 = null,
+    jwks_tls_key_exchange: ?JwksTls = null,
     jwks_refresh_seconds: i64 = 60,
     jwks_max_age_seconds: i64 = 300,
     managed_directory: ?[]const u8 = null,
@@ -43,7 +45,7 @@ pub const Config = struct {
         const cfg = try std.json.parseFromSliceLeaky(Config, a, json, .{});
         _ = try httpsAuthority(cfg.issuer);
         if (@as(u8, @intFromBool(cfg.jwks_file != null)) + @as(u8, @intFromBool(cfg.jwks_uri != null)) + @as(u8, @intFromBool(cfg.discovery)) != 1) return error.InvalidConfig;
-        if (cfg.jwks_file) |file| if (!std.fs.path.isAbsolute(file) or cfg.jwks_ca_file != null) return error.InvalidConfig;
+        if (cfg.jwks_file) |file| if (!std.fs.path.isAbsolute(file) or cfg.jwks_ca_file != null or cfg.jwks_tls_key_exchange != null) return error.InvalidConfig;
         if (cfg.jwks_uri) |url| {
             _ = try httpsAuthority(url);
         }
@@ -131,7 +133,7 @@ const RoleIndex = struct {
 
 const max_keys_bytes = 128 * 1024;
 const Header = struct { alg: []const u8, typ: []const u8, kid: []const u8 };
-const Fetch = *const fn (Allocator, std.Io, []const u8, ?[]const u8) anyerror![]const u8;
+const Fetch = *const fn (Allocator, std.Io, []const u8, ?[]const u8, JwksTls) anyerror![]const u8;
 
 fn httpsAuthority(url: []const u8) ![]const u8 {
     if (url.len > 2048 or !std.mem.startsWith(u8, url, "https://") or std.mem.indexOfAny(u8, url, "\\ \t\r\n?#") != null) return error.InvalidConfig;
@@ -184,14 +186,15 @@ fn keySet(a: Allocator, bytes: []const u8) ![]const CachedKey {
 }
 
 fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const CachedKey {
+    const tls = c.jwks_tls_key_exchange orelse .require_hybrid;
     const uri = c.jwks_uri orelse blk: {
         const endpoint = try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, c.issuer, "/")});
-        const body = try fetch(a, io, endpoint, c.jwks_ca_file);
+        const body = try fetch(a, io, endpoint, c.jwks_ca_file, tls);
         const meta = try std.json.parseFromSliceLeaky(struct { issuer: []const u8, jwks_uri: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
         if (!eq(u8, meta.issuer, c.issuer) or !std.ascii.eqlIgnoreCase(try httpsAuthority(c.issuer), try httpsAuthority(meta.jwks_uri))) return error.InvalidDiscovery;
         break :blk meta.jwks_uri;
     };
-    const bytes = try fetch(a, io, uri, c.jwks_ca_file);
+    const bytes = try fetch(a, io, uri, c.jwks_ca_file, tls);
     return keySet(a, bytes);
 }
 
@@ -542,7 +545,8 @@ test "discovery is issuer bound, refreshes on a new kid and has a hard outage li
         var other = false;
         var empty = false;
         var calls: usize = 0;
-        fn fetch(_: Allocator, _: std.Io, url: []const u8, _: ?[]const u8) ![]const u8 {
+        fn fetch(_: Allocator, _: std.Io, url: []const u8, _: ?[]const u8, tls: JwksTls) ![]const u8 {
+            try std.testing.expectEqual(JwksTls.require_hybrid, tls);
             calls += 1;
             if (unavailable) return error.Timeout;
             if (eq(u8, url, "https://id.example/.well-known/openid-configuration")) {
@@ -613,4 +617,34 @@ test "local JWKS reuses parsed keys only for matching contents" {
     try std.testing.expectEqual(keys.len, rotated.len);
     try std.testing.expect(try cache.fileKey(a, io, rotated, kid) == null);
     try std.testing.expect(try cache.fileKey(a, io, keys, kid) != null);
+}
+
+test "remote JWKS binds its TLS minimum to every fetch and rejects local policy" {
+    const Mock = struct {
+        var calls: usize = 0;
+        fn fetch(_: Allocator, _: std.Io, url: []const u8, _: ?[]const u8, tls: JwksTls) ![]const u8 {
+            try std.testing.expectEqual(JwksTls.require_mlkem1024_mldsa87, tls);
+            calls += 1;
+            if (eq(u8, url, "https://id/.well-known/openid-configuration")) return
+            \\{"issuer":"https://id","jwks_uri":"https://id/keys"}
+            ;
+            try std.testing.expectEqualStrings("https://id/keys", url);
+            return @embedFile("fixtures/oauth.jwks");
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base =
+        \\{"issuer":"https://id","audience":"db","mappings":[{"group":"one","role":"role:reader"}],
+    ;
+    const policy =
+        \\"jwks_tls_key_exchange":"require_mlkem1024_mldsa87"}
+    ;
+    try std.testing.expectError(error.InvalidConfig, Config.parse(a, base ++ "\"jwks_file\":\"/keys\"," ++ policy));
+    try std.testing.expectError(error.InvalidEnumTag, Config.parse(a, base ++ "\"discovery\":true,\"jwks_tls_key_exchange\":\"classical\"}"));
+    for ([_][]const u8{ base ++ "\"discovery\":true," ++ policy, base ++ "\"jwks_uri\":\"https://id/keys\"," ++ policy }) |json| {
+        _ = try download(a, std.testing.io, try Config.parse(a, json), Mock.fetch);
+    }
+    try std.testing.expectEqual(3, Mock.calls);
 }

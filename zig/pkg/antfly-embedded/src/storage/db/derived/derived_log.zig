@@ -194,6 +194,9 @@ const UnsupportedDerivedLog = struct {
 };
 const PlatformDerivedLog = struct {
     wal_impl: wal.WAL,
+    // The DB allocates the journal at its final address before open. The
+    // physical LSM borrows this scope until its last close-time flush.
+    inherited_scope: ?lsm_backend.WalProtection = null,
 
     pub fn sync(self: *DerivedLog, force: bool) !void {
         try self.wal_impl.sync(force);
@@ -204,24 +207,27 @@ const PlatformDerivedLog = struct {
     }
 
     pub fn open(path: [*:0]const u8, opts: OpenOptions) !DerivedLog {
-        return .{
-            .wal_impl = try wal.WAL.open(path, .{
-                .map_size = opts.map_size,
-                .no_sync = opts.no_sync,
-                .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,
-                .group_commit_window_ns = opts.group_commit_window_ns,
-                .group_commit_max_requests = opts.group_commit_max_requests,
-                .commit_backend = opts.commit_backend,
-                .backend = opts.backend,
-                .read_only = opts.read_only,
-                .storage = opts.storage,
-                .lsm_options = opts.lsm_options,
-            }),
-        };
+        return .{ .wal_impl = try openWal(path, opts) };
+    }
+
+    pub fn openWal(path: [*:0]const u8, opts: OpenOptions) !wal.WAL {
+        return wal.WAL.open(path, .{
+            .map_size = opts.map_size,
+            .no_sync = opts.no_sync,
+            .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,
+            .group_commit_window_ns = opts.group_commit_window_ns,
+            .group_commit_max_requests = opts.group_commit_max_requests,
+            .commit_backend = opts.commit_backend,
+            .backend = opts.backend,
+            .read_only = opts.read_only,
+            .storage = opts.storage,
+            .lsm_options = opts.lsm_options,
+        });
     }
 
     pub fn close(self: *DerivedLog) void {
         self.wal_impl.close();
+        if (self.inherited_scope) |*scope| scope.deinit();
         self.* = undefined;
     }
 

@@ -2466,6 +2466,7 @@ pub const OwnedQueryRequest = struct {
     fields: [][]const u8 = &.{},
     req: db_mod.types.SearchRequest = .{},
     alias_fences: ?std.json.Parsed([]const db_mod.types.IndexAliasFence) = null,
+    recorded_context_audience: ?std.json.Parsed(db_mod.types.RecordedContextAudience) = null,
     native_cut: ?std.json.Parsed(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child) = null,
 
     /// Physical preparation for a consumer borrowing encoded native sources.
@@ -2486,6 +2487,7 @@ pub const OwnedQueryRequest = struct {
         freeSearchRequest(alloc, &self.req);
         if (self.native_cut) |*cut| cut.deinit();
         if (self.alias_fences) |*fences| fences.deinit();
+        if (self.recorded_context_audience) |*audience| audience.deinit();
         self.* = undefined;
     }
 };
@@ -3210,7 +3212,11 @@ pub fn parseQueryRequestWithDeadline(
     // generated public contract strips private shard fields. Public admission
     // rejects this control before entering the shared parser. Escaped member
     // names still receive semantic parsing rather than bypassing retention.
-    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or std.mem.indexOf(u8, body, "_fusion_union") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
+    const audience_field = db_mod.types.RecordedContextAudience.wire_field;
+    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or
+        std.mem.indexOf(u8, body, "_fusion_union") != null or std.mem.indexOf(u8, body, audience_field) != null or
+        std.mem.indexOfScalar(u8, body, '\\') != null)
+    {
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer raw.deinit();
         if (raw.value == .object) if (raw.value.object.get("_native_cut")) |value| {
@@ -3225,6 +3231,15 @@ pub fn parseQueryRequestWithDeadline(
         if (raw.value == .object) if (raw.value.object.get("_fusion_union")) |value| {
             if (value != .bool) return error.InvalidQueryRequest;
             owned.req.fusion_union = value.bool;
+        };
+        if (raw.value == .object) if (raw.value.object.get(audience_field)) |value| {
+            owned.recorded_context_audience = std.json.parseFromValue(db_mod.types.RecordedContextAudience, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidQueryRequest,
+            };
+            const audience = owned.recorded_context_audience.?.value;
+            try audience.validate();
+            owned.req.recorded_context_audience = audience;
         };
     }
     if (std.mem.indexOf(u8, body, "_document_authority") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
@@ -3608,6 +3623,52 @@ test "api query contract live read annotation is trusted and survives worker tra
         try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", body));
     }
     try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs", "{\"_response_live_read\":1}"));
+}
+
+test "api query contract recorded context audience survives private worker transport" {
+    const a = std.testing.allocator;
+    const request: db_mod.types.SearchRequest = .{ .recorded_context_audience = .{
+        .artifacts = &.{ "summary", "chunks" },
+        .allowed_source_ids = &.{ "", "t:1", "t:7" },
+    } };
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, request);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    const scope = worker.req.recorded_context_audience.?;
+    try std.testing.expectEqualDeep(request.recorded_context_audience.?.artifacts, scope.artifacts);
+    try std.testing.expectEqualDeep(request.recorded_context_audience.?.allowed_source_ids, scope.allowed_source_ids);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "all_artifacts") == null);
+    const wildcard: db_mod.types.SearchRequest = .{ .recorded_context_audience = .{
+        .all_artifacts = true,
+        .artifacts = &.{},
+        .allowed_source_ids = scope.allowed_source_ids,
+    } };
+    const all_wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, wildcard);
+    defer a.free(all_wire);
+    var all_worker = try parseQueryRequest(a, null, "docs", all_wire);
+    defer all_worker.deinit(a);
+    try std.testing.expectEqualDeep(wildcard.recorded_context_audience, all_worker.req.recorded_context_audience);
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", all_wire));
+    try std.testing.expectError(error.InvalidQueryRequest, (db_mod.types.RecordedContextAudience{
+        .all_artifacts = true,
+        .artifacts = &.{"summary"},
+        .allowed_source_ids = &.{},
+    }).validate());
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", wire));
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs",
+        \\{"\u005frecorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1"]}}
+    ));
+    for ([_][]const u8{
+        \\{"_recorded_context_audience":null}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":[],"allowed_source_ids":[]}}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:7","t:1"]}}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1","t:1"]}}
+        ,
+    }) |malformed| try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs", malformed));
 }
 
 fn liveReadEncodingScenario(a: std.mem.Allocator) !void {
@@ -4871,6 +4932,32 @@ pub fn encodeQueryResponses(
     return encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, result, null);
 }
 
+test "api query contract response timing preserves a zero-origin coordinator clock locally" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 37 * std.time.ns_per_ms };
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const io: std.Io = .{ .userdata = null, .vtable = &vtable };
+    const clock = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
+    const req: db_mod.types.SearchRequest = .{ .public_query_started_ns = 0, .public_query_clock = &clock };
+    const wire = try @import("query_execution_contract.zig").encodeStorageKernelQueryRequest(a, req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    try std.testing.expect(worker.req.public_query_started_ns == null and worker.req.public_query_clock == null);
+    const controls = @import("../storage/query_controls.zig");
+    controls.applyExecutionOptions(&worker.req, controls.executionOptions(req));
+    var encoded = try encodeQueryResponses(a, "docs", worker.req, .{ .took_ms = 1 }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 });
+    defer encoded.deinit(a);
+    const parsed = try std.json.parseFromSlice(metadata_openapi.QueryResponses, a, encoded.json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.responses.?[0].took == 37);
+}
+
 test "api query contract response timing includes coordinator planning" {
     const a = std.testing.allocator;
     const start = platform_time.monotonicNs() -| (1500 * std.time.ns_per_ms);
@@ -4908,7 +4995,11 @@ pub fn encodeQueryResponsesWithDelivery(
     };
     var meta = execution_meta;
     if (req.public_query_started_ns) |started| {
-        meta.took_ms = @intCast((platform_time.monotonicNs() -| started) / std.time.ns_per_ms);
+        const now = if (req.public_query_clock) |clock| blk: {
+            var receiver = try clock.receive();
+            break :blk @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
+        } else platform_time.monotonicNs();
+        meta.took_ms = @intCast((now -| started) / std.time.ns_per_ms);
     }
     var delivered: ?usize = null;
     var graph_wire_failure: ?anyerror = null;
@@ -13406,6 +13497,7 @@ const internal_shard_field_names = [_][]const u8{
     "_identity_read_generation",
     "_native_cut",
     "_index_alias_fences",
+    db_mod.types.RecordedContextAudience.wire_field,
     "_response_live_read",
     "_fusion_union",
     "_document_authority",
@@ -13763,6 +13855,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_identity_read_generation",
         "_native_cut",
         "_index_alias_fences",
+        db_mod.types.RecordedContextAudience.wire_field,
         "_response_live_read",
         "_fusion_union",
         "_document_authority",

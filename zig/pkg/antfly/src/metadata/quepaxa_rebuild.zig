@@ -23,6 +23,7 @@ const qp = @import("quepaxa");
 const runtime = @import("quepaxa_catalog_runtime.zig");
 const catalog = @import("quepaxa_catalog.zig");
 const Profile = @import("quepaxa_catalog_host.zig").Profile;
+const replica = @import("quepaxa_replica_host.zig");
 const storage = @import("storage/mod.zig");
 const Host = runtime.Server(3).Host;
 const Log = qp.ReplicaLog(3, wal.WAL);
@@ -80,50 +81,6 @@ fn present(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
-fn importProjection(a: Allocator, io: std.Io, stage: []const u8, donor: *Host, log: *Log, context: ?*anyopaque) !void {
-    const file = try std.fs.path.join(a, &.{ stage, "snapshot.pending" });
-    defer a.free(file);
-    const scratch = try std.fs.path.join(a, &.{ stage, "projection.pending" });
-    defer a.free(scratch);
-    const target = try std.fs.path.join(a, &.{ stage, "metadata" });
-    defer a.free(target);
-    if (try present(io, target)) return;
-    // These two names are private to an exclusively locked, unserved
-    // replacement claim. Never clean anything in a survivor's directory.
-    if (try present(io, scratch)) try Dir.cwd().deleteTree(io, scratch);
-    if (try present(io, file)) try Dir.cwd().deleteFile(io, file);
-    const receipt = try donor.store.exportHotStandbyCheckpoint(io, file);
-    defer Dir.cwd().deleteFile(io, file) catch {};
-    {
-        const f = try Dir.cwd().openFile(io, file, .{});
-        defer f.close(io);
-        if (try f.length(io) != receipt.size_bytes) return error.WrongApplicationHistory;
-        var buf: [64 * 1024]u8 = undefined;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        var pos: u64 = 0;
-        while (pos < receipt.size_bytes) {
-            const chunk = buf[0..@min(buf.len, receipt.size_bytes - pos)];
-            if (try f.readPositionalAll(io, chunk, pos) != chunk.len) return error.WrongApplicationHistory;
-            hash.update(chunk);
-            pos += chunk.len;
-        }
-        var sum: [32]u8 = undefined;
-        hash.final(&sum);
-        if (!std.meta.eql(sum, receipt.sha256)) return error.WrongApplicationHistory;
-    }
-    {
-        var options: storage.ApplyStoreConfig = .{ .root_dir = scratch };
-        if (@hasField(storage.ApplyStoreConfig, "context")) options.context = context;
-        var fresh = try storage.ApplyStore.init(a, options);
-        defer fresh.deinit();
-        try fresh.importHotStandbyCheckpoint(io, file, receipt.size_bytes);
-        const cursor = try catalog.verifiedAppliedIndex(log, &fresh, log.config.group);
-        if (cursor != try donor.voter.catalog.appliedIndex(log.config.group)) return error.WrongApplicationHistory;
-    }
-    try Dir.rename(Dir.cwd(), scratch, Dir.cwd(), target, io);
-    try fs.syncDirPortable(io, stage);
-}
-
 fn seed(a: Allocator, io: std.Io, stage: []const u8, node: u64, donor: *Host, anchor: qp.membership.Anchor, context: ?*anyopaque) !void {
     var config = donor.log.config;
     config.node = node;
@@ -134,13 +91,29 @@ fn seed(a: Allocator, io: std.Io, stage: []const u8, node: u64, donor: *Host, an
     if (!genesis.pending) return;
     const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{stage}, 0);
     defer a.free(path);
-    var journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+    var journal = try @import("../quepaxa/replica_wal.zig").open(io, path.ptr, config, genesis.pending);
     defer journal.close();
     var log = if (journal.lastLsn() == 0) try Log.create(a, &journal, config) else try Log.recover(a, &journal, config);
     defer log.deinit();
     try log.copyDecisions(a, &donor.log, anchor.index);
     try journal.sync(true);
-    try importProjection(a, io, stage, donor, &log, context);
+    const projection = try std.fs.path.join(a, &.{ stage, "metadata" });
+    defer a.free(projection);
+    if (!try present(io, projection)) {
+        const scratch = try std.fs.path.join(a, &.{ stage, "projection.pending" });
+        defer a.free(scratch);
+        // Only discard an unpublished partial copy on this replacement disk.
+        if (try present(io, scratch)) try Dir.cwd().deleteTree(io, scratch);
+        {
+            var fresh = try replica.openProjection(a, scratch, config, context, genesis.pending);
+            defer fresh.deinit();
+            try fresh.copyHotStandbyCheckpoint(io, &donor.store);
+            const cursor = try catalog.verifiedAppliedIndex(&log, &fresh, config.group);
+            if (cursor != try donor.voter.catalog.appliedIndex(config.group)) return error.WrongApplicationHistory;
+        }
+        try Dir.rename(Dir.cwd(), scratch, Dir.cwd(), projection, io);
+        try fs.syncDirPortable(io, stage);
+    }
     try genesis.finishReplacement(&log, anchor);
 }
 

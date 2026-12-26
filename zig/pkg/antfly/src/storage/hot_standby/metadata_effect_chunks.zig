@@ -234,8 +234,7 @@ pub const StreamingDecoder = struct {
         errdefer self.deinit();
         var header: [40]u8 = undefined;
         try self.readExact(&header);
-        if (!std.mem.eql(u8, header[0..4], "AFMH")) return error.InvalidMetadataHAEffect;
-        self.header = .{ .source = header[4..20].*, .sequence = std.mem.readInt(u64, header[20..28], .little), .group_id = std.mem.readInt(u64, header[28..36], .little), .count = std.mem.readInt(u32, header[36..40], .little) };
+        self.header = try effects.decodeHeader(&header);
         if (!std.mem.eql(u8, &descriptor.source, &self.header.source) or descriptor.sequence != self.header.sequence or descriptor.group_id != self.header.group_id) return error.InvalidMetadataHAEffect;
         self.remaining = self.header.count;
         return self;

@@ -17,14 +17,17 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import zlib
 from contextlib import ExitStack
@@ -40,9 +43,11 @@ from conftest import (
     lookup_key_path,
     maybe_preserve_tempdir,
     resolve_binary_path,
+    wait_for_listener,
     wait_for_server,
 )
 from port_reservations import LoopbackPortReservations
+from recovery_files import BLOCK, assert_same_contents, file_sha256
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
@@ -56,6 +61,20 @@ from replication_recovery_workload import (
     read_recovery_sql,
     establish_recovery_prefix,
 )
+from test_auth import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    AuthApi,
+    _wait_for_admin_auth,
+    _wait_until,
+)
+from test_context_sources import (
+    _enrichment,
+    _statement,
+    echo_generator as echo_generator_fixture,
+)
+from test_context_sources_auth import _as, _create_user
+
+echo_generator = echo_generator_fixture
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
 # Served as an alias for one minor release; see zig/HOT_STANDBY.md "Naming".
@@ -196,7 +215,9 @@ class HAStandaloneNode:
         )
         return topology["catalog"]
 
-    def start(self, *, enable_replication: bool = True) -> None:
+    def start(
+        self, *, enable_replication: bool = True, standalone_setup: bool = False
+    ) -> None:
         self.node_root.mkdir(parents=True, exist_ok=True)
         extension_root = self.node_root / "extensions"
         extension_root.mkdir(exist_ok=True)
@@ -205,6 +226,9 @@ class HAStandaloneNode:
         )
         command.extend(["--health", "true", "--health-port", str(self.health_port)])
         command.extend(["--extension-package-store", str(extension_root)])
+        if standalone_setup:
+            self._launch(command)
+            return
         command.extend(
             ["--hot-standby-seed-capture-root", str(self.ha_root / "captures")]
         )
@@ -276,6 +300,9 @@ class HAStandaloneNode:
                 str(self.epoch),
             ]
         )
+        self._launch(command)
+
+    def _launch(self, command):
         command.extend(self.extra_runtime_args)
         env = os.environ.copy()
         if self.admin_token_env is not None:
@@ -644,9 +671,12 @@ def test_admin_capture_can_outlive_server_preflight_without_replay(
 
 
 class HACluster:
-    def __init__(self, binary: str):
+    def __init__(self, binary: str, *, workspace=None):
         with ExitStack() as setup:
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-ha-standby-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-ha-standby-e2e-", dir=workspace
+            )
+            self.verifier_volume = None
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name).resolve()
             self.admin_token_env = "ANTFLY_HA_E2E_ADMIN_TOKEN"
@@ -878,7 +908,29 @@ class HACluster:
 
 
 @pytest.fixture
-def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
+def standby_storage(request):
+    if os.environ.get(
+        "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"
+    ) != "1" or request.node.name not in (
+        "test_standby_promotion_preserves_context_vectors",
+        "test_released_plaintext_standby_verifier_upgrade",
+        "test_standby_promotion_preserves_artifact_source_access",
+        "test_standby_promotion_preserves_ranked_graph_grants",
+    ):
+        yield None, None
+        return
+    from encrypted_volumes import encrypted_disk, encrypted_image
+
+    with (
+        encrypted_image("standby-seed") as workspace,
+        encrypted_disk("standby-verifiers") as (archive, offline),
+    ):
+        assert workspace.stat().st_dev != archive.stat().st_dev
+        yield workspace, (archive, offline, request)
+
+
+@pytest.fixture
+def ha_cluster(request: pytest.FixtureRequest, standby_storage) -> HACluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).exists():
         pytest.skip(f"Antfly binary not found: {binary}")
@@ -889,8 +941,12 @@ def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    cluster = HACluster(binary)
+    workspace, volume = standby_storage
+    cluster = HACluster(binary, workspace=workspace)
     try:
+        if workspace:
+            assert cluster.root.stat().st_dev == workspace.stat().st_dev
+            cluster.verifier_volume = volume
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
@@ -1400,6 +1456,410 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             canonical_node.close()
 
 
+@pytest.mark.parametrize(
+    "pq_authentication", (False, True), ids=("hybrid", "hybrid-mldsa87")
+)
+def test_standby_requires_hybrid_tls_with_private_ca(
+    ha_cluster: HACluster,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pq_authentication: bool,
+):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024")
+    group = "SecP384r1MLKEM1024"
+    groups = subprocess.run(
+        [openssl, "list", "-tls1_3", "-tls-groups"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    required_groups = {group, "X25519MLKEM768"}
+    if groups.returncode or not required_groups.issubset(
+        groups.stdout.strip().split(":")
+    ):
+        pytest.skip("Standby TLS qualification requires ML-KEM-1024 and ML-KEM-768")
+
+    if not pq_authentication:
+        cert = tmp_path / "ca.pem"
+        key = tmp_path / "private.pem"
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-days",
+                "1",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        pem = tmp_path / "proxy.pem"
+        pem.write_bytes(cert.read_bytes() + key.read_bytes())
+        trusted_ca = cert
+        trusted_pem = pem
+    else:
+        signatures = subprocess.run(
+            [openssl, "list", "-tls-signature-algorithms"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if signatures.returncode or "mldsa87" not in signatures.stdout.strip().split(
+            ":"
+        ):
+            pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
+
+        def issue_identity(name: str) -> tuple[Path, Path, Path]:
+            issuer = tmp_path / f"{name}-ca.pem"
+            ca_key = tmp_path / f"{name}-ca-key.pem"
+
+            def run(command: list[str]) -> None:
+                subprocess.run(
+                    [openssl, *command], check=True, capture_output=True, timeout=15
+                )
+
+            run(
+                [
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ML-DSA-87",
+                    "-nodes",
+                    "-subj",
+                    f"/CN=Antfly standby test CA {name}",
+                    "-days",
+                    "1",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-keyout",
+                    str(ca_key),
+                    "-out",
+                    str(issuer),
+                ]
+            )
+
+            # Both leaves chain to the same trusted issuer. A rejected RSA
+            # leaf must not be explainable by a missing root in the bundle.
+            def leaf(algorithm: str, serial: int) -> Path:
+                stem = f"{name}-{serial}"
+                leaf_request = tmp_path / f"{stem}-leaf-request.pem"
+                leaf_cert = tmp_path / f"{stem}-leaf.pem"
+                leaf_key = tmp_path / f"{stem}-leaf-key.pem"
+                commands = (
+                    [
+                        "req",
+                        "-new",
+                        "-newkey",
+                        algorithm,
+                        "-nodes",
+                        "-subj",
+                        "/CN=localhost",
+                        "-addext",
+                        "subjectAltName=DNS:localhost",
+                        "-keyout",
+                        str(leaf_key),
+                        "-out",
+                        str(leaf_request),
+                    ],
+                    [
+                        "x509",
+                        "-req",
+                        "-in",
+                        str(leaf_request),
+                        "-CA",
+                        str(issuer),
+                        "-CAkey",
+                        str(ca_key),
+                        "-set_serial",
+                        str(serial),
+                        "-days",
+                        "1",
+                        "-copy_extensions",
+                        "copy",
+                        "-out",
+                        str(leaf_cert),
+                    ],
+                )
+                for command in commands:
+                    run(command)
+                identity = tmp_path / f"{stem}-proxy.pem"
+                identity.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+                return identity
+
+            return issuer, leaf("ML-DSA-87", 2), leaf("rsa:2048", 3)
+
+        trusted_ca, trusted_pem, trusted_rsa = issue_identity("original")
+        replacement_ca, replacement_pem, replacement_rsa = issue_identity("replacement")
+        overlapping_ca = tmp_path / "overlapping-ca.pem"
+        overlapping_ca.write_bytes(
+            trusted_ca.read_bytes() + replacement_ca.read_bytes()
+        )
+
+    proxy_config = tmp_path / "haproxy.cfg"
+
+    table_name = "standby_pq_transport"
+    ha_cluster.primary.start()
+    ha_cluster.primary.create_table(table_name)
+    shard_id, table_id = _table_identity_from_catalog(ha_cluster.primary, table_name)
+    ha_cluster.primary.reset_ha_state()
+    ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
+    ha_cluster.primary.start()
+
+    seed = ha_cluster.seed_standby_catalog_from_primary()
+    ha_cluster.standby.start(enable_replication=False)
+    bootstrapped = ha_cluster.standby.admin_post(
+        "/bootstrap",
+        {
+            "manifest_path": str(seed["manifest_path"]),
+            "content_root": str(seed["content_root"]),
+        },
+    )
+    ha_cluster.activate_seeded_slot(seed, bootstrapped)
+    monkeypatch.setenv(
+        "ANTFLY_STANDBY_TLS_KEY_EXCHANGE",
+        "require_mlkem1024_mldsa87" if pq_authentication else "require_mlkem1024",
+    )
+
+    cases = [
+        ("classical_group", "X25519", trusted_ca, trusted_pem, trusted_ca, "TlsAlert"),
+        (
+            "weaker_hybrid",
+            "X25519MLKEM768",
+            trusted_ca,
+            trusted_pem,
+            trusted_ca,
+            "TlsAlert",
+        ),
+        (
+            "untrusted_ca",
+            group,
+            trusted_ca,
+            trusted_pem,
+            None,
+            "TlsCertificateNotVerified",
+        ),
+    ]
+    if pq_authentication:
+        cases.append(
+            (
+                "classical_identity",
+                group,
+                trusted_ca,
+                trusted_rsa,
+                trusted_ca,
+                "TlsAlert",
+            )
+        )
+    cases.append(("trusted", group, trusted_ca, trusted_pem, trusted_ca, None))
+    if pq_authentication:
+        cases.extend(
+            [
+                (
+                    "overlap_original",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "rollover",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "retired_issuer",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    replacement_ca,
+                    "TlsCertificateNotVerified",
+                ),
+                # Recheck the policy with the new trust bundle. Each control
+                # has a working proxy and a single incompatible property.
+                (
+                    "replacement_classical_identity",
+                    group,
+                    replacement_ca,
+                    replacement_rsa,
+                    replacement_ca,
+                    "TlsAlert",
+                ),
+                (
+                    "replacement_classical_group",
+                    "X25519",
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    "TlsAlert",
+                ),
+                (
+                    "replacement_weaker_hybrid",
+                    "X25519MLKEM768",
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    "TlsAlert",
+                ),
+                (
+                    "replacement",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    None,
+                ),
+            ]
+        )
+
+    written = {}
+    promoted = None
+    for case, proxy_group, control_ca, proxy_pem, standby_ca, expected_failure in cases:
+        if standby_ca is None:
+            monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
+        else:
+            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(standby_ca))
+        with LoopbackPortReservations("127.0.0.1") as ports:
+            port = ports.reserve()
+            proxy_config.write_text(
+                "defaults\n"
+                "    mode tcp\n"
+                "    timeout connect 5s\n"
+                "    timeout client 30s\n"
+                "    timeout server 30s\n"
+                "listen wal\n"
+                f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
+                f"crt {proxy_pem} curves {proxy_group} alpn http/1.1\n"
+                f"    server primary 127.0.0.1:{ha_cluster.primary.port}\n",
+                encoding="utf-8",
+            )
+            with (tmp_path / f"{case}.log").open("w") as logs:
+                proxy = ports.handoff_to(
+                    (port,),
+                    lambda: subprocess.Popen(
+                        [haproxy, "-db", "-f", str(proxy_config)],
+                        stdout=logs,
+                        stderr=subprocess.STDOUT,
+                    ),
+                )
+                try:
+                    assert wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                        tmp_path / f"{case}.log"
+                    ).read_text()
+                    control = subprocess.run(
+                        [
+                            openssl,
+                            "s_client",
+                            "-quiet",
+                            "-tls1_3",
+                            "-connect",
+                            f"127.0.0.1:{port}",
+                            "-groups",
+                            proxy_group,
+                            "-verify_return_error",
+                            "-verify_hostname",
+                            "localhost",
+                            "-CAfile",
+                            str(control_ca),
+                        ],
+                        input="GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    assert control.stdout.startswith("HTTP/1.1 200 "), control.stderr
+                    ha_cluster.standby.upstream_url = f"https://localhost:{port}"
+                    if expected_failure is not None:
+                        with pytest.raises(
+                            RuntimeError, match=f"error\\.{expected_failure}"
+                        ):
+                            ha_cluster.standby.restart()
+                        continue
+
+                    ha_cluster.standby.restart()
+                    _wait_for_standby_applied(
+                        ha_cluster, seed["backup_lsn"], require_live_replication=True
+                    )
+                    key = f"doc:{case}"
+                    _write_and_wait_for_standby_durability(
+                        ha_cluster, table_name, {key: {"title": case}}
+                    )
+                    written[key] = case
+                    for key, title in written.items():
+                        assert (
+                            _wait_for_standby_lookup(ha_cluster, table_name, key)[
+                                "title"
+                            ]
+                            == title
+                        )
+                    if case == "replacement":
+                        # Keep the verified upstream available until the
+                        # promotion decision is backed by the durable cut.
+                        required_lsn = _primary_lsn(ha_cluster)
+                        fence = _promotion_fence_request(ha_cluster, required_lsn)
+                        ha_cluster.primary.admin_post("/fence", fence)
+                        ha_cluster.standby.admin_post("/fence", fence)
+                        promoted = ha_cluster.standby.admin_post(
+                            "/promotion/current-fence", {}
+                        )["promotion"]
+                        assert promoted["data_loss_possible"] is False
+                        assert promoted["switch_lsn"] == required_lsn + 1
+                        old_primary_write = ha_cluster.primary.batch_write_response(
+                            table_name, {"doc:fenced": {"title": "must not commit"}}
+                        )
+                        assert old_primary_write.status_code >= 400, (
+                            old_primary_write.text
+                        )
+                        ha_cluster.standby.stop()
+                finally:
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
+
+    if not pq_authentication:
+        return
+
+    assert promoted is not None
+    ha_cluster.primary.stop()
+    # Use the normal standby startup configuration. The persisted promotion
+    # must take effect before the first fetch to the now-offline upstream.
+    ha_cluster.standby.start()
+
+    write_check = _wait_for_promoted_write_check(
+        ha_cluster,
+        {
+            "role": "standby",
+            "expected_identity": promoted["new_identity"],
+        },
+    )
+    assert write_check["decision"]["action"] == "open_promoted_primary"
+    assert write_check["decision"]["durable_lsn"] == promoted["switch_lsn"]
+    _wait_for_promoted_primary_missing_lookup(ha_cluster, table_name, "doc:fenced")
+    for key, title in written.items():
+        assert ha_cluster.standby.lookup_key(table_name, key)["title"] == title
+
+
 def _bootstrap_table_standby(
     ha_cluster: HACluster, table_name: str, *, recovery_workload: bool = False
 ) -> int:
@@ -1879,6 +2339,1531 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
         ha_cluster.primary.lookup_key(table_name, "doc:promoted", consistency="stale")
     assert missing_former_primary_copy.value.response is not None
     assert missing_former_primary_copy.value.response.status_code == 404
+
+
+def _start_captured_standby(
+    cluster: HACluster,
+    capture,
+    generation,
+    binding,
+    *,
+    offline=False,
+    stream_enabled=True,
+):
+    activated, target = cluster.materialize_captured_seed(
+        capture, generation, "standby-a", binding
+    )
+    # Repeating activation must reuse the exact published generation.
+    repeated = cluster.activate_captured_seed(
+        capture, generation, "standby-a", binding, target
+    )
+    assert repeated["generation_path"] == activated["generation_path"]
+
+    # The startup gate validates the receipt. Route the standalone process to
+    # the activated catalog and replica data rather than an empty directory.
+    live = target / activated["generation_path"]
+    # A transferred public enrollment does not grant signing authority.
+    for root in (Path(capture["content_root"]), cluster.root / "standby-staging", live):
+        assert not list(root.rglob("root_signing_identity*.checkpoint*"))
+    if os.name == "posix":
+        assert (live / "metadata/local-metadata.json").stat().st_mode & 0o077 == 0
+        staged = cluster.root / "standby-staging"
+        files = [path for path in staged.rglob("*") if path.is_file()]
+        assert any(path.name == "standalone-metadata.bin" for path in files)
+        for path in files:
+            assert path.stat().st_mode & 0o077 == 0, path
+    (cluster.standby.node_root / "metadata").symlink_to(
+        live / "metadata", target_is_directory=True
+    )
+    cluster.standby.extra_runtime_args += [
+        "--replica-root-dir",
+        str(live / "data/replicas"),
+        "--replica-catalog-path",
+        str(live / "data/catalog.txt"),
+    ]
+    startup = {
+        "target_root": target,
+        "generation": generation,
+        "slot_name": "standby-a",
+        "timeline_id": 1,
+        "epoch": 1,
+        **{key: value for key, value in binding.items() if key != "node_id"},
+        **{
+            key: activated[key]
+            for key in (
+                "capture_receipt_sha256",
+                "materialized_receipt_sha256",
+                "materialized_aggregate_sha256",
+                "target_local_node_id",
+                "target_replica_id",
+            )
+        },
+    }
+    cluster.standby.extra_runtime_args += cluster.cli_flags(
+        {"hot_standby_startup_" + key: value for key, value in startup.items()}
+    )
+    if offline:
+        # A retained release seed must be sufficient even when the
+        # original primary and replication slot no longer exist.
+        cluster.standby.start(enable_replication=False)
+        return
+    cluster.primary.admin_post(
+        "/base-backups/activate",
+        {
+            key: activated[key]
+            for key in (
+                "slot_name",
+                "generation",
+                "manifest_id",
+                "timeline_id",
+                "checkpoint_lsn",
+                "seed_receipt_sha256",
+                "capture_receipt_sha256",
+                "manifest_sha256",
+                "aggregate_sha256",
+            )
+        },
+    )
+    cluster.standby.start(enable_replication=stream_enabled)
+    checkpoint_lsn = int(activated["checkpoint_lsn"])
+    _wait_for_standby_applied(
+        cluster, checkpoint_lsn, require_live_replication=stream_enabled
+    )
+    return checkpoint_lsn
+
+
+def _start_context_primary(cluster, monkeypatch, *, sources=()):
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    for node in (cluster.primary, cluster.standby):
+        node.extra_runtime_args += ["--auth", "true"]
+    # Native auth and enrichment declarations must be provisioned before HA.
+    # Capture one publication in the seed and stream the remaining ones.
+    cluster.primary.start(standalone_setup=True)
+    api = AuthApi(cluster.primary.url + DB_API_ROOT, cluster.primary)
+    assert _wait_for_admin_auth(api.auth_url)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("inputs", "outputs", *sources):
+        api.create_table(
+            table, {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
+        )
+    grants = [(table, "read") for table in ("inputs", "outputs", *sources)]
+    _create_user(api, "filtered", grants)
+    _create_user(api, "owner_only", [("outputs", "read")])
+    _create_user(api, "both_tables", grants)
+    api.put(
+        "/auth/v1/users/filtered/row-filters/inputs", {"term": {"org": "permitted"}}
+    )
+    return api
+
+
+def _setup_context_standby(cluster, monkeypatch, echo_generator):
+    api = _start_context_primary(cluster, monkeypatch)
+    api.put(
+        "/tables/outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                },
+            },
+        ),
+    )
+    return api
+
+
+def _assert_standby_verifier(api, identity):
+    path = "/store-roots/enrollment-status"
+    _as(api, "both_tables", "both_tables")
+    denied = api.request_raw("POST", path, json=identity, timeout=15)
+    assert denied.status_code == 403, denied.text
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    blocked = api.request_raw("POST", "/store-roots/enroll", json={}, timeout=15)
+    assert blocked.status_code == 503, blocked.text
+    assert blocked.json()["code"] == "ha_mutation_not_replicated"
+    assert api.post(path, identity) == identity
+    other = dict(identity)
+    other["pq_key_id"] = f"{int(identity['pq_key_id'], 16) ^ 1:064x}"
+    rejected = api.request_raw("POST", path, json=other, timeout=15)
+    assert rejected.status_code == 409, rejected.text
+    assert "StoreRootEnrollmentChanged" in rejected.text
+
+
+def _standby_verifier(primary):
+    # Standalone has no separate metadata listener. Obtain the public
+    # incarnation from this stopped single-root test fixture.
+    assert primary.proc is None
+    incarnations = {
+        match.decode()
+        for path in (primary.node_root / "metadata").rglob("*.tbl")
+        for match in re.findall(
+            rb'"metadata_incarnation":"([a-f0-9]{32})","node_id":1,"store_id":1,',
+            path.read_bytes(),
+        )
+    }
+    (incarnation,) = incarnations
+    # The CLI may create a missing key during explicit enrollment. Require
+    # first boot to have already created both keys before using this helper.
+    replicas = primary.node_root / "replicas"
+    for checkpoint in (
+        "root_signing_identity.checkpoint",
+        "root_signing_identity.v2.checkpoint",
+    ):
+        assert (replicas / checkpoint).is_file()
+    proof = json.loads(
+        subprocess.check_output(
+            [
+                primary.binary,
+                "internal",
+                "store-root",
+                "prepare-pq-enrollment",
+                "--replica-root-dir",
+                str(primary.node_root / "replicas"),
+                "--metadata-incarnation",
+                incarnation,
+                "--node-id",
+                "1",
+                "--store-id",
+                "1",
+            ],
+            timeout=15,
+        )
+    )
+    assert proof["identity"]["pq_key_id"]
+    return proof["identity"]
+
+
+def _strip_verifier_rows(checkpoint, incomplete):
+    """Copy only non-enrollment frames, bounded independently of seed size."""
+    removed = 0
+    with (
+        checkpoint.open("rb") as source,
+        open(
+            incomplete, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
+        ) as target,
+    ):
+        target.write(source.read(8))
+        while header := source.read(12):
+            key_len, value_len = struct.unpack("<IQ", header)
+            key = source.read(min(key_len, 128))
+            remaining = key_len - len(key) + value_len
+            if key_len == len(key) and re.fullmatch(
+                rb"metadata:[0-9a-f]{16}:store-root-enrollment:[0-9a-f]{16}:[0-9a-f]{32}(:mldsa87)?",
+                key,
+            ):
+                source.seek(remaining, os.SEEK_CUR)
+                removed += 1
+                continue
+            target.write(header)
+            target.write(key)
+            while remaining:
+                chunk = source.read(min(BLOCK, remaining))
+                assert chunk, "truncated seed frame"
+                target.write(chunk)
+                remaining -= len(chunk)
+        assert source.tell() == checkpoint.stat().st_size
+    return removed
+
+
+def _check_repaired_seed(binary, checkpoint, archive, saved):
+    """Run the retirement verifier against the actual repaired standby pair."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.standby import validate_pin, verify_standby
+        from recovery.generations import current_generations, recovery_generation
+
+    row = dict(
+        ref="captured",
+        checkpoint=str(checkpoint),
+        archive=str(archive),
+        checkpoint_sha256=saved["checkpoint_sha256"],
+        archive_sha256=saved["output_sha256"],
+        enrollments=saved["enrollments"],
+        pq_verifiers=saved["pq_verifiers"],
+    )
+    raw = json.dumps(dict(version=1, copies=[row])).encode()
+    pin = dict(
+        refs=[row["ref"]],
+        path=checkpoint.parent / "inventory.json",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        antfly_sha256=file_sha256(Path(binary)).hex(),
+    )
+    observed = []
+
+    def observe(path):
+        observed.append(recovery_generation(path))
+        return observed[-1][1]
+
+    validate_pin(pin)
+    report = verify_standby(pin, raw, binary, observe)
+    assert current_generations(observed)
+    assert report["status"] == "verified" and report["copy_count"] == 1
+
+
+def _recover_captured_verifiers(cluster, capture):
+    """Reassemble a seed using only the original manifest and public archive."""
+    root = Path(capture["content_root"])
+    artifact = json.loads((root / "TOPOLOGY.json").read_text())["standalone_metadata"]
+    assert artifact["path"] == "standalone-metadata.bin"
+    pin = artifact["sha256"]
+    checkpoint = root / artifact["path"]
+    if os.name == "posix":
+        for path in root.rglob("*"):
+            if path.is_file():
+                assert path.stat().st_mode & 0o077 == 0, path
+    volume = cluster.verifier_volume
+    archive = (volume[0] if volume else cluster.root) / "public.afver"
+    incomplete = cluster.root / "incomplete.bin"
+    storage = [cluster.primary.binary, "storage"]
+
+    def invoke(action, *args):
+        return json.loads(
+            subprocess.check_output([*storage, action, *args, pin], timeout=30)
+        )
+
+    saved = invoke("archive-checkpoint-verifiers", checkpoint, archive)
+    assert saved["checkpoint_sha256"] == pin
+    if os.name == "posix":
+        assert archive.stat().st_mode & 0o077 == 0
+    assert saved["enrollments"] > 0
+    assert saved["pq_verifiers"] == 1
+    # Drop only the enrollment and public key frames, leaving policy and
+    # application rows untouched. Never edit the authoritative capture.
+    removed = _strip_verifier_rows(checkpoint, incomplete)
+    assert removed == saved["enrollments"] + saved["pq_verifiers"]
+    if volume:
+        mount, offline, request = volume
+        assert (
+            checkpoint.stat().st_dev
+            == cluster.root.stat().st_dev
+            != archive.stat().st_dev
+        )
+        with offline():
+            assert not archive.exists()
+            unavailable = cluster.root / "unavailable.bin"
+            for command, extra in (
+                ("verify-checkpoint-verifiers", ()),
+                ("restore-checkpoint-verifiers", (unavailable,)),
+            ):
+                refused = subprocess.run(
+                    [*storage, command, incomplete, archive, *extra, pin],
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert refused.returncode > 0 and not refused.stdout
+                assert not unavailable.exists()
+                assert not list(cluster.root.glob("unavailable.bin.partial-*"))
+        assert mount.is_mount() and file_sha256(archive).hex() == saved["output_sha256"]
+    destination = cluster.root / "recovered-content"
+    shutil.copytree(root, destination, ignore=shutil.ignore_patterns(artifact["path"]))
+    output = destination / artifact["path"]
+    preview = invoke("verify-checkpoint-verifiers", incomplete, archive)
+    assert not output.exists()
+    repaired = invoke("restore-checkpoint-verifiers", incomplete, archive, output)
+    assert preview == repaired
+    assert repaired["restored_rows"] == removed
+    assert_same_contents(output, checkpoint)
+    if volume:
+        from encrypted_volumes import record_volume_evidence
+
+        assert output.stat().st_dev == checkpoint.stat().st_dev != archive.stat().st_dev
+        _check_repaired_seed(cluster.primary.binary, output, archive, saved)
+        record_volume_evidence(request, verifier_remount=True)
+    return {**capture, "content_root": str(destination)}
+
+
+def test_released_plaintext_standby_verifier_upgrade(
+    pinned_plaintext_writer, ha_cluster, monkeypatch
+):
+    """Open an actual pre-enrollment seed, then recover its upgraded successor."""
+    cluster = ha_cluster
+    if not cluster.verifier_volume:
+        pytest.skip("requires two disposable encrypted volumes")
+    monkeypatch.setenv("TMPDIR", str(cluster.root))
+    primary = cluster.primary
+    current = primary.binary
+    primary.binary = pinned_plaintext_writer
+    primary.start()
+    table = "historical"
+    row = {"body": os.urandom(32).hex()}
+    primary.create_table(table)
+    primary.batch_write(table, {"old": row})
+    assert primary.lookup_key(table, "old") == row
+    binding = {
+        "topology_id": "released",
+        "topology_generation": 1,
+        "node_id": cluster.standby.node_id,
+        "target_pvc_name": "standby-data",
+        "target_pvc_uid": "standby-before-upgrade",
+    }
+
+    def capture(generation, target):
+        return primary.admin_post(
+            "/base-backups/capture",
+            {"slot_name": "standby-a", "generation": generation, **target},
+            timeout_s=60,
+            request_timeout_s=60,
+        )
+
+    old = capture("released-seed", binding)
+    # Release only this fixture's slot. A later capture cannot reuse a
+    # live reservation, and the retained seed must work without it.
+    primary._check(
+        primary._request(
+            "DELETE",
+            f"{primary.url}{HA_ADMIN_ROOT}/replication-slots/standby-a",
+            headers=primary.admin_headers(),
+            timeout=10,
+        )
+    )
+    primary.stop()
+    content = Path(old["content_root"])
+    artifact = json.loads((content / "TOPOLOGY.json").read_bytes())[
+        "standalone_metadata"
+    ]
+    assert artifact["path"] == "standalone-metadata.bin"
+    checkpoint = content / artifact["path"]
+    assert file_sha256(checkpoint).hex() == artifact["sha256"]
+    # The released standalone writer did not enroll store roots. Its
+    # checkpoint can be restored but cannot authorize key retirement.
+    rejected = cluster.root / "empty.afver"
+    result = subprocess.run(
+        [
+            current,
+            "storage",
+            "archive-checkpoint-verifiers",
+            checkpoint,
+            rejected,
+            artifact["sha256"],
+        ],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode > 0 and not rejected.exists(), result.stdout
+    assert b"InvalidVerifierArchive" in result.stderr, result.stderr
+    historical = HACluster(current, workspace=cluster.root)
+    try:
+        _start_captured_standby(historical, old, "released-seed", binding, offline=True)
+        assert _wait_for_standby_lookup(historical, table, "old") == row
+    finally:
+        historical.close()
+
+    primary.binary = current
+    primary.start(standalone_setup=True)
+    assert primary.lookup_key(table, "old") == row
+    primary.stop()
+    identity = _standby_verifier(primary)
+    assert identity["pq_key_id"]
+    primary.start()
+    assert primary.lookup_key(table, "old") == row
+    added = {"body": os.urandom(32).hex()}
+    primary.batch_write(table, {"new": added})
+    successor = dict(binding, target_pvc_uid="standby-after-upgrade")
+    upgraded = capture("upgraded-seed", successor)
+    repaired = _recover_captured_verifiers(cluster, upgraded)
+    _start_captured_standby(cluster, repaired, "upgraded-seed", successor)
+    assert _wait_for_standby_lookup(cluster, table, "old") == row
+    assert _wait_for_standby_lookup(cluster, table, "new") == added
+    assert file_sha256(checkpoint).hex() == artifact["sha256"]
+
+
+def _revoke_during_rerank(api, server, token, query, revoke_source):
+    # Keep the bearer valid. Revoke only its upstream grant after dispatch
+    # and check both the pending request and a new request with the same key.
+    headers = {"Authorization": f"Bearer {token['encoded']}"}
+
+    def rank():
+        return requests.post(
+            api.url + "/tables/outputs/query", headers=headers, json=query, timeout=30
+        )
+
+    admitted = rank()
+    assert admitted.status_code == 200, admitted.text
+    result = admitted.json()["responses"][0]
+    assert result["profile"]["reranker"]["documents_reranked"] > 0
+    changed = threading.Event()
+
+    def revoke():
+        server.before_reply = None
+        revoke_source()
+        changed.set()
+
+    server.before_reply = revoke
+    try:
+        blocked = rank()
+    finally:
+        server.before_reply = None
+    assert changed.is_set(), blocked.text
+    before = server.requests_received
+    for response in (blocked, rank()):
+        assert response.status_code == 403, response.text
+        for marker in (
+            '"hits"',
+            '"total"',
+            '"profile"',
+            '"aggregations"',
+            '"buckets"',
+            '"_highlights"',
+            "seeded",
+            "protected",
+            "moon",
+        ):
+            assert marker not in response.text, response.text
+    assert server.requests_received == before
+    return result
+
+
+def _seed_context_standby(
+    cluster, monkeypatch, api, projection, *, sources=(), revoke_during=None
+):
+    # Revoke after a successful read. Both the seed and subsequent replay
+    # must respect loss of the inputs grant while outputs remains readable.
+    _create_user(
+        api, "revoked", [(table, "read") for table in ("inputs", "outputs", *sources)]
+    )
+    inherited = api.post("/auth/v1/users/revoked/api-keys", {"name": "inherited"})
+    keys = "/auth/v1/users/both_tables/api-keys"
+    retired = api.post(keys, {"name": "retired"})
+    _as(api, "revoked", "revoked")
+    assert _wait_until(lambda: "_artifacts" in projection(api, "seeded"))
+    for key in (inherited, retired):
+        api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
+        assert "_artifacts" in projection(api, "seeded")
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.delete(f"{keys}/{retired['key_id']}")
+
+    def revoke_source():
+        revoked = api.request_raw(
+            "DELETE",
+            "/auth/v1/users/revoked/permissions?resource=inputs&resourceType=table",
+        )
+        assert revoked.status_code == 204, revoked.text
+
+    if revoke_during is None:
+        revoke_source()
+    else:
+        revoke_during(inherited, revoke_source)
+
+    def check_revoked(client, denied):
+        # A deleted key cannot read even the public projection, although
+        # its owner still has both grants. The other key remains usable
+        # and inherits the loss of access to the remote producer input.
+        client.s.headers["Authorization"] = f"Bearer {retired['encoded']}"
+        response = client.request_raw(
+            "GET", "/tables/outputs/documents/seeded?fields=body,_artifacts"
+        )
+        assert response.status_code == 401, response.text
+        assert "protected" not in response.text and '"body"' not in response.text
+        client.s.headers["Authorization"] = f"Bearer {inherited['encoded']}"
+        denied(client)
+        _as(client, "revoked", "revoked")
+        denied(client)
+
+    def denied_seed(client):
+        assert projection(client, "seeded") == {"body": "seeded"}
+
+    check_revoked(api, denied_seed)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    cluster.primary.stop()
+    monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
+    identity = _standby_verifier(cluster.primary)
+    cluster.configure_table_identity(shard_id=0, table_id=0)
+    cluster.primary.start()
+    assert _wait_for_admin_auth(api.auth_url)
+    binding = {
+        "topology_id": "auth-cluster",
+        "topology_generation": 1,
+        "node_id": cluster.standby.node_id,
+        "target_pvc_name": "standby-data",
+        "target_pvc_uid": "standby-data-incarnation-1",
+    }
+    generation = "auth-seed-1"
+    capture = cluster.primary.admin_post(
+        "/base-backups/capture",
+        {"slot_name": "standby-a", "generation": generation, **binding},
+    )
+    _assert_standby_verifier(api, identity)
+    capture = _recover_captured_verifiers(cluster, capture)
+    _start_captured_standby(cluster, capture, generation, binding)
+    return identity, check_revoked
+
+
+def _promote_context_standby(cluster, lsn, identity):
+    cluster.standby.restart()
+    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+    fence = _promotion_fence_request(cluster, lsn)
+    cluster.primary.admin_post("/fence", fence)
+    cluster.standby.admin_post("/fence", fence)
+    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
+    assert promotion["promotion"]["data_loss_possible"] is False
+    promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
+    assert _wait_for_admin_auth(promoted.auth_url)
+    _assert_standby_verifier(promoted, identity)
+    return promoted
+
+
+def _check_promoted_source_revocation(client, verify, denied, check_revoked):
+    verify(client)
+    check_revoked(client, denied)
+    # An unreplicated auth mutation must leave the promoted policy intact.
+    _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    grant = client.request_raw(
+        "POST",
+        "/auth/v1/users/revoked/permissions",
+        json={"resource": "inputs", "resource_type": "table", "type": "read"},
+    )
+    assert grant.status_code == 503, grant.text
+    assert grant.json()["code"] == "ha_mutation_not_replicated"
+    assert grant.json()["surface"] == "auth_permission"
+    check_revoked(client, denied)
+
+
+def test_standby_promotion_preserves_context_vectors(
+    ha_cluster,
+    monkeypatch,
+    echo_generator,
+    progressive_openai_embedder,
+    inference_reranker_server,
+    request,
+):
+    from conftest import InferenceEmbeddingServer
+    from index_alias_qualification import swap
+
+    providers = ExitStack()
+    request.addfinalizer(providers.close)
+    sparse_server = InferenceEmbeddingServer()
+    providers.callback(sparse_server.stop)
+    cluster = ha_cluster
+    api = _setup_context_standby(cluster, monkeypatch, echo_generator)
+    api.post(
+        "/tables/outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    artifacts = "/tables/outputs/artifacts"
+    api.put(
+        f"{artifacts}/chunks/enrichment",
+        {
+            "kind": "chunk",
+            "field": "statement",
+            "source_artifact_name": "brief",
+            "chunk_size": 128,
+            "chunk_overlap": 16,
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed-bert-tokenizer",
+                "store_chunks": True,
+                "text": {"target_tokens": 64, "overlap_tokens": 8},
+            },
+        },
+    )
+    api.put(
+        f"{artifacts}/dense/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "expected_dims": 3,
+            "producer": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    api.post(
+        "/tables/outputs/indexes/semantic",
+        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+    )
+    api.put(
+        f"{artifacts}/terms/enrichment",
+        {
+            "kind": "embedding",
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "producer": {
+                "provider": "antfly",
+                "model": "antfly-sparse-v1",
+                "api_url": sparse_server.url,
+            },
+        },
+    )
+    api.post(
+        "/tables/outputs/indexes/lexical",
+        {"type": "embeddings", "sparse": True, "sources": [{"artifact": "terms"}]},
+    )
+    search = {
+        "embeddings": {"semantic": [1.0, 0.0, 0.0]},
+        "indexes": ["semantic"],
+        "limit": 20,
+    }
+    # A nested similarity filter selects the physical index without naming
+    # it at the top level. Its authorization must survive replay as well.
+    predicate = {
+        "index": "semantic",
+        "vector": search["embeddings"]["semantic"],
+        "max_distance": 2.0,
+    }
+    similar = {"query": {"bool": {"filter": [{"similar": predicate}]}}, "limit": 20}
+    alias = {"embeddings": {"live": search["embeddings"]["semantic"]}, "limit": 20}
+    sparse = {
+        "embeddings": {"lexical": {"indices": [7, 42], "values": [1.0, 0.5]}},
+        "indexes": ["lexical"],
+        "limit": 20,
+    }
+    public = {
+        "full_text_search": {"field": "body", "match": "seeded"},
+        "fields": ["body"],
+        "limit": 20,
+    }
+    reranker = {
+        "provider": "antfly",
+        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "url": inference_reranker_server.url,
+        "field": "body",
+    }
+    public_rank = {**public, "reranker": reranker, "profile": True}
+    # Independently protect the provider input selector and the provenance
+    # of ranked candidates, even with just a public field in the response.
+    derived_rank = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "protected"},
+        "reranker": {**reranker, "field": "statement"},
+        "profile": True,
+        "limit": 20,
+    }
+    selector_rank = {
+        **public_rank,
+        "reranker": {**reranker, "field": "_artifacts.brief.statement"},
+    }
+    sparse_rank = {**public_rank, **sparse}
+    hybrid = {**public, **search, "highlight": {"fields": ["body"]}}
+    counts = [{**query, "count": True} for query in (search, sparse, alias)]
+    hybrid_count = {**hybrid, "count": True}
+    facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
+    aggregated = [{**query, "aggregations": facets} for query in (search, sparse)]
+    path = "/tables/outputs/query"
+
+    def projection(client, key):
+        return client.get(
+            f"/tables/outputs/documents/{key}"
+            "?fields=body,_chunks.chunks,_artifacts.dense,_artifacts.terms&artifact_view=seed"
+        )
+
+    def ready(client, keys, expected_ids=None, *, query=search):
+        response = client.request_raw("POST", path, json=query)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if expected_ids is not None:
+            return sorted(hit["_id"] for hit in hits) == expected_ids
+        return {
+            hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+        } == set(keys)
+
+    def publish(key, replicated):
+        for table, row in (
+            ("inputs", {"org": "permitted", "title": f"protected {key}"}),
+            ("outputs", {"source": key, "body": key}),
+        ):
+            response = api.request_raw(
+                "POST",
+                f"/tables/{table}/batch",
+                json={
+                    "inserts": {key: row},
+                    "sync_level": "write" if table == "inputs" else "enrichments",
+                },
+                timeout=60,
+            )
+            if replicated:
+                _wait_for_batch_durability(cluster, response)
+            else:
+                assert response.ok, response.text
+
+    publish("seeded", False)
+    assert _wait_until(lambda: ready(api, ["seeded"]))
+    assert _wait_until(lambda: ready(api, ["seeded"], query=sparse))
+    swap(api.s, api.url, "outputs", "semantic", "ha-semantic")
+    assert ready(api, ["seeded"], query=alias)
+
+    ranked_facets = {**sparse_rank, "aggregations": facets}
+
+    def revoke_while_ranking(inherited, revoke_source):
+        result = _revoke_during_rerank(
+            api, inference_reranker_server, inherited, ranked_facets, revoke_source
+        )
+        assert result["aggregations"]["owners"]["buckets"], result
+
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection, revoke_during=revoke_while_ranking
+    )
+    publish("streamed", True)
+    keys = ("seeded", "streamed")
+    assert _wait_until(lambda: ready(api, keys) and ready(api, keys, query=sparse))
+    expected = {key: projection(api, key) for key in keys}
+    expected_ids = []
+    for key, row in expected.items():
+        chunks = row["_chunks"]["chunks"]
+        vectors = row["_artifacts"]["dense"]["value"]
+        assert f"protected {key}" in json.dumps(chunks)
+        assert {vector["chunk_id"] for vector in vectors} == {
+            chunk["_chunk_id"] for chunk in chunks
+        }
+        terms = row["_artifacts"]["terms"]["value"]
+        assert sorted(term["chunk_id"] for term in terms) == sorted(
+            chunk["_chunk_id"] for chunk in chunks
+        )
+        for term in terms:
+            assert term["indices"] == [7, 42] and len(term["values"]) == 2
+        encoded = base64.urlsafe_b64encode(key.encode()).rstrip(b"=").decode()
+        name = base64.urlsafe_b64encode(b"chunks").rstrip(b"=").decode()
+        for vector in vectors:
+            assert len(vector["vector"]) == 3
+            expected_ids.append(f"af1:chunk:{encoded}:{name}:{vector['chunk_id']}")
+    expected_ids.sort()
+    assert _wait_until(lambda: ready(api, keys, expected_ids, query=sparse))
+    providers.close()
+    echo_generator.stop()
+    progressive_openai_embedder.stop()
+
+    def assert_reranked(client, query):
+        before = inference_reranker_server.requests_received
+        response = client.post(path, query)["responses"][0]
+        assert response["profile"]["reranker"]["documents_reranked"] > 0, response
+        assert inference_reranker_server.requests_received > before
+
+    def verify(client):
+        _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        # The local chunk projection can finish after the vector index on promotion.
+        assert _wait_until(
+            lambda: (
+                all(
+                    ready(client, keys, expected_ids, query=query)
+                    for query in (search, sparse, alias)
+                )
+                and all(projection(client, key) == expected[key] for key in keys)
+            )
+        )
+        _as(client, "both_tables", "both_tables")
+        for query in (search, sparse, alias):
+            assert ready(client, keys, expected_ids, query=query)
+        for query in (derived_rank, sparse_rank, ranked_facets):
+            assert_reranked(client, query)
+        for query in aggregated:
+            result = client.post(path, query)["responses"][0]
+            buckets = result["aggregations"]["owners"]["buckets"]
+            assert {bucket["key"]: bucket["doc_count"] for bucket in buckets} == {
+                key: len(expected[key]["_chunks"]["chunks"]) for key in keys
+            }, result
+        combined = client.post(path, hybrid)["responses"][0]["hits"]
+        hits = combined["hits"]
+        assert any("semantic" in hit["_index_scores"] for hit in hits), hits
+        assert any(
+            "seeded" in part["text"]
+            for hit in hits
+            for part in hit.get("_highlights", {}).get("body", [])
+        ), hits
+        for query in counts:
+            counted = client.post(path, query)["responses"][0]["hits"]
+            assert counted["hits"] == []
+            assert counted["total"] == {"relation": "exact", "value": len(expected_ids)}
+        counted = client.post(path, hybrid_count)["responses"][0]["hits"]
+        assert counted["hits"] == []
+        if counted["total"]["relation"] == "gte":
+            assert 0 < counted["total"]["value"] <= combined["total"]["value"]
+        else:
+            assert counted["total"] == combined["total"]
+        membership = client.post(path, similar)["responses"][0]
+        assert membership["status"] == 200, membership
+        for key in keys:
+            assert projection(client, key) == expected[key]
+        for user in ("filtered", "owner_only"):
+            _as(client, user, user)
+            denied(client)
+
+    def denied(client):
+        for key in keys:
+            assert projection(client, key) == {"body": key}
+        # A public text match stays readable, but adding restricted chunk
+        # candidates must deny the whole ranking, its counts and its buckets.
+        visible = client.post(path, public)["responses"][0]["hits"]["hits"]
+        assert [hit["_id"] for hit in visible] == ["seeded"]
+        assert "protected" not in json.dumps(visible)
+        assert_reranked(client, public_rank)
+        before = inference_reranker_server.requests_received
+        for query in (
+            selector_rank,
+            derived_rank,
+            sparse_rank,
+            ranked_facets,
+            search,
+            *counts,
+            similar,
+            alias,
+            sparse,
+            *aggregated,
+            hybrid,
+            hybrid_count,
+        ):
+            response = client.request_raw("POST", path, json=query)
+            assert response.status_code == 403, response.text
+            for marker in (
+                '"hits"',
+                '"aggregations"',
+                '"buckets"',
+                '"_highlights"',
+                "protected seeded",
+                "protected streamed",
+            ):
+                assert marker not in response.text
+        assert inference_reranker_server.requests_received == before
+
+    verify(api)
+    check_revoked(api, denied)
+    lsn = _primary_lsn(cluster)
+    _wait_for_standby_applied(cluster, lsn)
+    _check_promoted_source_revocation(
+        _promote_context_standby(cluster, lsn, identity), verify, denied, check_revoked
+    )
+
+
+def test_standby_promotion_preserves_ranked_graph_grants(
+    ha_cluster, monkeypatch, echo_generator, inference_reranker_server
+):
+    """Both the ranked corpus and the graph behind its hits survive promotion."""
+    from index_alias_qualification import swap
+    from test_context_sources_auth import _artifact_identity
+
+    cluster = ha_cluster
+    sources = ("notes",)
+    api = _start_context_primary(cluster, monkeypatch, sources=sources)
+    api.post(
+        "/tables/inputs/indexes/links",
+        {"type": "graph", "edge_types": [{"name": "cites"}]},
+    )
+    rows = {"end": {"org": "permitted", "title": "protected moon reference"}}
+    for start, target in (("start", "middle"), ("middle", "end")):
+        rows[start] = {
+            "org": "restricted" if start == "middle" else "permitted",
+            "_edges": {"links": {"cites": [{"target": target}]}},
+        }
+    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
+    walk = {
+        "table": "inputs",
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": [{"$source": "/start"}]},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                },
+            }
+        },
+    }
+    ranking = {
+        "table": "notes",
+        "full_text_index": "lookup",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "limit": 1,
+    }
+
+    def configure(table, artifact, query, field):
+        api.put(
+            f"/tables/{table}/artifacts/{artifact}/enrichment",
+            _enrichment(
+                echo_generator, {"reference": {"query": query, "fields": [field]}}
+            ),
+        )
+        api.post(
+            f"/tables/{table}/indexes/lookup",
+            {
+                "type": "full_text",
+                "sources": [{"artifact": artifact, "field": "statement"}],
+            },
+        )
+
+    configure("notes", "note", walk, "title")
+    api.batch_write(
+        "notes",
+        {
+            "inserts": {"note": {"body": "context", "start": "start"}},
+            "sync_level": "full_index",
+        },
+    )
+
+    def ready():
+        result = api.request_raw(
+            "POST",
+            "/tables/notes/query",
+            json={k: v for k, v in ranking.items() if k != "table"},
+        )
+        if result.status_code == 503:
+            return False
+        assert result.status_code == 200, result.text
+        return "protected moon reference" in result.text
+
+    assert _wait_until(ready, timeout=30)
+    configure("outputs", "brief", ranking, "statement")
+
+    def batch(key):
+        return {"inserts": {key: {"body": key}}, "sync_level": "enrichments"}
+
+    api.batch_write("outputs", batch("seeded"))
+
+    def projection(client, key):
+        return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
+
+    def published(key):
+        return "protected moon reference" in (
+            _statement(api, "outputs", key, "brief") or ""
+        )
+
+    assert _wait_until(lambda: published("seeded"), timeout=30)
+    swap(api.s, api.url, "outputs", "lookup", "ranked-brief")
+    # Warm a bearer token before removing only its access to the ranking table.
+    _create_user(
+        api, "lost_notes", [(t, "read") for t in ("inputs", "notes", "outputs")]
+    )
+    token = api.post("/auth/v1/users/lost_notes/api-keys", {"name": "reader"})
+
+    def bearer(client):
+        client.s.headers["Authorization"] = f"Bearer {token['encoded']}"
+
+    bearer(api)
+    assert published("seeded")
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def revoke_notes():
+        removed = api.request_raw(
+            "DELETE",
+            "/auth/v1/users/lost_notes/permissions?resource=notes&resourceType=table",
+        )
+        assert removed.status_code == 204, removed.text
+
+    ranked_alias = {
+        "full_text_index": "live",
+        "full_text_search": {"field": "statement", "match": "moon"},
+        "highlight": {"fields": ["statement"]},
+        "reranker": {
+            "provider": "antfly",
+            "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "url": inference_reranker_server.url,
+            "field": "statement",
+        },
+        "profile": True,
+        "limit": 10,
+    }
+    admitted = _revoke_during_rerank(
+        api, inference_reranker_server, token, ranked_alias, revoke_notes
+    )
+    assert admitted["hits"]["hits"][0]["_highlights"]["statement"]
+    # Keep every table grant, but withdraw the middle hop while the model
+    # handles a previously admitted hit. Reuse this key after promotion.
+    row_policy = "/auth/v1/users/filtered/row-filters/inputs"
+    api.delete(row_policy)
+    filtered_key = api.post("/auth/v1/users/filtered/api-keys", {"name": "walker"})
+
+    def restrict_walk():
+        api.put(row_policy, {"term": {"org": "permitted"}})
+
+    _revoke_during_rerank(
+        api, inference_reranker_server, filtered_key, ranked_alias, restrict_walk
+    )
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection, sources=sources
+    )
+    result = api.request_raw(
+        "POST", "/tables/outputs/batch", json=batch("streamed"), timeout=60
+    )
+    _wait_for_batch_durability(cluster, result)
+    assert _wait_until(lambda: published("streamed"), timeout=30)
+    keys = ("seeded", "streamed")
+    expected = {key: projection(api, key) for key in keys}
+    tables = sorted(
+        f"srv:{api.get('/tables/' + name)['table_id']}" for name in ("inputs", "notes")
+    )
+    echo_generator.stop()
+
+    def check(client, *, status):
+        for key in keys:
+            report = client.request_raw(
+                "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+            )
+            assert report.status_code == status, report.text
+            if status == 200:
+                assert (
+                    report.json()["versions"][-1]["inherited_source_table_ids"]
+                    == tables
+                )
+                assert projection(client, key) == expected[key]
+            else:
+                assert "versions" not in report.text and "moon" not in report.text
+                assert projection(client, key) == {"body": key}
+        before = inference_reranker_server.requests_received
+        ranked = client.request_raw("POST", "/tables/outputs/query", json=ranked_alias)
+        if status == 200:
+            assert ranked.status_code == 200, ranked.text
+            result = ranked.json()["responses"][0]
+            assert result["profile"]["reranker"]["documents_reranked"] == len(keys)
+            assert inference_reranker_server.requests_received > before
+        else:
+            assert ranked.status_code == 403, ranked.text
+            assert inference_reranker_server.requests_received == before
+            for marker in ("moon", '"_highlights"', '"profile"', '"total"', '"hits"'):
+                assert marker not in ranked.text, ranked.text
+        for index in ("lookup", "live"):
+            for count in (False, True):
+                query = {
+                    "full_text_index": index,
+                    "full_text_search": {"field": "statement", "match": "moon"},
+                    "highlight": {"fields": ["statement"]},
+                    "count": count,
+                    "limit": 0 if count else 10,
+                }
+                response = client.request_raw(
+                    "POST", "/tables/outputs/query", json=query
+                )
+                if status != 200:
+                    assert response.status_code == 403, response.text
+                    assert all(
+                        k not in response.text
+                        for k in ("moon", "_highlights", '"total"', '"hits"')
+                    )
+                    continue
+                assert response.status_code == 200, response.text
+                hits = response.json()["responses"][0]["hits"]
+                if count:
+                    assert hits["total"]["value"] == len(keys)
+                    assert not hits.get("hits")
+                else:
+                    assert {hit["_id"] for hit in hits["hits"]} == {
+                        "af1:asset:" + _artifact_identity(key, "brief") for key in keys
+                    }
+                    for hit in hits["hits"]:
+                        assert any(
+                            "moon" in fragment["text"].lower()
+                            for fragment in hit["_highlights"]["statement"]
+                        )
+
+    def denied(client):
+        check(client, status=403)
+
+    def check_filtered(client):
+        for key in ("start", "end"):
+            assert client.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
+        assert (
+            client.request_raw("GET", "/tables/inputs/documents/middle").status_code
+            == 404
+        )
+        check(client, status=404)
+
+    def verify(client):
+        _as(client, "both_tables", "both_tables")
+        check(client, status=200)
+        _as(client, "filtered", "filtered")
+        check_filtered(client)
+        client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
+        check_filtered(client)
+        bearer(client)
+        assert client.get("/tables/inputs/documents/middle")["org"] == "restricted"
+        denied(client)
+
+    verify(api)
+    check_revoked(api, denied)
+    promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
+    _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    blocked = promoted.request_raw("DELETE", row_policy)
+    assert blocked.status_code == 503, blocked.text
+    assert blocked.json()["code"] == "ha_mutation_not_replicated"
+    assert blocked.json()["surface"] == "auth_row_filter"
+    promoted.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
+    check_filtered(promoted)
+
+
+def test_standby_promotion_preserves_artifact_source_access(
+    ha_cluster, monkeypatch, echo_generator
+):
+    from index_alias_qualification import swap
+
+    cluster = ha_cluster
+    api = _setup_context_standby(cluster, monkeypatch, echo_generator)
+    api.post(
+        "/tables/outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    api.post(
+        "/tables/outputs/indexes/relations",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "cites"}],
+            "source": {
+                "artifact": "brief",
+                "path": "$",
+                "nodes": {"source": "{{ _doc.key }}", "target": "seeded"},
+                "edge": {"type": "cites", "edge_id": "{{ _doc.key }}"},
+            },
+        },
+    )
+    source = {"org": "permitted", "title": "protected title", "layout": 1}
+    documents = ("seeded", "current", "stale", "denied")
+
+    def publish(keys, *, replicated):
+        for table, rows in (
+            ("inputs", {key: source for key in keys}),
+            ("outputs", {key: {"source": key, "body": key} for key in keys}),
+        ):
+            payload = {
+                "inserts": rows,
+                "sync_level": "write" if table == "inputs" else "enrichments",
+            }
+            if replicated:
+                result = api.request_raw(
+                    "POST", f"/tables/{table}/batch", json=payload, timeout=60
+                )
+                _wait_for_batch_durability(cluster, result)
+            else:
+                api.batch_write(table, payload)
+        for key in keys:
+            assert _wait_until(
+                lambda: _statement(api, "outputs", key, "brief"), timeout=30
+            )
+
+    def projection(client, key):
+        return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
+
+    ranked = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "protected"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 10,
+    }
+
+    alias = {**ranked, "full_text_index": "live"}
+
+    def traversal(key):
+        return {
+            "graph_queries": {
+                "walk": {
+                    "index": "relations",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+    walks = [traversal(key) for key in ("current", "stale", "denied")]
+
+    # Only the second stage reads the protected graph. Exercise a reverse
+    # expansion from a public ranked page and a count without returned rows.
+    public_anchor = {
+        "full_text_search": {"field": "body", "match": "seeded"},
+        "fields": ["body"],
+        "limit": 10,
+    }
+    incoming = {
+        **public_anchor,
+        "graph_queries": {
+            "back": {
+                "index": "relations",
+                "traverse": {
+                    "start": {"result_ref": "$query_results", "limit": 1},
+                    "direction": "in",
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+    }
+    reachable_count = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "reachable": {
+                            "index": "relations",
+                            "start": {"keys": ["current"]},
+                            "edge_types": ["cites"],
+                            "max_depth": 1,
+                        }
+                    }
+                ]
+            }
+        },
+        "count": True,
+        "limit": 0,
+    }
+
+    def graph_match(*, compute):
+        # Even when the projection only names public fields, a generated
+        # edge and an evaluation-only input each require source access.
+        query = {
+            "graph_queries": {
+                "links": {
+                    "index": "relations",
+                    "match": {
+                        "anchor": "a",
+                        "nodes": {"a": {}, "b": {}},
+                        "edges": [{"from": "a", "to": "b", "types": ["cites"]}],
+                    },
+                    "return": {
+                        "bindings": ["a", "b"],
+                        "limit": 10,
+                        "include_documents": True,
+                        "fields": ["body"] if compute else ["body", "_artifacts.brief"],
+                    },
+                }
+            },
+            "limit": 10,
+        }
+        if compute:
+            query["evaluate"] = {
+                "graph_query": "links",
+                "scope": "matches",
+                "max_rows": 10,
+                "compute": {
+                    "owner": {"field": "a.document.body"},
+                    "brief": {"field": "a.document._artifacts.brief.value"},
+                },
+            }
+        return query
+
+    projected = graph_match(compute=False)
+    evaluated = graph_match(compute=True)
+
+    refreshed = {
+        **ranked,
+        "full_text_search": {"field": "statement", "match": "refreshed"},
+    }
+
+    def derived_ready(client):
+        response = client.request_raw("POST", "/tables/outputs/query", json=ranked)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if len(hits) != len(documents):
+            return False
+
+        def part(value):
+            return base64.urlsafe_b64encode(value.encode()).rstrip(b"=").decode()
+
+        ids = {key: f"af1:asset:{part(key)}:{part('brief')}" for key in documents}
+        assert {hit["_id"] for hit in hits} == set(ids.values())
+        for hit in hits:
+            assert any(
+                "protected" in fragment["text"].lower()
+                for fragment in hit["_highlights"]["statement"]
+            )
+        through_alias = client.post("/tables/outputs/query", alias)["responses"][0]
+        assert {
+            hit["_id"]: hit["_highlights"] for hit in through_alias["hits"]["hits"]
+        } == {hit["_id"]: hit["_highlights"] for hit in hits}
+        # Query the replacement term itself. Hydrating a stale posting from
+        # the latest document could also return the updated source text.
+        response = client.request_raw("POST", "/tables/outputs/query", json=refreshed)
+        if response.status_code == 503:
+            return False
+        assert response.status_code == 200, response.text
+        replacements = response.json()["responses"][0]["hits"]["hits"]
+        if not replacements:
+            return False
+        assert [hit["_id"] for hit in replacements] == [ids["current"]]
+        assert any(
+            "refreshed" in fragment["text"].lower()
+            for fragment in replacements[0]["_highlights"]["statement"]
+        )
+        for query in walks:
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, response.text
+            walk = response.json()["responses"][0]["graph_results"]["walk"]
+            if {node["key"] for node in walk["nodes"]} != {"seeded"}:
+                return False
+        result = client.post("/tables/outputs/query", incoming)["responses"][0]
+        assert [hit["_id"] for hit in result["hits"]["hits"]] == ["seeded"], result
+        reverse = result["graph_results"]["back"]["nodes"]
+        assert sorted(node["key"] for node in reverse) == sorted(documents[1:]), result
+        counts = client.post("/tables/outputs/query", reachable_count)["responses"][0]
+        assert counts["hits"]["total"]["value"] == 1, counts
+        assert not counts["hits"].get("hits"), counts
+        for query in (projected, evaluated):
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, response.text
+            links = response.json()["responses"][0]["graph_results"]["links"]
+            rows = links["rows"]
+            if sorted(row["a"]["key"] for row in rows) != sorted(documents):
+                return False
+            for row in rows:
+                assert row["b"]["key"] == "seeded"
+                for binding in row.values():
+                    key = binding["key"]
+                    expected = accepted[key] if query is projected else {"body": key}
+                    assert binding["document"] == expected
+            if query is evaluated:
+                computed = links["computed"]
+                assert sorted(item["owner"] for item in computed) == sorted(documents)
+                for item in computed:
+                    expected = accepted[item["owner"]]["_artifacts"]["brief"]["value"]
+                    assert item["brief"] == expected
+        return True
+
+    def check_reports(client, *, allowed):
+        for key in documents:
+            report = client.request_raw(
+                "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+            )
+            if allowed:
+                assert report.status_code == 200, report.text
+                expected_versions = 2 if key == "current" else 1
+                assert len(report.json()["versions"]) == expected_versions
+            else:
+                assert report.status_code == 403, report.text
+                assert (
+                    '"versions"' not in report.text and "protected" not in report.text
+                )
+
+    def denied_derived(client):
+        public = client.post("/tables/outputs/query", public_anchor)["responses"][0]
+        assert [hit["_id"] for hit in public["hits"]["hits"]] == ["seeded"], public
+        assert "protected title" not in json.dumps(public)
+        for query in (
+            ranked,
+            alias,
+            {**alias, "count": True, "limit": 0},
+            refreshed,
+            projected,
+            evaluated,
+            incoming,
+            reachable_count,
+            *walks,
+        ):
+            response = client.request_raw("POST", "/tables/outputs/query", json=query)
+            assert response.status_code == 403, response.text
+            assert "protected" not in response.text and '"seeded"' not in response.text
+            assert '"rows"' not in response.text and '"computed"' not in response.text
+            assert (
+                '"total"' not in response.text
+                and '"graph_results"' not in response.text
+            )
+
+    def verify(client):
+        _as(client, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert _wait_until(lambda: derived_ready(client), timeout=30)
+        for key in documents:
+            assert projection(client, key) == accepted[key], key
+        check_reports(client, allowed=True)
+        # An ordinary reader with both table grants must retain access
+        # even when the original generator is offline after promotion.
+        _as(client, "both_tables", "both_tables")
+        assert derived_ready(client)
+        check_reports(client, allowed=True)
+        for key in documents:
+            assert projection(client, key) == accepted[key], key
+        _as(client, "filtered", "filtered")
+        denied_derived(client)
+        for key in ("seeded", "current"):
+            assert "protected title" in json.dumps(projection(client, key)), key
+        for key in ("stale", "denied"):
+            assert projection(client, key) == {"body": key}
+        _as(client, "owner_only", "owner_only")
+        check_reports(client, allowed=False)
+        denied_derived(client)
+        for key in documents:
+            assert projection(client, key) == {"body": key}
+
+    publish(documents[:1], replicated=False)
+    swap(api.s, api.url, "outputs", "brief_search", "seed-brief")
+    identity, check_revoked = _seed_context_standby(
+        cluster, monkeypatch, api, projection
+    )
+    publish(documents[1:], replicated=True)
+    accepted = {key: projection(api, key) for key in documents}
+    _as(api, "filtered", "filtered")
+    for key in documents:
+        assert "protected title" in json.dumps(accepted[key]), key
+        assert projection(api, key) == accepted[key], key
+
+    # Replace one streamed publication before the outage. The artifact ID
+    # stays the same, so also check the indexed contents after promotion.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    updated = {**source, "title": "protected title refreshed"}
+    update = api.request_raw(
+        "POST",
+        "/tables/inputs/batch",
+        json={"inserts": {"current": updated}, "sync_level": "write"},
+        timeout=60,
+    )
+    _wait_for_batch_durability(cluster, update)
+    assert _wait_until(
+        lambda: "refreshed" in (_statement(api, "outputs", "current", "brief") or ""),
+        timeout=30,
+    )
+    accepted["current"] = projection(api, "current")
+    assert _wait_until(lambda: derived_ready(api), timeout=30)
+    _as(api, "filtered", "filtered")
+    assert projection(api, "current") == accepted["current"]
+
+    # Invalidation may schedule fresh work for changed source fingerprints.
+    # Take the provider offline so it cannot recreate missing standby output.
+    echo_generator.stop()
+
+    # The selected title and row predicate still match. Only the recorded
+    # source image distinguishes the stale output after replay.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    mutation = api.request_raw(
+        "POST",
+        "/tables/inputs/batch",
+        json={
+            "inserts": {
+                "stale": {**source, "layout": 2},
+                "denied": {**source, "org": "restricted"},
+            },
+            "sync_level": "write",
+        },
+        timeout=60,
+    )
+
+    def denied(client):
+        check_reports(client, allowed=False)
+        denied_derived(client)
+        for key in documents:
+            assert projection(client, key) == {"body": key}
+
+    lsn, _ = _wait_for_batch_durability(cluster, mutation)
+    verify(api)
+    check_revoked(api, denied)
+    promoted = _promote_context_standby(cluster, lsn, identity)
+    # Wait for failed regeneration to settle before checking retained
+    # results. Replay must work without producing the missing data anew.
+    _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def recorded_failures():
+        issues = promoted.post(
+            "/tables/outputs/repair/issues", {"kind": "asset", "limit": 50}
+        )["issues"]
+        return {
+            (issue["doc_key"], issue["index_name"])
+            for issue in issues
+            if issue["reason"] == "enrichment_failed"
+        } == {
+            (key, index)
+            for key in ("stale", "denied")
+            for index in ("brief_search", "relations")
+        }
+
+    assert _wait_until(recorded_failures, timeout=30)
+    _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
 
 
 def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(

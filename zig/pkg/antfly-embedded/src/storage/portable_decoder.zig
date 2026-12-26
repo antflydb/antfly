@@ -19,13 +19,16 @@ const engine = @import("engine_dispatch.zig").implementation;
 const portable = @import("portable_backup.zig");
 const store_mod = @import("docstore.zig");
 const cancellation_mod = @import("antfly_cancellation");
-pub const Proof = union(enum) { repository_snapshot: portable.RepositorySnapshotProof, cohort: portable.CohortProof, source_copy: portable.SourceCopyProof };
+const FileReader = @import("backup_codec.zig").FileReader;
+pub const Proof = portable.StagedImportProof;
 pub const Plan = struct {
     proof: Proof,
     artifact_size: u64,
     scope: [32]u8,
     owner_range: @import("byte_range.zig").ByteRange,
     root: []const u8,
+    directory_key: ?@import("../common/directory_key.zig").Managed = null,
+    archive_view: ?FileReader.View = null,
 };
 
 // All backend work, including its close/drain, finishes inside this call.
@@ -36,6 +39,7 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, plan: P
     const directory = try std.fs.path.join(alloc, &.{ plan.root, "files" });
     defer alloc.free(directory);
     var configuration = @import("db/config.zig").portable_decoder_lsm_options_default;
+    configuration.directory_key = plan.directory_key;
     configuration.read_runtime = @import("lsm_backend/storage_io.zig").ReadRuntime.init(io);
     var backend = try @import("lsm_backend.zig").Backend.open(alloc, directory, configuration);
     defer backend.close();
@@ -46,11 +50,9 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, plan: P
     var pages: usize = 0;
     while (pages < 16) : (pages += 1) {
         try cancellation.check();
-        complete = switch (plan.proof) {
-            .repository_snapshot => |proof| try portable.importRepositorySnapshotFilePage(alloc, &store, io, artifact, plan.artifact_size, proof, plan.scope, 128, cancellation),
-            .cohort => |proof| try portable.importCohortFilePage(alloc, &store, io, artifact, plan.artifact_size, proof, plan.scope, 128, cancellation),
-            .source_copy => |proof| try portable.importSourceCopyFilePage(alloc, &store, io, artifact, plan.artifact_size, proof, plan.scope, 128, cancellation),
-        };
+        var raw = FileReader.init(io, artifact, plan.artifact_size);
+        raw.view = plan.archive_view;
+        complete = try portable.importStagedReaderPage(alloc, &store, &raw, plan.proof, plan.scope, 128, cancellation);
         if (complete or started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds() >= 100 * std.time.ns_per_ms) break;
     }
     if (complete) try bindRange(alloc, &store, plan.owner_range);

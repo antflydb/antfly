@@ -1,0 +1,225 @@
+import { describe, expect, it, vi } from "vitest";
+import { AntflyClient } from "../src/client.js";
+import { AntflyHTTPError, AntflyResponseError } from "../src/errors.js";
+
+const archive = {
+  backup_id: "nightly",
+  location: "gs://backups/nightly",
+  connection: "writer",
+  format: "native",
+} as const;
+
+function fixture(body: unknown, status: number, headers?: HeadersInit) {
+  const send = vi.fn(async (_input: RequestInfo | URL) =>
+    body === undefined
+      ? new Response(null, { status, headers })
+      : Response.json(body, { status, headers })
+  );
+  const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
+  function request() {
+    expect(send).toHaveBeenCalledTimes(1);
+    const req = send.mock.calls[0][0] as Request;
+    expect(req.method).toBe("POST");
+    return req;
+  }
+  return { client, request };
+}
+
+describe("backup and restore admission", () => {
+  it.each([
+    307, 308,
+  ])("blocks redirect replay on backup and restore routes (%i)", async (status) => {
+    const send = vi.fn(async (request: Request) => {
+      expect(request.redirect).toBe("error");
+      expect(request.credentials).toBe("omit");
+      expect(request.headers.get("Authorization")).toBe("Bearer operator");
+      return Response.json({ error: "redirect" }, { status, headers: { Location: "/redirected" } });
+    });
+    const client = new AntflyClient({
+      baseUrl: "https://example.test",
+      auth: { type: "token", token: "operator" },
+      fetch: send as typeof fetch,
+    });
+    const restore = {
+      backup_id: archive.backup_id,
+      location: archive.location,
+      connection: "reader",
+    };
+    const params = {
+      path: { databaseName: "default", namespaceName: "public", tableName: "docs" },
+    };
+    for (const submit of [
+      () => client.tables.backup("docs", archive),
+      () => client.clusterBackup(archive),
+      () => client.tables.restore("docs", restore),
+      () => client.restoreJobs.startCluster(restore),
+      () => client.restoreJobs.get("123"),
+      () => client.restoreJobs.list(),
+      () => client.restoreJobs.cancel("123"),
+    ]) {
+      await expect(submit()).rejects.toThrow(/failed/i);
+    }
+    await client.api.POST(
+      "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup",
+      { params, body: archive }
+    );
+    await client.api.POST(
+      "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore",
+      { params, body: restore }
+    );
+    await client.api.GET("/db/v1/backups", {
+      params: { query: { location: archive.location, connection: "reader" } },
+    });
+    expect(send).toHaveBeenCalledTimes(10);
+  });
+
+  it.each(["get", "cancel"] as const)("checks job identity on %s", async (method) => {
+    const { client } = fixture({ job_id: "other" }, 200);
+    await expect(client.restoreJobs[method]("123")).rejects.toThrow("Restore job ID mismatch");
+  });
+
+  it("preserves optional signed manifest pins on restore job lookup", async () => {
+    const pins = {
+      manifest_policy_generation: 2,
+      manifest_repository_id: "a".repeat(64),
+      manifest_mldsa_key_sha256: "b".repeat(64),
+      manifest_slhdsa_key_sha256: "c".repeat(64),
+    };
+    for (const signed of [false, true]) {
+      const { client } = fixture({ job_id: "123", ...(signed ? pins : {}) }, 200);
+      const job = await client.restoreJobs.get("123");
+      expect(job.manifest_policy_generation).toBe(
+        signed ? pins.manifest_policy_generation : undefined
+      );
+      expect(job.manifest_repository_id).toBe(signed ? pins.manifest_repository_id : undefined);
+      expect(job.manifest_mldsa_key_sha256).toBe(
+        signed ? pins.manifest_mldsa_key_sha256 : undefined
+      );
+      expect(job.manifest_slhdsa_key_sha256).toBe(
+        signed ? pins.manifest_slhdsa_key_sha256 : undefined
+      );
+    }
+  });
+
+  it("keeps a retained generation available for reconciliation after a cluster backup", async () => {
+    const outcome = {
+      backup_id: "nightly",
+      status: "ambiguous",
+      tables: [
+        {
+          name: "docs",
+          status: "ambiguous",
+          code: "backup_outcome_ambiguous",
+          retryable: false,
+          backup_id: "nightly/docs",
+          artifact_backup_id: "generation-2",
+          error: "inspect the generation",
+        },
+      ],
+    };
+    const { client, request } = fixture(outcome, 200);
+    const body = { ...archive, table_names: ["docs"] };
+    await expect(client.clusterBackup(body)).resolves.toEqual(outcome);
+    const req = request();
+    expect(new URL(req.url).pathname).toBe("/db/v1/backup");
+    expect(await req.json()).toEqual(body);
+  });
+
+  it.each(["table", "cluster"])("preserves a %s decoder refusal without replay", async (scope) => {
+    const body = {
+      code: "backup_decoder_unavailable",
+      error: "backup decoder unavailable",
+      message: "check voter health",
+    };
+    const { client, request } = fixture(body, 503);
+    const call =
+      scope === "table" ? client.tables.backup("docs", archive) : client.clusterBackup(archive);
+    await expect(call).rejects.toBeInstanceOf(AntflyHTTPError);
+    await expect(call).rejects.toMatchObject({ status: 503, body, retryAfterSeconds: undefined });
+    expect(await request().json()).toEqual(archive);
+  });
+
+  it("preserves both table backup IDs after an ambiguous conflict", async () => {
+    const body = {
+      code: "backup_outcome_ambiguous",
+      error: "ambiguous",
+      message: "inspect generation",
+      retryable: false,
+      backup_id: "nightly",
+      artifact_backup_id: "opaque",
+    };
+    const { client, request } = fixture(body, 409);
+    await expect(client.tables.backup("docs", archive)).rejects.toMatchObject({
+      status: 409,
+      body,
+    });
+    request();
+  });
+
+  it("does not accept a success for a different cluster backup", async () => {
+    const { client, request } = fixture(
+      { backup_id: "other", status: "completed", tables: [] },
+      200
+    );
+    await expect(client.clusterBackup(archive)).rejects.toBeInstanceOf(AntflyResponseError);
+    request();
+  });
+
+  it.each([
+    null,
+    "0".repeat(32),
+    "a".repeat(31),
+    "G".repeat(32),
+  ])("rejects an invalid destination policy %s before submitting a restore", async (policy) => {
+    const send = vi.fn();
+    const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
+    await expect(
+      client.tables.restore("docs", {
+        backup_id: archive.backup_id,
+        location: archive.location,
+        connection: "reader",
+        destination_primary_key_policy_id: policy as string,
+      })
+    ).rejects.toThrow("Invalid destination primary key policy ID");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    undefined,
+    "b".repeat(32),
+  ])("rejects an unconfirmed policy in the admitted restore job", async (policy) => {
+    const { client, request } = fixture(
+      { job_id: "42", destination_primary_key_policy_id: policy },
+      202
+    );
+    await expect(
+      client.tables.restore("docs", {
+        backup_id: archive.backup_id,
+        location: archive.location,
+        connection: "reader",
+        destination_primary_key_policy_id: "a".repeat(32),
+      })
+    ).rejects.toThrow("policy mismatch");
+    request();
+  });
+
+  it("sends the destination key policy with the restore idempotency key", async () => {
+    const body = {
+      backup_id: archive.backup_id,
+      location: archive.location,
+      connection: "reader",
+      destination_primary_key_policy_id: "a".repeat(32),
+    };
+    const job = {
+      job_id: "123",
+      destination_primary_key_policy_id: body.destination_primary_key_policy_id,
+    };
+    const { client, request } = fixture(job, 202);
+    await expect(
+      client.tables.restore("recovered", body, { idempotencyKey: "recover-nightly" })
+    ).resolves.toEqual(job);
+    const req = request();
+    expect(req.headers.get("Idempotency-Key")).toBe("recover-nightly");
+    expect(await req.json()).toEqual(body);
+  });
+});

@@ -128,6 +128,7 @@ pub const SnapshotSigner = struct {
     identity: @import("../metadata/store_root_enrollment.zig").Identity,
     reporter: u64,
     root: local.storage_db_root_signing_identity.State,
+    pq: *const local.storage_db_root_signing_identity.PqIdentity,
 };
 
 pub const SnapshotPageInput = struct {
@@ -168,7 +169,7 @@ pub fn sealSnapshotPage(a: A, store: *artifacts.ArtifactStore, attempt: Attempt,
     const attestation = @import("../metadata/replication_initialization_attestation.zig");
     const expected = try attestation.expectedPage(attempt.metadata_group, attempt.incarnation, command.input.identity.replication_source.?, command.input.identity.plan_digest);
     try cancellation.check();
-    command.page_proof = try attestation.Proof.sign(expected, signer.identity, signer.reporter, signer.root);
+    command.page_proof = try attestation.Proof.signHybrid(expected, signer.identity, signer.reporter, signer.root, signer.pq);
     return command;
 }
 

@@ -39,7 +39,7 @@ pub const Command = struct {
     hidden: bool = false,
 };
 
-const backup_subcommands = [_][]const u8{"inspect"};
+const backup_subcommands = [_][]const u8{ "inspect", "encrypt", "verify", "rewrap", "rekey", "manifest-statement", "verify-manifest" };
 const table_subcommands = [_][]const u8{ "create", "drop", "list", "get" };
 const index_subcommands = [_][]const u8{ "create", "drop", "list", "get", "wait", "maintenance" };
 const standby_subcommands = [_][]const u8{ "status", "slot", "seed", "fence", "promote", "rejoin", "follow", "switchover", "stream", "commit", "artifact" };
@@ -61,6 +61,7 @@ const lite_subcommands = [_][]const u8{
     "scan",           "query",   "index",  "enrichment", "schema",
     "run-until-idle", "backup",  "export", "snapshot",   "restore",
     "import",         "promote", "check",  "compact",    "vacuum",
+    "rewrap",         "rekey",
 };
 const serverless_subcommands = [_][]const u8{ "api", "query", "maintenance", "combined" };
 const internal_subcommands = [_][]const u8{"metadata"};
@@ -96,7 +97,7 @@ pub const commands = [_]Command{
     .{ .name = "restore", .description = "Restore tables", .route = .cli },
     .{ .name = "sync", .description = "Stage a complete one-way Lite replacement", .route = .cli },
     .{ .name = "doctor", .description = "Validate offline storage manifests", .route = .storage },
-    .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{ "migrate", "provision-pgwire-spool" } },
+    .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{ "migrate", "verify-lake-cache-key", "rewrap-lake-cache-key", "verify-artifacts", "verify-pgwire-spool", "provision-artifacts", "encrypt-artifacts", "rekey-artifacts", "rewrap-artifacts", "provision-pgwire-spool", "rewrap-pgwire-spool" } },
     .{ .name = "sources", .description = "Configure source inference", .route = .cli, .subcommands = &.{ "configure", "settings" } },
     .{ .name = "secrets", .description = "Manage source secrets", .route = .cli, .subcommands = &.{"set"} },
     .{ .name = "generators", .description = "Manage source generators", .route = .cli, .subcommands = &.{ "list", "create", "set", "delete" } },
@@ -315,6 +316,8 @@ test "zsh completion contains nested inference and completion commands" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try write(.zsh, &output.writer);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "storage) subcommands=(migrate verify-lake-cache-key rewrap-lake-cache-key verify-artifacts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "sources) subcommands=(configure settings)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "inference) subcommands=(run embed classify") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "completion) subcommands=(bash zsh fish)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "else subcommands=(create drop list get wait maintenance)") != null);

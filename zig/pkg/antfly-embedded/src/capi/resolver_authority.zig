@@ -121,7 +121,7 @@ fn consumersForAdmission(root: *h.Handle, a: A, table: []const u8, key: []const 
     return result.items;
 }
 fn legacyConsumers(root: *h.Handle, a: A, table: []const u8, key: []const u8) ![]const Consumer {
-    try tables.load(root);
+    try tables.loadOrdinary(root);
     var result: std.ArrayList(Consumer) = .empty;
     var sources = root.embedded_tables.iterator();
     const defaults = try root.db.core.index_manager.listResolverAdmissionDescriptors(a);

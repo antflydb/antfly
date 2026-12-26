@@ -67,7 +67,7 @@ pub fn restoreProjection(a: A, io: std.Io, log: anytype, store: *storage.ApplySt
     defer first.content.deinit(a);
     const grant = try decodeSourceGrant(first, log.config);
     const backup = @import("agent_backup.zig");
-    var image = try backup.Package.openFile(io, path, grant, key, backup.max_package_bytes);
+    var image = try backup.Package.openFile(a, io, path, grant, key, backup.max_package_bytes);
     defer image.deinit();
     const group = grant.agent_group;
     const cut = image.package.jobs;

@@ -205,6 +205,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "public metadata mutation retries transient authority loss only within its deadline",
         "api http server rejects restore before persistence without an asynchronous worker",
         "configured api http server attaches durable restore job persistence",
+        "restore job observation authorizes one replicated record and retries authority loss",
         "restore job list paginates after authorization filtering",
         "restore job list bounds authorization scans with an empty continuation page",
         "api http server backs up and restores a table through public routes",
@@ -811,6 +812,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "filesystem backup listing is bounded and cursor stable",
             "legacy cluster restore pins child manifests under an unchanged aggregate",
             "native backup directory copy preserves nested files",
+            "legacy native checkpoint identity is captured from the verified tree",
             "native artifact verification consistently rejects empty directories",
             "native verification receipt rejects membership changes after exact pass",
             "remote portable file transfer uses objectstore file paths",
@@ -872,6 +874,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api session maintenance recovers crash window after durable 2pc commit",
             "api session maintenance skips live commit execution and acknowledgement",
             "session maintenance activation follows current range leadership without follower RPCs",
+            "api session maintenance skips revoked catalog wakeups",
             "api session maintenance fences publication and resets subscription state across terms",
             "api session maintenance schedules on the shared executor clock",
             "api http server serves status using control metadata without diagnostic transfers",
@@ -1247,6 +1250,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted participant attempt deadline preserves the server outcome window",
             "hosted participant rediscovery retries only pre-decision leader unavailability",
             "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator groups by range and commits all participants",
             "DistributedEntitySink deletes an old pinned copy while moving a key",
             "DistributedEntitySink live replay preserves curator redirects and alias union",
             "DistributedEntitySink upserts a merge transform per entity",
@@ -1299,6 +1303,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
+            "distributed txn coordinator abort retries only a confirmed pending decision within one deadline",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator never restarts a transaction id on topology change",
@@ -1525,7 +1530,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted cross-range graph start set follows final reranking",
             "provisioned reads reject a group removed from the table topology",
             "provisioned table read source rejects uncertified point reads and permits explicit stale reads",
-            "catalog backed router skips non-serving relocation placements",
+            "catalog backed router",
             "resolve group routes uses one router-owned snapshot callback for fanout",
             "system catalog parallel hosted candidate fanout sends only owned keys",
         },
@@ -1749,6 +1754,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator never aborts after durable commit decision",
+            "distributed txn coordinator abort retries only",
+            "distributed txn abort fanout preserves",
+            "distributed txn metadata recovery uses the same decision",
+            "distributed txn retries an ambiguous coordinator decision",
+            "distributed txn bounds unresolved coordinator decision",
+            "distributed txn propagates one absolute deadline",
             "distributed txn retries an ambiguous coordinator decision under the same id",
             "distributed txn bounds unresolved coordinator decision retries",
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
@@ -3698,6 +3709,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     var previous_recovery: ?*std.Build.Step = null;
     for (hosted_recovery_tests) |tests| {
         const run = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, tests, 15 * 60 * 1000);
+        if (tests == hosted_initial_fk_recovery_tests)
+            b.step("antfly-api-hosted-initial-fk-recovery-test", "Run hosted initial FK publication, transfer, restart and retirement checks").dependOn(&run.step);
         if (previous_recovery) |previous| run.step.dependOn(previous);
         previous_recovery = &run.step;
     }
@@ -3740,6 +3753,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db explicit restore runtime repair repairs managed chunked dense embeddings once for restored shard",
             "db incomplete deferred restore import recovers before runtime repair",
             "db restore state uses strict structured content identity markers",
+            "restore job observation authorizes one replicated record and retries authority loss",
             "restore job list paginates after authorization filtering",
             "restore job list bounds authorization scans with an empty continuation page",
             "restore job ownership failures remain retryable",

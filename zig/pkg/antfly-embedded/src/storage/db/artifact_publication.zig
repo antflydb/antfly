@@ -255,6 +255,17 @@ pub const Command = struct {
     completion: ?CompletionPage = null,
     chunk_generation: ?ChunkGeneration = null,
 
+    pub fn planAuthority(self: Command) Authority {
+        return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
+    }
+
+    pub fn requiresLocalPlan(self: Command) bool {
+        return switch (self.mode) {
+            .census, .complete_streams, .reconcile_units => true,
+            else => false,
+        };
+    }
+
     /// Dependencies participate in the immutable read set but do not earn a
     /// producer receipt. Only documents owning an authored output (including
     /// an explicit deletion) represent completed work for this stream.
@@ -1308,6 +1319,8 @@ pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
     const defaults: @TypeOf(request) = .{};
     inline for (@typeInfo(@TypeOf(request)).@"struct".field_names, @typeInfo(@TypeOf(request)).@"struct".field_types) |reflected_name, field_type| {
         if (comptime std.mem.eql(u8, reflected_name, "document_version_scheme")) continue;
+        if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output") or
+            std.mem.eql(u8, reflected_name, "record_context_artifact_audience")) continue;
         if (comptime !std.mem.eql(u8, reflected_name, "artifact_publication") and
             !std.mem.eql(u8, reflected_name, "sync_level") and !std.mem.eql(u8, reflected_name, "timestamp"))
         {
@@ -2015,13 +2028,16 @@ pub fn prepareBaseVectors(alloc: std.mem.Allocator, command: Command, catalogs: 
 /// an admission/baseline responsibility: apply never starts a legacy full
 /// scan, nor fabricates a zero counter over possibly existing markers.
 pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, coverage: []const Coverage) !void {
+    return stageCoverageForSources(alloc, txn, @import("artifact_coverage_epoch.zig").forCommand(command), command.sources, command.mutations, coverage);
+}
+
+pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
-    const scope = epoch.forCommand(command);
-    const outcomes = [_][]const u8{ "produced", "skipped", "terminal_failed" };
+    const layout = @import("artifact_coverage_layout.zig").Layout;
     for (coverage) |item| {
         var produced = false;
         for (item.artifact_keys) |key| {
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else try @import("artifact_producer_provenance.zig").currentArtifactProduced(alloc, txn, key);
             if (present) {
@@ -2032,7 +2048,7 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
         for (item.artifact_names) |name| {
             const key = try keys.embeddingArtifactKeyForDocumentAlloc(alloc, item.document_key, name);
             defer alloc.free(key);
-            const present = for (command.mutations) |effect| {
+            const present = for (mutations) |effect| {
                 if (std.mem.eql(u8, effect.key, key)) break effect.value != null;
             } else blk: {
                 _ = txn.get(key) catch |err| switch (err) {
@@ -2046,48 +2062,22 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
                 break;
             }
         }
-        const target: ?usize = if (tombstonedSource(command.sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
+        const target: ?usize = if (tombstonedSource(sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
             .produced => 0,
             .skipped => 1,
             .terminal_failed => 2,
         } else if (produced) 0 else 1;
         const marker = try epoch.marker(alloc, scope, item.index_name, item.generation, item.document_key);
         defer alloc.free(marker);
-        const previous_raw = txn.get(marker) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const previous: ?usize = if (previous_raw) |raw| for (outcomes, 0..) |name, index| {
-            if (std.mem.eql(u8, name, raw)) break index;
-        } else return error.InvalidDerivedCoverageOutcome else null;
-        var counters: [3][]u8 = undefined;
+        var counters: [3][]const u8 = undefined;
         var initialized: usize = 0;
         defer for (counters[0..initialized]) |counter| alloc.free(counter);
-        var counts: [3]u64 = undefined;
-        for (outcomes, 0..) |name, index| {
+        for (layout.outcomes, 0..) |name, index| {
             const counter = try epoch.counter(alloc, scope, item.index_name, item.generation, name);
             counters[index] = counter;
             initialized += 1;
-            const raw = txn.get(counter) catch |err| switch (err) {
-                error.NotFound => return error.ArtifactCoverageBaselinePending,
-                else => return err,
-            };
-            counts[index] = try keys.decodeDerivedCoverageOutcomeCount(raw);
         }
-        // Even an unchanged marker needs a complete accounting baseline.
-        // Otherwise an old marker can certify a new publication while its
-        // generation is still missing the counters required for drain/seal.
-        if (previous == target) continue;
-        for (counts, 0..) |old_count, index| {
-            if (previous != index and target != index) continue;
-            var count = old_count;
-            if (previous == index) count = std.math.sub(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            if (target == index) count = std.math.add(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            var encoded: [8]u8 = undefined;
-            std.mem.writeInt(u64, &encoded, count, .little);
-            try txn.put(counters[index], &encoded);
-        }
-        if (target) |index| try txn.put(marker, outcomes[index]) else try txn.delete(marker);
+        try layout.transition(txn, marker, counters, target, .publication);
     }
 }
 

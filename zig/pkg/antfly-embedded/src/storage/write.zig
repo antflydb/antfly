@@ -415,6 +415,7 @@ pub const ManagedDbOpenOptions = struct {
     replication_async_batch_mirror: ?db_mod.ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?db_mod.ReplicationAsyncMetadataMirror = null,
     staged_generation: ?*const (if (control_only_storage_sources) anyopaque else db_mod.generation_lifecycle.StagedGeneration) = null,
+    portable_restore_keys: ?*const backup_restore.RestoreRecipientKeys = null,
     /// Immutable native backend decision retained by PreparedRestore. Only
     /// repair execution policy and owned enrichment providers may be layered
     /// over this plan; storage topology remains the one admitted at the live
@@ -772,7 +773,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
             // Resolve policy first, then open once. Separate DB-valued switch
             // branches reserve a large return slot per branch in Debug, which
             // can overflow the bounded transition task stack.
-            const resolved_options: db_mod.OpenOptions = resolve_options: {
+            var resolved_options: db_mod.OpenOptions = resolve_options: {
                 if (open_options.native_restore_open_plan) |native_plan| {
                     if (open_mode != .restore_repair) return error.InvalidNativeRestoreOpenMode;
                     const staged_generation = open_options.staged_generation orelse
@@ -1076,6 +1077,11 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                         },
                 };
             };
+            if (open_options.portable_restore_keys) |keys| {
+                if (open_mode != .restore_repair or open_options.staged_generation == null or open_options.native_restore_open_plan != null)
+                    return error.InvalidGenerationTransition;
+                keys.configure(&resolved_options, false);
+            }
             unclaimed_enrichment = null;
             return try db_mod.DB.open(allocator, db_path, resolved_options);
         }
@@ -1998,6 +2004,7 @@ pub fn openStorageKernelRestoreDb(
             .schema_json_before_index_load = schema_json,
             .staged_generation = prepared_restore.stagedGeneration(),
             .native_restore_open_plan = prepared_restore.nativeOpenPlan(),
+            .portable_restore_keys = if (prepared_restore.nativeOpenPlan() == null) prepared_restore.recipient_keys else null,
         },
     );
 }
@@ -2705,17 +2712,9 @@ pub fn exportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *db_m
     var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
     var file_open = true;
     defer if (file_open) file.close(io);
-    const spool_path = try std.fmt.allocPrint(alloc, "{s}.spool", .{tmp_path});
-    defer alloc.free(spool_path);
-    defer if (std.fs.path.isAbsolute(spool_path))
-        std.Io.Dir.deleteFileAbsolute(io, spool_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, spool_path) catch {};
-    var spool_file = try fs_paths.createFilePortable(io, spool_path, .{ .read = true, .truncate = true });
-    defer spool_file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var writer = file.writer(io, &buf);
-    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .file = spool_file }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
+    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .directory = std.fs.path.dirname(path) orelse "." }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
     if (sealed) |source|
         try source.db.exportBackupCohortPortable(source.handle, &writer.interface, options, source.cancellation)
     else

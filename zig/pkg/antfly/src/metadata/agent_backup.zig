@@ -21,14 +21,16 @@ const Grant = @import("agent_placement_record.zig").Grant;
 const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const raft_storage = @import("../raft/storage/mod.zig");
 const metadata_storage = @import("storage/mod.zig");
+const catalog_protection = @import("raft_protection.zig");
 const qp = @import("quepaxa");
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-const projection_magic = "AFAGBKP1";
-const history_magic = "AFAGBKP2";
-const common_roster_magic = "AFAGBKP3";
-// V4 and V5 authenticate the lengths immediately before the tag. This lets
-// each projection stream once, without keeping both images resident or
-// seeking back through the file to recompute the MAC. V1–V3 used a header.
+const local = @import("antfly_local_sources");
+const archive = local.storage_encrypted_backup;
+const Keyring = local.common_secret_keyring.Keyring;
+const manifest = "antfly/paired-agent-backup/v1";
+
+// Only the latest streaming layout is serialized inside ANTFLYE. The
+// original unauthenticated-by-envelope layouts never shipped in a release.
 const streamed_history_magic = "AFAGBKP4";
 const streamed_common_roster_magic = "AFAGBKP5";
 const prefix_size = 144;
@@ -38,6 +40,18 @@ const tag_size = 32;
 const job_voter_count = 3;
 const roster_size = job_voter_count * @sizeOf(u64);
 pub const max_package_bytes = 3 * @as(u64, qp.wire.Protocol(job_voter_count).legacy_max_handoff_snapshot_bytes) + header_size + roster_size + tag_size;
+
+pub const TestKeys = if (@import("builtin").is_test) struct {
+    pub threadlocal var path: ?[]const u8 = null;
+} else void;
+
+fn backupKeys(a: std.mem.Allocator, io: std.Io) !Keyring {
+    if (comptime @import("builtin").is_test) {
+        if (TestKeys.path) |path| return .{ .alloc = a, .io = io, .path = path };
+    }
+    const path = try wal_runtime.keyringPath("ANTFLY_AGENT_BACKUP_KEYRING") orelse return error.MissingAgentBackupKeyring;
+    return .{ .alloc = a, .io = io, .path = path };
+}
 
 fn startTag(key: [32]u8) Hmac {
     var mac = Hmac.init(&key);
@@ -115,7 +129,7 @@ pub const Cut = struct {
         try request.ensureActive();
         const overhead = header_size + tag_size + roster_size;
         if (limit <= overhead) return error.SnapshotTooLarge;
-        const budget = limit - overhead;
+        const budget = @min(limit, max_package_bytes) - overhead;
 
         var header: [prefix_size]u8 = undefined;
         const shared_members = std.meta.eql(self.catalog.members, @as(?[job_voter_count]u64, self.job_history.members));
@@ -126,11 +140,15 @@ pub const Cut = struct {
         std.mem.writeInt(u64, header[104..112], self.jobs.index, .big);
         header[112..144].* = self.jobs.prefix;
 
+        var keys = try backupKeys(a, io);
         var destination = try dir.createFileAtomic(io, name, .{ .replace = false, .permissions = .fromMode(0o600) });
         defer destination.deinit(io);
         var file_writer = destination.file.writerStreaming(io, &.{});
+        var sealed = try archive.Sealer.init(a, io, keys.provider(), manifest, &file_writer.interface);
+        defer sealed.deinit(a);
         var buffer: [64 * 1024]u8 = undefined;
-        var authenticated = std.Io.Writer.Hashed(Hmac).initHasher(&file_writer.interface, startTag(key), &buffer);
+        defer std.crypto.secureZero(u8, &buffer);
+        var authenticated = std.Io.Writer.Hashed(Hmac).initHasher(&sealed.interface, startTag(key), &buffer);
         const out = &authenticated.writer;
         out.writeAll(&header) catch |err| return file_writer.err orelse err;
         const catalog_len = self.catalog.source.writeTo(a, out, budget) catch |err| return file_writer.err orelse err;
@@ -152,8 +170,11 @@ pub const Cut = struct {
         std.mem.writeInt(u64, lengths[8..16], jobs_len, .big);
         out.writeAll(&lengths) catch |err| return file_writer.err orelse err;
         out.flush() catch |err| return file_writer.err orelse err;
-        file_writer.interface.writeAll(&authenticated.hasher.finalResult()) catch |err| return file_writer.err orelse err;
-        if (try destination.file.length(io) != size + history_len) return error.InvalidAgentBackup;
+        sealed.interface.writeAll(&authenticated.hasher.finalResult()) catch |err| return file_writer.err orelse err;
+        if (sealed.plaintextSize() != size + history_len) return error.InvalidAgentBackup;
+        sealed.finish() catch |err| return file_writer.err orelse err;
+        try file_writer.interface.flush();
+        if (try destination.file.length(io) > @min(limit, max_package_bytes)) return error.SnapshotTooLarge;
         try destination.file.sync(io);
         try request.ensureActive();
         try destination.link(io);
@@ -205,7 +226,7 @@ pub const Package = struct {
     };
 
     pub const FileImage = struct {
-        bytes: MappedBackup,
+        bytes: OpenedBackup,
         package: Package,
 
         pub fn deinit(self: *FileImage) void {
@@ -213,30 +234,27 @@ pub const Package = struct {
         }
     };
 
-    pub fn openFile(io: std.Io, path: []const u8, expected: Grant, key: [32]u8, limit: u64) !FileImage {
-        var bytes = try MappedBackup.open(io, path, limit);
+    pub fn openFile(a: std.mem.Allocator, io: std.Io, path: []const u8, expected: Grant, key: [32]u8, limit: u64) !FileImage {
+        var bytes = try OpenedBackup.open(a, io, path, limit);
         errdefer bytes.deinit();
-        return .{ .bytes = bytes, .package = try open(bytes.mapping.memory, expected, key, limit) };
+        return .{ .bytes = bytes, .package = try open(bytes.payload, expected, key, limit) };
     }
 
     /// Borrows the authenticated bytes. Callers must independently verify
     /// each consensus history before installing either projection.
-    pub fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {
+    fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {
         if (bytes.len > limit) return error.SnapshotTooLarge;
         if (bytes.len <= header_size + tag_size) return error.InvalidAgentBackup;
         const magic = bytes[0..8];
-        const streamed_shared = std.mem.eql(u8, magic, streamed_common_roster_magic);
-        const streamed = streamed_shared or std.mem.eql(u8, magic, streamed_history_magic);
-        const shared_members = streamed_shared or std.mem.eql(u8, magic, common_roster_magic);
-        const has_history = streamed or shared_members or std.mem.eql(u8, magic, history_magic);
-        if (!has_history and !std.mem.eql(u8, magic, projection_magic)) return error.InvalidAgentBackup;
+        const shared_members = std.mem.eql(u8, magic, streamed_common_roster_magic);
+        if (!shared_members and !std.mem.eql(u8, magic, streamed_history_magic)) return error.InvalidAgentBackup;
         const payload_end = bytes.len - tag_size;
-        const lengths_offset = if (streamed) payload_end - lengths_size else prefix_size;
+        const lengths_offset = payload_end - lengths_size;
         const lengths = bytes[lengths_offset..][0..lengths_size];
         const catalog_len = std.mem.readInt(u64, lengths[0..8], .big);
         const jobs_len = std.mem.readInt(u64, lengths[8..16], .big);
         const projection_len = packageSize(catalog_len, jobs_len) catch return error.InvalidAgentBackup;
-        if (projection_len > bytes.len or (!has_history and projection_len != bytes.len)) return error.InvalidAgentBackup;
+        if (projection_len > bytes.len) return error.InvalidAgentBackup;
         var mac = startTag(key);
         mac.update(bytes[0..payload_end]);
         const tag = mac.finalResult();
@@ -248,12 +266,12 @@ pub const Package = struct {
         const catalog_term = std.mem.readInt(u64, bytes[96..104], .big);
         const jobs_index = std.mem.readInt(u64, bytes[104..112], .big);
         if (catalog_index == 0 or catalog_term == 0 or jobs_index == 0) return error.InvalidAgentBackup;
-        const payload_start: usize = if (streamed) prefix_size else header_size;
-        const history_end = if (streamed) lengths_offset else payload_end;
+        const payload_start: usize = prefix_size;
+        const history_end = lengths_offset;
         const jobs_offset = payload_start + @as(usize, @intCast(catalog_len));
         const history_offset = jobs_offset + @as(usize, @intCast(jobs_len));
         const prefix = bytes[112..144].*;
-        const history = if (has_history) try JobHistory.open(bytes[history_offset..history_end], jobs_index, prefix) else null;
+        const history = try JobHistory.open(bytes[history_offset..history_end], jobs_index, prefix);
         return .{
             .grant = grant,
             .catalog_index = catalog_index,
@@ -261,7 +279,7 @@ pub const Package = struct {
             .catalog_payload = bytes[payload_start..jobs_offset],
             .jobs = .{ .index = jobs_index, .prefix = prefix, .payload = bytes[jobs_offset..history_offset] },
             .job_history = history,
-            .catalog_members = if (shared_members) history.?.members else null,
+            .catalog_members = if (shared_members) history.members else null,
         };
     }
 };
@@ -287,14 +305,16 @@ pub const CatalogRecoveryTarget = struct {
         const wal_path = try std.fs.path.join(a, &.{ layout.log_dir, "state-wal" });
         defer a.free(wal_path);
         try std.Io.Dir.cwd().access(io, wal_path, .{});
-        var wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+        var owner: catalog_protection.Owner = undefined;
+        const state = try catalog_protection.journal(&owner, self.group, self.node, false);
+        var wal = try raft_storage.WalReplicaState.init(a, layout, state);
         defer wal.deinit();
         const log = wal.storage();
         const retained_base = (try log.firstIndex()) -| 1;
 
         var cfg: metadata_storage.ApplyStoreConfig = .{ .root_dir = self.root };
         if (@hasField(metadata_storage.ApplyStoreConfig, "context")) cfg.context = self.storage_context;
-        var projection = try metadata_storage.ApplyStore.init(a, cfg);
+        var projection = try catalog_protection.openProjection(a, cfg, state);
         defer projection.deinit();
         const builder = projection.snapshotBuilder();
         const checkpoint_cursor = try projection.latestCheckpoint(self.group);
@@ -363,29 +383,44 @@ const placement_store = @import("agent_placement.zig");
 const replica_root = @import("../replication/replica_root.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 pub const AdmissionChallenge = placement_store.StageChallenge;
+pub const AdmissionAuthority = placement_store.AdmissionAuthority;
+pub const AdmissionSignature = placement_store.AdmissionSignature;
 
-pub const MappedBackup = struct {
-    io: std.Io,
-    mapping: std.Io.File.MemoryMap,
+/// Projection installers borrow contiguous slices for the lifetime of one
+/// recovery operation. Authenticate the stream into one bounded allocation,
+/// never a plaintext staging file. Zero only bytes actually decrypted.
+const OpenedBackup = struct {
+    storage: []u8,
+    payload: []u8,
 
-    pub fn open(io: std.Io, path: []const u8, limit: u64) !MappedBackup {
+    fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, limit: u64) !OpenedBackup {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
-        errdefer file.close(io);
+        defer file.close(io);
         const size = try file.length(io);
-        if (size > limit) return error.SnapshotTooLarge;
+        if (size > @min(limit, max_package_bytes)) return error.SnapshotTooLarge;
         if (size <= header_size + tag_size) return error.InvalidAgentBackup;
-        const mapping = try file.createMemoryMap(io, .{
-            .len = std.math.cast(usize, size) orelse return error.SnapshotTooLarge,
-            .protection = .{ .read = true, .write = false },
-            .populate = false,
-        });
-        return .{ .io = io, .mapping = mapping };
+        var keys = try backupKeys(a, io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.readerStreaming(io, &buffer);
+        var opener = try archive.Opener.init(a, keys.provider(), &reader.interface, size);
+        defer opener.deinit(a);
+        if (!std.mem.eql(u8, opener.manifest.bytes, manifest)) return error.InvalidAgentBackup;
+        const storage = try std.heap.page_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.SnapshotTooLarge);
+        var image: OpenedBackup = .{ .storage = storage, .payload = storage[0..0] };
+        errdefer image.deinit();
+        while (try opener.nextFrame()) |frame| {
+            const offset = image.payload.len;
+            if (frame.len > storage.len - offset) return error.SnapshotTooLarge;
+            @memcpy(storage[offset..][0..frame.len], frame);
+            image.payload = storage[0 .. offset + frame.len];
+        }
+        return image;
     }
 
-    pub fn deinit(self: *MappedBackup) void {
-        const file = self.mapping.file;
-        self.mapping.destroy(self.io);
-        file.close(self.io);
+    fn deinit(self: *OpenedBackup) void {
+        std.crypto.secureZero(u8, self.payload);
+        std.heap.page_allocator.free(self.storage);
+        self.* = undefined;
     }
 };
 
@@ -403,8 +438,9 @@ fn jobConfig(grant: Grant, members: [job_voter_count]u64, node: u64) JobLog.Conf
 
 /// Build replica storage at the certified cut in a private directory. A
 /// startup guard prevents these WALs from serving before explicit admission.
-pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, expected: Grant, key: [32]u8, root: []const u8, node: u64) !void {
-    const package = try Package.open(encoded, expected, key, max_package_bytes);
+pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, image: *const Package.FileImage, root: []const u8, node: u64, authority_pin: [32]u8) !void {
+    const package = image.package;
+    const expected = package.grant;
     var members = package.catalog_members orelse return error.MissingAgentBackupCatalogRoster;
     const history = package.job_history orelse return error.MissingAgentBackupHistory;
     if (std.mem.indexOfScalar(u64, &members, node) == null) return error.AgentPlacementMismatch;
@@ -445,7 +481,9 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
 
     var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, expected.metadata_group, node);
     defer layout.deinit(a);
-    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+    var owner: catalog_protection.Owner = undefined;
+    const state = try catalog_protection.journal(&owner, expected.metadata_group, node, true);
+    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, state);
     defer raft_wal.deinit();
     try raft_wal.groupStorage().persistReady(expected.metadata_group, .{
         .snapshot = .{
@@ -454,7 +492,7 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
         },
         .hard_state = .{ .current_term = package.catalog_term, .commit_index = package.catalog_index },
     });
-    var catalog_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = catalog_root });
+    var catalog_store = try catalog_protection.openProjection(a, .{ .root_dir = catalog_root }, state);
     defer catalog_store.deinit();
     if (!try catalog_store.snapshotBuilder().installSnapshot(a, expected.metadata_group, package.catalog_index, package.catalog_payload))
         return error.SnapshotInstallUnsupported;
@@ -463,7 +501,7 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
 
     const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{jobs_root}, 0);
     defer a.free(wal_path);
-    var job_wal = try Wal.open(wal_path.ptr, wal_runtime.WalOptions{ .backend = .lsm });
+    var job_wal = try @import("../quepaxa/replica_wal.zig").open(io, wal_path.ptr, jobConfig(expected, history.members, node), true);
     defer job_wal.close();
     var jobs_log = try JobLog.create(a, &job_wal, jobConfig(expected, history.members, node));
     defer jobs_log.deinit();
@@ -476,17 +514,18 @@ pub fn stageFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     try job_wal.sync(true);
     const jobs_projection = try std.fs.path.join(a, &.{ jobs_root, "metadata" });
     defer a.free(jobs_projection);
-    var job_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = jobs_projection });
+    var job_store = try @import("quepaxa_replica_host.zig").openProjection(a, jobs_projection, jobConfig(expected, history.members, node), null, true);
     defer job_store.deinit();
     try job_store.enrollQuePaxaGroup(expected.agent_group);
     try job_store.installQuePaxaSnapshot(a, expected.agent_group, package.jobs.index, package.jobs.payload, null, package.jobs.prefix);
     try fs.syncDirPortable(io, jobs_root);
     try fs.syncDirPortable(io, catalog_root);
     var challenge: AdmissionChallenge = undefined;
-    challenge[0..8].* = "AFAGADM1".*;
-    std.crypto.hash.Blake3.hash(encoded, challenge[8..40], .{});
+    challenge[0..8].* = "AFAGADM2".*;
+    std.crypto.hash.Blake3.hash(image.bytes.payload, challenge[8..40], .{});
     std.mem.writeInt(u64, challenge[40..48], node, .big);
-    try io.randomSecure(challenge[48..]);
+    try io.randomSecure(challenge[48..80]);
+    challenge[80..112].* = authority_pin;
     const dir = try cwd.openDir(io, catalog_root, .{ .follow_symlinks = false });
     defer dir.close(io);
     try publishFile(io, dir, placement_store.staged_backup_receipt, &challenge);
@@ -513,7 +552,7 @@ pub fn admissionChallenge(io: std.Io, root: []const u8) !AdmissionChallenge {
 /// The configured authority signs only after fencing the previous deployment.
 /// A signature binds one staged root, its voter ID and the exact backup bytes.
 /// Publish both enrollment proofs before releasing the catalog startup guard.
-pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, expected: Grant, key: [32]u8, root: []const u8, node: u64, authority: [32]u8, signature: [64]u8) !void {
+pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, image: *const Package.FileImage, root: []const u8, node: u64, authority: AdmissionAuthority, signature: AdmissionSignature) !void {
     const cwd = std.Io.Dir.cwd();
     const stage = try cwd.openDir(io, root, .{ .follow_symlinks = false });
     defer stage.close(io);
@@ -523,13 +562,14 @@ pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     defer catalog.close(io);
     const challenge = try placement_store.readStageChallenge(io, catalog);
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(encoded, &digest, .{});
+    std.crypto.hash.Blake3.hash(image.bytes.payload, &digest, .{});
     if (!std.mem.eql(u8, &digest, challenge[8..40]) or std.mem.readInt(u64, challenge[40..48], .big) != node)
         return error.InvalidAgentBackupAdmission;
     const admission = authority ++ signature;
     try placement_store.verifyStagedAdmission(challenge, admission);
 
-    const package = try Package.open(encoded, expected, key, max_package_bytes);
+    const package = image.package;
+    const expected = package.grant;
     const members = package.catalog_members orelse return error.MissingAgentBackupCatalogRoster;
     const history = package.job_history orelse return error.MissingAgentBackupHistory;
     if (std.mem.indexOfScalar(u64, &members, node) == null) return error.AgentPlacementMismatch;
@@ -544,14 +584,16 @@ pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     defer a.free(catalog_root);
     var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, expected.metadata_group, node);
     defer layout.deinit(a);
-    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, .{});
+    var owner: catalog_protection.Owner = undefined;
+    const state = try catalog_protection.journal(&owner, expected.metadata_group, node, false);
+    var raft_wal = try raft_storage.WalReplicaState.init(a, layout, state);
     defer raft_wal.deinit();
     const receipt = try raft_wal.publishedSnapshotReceipt(.{ .index = package.catalog_index, .term = package.catalog_term });
     var initial = try raft_wal.storage().initialState(a);
     defer initial.deinit(a);
     if (!receipt.matchesInline(package.catalog_payload) or initial.hard_state.commit_index != package.catalog_index or
         raft_wal.completedAppliedIndex() != package.catalog_index or !std.mem.eql(u64, initial.conf_state.voters, &members)) return error.WrongApplicationHistory;
-    var catalog_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = catalog_root, .read_only = true });
+    var catalog_store = try catalog_protection.openProjection(a, .{ .root_dir = catalog_root, .read_only = true }, state);
     defer catalog_store.deinit();
     const catalog_cursor = (try catalog_store.latestCheckpoint(expected.metadata_group)) orelse return error.MissingMetadataCheckpoint;
     const catalog_id = (try catalog_store.getMetadataIncarnation(expected.metadata_group)) orelse return error.MissingMetadataIncarnation;
@@ -567,7 +609,7 @@ pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     try jobs.access(io, "wal", .{});
     const path = try std.fmt.allocPrintSentinel(a, "{s}/catalog.quepaxa-agents/wal", .{root}, 0);
     defer a.free(path);
-    var wal = try Wal.open(path.ptr, wal_runtime.WalOptions{ .backend = .lsm });
+    var wal = try @import("../quepaxa/replica_wal.zig").open(io, path.ptr, jobConfig(expected, history.members, node), false);
     defer wal.close();
     const config = jobConfig(expected, history.members, node);
     var log = try JobLog.recover(a, &wal, config);
@@ -575,7 +617,7 @@ pub fn admitFreshVoter(a: std.mem.Allocator, io: std.Io, encoded: []const u8, ex
     if (log.committed != package.jobs.index or !std.meta.eql(try log.prefixHash(log.committed), package.jobs.prefix)) return error.WrongApplicationHistory;
     const jobs_projection = try std.fs.path.join(a, &.{ root, "catalog.quepaxa-agents", "metadata" });
     defer a.free(jobs_projection);
-    var job_store = try metadata_storage.ApplyStore.init(a, .{ .root_dir = jobs_projection, .read_only = true });
+    var job_store = try @import("quepaxa_replica_host.zig").openProjectionMode(a, jobs_projection, config, null, false, true);
     defer job_store.deinit();
     const job_cursor = (try job_store.latestCheckpoint(expected.agent_group)) orelse return error.MissingMetadataCheckpoint;
     const job_prefix = job_cursor.quepaxa_prefix orelse return error.WrongApplicationHistory;
