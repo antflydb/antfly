@@ -89,7 +89,7 @@ pub const StorageUserStore = struct {
         .delete_user = deleteUser,
         .load_api_keys = loadApiKeys,
         .save_api_key = saveApiKey,
-        .revoke_api_keys = revokeApiKeys,
+        .withdraw_credentials = withdrawCredentials,
         .export_portable_seed = exportPortableSeed,
     };
 
@@ -262,11 +262,33 @@ pub const StorageUserStore = struct {
         try txn.commit();
     }
 
-    fn revokeApiKeys(ptr: *anyopaque, username: []const u8, ids: []const []const u8) !void {
+    fn withdrawCredentials(ptr: *anyopaque, username: []const u8, ids: []const []const u8, deleting: ?[16]u8) !void {
         const self: *StorageUserStore = @ptrCast(@alignCast(ptr));
         var txn = try self.store.beginWrite();
         errdefer txn.abort();
         var changed = false;
+        if (deleting) |expected| {
+            const instance_key = try std.fmt.allocPrint(self.alloc, "userinstance:{s}", .{username});
+            defer self.alloc.free(instance_key);
+            const key = try std.fmt.allocPrint(self.alloc, "userpass:{s}", .{username});
+            defer self.alloc.free(key);
+            if (txn.get(users_namespace, instance_key)) |actual| {
+                if (!std.mem.eql(u8, actual, &expected)) return error.InvalidUserIdentity;
+                const hash = try txn.get(users_namespace, key);
+                if (!std.mem.eql(u8, hash, user_manager.deletion_marker)) {
+                    try txn.put(users_namespace, key, user_manager.deletion_marker);
+                    changed = true;
+                }
+            } else |err| switch (err) {
+                // Final deletion may have committed without a reply.
+                error.NotFound => {
+                    if (txn.get(users_namespace, key)) |_| return error.InvalidUserIdentity else |lookup_err| {
+                        if (lookup_err != error.NotFound) return lookup_err;
+                    }
+                },
+                else => return err,
+            }
+        }
         for (ids) |id| {
             const key = try std.fmt.allocPrint(self.alloc, "apikey:{s}", .{id});
             defer self.alloc.free(key);
@@ -334,6 +356,8 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
         defer cursor.close();
         var next = try cursor.first();
         while (next) |entry| : (next = try cursor.next()) {
+            if (std.mem.startsWith(u8, entry.key, "userpass:") and !portable_seed_contract.validPassword(entry.value))
+                return error.UserDeletionPending;
             try entries.append(alloc, .{
                 .namespace = try alloc.dupe(u8, item.namespace.name.?),
                 .key_base64 = try encodeBase64(alloc, entry.key),
@@ -393,6 +417,8 @@ pub fn materializePortableSeedToPath(
         const value = decodeBase64Owned(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
         defer alloc.free(value);
         if (key.len == 0 or !validPortableSeedKey(namespace, key)) return error.InvalidPortableAuthSeed;
+        if (std.mem.startsWith(u8, key, "userpass:") and !portable_seed_contract.validPassword(value))
+            return error.InvalidPortableAuthSeed;
         try batch.put(namespace, key, value);
         previous_namespace = entry.namespace;
         previous_key = entry.key_base64;
@@ -897,11 +923,11 @@ fn checkPortableAuthSeed(split: bool) !void {
 
 test "usermgr.uncertain API key deletion denies reads and seed capture until retry" {
     const Fault = struct {
-        fn unavailable(_: *anyopaque, _: []const u8, _: []const []const u8) !void {
+        fn unavailable(_: *anyopaque, _: []const u8, _: []const []const u8, _: ?[16]u8) !void {
             return error.StoreUnavailable;
         }
-        fn lostReply(ptr: *anyopaque, owner: []const u8, ids: []const []const u8) !void {
-            try StorageUserStore.revokeApiKeys(ptr, owner, ids);
+        fn lostReply(ptr: *anyopaque, owner: []const u8, ids: []const []const u8, deleting: ?[16]u8) !void {
+            try StorageUserStore.withdrawCredentials(ptr, owner, ids, deleting);
             return error.StoreUnavailable;
         }
     };
@@ -945,7 +971,7 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         }
         try std.testing.expectEqual(@as(usize, 4), rows.len);
         var broken = manager.store.vtable.*;
-        broken.revoke_api_keys = if (lost_reply) Fault.lostReply else Fault.unavailable;
+        broken.withdraw_credentials = if (lost_reply) Fault.lostReply else Fault.unavailable;
         manager.store.vtable = &broken;
         try std.testing.expectError(error.StoreUnavailable, manager.deleteApiKey("reader", id));
         try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(id, key.key_secret));
@@ -957,7 +983,9 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         try std.testing.expect(!try manager.sqlRetainedCredentialPermits(instance, principal, "docs", 1));
         try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("other", id));
         try std.testing.expectError(error.StoreUnavailable, manager.deleteUser("reader"));
-        _ = try manager.currentUserInstance("reader");
+        try std.testing.expectError(error.UserNotFound, manager.currentUserInstance("reader"));
+        try std.testing.expectError(error.UserNotFound, manager.authenticateUser("reader", "initial"));
+        try std.testing.expectError(error.UserExists, manager.createUser("reader", "replacement", &.{}));
         try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(sibling.key.key_id, sibling.key_secret));
         try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(last.key.key_id, last.key_secret));
         {
@@ -969,6 +997,7 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
             // Rehydrate from the store before the original manager can retry.
             var cold = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
             defer cold.deinit();
+            try std.testing.expectError(error.UserNotFound, cold.currentUserInstance("reader"));
             try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(id, key.key_secret));
             try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(sibling.key.key_id, sibling.key_secret));
             try std.testing.expectError(error.ApiKeyNotFound, cold.validateApiKey(last.key.key_id, last.key_secret));
@@ -980,7 +1009,11 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
             try manager.deleteApiKey("reader", id);
             try manager.deleteApiKey("reader", sibling.key.key_id);
             try manager.deleteApiKey("reader", last.key.key_id);
+            var lease = manager.acquireSeedCaptureLease();
+            defer lease.release();
+            try std.testing.expectError(error.UserDeletionPending, manager.exportPortableSeedWithLease(a, "generation", &lease));
         }
+        if (!lost_reply) try manager.deleteUser("reader");
         try std.testing.expectEqual(@as(usize, 0), manager.pending_key_deletes.count());
         try std.testing.expectError(error.ApiKeyNotFound, manager.deleteApiKey("reader", id));
         var reopened = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
@@ -989,6 +1022,76 @@ test "usermgr.uncertain API key deletion denies reads and seed capture until ret
         try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(sibling.key.key_id, sibling.key_secret));
         try std.testing.expectError(error.ApiKeyNotFound, reopened.validateApiKey(last.key.key_id, last.key_secret));
         try std.testing.expect(reopened.api_keys.contains(unrelated.key.key_id));
-        if (lost_reply) try std.testing.expectError(error.UserNotFound, reopened.currentUserInstance("reader"));
+        try std.testing.expectError(error.UserNotFound, reopened.currentUserInstance("reader"));
+    }
+}
+
+test "usermgr.split disk stores resume interrupted account deletion before username reuse" {
+    const Fault = struct {
+        fn unavailable(_: *anyopaque, _: []const u8, _: usize, _: []const []const u8) !usize {
+            return error.PolicyUnavailable;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const accounts = try std.fs.path.join(a, &.{ root, "accounts" });
+    defer a.free(accounts);
+    const rules = try std.fs.path.join(a, &.{ root, "rules" });
+    defer a.free(rules);
+    var original: [16]u8 = undefined;
+    for (0..4) |boot| {
+        var backend = try lsm_backend.BackendHandle.open(a, accounts, .{ .flush_threshold = 1 });
+        defer backend.close();
+        var runtime = try backend.backend.runtimeNamespaceStore(a);
+        defer runtime.deinit();
+        var policy_backend = try lsm_backend.BackendHandle.open(a, rules, .{ .flush_threshold = 1 });
+        defer policy_backend.close();
+        var policy_runtime = try policy_backend.backend.runtimeNamespaceStore(a);
+        defer policy_runtime.deinit();
+        var users = StorageUserStore.initWithPolicyStore(a, runtime, policy_runtime);
+        var policies = StorageCasbinAdapter.init(a, policy_runtime);
+        var adapter = policies.iface();
+        var broken = adapter.vtable.*;
+        broken.remove_filtered_policy = Fault.unavailable;
+        if (boot < 2) adapter.vtable = &broken;
+        const enforcer = try user_manager.initDefaultEnforcer(a, adapter);
+        if (boot == 1) {
+            try std.testing.expectError(error.PolicyUnavailable, user_manager.UserManager.init(a, users.iface(), enforcer));
+            continue;
+        }
+        var manager = try user_manager.UserManager.init(a, users.iface(), enforcer);
+        defer manager.deinit();
+        if (boot == 0) {
+            var read = try user_manager.Permission.initOwned(a, .table, "docs", .read);
+            defer read.deinit(a);
+            var account = try manager.createUser("reader", "old", &.{read});
+            defer account.deinit(a);
+            original = account.instance_id;
+            try manager.addRoleToUser("reader", "role:tenant-reader");
+            try manager.setRowFilter("reader", "docs", "{}");
+            var key = try manager.createApiKey("reader", "ci", &.{read}, &.{}, null);
+            defer key.deinit(a);
+            try std.testing.expectError(error.PolicyUnavailable, manager.deleteUser("reader"));
+            try std.testing.expectError(error.UserNotFound, manager.authenticateUser("reader", "old"));
+            try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(key.key.key_id, key.key_secret));
+            try std.testing.expectError(error.UserExists, manager.createUser("reader", "new", &.{}));
+            try std.testing.expectError(error.UserDeletionPending, users.iface().exportPortableSeed(a, "pending"));
+            continue;
+        }
+        if (boot == 2) {
+            try std.testing.expectError(error.UserNotFound, manager.currentUserInstance("reader"));
+            var replacement = try manager.createUser("reader", "new", &.{});
+            defer replacement.deinit(a);
+            try std.testing.expectError(error.InvalidUserIdentity, StorageUserStore.withdrawCredentials(&users, "reader", &.{}, original));
+        }
+        var current = try manager.authenticateUser("reader", "new");
+        defer current.deinit(a);
+        try std.testing.expect(!std.meta.eql(original, current.instance_id));
+        try std.testing.expectEqual(@as(usize, 0), manager.api_keys.count());
+        try std.testing.expect(!try manager.enforce("reader", .table, "docs", .read));
+        try std.testing.expectEqual(@as(usize, 0), manager.enforcer.policies.items.len);
     }
 }

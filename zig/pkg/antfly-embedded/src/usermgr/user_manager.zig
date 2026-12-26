@@ -314,6 +314,10 @@ pub const ValidatedApiKey = struct {
     }
 };
 
+// Outside the password hash grammar. Never admit this row as a credential.
+// The matching userinstance row fences retries against username reuse.
+pub const deletion_marker = "!antfly-user-delete-v1!";
+
 pub const UserStore = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -325,7 +329,7 @@ pub const UserStore = struct {
         load_api_keys: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror![]ApiKeyRecord,
         save_api_key: *const fn (ptr: *anyopaque, alloc: Allocator, record: *const ApiKeyRecord) anyerror!void,
         // Commit all withdrawals together. Missing IDs are safe on retry.
-        revoke_api_keys: *const fn (ptr: *anyopaque, username: []const u8, ids: []const []const u8) anyerror!void,
+        withdraw_credentials: *const fn (ptr: *anyopaque, username: []const u8, ids: []const []const u8, deleting: ?[16]u8) anyerror!void,
         export_portable_seed: ?*const fn (ptr: *anyopaque, alloc: Allocator, generation: []const u8) anyerror![]u8 = null,
     };
 
@@ -350,7 +354,7 @@ pub const UserStore = struct {
     }
 
     pub fn revokeApiKeys(self: UserStore, username: []const u8, ids: []const []const u8) !void {
-        if (ids.len > 0) try self.vtable.revoke_api_keys(self.ptr, username, ids);
+        if (ids.len > 0) try self.vtable.withdraw_credentials(self.ptr, username, ids, null);
     }
 
     pub fn exportPortableSeed(self: UserStore, alloc: Allocator, generation: []const u8) ![]u8 {
@@ -397,7 +401,7 @@ pub const MemoryStore = struct {
         .delete_user = deleteUser,
         .load_api_keys = loadApiKeys,
         .save_api_key = saveApiKey,
-        .revoke_api_keys = revokeApiKeys,
+        .withdraw_credentials = withdrawCredentials,
     };
 
     pub fn init(alloc: Allocator) MemoryStore {
@@ -492,12 +496,22 @@ pub const MemoryStore = struct {
         self.api_keys.appendAssumeCapacity(try record.clone(self.alloc));
     }
 
-    fn revokeApiKeys(ptr: *anyopaque, username: []const u8, ids: []const []const u8) !void {
+    fn withdrawCredentials(ptr: *anyopaque, username: []const u8, ids: []const []const u8, deleting: ?[16]u8) !void {
         const self: *MemoryStore = @ptrCast(@alignCast(ptr));
         for (self.api_keys.items) |record| {
             if (std.mem.eql(u8, record.key.username, username)) continue;
             for (ids) |id| {
                 if (std.mem.eql(u8, record.key.key_id, id)) return error.ApiKeyNotFound;
+            }
+        }
+        if (deleting) |expected| {
+            for (self.users.items) |*user| {
+                if (!std.mem.eql(u8, user.username, username)) continue;
+                if (!std.meta.eql(user.instance_id, expected)) return error.InvalidUserIdentity;
+                const marker = try self.alloc.dupe(u8, deletion_marker);
+                self.alloc.free(user.password_hash);
+                user.password_hash = marker;
+                break;
             }
         }
         for (ids) |id| _ = try deleteApiKey(ptr, id);
@@ -536,6 +550,7 @@ pub const UserManager = struct {
     api_keys: std.StringHashMapUnmanaged(ApiKeyRecord) = .{},
     // An uncertain delete must stay out of every credential lookup while
     // remaining retryable by the same owner. Retain only the ID and username.
+    pending_user_deletes: std.StringHashMapUnmanaged([16]u8) = .{},
     pending_key_deletes: std.StringHashMapUnmanaged([]u8) = .{},
     mutation_mutex: std.Io.Mutex = .init,
     // Local role-graph revision for statement admission. It is deliberately
@@ -741,6 +756,7 @@ pub const UserManager = struct {
     ) ![]u8 {
         if (lease.manager != self) return error.InvalidAuthSeedCaptureLease;
         if (self.pending_key_deletes.count() != 0) return error.ApiKeyRevocationPending;
+        if (self.pending_user_deletes.count() != 0) return error.UserDeletionPending;
         return try self.store.exportPortableSeed(alloc, generation);
     }
 
@@ -793,6 +809,12 @@ pub const UserManager = struct {
             }
         }
         manager.enforcer.enableAutoSave(true);
+        // The policy store can be separate. Finish interrupted cleanup before
+        // exposing any credentials or allowing a replacement account.
+        for (loaded) |user| {
+            if (std.mem.eql(u8, user.password_hash, deletion_marker))
+                try manager.deleteUser(user.username);
+        }
         return manager;
     }
 
@@ -817,6 +839,9 @@ pub const UserManager = struct {
         var instances_it = self.user_instances.keyIterator();
         while (instances_it.next()) |key| self.alloc.free(key.*);
         self.user_instances.deinit(self.alloc);
+        var retiring = self.pending_user_deletes.keyIterator();
+        while (retiring.next()) |key| self.alloc.free(key.*);
+        self.pending_user_deletes.deinit(self.alloc);
         var api_key_it = self.api_keys.iterator();
         while (api_key_it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
@@ -865,7 +890,7 @@ pub const UserManager = struct {
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
-        if (present) return error.UserExists;
+        if (present or self.pending_user_deletes.contains(username)) return error.UserExists;
 
         var stored = blk: {
             const password_hash = try hashPassword(self.alloc, io, password);
@@ -1191,9 +1216,9 @@ pub const UserManager = struct {
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
-        const instance_id = self.user_instances.get(username) orelse return error.UserNotFound;
-        // Keep the owner present until every key is durably gone. Otherwise
-        // a failed cascade can orphan credentials across username reuse.
+        const instance_id = self.user_instances.get(username) orelse
+            self.pending_user_deletes.get(username) orelse return error.UserNotFound;
+        if (present) try self.pending_user_deletes.ensureUnusedCapacity(self.alloc, 1);
         var owned_key_ids = std.ArrayList([]const u8).empty;
         defer owned_key_ids.deinit(self.alloc);
         var pending = self.pending_key_deletes.iterator();
@@ -1209,28 +1234,30 @@ pub const UserManager = struct {
         }
         const active = owned_key_ids.items[already_pending..];
         try self.pending_key_deletes.ensureUnusedCapacity(self.alloc, @intCast(active.len));
-        if (self.personal_grant_revoker) |revoker| {
-            if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
-        }
-        // Stop admission for every sibling before the first fallible store call.
-        for (active) |key_id| self.stageKeyDeleteAssumeCapacity(key_id);
-        try self.store.revokeApiKeys(username, owned_key_ids.items);
-        for (owned_key_ids.items) |key_id| try self.finishKeyDelete(username, key_id);
-        const removed = self.users.fetchRemove(username) orelse return error.UserNotFound;
-        if (self.user_instances.fetchRemove(username)) |instance| self.alloc.free(instance.key);
-        defer {
+        if (present) {
+            if (self.personal_grant_revoker) |revoker| {
+                if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
+            }
+            const instance = self.user_instances.fetchRemove(username).?;
+            self.pending_user_deletes.putAssumeCapacityNoClobber(instance.key, instance_id);
+            const removed = self.users.fetchRemove(username).?;
             self.alloc.free(removed.key);
             self.alloc.free(removed.value);
+            if (self.user_metadata.fetchRemove(username)) |metadata| {
+                self.alloc.free(metadata.key);
+                self.alloc.free(metadata.value);
+            }
         }
-        if (self.user_metadata.fetchRemove(username)) |metadata| {
-            self.alloc.free(metadata.key);
-            self.alloc.free(metadata.value);
-        }
-        _ = try self.store.deleteUser(username);
+        // Deny all local authentication even if the store loses the reply.
         self.role_revision +|= 1;
+        for (active) |key_id| self.stageKeyDeleteAssumeCapacity(key_id);
+        try self.store.vtable.withdraw_credentials(self.store.ptr, username, owned_key_ids.items, instance_id);
+        for (owned_key_ids.items) |key_id| try self.finishKeyDelete(username, key_id);
         _ = try self.enforcer.removeFilteredPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredGroupingPolicy(0, &.{username});
         _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{username});
+        _ = try self.store.deleteUser(username);
+        self.alloc.free(self.pending_user_deletes.fetchRemove(username).?.key);
     }
 
     pub fn listUsers(self: *const UserManager) ![][]u8 {

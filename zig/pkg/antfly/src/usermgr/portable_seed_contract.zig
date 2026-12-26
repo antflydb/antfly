@@ -32,3 +32,9 @@ pub fn validKey(namespace: []const u8, key: []const u8) bool {
         std.mem.startsWith(u8, key, "p2::") or
         std.mem.startsWith(u8, key, "g::");
 }
+
+// Local deletion markers start with '!'. Only transferable credentials
+// may enter a standby seed, even during direct store capture.
+pub fn validPassword(value: []const u8) bool {
+    return value.len > 0 and value[0] != '!';
+}

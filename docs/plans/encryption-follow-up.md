@@ -1285,3 +1285,20 @@ before commit still requires a retry while the original manager denies
 access and blocks seed capture. The account row and policy removal are
 separate operations. Process termination before commit, power loss and
 cross-voter revocation require separate qualification.
+
+### Restartable account withdrawal across split auth stores
+
+Account deletion now replaces the password with a reserved deletion
+marker in the same write transaction as API key withdrawal. The manager
+denies local authentication, reuse and seed capture while work is
+pending. After commit, startup repeats policy cleanup before removing
+the account row. A policy failure prevents admission. The transaction
+checks the original user instance before writing the marker. Standby
+capture, validation and installation exclude the marker.
+
+The stripped Debug storage target passed 74 tests on spiderbeetle.
+The split-store test closes and reopens separate on-disk LSM handles
+over four boots, including a failed restart, a successful retry and a
+second restart after username reuse. These are orderly closes with
+injected errors. A failure before the first durable write still requires
+a retry and the test does not exercise distributed revocation.

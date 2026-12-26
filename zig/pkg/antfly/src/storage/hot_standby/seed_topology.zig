@@ -309,7 +309,7 @@ pub fn validatePortableAuthSeedBody(alloc: Allocator, expected_generation: []con
         defer alloc.free(value);
         if (key.len == 0 or !validPortableAuthSeedKey(entry.namespace, key)) return error.InvalidPortableAuthSeed;
         if (std.mem.startsWith(u8, key, "userpass:")) {
-            if (key.len == "userpass:".len or value.len == 0) return error.InvalidPortableAuthSeed;
+            if (key.len == "userpass:".len or !@import("../../usermgr/portable_seed_contract.zig").validPassword(value)) return error.InvalidPortableAuthSeed;
             user_count += 1;
         }
         if (std.mem.startsWith(u8, key, "usermeta:")) {
