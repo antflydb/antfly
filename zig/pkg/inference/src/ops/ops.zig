@@ -1383,6 +1383,39 @@ pub const ElementViewRequest = struct { tensor: CT, first: usize, rows: u32, col
 /// `dst_first`, in stream order. Both tensors have the same element type.
 pub const CopyElementsRequest = struct { dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize };
 
+/// Greedy transducer decoding on the device (`lib/tile` `transducer_step`).
+/// `state` is the F32 decode state (`transducer_step.State`), `[1, 8]`.
+/// `relu(projected[min(frame + r, frames - 1)] + prediction)` for `window`
+/// rows `r`: `[window, width]`.
+pub const TransducerJointInputRequest = struct { projected: CT, prediction: CT, state: CT, window: usize, width: usize };
+
+/// The greedy walk over a window's joint logits `[window, outputs]` (labels
+/// then durations): advances `state`, appends emitted labels to `log`
+/// (`[log_capacity, 4]`) and writes the emitted label's `table` row to
+/// `input` (`[1, width]`). An ordered write.
+pub const TransducerAdvanceRequest = struct {
+    logits: CT,
+    table: CT,
+    state: CT,
+    log: CT,
+    input: CT,
+    window: usize,
+    vocab: usize,
+    outputs: usize,
+    blank: usize,
+    max_symbols: usize,
+    width: usize,
+    log_capacity: usize,
+    duration_count: usize,
+    durations: [8]u32,
+};
+
+/// One LSTM cell step from pre-activation gates `[1, 4 * width]` (PyTorch
+/// order: input, forget, cell, output) plus `bias`, writing `cell` and
+/// `hidden` (`[1, width]`) in place, only when `state` marks an emitted
+/// label. An ordered write.
+pub const LstmCellMaskedRequest = struct { gates: CT, bias: CT, cell: CT, hidden: CT, state: CT, width: usize };
+
 /// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
 /// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
 /// BF16 or, with `f32_output`, F32. A positive `softcap` applies
@@ -4299,6 +4332,12 @@ pub const ComputeBackend = struct {
         elementView: ?*const fn (ctx: *anyopaque, request: *const ElementViewRequest) anyerror!?CT = null,
         /// Device element copy (`CopyElementsRequest`); false when declined.
         copyElements: ?*const fn (ctx: *anyopaque, request: *const CopyElementsRequest) anyerror!bool = null,
+        /// Greedy transducer joint input (`TransducerJointInputRequest`).
+        transducerJointInput: ?*const fn (ctx: *anyopaque, request: *const TransducerJointInputRequest) anyerror!?CT = null,
+        /// Greedy transducer walk (`TransducerAdvanceRequest`); false when declined.
+        transducerGreedyAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerAdvanceRequest) anyerror!bool = null,
+        /// Masked LSTM cell step (`LstmCellMaskedRequest`); false when declined.
+        lstmCellMasked: ?*const fn (ctx: *anyopaque, request: *const LstmCellMaskedRequest) anyerror!bool = null,
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
@@ -8605,6 +8644,21 @@ pub const ComputeBackend = struct {
 
     pub fn copyElements(self: *const ComputeBackend, request: *const CopyElementsRequest) !bool {
         const op = self.vtable.copyElements orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerJointInput(self: *const ComputeBackend, request: *const TransducerJointInputRequest) !?CT {
+        const op = self.vtable.transducerJointInput orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerGreedyAdvance(self: *const ComputeBackend, request: *const TransducerAdvanceRequest) !bool {
+        const op = self.vtable.transducerGreedyAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn lstmCellMasked(self: *const ComputeBackend, request: *const LstmCellMaskedRequest) !bool {
+        const op = self.vtable.lstmCellMasked orelse return false;
         return op(self.ptr, request);
     }
 

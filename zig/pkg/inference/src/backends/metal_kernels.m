@@ -1966,6 +1966,8 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> library;
     id<MTLComputePipelineState> gated_delta_step_pipeline;
+    // Greedy transducer decoding (lib/tile transducer_step), made on first use.
+    id<MTLComputePipelineState> transducer_step_pipelines[3];
     // Routed row GEMV over packed Q4_K / Q6_K experts, made on first use.
     id<MTLComputePipelineState> routed_row_gemv_q4_k_pipeline;
     id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
@@ -24842,6 +24844,99 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "}\n"
            // tile-codegen:end recurrence.gated_delta_step family
+           // tile-codegen:begin recurrence.transducer_step family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct AntflyTransducerJointParams { unsigned int window; unsigned int width; };\n"
+           "struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int durations[8]; };\n"
+           "struct AntflyLstmCellParams { unsigned int width; };\n"
+           "kernel void antfly_transducer_joint_input_f32(device const float *projected [[buffer(0)]], device const float *prediction [[buffer(1)]], device const float *state [[buffer(2)]], device float *output [[buffer(3)]], constant AntflyTransducerJointParams &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    if (gid >= p.window * p.width) return;\n"
+           "    const uint r = gid / p.width, j = gid - r * p.width;\n"
+           "    const uint frame = (uint)state[0], frames = (uint)state[2];\n"
+           "    if (frames == 0u) { output[gid] = 0.0f; return; }\n"
+           "    const uint row = min(frame + r, frames - 1u);\n"
+           "    const float sum = projected[row * p.width + j] + prediction[j];\n"
+           "    output[gid] = fmax(sum, 0.0f);\n"
+           "}\n"
+           "kernel void antfly_lstm_cell_masked_f32(device const float *gates [[buffer(0)]], device const float *bias [[buffer(1)]], device float *cell [[buffer(2)]], device float *hidden [[buffer(3)]], device const float *state [[buffer(4)]], constant AntflyLstmCellParams &p [[buffer(5)]], uint j [[thread_position_in_grid]]) {\n"
+           "    if (j >= p.width || state[4] == 0.0f) return;\n"
+           "    const uint h = p.width;\n"
+           "    const float i_gate = 1.0f / (1.0f + precise::exp(-(gates[j] + bias[j])));\n"
+           "    const float f_gate = 1.0f / (1.0f + precise::exp(-(gates[h + j] + bias[h + j])));\n"
+           "    const float g_gate = precise::tanh(gates[2u * h + j] + bias[2u * h + j]);\n"
+           "    const float o_gate = 1.0f / (1.0f + precise::exp(-(gates[3u * h + j] + bias[3u * h + j])));\n"
+           "    const float kept = f_gate * cell[j];\n"
+           "    const float added = i_gate * g_gate;\n"
+           "    const float c = kept + added;\n"
+           "    cell[j] = c;\n"
+           "    hidden[j] = o_gate * precise::tanh(c);\n"
+           "}\n"
+           "static inline uint antfly_transducer_first_max(device const float *values, uint count, threadgroup float *vals, threadgroup uint *ids, uint tid) {\n"
+           "    float best = -INFINITY;\n"
+           "    uint best_idx = 0xffffffffu;\n"
+           "    for (uint i = tid; i < count; i += 256u) {\n"
+           "        const float v = values[i];\n"
+           "        if (v > best) { best = v; best_idx = i; }\n"
+           "    }\n"
+           "    vals[tid] = best;\n"
+           "    ids[tid] = best_idx;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride != 0u; stride >>= 1u) {\n"
+           "        if (tid < stride) {\n"
+           "            const float other = vals[tid + stride];\n"
+           "            const uint other_idx = ids[tid + stride];\n"
+           "            if (other > vals[tid] || (other == vals[tid] && other_idx < ids[tid])) { vals[tid] = other; ids[tid] = other_idx; }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    const uint found = ids[0];\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    return (count == 0u || isnan(values[0]) || found == 0xffffffffu) ? 0u : found;\n"
+           "}\n"
+           "kernel void antfly_transducer_greedy_advance_f32(device const float *logits [[buffer(0)]], device const float *table [[buffer(1)]], device float *state [[buffer(2)]], device float *log [[buffer(3)]], device float *input [[buffer(4)]], constant AntflyTransducerAdvanceParams &p [[buffer(5)]], uint tid [[thread_position_in_threadgroup]]) {\n"
+           "    threadgroup float vals[256];\n"
+           "    threadgroup uint ids[256];\n"
+           "    uint frame = (uint)state[0];\n"
+           "    uint symbols = (uint)state[1];\n"
+           "    const uint frames = (uint)state[2];\n"
+           "    uint count = (uint)state[3];\n"
+           "    uint steps = (uint)state[5];\n"
+           "    uint emitted = 0u, token = 0u;\n"
+           "    if (frame < frames) {\n"
+           "        const uint start = frame;\n"
+           "        const uint end = min(start + p.window, frames);\n"
+           "        while (frame < end) {\n"
+           "            steps += 1u;\n"
+           "            device const float *row = logits + (frame - start) * p.outputs;\n"
+           "            const uint id = antfly_transducer_first_max(row, p.vocab, vals, ids, tid);\n"
+           "            uint duration = p.durations[antfly_transducer_first_max(row + p.vocab, p.duration_count, vals, ids, tid)];\n"
+           "            if (id != p.blank) {\n"
+           "                if (tid == 0u && count < p.log_capacity) {\n"
+           "                    log[count * 4u + 0u] = (float)id;\n"
+           "                    log[count * 4u + 1u] = (float)frame;\n"
+           "                    log[count * 4u + 2u] = (float)duration;\n"
+           "                    log[count * 4u + 3u] = 0.0f;\n"
+           "                }\n"
+           "                count += 1u;\n"
+           "                symbols += 1u;\n"
+           "                emitted = 1u;\n"
+           "                token = id;\n"
+           "            } else if (duration == 0u) duration = 1u;\n"
+           "            if (duration == 0u && symbols >= p.max_symbols) duration = 1u;\n"
+           "            if (duration > 0u) symbols = 0u;\n"
+           "            frame += duration;\n"
+           "            if (emitted != 0u) break;\n"
+           "        }\n"
+           "    }\n"
+           "    if (tid == 0u) {\n"
+           "        state[0] = (float)frame;\n"
+           "        state[1] = (float)symbols;\n"
+           "        state[3] = (float)count;\n"
+           "        state[4] = (float)emitted;\n"
+           "        state[5] = (float)steps;\n"
+           "    }\n"
+           "    if (emitted != 0u) for (uint j = tid; j < p.width; j += 256u) input[j] = table[token * p.width + j];\n"
+           "}\n"
+           // tile-codegen:end recurrence.transducer_step family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(antfly_qwen35_norm, antfly_qwen35_params, 1, p.seq*p.value_heads, "", "0")
            // tile-codegen:end reduce.gated_delta_norm.0 family
@@ -47797,6 +47892,46 @@ int antfly_metal_decode_runtime_gated_delta_step(
         for (size_t i = 0; i < 13; i++) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
         [encoder setBytes:&params length:sizeof(params) atIndex:13];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(value_heads, 1, 1), MTLSizeMake(128, 1, 1));
+        [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -8);
+    }
+}
+
+/// Greedy transducer decoding (lib/tile transducer_step). `kernel` 0 is
+/// the joint input (`count` threads), 1 the greedy advance (one threadgroup
+/// of 256), 2 the masked LSTM cell (`count` threads). Handles are the
+/// kernel's buffers in binding order, then `params` at the next index.
+int antfly_metal_decode_runtime_transducer_step(
+    antfly_metal_decode_runtime *runtime, uint32_t kernel, void *const *handles, const size_t *offsets,
+    uint32_t buffer_count, const void *params, size_t params_len, uint32_t count
+) {
+    static NSString *const names[3] = { @"antfly_transducer_joint_input_f32", @"antfly_transducer_greedy_advance_f32", @"antfly_lstm_cell_masked_f32" };
+    if (runtime == NULL || handles == NULL || offsets == NULL || params == NULL || kernel > 2 || buffer_count == 0 || buffer_count > 8) return -1;
+    @autoreleasepool {
+        if (runtime->transducer_step_pipelines[kernel] == nil) {
+            if (runtime->device == nil || runtime->library == nil) return -2;
+            runtime->transducer_step_pipelines[kernel] = antfly_metal_make_pipeline(runtime->device, runtime->library, names[kernel]);
+            if (runtime->transducer_step_pipelines[kernel] == nil) return -3;
+        }
+        id<MTLBuffer> buffers[8];
+        for (size_t i = 0; i < buffer_count; i++) {
+            if (handles[i] == NULL) return -4;
+            buffers[i] = (__bridge id<MTLBuffer>)handles[i];
+        }
+        bool frame_owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (cb == nil) return -5;
+        if (!frame_owned) for (size_t i = 0; i < buffer_count; i++) if (antfly_metal_decode_runtime_retain_frame_resource(runtime, buffers[i]) != 0) return -6;
+        id<MTLComputeCommandEncoder> encoder = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
+        if (encoder == nil) return -7;
+        antfly_metal_set_compute_pipeline(encoder, runtime->transducer_step_pipelines[kernel]);
+        for (size_t i = 0; i < buffer_count; i++) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        [encoder setBytes:params length:params_len atIndex:buffer_count];
+        if (kernel == 1) {
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+        } else if (count != 0) {
+            antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(MIN((NSUInteger)count, (NSUInteger)256), 1, 1));
+        }
         [encoder endEncoding];
         return antfly_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -8);
     }

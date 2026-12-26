@@ -221,6 +221,14 @@ pub const Model = struct {
     backend_owner: BackendOwner,
     compute: ops.ComputeBackend,
     host_decoder: ?OpenedBackend = null,
+    /// Metal: a second backend over the decoder weights with its own
+    /// command queue, so a chunk's device decode runs beside the next
+    /// chunk's encoder forward (`device_decoder` lives on it).
+    decoder_lane: ?OpenedBackend = null,
+    /// Greedy TDT as planned device iterations
+    /// (`parakeet_arch.DeviceDecoder`), under `decoder_gates[0]` on its own
+    /// lane, else under `device_gate`.
+    device_decoder: ?parakeet_arch.DeviceDecoder = null,
     weight_bytes: usize,
     /// Relative-position projections reused across transcriptions.
     positions: parakeet_arch.PositionCache,
@@ -305,7 +313,8 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
-        const host_tdt = backend == .metal and config.head == .tdt;
+        const host_tdt = backend == .metal and config.head == .tdt and platform.env.getenvBoolDefault("ANTFLY_PARAKEET_HOST_TDT", false);
+        const device_lane = backend == .metal and config.head == .tdt and !host_tdt;
         // Host tensors of a planned forward live in one planned arena.
         const planned = planEnabled() and !profile_sections;
         const arena: ?*plan_mod.Arena = if (backend == .native and planned) try plan_mod.Arena.create(allocator) else null;
@@ -313,12 +322,14 @@ pub const Model = struct {
         const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
             .native => try openNative(backend_allocator, io, tensor_store, &source, names, .all),
-            .metal => try openMetal(allocator, io, &source, names, host_tdt),
+            .metal => try openMetal(allocator, io, &source, names, host_tdt or device_lane),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
         errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
+        const lane = if (device_lane) try openMetalDecoder(allocator, io, tensor_store, names) else null;
+        errdefer if (lane) |opened_lane| closeLane(allocator, opened_lane);
         var extra_decoders: [max_host_decoders - 1]?OpenedBackend = @splat(null);
         errdefer for (extra_decoders) |slot| if (slot) |host| host.owner.deinit(allocator, host.compute);
         var extra_weight_bytes: usize = 0;
@@ -333,8 +344,9 @@ pub const Model = struct {
             .backend_owner = opened.owner,
             .compute = opened.compute,
             .host_decoder = decoder,
+            .decoder_lane = lane,
             .extra_decoders = extra_decoders,
-            .weight_bytes = opened.weight_bytes + extra_weight_bytes + if (decoder) |host| host.weight_bytes else 0,
+            .weight_bytes = opened.weight_bytes + extra_weight_bytes + (if (decoder) |host| host.weight_bytes else 0) + (if (lane) |opened_lane| opened_lane.weight_bytes else 0),
             .positions = .{
                 .allocator = allocator,
                 .max_bytes = backend.positionCacheLimit(),
@@ -349,6 +361,11 @@ pub const Model = struct {
             .planned_convolutions = .{ .owner_allocator = allocator },
         };
         errdefer model.session.deinit();
+        if (config.head == .tdt and !host_tdt) {
+            const decoder_cb = if (model.decoder_lane) |*opened_lane| &opened_lane.compute else &model.compute;
+            if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config);
+        }
+        errdefer if (model.device_decoder) |*device| device.deinit();
         if (model.session.plan != null and deviceFrontend(opened.compute.kind())) {
             model.frontend = try log_mel_graph.Frontend.init(&model.compute, allocator, featureConfig(config));
         }
@@ -443,6 +460,50 @@ pub const Model = struct {
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
+    /// The decoder weights on a Metal backend of their own: a second store
+    /// borrowing the encoder store's mapping, so its own provider and
+    /// command queue (an independent execution lane).
+    fn openMetalDecoder(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+        if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+        const store = try allocator.create(MetalWeights);
+        errdefer allocator.destroy(store);
+        store.* = .{
+            .allocator = allocator,
+            .prefix = "",
+            .lazy_weights = .empty,
+            .tensor_store = tensor_store,
+            .f32_weight_borrow = .canonical_mapped,
+        };
+        errdefer {
+            store.tensor_store = null;
+            compute_factory.closeMetalWeights(allocator, store);
+        }
+        var weight_bytes: usize = 0;
+        for (names) |name| {
+            if (!decoderWeight(name)) continue;
+            var ref = try tensor_store.describeTensor(allocator, name);
+            errdefer ref.deinit(allocator);
+            const key = try allocator.dupe(u8, name);
+            errdefer allocator.free(key);
+            try store.lazy_weights.put(allocator, key, .{ .tensor_ref = ref });
+            weight_bytes += ref.byte_len;
+        }
+        store.resident_weight_estimate_bytes = weight_bytes;
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        compute.upload_f32_inputs = true;
+        return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
+    }
+
+    /// Close a decoder lane before the store whose mapping it borrows.
+    fn closeLane(allocator: std.mem.Allocator, lane: OpenedBackend) void {
+        if (comptime build_options.enable_metal) switch (lane.owner) {
+            .metal => |store| store.tensor_store = null,
+            else => {},
+        };
+        lane.owner.deinit(allocator, lane.compute);
+    }
+
     fn openCuda(allocator: std.mem.Allocator, tensor_store: tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         const compute = try allocator.create(CudaCompute);
@@ -492,6 +553,8 @@ pub const Model = struct {
         if (self.frontend) |*frontend| frontend.deinit(&self.compute);
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit(&self.compute);
+        if (self.device_decoder) |*device| device.deinit();
+        if (self.decoder_lane) |lane| closeLane(self.allocator, lane);
         if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
         for (self.extra_decoders) |slot| if (slot) |host| host.owner.deinit(self.allocator, host.compute);
         for (&self.predictor_memos) |*memo| memo.deinit();
@@ -808,12 +871,13 @@ pub const Model = struct {
     /// forward: when the two run on different backends.
     /// `ANTFLY_PARAKEET_ENCODE_AHEAD=0` runs them in turn.
     fn encodeAhead(self: *const Model, requested: ?bool) bool {
-        return self.session.active() != null and self.host_decoder != null and
+        return self.session.active() != null and (self.host_decoder != null or self.decoder_lane != null) and
             (requested orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
     }
 
     const Decode = struct {
         cb: *const ops.ComputeBackend,
+        device: ?*parakeet_arch.DeviceDecoder = null,
         allocator: std.mem.Allocator,
         config: parakeet.Config,
         hidden: []const f32,
@@ -823,7 +887,13 @@ pub const Model = struct {
         tokens: anyerror![]parakeet_arch.Token = error.Unexpected,
 
         fn run(d: *Decode) void {
-            d.tokens = parakeet_arch.decodeHidden(d.cb, d.allocator, d.config, d.hidden, d.frames, &d.timing, d.options);
+            const device = d.device orelse {
+                d.tokens = parakeet_arch.decodeHidden(d.cb, d.allocator, d.config, d.hidden, d.frames, &d.timing, d.options);
+                return;
+            };
+            const start = platform.time.monotonicNs();
+            d.tokens = device.decode(d.allocator, d.hidden, d.frames, &d.timing, d.options);
+            d.timing.decode_ns += platform.time.monotonicNs() -| start;
         }
     };
 
@@ -854,6 +924,9 @@ pub const Model = struct {
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < min_piece) continue;
             const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
+            // The backend that holds the decoder weights when the device
+            // decoder does not serve a call (dictionary biasing).
+            const lane_cb = if (self.decoder_lane) |*lane| &lane.compute else null;
             const piece_options: parakeet_arch.TranscribeOptions = .{
                 .control = options.control,
                 .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
@@ -882,15 +955,18 @@ pub const Model = struct {
                 // A decode on the device takes the device's turn; one on the
                 // host decoder lets other callers' encoders run meanwhile.
                 const host_decoder: ?HeldDecoder = if (decoder_cb != null) try self.acquireHostDecoder(options.control) else null;
-                const decode_gate = if (host_decoder) |held| held.gate else &self.device_gate;
+                // The device decoder takes its lane's gate, or the device's.
+                const device = if (self.device_decoder != null and piece_options.dictionary_sequences.len == 0) &self.device_decoder.? else null;
+                const own_lane = lane_cb != null;
+                const decode_gate = if (host_decoder) |held| held.gate else if (own_lane) &self.decoder_gates[0] else &self.device_gate;
                 if (host_decoder == null) try lockGate(decode_gate, options.control);
                 defer decode_gate.unlock();
                 var decode_options = piece_options;
                 if (host_decoder) |held| decode_options.predictor_memo = held.memo;
-                var decode = Decode{ .cb = if (host_decoder) |held| held.cb else cb, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = decode_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
-                // `overlap` needs the host decoder, so the forward below
-                // never waits for the gate this call holds.
-                const thread: ?std.Thread = if (following != null and host_decoder != null) spawn: {
+                var decode = Decode{ .cb = if (host_decoder) |held| held.cb else lane_cb orelse cb, .device = device, .allocator = allocator, .config = self.config, .hidden = encoded.hidden, .frames = encoded.frames, .options = decode_options, .timing = .{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames } };
+                // `overlap` needs a decoder off the device gate, so the
+                // forward below never waits for the gate this call holds.
+                const thread: ?std.Thread = if (following != null and (host_decoder != null or own_lane)) spawn: {
                     // The decode thread shares no allocator with this one.
                     decode.allocator = std.heap.smp_allocator;
                     break :spawn std.Thread.spawn(.{}, Decode.run, .{&decode}) catch {
@@ -920,7 +996,7 @@ pub const Model = struct {
                 timing.features_ns += platform.time.monotonicNs() -| feature_start;
                 try lockGate(&self.device_gate, options.control);
                 defer self.device_gate.unlock();
-                break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, decoder_cb, piece_options);
+                break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, decoder_cb orelse lane_cb, piece_options);
             };
             defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
@@ -1555,6 +1631,60 @@ fn checkWindowedTdt(a: std.mem.Allocator, model: *Model, backend: []const u8) !v
     try std.testing.expectEqual(expected.tokens, default.tokens);
     try std.testing.expectEqual(expected.timing.decode_steps, default.timing.decode_steps);
     std.debug.print("parakeet {s} TDT default window: decode {d:.1} ms\n", .{ backend, @as(f64, @floatFromInt(default.timing.decode_ns)) / 1e6 });
+}
+
+test "parakeet device TDT decoder gives the host step loop's tokens" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    // The reference: the host step loop on the native backend.
+    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    defer reference.deinit();
+    var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
+    defer pcm_list.deinit(a);
+    for (0..3) |_| {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
+            defer a.free(bytes);
+            var decoded = try audio.decode(a, bytes, .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
+            defer a.free(samples);
+            try pcm_list.appendSlice(a, samples);
+        }
+    }
+    const rate: usize = reference.config.sampling_rate;
+    var checked: usize = 0;
+    inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            if (model.device_decoder) |*device| {
+                // A full window, a short one and one that ends mid-word.
+                for ([_][2]usize{ .{ 0, 30 * rate }, .{ 3 * rate, 7 * rate }, .{ 10 * rate, 21 * rate + 3333 } }) |range| {
+                    const piece = pcm_list.items[range[0]..@min(pcm_list.items.len, range[1])];
+                    const encoded = try model.encodePcm(a, piece, null);
+                    defer a.free(encoded.hidden);
+                    var host_timing: parakeet_arch.Timing = .{};
+                    const expected = try parakeet_arch.decodeHidden(&reference.compute, a, model.config, encoded.hidden, encoded.frames, &host_timing, .{ .tdt_window = 1, .tdt_device = false });
+                    defer a.free(expected);
+                    try std.testing.expect(expected.len > 0);
+                    // Twice: the second relaunches the recorded forwards.
+                    for (0..2) |_| {
+                        var timing: parakeet_arch.Timing = .{};
+                        const actual = try device.decode(a, encoded.hidden, encoded.frames, &timing, .{});
+                        defer a.free(actual);
+                        try std.testing.expectEqualSlices(parakeet_arch.Token, expected, actual);
+                        try std.testing.expectEqual(host_timing.decode_steps, timing.decode_steps);
+                    }
+                    std.debug.print("parakeet {s} device TDT: {d} frames, {d} tokens, {d} steps\n", .{ @tagName(backend), encoded.frames, expected.len, host_timing.decode_steps });
+                }
+                checked += 1;
+            }
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
 }
 
 test "parakeet predictor memo decodes the tokens of the full prediction network" {

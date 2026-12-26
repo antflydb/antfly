@@ -22,6 +22,7 @@ pub const VideoGatherInput = union(enum) {
 // Model-family paths live in their own files; see each file's module doc.
 const deberta_family = @import("metal/families/deberta.zig");
 const gated_delta_core = @import("metal/gated_delta_core.zig");
+const transducer_core = @import("metal/transducer_core.zig");
 const gemma4_family = @import("metal/families/gemma4.zig");
 const gliner_family = @import("metal/families/gliner.zig");
 const lightonocr_family = @import("metal/families/qwen35/lightonocr.zig");
@@ -42981,6 +42982,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.fromInt32Shape = fromInt32ShapeOp;
         vt.fromConstantBytes = fromConstantBytesOp;
         vt.embeddingLookupTensor = embeddingLookupTensorOp;
+        vt.transducerJointInput = transducer_core.jointInputOp;
+        vt.transducerGreedyAdvance = transducer_core.greedyAdvanceOp;
+        vt.lstmCellMasked = transducer_core.lstmCellMaskedOp;
         vt.roundBf16F32 = roundBf16F32Op;
         vt.convertDType = convertDTypeOp;
         vt.cumulativeSum = cumulativeSumOp;

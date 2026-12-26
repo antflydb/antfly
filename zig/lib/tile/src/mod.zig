@@ -51,6 +51,7 @@ pub const prefill_attention = @import("prefill_attention.zig");
 pub const qkv_heads = @import("qkv_heads.zig");
 pub const routed_gemv = @import("routed_gemv.zig");
 pub const gated_delta_step = @import("gated_delta_step.zig");
+pub const transducer_step = @import("transducer_step.zig");
 pub const head_norm = @import("head_norm.zig");
 pub const row_rms_bf16 = @import("row_rms_bf16.zig");
 pub const block_decoder_bf16 = @import("block_decoder_bf16.zig");

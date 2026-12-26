@@ -92,6 +92,7 @@ pub const regions = r.regions(&.{
     r.metalFamily("reduce.gated_delta_norm", @import("native/metal_reduce_gated_delta_norm.zig")),
     r.metalFamily("recurrence.gated_delta_step", @import("native/metal_gated_delta_step.zig")),
     r.cudaFamily("recurrence.gated_delta_step", @import("native/cuda_gated_delta_step.zig")),
+    r.metalFamily("recurrence.transducer_step", @import("native/metal_transducer_step.zig")),
     r.metalFamily("reduce.recurrent_norm", @import("native/metal_reduce_recurrent_norm.zig")),
     r.metalFamily("reduce.recurrent_norm_cached", @import("native/metal_reduce_recurrent_norm_cached.zig")),
     r.shared(r.metalFamily("reduce.sample", @import("native/metal_reduce_sample.zig")), &.{

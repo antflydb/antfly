@@ -8283,6 +8283,9 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .reduceMaxOp = &primReduceMaxOp,
     .reduceMeanOp = &primReduceMeanOp,
     .argmaxOp = &primArgMaxOp,
+    .transducerJointInput = &transducerJointInputOp,
+    .transducerGreedyAdvance = &transducerGreedyAdvanceOp,
+    .lstmCellMasked = &lstmCellMaskedOp,
     .reshapeOp = &primReshapeOp,
     .transposeOp = &primTransposeOp,
     .broadcastInDimOp = &primBroadcastInDimOp,
@@ -42382,6 +42385,60 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
         }
     }
     return try owned_output.intoShape(&.{ @intCast(q_rows), @intCast(q_width) });
+}
+
+const transducer_step = @import("antfly_tile").transducer_step;
+
+/// Greedy transducer decoding (`lib/tile` `transducer_step`), the CPU
+/// lowering the device programs follow.
+fn transducerJointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const projected = try getDataChecked(request.projected);
+    const prediction = try getDataChecked(request.prediction);
+    const state = try getDataChecked(request.state);
+    if (state.len < transducer_step.State.len or prediction.len < request.width or request.width == 0) return error.InvalidTensorShape;
+    const frames: usize = @intFromFloat(state[transducer_step.State.frames]);
+    if (projected.len < frames * request.width) return error.InvalidTensorShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, request.window * request.width);
+    defer owned_output.deinit();
+    transducer_step.jointInput(projected, prediction, state, owned_output.storage.?, request.window, request.width);
+    return try owned_output.intoShape(&.{ @intCast(request.window), @intCast(request.width) });
+}
+
+fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanceRequest) anyerror!bool {
+    const logits = try getDataChecked(request.logits);
+    const table = try getDataChecked(request.table);
+    const state = try getDataChecked(request.state);
+    const log = try getDataChecked(request.log);
+    const input = try getDataChecked(request.input);
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        logits.len < request.window * request.outputs or state.len < transducer_step.State.len or
+        log.len < request.log_capacity * transducer_step.log_stride or input.len < request.width or table.len < request.vocab * request.width)
+        return error.InvalidTensorShape;
+    transducer_step.greedyAdvance(logits, table, state, log, input, .{
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .durations = request.durations,
+    });
+    return true;
+}
+
+fn lstmCellMaskedOp(_: *anyopaque, request: *const ops.LstmCellMaskedRequest) anyerror!bool {
+    const gates = try getDataChecked(request.gates);
+    const bias = try getDataChecked(request.bias);
+    const cell = try getDataChecked(request.cell);
+    const hidden = try getDataChecked(request.hidden);
+    const state = try getDataChecked(request.state);
+    const w = request.width;
+    if (gates.len < 4 * w or bias.len < 4 * w or cell.len < w or hidden.len < w or state.len < transducer_step.State.len) return error.InvalidTensorShape;
+    transducer_step.lstmCell(gates, bias, cell, hidden, state, w);
+    return true;
 }
 
 fn cacheWriteOp(ctx: *anyopaque, cache: CT, values: CT, row: usize, rows: usize, cols: usize) anyerror!void {
