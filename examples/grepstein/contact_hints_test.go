@@ -38,7 +38,13 @@ func TestLegacyContactHintsCannotClearLoss(t *testing.T) {
 	if got := ref.contactHint(1, labels); got != "repeated_layer_labels" {
 		t.Fatal(got)
 	}
-	for _, candidate := range []string{layer, strings.Replace(labels, ".CR2", ".JPG", 1), strings.Replace(labels, "IMG_11.JPG ", "", 1)} {
+	for _, candidate := range []string{
+		layer,
+		strings.Replace(labels, ".CR2", ".JPG", 1),
+		strings.Replace(labels, ".CR2", ".CR2.tmp", 1),
+		strings.Replace(labels, "IMG_11.JPG ", "", 1),
+		strings.Replace(labels, "IMG_11.JPG", "![image](IMG_11.JPG)", 1),
+	} {
 		if got := ref.contactHint(1, candidate); got != "check_grid_labels" {
 			t.Fatal(got)
 		}

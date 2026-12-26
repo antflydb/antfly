@@ -228,7 +228,27 @@ function reviewControls(side, original, page, version, pipeline) {
       message.textContent = "Loading the published transcript…";
       const {data} = await request(suffix);
       if (id !== loadID) return;
-      if (data.version !== version || !data.verification || !data.text) throw new Error("Source changed. Search again.");
+      if (data.version !== version) throw new Error("Source changed. Search again.");
+      if (data.repair_required) {
+        const repair = data.repair_required;
+        message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
+          " and reload before correcting or verifying this record.";
+        const reading = (label, value) => {
+          const title = document.createElement("strong"), content = document.createElement("pre");
+          title.textContent = label;
+          content.style.whiteSpace = "pre-wrap";
+          content.textContent = value;
+          verification.append(title, content);
+        };
+        reading(name + " · page " + page + " · generation " + repair.generation, repair.text);
+        for (const item of repair.review_evidence?.candidates || []) {
+          reading("Unverified OCR suggestion · box [" + item.box.join(", ") + "] in image pixels", item.text);
+        }
+        reading("Compare with v1", data.comparison.v1);
+        reading("Compare with v2", data.comparison.v2);
+        return;
+      }
+      if (!data.verification || !data.text) throw new Error("Source changed. Search again.");
       const info = document.createElement("p"), text = document.createElement("pre");
       const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +

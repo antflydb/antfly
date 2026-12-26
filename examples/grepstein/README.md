@@ -1771,6 +1771,13 @@ or partial OCR. Machine quality counts remain visible. A missing journal,
 stale or revoked decision cannot clear a flag. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
+If OCR failed on any page in a preserved window, **Review full
+v3_preserved transcript** opens a read-only comparison. Check the
+candidate, any unverified recovery suggestions and both frozen readings
+against the original. Repair the listed original pages and reload the
+record before correcting or verifying a whole transcript. A suggestion
+cannot clear an extraction failure.
+
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only
 in the private review interface. To correct a mistake, revoke an existing

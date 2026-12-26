@@ -682,6 +682,17 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			defer srv.Close()
 			var issues []literalIssue
 			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			if problem == "" {
+				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
+				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
+				var view reviewComparison
+				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, true)
+				if err != nil || binding != nil || view.Repair == nil || view.Repair.Text != "One two" ||
+					len(view.Repair.FailedPages) != 1 || view.Repair.FailedPages[0] != 26 ||
+					view.Primary != "One two three four" || view.Secondary != view.Primary {
+					t.Fatalf("sibling repair preview: %+v %+v %v", view, view.Repair, err)
+				}
+			}
 			if problem == "hybrid" {
 				if err != nil || q.Complete || len(issues) != 2 || issues[1].V1Labels != "repeated_layer_labels" ||
 					issues[1].V2Labels != "" || issues[1].Reason != "literal_comparison_unsupported" {

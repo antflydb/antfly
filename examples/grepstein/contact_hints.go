@@ -27,7 +27,8 @@ import (
 const embeddedRows = "\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n"
 
 var numberedPhoto = regexp.MustCompile(`(?i)\b[a-z0-9_-]*[0-9]\.(?:jpe?g|png|tiff?|gif|bmp|heic|webp|cr[23]|nef|arw|dng|psd)\b`)
-var sheetMarkup = regexp.MustCompile(legacyAttachment + `|<[^<>]*>`)
+var sheetAttachment = regexp.MustCompile(legacyAttachment)
+var sheetMarkup = regexp.MustCompile(`!\[[^]\n]*\]\([^()\n]*\)|<[^<>]*>`)
 
 func (ref *literalBaseline) contactHint(n int, candidate string) string {
 	if ref == nil || n < 1 || n > len(ref.pages) || !ref.hybrids[n] {
@@ -39,11 +40,20 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 	}
 	grid, extra, ok := strings.Cut(text, embeddedRows)
 	if !ok || strings.Contains(extra, embeddedRows) || !strings.Contains(grid, "<table>") ||
-		!strings.Contains(grid, "</table>") || strings.Count(grid, "![image](image_") < 4 {
+		!strings.Contains(grid, "</table>") || len(sheetAttachment.FindAllStringIndex(grid, 4)) < 4 {
 		return ""
 	}
 	labels := func(s string) []string {
-		return numberedPhoto.FindAllString(sheetMarkup.ReplaceAllString(s, " "), 1025)
+		clean := sheetMarkup.ReplaceAllString(s, " ")
+		var names []string
+		for _, loc := range numberedPhoto.FindAllStringIndex(clean, 1025) {
+			if loc[0] > 0 && clean[loc[0]-1] == '.' || loc[1] < len(clean) && clean[loc[1]] == '.' {
+				// A compound filename cannot corroborate a shorter label.
+				return nil
+			}
+			names = append(names, clean[loc[0]:loc[1]])
+		}
+		return names
 	}
 	names := labels(grid)
 	if len(names) < 4 || len(names) > 1024 {

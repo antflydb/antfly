@@ -415,7 +415,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
-						if comparisons[0].previewPage == units+1 {
+						if comparisons[0].report == nil && comparisons[0].previewPage == units+1 {
 							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
 							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
@@ -426,13 +426,24 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if err != nil {
 							return 0, err
 						}
-						if report := comparisons[0].report; report.includes(units + 1) {
+						report := comparisons[0].report
+						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
+							// Only a private GET can inspect an incomplete window.
+							// Never construct a verification binding for this preview.
+							report.preview.Text = text
+							report.preview.Suggestions = p.reviewCandidates()
+							units++
+							continue
+						}
+						if report.includes(units + 1) {
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
-							report.add(units+1, "failed_ocr")
-							if change != "" {
-								report.add(units+1, change)
+							if report.add != nil {
+								report.add(units+1, "failed_ocr")
+								if change != "" {
+									report.add(units+1, change)
+								}
 							}
 							units++
 							continue
