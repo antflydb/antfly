@@ -47996,6 +47996,89 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
 }
 
+test "dense bulk-ingest populates primary ordinal windows keep pinned mappings across delete and reinsert" {
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The disjoint predicates span the same physical windows. Change an
+    // interior mapping, keeping the predicate and the sampled endpoints fixed.
+    const n = 2048;
+    const selections = [2][]u32{ try a.alloc(u32, n), try a.alloc(u32, n) };
+    const writes = try a.alloc(docstore_mod.KVPair, n * 2);
+    for (writes, 0..) |*write, i| {
+        const ordinal: u32 = @intCast(i + 1);
+        selections[i % 2][i / 2] = ordinal;
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, ordinal, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal), .value = value };
+    }
+    const changed = 2048;
+    const ids = try a.alloc(u64, n);
+    const truth = try a.alloc(u64, n);
+    for ([_]bool{ false, true }) |scoped| {
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_snapshot_ordinal_ranges = true;
+        resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_scope = scoped;
+        try store.putBatchWithReplay(null, writes, &.{}, null);
+        try store.sync(true);
+
+        var original = try store.beginReadTxn();
+        defer original.abort();
+        var pinned = Reader{ .alloc = alloc, .txn = &original, .index_name = "vec" };
+        defer pinned.close();
+        for (0..3) |_| {
+            for (selections) |selection| {
+                try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+            }
+        }
+        try std.testing.expect(pinned.window_lookups >= 2 * n);
+        try std.testing.expect(pinned.cache_hits >= 2 * n);
+
+        // Keep the old transaction live while taking a new read at each
+        // boundary. Missing keys must force fallback even on a warm window.
+        for ([_]?u64{ 9001, null, 9003 }) |replacement| {
+            if (replacement) |id| {
+                var value: [8]u8 = undefined;
+                std.mem.writeInt(u64, &value, id, .little);
+                try store.put(writes[changed].key, &value);
+            } else try store.delete(writes[changed].key);
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer fresh.close();
+            for (0..3) |_| {
+                for (selections, 0..) |selection, group| {
+                    if (group == 0 and replacement == null) {
+                        for ([_]bool{ false, true }) |ranges| {
+                            try std.testing.expectError(error.DenseSnapshotNeedsPrimary, fresh.readAll(selection, ids, ranges, &resources, std.testing.io));
+                        }
+                    } else {
+                        try fresh.readAll(selection, truth, false, &resources, std.testing.io);
+                        try fresh.readAll(selection, ids, true, &resources, std.testing.io);
+                        try std.testing.expectEqualSlices(u64, truth, ids);
+                        if (group == 0) try std.testing.expectEqual(replacement.?, ids[changed / 2]);
+                    }
+                    try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                    for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+                }
+            }
+        }
+    }
+}
+
 test "dense bulk-ingest populates primary ordinal vector cache before first lookup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

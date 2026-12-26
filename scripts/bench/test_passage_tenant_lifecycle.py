@@ -1,0 +1,155 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import threading
+import unittest
+
+from passage_tenant_lifecycle import (
+    check_path,
+    counters,
+    declined,
+    interval,
+    sentinel,
+    stop_under_load,
+    validate,
+)
+
+
+def response():
+    return {
+        "hits": {
+            "hits": [
+                {"_id": str(i), "_source": {"group_id": "0"}} for i in range(0, 20, 2)
+            ]
+        },
+        "profile": {
+            "dense_search": {
+                "ordinal_lookups": 2048,
+                "ordinal_window_lookups": 2048,
+                "ordinal_cache_hits": 1920,
+                "search_route": "hbc_snapshot",
+            }
+        },
+    }
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_reject_stale_id_even_with_current_projection(self):
+        result = response()
+        self.assertEqual(validate(result, 0, 4096, 0)[0][0], "0")
+        for owner in (None, 1):
+            with self.assertRaisesRegex(ValueError, "stale"):
+                validate(result, 0, 4096, owner)
+        for change in (
+            {"_source": {"group_id": "1"}},
+            {"_id": "1"},
+            {"_id": "4096"},
+            {"_id": "2"},
+        ):
+            stale = response()
+            stale["hits"]["hits"][0].update(change)
+            with self.assertRaises(ValueError):
+                validate(stale, 0, 4096, 0)
+
+    def test_prove_cached_and_uncached_paths(self):
+        check_path("indexed", 0, True, {"hbc_snapshot": 8}, 2048, 2048, 1920)
+        check_path("delete", 0, True, {"hbc": 8}, 0, 0, 0)
+        check_path("control_1", 0, False, {"hbc_snapshot": 8}, 2048, 0, 0)
+        for phase in ("indexed", "move", "reinsert", "control_1"):
+            with self.assertRaises(ValueError):
+                check_path(phase, 1, phase != "control_1", {"hbc": 8}, 0, 0, 0)
+        for cached, hits in ((True, 0), (False, 19)):
+            with self.assertRaises(ValueError):
+                check_path("probe", 1, cached, {"hbc_snapshot": 8}, 20, 20, hits)
+        for invalid in (True, -1, 2049, 1.25):
+            result = response()
+            result["profile"]["dense_search"]["ordinal_cache_hits"] = invalid
+            with self.assertRaisesRegex(ValueError, "counters"):
+                validate(result, 0, 4096, 0)
+
+    def test_io_interval_preserves_gauges(self):
+        mem = "anon 10\nfile 11\npgmajfault 3\nworkingset_refault_file 8"
+        start = counters("1:0 rbytes=100 wbytes=0 rios=2 wios=0", mem)
+        end = counters(
+            "1:0 rbytes=125 wbytes=0 rios=3 wios=0\n2:0 rbytes=30 wbytes=1 rios=1 wios=1",
+            mem,
+        )
+        delta = interval(start, end)
+        self.assertEqual(
+            (delta["rios"], delta["rbytes"], delta["anon_bytes"]), (2, 55, 10)
+        )
+        with self.assertRaises(ValueError):
+            interval(end, start)
+        self.assertEqual(
+            declined(
+                "antfly_bench_db_snapshot declined=visibility\nantfly_bench_snapshot_cut reason=vector target=3\n"
+            ),
+            {"visibility": 1, "vector": 1},
+        )
+
+    def test_stop_drains_both_tenants(self):
+        reads = [0, 0]
+        drain = threading.Event()
+
+        def query(group):
+            reads[group] += 1
+            if reads[group] > 1:
+                drain.wait(timeout=5)
+                raise ConnectionResetError
+
+        ordered = []
+
+        def write():
+            self.assertTrue(all(reads))
+            ordered.append("committed")
+
+        def stop():
+            self.assertEqual(ordered, ["committed"])
+            drain.set()
+
+        self.assertEqual(stop_under_load(query, stop, 5, write=write), [1, 1])
+
+    def test_recovery_marker_is_distinct_and_reproducible(self):
+        self.assertEqual(sentinel(1), sentinel(1))
+        for field in ("body", "_embeddings"):
+            self.assertNotEqual(sentinel(0)[field], sentinel(1)[field])
+
+    def test_shutdown_never_swallows_a_bad_result(self):
+        done = threading.Event()
+        active = threading.Event()
+        counts = [0, 0]
+
+        def query(group):
+            counts[group] += 1
+            if counts[group] > 1:
+                active.set()
+                if not done.wait(timeout=5):
+                    self.fail("shutdown never started")
+                raise ValueError("stale mapping")
+
+        def stop():
+            self.assertTrue(active.wait(timeout=5))
+            done.set()
+
+        with self.assertRaisesRegex(ValueError, "stale mapping"):
+            stop_under_load(query, stop, 5)
+
+    def test_pre_shutdown_failures_are_never_dropped(self):
+        def fail(group):
+            if group:
+                raise ValueError("scope")
+
+        with self.assertRaisesRegex(ValueError, "scope"):
+            stop_under_load(fail, lambda: self.fail("premature shutdown"), 5)
