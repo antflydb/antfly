@@ -1173,6 +1173,15 @@ def native_archive_descriptors(copy, *, owners=None, required=False):
     return outer, members
 
 
+def managed_envelope_bindings(details):
+    """Reconcile each authenticated envelope independently of its container."""
+    # A file-only rewrap can preserve the field envelope. Compare the
+    # validated AFSE descriptor (including role and physical member) across
+    # archives and live, retired or cancelled generations sharing its bytes.
+    for role in ("file", "field"):
+        yield details[role + "_envelope_sha256"], ("managed_envelope", details[role])
+
+
 def managed_descriptors(tables, *, required=False):
     """Bind each restored file and field record to the same physical generation."""
     rows = evidence_rows(tables)

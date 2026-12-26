@@ -38,6 +38,7 @@ from recovery.key_dependency import (
     RetainedDependencies,
     confirm_active_dependencies,
     managed_descriptors,
+    managed_envelope_bindings,
     MANAGED_CIPHERS,
 )
 from recovery.tenant_backups import identifier
@@ -453,6 +454,7 @@ def _components(directory, receipt):
                     state="active" if live else item["role"],
                     member=file,
                 ),
+                managed_envelope_bindings(item["key_dependencies"]),
             )
     if files != {p.name for p in (directory / "embedded/tables").glob("*.aflite")}:
         raise ValueError("managed file coverage mismatch")
@@ -505,7 +507,8 @@ def reconcile(pins, sources, fleet, inventory_dir, report, *, observations=pin_f
             != pin["tables"]
         ):
             raise ValueError("stale managed directory or policy")
-        for components, resource in _components(directory, doc):
+        for components, resource, bindings in _components(directory, doc):
+            fleet.envelope_bindings.extend(bindings)
             fleet.components(
                 RetainedDependencies(components, True),
                 digest=None,

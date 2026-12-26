@@ -3386,6 +3386,68 @@ def describe_managed_table(table, generation):
         )
 
 
+def test_managed_directory_reconciles_reused_retained_field_envelope(
+    inventories, tmp_path
+):
+    from recovery import managed
+
+    plan, reports, write, now = inventories
+    local = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    directory = tmp_path / "live"
+    files = directory / "embedded/tables"
+    files.mkdir(parents=True)
+    version = "11" * 16
+    (files / f"1-{version}.aflite").touch()
+    (files / "1.aflite").touch()
+    active = deepcopy(reports["s3"]["copies"][0]["managed_tables"][0])
+    describe_managed_table(active, 1)
+    prior = deepcopy(active)
+    prior.update(
+        role="retired",
+        version=None,
+        presence="file",
+        reclaim_plan_sha256=None,
+        envelope_sha256="dd" * 32,
+        file_wrapping_key_id="previous",
+    )
+    pair = prior["key_dependencies"]
+    pair["file"]["key_reference"] = "previous"
+    pair["file_envelope_sha256"] = prior["envelope_sha256"]
+    receipt = dict(
+        version=1,
+        directory=str(directory),
+        generation=managed._generation(directory).digest.hex(),
+        ordinary_tables=[],
+        tables=dict(
+            documents=dict(active=active, retired=[prior], table_id=1, version=version)
+        ),
+    )
+
+    def reconcile():
+        raw = json.dumps(receipt).encode()
+        (tmp_path / "managed.json").write_bytes(raw)
+        local["managed_directories"] = [
+            dict(
+                directory="live",
+                receipt="managed.json",
+                sha256=hashlib.sha256(raw).hexdigest(),
+                tables=dict(documents=active["policy_id"]),
+            )
+        ]
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    # Retiring the old file wrapper is blocked even though the field
+    # envelope was preserved unchanged across the cutover.
+    assert reconcile()["status"] == evidence.DEPENDENCY
+    prior["field_wrapping_key_id"] = pair["field"]["key_reference"] = "other"
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+    pair["field_envelope_sha256"] = "fe" * 32
+    assert reconcile()["status"] == evidence.DEPENDENCY
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -3393,6 +3455,10 @@ def describe_managed_table(table, generation):
         "file",
         "field",
         "missing-layer",
+        "shared-file",
+        "shared-field",
+        "shared-role",
+        "shared-owner",
         "managed-generation",
         "file_id",
         "policy_id",
@@ -3442,7 +3508,7 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         )
         return evidence.reconcile(write(), lambda: now)
 
-    if change == "managed-generation":
+    if change == "managed-generation" or change.startswith("shared-"):
         local["key_dependency"] = remote["key_dependency"] = dict(
             version=1,
             revision=1,
@@ -3463,6 +3529,46 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
             local["tables"][-i].update(table)
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
+    if change.startswith("shared-"):
+        # Independent archive streams can contain the same authenticated
+        # inner envelopes even when the backup stream key has changed.
+        item["sha256"] = local["expected_sha256"] = "fa" * 32
+        local["object_id"] = "fb" * 16
+        local["wrapping_key_id"] = "other"
+        local["key_dependency"] = dict(
+            remote["key_dependency"], member=local["object_id"], key_reference="other"
+        )
+        assert reconcile()["status"] == evidence.CLEAR
+        table = local["tables"][0]
+        pair = table["key_dependencies"]
+        if change == "shared-role":
+            pair["file_envelope_sha256"] = pair["field_envelope_sha256"]
+        elif change == "shared-owner":
+            describe_managed_table(table, 3)
+            table["key_dependencies"]["field_envelope_sha256"] = pair[
+                "field_envelope_sha256"
+            ]
+        else:
+            role = change.removeprefix("shared-")
+            table[role + "_wrapping_key_id"] = pair[role]["key_reference"] = "previous"
+            digest = role + "_envelope_sha256"
+            original = pair[digest]
+            pair[digest] = "fc" * 32
+            # Rewrapping just this role can preserve the other envelope.
+            assert reconcile()["status"] == evidence.DEPENDENCY
+            pair[digest] = original
+        result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+        assert "dependency_manifest" not in result
+        if change in ("shared-file", "shared-field"):
+            previous = next(
+                k for k in result["fleet"]["keys"] if k["key"] == "previous"
+            )
+            assert previous["dependencies"] == [
+                dict(scope_id="local", ref="offline", format="managed_afe")
+            ]
+        return
     if change == "managed-generation":
         for copy, tables in ((local, "tables"), (remote, "managed_tables")):
             outer = copy.pop("key_dependency")
