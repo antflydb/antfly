@@ -2771,9 +2771,11 @@ def test_released_plaintext_standby_verifier_upgrade(
     assert file_sha256(checkpoint).hex() == artifact["sha256"]
 
 
-def _revoke_during_rerank(api, server, token, query, revoke_source):
-    # Keep the bearer valid. Revoke only its upstream grant after dispatch
-    # and check both the pending request and a new request with the same key.
+def _revoke_during_rerank(
+    api, server, token, query, revoke_source, *, delete_key=False
+):
+    # A pending request has already authenticated. A fresh request must
+    # reject a deleted credential before it reaches the reranker.
     headers = {"Authorization": f"Bearer {token['encoded']}"}
 
     def rank():
@@ -2799,8 +2801,8 @@ def _revoke_during_rerank(api, server, token, query, revoke_source):
         server.before_reply = None
     assert changed.is_set(), blocked.text
     before = server.requests_received
-    for response in (blocked, rank()):
-        assert response.status_code == 403, response.text
+    for response, status in ((blocked, 403), (rank(), 401 if delete_key else 403)):
+        assert response.status_code == status, response.text
         for marker in (
             '"hits"',
             '"total"',
@@ -3384,6 +3386,18 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         "profile": True,
         "limit": 10,
     }
+    # Delete only the key during reranking. Its owner keeps the same grants
+    # for the positive control on the seeded and promoted servers.
+    credentials = "/auth/v1/users/both_tables/api-keys"
+    withdrawn = api.post(credentials, {"name": "pending-rerank"})
+    _revoke_during_rerank(
+        api,
+        inference_reranker_server,
+        withdrawn,
+        ranked_alias,
+        lambda: api.delete(f"{credentials}/{withdrawn['key_id']}"),
+        delete_key=True,
+    )
     admitted = _revoke_during_rerank(
         api, inference_reranker_server, token, ranked_alias, revoke_notes
     )
@@ -3497,6 +3511,22 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     def verify(client):
         _as(client, "both_tables", "both_tables")
         check(client, status=200)
+        client.s.headers["Authorization"] = f"Bearer {withdrawn['encoded']}"
+        before = inference_reranker_server.requests_received
+        rejected = client.request_raw(
+            "POST", "/tables/outputs/query", json=ranked_alias
+        )
+        assert rejected.status_code == 401, rejected.text
+        assert inference_reranker_server.requests_received == before
+        for marker in (
+            "moon",
+            "seeded",
+            "streamed",
+            '"hits"',
+            '"profile"',
+            '"_highlights"',
+        ):
+            assert marker not in rejected.text
         _as(client, "filtered", "filtered")
         check_filtered(client)
         client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"

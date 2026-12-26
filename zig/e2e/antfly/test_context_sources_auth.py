@@ -5442,8 +5442,14 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
-def test_lineage_wait_loses_admission_across_regrant(
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api",
+    ["encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
+)
+@pytest.mark.parametrize("withdraw_key", [False, True], ids=["regrant", "withdraw-key"])
+def test_lineage_wait_loses_admission(
+    withdraw_key,
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
     monkeypatch,
@@ -5455,7 +5461,8 @@ def test_lineage_wait_loses_admission_across_regrant(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for name in ("orgs", "people"):
         api.create_table(name, {"num_shards": 1})
-    _create_user(api, "observer", [("people", "read"), ("orgs", "read")])
+    ingress = _retrieval_ingress(api)
+    _create_user(ingress, "observer", [("people", "read"), ("orgs", "read")])
     source = "org-confidential"
     initial = "Original private organization"
     updated = "Replacement private organization"
@@ -5484,12 +5491,17 @@ def test_lineage_wait_loses_admission_across_regrant(
     assert _wait_until(
         _statement_containing(api, "people", "person", "brief", initial), timeout=60
     )
-    path = api.url + "/tables/people/documents/person/artifacts/brief/dependencies"
+    keys = "/auth/v1/users/observer/api-keys"
+    if withdraw_key:
+        token = ingress.post(keys, {"name": "lineage"})
+    path = ingress.url + "/tables/people/documents/person/artifacts/brief/dependencies"
 
-    def dependencies(wait_ms):
+    def dependencies(wait_ms, *, owner=False):
+        bearer = withdraw_key and not owner
         return requests.get(
             path,
-            auth=("observer", "observer"),
+            auth=None if bearer else ("observer", "observer"),
+            headers={"Authorization": f"Bearer {token['encoded']}"} if bearer else None,
             params={"freshness": "require_current", "wait_timeout_ms": wait_ms},
             timeout=30,
         )
@@ -5524,16 +5536,21 @@ def test_lineage_wait_loses_admission_across_regrant(
             pending = dependencies(500)
             assert pending.status_code == 409 and source in pending.text, pending.text
             assert not short.done() and not long.done()
-            removed = api.request_raw(
-                "DELETE", permissions + "?resource=orgs&resourceType=table"
-            )
-            assert removed.status_code == 204, removed.text
-            assert dependencies(0).status_code == 403
-            api.post(
-                permissions,
-                {"resource": "orgs", "resource_type": "table", "type": "read"},
-            )
-            assert dependencies(0).status_code == 409
+            if withdraw_key:
+                ingress.delete(f"{keys}/{token['key_id']}")
+                rejected = dependencies(0)
+                assert rejected.status_code == 401 and source not in rejected.text
+            else:
+                removed = ingress.request_raw(
+                    "DELETE", permissions + "?resource=orgs&resourceType=table"
+                )
+                assert removed.status_code == 204, removed.text
+                assert dependencies(0).status_code == 403
+                ingress.post(
+                    permissions,
+                    {"resource": "orgs", "resource_type": "table", "type": "read"},
+                )
+            assert dependencies(0, owner=True).status_code == 409
             denied = short.result(timeout=10)
             assert denied.status_code == 403 and source not in denied.text, denied.text
             assert not long.done()
@@ -5541,7 +5558,7 @@ def test_lineage_wait_loses_admission_across_regrant(
             resume.set()
         denied = long.result(timeout=25)
         assert denied.status_code == 403 and source not in denied.text, denied.text
-    fresh = dependencies(5000)
+    fresh = dependencies(5000, owner=True)
     assert fresh.status_code == 200 and source in fresh.text, fresh.text
     assert not echo_generator.errors
 
