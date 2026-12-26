@@ -305,7 +305,13 @@ def run(args, dense):
             return snap
 
         def request(
-            path, obj=None, *, method=None, auth_header=None, expect_missing=False
+            path,
+            obj=None,
+            *,
+            method=None,
+            auth_header=None,
+            expect_missing=False,
+            on_sent=None,
         ):
             health = path == "/metrics"
             conn = http.client.HTTPConnection(
@@ -323,6 +329,8 @@ def run(args, dense):
                         "Content-Type": "application/json",
                     },
                 )
+                if on_sent is not None:
+                    on_sent()
                 r = conn.getresponse()
                 if expect_missing:
                     r.read()
@@ -493,7 +501,7 @@ def run(args, dense):
                     stage = f"control_{cycle}"
                     trial.compare(stage, expected, trial.wave(stage, cached=False))
                 trial.receipt[f"drain_{cycle}"] = stop_under_load(
-                    lambda group: trial.query(group, probes[0]),
+                    lambda group, **kwargs: trial.query(group, probes[0], **kwargs),
                     lambda: checked_stop(
                         docker, container, f"cycle {cycle}", profile=True
                     ),

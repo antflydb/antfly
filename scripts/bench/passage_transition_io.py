@@ -164,8 +164,14 @@ def verify_intervals(events, truth, queries):
         raise ValueError("incomplete I/O intervals or exhaustive reference")
     result = {}
     device_present = events[0]["device"] is not None
+    previous_end = 0
     for item in events:
         metric(item, "duration_ns")
+        begin = metric(item, "start_unix_ns")
+        end = metric(item, "end_unix_ns")
+        if not begin or begin < previous_end or end < begin:
+            raise ValueError("invalid transition interval clock")
+        previous_end = end
         device = item["device"]
         if (device is not None) != device_present:
             raise ValueError("inconsistent device accounting")

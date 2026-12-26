@@ -43,7 +43,13 @@ def counters(io, memory):
     totals = dict.fromkeys(("rios", "wios", "rbytes", "wbytes"), 0)
     for line in io.splitlines():
         values = dict(field.split("=") for field in line.split()[1:])
+        # A device with io.max configured can have only a major:minor
+        # entry until its first accounted operation.
+        if not values:
+            continue
         for field in totals:
+            if field not in values:
+                raise ValueError("incomplete cgroup I/O counters")
             totals[field] += int(values[field])
     stats = dict(line.split() for line in memory.splitlines())
     for key in ("anon", "file", "pgmajfault", "workingset_refault_file"):
@@ -113,14 +119,20 @@ def validate(reply, group, rows, owner):
     profile = response["profile"]["dense_search"]
     metrics = tuple(
         profile.get(k, 0)
-        for k in ("ordinal_lookups", "ordinal_window_lookups", "ordinal_cache_hits")
+        for k in (
+            "ordinal_lookups",
+            "ordinal_window_lookups",
+            "ordinal_cache_hits",
+            "ordinal_range_lookups",
+        )
     )
-    lookups, windows, hits = metrics
+    lookups, windows, hits, ranges = metrics
     # The hit counter also includes compact pages. Require an unambiguous
     # window-only proof on every request that contributes a hit.
     if (
         any(type(m) is not int for m in metrics)
         or not 0 <= hits <= windows <= lookups
+        or not 0 <= ranges <= lookups - hits
         or (hits and windows != lookups)
     ):
         raise ValueError("invalid tenant ordinal counters")
@@ -186,31 +198,39 @@ def sentinel(cycle):
 
 
 def stop_under_load(search, stop, timeout, *, write=None):
-    # Require each reader to finish a real request before initiating shutdown.
-    # Any HTTP failure before stop or incorrect response even during drain fails.
+    # Each reader completes a warmup and sends another request before the
+    # coordinator can stop the server, even on the last (read-only) cycle.
     draining = threading.Event()
     stopped = threading.Event()
     ready = threading.Barrier(3, timeout=timeout)
 
     def worker(group):
+        started = False
+
+        def sent():
+            nonlocal started
+            ready.wait()
+            started = True
+
         try:
             search(group)
-        except Exception:
-            # Only a failed first request prevents reaching readiness.
-            # Once released, another reader can still be leaving wait().
-            ready.abort()
-            raise
-        ready.wait()
-        completed = 1
-        while not stopped.is_set():
-            try:
-                search(group)
-            except (OSError, http.client.HTTPException):
-                if not draining.is_set():
-                    raise
-                break
-            completed += 1
-        return completed
+            completed = 1
+            while not stopped.is_set():
+                try:
+                    search(group, on_sent=None if started else sent)
+                except (ConnectionError, http.client.IncompleteRead):
+                    if not started or not draining.is_set():
+                        raise
+                    break
+                if not started:
+                    raise RuntimeError("missing tenant request dispatch")
+                completed += 1
+            return completed
+        finally:
+            # Aborting a released barrier could mask a reader's failure
+            # while a peer is still returning from wait().
+            if not started:
+                ready.abort()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(worker, group) for group in (0, 1)]
@@ -249,9 +269,14 @@ class Lifecycle:
 
         return counters(read("io.stat"), read("memory.stat"))
 
-    def query(self, group, probe, *, work=None):
+    def query(self, group, probe, *, work=None, on_sent=None):
         body = dict(probe, fields=["group_id"], profile=True)
-        reply = self.request(self.table + "/query", body, auth_header=self.keys[group])
+        reply = self.request(
+            self.table + "/query",
+            body,
+            auth_header=self.keys[group],
+            on_sent=on_sent,
+        )
         checked = validate(reply, group, self.args.rows, self.owner)
         if work is not None:
             profile = reply.get("responses", [reply])[0]["profile"]["dense_search"]
@@ -277,13 +302,20 @@ class Lifecycle:
         start = self.sample()
         elapsed = []
         for group in (0, 1):
-            lookups = windows = hits = 0
+            lookups = windows = hits = ranges = 0
             routes = {}
             for i, probe in enumerate(self.probes):
                 begin = time.monotonic_ns()
-                ids, (count, selected, reused), route = self.query(
+                ids, (count, selected, reused, streamed), route = self.query(
                     group, probe, work=scorers
                 )
+                # Group totals cannot prove that every control used point
+                # lookups, or that a single probe did not silently fall back.
+                if not (stage == "delete" and route == "hbc"):
+                    if not count or route == "hbc":
+                        raise ValueError("missing snapshot ordinal proof at " + stage)
+                    if not cached and (selected or reused or streamed):
+                        raise ValueError("expected point lookups at " + stage)
                 routes[route] = routes.get(route, 0) + 1
                 elapsed.append((time.monotonic_ns() - begin) / 1e6)
                 if i == 0 and group == self.owner and ids[0] != "0":
@@ -294,11 +326,13 @@ class Lifecycle:
                 lookups += count
                 windows += selected
                 hits += reused
+                ranges += streamed
             check_path(stage, group, cached, routes, lookups, windows, hits)
             self.receipt[f"{stage}_group_{group}"] = {
                 "lookups": lookups,
                 "windows": windows,
                 "hits": hits,
+                "ranges": ranges,
                 "routes": routes,
             }
         self.receipt[stage] = dict(

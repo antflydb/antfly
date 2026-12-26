@@ -44,7 +44,17 @@ pub fn read(self: *Window, reader: anytype, base: usize, blocks: anytype, index:
     }
     if (extent == len) return null;
     self.loaded = 0;
-    try reader.readRangeInto(try std.math.add(u64, base, start), self.buffer[0..extent]);
+    reader.readRangeInto(try std.math.add(u64, base, start), self.buffer[0..extent]) catch |err| {
+        // A reader may need another allocation for aligned I/O or to
+        // emulate read-into. Stop speculating on this stream under pressure.
+        switch (@as(anyerror, err)) {
+            error.OutOfMemory, error.ResourceBudgetExceeded => {
+                self.buffer = &.{};
+                return null;
+            },
+            else => return err,
+        }
+    };
     self.first = start;
     self.loaded = extent;
     return self.buffer[0..len];
@@ -70,9 +80,11 @@ const FakeBlock = struct {
 const FakeReader = struct {
     calls: usize = 0,
     fail: bool = false,
+    limit: usize = std.math.maxInt(usize),
     fn readRangeInto(self: *@This(), start: u64, bytes: []u8) !void {
         self.calls += 1;
         @memset(bytes, 0);
+        if (bytes.len > self.limit) return error.OutOfMemory;
         if (self.fail) return error.ReadFailed;
         for (bytes, 0..) |*p, i| p.* = @intCast(start + i);
     }
@@ -101,4 +113,13 @@ test "merge read failure invalidates old contents and never hides a short read" 
     r.fail = false;
     try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, (try w.read(&r, 0, &b, 0)).?);
     try std.testing.expectEqual(3, r.calls);
+}
+
+test "merge read falls back once when the reader cannot allocate a larger extent" {
+    var bytes: [6]u8 = undefined;
+    var w: Window = .{ .buffer = &bytes };
+    var r: FakeReader = .{ .limit = 2 };
+    const b = [_]FakeBlock{ FakeBlock.block(0, 2), FakeBlock.block(2, 2), FakeBlock.block(4, 2) };
+    for (0..b.len) |i| try std.testing.expect(try w.read(&r, 0, &b, i) == null);
+    try std.testing.expectEqual(1, r.calls);
 }

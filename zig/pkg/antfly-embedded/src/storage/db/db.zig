@@ -181,6 +181,7 @@ const json_helpers = @import("../../api/json_helpers.zig");
 
 test {
     _ = durable_outbox;
+    _ = @import("memory_cycles.zig");
     _ = @import("artifact_seed_plan.zig");
     _ = @import("artifact_seed_chunks.zig");
     _ = @import("../../capi/batch_wire.zig");

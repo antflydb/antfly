@@ -41,8 +41,8 @@ ORDINAL_CASES = {
 def ordinal_environment(base, name):
     if name not in ORDINAL_CASES:
         return base
-    # The control always uses the binary defaults, including the Linux
-    # window setting. Preserve unrelated benchmark and storage settings.
+    # Pin the entire comparison. Linux now enables both expansion and
+    # first fill by default, so omitting a switch can collapse two cases.
     env = {
         k: v
         for k, v in base.items()
@@ -50,8 +50,10 @@ def ordinal_environment(base, name):
             ("ANTFLY_EXPERIMENT_ORDINAL_", "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_")
         )
     }
-    for k in ORDINAL_CASES[name]:
-        env["ANTFLY_EXPERIMENT_ORDINAL_" + k] = "1"
+    env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS"] = "1"
+    env["ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES"] = "1"
+    for k in ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX"):
+        env["ANTFLY_EXPERIMENT_ORDINAL_" + k] = "1" if k in ORDINAL_CASES[name] else "0"
     return env
 
 

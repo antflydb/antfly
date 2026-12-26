@@ -229,17 +229,22 @@ class MemoryCycles(unittest.TestCase):
             "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "0",
             "OTHER": "1",
         }
-        self.assertEqual(ordinal_environment(base, "ordinal_control"), {"OTHER": "1"})
-        self.assertEqual(
-            ordinal_environment(base, "ordinal_prefix"),
-            {
-                "OTHER": "1",
-                **{
-                    prefix + x: "1"
-                    for x in ("FIRST_FILL", "EXPAND", "INTERLEAVED", "WINDOW_PREFIX")
-                },
-            },
-        )
+        switches = ("EXPAND", "FIRST_FILL", "INTERLEAVED", "WINDOW_PREFIX")
+        cases = ("control", "expand", "fill", "cursor", "prefix")
+        for enabled, case in enumerate(cases):
+            with self.subTest(case=case):
+                self.assertEqual(
+                    ordinal_environment(base, "ordinal_" + case),
+                    {
+                        "OTHER": "1",
+                        "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS": "1",
+                        "ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES": "1",
+                        **{
+                            prefix + key: "1" if i < enabled else "0"
+                            for i, key in enumerate(switches)
+                        },
+                    },
+                )
         self.assertIs(ordinal_environment(base, "collect"), base)
 
     def test_filtered_transition_requires_complete_counter_and_reference_evidence(self):
