@@ -84,6 +84,26 @@ def arguments(binary, engine, profile, pairs=25, payload_bytes=0):
     return args
 
 
+def verify_voter_counts(resources, profile):
+    # The sampler keeps the original process handles across a crash. A
+    # replacement cannot count as a survivor or hide an unintended exit.
+    data = 2 if profile == "public_voter_crash" else 3
+    metadata = 2 if profile in METADATA_FAULTS else 3
+    for role, start, end in (
+        ("data", 3, data),
+        ("metadata", 3, metadata),
+        ("cluster", 6, data + metadata),
+    ):
+        readings = resources.get(role, {})
+        for boundary, expected in (("initial", start), ("final", end)):
+            observed = readings.get(boundary, {}).get("live_voters")
+            if observed != expected:
+                raise ValueError(
+                    f"{profile} expected {expected} live {role} voters "
+                    f"at {boundary} sample, observed {observed}"
+                )
+
+
 def verify(rows, engine, profile, pairs=25, payload_bytes=0):
     expected_operations = 16 * pairs
 
@@ -108,6 +128,7 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
         and measured["voter_resources"]["samples"] >= 2
     ):
         raise ValueError("Missing indexed workload or voter observations")
+    verify_voter_counts(measured["voter_resources"], profile)
     if profile == "public_voter_crash":
         cold = phase("public_voter_crash_cold_verification")
         acknowledged = measured["acknowledged_write_latency"]["count"]

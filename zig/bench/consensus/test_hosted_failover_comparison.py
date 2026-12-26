@@ -46,7 +46,40 @@ from hosted_failover_comparison import (
     trial_medians,
     trial_metrics,
     verify,
+    verify_voter_counts,
 )
+
+
+def voter_samples(data=3, metadata=3):
+    def readings(start, end):
+        return {"initial": {"live_voters": start}, "final": {"live_voters": end}}
+
+    return {
+        "samples": 2,
+        "data": readings(3, data),
+        "metadata": readings(3, metadata),
+        "cluster": readings(6, data + metadata),
+    }
+
+
+class VoterCountTests(unittest.TestCase):
+    def test_only_the_expected_voter_may_exit(self):
+        for profile, samples in (
+            ("steady", voter_samples(data=2)),
+            ("contended", voter_samples(metadata=2)),
+            ("metadata_crash", voter_samples(data=2)),
+            ("catalog_concurrent_crash", voter_samples(metadata=2, data=2)),
+            ("public_voter_crash", voter_samples()),
+        ):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                verify_voter_counts(samples, profile)
+
+    def test_rejects_missing_or_inconsistent_observations(self):
+        for role, boundary in (("data", "initial"), ("cluster", "final")):
+            samples = voter_samples(data=2)
+            del samples[role][boundary]
+            with self.assertRaisesRegex(ValueError, f"live {role} voters"):
+                verify_voter_counts(samples, "public_voter_crash")
 
 
 class CatalogSurvivorTests(unittest.TestCase):
@@ -856,7 +889,7 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 150,
-            "voter_resources": {"samples": 2},
+            "voter_resources": voter_samples(),
             "write_admission_limit_override": 32,
             "read_voters": 2,
             "read_concurrency_limit": 8,
@@ -940,7 +973,7 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 25,
-            "voter_resources": {"samples": 2},
+            "voter_resources": voter_samples(),
             "write_admission_limit_override": 32,
             "read_voters": 2,
             "read_concurrency_limit": 8,
@@ -979,6 +1012,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("--mixed-metadata-crash", arguments("antfly", "raft", fault))
         measured.update(
             phase="metadata_crash",
+            voter_resources=voter_samples(metadata=2),
             pre_crash_acknowledged_updates=70,
             post_crash_dispatched_and_acknowledged_updates=316,
             ms_to_first_new_catalog_commit=30,
@@ -1122,7 +1156,7 @@ class ComparisonTests(unittest.TestCase):
             "write_admission_limit_override": 32,
             "unacknowledged_visible": 1,
             "unacknowledged_missing": 1,
-            "voter_resources": {"samples": 2},
+            "voter_resources": voter_samples(data=2),
             "strong_read_latency": {"count": 400},
             "acknowledged_write_latency": {"count": 398},
             "pre_crash_acknowledged": 200,
