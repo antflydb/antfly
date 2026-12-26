@@ -297,6 +297,15 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
+                // Opt-in: keep the vision tower's uploaded matrices on the
+                // device across requests (up to the cache's 1 GiB ceiling)
+                // instead of uploading the projector on every image or video
+                // request. It holds that memory between requests, and its
+                // speed was not measured, so it is not the default.
+                if (comptime backend_kind == .cuda) {
+                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE"))
+                        self.device.gemma4.projector_cache_enabled = true;
+                }
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
