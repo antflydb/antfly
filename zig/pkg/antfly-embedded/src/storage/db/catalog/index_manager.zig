@@ -36457,7 +36457,6 @@ pub const IndexManager = struct {
         if (!complete and !entry.memberBacked() and entry.embedding_names.len == 0)
             complete = try @import("filter_ordinals.zig").resolve(alloc, &entry.ordinal_vector_ids, hint, vector_ids, out);
         if (complete and reverse_epoch == entry.vector_ordinals.revision()) return out;
-        const forward_epoch = entry.ordinal_vector_ids.revision();
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var txn = try runtime_store.store.beginRead();
@@ -36475,8 +36474,10 @@ pub const IndexManager = struct {
                 for (vector_ids[pos..end], slots, missed[0..slots.len]) |vector_id, slot, missing| {
                     if (!missing) continue;
                     const ordinal = slot orelse continue;
+                    // Old vector IDs can still map to a document after its
+                    // primary vector changes. Only a forward lookup or a
+                    // committed write can establish the current vector ID.
                     try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
-                    try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, vector_id);
                 }
             }
             pos = end;
@@ -36898,6 +36899,8 @@ pub const IndexManager = struct {
         defer read_alloc.free(key_storage);
         var legacy_hits: usize = 0;
         const linear_limit = 8;
+        const forward = &entry.ordinal_vector_ids;
+        var refused: u16 = if ((forward.shared orelse &forward.local).limit == 0) 0xffff else 0;
         pos = 0;
         while (pos < missing_count) {
             const end = pos + @min(dense_ordinal_probe_batch, missing_count - pos);
@@ -36909,6 +36912,7 @@ pub const IndexManager = struct {
             var scope = try txn.openReadScope(txn.allocator);
             defer scope.close();
             try scope.getManySorted(keys, legacy_values);
+            const first = out.items.len;
             for (legacy_values, batch) |maybe_raw, ordinal| {
                 const vector_id = if (maybe_raw) |raw| blk: {
                     if (raw.len != 8) return error.InvalidDenseVectorMetadata;
@@ -36918,11 +36922,14 @@ pub const IndexManager = struct {
                     defer self.alloc.free(doc_key);
                     break :blk (try self.lookupDenseVectorIdForDocKeyTxn(&scope, index_name, doc_key)) orelse continue;
                 };
-                try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
                 legacy_hits += 1;
                 if (legacy_hits <= linear_limit and containsU64(out.items, vector_id)) continue;
+                batch[out.items.len - first] = ordinal;
                 out.appendAssumeCapacity(vector_id);
             }
+            const added = out.items[first..];
+            if (added.len != 0 and refused != 0xffff and forward.revision() == observed_epoch)
+                try self.cacheLegacyOrdinalBatch(read_alloc, &scope, entry, index_name, observed_epoch, batch[0..added.len], added, &refused);
             pos = end;
         }
         // The filter is a set. Keep a few misses cheap, but avoid a full
@@ -36930,6 +36937,54 @@ pub const IndexManager = struct {
         if (legacy_hits > linear_limit) {
             ordinal_core.sort(u64, out.items);
             out.items.len = uniqueSortedU64(out.items);
+        }
+    }
+
+    // A textual row or doc-key fallback may be an alias. Only the canonical
+    // ordinal can serve as a reverse hint for ranked visibility. Check once
+    // at admission so hot filters can still copy IDs without sorting.
+    fn cacheLegacyOrdinalBatch(
+        self: *IndexManager,
+        alloc: Allocator,
+        scope: *backend_erased.ReadScope,
+        entry: *DenseIndex,
+        index_name: []const u8,
+        epoch: u64,
+        ordinals: []const doc_identity.DocOrdinal,
+        ids: []const u64,
+        refused: *u16,
+    ) !void {
+        const forward = &entry.ordinal_vector_ids;
+        const Cache = @TypeOf(forward.*);
+        var storage: [dense_ordinal_probe_batch]?doc_identity.DocOrdinal = undefined;
+        const canonical = storage[0..ids.len];
+        var needs_read = false;
+        {
+            const reverse = &entry.vector_ordinals.stripes[0];
+            reverse.gate.lockShared();
+            defer reverse.gate.unlockShared();
+            for (ordinals, ids, canonical) |ordinal, id, *slot| {
+                if (refused.* & Cache.stripeBit(ordinal) != 0) {
+                    // A full stripe cannot admit another key this pass.
+                    slot.* = ordinal;
+                    continue;
+                }
+                slot.* = reverse.values.get(id);
+                if (slot.* == null) needs_read = true;
+            }
+        }
+        // These reads are only for cache admission. A failed proof leaves
+        // the original forward lookup available to this request.
+        if (needs_read) readDenseVectorOrdinalBatch(alloc, scope, index_name, ids, canonical) catch return;
+        for (ordinals, ids, canonical) |ordinal, id, proof| {
+            const bit = Cache.stripeBit(ordinal);
+            if (refused.* & bit != 0 or proof != ordinal) continue;
+            const part = forward.stripe(ordinal);
+            part.gate.lockExclusive();
+            defer part.gate.unlockExclusive();
+            if (forward.revision() != epoch) return;
+            try forward.putLocked(self.alloc, ordinal, id);
+            if (part.values.available == 0 and !part.values.contains(ordinal)) refused.* |= bit;
         }
     }
 
@@ -41869,6 +41924,25 @@ test "ordinal map budget keeps mixed current and legacy probes bounded and disti
     try std.testing.expectEqual(n, all.len);
     std.mem.sort(u64, all, {}, std.sort.asc(u64));
     for (all, dense) |id, ordinal| try std.testing.expectEqual(ordinal, id);
+
+    // With room for the whole selection, prove canonical legacy rows once
+    // per sorted batch. Neither alias can enter a later filter's hot path.
+    entry.ordinal_vector_ids.local.limit = 1024 * 1024;
+    const proof_start = backend.snapshotReadStats();
+    var warm = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
+    defer warm.deinit(alloc);
+    try manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &ordinals, 0, &warm);
+    std.mem.sort(u64, warm.items, {}, std.sort.asc(u64));
+    try std.testing.expectEqualSlices(u64, ids, warm.items);
+    const proof_end = backend.snapshotReadStats();
+    try std.testing.expect(proof_end.get_many_sorted_calls - proof_start.get_many_sorted_calls <= 11);
+    try std.testing.expectEqual(proof_start.get_many_sorted_out_of_order_pairs, proof_end.get_many_sorted_out_of_order_pairs);
+    try std.testing.expectEqual(ids.len, entry.ordinal_vector_ids.count());
+    warm.clearRetainingCapacity();
+    IndexManager.appendCachedPrimaryPrefix(&entry, ordinals[0..ids.len], &warm);
+    try std.testing.expectEqualSlices(u64, ids, warm.items);
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
 }
 
 test "legacy dense ordinal probes are byte-ordered for sorted multi-gets" {
@@ -48380,6 +48454,46 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         }
     }
     for (ok) |result| try std.testing.expect(result);
+
+    // A legacy forward row can alias a current mapping. Warm the alias
+    // through a different selection before asking for the combined set.
+    {
+        const id = deterministicDenseVectorId("doc:a");
+        const key = try legacyDenseOrdinalMappingKey(alloc, "dv_v1", 513);
+        defer alloc.free(key);
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, id, .little);
+        try store.putBatchWithReplay(null, &.{.{ .key = key, .value = &raw }}, &.{}, null);
+        entry.vector_ordinals.clearRetainingCapacity();
+        for ([_][]const u32{ &.{513}, &.{ 1, 513 }, &.{ 1, 513 } }) |selection| {
+            const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", selection);
+            defer alloc.free(ids);
+            try std.testing.expectEqualSlices(u64, &.{id}, ids);
+        }
+        // Reverse lookup for ranked visibility must use the canonical row,
+        // even if a hint contains only the alias.
+        const reverse = try manager.lookupDenseOrdinalsForVectorIdsHintAlloc(alloc, &store, "dv_v1", &.{id}, .{
+            .ordinals = &.{513},
+            .revision = entry.ordinal_vector_ids.revision(),
+        });
+        defer alloc.free(reverse);
+        try std.testing.expectEqualSlices(?u32, &.{1}, reverse);
+
+        // The converse is also possible: an old vector points to the
+        // current document. Its reverse lookup must not change eligibility.
+        const old_id = deterministicDenseVectorId("doc:a:prior");
+        const old_key = try legacyDenseVectorOrdinalMappingKey(alloc, "dv_v1", old_id);
+        defer alloc.free(old_key);
+        var old_raw: [4]u8 = undefined;
+        std.mem.writeInt(u32, &old_raw, 1, .little);
+        try store.putBatchWithReplay(null, &.{.{ .key = old_key, .value = &old_raw }}, &.{}, null);
+        const old_reverse = try manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &.{old_id});
+        defer alloc.free(old_reverse);
+        try std.testing.expectEqualSlices(?u32, &.{1}, old_reverse);
+        const current = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{1});
+        defer alloc.free(current);
+        try std.testing.expectEqualSlices(u64, &.{id}, current);
+    }
 
     // Exhaust both map budgets. Cold lookups must still find all committed
     // mappings in either direction, without refilling either table.
