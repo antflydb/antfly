@@ -208,7 +208,7 @@ test("PDF quality is conservative, filters records and opens only the cited page
 });
 
 test("review controls bind a decision to its source and never send a reviewer identity", async () => {
-  let displaced = false;
+  let displaced = false, failed = false;
   const record = hit("Source", [{page_number:2}], {page_start:5});
   record._source.version = "fixture:1";
   const f = fixture(async (url, options) => {
@@ -218,6 +218,9 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
+      repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{candidates:[{text:"<script>unverified",box:[0,0,120,30]}]}},
+      comparison:{v1:"Original",v2:"Earlier reading"}});
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
@@ -284,6 +287,15 @@ test("review controls bind a decision to its source and never send a reviewer id
     row_version:"48",previous:"previous",verification:{generation:"6"}});
   assert.equal(token.value, "");
   token.value = "secret";
+  failed = true;
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("Sibling reading"));
+  assert.ok(reviewButton("<script>unverified"));
+  assert.ok(reviewButton("Original"));
+  assert.ok(reviewButton("Earlier reading"));
+  assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
+  assert.equal(reviewButton("Publish corrected transcript"), undefined);
+  assert.equal(reviewButton("I verified the entire transcript"), undefined);
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
   descendants(f.viewer).find(x => x.tagName === "textarea").value = JSON.stringify(fragments);
   await named(f.viewer, "Publish fragments").onclick();

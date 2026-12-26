@@ -157,6 +157,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
+				withGrounding = withGrounding || len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize
 				if withGrounding {
 					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
 				}
@@ -444,13 +445,24 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if err != nil {
 							return 0, err
 						}
-						if report := comparisons[0].report; report.includes(units + 1) {
+						report := comparisons[0].report
+						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
+							// Only a private GET can inspect an incomplete window.
+							// Never construct a verification binding for this preview.
+							report.preview.Text = text
+							report.preview.Suggestions = p.reviewCandidates()
+							units++
+							continue
+						}
+						if report.includes(units + 1) {
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
-							report.add(units+1, "failed_ocr")
-							if change != "" {
-								report.add(units+1, change)
+							if report.add != nil {
+								report.add(units+1, "failed_ocr")
+								if change != "" {
+									report.add(units+1, change)
+								}
 							}
 							units++
 							continue

@@ -169,7 +169,7 @@ func bindTranscript(snapshot ocrSnapshot, first, page int, fragment reviewEvent,
 
 // Reuse the publication traversal so the reviewer sees exactly what will be
 // checked at cutover, including the mapping from original page to PDF window.
-func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison) (*pageVerification, string, error) {
+func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, artifact string, doc reviewSource, page int, fragment reviewEvent, view *reviewComparison, readOnly bool) (*pageVerification, string, error) {
 	first, valid := doc.window(page)
 	if !valid || doc.Metadata.First != first || doc.Metadata.Last-first >= 100 {
 		return nil, "", errors.New("invalid candidate window")
@@ -193,15 +193,29 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		return nil, "", err
 	}
 	m, err := snapshot.inventory()
-	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest || len(failures) != 0)) {
+	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest)) {
 		return nil, "", errors.New("unexpected candidate")
 	}
 	var refs comparisonSet
+	var report *failureReport
 	if artifact == correctedUnits {
-		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, nil)
+		if len(failures) != 0 {
+			if !readOnly {
+				return nil, "", errors.New("candidate needs OCR repair")
+			}
+			preview := &repairPreview{Generation: strconv.FormatUint(snapshot.Generation, 10)}
+			for _, n := range failures {
+				preview.FailedPages = append(preview.FailedPages, first+(n-1))
+			}
+			report = &failureReport{pages: failures, preview: preview}
+		}
+		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report)
 		if err != nil {
 			return nil, "", err
 		}
+	}
+	if report != nil {
+		refs.previewPage = page - first + 1
 	}
 	var binding *pageVerification
 	var literal string
@@ -232,7 +246,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	if err != nil {
 		return nil, "", err
 	}
-	if binding == nil {
+	if binding == nil && report == nil {
 		return nil, "", errors.New("no verifiable literal flag on this page")
 	}
 	if err := refs.verify(manifestCtx, client); err != nil {
@@ -248,6 +262,11 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	}
 	if _, err := after.inventory(); err != nil {
 		return nil, "", err
+	}
+	if report != nil {
+		view.Repair = report.preview
+		view.Primary, view.Secondary = refs.primary.pages[page-first], refs.secondary.pages[page-first]
+		return nil, "", nil
 	}
 	return binding, literal, nil
 }
@@ -369,9 +388,19 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 	return nil
 }
 
+// Incomplete candidate windows are inspectable but never attestable.
+// No pageVerification, journal identity or writable revision is issued.
+type repairPreview struct {
+	Generation  string            `json:"generation"`
+	FailedPages []int             `json:"failed_pages"`
+	Text        string            `json:"text"`
+	Suggestions *reviewCandidates `json:"review_evidence,omitempty"`
+}
+
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
+	Repair          *repairPreview `json:"-"`
 	correction      *correctionReceipt
 	Primary         string `json:"v1"`
 	Secondary       string `json:"v2"`

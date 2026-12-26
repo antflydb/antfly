@@ -46,15 +46,16 @@ type literalBaseline struct {
 	failures     int
 }
 
-// Only diagnostic scans supply this sink. Newly failed pages stay fatal
+// Only diagnostic scans and read-only previews supply this sink. Newly failed pages stay fatal
 // for qualification, partial publication and review decisions.
 type failureReport struct {
-	pages []int
-	add   func(page int, reason string)
+	pages   []int
+	add     func(page int, reason string)
+	preview *repairPreview
 }
 
 func (r *failureReport) includes(page int) bool {
-	if r == nil || r.add == nil {
+	if r == nil || (r.add == nil && r.preview == nil) {
 		return false
 	}
 	_, found := slices.BinarySearch(r.pages, page)
@@ -163,6 +164,7 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // No text or model output from a sibling is ever copied into the candidate.
 type comparisonSet struct {
 	report             *failureReport
+	previewPage        int
 	primary, secondary *literalBaseline
 }
 

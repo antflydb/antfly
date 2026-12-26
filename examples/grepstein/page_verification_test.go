@@ -59,6 +59,8 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	var pending *transcriptEdit
 	secondary := "A B C"
 	var conflict, concurrent, wrongArtifact bool
+	var failed, staleFailure, invalidSuggestion bool
+	var failedReads int
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		path := r.URL.Path
 		status := 200
@@ -84,6 +86,13 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			name := strings.Split(path, "/artifacts/")[1]
 			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+			if failed && name == correctedUnits {
+				failedReads++
+				m["ocr_failed_count"], m["incomplete_unit_count"], m["ocr_failed_page_numbers"] = 1, 1, []int{1}
+				if staleFailure && failedReads > 1 {
+					m["generation"] = current + 1
+				}
+			}
 			if (hidden || covered) && name == correctedUnits {
 				m["ocr_attempted_count"] = 0
 			}
@@ -114,6 +123,18 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				producer = "document_units_v1"
 			}
 			out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"pdf_text","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_embedded_preferred","tasks":{"ocr":%q},"quality":{"status":"needs_review","reasons":[%q]}}}}]}}]}`, producer, literal, source, hash, task, reason))
+			if failed && producer == correctedUnits && slices.Contains(q.Fields, "provenance.grounded_page_json") {
+				const frame = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[0,0,500,900]}]}`
+				evidence := fmt.Sprintf(`"provenance":{"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q},`, frame, reviewHash([]byte("alternate")))
+				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(evidence), 1))
+			}
+			if failed && producer == correctedUnits {
+				data := bytes.Replace(out.(json.RawMessage), []byte("completed_embedded_preferred"), []byte("failed_ocr"), 1)
+				if invalidSuggestion {
+					data = bytes.Replace(data, []byte(reviewHash([]byte("alternate"))), []byte(hash), 1)
+				}
+				out = json.RawMessage(data)
+			}
 			if producer == correctedUnits && pending != nil && current > generation {
 				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
@@ -222,6 +243,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
+		Repair     *repairPreview `json:"repair_required"`
+		Row        string         `json:"row_version"`
+		Comparison reviewComparison
+
 		Differences map[string]struct {
 			Changes []struct{ Before, After *string }
 		}
@@ -262,6 +287,30 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("wanted %s got %v", want, err)
 		}
 	}
+	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
+		failed = true
+		defer func() { failed, staleFailure, invalidSuggestion = false, false, false }()
+		path := route + "_preserved"
+		p := request(path, nil, 200)
+		if p.Repair == nil || !slices.Equal(p.Repair.FailedPages, []int{3}) || p.Repair.Generation != "9007199254740993" ||
+			p.Repair.Text != text || p.Repair.Suggestions == nil || p.Repair.Suggestions.Items[0].Text != "OPEN" ||
+			p.Comparison.Primary != baseline || p.Comparison.Secondary != secondary ||
+			p.Binding != nil || p.Verified || p.Row != "" || p.Decision.Event != "" {
+			t.Fatalf("incorrect read-only preview: %+v", p)
+		}
+		for _, action := range []string{"correct", "verify", "publish"} {
+			request(path, &reviewCommand{Action: action, Version: version, Row: "42", Verification: &pageVerification{}}, 409)
+		}
+		if commits != 0 {
+			t.Fatal("wrote to an incomplete window")
+		}
+		invalidSuggestion = true
+		if r := request(path, nil, 200).Repair; r == nil || r.Suggestions != nil {
+			t.Fatal("unbound suggestion")
+		}
+		failedReads, staleFailure = 0, true
+		request(path, nil, 409)
+	})
 	t.Run("legacy acceptance checks alternate before both baselines", func(t *testing.T) {
 		original, primary, other := text, baseline, secondary
 		defer func() {
