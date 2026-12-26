@@ -334,20 +334,25 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const wal_bench_build_options = makeRootBuildOptions(b, false, false, true, false, false);
     const wal_bench_engine_mod = makeLmdbEngineModule(b, target, optimize, true, wal_bench_engine_options, platform_mod);
     const wal_bench_wal_mod = makeLmdbModule(b, wal_bench_root, target, optimize, wal_bench_build_options, wal_bench_engine_mod, platform_mod, hash_mod);
+    const derived_log_bench_root_mod = makeLmdbModule(b, derived_log_bench_root, target, optimize, wal_bench_build_options, wal_bench_engine_mod, platform_mod, hash_mod);
+    for ([_]*std.Build.Module{ wal_bench_wal_mod, derived_log_bench_root_mod }) |module| {
+        antfly_imports.configureRuntimeContracts(module);
+        module.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
+        module.addImport("bloom", bloom_mod);
+    }
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,
         .optimize = optimize,
     });
     wal_bench_mod.addImport("wal", wal_bench_wal_mod);
-    wal_bench_wal_mod.addImport("bloom", bloom_mod);
 
     const wal_bench = b.addExecutable(.{
         .name = "wal_bench",
         .root_module = wal_bench_mod,
     });
 
-    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark partial-start cleanup under Io capacity exhaustion");
+    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark I/O accounting and partial-start cleanup");
     const wal_bench_io_tests = b.addTest(.{
         .root_module = wal_bench_mod,
         .filters = &.{"benchmark partial startup"},
@@ -357,20 +362,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const wal_bench_step = b.step("antfly-storage-wal-bench", "Build and install wal_bench");
     wal_bench_step.dependOn(&b.addInstallArtifact(wal_bench, .{}).step);
 
-    const derived_log_bench_engine_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, false);
-    const derived_log_bench_build_options = makeRootBuildOptions(b, false, false, true, false, false);
-    const derived_log_bench_engine_mod = makeLmdbEngineModule(b, target, optimize, true, derived_log_bench_engine_options, platform_mod);
-    const derived_log_bench_root_mod = b.createModule(.{
-        .root_source_file = b.path(derived_log_bench_root),
-        .target = target,
-        .optimize = optimize,
-    });
-    derived_log_bench_root_mod.addOptions("build_options", derived_log_bench_build_options);
-    derived_log_bench_root_mod.addImport("lmdb_engine", derived_log_bench_engine_mod);
-    derived_log_bench_root_mod.addImport("bloom", bloom_mod);
-    derived_log_bench_root_mod.addImport("antfly_platform", platform_mod);
-    derived_log_bench_root_mod.addImport("antfly_hash", hash_mod);
-    derived_log_bench_root_mod.link_libc = true;
     const derived_log_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/derived_log_bench.zig"),
         .target = target,
@@ -758,6 +749,11 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     segments_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
     const segments = b.addExecutable(.{ .name = "bench_hbc_segments", .root_module = segments_mod });
     b.step("bench-hbc-segments", "Compare disk-backed HBC replay and streamed cosine segments").dependOn(&b.addInstallArtifact(segments, .{}).step);
+    const segments_io_tests = b.addTest(.{
+        .root_module = segments_mod,
+        .filters = &.{"HBC geometry accepts a fresh cgroup"},
+    });
+    benchmark_io_test_step.dependOn(&b.addRunArtifact(segments_io_tests).step);
 
     const publication_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_publication.zig"), .target = target, .optimize = optimize });
     publication_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);

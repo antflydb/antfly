@@ -95,6 +95,11 @@ pub const Cache = struct {
     const EntryMap = std.HashMapUnmanaged(Key, *Entry, KeyContext, 80);
     const PendingMap = std.HashMapUnmanaged(Key, PendingLoad, KeyContext, 80);
     const priority_count: usize = 4;
+    const read_priorities = evictionPriority(.run_state);
+    const ReadCursor = struct {
+        cutoff: u64 = 0,
+        after: ?*Entry = null,
+    };
 
     const Entry = struct {
         kind: Kind,
@@ -164,6 +169,9 @@ pub const Cache = struct {
         path_heads: std.StringHashMapUnmanaged(*Entry) = .empty,
         lru_heads: [priority_count]?*Entry = @as([priority_count]?*Entry, @splat(null)),
         lru_tails: [priority_count]?*Entry = @as([priority_count]?*Entry, @splat(null)),
+        // Protected by the shard mutex. A hit can move the saved entry
+        // to the tail. Its new access time invalidates the cursor.
+        read_cursors: [read_priorities]ReadCursor = @splat(.{}),
         pending_sync: PendingSync = .{},
         pending_loads: PendingMap = .empty,
     };
@@ -426,7 +434,7 @@ pub const Cache = struct {
         var count: usize = 0;
         var bytes: usize = 0;
         const start = self.evict_cursor.fetchAdd(1, .monotonic);
-        const levels = if (cutoff != null) evictionPriority(.run_state) else priority_count;
+        const levels = if (cutoff != null) read_priorities else priority_count;
         for (0..levels) |priority| {
             for (0..self.shards.len) |offset| {
                 const shard = &self.shards[(start +% offset) % self.shards.len];
@@ -985,12 +993,24 @@ pub const Cache = struct {
         if (!shard.mutex.tryLock()) return null;
         defer shard.mutex.unlock();
         var current = shard.lru_heads[priority];
+        if (cutoff) |fence| {
+            const cursor = &shard.read_cursors[priority];
+            if (cursor.cutoff == fence) {
+                if (cursor.after) |prev| {
+                    if (prev.last_access <= fence) current = prev.lru_next;
+                }
+            }
+            cursor.* = .{ .cutoff = fence };
+        }
         var inspected: usize = 0;
         while (current) |entry| : (current = entry.lru_next) {
             if (idle and inspected == idle_scan_limit) {
                 // The reader pass also skips hot and raw entries. Rotating
                 // those would corrupt the LRU order of reclaimable blocks.
-                if (cutoff != null) break;
+                if (cutoff != null) {
+                    shard.read_cursors[priority].after = entry.lru_prev;
+                    break;
+                }
                 // Rotate the pinned prefix in constant time so the next
                 // sample advances. Release always retouches a lease, so
                 // this preserves the order of every evictable entry.
@@ -1010,6 +1030,7 @@ pub const Cache = struct {
                 if (entry.last_access > fence or entry.kind == .run_table_raw) continue;
             }
             if (entry.ref_count != 0) continue;
+            if (cutoff != null) shard.read_cursors[priority].after = entry.lru_prev;
             self.detachEntryLocked(shard, entry);
             return entry;
         }
@@ -1026,6 +1047,9 @@ pub const Cache = struct {
     fn detachEntryLocked(self: *Cache, shard: *Shard, entry: *Entry) void {
         _ = shard.entries.fetchRemoveAdapted(entry.key(), KeyContext{}) orelse unreachable;
         std.debug.assert(entry.ref_count == 0);
+        const priority = evictionPriority(entry.kind);
+        if (priority < read_priorities and shard.read_cursors[priority].after == entry)
+            shard.read_cursors[priority].after = entry.lru_prev;
         self.unlinkEntryLocked(shard, entry);
         unlinkPathLocked(shard, entry);
         _ = self.used_bytes.fetchSub(entry.byte_cost, .monotonic);
@@ -1846,6 +1870,49 @@ test "post-ingest trim leaves live, re-touched and newly inserted blocks alone" 
     var newer = cache.retainRunTableBlock("a", 1, 1, 6, 4).?;
     newer.release();
     try std.testing.expect(Cache.trimDuringReads(&cache, 1024, .{ .id = 2 }) > 0);
+}
+
+test "post-ingest trim resumes past raw tables without rotating the LRU" {
+    const alloc = std.testing.allocator;
+    var cache = Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    const shard = &cache.shards[0];
+    var run: u64 = 0;
+    for (0..Cache.idle_scan_limit + 1) |_| {
+        run += 1;
+        while (cache.shardFor("raw", run, 1, .run_table_raw) != shard) run += 1;
+        var raw = try cache.putRunTableRaw("raw", run, 1, try alloc.dupe(u8, "raw"));
+        raw.release();
+    }
+    const oldest = shard.lru_heads[0].?;
+    for ([_][]const u8{ "gone", "hot", "cold", "other" }) |path| {
+        var offset: u64 = 0;
+        while (cache.shardForBlock(path, 1, 1, .run_table_block, offset, 4) != shard) offset += 4;
+        var handle = try cache.putRunTableBlock(path, 1, 1, offset, 4, try alloc.dupe(u8, "data"));
+        handle.release();
+    }
+    // Keep the data blocks outside the recent-access allowance.
+    for (0..8) |_| {
+        var newest = cache.retainRunTableRaw("raw", run, 1).?;
+        newest.release();
+    }
+    const pass: ReadTrimPass = .{ .id = 1 };
+    try std.testing.expectEqual(0, Cache.trimDuringReads(&cache, 1, pass));
+    cache.invalidatePath("gone");
+    const touched = shard.path_heads.get("hot").?;
+    var hot = cache.retainRunTableBlock("hot", 1, 1, touched.block_offset, 4).?;
+    hot.release();
+    try std.testing.expect(Cache.trimDuringReads(&cache, 1, pass) != 0);
+    try std.testing.expect(Cache.trimDuringReads(&cache, 1, pass) != 0);
+    try std.testing.expectEqual(oldest, shard.lru_heads[0].?);
+    try std.testing.expectEqual(touched, shard.path_heads.get("hot").?);
+    try std.testing.expectEqual(Cache.idle_scan_limit + 2, cache.entryCount());
+    // Removing the saved predecessor between callbacks must not leave
+    // a borrowed pointer into the retired path.
+    cache.invalidatePath("raw");
+    try std.testing.expect(shard.read_cursors[0].after == null);
+    try std.testing.expectEqual(0, Cache.trimDuringReads(&cache, 1, pass));
+    try std.testing.expectEqual(1, cache.entryCount());
 }
 
 test "shared LSM resource reclaimer drops both locks before idle frees" {
