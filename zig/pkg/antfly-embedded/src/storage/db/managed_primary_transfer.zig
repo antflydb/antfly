@@ -408,6 +408,7 @@ const Verification = struct {
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
     envelope_sha256: [64]u8,
+    manifest_sha256: [64]u8,
     lsm_scope: ?wal.IndexLsmScope = null,
     index_name: ?[]const u8 = null,
 };
@@ -476,6 +477,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     var result: Verification = .{
         .run_ids = .{ .runs = parsed.runs },
         .sha256 = undefined,
+        .manifest_sha256 = undefined,
         .store_id = std.fmt.bytesToHex(material.store_id, .lower),
         .envelope_sha256 = std.fmt.bytesToHex(control_digest, .lower),
         .size_bytes = cost,
@@ -497,6 +499,7 @@ fn verifyCheckpointWithAnchor(a: Allocator, io: std.Io, path: []const u8, manage
     }
     hash.update(&control_digest);
     Sha256.hash(encoded, &control_digest, .{});
+    result.manifest_sha256 = std.fmt.bytesToHex(control_digest, .lower);
     hash.update(&control_digest);
     if (try openRunDirectory(io, source, parsed.runs.len, .none)) |opened| {
         const runs = opened.dir;

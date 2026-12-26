@@ -12645,6 +12645,9 @@ fn implementationTests() type {
                     try std.testing.expectEqualStrings(scope_name, parsed.value.object.get("index_name").?.string);
                     try std.testing.expectEqualStrings(manifest_suite, parsed.value.object.get("manifest_cipher").?.string);
                     try std.testing.expectEqual(@as(i64, @intCast(cut.run_ids.len)), parsed.value.object.get("aes256_gcm_runs").?.integer);
+                    var manifest_digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(cut.manifest_bytes, &manifest_digest, .{});
+                    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(manifest_digest, .lower), parsed.value.object.get("manifest_sha256").?.string);
                     const ordered = parsed.value.object.get("run_ids").?.array.items;
                     try std.testing.expectEqual(cut.run_ids.len, ordered.len);
                     for (ordered, cut.run_ids) |id, expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), id.integer);

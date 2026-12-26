@@ -110005,6 +110005,7 @@ test "db republish managed primary preserves pending intents versions and opaque
     var live_version: u64 = 0;
     var run_id: u64 = 0;
     var run_count: usize = 0;
+    var manifest_digest: [32]u8 = undefined;
     const receipt = OrderedApplyReceipt{ .term = 3, .index = 8 };
     {
         var db = try DB.open(a, root, options);
@@ -110026,6 +110027,7 @@ test "db republish managed primary preserves pending intents versions and opaque
         defer pin.deinit();
         _ = try pin.materialize(io, sealed, .none);
         run_count = pin.run_ids.len;
+        std.crypto.hash.sha2.Sha256.hash(pin.manifest_bytes, &manifest_digest, .{});
         var largest: u64 = 0;
         for (pin.run_ids, pin.run_sizes) |id, size| if (size > largest) {
             largest = size;
@@ -110045,6 +110047,7 @@ test "db republish managed primary preserves pending intents versions and opaque
     try std.testing.expectEqualStrings("aes256-gcm", evidence.value.object.get("manifest_cipher").?.string);
     try std.testing.expectEqual(@as(i64, @intCast(run_count)), evidence.value.object.get("aes256_gcm_runs").?.integer);
     try std.testing.expectEqual(@as(usize, 64), evidence.value.object.get("sha256").?.string.len);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(manifest_digest, .lower), evidence.value.object.get("manifest_sha256").?.string);
     try std.testing.expectError(error.BackupInputLimitExceeded, native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, old, 1));
     try std.testing.expectError(error.CorruptInput, native_backup.verifyManagedPrimaryCheckpoint(a, io, sealed, new, 16 * 1024 * 1024));
 
