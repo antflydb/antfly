@@ -1365,7 +1365,24 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
+    const oauth = @import("../api/oauth.zig");
+    var oauth_arena = std.heap.ArenaAllocator.init(alloc);
+    defer oauth_arena.deinit();
+    const oauth_alloc = oauth_arena.allocator();
+    const oauth_verifier: ?oauth.Verifier = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.oauth.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
+    } else null;
+    const identity_config = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .oauth_verifier = oauth_verifier,
+        .identity_config = identity_config,
         .sql_deployment = sql_config,
         .auth_enabled = effective_auth_enabled,
         .experimental = cli.experimental,
