@@ -498,3 +498,56 @@ behavior.
   `022138ad43`, before the separately tested SQL and authorization edits.
   The chunked scenario covers graph, text and generated index recovery.
   It does not establish repeatability of the larger mixed profile.
+
+### Released native staging, source grants and transport
+
+- The v0.3.12 Raft writer came from the published
+  `antfly_0.3.12_Darwin_arm64.tar.gz` asset. Its SHA-256 matched
+  `c6c1d7ffa4ad4a48c89aff5a008cc142c0ba6e416c235ec5f46cb97557efcbea`.
+  The extracted CLI digest was
+  `d9c0ce1e605d2bfba322c27814d4d42c56e60ce7894f3a070f77a74caa22dfb6`.
+- An interrupted import exposed an enrolled restore scope without a decoder
+  key. Physical plaintext checkpoints had taken the direct copy path even
+  for protected destinations. At `5496ae0870` the manifest selects a
+  bounded authenticated spool for that case. The decoder uses a separate
+  directory envelope and the existing immutable range reader. The first
+  owner test run exposed a missing filesystem generation lease. With the
+  lease preserved, 15 local and 40 restore owner suite tests passed in a
+  stripped Debug build on spiderbeetle. These include one-byte progress,
+  corruption, directory rename, publication interruption and cold reopen.
+- At `13d67f6555` stopped and mounted inventories cover the primary spool
+  in its working directory, named staging cut and published decoder.
+  The engine authenticates the ciphertext during resume. Interrupted
+  recovery still needs to finish before rolling restart clearance.
+- At `c5e90faa01` the released document and relational native restores
+  passed on encrypted APFS with three destination voters on each backend.
+  The tests interrupted the data quorum after observing a physical spool
+  file, checked the unpublished table, stopped all data voters, checked
+  envelope ownership, scanned for plaintext markers and resumed the
+  original restore. The QuePaxa pair took 53 seconds and the fully
+  protected Raft pair took 97 seconds. Both used stripped Debug CLI
+  `94f12ef863d72690a6991b3b83ac4a095cc822660b76b4cba4454b62a9781c22`.
+- With the same binary on loopback, HAProxy 3.5.0, OpenSSL 3.5.9 and
+  PostgreSQL 18 psql passed the strict relay test in 47 seconds. HTTP and
+  pgwire each recorded nine accepted and six rejected upstream scenarios.
+  Removing either leg's protocol and group from each recorded session
+  produced 60 rejected reports. The local transport and route suites
+  passed 679 tests at `5c18e8190c`. This checks local termination and
+  re-encryption. Hosted client, peer, proxy and provider sessions still
+  require deployed evidence.
+- At `8cb97f20d9` the generated ranking and two-hop graph cases passed
+  on encrypted Raft and QuePaxa. Standby verification initially supplied
+  a bare generation to the verifier. After pinning both the selected file
+  and resolved target, the promotion case passed with encrypted volumes.
+  These three tests used stripped Debug CLI `0f695648599b`.
+- At `9213392627` all 15 signing tests passed, including released receipt
+  replay, rejection of a conflicting historical enrollment and admission
+  of a serialized successor proof after cold reopen. Registration without
+  a committed root replacement leaves the original authority intact.
+  Successor admission uses a staged placement transaction. It does not
+  establish completed publication from a released production archive.
+- At `41d27c2f8e` the v9 handoff fixture checks independently re-pinned
+  incomplete audits and compares the final dependency manifest against the
+  saved checkpoint. The broader offline run with the existing local CLI
+  passed 5,283 tests and 147 subtests across 21 suites. The architecture
+  suite passed 179 tests and 857 subtests.
