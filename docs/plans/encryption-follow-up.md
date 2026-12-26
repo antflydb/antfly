@@ -350,3 +350,28 @@ behavior.
   follower-stop or recovery-required event was observed in that interval.
   The range optimization does not establish bounded recovery. The final
   rankings, remaining rotation and retained-copy assertions were unreached.
+
+### Mounted restore evidence and lifecycle approvals
+
+- At `8d22ef7618`, a mounted inventory rooted at a live table also checks
+  sibling restore decoders and materialization spools. The scan pins the
+  group listing, reconciles the release marker with decoder key presence
+  and checks every spool scope against its owner's audit and key digest.
+  The 33 new cases include independently mounted tables, conflicting
+  scopes and changes during the scan.
+- At `439bc6276e`, a managed lifecycle preview authorizes one checkpoint
+  generation, including an absent first checkpoint. The pin binds the
+  plan, store, operator secret, verification phase and requested action.
+  Advancing to the next rotation page requires a fresh approval. A
+  verification preview cannot authorize reclaim.
+- At `5e3144da8b`, offline S3 and KMS checks use the shared hybrid group
+  policy. Mounted CloudTrail logs remain pinned across the transfer check.
+  The verifier rejects ambiguous nested fields, malformed event identities
+  and incomplete KMS results. The S3 probe rechecks the recovery identity.
+- On macOS arm64 at `5e3144da8b`, 19 offline recovery suites passed
+  4,928 tests and 147 subtests with no skips. They used the prebuilt CLI
+  (SHA-256 `6d7a4a1181e957002e09c477524eb69141d74c9c44aaf0ed0d98a628148e8`)
+  and embedded library
+  (`09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`)
+  with the worktree SDK. This includes kind fixture tests and offline
+  cloud evidence checks. Live kind, GCP and AWS operations were excluded.
