@@ -171,6 +171,18 @@ def test_optional_evidence_is_typed_even_on_hybrid_links(inputs, field, invalid)
         verify(plan, data, NOW)
 
 
+@pytest.mark.parametrize("leg", [0, 1], ids=["ingress", "upstream"])
+def test_proxy_rejects_one_sided_session_evidence(inputs, leg):
+    plan, data = inputs
+    del data["hops"][leg]
+    with pytest.raises(ValueError, match="hop inventory mismatch"):
+        verify(plan, data, NOW)
+    # Dropping the same observation from the route cannot repair the proof.
+    del plan["hops"][leg]
+    with pytest.raises(ValueError, match="ingress and upstream"):
+        verify(plan, data, NOW)
+
+
 def test_exact_coverage(inputs):
     plan, data = inputs
     data["hops"].append(data["hops"][0])

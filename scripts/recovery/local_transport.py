@@ -230,6 +230,10 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    if backend in ("encrypted-raft", "encrypted-quepaxa"):
+        replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
+            f"ranked-graph-{backend}",
+        )
     replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
         f"{backend}-{source}"
         for source in ("document", "graph", "query", "ordered", "truncated")
