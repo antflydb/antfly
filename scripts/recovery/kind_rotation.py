@@ -263,6 +263,9 @@ class Rotation:
         if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
             uid = self.verify_interruption(pod, before, binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)
+            # Restart with a partially rewrapped volume and neither pod's
+            # logs. The new worker must recover from the pinned inventory.
+            boundary("interruption_removed")
             pod = None
         if pod is None:
             self.check_binding(binding)
@@ -302,6 +305,7 @@ class Rotation:
             ("pinned", 70),
             ("deleted", 71),
             ("rewrapped", 73),
+            ("interruption_removed", 74),
             ("created", 72),
         ):
             worker = multiprocessing.get_context("spawn").Process(

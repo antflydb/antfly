@@ -2783,6 +2783,51 @@ class HybridProofPolicy(unittest.TestCase):
             ack.index("ack.verifyCountersignature("), ack.index("journal.accept")
         )
 
+    def test_proof_negotiation_limits_classical_replay_to_reviewed_paths(self):
+        # Inventory method references as well as calls, so a new helper or
+        # aliased decision cannot silently choose the historical floor.
+        root = ROOT / "antfly/src"
+        store = "metadata/storage/apply_store.zig"
+        managed = "ProofPolicy.managed_file.negotiate(activation.version,true,.hybrid)"
+        calls = {
+            "checkManagedTableFileTxn": managed,
+            "managedReadVerifierTxn": managed,
+            "managedCohortFileWorkJson": managed,
+            "sqlBindingPolicyTxn": (
+                "ProofPolicy.sql_binding.negotiate(activation.version,"
+                "capability>=metadata_table_manager.native_sql_binding_pq_version,.hybrid)"
+            ),
+            "negotiatedRootVerifierTxn": "policy.negotiate(activation.version,true,.classical)",
+            "indexProofVerifierTxn": (
+                "policy.negotiate(activation.version,true,"
+                "if(policy.active(activation.version)).hybridelse.classical)"
+            ),
+        }
+        observed = []
+        for layer in ("metadata", "system_catalog", "storage/hot_standby"):
+            for path in (root / layer).rglob("*.zig"):
+                source = path.read_text()
+                if "negotiate" in source:
+                    observed.extend(
+                        (path.relative_to(root).as_posix(), owner)
+                        for owner, method in operations(source, {"negotiate"})
+                        if method == "negotiate"
+                    )
+        self.assertCountEqual(observed, [(store, name) for name in calls])
+        source = (root / store).read_text()
+        for name, call in calls.items():
+            with self.subTest(name=name):
+                flow = function_flow(source, name)
+                self.assertIn("try" + call + ";", flow)
+                if name == "indexProofVerifierTxn":
+                    self.assertIn("constpolicy=ProofPolicy.index_publication;", flow)
+                if ".classical" in call:
+                    self.assertTrue(
+                        flow.endswith(
+                            "returndecision.verifier(tryenrolledKeyRowTxn(txn,group,enrolled));}"
+                        )
+                    )
+
     def test_optional_root_verifier_cannot_admit_fresh_classical_receipts(self):
         store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
         native = ("requireHiddenFkReceiptTxn", "requireNativeFkReceiptTxn")

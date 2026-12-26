@@ -827,6 +827,7 @@ fi
         "interrupt_image_race",
         "resume_image_race",
         "substituted_binding",
+        "substituted_after_interruption",
         "lost_interruption",
         "unverified_interruption",
         "prepare_log_race",
@@ -1043,8 +1044,10 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises(Interrupted):
             self.reconcile(interrupt, inject=True)
         interrupted = objects["pod"]["metadata"]["uid"]
-        with pytest.raises(Interrupted):
-            self.reconcile(interrupt)
+        for cut in ("interruption_removed", "created"):
+            with pytest.raises(Interrupted):
+                self.reconcile(interrupt)
+            assert events[-1] == cut
         if fault == "changed_checkpoint":
             objects["configmap"]["metadata"]["uid"] = "other"
         return interrupted, *self.reconcile()
@@ -1053,6 +1056,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     if fault in (
         None,
         "substituted_binding",
+        "substituted_after_interruption",
         "lost_interruption",
         "unverified_interruption",
     ):
@@ -1074,7 +1078,10 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     self.rotation.reconcile(stop, inject=self.cut == "rewrapped")
 
             def join(self):
-                if fault == "substituted_binding" and self.cut == "deleted":
+                if (fault == "substituted_binding" and self.cut == "deleted") or (
+                    fault == "substituted_after_interruption"
+                    and self.cut == "interruption_removed"
+                ):
                     config = objects["configmap"]
                     config["metadata"]["uid"] = "other"
                     _, _, pin = self.rotation.load(config)
@@ -1092,6 +1099,10 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
+        if fault == "substituted_after_interruption":
+            assert events[-1] == "interruption_removed"
+            assert events.count("create-pod") == 1
+            assert "pod" not in objects
         if fault in ("prepare_log_race", "prepare_image_race"):
             assert "create-configmap" not in events
         if fault in {
@@ -1143,6 +1154,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         "interrupt-rotation",
         "interrupt-rotation",
         "delete",
+        "interruption_removed",
         "create-pod",
         "created",
         "connect",

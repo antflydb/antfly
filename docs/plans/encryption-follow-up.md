@@ -738,3 +738,16 @@ queries. Readers denied by source permissions or row filters receive
 no protected hits or generated answers and cause no model requests.
 These cases exercise permissions in effect when retrieval starts.
 They do not simulate a grant change during promotion.
+
+### Rotation restart and proof negotiation checks
+
+The kind rotation supervisor now stops its worker after deleting the
+interrupted pod and before creating the replacement. The simulation
+checks that a changed checkpoint and matching replacement claim
+annotation stop the drill at that point. The architecture suite also
+checks six proof negotiation sites across metadata, system catalog and
+standby code, including the two historical verification decisions.
+On macOS with Python 3.12.11, the kind recovery and Zig policy suites
+passed 498 tests and 863 subtests. The one skipped native control test
+passed separately with the CLI above and the local embedded library.
+The new worker stop has only been exercised in simulation.
