@@ -508,18 +508,19 @@ class RestartCheckpointCapture:
     attempts, and never move the target once the outage sample is accepted.
     """
 
-    def __init__(
-        self, pin, cluster, key_index, members, voter, before, *, require_write=False
-    ):
-        self.progress = _data_progress(pin, cluster, key_index)
-        if self.progress is None or not any(
-            voter in nodes for nodes in members.values()
+    def __init__(self, progress, voter, *, nonvoting=()):
+        # Keep the verified WAL anchors, handoff prefixes and mounted observations.
+        # Freeze the serving roster and pre-stop cut before sampling survivors.
+        self.progress = progress
+        self.members = {
+            group: frozenset(nodes) for group, nodes in progress.roster.items()
+        }
+        if voter not in nonvoting and not any(
+            voter in nodes for nodes in self.members.values()
         ):
             raise ValueError("expected a QuePaxa restart voter")
-        self.members = members
         self.voter = voter
-        self.require_write = require_write
-        self.before = self.progress.sample(before, members)
+        self.before = progress.positions.copy()
         self.cuts = None
 
     def during(self, reports):
@@ -531,7 +532,6 @@ class RestartCheckpointCapture:
             positions,
             self.voter,
             self.members,
-            require_write=self.require_write,
         )
         return reports if self.cuts is not None else None
 
@@ -694,7 +694,13 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
     )
 
 
-def require_restart_ready(
+def require_restart_ready(step, pin, **kwargs):
+    """Validate the live boundary for callers that only need the sample."""
+    sample, _ = prepare_restart(step, pin, **kwargs)
+    return sample
+
+
+def prepare_restart(
     step,
     pin,
     *,
@@ -780,7 +786,12 @@ def require_restart_ready(
         raise ValueError("live voter keyrings differ from restart plan")
     if not current_generations(files):
         raise ValueError("restart files changed during live observation")
-    return sample
+    capture = None
+    if data:
+        capture = RestartCheckpointCapture(
+            data, voter, nonvoting=stage.get("nonvoting", ())
+        )
+    return sample, capture
 
 
 def restart_keys(planned, key_index):

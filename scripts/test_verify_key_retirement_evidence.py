@@ -17100,7 +17100,7 @@ def test_rolling_quepaxa_catalog_binds_live_owners_to_cut(voter_plan, rolling_pl
 def test_rolling_gate_replays_approved_placement_floor(
     voter_plan, rolling_plan, backend, between, after_handoff
 ):
-    from recovery.rolling import require_restart_ready
+    from recovery.rolling import prepare_restart
     from types import SimpleNamespace
 
     _, _, document, reconcile = rolling_plan
@@ -17131,8 +17131,8 @@ def test_rolling_gate_replays_approved_placement_floor(
 
     mounted = deepcopy(live.get("data_checkpoints"))
 
-    def check(prior, data_receipt=voters[count - 1]):
-        return require_restart_ready(
+    def prepare(prior, data_receipt=voters[count - 1]):
+        return prepare_restart(
             step,
             pin,
             voter=next_voter,
@@ -17149,7 +17149,17 @@ def test_rolling_gate_replays_approved_placement_floor(
             else None,
         )
 
-    assert check(prior) == live
+    def check(*args, **kwargs):
+        return prepare(*args, **kwargs)[0]
+
+    sample, capture = prepare(prior)
+    assert sample == live
+    if backend == "quepaxa":
+        checkpoints = voters[count]["restart"]["data_checkpoints"]
+        assert capture.during(checkpoints["during"]) == checkpoints["during"]
+        assert capture.after(checkpoints["after"]) == checkpoints["after"]
+    else:
+        assert capture is None
     if backend == "quepaxa":
         original = mounted["2"]["17"]
         mounted["2"]["17"] = _checkpoint(10 * (count + 1), prefix=b"x")

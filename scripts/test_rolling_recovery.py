@@ -2722,7 +2722,6 @@ def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_eviden
     import struct
     from blake3 import blake3
     from recovery.quepaxa import DataProgress, Shard
-    from recovery.replica_roster import PLACEMENT_FORMAT
     from recovery.rolling import RestartCheckpointCapture
 
     def sample(**positions):
@@ -2733,24 +2732,22 @@ def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_eviden
         return rows
 
     members = {"17": {"1": 1, "2": 1, "3": 1}}
-    pin = dict(
-        membership_format=PLACEMENT_FORMAT,
-        placement=dict(backend="quepaxa", generations=members),
-    )
-    index = {
-        "key": [
-            dict(
-                cluster="test",
-                voter=node,
-                quepaxa_data_owner=f"quepaxa-wal/{'61' * 32}/10/17/1/{node}",
-            )
-            for node in members["17"]
-        ]
-    }
-    before = sample(**{"1": 8, "2": 7, "3": 6})
-    capture = RestartCheckpointCapture(pin, "test", index, members, "1", before)
+    before = sample(**{"1": 8, "2": 8, "3": 6})
+    progress = DataProgress({"17": Shard(17, 10)})
+    # A pre-stop observation that has since advanced still binds the prefix
+    # when a slower survivor passes through the same position during outage.
+    progress.sample(sample(**{"1": 7, "2": 6, "3": 5}), members)
+    progress.sample(before, members)
+    with pytest.raises(ValueError, match="restart voter"):
+        RestartCheckpointCapture(progress, "4")
+    capture = RestartCheckpointCapture(progress, "1")
     with pytest.raises(ValueError, match="missing outage"):
         capture.after(before)
+    conflicting = sample(**{"2": 8, "3": 7})
+    raw = bytes.fromhex(conflicting["3"]["17"])[:28] + bytes([99]) * 32
+    conflicting["3"]["17"] = (raw + blake3(raw).digest()).hex()
+    with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+        capture.during(conflicting)
     assert capture.during(sample(**{"2": 8, "3": 7})) is None
     during = sample(**{"2": 9, "3": 10})
     assert capture.during(during) == during

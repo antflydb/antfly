@@ -91,3 +91,31 @@ behavior.
   and read timeouts on the returning replica while apply retried writer
   admission. Neither path established final ranking, retained inventory
   and key rotation after rejoin. Keep the gate open until both pass.
+
+### QuePaxa replay and rolling restart verification
+
+- At `6f5784a0ee`, the second arm64 Mac passed five mounted-table tests
+  covering slot admission, linked owner restart and work transfer. Six
+  committed owner apply tests passed. The stripped Debug CLI built in
+  84/84 steps with Zig 0.17.0 and the flags above.
+- With that engine and write stall tracing on the local encrypted APFS
+  fixture, the 300-row staged replacement passed. Simultaneous restart
+  timed out checking local rows. On the second Mac, one untraced staged
+  run reached rotation but the returning voter had missed the outage cut.
+  Other runs timed out during fixture loading, before any volume loss.
+- At `bcfc0dd951`, the six writer tests passed again, including the
+  nonrenewable replay interval. The stripped Debug CLI built in 84/84
+  steps. Both hosts used the binary with SHA-256
+  `fa5c13ed1370881fba6386c3a0d6532fc7b7cd76d2c2c2829272121b81748846`.
+  The retirement evidence, retained voter rotation, rolling recovery
+  and compacted dependency suites passed 2,559 tests with the updated
+  checkpoint polling code and the preceding CLI.
+- At the same revision the second Mac passed the staged QuePaxa drill in
+  449 seconds without tracing. The simultaneous case timed out on the
+  profiles ranking probe during fixture setup. The local run ended without
+  a result. These runs do not establish simultaneous restart recovery.
+- With the same CLI and the verifier retaining the pre-stop audit through
+  outage and rejoin, the four Python suites passed all 2,559 tests on
+  macOS arm64. Coverage includes a conflict with a previously observed
+  prefix after the pre-stop sample advanced, and continuation across
+  approved placement handoffs.

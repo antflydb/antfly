@@ -115,7 +115,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_catalog_sample,
         stable_voter_reports,
     )
-    from recovery.rolling import RestartCheckpointCapture, require_restart_ready
+    from recovery.rolling import prepare_restart
     from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -18036,7 +18036,7 @@ def _roll_recovered_voters(
                 processes=processes(),
             )
 
-        sample = require_restart_ready(
+        sample, capture = prepare_restart(
             step,
             voter_plan["rolling"][name],
             voter=str(node),
@@ -18081,14 +18081,7 @@ def _roll_recovered_voters(
         )
         checkpoint_fields = {}
         if not raft:
-            capture = RestartCheckpointCapture(
-                voter_plan["rolling"][name],
-                name,
-                key_index,
-                placement["generations"],
-                str(node),
-                sample["data_checkpoints"],
-            )
+            assert capture is not None
             checkpoint_fields["data_checkpoints"] = dict(
                 before=sample["data_checkpoints"],
                 during=require_sample(
