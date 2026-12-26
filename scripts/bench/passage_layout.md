@@ -474,6 +474,36 @@ first pass. The explicit order check also requires the same documents
 across separate builds. A database reopen preserves the process allocator
 and kernel page cache. Measure actual process restart separately.
 
+The transition report computes recall@10 against exhaustive cosine search
+on the held-out queries after closing the database. It separates the full
+consolidation operation, quiet interval and post-idle search. The five query
+passes each have a separate I/O interval. The diagnostic reports process
+bytes where available. For Linux cgroup v2 device counters, set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the backing device's major and minor number
+inside the test container, for example `254:0`. Keep the choice fixed for
+the run. Other workers in the same cgroup contribute to these counts.
+
+On Linux, set `ANTFLY_BENCH_MAINTENANCE_IO=1` on the process at startup to
+record per-thread block I/O and major faults for posting and exact-vector
+checkpoints, posting refresh, source maintenance, text merges and LSM work.
+The outermost instrumented operation on a thread owns its nested work.
+Workers with no charged bytes or major faults produce no events. Thread
+charges can exclude writeback or work performed elsewhere. They must never
+be added to cgroup totals or interpreted as device operation counts.
+
+For a separate server run, save its worker log and the aggregate sample
+timeline on the same Unix clock. Keep both on the benchmark host.
+
+```sh
+python3 ../scripts/bench/passage_transition_io.py transition.jsonl --maintenance server.log
+```
+
+Omit `--maintenance` for older runs. The five quiet minutes run from
+`start_idle` to `end_idle`. The following 408-query repeat ends at
+`after_idle`. Do not treat the repeat's counters as idle work. A worker
+span that crosses a boundary is reported once in a separate group. No
+proportional allocation of its I/O to the two windows is assumed.
+
 The `purge` case asks glibc to release unused pages. For the storage-owner
 slab comparison use `--cases slabs slabs_release slabs_release slabs`.
 On musl the intervention releases only idle slab spares. On glibc it
