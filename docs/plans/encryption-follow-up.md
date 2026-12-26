@@ -920,3 +920,22 @@ immediately after rename. Retry confirmed the same single-link inode
 and a conflicting publication failed without changing it. These tests
 cover process exit on local filesystems. They do not simulate power loss
 or establish durability on a hosted volume.
+
+### Revocation while waiting for derived data
+
+At `7ba1692c5e`, all six lineage wait cases passed in 60.27 seconds on
+macOS with Python 3.12.11 and packaged CLI SHA-256
+`6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`.
+The fixtures covered encrypted Raft, encrypted APFS and encrypted
+QuePaxa with another voter handling ingress. Both the three-second
+timeout and the longer wait through refresh completion returned 403
+without private source identifiers after admission changed. A new
+request with a withdrawn key returned 401. The owner could still read
+the refreshed lineage.
+
+The ranked graph standby test passed in 35.48 seconds on two encrypted
+APFS images with the same binary. Withdrawing the key during reranking
+denied the pending response. A fresh request failed before reranking,
+and the key remained invalid after seeding and promotion. This covers
+withdrawal before seed capture. It leaves withdrawal during promotion
+as a separate qualification case.
