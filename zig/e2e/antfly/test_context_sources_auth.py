@@ -5186,10 +5186,11 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
 
     generator.reply = reply
 
-    def run(stream=False):
+    def run(stream=False, *, bearer=None):
         return requests.post(
             api.url + "/agents/retrieval",
-            auth=(reader, reader),
+            auth=(reader, reader) if bearer is None else None,
+            headers=bearer,
             json={
                 "query": "find nebula",
                 "stream": stream,
@@ -5206,17 +5207,30 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             timeout=30,
         )
 
+    def check_blocked(response, stream, *, deleted_key=False):
+        content = response.text
+        assert answer not in content
+        if stream:
+            assert response.status_code == 200
+            assert response.headers["Content-Type"].startswith("text/event-stream")
+            assert "event: hit" in content and "event: error" in content
+            assert '"Forbidden"' in content
+            assert "event: generation" not in content and "event: done" not in content
+        else:
+            assert response.status_code in ((401, 403) if deleted_key else (403,))
+            assert marker not in content
+            if ranked:
+                assert hits[0]["_id"] not in content
+
     accepted = run()
     assert accepted.status_code == 200, (accepted.text, generator.errors)
     assert accepted.json()["generation"] == answer
     revoke.set()
     denied = run()
     assert removed.is_set(), (denied.text, generator.errors)
-    assert denied.status_code == 403, denied.text
-    assert answer not in denied.text and marker not in denied.text
+    check_blocked(denied, False)
 
     if ranked:
-        assert hits[0]["_id"] not in denied.text
         if not regrant:
             _as(api, reader, reader)
             try:
@@ -5238,15 +5252,8 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
         grant()
     removed.clear()
     with run(stream=True) as events:
-        assert events.status_code == 200
-        assert events.headers["Content-Type"].startswith("text/event-stream")
-        content = events.content.decode()
-        assert "event: error" in content and '"Forbidden"' in content
-        assert removed.is_set(), (content, generator.errors)
-        assert "event: hit" in content
-        assert answer not in content
-        assert "event: generation" not in content
-        assert "event: done" not in content
+        check_blocked(events, True)
+        assert removed.is_set(), generator.errors
 
     revoke.clear()
     if not regrant:
@@ -5254,6 +5261,46 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     fresh = run()
     assert fresh.status_code == 200, (fresh.text, generator.errors)
     assert fresh.json()["generation"] == answer
+
+    # Keep the owner's grants unchanged. Withdrawing just the credential
+    # after model dispatch must also stop delivery, even after an SSE hit.
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    if not regrant:
+        for stream in (False, True):
+            token = api.post(keys, {"name": f"generation-{stream}"})
+            bearer = {"Authorization": f"Bearer {token['encoded']}"}
+            dispatched = []
+
+            def withdraw(payload):
+                dispatched.append(True)
+                result = reply(payload)
+                api.delete(f"{keys}/{token['key_id']}")
+                return result
+
+            generator.reply = withdraw
+            with run(stream, bearer=bearer) as blocked:
+                check_blocked(blocked, stream, deleted_key=True)
+                assert dispatched == [True] and not generator.errors, generator.errors
+            retry = run(stream, bearer=bearer)
+            assert retry.status_code == 401, retry.text
+            assert answer not in retry.text and marker not in retry.text
+            assert dispatched == [True]
+            generator.reply = reply
+            assert run().json()["generation"] == answer
+
+    else:
+        # The inherited key stays valid, but the replaced grant cannot
+        # authorize the answer generated under the previous revision.
+        token = api.post(keys, {"name": "generation-regrant"})
+        bearer = {"Authorization": f"Bearer {token['encoded']}"}
+        revoke.set()
+        for stream in (False, True):
+            removed.clear()
+            with run(stream, bearer=bearer) as changed:
+                check_blocked(changed, stream)
+                assert removed.is_set() and not generator.errors
+        revoke.clear()
+        assert run(bearer=bearer).json()["generation"] == answer
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -5288,6 +5335,8 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
     answer = "classified fallback answer"
     calls = []
     regrant = threading.Event()
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    withdraw = threading.Event()
 
     class RateLimited(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -5306,6 +5355,9 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                     {"resource": "answers", "resource_type": "table", "type": "read"},
                 )
                 regrant.clear()
+            elif withdraw.is_set():
+                api.delete(f"{keys}/{token['key_id']}")
+                withdraw.clear()
             body = b'{"error":"rate limit"}'
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
@@ -5321,12 +5373,13 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
 
     echo_generator.reply = fallback
 
-    def run(attempts):
+    def run(attempts, *, bearer=None):
         calls.clear()
         generator = {"provider": "openai", "model": "gpt-4.1", "api_key": "fixture-key"}
         return requests.post(
             api.url + "/agents/retrieval",
-            auth=(reader, reader),
+            auth=(reader, reader) if bearer is None else None,
+            headers=bearer,
             json={
                 "query": "find nebula",
                 "stream": False,
@@ -5369,6 +5422,20 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
                 assert calls == [("primary", True)], (denied.status_code, calls)
                 assert denied.status_code == 403, denied.text
                 assert marker not in denied.text and answer not in denied.text
+
+                # Withdraw only the API key after the first prompt. The owner
+                # retains read access, including permission to start a new chain.
+                token = api.post(keys, {"name": f"retry-{attempts}"})
+                bearer = {"Authorization": f"Bearer {token['encoded']}"}
+                withdraw.set()
+                denied = run(attempts, bearer=bearer)
+                assert not withdraw.is_set()
+                assert calls == [("primary", True)], (denied.status_code, calls)
+                assert denied.status_code in (401, 403)
+                assert marker not in denied.text and answer not in denied.text
+                assert run(attempts, bearer=bearer).status_code == 401
+                assert calls == []
+                assert run(attempts).json()["generation"] == answer
         finally:
             server.shutdown()
             thread.join(timeout=5)
