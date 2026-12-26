@@ -1231,3 +1231,9 @@ The retry state is process-local. A failed response does not establish
 durable revocation. If the process exits before the store accepts the
 delete, reopening can load the old credential. Retry against the durable
 store and verify denial. Active HA still refuses unreplicated key changes.
+
+The follow-up fixture based at `a5b30769ed` also checks an in-flight
+document grant, a new document grant, a producer read and a retained SQL
+credential. Each loses access immediately after either storage error.
+The exact CI invocation with `-Dcpu=baseline -Dstrip=true` passed all
+73 tests on spiderbeetle, including the expanded fixture.
