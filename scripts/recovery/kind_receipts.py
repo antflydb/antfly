@@ -26,6 +26,7 @@ from recovery.replica_roster import (
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
 from recovery.quepaxa import (
     DataProgress as CheckpointProgress,
+    RestartCheckpointCapture,
     Shard,
     catalog_targets,
     data_directories,
@@ -212,11 +213,26 @@ class DataProgress:
     def sample(self, reports, nodes):
         return self.progress.sample(reports, self.members(nodes))
 
-    def after_write(self, reports):
+    def write_observer(self):
+        # Pin the target once. A faster shard need not advance a second time
+        # while another shard is catching up.
         prior = self.progress.positions.copy()
-        current = self.sample(reports, (4, 5, 6))
-        if any(index <= prior[key] for key, index in current.items()):
+
+        def observe(reports):
+            current = self.sample(reports, (4, 5, 6))
+            if any(index <= prior[key] for key, index in current.items()):
+                return None
+            return reports
+
+        return observe
+
+    def after_write(self, reports):
+        if self.write_observer()(reports) is None:
             raise ValueError("kind shard did not advance after recovery write")
+
+    def prepare_restart(self, before, voter):
+        self.sample(before, (4, 5, 6))
+        return RestartCheckpointCapture(self.progress, str(voter), require_write=True)
 
     def restart(self, captures, voter):
         self.progress.restart(

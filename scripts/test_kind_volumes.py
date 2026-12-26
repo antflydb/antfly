@@ -228,6 +228,23 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     monkeypatch.setattr(drill, "replace_volumes", lambda path: evidence)
     monkeypatch.setattr(drill, "bound_volumes", bindings)
     monkeypatch.setattr(drill, "placement", lambda: groups)
+    placement = {"groups": groups}
+    monkeypatch.setattr(drill, "observe_placement", lambda: placement)
+    from test_kind_recovery import data_cursor
+
+    drill.applications = {group: group + 1 for group in groups}
+
+    def checkpoints(*, offline=None):
+        assert offline is None
+        index = 2 if "write" in events else 1
+        return {
+            str(node): {
+                str(group): data_cursor(group, group + 1, index) for group in groups
+            }
+            for node in (4, 5, 6)
+        }
+
+    monkeypatch.setattr(drill, "capture_data_checkpoints", checkpoints)
 
     def write(node):
         events.append("write")
@@ -256,7 +273,11 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         with pytest.raises(RuntimeError, match="restored volume bindings changed"):
             drill.exercise()
     else:
-        assert drill.exercise()["post_restore_writes"] == len(groups)
+        result = drill.exercise()
+        assert result["post_restore_writes"] == len(groups)
+        assert result["post_restore_placement"] == placement
+        assert result["post_restore_checkpoints"] == checkpoints()
+        assert result["restored_checkpoints"] != result["post_restore_checkpoints"]
     assert events == (
         ["cold"] if changed_at == "cold" else ["cold", "write", "post-write"]
     )

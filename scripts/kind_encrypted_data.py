@@ -457,11 +457,27 @@ class DataDrill(Drill):
             capture[str(node)] = cursors
         return targets
 
-    def capture_data_checkpoints(self):
+    def capture_data_checkpoints(self, *, offline=None):
         capture = {}
         for node in DATA:
-            self.stores(node, capture=capture)
+            if node != offline:
+                self.stores(node, capture=capture)
         return capture
+
+    def wait_for_checkpoints(self, accept, *, offline=None):
+        # Only a well-formed but lagging sample permits another observation.
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            reports = self.capture_data_checkpoints(offline=offline)
+            if accept(reports) is not None:
+                return reports
+            time.sleep(0.5)
+        raise RuntimeError("data checkpoints missed the rotation cut")
+
+    def wait_for_write(self, before):
+        progress = DataProgress(self.applications)
+        progress.sample(before, DATA)
+        return self.wait_for_checkpoints(progress.write_observer())
 
     def rotation(self, node):
         if node in NODES:
@@ -486,24 +502,27 @@ class DataDrill(Drill):
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
         name = f"voter-{node}"
-        captures = {"before": {}, "during": {}}
+        captures = {"before": {}}
         placements = {"before": self.observe_placement()}
         for voter in DATA:
             targets = self.stores(voter, capture=captures["before"])
             if voter == node:
                 self.targets = targets
+        capture = DataProgress(self.applications).prepare_restart(
+            captures["before"], node
+        )
         self.disconnect(node)
         run(self.kube + ["delete", "pod", name, "--wait=true"])
         self.write(next(n for n in DATA if n != node))
         for voter in DATA:
             if voter != node:
                 self.check_rows(voter, local=True)
-                self.stores(voter, capture=captures["during"])
+        captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
         receipts = self.restart_rotation(node, self.targets)
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
-        captures["after"] = self.capture_data_checkpoints()
+        captures["after"] = self.wait_for_checkpoints(capture.after)
         DataProgress(self.applications).restart(captures, node)
         self.write(node)
         self.complete_rotation(node, receipts)
@@ -588,6 +607,7 @@ class DataDrill(Drill):
         for node in DATA:
             self.connect(node)
             self.check_rows(node)
+        before = self.capture_data_checkpoints()
         self.write(DATA[0])
         final = self.verify_fleet()
         return {
@@ -609,7 +629,7 @@ class DataDrill(Drill):
                 self.incarnation, data_roster(self.groups), self.data_placement
             ),
             "post_recovery_placement": final["placement_reports"],
-            "post_recovery_checkpoints": self.capture_data_checkpoints(),
+            "post_recovery_checkpoints": self.wait_for_write(before),
         }
 
 

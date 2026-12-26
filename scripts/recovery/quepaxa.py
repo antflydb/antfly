@@ -249,6 +249,53 @@ class DataProgress:
         return all(after[voter, group] >= index for group, index in cuts.items())
 
 
+class RestartCheckpointCapture:
+    """Collect complete samples while one QuePaxa voter is being restarted.
+
+    Only lag is retryable. Preserve monotonicity and prefix checks across
+    attempts, and never move the target once the outage sample is accepted.
+    """
+
+    def __init__(self, progress, voter, *, nonvoting=(), require_write=False):
+        # Keep the verified WAL anchors, handoff prefixes and mounted observations.
+        # Freeze the serving roster and pre-stop cut before sampling survivors.
+        self.progress = progress
+        self.members = {
+            group: frozenset(nodes) for group, nodes in progress.roster.items()
+        }
+        if voter not in nonvoting and not any(
+            voter in nodes for nodes in self.members.values()
+        ):
+            raise ValueError("expected a QuePaxa restart voter")
+        self.require_write = require_write
+        self.voter = voter
+        self.before = progress.positions.copy()
+        self.cuts = None
+
+    def during(self, reports):
+        if self.cuts is not None:
+            raise ValueError("outage checkpoints already captured")
+        positions = self.progress.sample(reports, self.members, offline=self.voter)
+        self.cuts = self.progress.outage_cuts(
+            self.before,
+            positions,
+            self.voter,
+            self.members,
+            require_write=self.require_write,
+        )
+        return reports if self.cuts is not None else None
+
+    def after(self, reports):
+        if self.cuts is None:
+            raise ValueError("missing outage checkpoints")
+        positions = self.progress.sample(reports, self.members)
+        return (
+            reports
+            if self.progress.caught_up(positions, self.voter, self.cuts)
+            else None
+        )
+
+
 def quepaxa_position(key, value):
     """Return a common position for a selected WAL, snapshot or sealed predecessor."""
     if not isinstance(key, tuple) or not key:

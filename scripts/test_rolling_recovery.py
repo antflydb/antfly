@@ -2721,8 +2721,7 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
 def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_evidence():
     import struct
     from blake3 import blake3
-    from recovery.quepaxa import DataProgress, Shard
-    from recovery.rolling import RestartCheckpointCapture
+    from recovery.quepaxa import DataProgress, RestartCheckpointCapture, Shard
 
     def sample(**positions):
         rows = {}

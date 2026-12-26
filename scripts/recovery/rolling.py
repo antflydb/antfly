@@ -29,7 +29,12 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
-from recovery.quepaxa import DataProgress, Shard, parse_consensus_owner
+from recovery.quepaxa import (
+    DataProgress,
+    RestartCheckpointCapture,
+    Shard,
+    parse_consensus_owner,
+)
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
@@ -499,51 +504,6 @@ def _survivors(stage, voter):
         group: sorted(set(members) - {voter}, key=int)
         for group, members in stage["placement"]["generations"].items()
     }
-
-
-class RestartCheckpointCapture:
-    """Collect complete samples while one QuePaxa voter is being restarted.
-
-    Only lag is retryable. Preserve monotonicity and prefix checks across
-    attempts, and never move the target once the outage sample is accepted.
-    """
-
-    def __init__(self, progress, voter, *, nonvoting=()):
-        # Keep the verified WAL anchors, handoff prefixes and mounted observations.
-        # Freeze the serving roster and pre-stop cut before sampling survivors.
-        self.progress = progress
-        self.members = {
-            group: frozenset(nodes) for group, nodes in progress.roster.items()
-        }
-        if voter not in nonvoting and not any(
-            voter in nodes for nodes in self.members.values()
-        ):
-            raise ValueError("expected a QuePaxa restart voter")
-        self.voter = voter
-        self.before = progress.positions.copy()
-        self.cuts = None
-
-    def during(self, reports):
-        if self.cuts is not None:
-            raise ValueError("outage checkpoints already captured")
-        positions = self.progress.sample(reports, self.members, offline=self.voter)
-        self.cuts = self.progress.outage_cuts(
-            self.before,
-            positions,
-            self.voter,
-            self.members,
-        )
-        return reports if self.cuts is not None else None
-
-    def after(self, reports):
-        if self.cuts is None:
-            raise ValueError("missing outage checkpoints")
-        positions = self.progress.sample(reports, self.members)
-        return (
-            reports
-            if self.progress.caught_up(positions, self.voter, self.cuts)
-            else None
-        )
 
 
 def _data_progress(pin, cluster, key_index):
