@@ -906,3 +906,17 @@ answer delivery. An authorized streaming hit can precede the denial.
 After key withdrawal during a rate-limited call, the primary receives no
 retry and the fallback receives no prompt. The owner can still start a
 fresh request. These cases use loopback providers.
+
+### Rolling checkpoint publication after worker exit
+
+At `06e1572082`, rolling rotation publishes a new checkpoint with one
+exclusive rename. On macOS, the rolling recovery, retirement evidence
+and managed lifecycle suites passed 2,698 tests in 109.97 seconds with
+Python 3.12.11 and the existing packaged CLI and embedded library.
+The final 14 focused checkpoint cases also covered unavailable rename
+support and invalid filenames. In a network-disabled Linux container
+(`antfly-local-native-recovery:8841d5a`, Python 3.13.5) a worker exited
+immediately after rename. Retry confirmed the same single-link inode
+and a conflicting publication failed without changing it. These tests
+cover process exit on local filesystems. They do not simulate power loss
+or establish durability on a hosted volume.
