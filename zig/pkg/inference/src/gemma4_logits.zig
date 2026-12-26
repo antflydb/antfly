@@ -20,7 +20,7 @@
 //! from its base-logits file, so the chunks and the BOS that
 //! `llama-perplexity` puts at each chunk's start are its own). Chunk `c` is
 //! ids `[c * context, (c + 1) * context)`; each chunk is one paged prefill on
-//! a fresh runtime, and position `i` of the chunk writes the softcapped
+//! a reset runtime, and position `i` of the chunk writes the softcapped
 //! logits after token `i`, which predict token `i + 1`.
 //!
 //! `--first-row R` (default context/2, llama.cpp's `--kl-divergence` set)
@@ -172,11 +172,19 @@ pub fn main(init: std.process.Init) !void {
 
     const query = try allocator.alloc(i64, context);
     defer allocator.free(query);
+    // One runtime reset between chunks, as the serving session reuses its
+    // runtime: a runtime created per chunk without a reset attends the
+    // previous chunk's pages.
+    var runtime = try executor.createRuntime(allocator);
+    defer runtime.deinit();
+    _ = try runtime.prepare(allocator, .{ .kv_tokens_hint = context });
+    if (grouped_flash and !graph_mod.metal_executor.setGroupedFlashPrefill(&runtime, true)) return error.GroupedFlashUnavailable;
+    defer if (grouped_flash) {
+        _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime, false);
+    };
     const start = platform.time.monotonicNs();
     for (0..chunks) |chunk| {
-        var runtime = try executor.createRuntime(allocator);
-        defer runtime.deinit();
-        if (grouped_flash and !graph_mod.metal_executor.setGroupedFlashPrefill(&runtime, true)) return error.GroupedFlashUnavailable;
+        try runtime.reset();
         for (query, ids[chunk * context ..][0..context]) |*q, id| q.* = id;
         var output = try runtime.prefill(allocator, .{
             .input_ids = query,
