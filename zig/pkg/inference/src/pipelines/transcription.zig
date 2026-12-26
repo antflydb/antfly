@@ -520,10 +520,14 @@ pub const TranscriptionPipeline = struct {
         // it to the end of the prompt instead of preparing another.
         var window_decoder: WindowDecoder = .{};
         defer window_decoder.deinit(allocator, &timing);
+        var forced_buffer: [max_forced_decoder_ids]whisper_prompt.ForcedDecoderId = undefined;
+        const timestamped_forced = self.timestampedFallbackPrompt(&forced_buffer);
+        var last_failed = false;
         for (temperatures, 0..) |temperature, attempt_index| {
             if (attempt_index > 0 and (!self.config.temperature_fallback or self.output_token_budget.remaining == 0)) break;
             observation.beginAttempt();
-            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, !self.config.temperature_fallback or attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
+            const final_attempt = !self.config.temperature_fallback or (attempt_index + 1 == temperatures.len and timestamped_forced == null);
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, final_attempt, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
             observation.completeAttempt();
             errdefer attempt.deinit(allocator);
             // Diagnostic: treat each window's first N attempts as failing the
@@ -538,8 +542,43 @@ pub const TranscriptionPipeline = struct {
                 std.debug.print("\n", .{});
             }
             replaceChosenAttempt(allocator, &chosen, attempt);
+            last_failed = needs_fallback;
             if (!needs_fallback) break;
+            // A window that can take timestamps retries with them from the
+            // greedy attempt on, instead of sampling without them first.
+            if (timestamped_forced != null) break;
         }
+        // A window whose greedy attempt without timestamps fails the guards
+        // is decoded again with them, greedy first and then the sampled
+        // retries, as the reference long-form transcribers decode every
+        // window (PyTorch's `generate` requires them past 30 s, OpenAI's
+        // `transcribe` defaults to them): on dense speech the greedy attempt
+        // without them stops after a few tokens and every sampled retry
+        // without them fails the guards as well. The text is returned without
+        // the timestamps; the cut they mark still moves the next window.
+        if (last_failed and self.output_token_budget.remaining != 0) if (timestamped_forced) |forced| {
+            const saved_forced = self.config.forced_decoder_ids;
+            self.config.timestamps = true;
+            self.config.forced_decoder_ids = forced;
+            defer {
+                self.config.timestamps = false;
+                self.config.forced_decoder_ids = saved_forced;
+            }
+            for (temperatures, 0..) |temperature, attempt_index| {
+                if (attempt_index > 0 and self.output_token_budget.remaining == 0) break;
+                observation.beginAttempt();
+                var attempt = try self.decodeAttempt(&window_decoder, &owned_input, attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, temperatures.len + attempt_index, &timing, &device_waiter);
+                observation.completeAttempt();
+                errdefer attempt.deinit(allocator);
+                const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
+                    attempt.avg_logprob < self.config.logprob_threshold;
+                if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                    std.debug.print("whisper_attempt: timestamped temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={}\n", .{ temperature, attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
+                }
+                replaceChosenAttempt(allocator, &chosen, attempt);
+                if (!needs_fallback) break;
+            }
+        };
         window_decoder.deinit(allocator, &timing);
         if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
             const tokens = chosen.?.generated.items;
@@ -575,10 +614,11 @@ pub const TranscriptionPipeline = struct {
             null;
         errdefer if (language) |l| allocator.free(l);
 
+        const timestamped = attempt.timestamped orelse self.config.timestamps;
         var text_tokens = std.ArrayListUnmanaged(i32).empty;
         errdefer text_tokens.deinit(allocator);
         if (!silent) for (attempt.generated.items) |token| {
-            if (self.config.timestamps and rules.isTimestamp(token)) continue;
+            if (timestamped and rules.isTimestamp(token)) continue;
             try text_tokens.append(allocator, token);
         };
         const text = try self.tokenizer.decodeText(allocator, text_tokens.items);
@@ -590,7 +630,7 @@ pub const TranscriptionPipeline = struct {
             segments.deinit(allocator);
         }
         var resume_point: ?TranscribeResult.ResumePoint = null;
-        if (self.config.timestamps and !silent) {
+        if (timestamped and !silent) {
             const token_segments = try whisper_timestamps.parseSegments(allocator, rules, attempt.generated.items, window_ms);
             defer allocator.free(token_segments);
             const cut_at = whisper_timestamps.resumePoint(rules, attempt.generated.items);
@@ -650,6 +690,24 @@ pub const TranscriptionPipeline = struct {
         return true;
     }
 
+    const max_forced_decoder_ids = 8;
+
+    /// The forced prompt a timestamped fallback decodes: the pipeline's own
+    /// without its `<|notimestamps|>`. Null when the pipeline already
+    /// decodes timestamps, retries no window, has no timestamp tokens, or
+    /// its prompt does not end with `<|notimestamps|>`.
+    fn timestampedFallbackPrompt(self: *const TranscriptionPipeline, buffer: *[max_forced_decoder_ids]whisper_prompt.ForcedDecoderId) ?[]const whisper_prompt.ForcedDecoderId {
+        if (self.config.timestamps or !self.config.temperature_fallback) return null;
+        const rules = self.timestampRules();
+        if (rules.timestamp_begin < 0 or @as(usize, @intCast(rules.timestamp_begin)) >= self.config.vocab_size) return null;
+        const forced = self.config.forced_decoder_ids orelse return null;
+        if (forced.len == 0 or forced.len > buffer.len) return null;
+        const last = forced[forced.len - 1];
+        if (last.token_id == null or last.token_id.? != self.config.no_timestamps_id) return null;
+        @memcpy(buffer[0 .. forced.len - 1], forced[0 .. forced.len - 1]);
+        return buffer[0 .. forced.len - 1];
+    }
+
     fn timestampRules(self: *const TranscriptionPipeline) whisper_timestamps.Rules {
         return .{
             .timestamp_begin = self.config.decode.timestamp_begin_id,
@@ -670,6 +728,10 @@ pub const TranscriptionPipeline = struct {
         avg_logprob: f32,
         compression_ratio: f32,
         temperature: f32,
+        /// Whether the attempt decoded timestamp tokens; null means the
+        /// pipeline's setting. A window can be decoded with them when the
+        /// pipeline's own setting has them off (`timestampedFallback`).
+        timestamped: ?bool = null,
 
         pub fn deinit(self: *Attempt, allocator: std.mem.Allocator) void {
             self.generated.deinit(allocator);
@@ -1035,6 +1097,7 @@ pub const TranscriptionPipeline = struct {
             .avg_logprob = avg_logprob,
             .compression_ratio = try compressionRatio(allocator, text),
             .temperature = temperature,
+            .timestamped = self.config.timestamps,
         };
     }
 
@@ -1585,6 +1648,45 @@ test "Whisper preserves mixed phrase and window evidence through every allocatio
     var hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(std.testing.allocator, utf8_test_tokenizer);
     defer hf.deinitSelf();
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkTimestampEvidence, .{hf.tokenizer()});
+}
+
+test "a Whisper window without timestamps falls back to a prompt with them and returns their text without them" {
+    const a = std.testing.allocator;
+    var hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(a, utf8_test_tokenizer);
+    defer hf.deinitSelf();
+    const forced = [_]whisper_prompt.ForcedDecoderId{ .{ .position = 1, .token_id = 7 }, .{ .position = 2, .token_id = 8 }, .{ .position = 3, .token_id = 9 } };
+    var pipeline = TranscriptionPipeline.init(a, undefined, undefined, hf.tokenizer(), .{ .vocab_size = 200, .no_timestamps_id = 9, .forced_decoder_ids = &forced, .decode = .{ .timestamp_begin_id = 100 } });
+    var buffer: [TranscriptionPipeline.max_forced_decoder_ids]whisper_prompt.ForcedDecoderId = undefined;
+    // The fallback prompt is the pipeline's without its trailing <|notimestamps|>.
+    const fallback = pipeline.timestampedFallbackPrompt(&buffer).?;
+    try std.testing.expectEqualSlices(whisper_prompt.ForcedDecoderId, forced[0..2], fallback);
+    // None when the window already decodes timestamps, never retries, or
+    // the prompt does not end with <|notimestamps|>.
+    pipeline.config.timestamps = true;
+    try std.testing.expect(pipeline.timestampedFallbackPrompt(&buffer) == null);
+    pipeline.config.timestamps = false;
+    pipeline.config.temperature_fallback = false;
+    try std.testing.expect(pipeline.timestampedFallbackPrompt(&buffer) == null);
+    pipeline.config.temperature_fallback = true;
+    pipeline.config.forced_decoder_ids = forced[0..2];
+    try std.testing.expect(pipeline.timestampedFallbackPrompt(&buffer) == null);
+    pipeline.config.forced_decoder_ids = &forced;
+    pipeline.config.vocab_size = 100;
+    try std.testing.expect(pipeline.timestampedFallbackPrompt(&buffer) == null);
+    pipeline.config.vocab_size = 200;
+
+    // A timestamped attempt in a pipeline that returns no timestamps: the
+    // text drops the timestamp tokens and the phrase cut is still reported.
+    var generated = std.ArrayListUnmanaged(i32).empty;
+    defer generated.deinit(a);
+    try generated.appendSlice(a, &.{ 100, 0, 150, 175, 1, 2 });
+    pipeline.output_token_budget = .{ .remaining = 0, .consumed = generated.items.len };
+    const attempt = TranscriptionPipeline.Attempt{ .completed = true, .generated = generated, .detected_language = null, .no_speech_prob = 0, .avg_logprob = 0, .compression_ratio = 1, .temperature = 0, .timestamped = true };
+    var result = try pipeline.finishWindow(&attempt, 30000, .{}, generated.items.len);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("oké", result.text);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2 }, result.tokens);
+    try std.testing.expectEqual(@as(u64, 1000), result.resume_point.?.ms);
 }
 
 test "Whisper output cutoffs preserve UTF-8 strings for text and timed segments" {
