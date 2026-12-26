@@ -180,10 +180,13 @@ test("review controls bind a decision to its source and never send a reviewer id
       comparison:{v1:"Original",v2:"Earlier reading"}});
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
-    if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
+    if (options.body && JSON.parse(options.body).action === "advise") {
+      return reply({model:"advisor",advice:"<script>Check the label",verification:{manifest_sha256:"abc",text_sha256:"xyz"}});
+    }
+    if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer", advisor_model:"advisor",
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
       comparison:{v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
-        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
+        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -207,6 +210,13 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
   assert.ok(reviewButton("Second reading"));
+  const compare = reviewButton("Compare three transcripts with advisor");
+  await compare.onclick();
+  const advisory = JSON.parse(f.calls.at(-1).options.body);
+  assert.equal(advisory.action, "advise");
+  assert.equal(advisory.advisor, "advisor");
+  assert.equal(advisory.transcript, undefined);
+  assert.ok(reviewButton("Unverified AI checklist · advisor\n<script>Check the label"));
   assert.ok(descendants(panel).some(el => el.textContent?.includes('Table 1 row 2 column 3   "<script>" → (absent)') && el.textContent.includes("Partial comparison")));
   assert.ok(reviewButton("Displaced text"));
   assert.ok(reviewButton("<script>suggestion"));
@@ -234,7 +244,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   f.context.confirm = () => true;
   await reviewButton("Publish corrected transcript").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"correct",transcript:field.value,version:"fixture:1",row_version:"47",
-    previous:"previous",verification:{generation:"5",change:"secondary_literal_regression"}});
+    previous:"previous",verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",change:"secondary_literal_regression"}});
   displaced = true;
   token.value = "secret";
   await reviewButton("Review full v3_preserved transcript").onclick();

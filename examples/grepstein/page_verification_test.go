@@ -59,6 +59,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	var conflict, concurrent, wrongArtifact bool
 	var failed, staleFailure, invalidSuggestion bool
 	var failedReads int
+	var comparisons int
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		path := r.URL.Path
 		status := 200
@@ -66,6 +67,12 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		auth := r.Header.Get("Authorization")
 		var out any
 		switch {
+		case path == "/ai/v1/chat/completions":
+			if r.URL.Host != "advise.test" || auth != "Bearer compare-only" {
+				t.Fatal("wrong advisor destination")
+			}
+			comparisons++
+			out = map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "Check the label."}, "finish_reason": "stop"}}}
 		case path == "/tables/source/documents/pdf":
 			out = doc
 		case strings.HasPrefix(path, "/tables/decisions/documents/"):
@@ -241,8 +248,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
-		Repair *repairPreview `json:"repair_required"`
-		Row    string         `json:"row_version"`
+		Advice  string
+		Advisor string         `json:"advisor_model"`
+		Repair  *repairPreview `json:"repair_required"`
+		Row     string         `json:"row_version"`
 
 		Differences map[string]struct {
 			Changes []struct{ Before, After *string }
@@ -269,7 +278,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("%s expected %d got %d %s", method, code, w.Code, w.Body)
 		}
 		var p preview
-		if code == 200 && cmd == nil && json.Unmarshal(w.Body.Bytes(), &p) != nil {
+		if code == 200 && (cmd == nil || cmd.Action == "advise") && json.Unmarshal(w.Body.Bytes(), &p) != nil {
 			t.Fatal("bad preview")
 		}
 		return p
@@ -323,6 +332,28 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		staleAlternate, liveAlternate = false, true
 		check("snapshot changed")
 		liveAlternate = false
+		t.Run("machine advice belongs to the displayed model and never writes a decision", func(t *testing.T) {
+			legacy, allowPreview = "AB12345678", true
+			defer func() { legacy, allowPreview = text, false }()
+			t.Setenv("GREPSTEIN_ADVISOR_URL", "https://advise.test/ai/v1/chat/completions")
+			t.Setenv("GREPSTEIN_ADVISOR_KEY", "compare-only")
+			t.Setenv("GREPSTEIN_ADVISOR_MODEL", "first")
+			p := request(route, nil, 200)
+			if p.Advisor != "first" || p.Binding == nil {
+				t.Fatal("advisor missing")
+			}
+			cmd := reviewCommand{Action: "advise", Advisor: p.Advisor, Version: version, Row: "42", Verification: p.Binding}
+			t.Setenv("GREPSTEIN_ADVISOR_MODEL", "second")
+			request(route, &cmd, 400)
+			cmd.Advisor = "second"
+			cmd.Row = "41"
+			request(route, &cmd, 409)
+			cmd.Row = "42"
+			advice := request(route, &cmd, 200)
+			if comparisons != 1 || advice.Advice != "Check the label." || commits != 0 || len(ledger) != 0 || advice.Verified {
+				t.Fatal("invalid advice or decision state")
+			}
+		})
 		t.Run("grounded alternate without receipt", func(t *testing.T) {
 			legacy, orphanAlternate = "Different reading", true
 			defer func() { legacy, orphanAlternate = text, false }()

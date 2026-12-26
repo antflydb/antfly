@@ -906,6 +906,35 @@ CPU/memory/disk through existing instance configuration and scale inference
 separately. Indexing large datasets and automatic large-corpus capacity selection
 are deferred; their raw originals can be preserved independently.
 
+### Handling reader retirement
+
+A retired reader can be [replaced in place](../../docs/design/artifact-pipeline-migrations.md#replacing-a-model-in-place).
+Leave reprocessing off to keep accepted pages. For a quality experiment use
+an isolated candidate, freeze the comparison manifests and advance a bounded
+job. Compare literal text, tables, citations and coverage against the serving
+generation. Keep an unqualified comparison generation advisory. A matching
+footer across all three readings cannot verify the interior of a page.
+A timeout while fetching the comparison is a read failure. Repeat that read
+against the same generation before deciding whether extraction needs work.
+
+### Optional transcript comparison in Admin
+
+A reviewer can request a second opinion on an unverified preserved candidate.
+Configure only the private Admin service with `GREPSTEIN_ADVISOR_URL` (a fixed
+HTTPS endpoint ending in `/ai/v1/chat/completions`), `GREPSTEIN_ADVISOR_MODEL`
+and a dedicated inference-only `GREPSTEIN_ADVISOR_KEY`. Leave them unset to
+disable the feature. Review data handling for that destination before enabling
+it. A model change applies to the next explicit comparison after rollout.
+Refresh an open review if its model or page has changed.
+
+The comparison sends the candidate and both reference transcripts to the
+configured service on request. It sends no page images, keys for reading the
+corpus, or human decisions. The server verifies the current page and review
+version and bounds input, response size, concurrency and duration. The
+result is an unverified checklist displayed as plain text. It never fills
+a correction, changes the review journal or queues OCR. Check the original
+and use the normal authenticated controls for a decision.
+
 ### Investigating incomplete OCR
 
 A manifest's `merge_status: converged` reports artifact publication, not OCR

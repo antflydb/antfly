@@ -19,8 +19,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -65,6 +67,7 @@ func TestQualificationReadLimits(t *testing.T) {
 			err   error
 			calls int
 		}{
+			{&net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}, 3},
 			{io.ErrUnexpectedEOF, 3}, {context.DeadlineExceeded, 3}, {&corpusHTTPError{StatusCode: 524}, 3},
 			{&corpusHTTPError{StatusCode: 409}, 1}, {&corpusHTTPError{StatusCode: 403}, 1},
 			{&corpusHTTPError{StatusCode: 429, RetryAfter: time.Minute}, 1}, {errCorpusResponseTooLarge, 1},

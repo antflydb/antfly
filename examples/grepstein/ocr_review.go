@@ -79,6 +79,7 @@ type reviewCommand struct {
 	Acknowledge          bool              `json:"acknowledge_difference,omitempty"`
 	Verification         *pageVerification `json:"verification,omitempty"`
 	Action               string            `json:"action"`
+	Advisor              string            `json:"advisor,omitempty"`
 	Version              string            `json:"version"`
 	Row                  string            `json:"row_version"`
 	Previous             string            `json:"previous"`
@@ -356,6 +357,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
 				response["verification"], response["text"] = candidate, transcript
+				if advisor, ok := configuredAdvisor(); ok && artifact == correctedUnits && !pending && !head.matches(candidate) {
+					response["advisor_model"] = advisor.model
+				}
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
 				if artifact == correctedUnits {
 					response["comparison"] = comparison
@@ -376,6 +380,28 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		decoder.DisallowUnknownFields()
 		if err != nil || !utf8.Valid(body) || decoder.Decode(&cmd) != nil || decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		if cmd.Action != "advise" && cmd.Advisor != "" {
+			http.Error(w, "Invalid review or source version", 400)
+			return
+		}
+		if cmd.Action == "advise" {
+			advisor, ok := configuredAdvisor()
+			if !ok || cmd.Advisor != advisor.model || artifact != correctedUnits || candidate == nil || cmd.Transcript != "" || len(cmd.Fragments) != 0 || cmd.Acknowledge || cmd.AcknowledgeDisplaced {
+				http.Error(w, "Review comparison unavailable", 400)
+				return
+			}
+			if pending || head.matches(candidate) || cmd.Version != doc.Version || cmd.Row != version || cmd.Previous != head.Event || !reflect.DeepEqual(cmd.Verification, candidate) {
+				conflict()
+				return
+			}
+			note, err := advisor.compare(readCtx, client, transcript, comparison)
+			if err != nil {
+				http.Error(w, "Review comparison unavailable", 502)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advice": note, "verification": candidate})
 			return
 		}
 		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||

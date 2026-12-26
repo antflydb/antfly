@@ -256,6 +256,29 @@ function reviewControls(side, original, page, version, pipeline) {
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
+      if (data.advisor_model && !data.verified) {
+        const note = document.createElement("pre");
+        note.style.whiteSpace = "pre-wrap";
+        button(verification, "Compare three transcripts with " + data.advisor_model, async () => {
+          if (id !== loadID) return;
+          note.textContent = "Comparing transcripts…";
+          try {
+            const {data: advice} = await request(suffix, {action:"advise", advisor:data.advisor_model, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            if (advice.model !== data.advisor_model || !advice.advice ||
+                advice.verification?.manifest_sha256 !== receipt.manifest_sha256 ||
+                advice.verification?.text_sha256 !== receipt.text_sha256) {
+              throw new Error("Transcript changed. Reload before comparing.");
+            }
+            note.textContent = "Unverified AI checklist · " + advice.model + "\n" + advice.advice;
+          } catch (err) {
+            if (id === loadID) note.textContent = err.message;
+          }
+        });
+        note.textContent = "Sends only these transcripts to the configured model. Check its suggestions against the original.";
+        verification.append(note);
+      }
       const help = document.createElement("p");
       help.textContent = data.comparison ?
         "Check the entire page against the original and both frozen readings. Correct missing text before verifying. Keep redactions intact." :
