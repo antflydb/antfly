@@ -905,14 +905,24 @@ def list_s3_retirement_versions(audit, scope, bucket, prefix):
     # Leave AWS CLI pagination enabled. A limiting --max-items or a delimiter
     # would make a historical copy disappear from the result.
     listing = audit("s3api", "list-object-versions", *scope, "--prefix", prefix)
-    if not isinstance(listing, dict) or any(
-        listing.get(field)
-        for field in (
-            "NextToken",
-            "NextKeyMarker",
-            "NextVersionIdMarker",
-            "IsTruncated",
-            "CommonPrefixes",
+    # The CLI can omit page metadata in its aggregate response. When
+    # present, require a complete listing of exactly the approved prefix.
+    if (
+        not isinstance(listing, dict)
+        or listing.get("Name", bucket) != bucket
+        or listing.get("Prefix", prefix) != prefix
+        or listing.get("IsTruncated", False) is not False
+        or listing.get("CommonPrefixes", []) != []
+        or any(
+            listing.get(field)
+            for field in (
+                "NextToken",
+                "NextKeyMarker",
+                "NextVersionIdMarker",
+                "KeyMarker",
+                "VersionIdMarker",
+                "Delimiter",
+            )
         )
     ):
         raise VerificationError("incomplete S3 version listing")
@@ -1190,6 +1200,11 @@ def verify_s3_retirement(audit, recover, args, partial=None):
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
         "delete_marker_count": len(markers),
+        "noncurrent_delete_markers": [
+            {"object_key": key, "version_id": version}
+            for (key, version), (latest,) in sorted(markers.items())
+            if not latest
+        ],
         "latest_versions": [
             {"object_key": key, "version_id": version, "delete_marker": deleted}
             for entries, deleted in ((versions, False), (markers, True))

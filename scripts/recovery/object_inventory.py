@@ -28,15 +28,17 @@ def object_observations(provider, report):
         # role distinct so two listings cannot swap heads undetected.
         for row in report["latest_versions"]:
             yield row["object_key"], "head", row["version_id"], row["delete_marker"]
+        for row in report.get("noncurrent_delete_markers", []):
+            yield row["object_key"], "marker", row["version_id"]
         for row in report["copies"]:
             yield row["object_key"], "copy", row["version_id"]
     else:
         for row in report["copies"]:
-            yield gcs_identity(row)
+            yield (*gcs_identity(row), row.get("deleted_at"))
 
 
 def conflicting_object_versions(reports):
-    """Require agreement on current and recoverable versions under every prefix."""
+    """Require agreement on heads, retained versions and deletions under each prefix."""
     buckets = {}
     for scope_id, (entry, report, _) in reports.items():
         provider = entry["audit"]

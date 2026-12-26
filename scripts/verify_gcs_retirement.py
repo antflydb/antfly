@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 from recovery.gcs_inventory import (
     SCOPE,
+    generation_state,
     identity,
     inventory_copies,
 )
@@ -53,22 +54,16 @@ def scan_objects(get, path, inventory, targets, soft_deleted):
     for item in pages(
         get, path, prefix=inventory["prefix"], fields=COPY_FIELDS, **mode
     ):
+        lifecycle = generation_state(item)
         if (
             item["bucket"] != inventory["bucket"]
-            or bool(item.get("softDeleteTime")) != soft_deleted
+            or (lifecycle["state"] == "soft_deleted") != soft_deleted
         ):
             raise ValueError("GCS returned a generation outside the requested listing")
-        state = (
-            "soft_deleted"
-            if soft_deleted
-            else "noncurrent"
-            if item.get("timeDeleted")
-            else "live"
-        )
         row = {
             "name": item["name"],
             "generation": item["generation"],
-            "state": state,
+            **lifecycle,
             "restore_token": item.get("restoreToken"),
             "kms_key_name": item.get("kmsKeyName"),
         }

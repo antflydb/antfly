@@ -2497,7 +2497,36 @@ class AwsEncryptionTest(unittest.TestCase):
                 report["latest_versions"],
                 [dict(object_key=object_key, version_id="v2", delete_marker=False)],
             )
-            for invalid in ({"Versions": listing["Versions"]}, {**listing, **live}):
+            history = dict(
+                live,
+                DeleteMarkers=[
+                    dict(Key=object_key, VersionId=version, IsLatest=False)
+                    for version in ("delete-2", "delete-1")
+                ],
+            )
+            status, report, _ = retire(
+                "--retiring-key", "unused", initial=history, final=history
+            )
+            self.assertEqual(status, 0)
+            self.assertEqual(report["delete_marker_count"], 2)
+            self.assertEqual(
+                report["noncurrent_delete_markers"],
+                [
+                    dict(object_key=object_key, version_id=version)
+                    for version in ("delete-1", "delete-2")
+                ],
+            )
+            for invalid in (
+                {"Versions": listing["Versions"]},
+                {**listing, **live},
+                dict(live, Name="wrong"),
+                dict(live, Prefix="elsewhere/"),
+                dict(live, IsTruncated=0),
+                dict(live, CommonPrefixes=None),
+                dict(live, KeyMarker="resume"),
+                dict(live, VersionIdMarker="resume"),
+                dict(live, Delimiter="/"),
+            ):
                 status, report, _ = retire(
                     "--retiring-key", "unused", initial=invalid, final=invalid
                 )

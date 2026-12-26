@@ -1392,6 +1392,31 @@ def test_overlapping_prefixes_bind_provider_versions(
             version_id="deleted", delete_marker=True
         ),
         lambda r: r.update(delete_marker_count=-1),
+        lambda r: r.update(delete_marker_count=1),
+        lambda r: r.update(noncurrent_delete_markers=None),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/backup", version_id="pinned")
+            ],
+        ),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/unknown", version_id="m")
+            ],
+        ),
+        lambda r: r.update(
+            delete_marker_count=2,
+            noncurrent_delete_markers=[dict(object_key="vault/backup", version_id="m")]
+            * 2,
+        ),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/backup", version_id="m", delete_marker=False)
+            ],
+        ),
         lambda r: r.pop("pending_multipart_uploads"),
         lambda r: r.update(pending_multipart_uploads=False),
         lambda r: r.update(pending_multipart_uploads=1),
@@ -1512,6 +1537,50 @@ def test_overlapping_inventories_require_complete_history(
         ]
 
 
+@pytest.mark.parametrize("change", [None, "missing", "replacement", "same_as_head"])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_overlapping_s3_historical_markers(inventories, tmp_path, change, deleted):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == "s3")
+    scope = deepcopy(parent)
+    scope.update(id="nested", report="nested.json", inventory="nested.inventory")
+    plan["scopes"].append(scope)
+    report = reports["s3"]
+    if deleted:
+        report["latest_versions"][0].update(version_id="latest", delete_marker=True)
+    report.update(
+        delete_marker_count=2 + int(deleted),
+        noncurrent_delete_markers=[
+            dict(object_key="vault/backup", version_id=version)
+            for version in ("older", "recent")
+        ],
+    )
+    nested = reports["nested"] = deepcopy(report)
+    inventory = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    inventory["prefix"] = scope["scope"]["prefix"] = nested["prefix"] = "vault/b"
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = nested["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    markers = nested["noncurrent_delete_markers"]
+    markers.reverse()
+    if change == "missing":
+        markers.pop()
+        nested["delete_marker_count"] -= 1
+    elif change == "replacement":
+        markers[0]["version_id"] = "different"
+    elif change == "same_as_head":
+        markers[0]["version_id"] = nested["latest_versions"][0]["version_id"]
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == (
+        evidence.CLEAR if change is None else evidence.UNVERIFIED
+    )
+    assert ("dependency_manifest" in result) == (change is None)
+    if change in ("missing", "replacement"):
+        assert result["fleet"]["unverified_scopes"] == ["s3", "nested"]
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
     plan, reports, write, now = inventories
@@ -1543,6 +1612,7 @@ def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
         ("soft_deleted", {"bucket_created_at": "2026-03-02T00:00:00Z"}, {}, True),
         ("soft_deleted", {"bucket_metageneration": "4"}, {}, True),
         ("soft_deleted", {}, {"state": "noncurrent"}, True),
+        ("soft_deleted", {}, {"deleted_at": "2026-05-03T09:00:00Z"}, True),
         ("soft_deleted", {}, {"metageneration": "6"}, True),
         ("soft_deleted", {}, {"size_bytes": 1025}, True),
         ("soft_deleted", {}, {"generation": "13", "size_bytes": 1025}, True),
@@ -7543,6 +7613,7 @@ def pin_gcs_recovery(
         },
         object=source["name"],
         generation=source["generation"],
+        state=source["state"],
         metageneration=source["metageneration"],
         kms_key_name=source["kms_key_name"],
         archive=archive,

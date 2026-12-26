@@ -2589,6 +2589,10 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
         or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
         or report["object"] != copy["name"]
         or report["generation"] != copy["generation"]
+        or report["state"] != copy["state"]
+        or ("deleted_at" in report) != (copy["state"] == "noncurrent")
+        or ("deleted_at" in report) != ("deleted_at" in copy)
+        or report.get("deleted_at") != copy.get("deleted_at")
         or report["metageneration"] != copy["metageneration"]
         or not GCS_NUMBER.fullmatch(report["metageneration"])
         or report["kms_key_name"] != copy["kms_key_name"]

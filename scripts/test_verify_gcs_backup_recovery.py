@@ -776,6 +776,9 @@ def test_recover_pinned_generation_with_packaged_antfly(
         == 0
     )
     successor = json.loads(capsys.readouterr().out)
+    assert report["state"] == "live" and "deleted_at" not in report
+    assert successor["state"] == "noncurrent"
+    assert successor["deleted_at"] == provider.changes["timeDeleted"]
     assert successor["archive"] == report["archive"]
     recovered = successor["lite_restore"]["file_protection"]
     assert recovered["documents"] == len(documents)

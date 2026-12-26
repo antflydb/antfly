@@ -16,11 +16,38 @@
 """GCS generation identity and retained copy inventory."""
 
 import re
+from datetime import datetime
 
 from .retirement_targets import NUMBER
 
 
 SCOPE = ("project_number", "bucket", "prefix")
+
+
+def _deletion_time(value):
+    # Keep the provider's full precision when comparing two observations.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z",
+        value,
+    ):
+        raise ValueError("invalid GCS deletion time")
+    datetime.fromisoformat(value)
+    return value
+
+
+def generation_state(item):
+    """Preserve the deletion event that selected the provider's generation state."""
+    if "softDeleteTime" in item:
+        return {
+            "state": "soft_deleted",
+            "deleted_at": _deletion_time(item["softDeleteTime"]),
+        }
+    if "timeDeleted" in item:
+        return {
+            "state": "noncurrent",
+            "deleted_at": _deletion_time(item["timeDeleted"]),
+        }
+    return {"state": "live"}
 
 
 def identity(row):
@@ -39,6 +66,10 @@ def identity(row):
         )
     ):
         raise ValueError("invalid GCS generation identity")
+    if "deleted_at" in row:
+        if state == "live":
+            raise ValueError("live GCS generation has a deletion time")
+        _deletion_time(row["deleted_at"])
     return name, generation, token or "", state
 
 

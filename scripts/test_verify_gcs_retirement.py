@@ -255,6 +255,8 @@ def test_incomplete_coverage_blocks_retirement(
         "key",
         "metadata",
         "soft_token",
+        "soft_time",
+        "noncurrent_time",
         "size",
         "deadline",
         "stable",
@@ -287,6 +289,10 @@ def test_second_listing_reconciles_generations_without_bucket_change(
                     versions[0]["metageneration"] = "3"
                 elif change == "soft_token":
                     soft[0]["restoreToken"] = "different"
+                elif change == "soft_time":
+                    soft[0]["softDeleteTime"] = "2026-05-03T09:00:01.001Z"
+                elif change == "noncurrent_time":
+                    versions[0]["timeDeleted"] = "2026-05-02T09:00:00.001Z"
                 elif change == "size":
                     versions[0]["size"] = "26"
                 elif change == "deadline":
@@ -395,6 +401,8 @@ def archive_plan(provider, tmp_path, capsys):
                 "credential_source": "google_application_default",
                 "object": NAME,
                 "generation": generation,
+                "state": copy["state"],
+                **({"deleted_at": versions[0]["timeDeleted"]} if index == 0 else {}),
                 "metageneration": copy["metageneration"],
                 "kms_key_name": NEXT,
                 "archive": {
@@ -475,6 +483,31 @@ def test_gcs_archive_recovery_checks_noncurrent_wrapping_keys(archive_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
+@pytest.mark.parametrize(
+    "fault", ["now_live", "different_time", "missing", "null", "malformed"]
+)
+def test_gcs_noncurrent_receipt_requires_the_audited_deletion(archive_plan, fault):
+    _, audit, reports, publish, now = archive_plan
+    receipt = reports[0]
+    receipt["archive"]["wrapping_key_id"] = "current"
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    if fault == "now_live":
+        receipt["state"] = "live"
+        del receipt["deleted_at"]
+    elif fault == "different_time":
+        receipt["deleted_at"] = "2026-05-02T09:00:00.001Z"
+    elif fault in ("missing", "null"):
+        del receipt["deleted_at"]
+        del audit["copies"][0]["deleted_at"]
+        if fault == "null":
+            receipt["deleted_at"] = None
+    else:
+        audit["copies"][0]["deleted_at"] = receipt["deleted_at"] = "bad-date"
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
 def test_gcs_retiring_cipher_requires_recovery_of_each_generation(archive_plan):
     plan, _, reports, publish, now = archive_plan
     scope = plan["scopes"][0]
@@ -518,6 +551,9 @@ def test_gcs_provider_listing_cannot_clear_archive_cipher(archive_plan):
         lambda r: r.update(bucket_created_at="2026-05-02T09:00:00Z"),
         lambda r: r.update(bucket_metageneration="5"),
         lambda r: r.update(generation="1"),
+        lambda r: r.pop("state"),
+        lambda r: r.update(state="noncurrent", deleted_at="2026-05-02T09:00:00Z"),
+        lambda r: r.update(deleted_at="2026-05-02T09:00:00Z"),
         lambda r: r.update(metageneration="8"),
         lambda r: r.update(object="tenant/other"),
         lambda r: r.update(kms_key_name=OLD),
