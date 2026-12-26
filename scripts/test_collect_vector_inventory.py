@@ -2424,3 +2424,64 @@ def test_detached_manifest_replays_local_sequence_evidence(tmp_path, fault):
         checkpoint["sequence"] = 29
     with pytest.raises(ValueError, match="secondary index"):
         check()
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_graph_inventory_reconciles_each_primary_and_retained_generation(
+    tmp_path, sealed
+):
+    from recovery.encrypted_indexes import verify_graph_inventory
+
+    a, b = (tmp_path / voter / "table-db" for voter in ("a", "b"))
+    shadow = b / ".repair-shadow-1-0"
+    frozen = b / ("frozen-archive-" + "ab" * 32)
+    rows = []
+
+    def lane(root, direction):
+        store = root / "indexes/links" / direction
+        store.mkdir(parents=True)
+        if sealed:
+            (store / "manifest.bin").write_bytes(b"AFDMCK04" + bytes(56))
+            item = dict(format="directory_index_checkpoint", path=str(store))
+        else:
+            marker = store / "wal.protection"
+            marker.write_bytes(bytes(64))
+            item = dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                path=str(marker),
+                sequence=0,
+                manifest_id=0,
+            )
+        rows.append(
+            dict(
+                **item,
+                index_name="links",
+                lsm_scope="graph_" + direction,
+                envelope=str((b if root == shadow else root) / "directory.key"),
+            )
+        )
+
+    lane(a, "forward")
+    lane(a, "reverse")
+    lane(b, "forward")
+    lane(shadow, "reverse")
+    with pytest.raises(ValueError, match="paired graph"):
+        verify_graph_inventory([a, b], rows)
+    lane(b, "reverse")
+    lane(frozen, "forward")
+    lane(frozen, "reverse")
+    with pytest.raises(ValueError, match="missing retained"):
+        verify_graph_inventory([a, b], rows)
+    rows.append(dict(format="directory_key", path=str(frozen / "directory.key")))
+    verify_graph_inventory([a, b], rows)
+    for i, row in enumerate(rows[:-1]):
+        changed = rows.copy()
+        changed.pop(i)
+        with pytest.raises(ValueError, match="missing retained"):
+            verify_graph_inventory([a, b], changed)
+        with pytest.raises(ValueError, match="unexpected graph"):
+            verify_graph_inventory([a, b], rows + [row])
+    rows[-2]["envelope"] = str(b / "directory.key")
+    with pytest.raises(ValueError, match="unexpected graph"):
+        verify_graph_inventory([a, b], rows)

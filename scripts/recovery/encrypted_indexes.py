@@ -447,6 +447,68 @@ def verify_graph_files(binary, primary, owner, ring, name="links"):
         raise ValueError("graph directions belong to different generations")
 
 
+def verify_graph_inventory(primaries, copies, name="links"):
+    """Reconcile stopped graph generations, including incomplete repair shadows."""
+    primaries = set(primaries)
+    owners = set(primaries)
+    files = {}
+    for primary in primaries:
+        if any(parent in primaries for parent in primary.parents):
+            continue
+        for root in primary.rglob("indexes/*"):
+            if root.name != name:
+                continue
+            if not stat.S_ISDIR(root.lstat().st_mode):
+                raise ValueError(f"unexpected graph root: {root}")
+            owners.add(_index_owner(root, primaries))
+            for path in root.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError(f"unexpected graph link: {path}")
+                if not path.is_dir():
+                    files[path] = recovery_generation(path)[1]
+
+    expected = {}
+    directions = {}
+    for owner, path, identity in secondary_members(files, owners):
+        expected[path] = (owner, identity)
+        if identity["format"] in (
+            "directory_manifest_artifact",
+            "directory_index_checkpoint",
+        ):
+            root = (
+                path
+                if identity["format"] == "directory_index_checkpoint"
+                else path.parent
+            )
+            if root.name in ("forward", "reverse"):
+                directions.setdefault((owner, root.parent), set()).add(
+                    identity["lsm_scope"]
+                )
+
+    complete = {
+        owner
+        for (owner, _), lanes in directions.items()
+        if lanes == {"graph_forward", "graph_reverse"}
+    }
+    if primaries - complete:
+        raise ValueError("missing paired graph directions on a primary")
+    retained = {owner / "directory.key" for owner in owners - primaries}
+    for row in copies:
+        if "disposition" in row:
+            continue
+        if row.get("format") == "directory_key":
+            retained.discard(Path(row["path"]))
+        if row.get("index_name") != name:
+            continue
+        path = Path(row["path"])
+        entry = expected.pop(path, None)
+        if entry is None or Path(row["envelope"]) != entry[0] / "directory.key":
+            raise ValueError(f"unexpected graph member or envelope: {path}")
+        _require_fields(row, path, **entry[1])
+    if retained or expected:
+        raise ValueError("missing retained graph envelope or member")
+
+
 def _text_generations(primaries, name):
     for primary in primaries:
         if any(p in primaries for p in primary.parents):

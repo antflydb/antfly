@@ -121,6 +121,7 @@ with pytest.MonkeyPatch.context() as patch:
         GraphEdge,
         verify_dense_postings,
         verify_graph_files,
+        verify_graph_inventory,
         verify_index_lsm,
         verify_index_repair,
         verify_leann_files,
@@ -10253,13 +10254,7 @@ def _assert_graph_and_text_inventory(copies):
     }
     assert primaries
     verify_text_inventory(primaries, copies)
-    assert {
-        row["lsm_scope"]
-        for row in copies
-        if row.get("index_name") == "links"
-        and row["format"]
-        in ("directory_manifest_artifact", "directory_index_checkpoint")
-    } == {"graph_forward", "graph_reverse"}
+    verify_graph_inventory(primaries, copies)
 
 
 def _audit_rotated_copies(
