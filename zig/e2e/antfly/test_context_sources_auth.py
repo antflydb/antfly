@@ -5302,6 +5302,58 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
         revoke.clear()
         assert run(bearer=bearer).json()["generation"] == answer
 
+        if ranked:
+            # The bearer predates role membership. Keep the key and both
+            # table grants intact while narrowing the foreign source alone.
+            # The public returned document is still independently readable.
+            owner = f"/auth/v1/users/{reader}"
+            role = "role:answer-source"
+            policy = f"/auth/v1/subjects/{role}/row-filters/{resource}"
+            api.post(f"{owner}/roles", {"role": role})
+            assert api.get(f"{owner}/roles") == [role]
+            assert run(bearer=bearer).json()["generation"] == answer
+            restrictions = []
+
+            def restrict_source(payload):
+                result = reply(payload)
+                api.put(policy, {"term": {"title": "different"}})
+                restrictions.append(True)
+                return result
+
+            def replace_source(payload):
+                # Restoring the exact inherited policy before delivery must
+                # not resurrect a model response from a previous revision.
+                result = restrict_source(payload)
+                api.delete(policy)
+                return result
+
+            for stream in (False, True):
+                generator.reply = restrict_source
+                restrictions.clear()
+                with run(stream, bearer=bearer) as changed:
+                    check_blocked(changed, stream)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                assert api.get(f"{owner}/row-filters") == []
+                public = requests.get(
+                    api.url + "/tables/answers/documents/doc:a?fields=body",
+                    headers=bearer,
+                    timeout=15,
+                )
+                assert public.status_code == 200, public.text
+                assert public.json()["body"] == document["body"]
+                # Both credential paths must stop before another model call.
+                for headers in (bearer, None):
+                    check_blocked(run(bearer=headers), False)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                api.delete(policy)
+                generator.reply = replace_source
+                restrictions.clear()
+                with run(stream, bearer=bearer) as changed:
+                    check_blocked(changed, stream)
+                assert restrictions == [True] and not generator.errors, generator.errors
+                generator.reply = reply
+                assert run(bearer=bearer).json()["generation"] == answer
+
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
