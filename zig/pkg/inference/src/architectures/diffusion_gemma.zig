@@ -3176,6 +3176,146 @@ fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !
     for (data) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
+test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, compareSourceVisionOptions);
+}
+
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+const SourceVisionRows = struct {
+    image: []f32,
+    video: []f32,
+
+    fn deinit(self: SourceVisionRows, allocator: std.mem.Allocator) void {
+        allocator.free(self.image);
+        allocator.free(self.video);
+    }
+};
+
+/// The committed invoice and the four-second counting clip (or
+/// `ANTFLY_GEMMA4_VIDEO_TEST_CLIP`) through the source-arithmetic tower.
+fn projectSourceVision(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: *@import("gemma4_projector.zig").ProjectorStore) !SourceVisionRows {
+    const vision = @import("gemma4_projector.zig");
+    var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+    defer image.deinit();
+    const clip = if (@import("antfly_platform").env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP")) |path|
+        try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(16 * 1024 * 1024))
+    else
+        try allocator.dupe(u8, @embedFile("../testdata/video/counting-1fps-4s.mp4"));
+    defer allocator.free(clip);
+    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, clip);
+    defer video.deinit();
+    const video_rows = try cb.toFloat32(video.images.embeddings, allocator);
+    errdefer allocator.free(video_rows);
+    return .{ .image = try allocator.dupe(f32, image.embeddings), .video = video_rows };
+}
+
+/// Words that differ from `expected` and the relative L2 of the difference.
+fn wordDifference(actual: []const f32, expected: []const f32) struct { different: usize, relative_l2: f64 } {
+    std.debug.assert(actual.len == expected.len);
+    var different: usize = 0;
+    var delta: f64 = 0;
+    var norm: f64 = 0;
+    for (actual, expected) |x, y| {
+        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) different += 1;
+        const d = @as(f64, x) - y;
+        delta += d * d;
+        norm += @as(f64, y) * y;
+    }
+    return .{ .different = different, .relative_l2 = if (norm == 0) 0 else @sqrt(delta / norm) };
+}
+
+fn reportSourceVision(name: []const u8, actual: SourceVisionRows, baseline: SourceVisionRows) bool {
+    const image = wordDifference(actual.image, baseline.image);
+    const video = wordDifference(actual.video, baseline.video);
+    std.debug.print("DiffusionGemma source vision {s}: invoice {d}/{d} words differ (relative L2 {d:.6}), clip {d}/{d} (relative L2 {d:.6})\n", .{ name, image.different, actual.image.len, image.relative_l2, video.different, actual.video.len, video.relative_l2 });
+    if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE")) |path| reference: {
+        var reader = @import("../models/safetensors.zig").MMapReader.openFileAbsolute(std.testing.allocator, path) catch break :reference;
+        defer reader.deinit();
+        var expected = reader.readTensor("embeddings") catch break :reference;
+        defer expected.deinit();
+        if (expected.asFloat32().len == actual.image.len)
+            std.debug.print("DiffusionGemma source vision {s}: invoice against the checkpoint reference, relative L2 {d:.6}\n", .{ name, wordDifference(actual.image, expected.asFloat32()).relative_l2 });
+    }
+    return image.different == 0 and video.different == 0;
+}
+
+/// Source vision switches whose effect on the projected bits the test reports.
+const source_vision_options = [_][:0]const u8{
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_DEFER_VISION_PROBABILITY_ROUND",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT",
+};
+
+/// The tower with resident BF16 matrices (first request uploads, second
+/// borrows) must give the per-request F32 path's bits exactly. Each attention
+/// switch is reported against the same baseline.
+fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const previous = arithmetic.setResidentText(true);
+    defer _ = arithmetic.setResidentText(previous);
+    var saved: [source_vision_options.len]?[:0]u8 = @splat(null);
+    defer for (source_vision_options, saved) |name, value| {
+        if (value) |owned| {
+            _ = setenv(name.ptr, owned.ptr, 1);
+            allocator.free(owned);
+        }
+    };
+    for (source_vision_options, &saved) |name, *value| {
+        if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeZ(u8, current);
+        _ = unsetenv(name.ptr);
+    }
+
+    const baseline = baseline: {
+        const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+        defer store.close();
+        try std.testing.expect(store.diffusion_source);
+        break :baseline try projectSourceVision(cb, allocator, store);
+    };
+    defer baseline.deinit(allocator);
+    _ = reportSourceVision("per-request F32 weights (baseline)", baseline, baseline);
+
+    const cache_was_enabled = compute.gemma4.projector_cache_enabled;
+    const ceiling = compute.gemma4.projector_weight_ceiling;
+    defer {
+        compute.gemma4.projector_cache_enabled = cache_was_enabled;
+        compute.gemma4.projector_weight_ceiling = ceiling;
+    }
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    compute.gemma4.projector_cache_enabled = true;
+    compute.gemma4.projector_weight_ceiling = store.fileBytes() + (64 << 20);
+    store.cuda_resident_bf16_vision = true;
+    const hits = compute.gemma4.projector_weight_hits;
+    for ([_][]const u8{ "resident BF16 weights, first request", "resident BF16 weights, second request" }) |name| {
+        const rows = try projectSourceVision(cb, allocator, store);
+        defer rows.deinit(allocator);
+        try std.testing.expect(reportSourceVision(name, rows, baseline));
+    }
+    // The second request borrowed every matrix the first one uploaded.
+    try std.testing.expect(compute.gemma4.projector_weight_hits > hits);
+    try std.testing.expect(compute.gemma4.projector_weight_bytes > 1 << 30);
+
+    for (source_vision_options) |name| {
+        _ = setenv(name.ptr, "1", 1);
+        defer _ = unsetenv(name.ptr);
+        const rows = try projectSourceVision(cb, allocator, store);
+        defer rows.deinit(allocator);
+        _ = reportSourceVision(name, rows, baseline);
+    }
+}
+
 test "DiffusionGemma image conditioned first refinement" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_IMAGE_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareInvoiceRefinement);

@@ -257,6 +257,23 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.device.deinit(self.allocator) else self.device.deinit();
         }
 
+        /// The vision tower keeps one copy of its weights on the device, as the
+        /// projector stores them (BF16 matrices), and every image or video
+        /// request borrows them instead of uploading and widening the
+        /// projector again. The source linear consumes a BF16 matrix as it
+        /// would its packed F32 copy, so the tower's output bits do not
+        /// change. `ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE=0` restores the
+        /// per-request F32 upload.
+        fn configureResidentVision(device: *Device, projector: *projector_mod.ProjectorStore) void {
+            if (comptime backend_kind != .cuda) @compileError("CUDA only");
+            if (!projector.diffusion_source or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE", true)) return;
+            device.gemma4.projector_cache_enabled = true;
+            projector.cuda_resident_bf16_vision = true;
+            // Small F32 tensors (norms, the patch matrix) are widened, so leave
+            // room for them above the file's own bytes.
+            device.gemma4.projector_weight_ceiling = @max(device.gemma4.projector_weight_ceiling, projector.fileBytes() +| (64 << 20));
+        }
+
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
             return loadWithHostAdmission(a, manifest, null, false, true);
         }
@@ -297,21 +314,15 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
-                // Opt-in: keep the vision tower's uploaded matrices on the
-                // device across requests (up to the cache's 1 GiB ceiling)
-                // instead of uploading the projector on every image or video
-                // request. It holds that memory between requests, and its
-                // speed was not measured, so it is not the default.
-                if (comptime backend_kind == .cuda) {
-                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE"))
-                        self.device.gemma4.projector_cache_enabled = true;
-                }
+                if (comptime backend_kind == .cuda) configureResidentVision(&self.device, self.projector.?);
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
             errdefer if (self.source_provider) |*provider| provider.close();
             if (self.source_provider) |*provider| try provider.activate();
             defer if (self.source_provider) |*provider| provider.deactivate();
+            const previous_site = enterMemorySite(.weights);
+            defer _ = enterMemorySite(previous_site);
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
             return self.asSession();
         }
@@ -352,6 +363,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             var cb = self.device.computeBackend();
             cb.execution_control = control;
             diffusion.model.tracePhase("begin", "media_projection");
+            const previous_site = enterMemorySite(.media_encoder);
+            defer _ = enterMemorySite(previous_site);
             var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
             defer if (images) |*rows| rows.deinit();
             if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
@@ -371,6 +384,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const final_ids = video_ids orelse prompt;
             if (final_ids.len > reserved) return error.PromptTooLong;
             prompt_count.* = final_ids.len;
+            _ = enterMemorySite(.kv_cache);
             var request = try diffusion.TextRequest.init(a, &cb, &self.weights, final_ids, 17, controlled);
             defer request.deinit();
             const features = if (images) |*rows| rows.promptRows() else if (clip) |*v| v.images.promptRows() else null;
@@ -380,6 +394,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 .end_id = try multimodal.singleTokenId(a, tokenizer, "<image|>"),
                 .rows = rows,
             };
+            _ = enterMemorySite(.generation);
             return diffusion.generate(&request, limit, stops, .{});
         }
 
@@ -412,6 +427,14 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.allocator.destroy(self);
         }
     };
+}
+
+/// Labels this thread's device allocations for the CUDA memory breakdown
+/// (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN`); no effect on allocation.
+const MemorySite = if (@import("build_options").enable_cuda) @import("../ops/cuda/allocation_ledger.zig").Site else enum { unattributed, weights, kv_cache, media_encoder, prompt_prefill, generation, workspace };
+fn enterMemorySite(site: MemorySite) MemorySite {
+    if (comptime @import("build_options").enable_cuda) return @import("../ops/cuda/allocation_ledger.zig").enterSite(site);
+    return site;
 }
 
 const generation = @import("../pipelines/generation.zig");

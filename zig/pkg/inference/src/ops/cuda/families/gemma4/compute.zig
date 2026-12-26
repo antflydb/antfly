@@ -207,6 +207,9 @@ pub const State = struct {
     projector_residual_terms: usize = 3,
     projector_weights: std.StringHashMapUnmanaged(*CudaTensor) = .empty,
     projector_weight_bytes: usize = 0,
+    /// Most bytes the retained projector matrices may hold. A model that
+    /// keeps its whole tower resident raises it to one copy of its projector.
+    projector_weight_ceiling: usize = 1024 * 1024 * 1024,
     projector_weight_count: usize = 0,
     projector_weight_hits: usize = 0,
     projector_weight_misses: usize = 0,
@@ -722,7 +725,7 @@ pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: C
         (source.dtype != .f32 and source.dtype != .f16 and source.dtype != .bf16)) return;
     for (source.auxiliary_leases) |lease| if (lease != null) return;
     const bytes = std.math.mul(usize, source.elem_count, source.dtype.byteSize()) catch return;
-    const ceiling = 1024 * 1024 * 1024;
+    const ceiling = self.gemma4.projector_weight_ceiling;
     if (bytes == 0 or bytes != source.buffer.len or bytes != source.buffer.allocation_bytes or
         source.buffer.allocation_token == null or self.gemma4.projector_weight_bytes > ceiling or
         bytes > ceiling - self.gemma4.projector_weight_bytes or self.gemma4.projector_weight_count >= 2048) return;

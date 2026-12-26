@@ -1001,6 +1001,12 @@ pub const ProjectorStore = struct {
     /// copying and preparing every matrix again for each media request.
     provider_slot_sources: bool = false,
     source_identities: std.StringHashMapUnmanaged(u64) = .empty,
+    /// Set by a CUDA model that keeps this store open for its lifetime with
+    /// the backend's projector weight cache on: the source-arithmetic tower
+    /// uploads each BF16 matrix once, as stored, and every request borrows
+    /// it. The source linear packs F32 weights to BF16 before its GEMM, so a
+    /// stored BF16 matrix gives the same bits without the widened copy.
+    cuda_resident_bf16_vision: bool = false,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1015,6 +1021,14 @@ pub const ProjectorStore = struct {
         self.diffusion_checkpoint = true;
         self.diffusion_source = @import("diffusion_gemma_arithmetic.zig").cudaEnabled();
         return self;
+    }
+
+    /// Bytes of the projector file: the bound for one device copy of its
+    /// weights as stored.
+    pub fn fileBytes(self: *const ProjectorStore) usize {
+        if (self.gguf.mmap_region) |region| return region.data.len;
+        if (self.gguf.owned_bytes) |bytes| return bytes.len;
+        return 0;
     }
 
     pub fn close(self: *ProjectorStore) void {
@@ -1130,7 +1144,7 @@ const ProjectorWeights = struct {
         const key = std.fmt.bufPrint(&key_buffer, "projector:{d}:{d}:{d}:{s}", .{ owner.cache_identity, dims[0], dims[1], name }) catch return null;
         if (try compute.borrowGemma4ProjectorWeight(key)) |weight| return weight;
         const weight = if (linear_shape) |shape|
-            try loadLinearWeightCt(self.cb, self.allocator, gguf, name, shape[0], shape[1])
+            try loadProjectorLinearWeight(self.cb, self.allocator, gguf, name, shape[0], shape[1], owner.cuda_resident_bf16_vision and self.diffusionSource())
         else
             try loadWeightCt(self.cb, self.allocator, gguf, name);
         compute.retainGemma4ProjectorWeight(key, weight);
