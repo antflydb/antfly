@@ -1204,10 +1204,34 @@ def slow_operation_summary(stream, *, pair_commit=False):
                 sample.update(
                     {
                         "commit_" + key: commit[key]
-                        for key in (*COMMIT_FIELDS, "delivery_ack_ns")
+                        for key in (
+                            *COMMIT_FIELDS,
+                            "delivery_ack_ns",
+                            "delivery_window_ns",
+                            "delivery_rediscovery_ns",
+                        )
                         if type(commit.get(key)) is int and 0 <= commit[key] < 2**64
                     }
                 )
+                tail = commit.get("delivery_tail")
+                if isinstance(tail, dict):
+                    sample["delivery_tail"] = {
+                        key: tail[key]
+                        for key in (
+                            "shard",
+                            "queued_ns",
+                            "wall_ns",
+                            "cpu_ns",
+                            "local_apply_ns",
+                            "proposal_wait_ns",
+                            "proposal_hold_ns",
+                            "route_lookup_ns",
+                            "index_wait_ns",
+                            "sync_ns",
+                            "backend_ns",
+                        )
+                        if type(tail.get(key)) is int and 0 <= tail[key] < 2**64
+                    }
             worst[op] = sample
             if pair_commit and op in ("transaction_commit", "write"):
                 paired_ids[op] = event.get("statement_id")

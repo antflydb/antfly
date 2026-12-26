@@ -26,8 +26,13 @@ const IoCounters = struct {
     wal_lock_ns: u64 = 0,
     wal_append_ns: u64 = 0,
     append_fsync_ns: u64 = 0,
+    raft_apply_wait_ns: u64 = 0,
+    proposal_wait_ns: u64 = 0,
+    proposal_hold_ns: u64 = 0,
+    route_lookup_ns: u64 = 0,
+    index_wait_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v1", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v2", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -286,7 +291,27 @@ pub const Inline = struct {
 /// Durations are exclusive laps on one coordinator. A missing lap means
 /// its boundary was never reached. The tail includes early returns and
 /// cleanup, even after a decision has been made durable.
+// One worker observation. Never add these nested costs to the outer
+// phase or combine the CPU time of one worker with another's wall time.
+pub const Delivery = struct {
+    shard: u64,
+    queued_ns: u64,
+    wall_ns: u64,
+    cpu_ns: ?u64,
+    local_apply_ns: ?u64,
+    proposal_wait_ns: ?u64 = null,
+    proposal_hold_ns: ?u64 = null,
+    route_lookup_ns: ?u64 = null,
+    index_wait_ns: ?u64 = null,
+    sync_ns: ?u64,
+    backend_ns: ?u64,
+};
+
 pub const Commit = struct {
+    delivery_tail: ?Delivery = null,
+    delivery_window_ns: u64 = 0,
+    delivery_rediscovery_ns: u64 = 0,
+
     participants: usize = 0,
     route_ns: ?u64 = null,
     begin_coordinator_ns: ?u64 = null,
@@ -324,6 +349,23 @@ pub const Span = struct {
 
     pub fn begin(op: metrics.Operation) Span {
         return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs(), .io_start = WorkerIo.get().*, .backend_start = lockWaitTotal() };
+    }
+
+    pub fn delivery(self: Span, group: u64, submitted: u64, end: u64) Delivery {
+        const same = self.thread == std.Thread.getCurrentId();
+        return .{
+            .shard = group,
+            .queued_ns = self.start_ns -| submitted,
+            .wall_ns = end -| self.start_ns,
+            .cpu_ns = if (same and self.cpu != null) if (time.threadCpuNs()) |cpu| cpu -| self.cpu.? else null else null,
+            .local_apply_ns = self.ioElapsed(.raft_apply_wait_ns),
+            .proposal_wait_ns = self.ioElapsed(.proposal_wait_ns),
+            .proposal_hold_ns = self.ioElapsed(.proposal_hold_ns),
+            .route_lookup_ns = self.ioElapsed(.route_lookup_ns),
+            .index_wait_ns = self.ioElapsed(.index_wait_ns),
+            .sync_ns = self.ioElapsed(.append_fsync_ns),
+            .backend_ns = if (same) lockWaitTotal() -% self.backend_start else null,
+        };
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {

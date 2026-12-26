@@ -1496,6 +1496,8 @@ pub const HostedParticipantWorker = struct {
         var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0, .parent = cancellation };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
         var route: table_router.GroupRoute = selected: {
+            const timer = CommitTelemetry.IoTimer.begin();
+            defer timer.end(.route_lookup_ns);
             const replicated = if (req.route_fence) |fence| fence.route.execution == .replicated else true;
             if (replicated and req.restore_staging_scope == null and req.status == .committed and
                 (req.sync_level == .full_index or req.sync_level == .enrichments))
@@ -3207,6 +3209,9 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
 }
 
 const ParticipantFanoutSlot = struct {
+    submitted_ns: u64 = 0,
+    finished_ns: u64 = 0,
+    delivery: ?CommitTelemetry.Delivery = null,
     err: ?anyerror = null,
     acknowledgement_err: ?anyerror = null,
     acknowledgement_ready: bool = false,
@@ -5006,6 +5011,11 @@ const ResolveFollowerFanoutTask = struct {
         cancellation: db_mod.types.CancellationToken,
         slot: *ParticipantFanoutSlot,
     ) void {
+        const span = if (slot.submitted_ns != 0) CommitTelemetry.Span.begin(.transaction_commit) else null;
+        defer if (span) |capture| {
+            slot.finished_ns = platform_time.monotonicNs();
+            slot.delivery = capture.delivery(participant.group_id, slot.submitted_ns, slot.finished_ns);
+        };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
@@ -5042,6 +5052,28 @@ const ResolveFollowerFanoutTask = struct {
     }
 };
 
+// Called only after joining the window, before any slot can be reset
+// for route rediscovery. Retain the last finisher of the longest window.
+fn observeDeliveryWindow(stats: *CommitTelemetry.Commit, slots: []const ParticipantFanoutSlot, start: u64) void {
+    for (slots) |slot| {
+        const sample = slot.delivery orelse continue;
+        const elapsed = slot.finished_ns -| start;
+        if (elapsed <= stats.delivery_window_ns) continue;
+        stats.delivery_window_ns = elapsed;
+        stats.delivery_tail = sample;
+    }
+}
+
+test "distributed txn keeps last finisher and its own nested timings across windows" {
+    var stats: CommitTelemetry.Commit = .{};
+    const first: CommitTelemetry.Delivery = .{ .shard = 1, .queued_ns = 1, .wall_ns = 40, .cpu_ns = 20, .local_apply_ns = 18, .sync_ns = 0, .backend_ns = 0 };
+    const last: CommitTelemetry.Delivery = .{ .shard = 2, .queued_ns = 30, .wall_ns = 15, .cpu_ns = 4, .local_apply_ns = 8, .sync_ns = 1, .backend_ns = 0 };
+    observeDeliveryWindow(&stats, &.{ .{ .delivery = last, .finished_ns = 145 }, .{ .delivery = first, .finished_ns = 141 } }, 100);
+    observeDeliveryWindow(&stats, &.{.{ .delivery = first, .finished_ns = 341 }}, 300);
+    try std.testing.expectEqual(45, stats.delivery_window_ns);
+    try std.testing.expectEqualDeep(last, stats.delivery_tail.?);
+}
+
 fn runResolveFollowerFanout(
     worker: ParticipantWorker,
     txn_id: db_mod.types.TxnId,
@@ -5072,9 +5104,11 @@ fn runResolveFollowerFanout(
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
         const end = @min(start + width, participants.len);
+        const window_start = if (telemetry != null) platform_time.monotonicNs() else 0;
         if (options.fanout_io) |io| {
             var group: std.Io.Group = .init;
             for (start..end) |i| {
+                if (telemetry != null) slots[i].submitted_ns = platform_time.monotonicNs();
                 group.concurrent(io, ResolveFollowerFanoutTask.run, .{
                     worker,
                     &participants[0],
@@ -5101,24 +5135,32 @@ fn runResolveFollowerFanout(
             }
             awaitFanout(&group, io);
         } else {
-            for (start..end) |i| ResolveFollowerFanoutTask.run(
-                worker,
-                &participants[0],
-                &participants[i],
-                participant_ids[i],
-                txn_id,
-                commit_version,
-                sync_level,
-                resume_committed,
-                options.post_commit_cancellation,
-                &slots[i],
-            );
+            for (start..end) |i| {
+                if (telemetry != null) slots[i].submitted_ns = platform_time.monotonicNs();
+                ResolveFollowerFanoutTask.run(
+                    worker,
+                    &participants[0],
+                    &participants[i],
+                    participant_ids[i],
+                    txn_id,
+                    commit_version,
+                    sync_level,
+                    resume_committed,
+                    options.post_commit_cancellation,
+                    &slots[i],
+                );
+            }
         }
+        if (telemetry) |stats| observeDeliveryWindow(stats, slots[start..end], window_start);
         // Revisit only unavailable, unacknowledged followers. All fanout
         // tasks have joined, so no two dispatches can own the same slot.
         if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
             for (start..end) |i| {
                 if (!(rediscoverFollower(slots[i], options) catch break)) continue;
+                const retry_start = platform_time.monotonicNs();
+                defer if (telemetry) |stats| {
+                    stats.delivery_rediscovery_ns +|= platform_time.monotonicNs() -| retry_start;
+                };
                 slots[i].reset();
                 ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
             }

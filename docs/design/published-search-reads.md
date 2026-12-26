@@ -10,6 +10,17 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ### Main integration and qualification
 
+- [x] Main through 83f24bc1b5, runs 1905/1907/1908/1909. Paired all
+  4,800 optimized replacements with coordinator events and kept worker
+  timings from the last finisher in each fanout. Writes-only p99 was
+  164/210 ms immediate and 173 ms spaced. Exclude 1906 for compiler overlap.
+  Immediate mixed passed 5,169 reads with 167 ms write, 109 ms materialized
+  and 389 ms exact p99. These measurements do not clear the release gates.
+- [ ] Attribute worker time before proposal separately from local apply and
+  visibility. Run 1908 batches 148 and 394 waited 264 ms for apply and
+  93 ms for index visibility respectively. Proposal lock wait averaged
+  under 0.02 ms for ordinary deliveries. Repeat under controlled load before
+  attributing the earlier tail regression to frontier advancement.
 - [x] Run 1857 after merging through 2fd5922bae passed 144 build steps
   and 213 Zig tests. The handoff fixture negotiates context ownership
   before testing stale tokens. The unfiltered temporal fold requires a

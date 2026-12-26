@@ -181,6 +181,98 @@ def test_measured_window_excludes_seed_and_incomplete_records(tmp_path):
     }
 
 
+def delivery_breakdown(windows):
+    """Partition delivery for paired writes. CPU and sync can overlap these phases."""
+    totals = Counter()
+    samples = 0
+    for window in windows:
+        event = window["overlap"].get("transaction_commit", {})
+        tail = event.get("delivery_tail")
+        if not event.get("matched_write") or not tail:
+            continue
+        if not all(
+            name in tail
+            for name in (
+                "queued_ns",
+                "wall_ns",
+                "local_apply_ns",
+                "proposal_wait_ns",
+                "proposal_hold_ns",
+                "route_lookup_ns",
+                "index_wait_ns",
+            )
+        ):
+            continue
+        ack = event["commit_delivery_ack_ns"]
+        rediscovery = event["commit_delivery_rediscovery_ns"]
+        elapsed = event["commit_delivery_ns"]
+        critical = event["commit_delivery_window_ns"]
+        worker = tail["wall_ns"]
+        queued = tail["queued_ns"]
+        apply = tail["local_apply_ns"]
+        wait = tail["proposal_wait_ns"]
+        hold = tail["proposal_hold_ns"]
+        assert queued + worker <= critical <= elapsed - ack - rediscovery
+        route = tail["route_lookup_ns"]
+        visibility = tail["index_wait_ns"]
+        assert wait + hold + apply + route + visibility <= worker
+        samples += 1
+        totals.update(
+            ack_ns=ack,
+            rediscovery_ns=rediscovery,
+            dispatch_ns=queued,
+            proposal_wait_ns=wait,
+            proposal_hold_ns=hold,
+            local_apply_ns=apply,
+            route_lookup_ns=route,
+            index_wait_ns=visibility,
+            other_worker_ns=worker - wait - hold - apply - route - visibility,
+            # Includes earlier windows, launch of earlier tasks and fanout join.
+            other_ns=elapsed - ack - rediscovery - queued - worker,
+        )
+    return dict(samples=samples, phases=dict(totals))
+
+
+def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
+    commit = dict(
+        delivery_ns=100,
+        delivery_ack_ns=10,
+        delivery_rediscovery_ns=5,
+        delivery_window_ns=80,
+        delivery_tail=dict(
+            shard=7,
+            queued_ns=8,
+            wall_ns=70,
+            local_apply_ns=45,
+            proposal_wait_ns=5,
+            proposal_hold_ns=10,
+            route_lookup_ns=2,
+            index_wait_ns=3,
+            cpu_ns=23,
+            sync_ns=3,
+            secret=42,
+        ),
+    )
+    base = dict(
+        event="slow_operation",
+        operation="transaction_commit",
+        wall_ns=120,
+        commit=commit,
+    )
+    summary = slow_operation_summary([json.dumps(base)])
+    event = summary["transaction_commit"]
+    assert "secret" not in event["delivery_tail"]
+    assert delivery_breakdown([{"overlap": summary}])["samples"] == 0
+    event["matched_write"] = True
+    result = delivery_breakdown([{"overlap": summary}])
+    assert result["samples"] == 1
+    assert result["phases"]["other_worker_ns"] == 5
+    assert sum(result["phases"].values()) == 100
+    event["delivery_tail"]["local_apply_ns"] = 60
+    with pytest.raises(AssertionError):
+        delivery_breakdown([{"overlap": summary}])
+
+
 def slow_commit_breakdown(windows):
     """Count each matched coordinator interval once, even with nested timing."""
     phases = Counter()
@@ -1544,6 +1636,7 @@ def test_hourly_comparison(stateful_api):
 
     snapshots = []
     slow_windows = []
+    control_windows = []
     pauses = []
 
     def sample(batch, after_pause=False):
@@ -1613,6 +1706,10 @@ def test_hourly_comparison(stateful_api):
                 )
                 if diagnostic and (stopped or receipts[-1]["confirmed_ns"] > 250000000):
                     slow_windows.append((i + 1, event_start, data_path.stat().st_size))
+                elif diagnostic:
+                    control_windows.append(
+                        (i + 1, event_start, data_path.stat().st_size)
+                    )
                 if stopped:
                     break
                 batches[duration_bin_us(receipts[-1]["confirmed_ns"])] += 1
@@ -1838,6 +1935,20 @@ def test_hourly_comparison(stateful_api):
             for phase, values in bins.items()
         }
     report["slow_commits"] = slow_commit_breakdown(report["slow_write_windows"])
+    report["delivery"] = delivery_breakdown(report["slow_write_windows"])
+    # Parse after the clock stops. Controls below the server's slow log
+    # threshold are missing observations and must never count as zero.
+    controls = [
+        dict(
+            batch=batch,
+            overlap=workload_slow_operations(
+                data_path, start, finish, pair_commit=True
+            ),
+        )
+        for batch, start, finish in control_windows
+    ]
+    report["control_commits"] = slow_commit_breakdown(controls)
+    report["control_delivery"] = delivery_breakdown(controls)
     report["p99_observations"] = p99_observations(report)
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)

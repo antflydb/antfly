@@ -34881,7 +34881,12 @@ pub const DataServer = struct {
             var outcome_waiter_token: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null;
 
             {
+                const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
+                const waiting = Timer.begin();
                 lockAtomic(&self.data_raft_mutex);
+                waiting.end(.proposal_wait_ns);
+                const held = Timer.begin();
+                defer held.end(.proposal_hold_ns);
                 defer self.data_raft_mutex.unlock();
 
                 local_node_id = raft.host.http_host.host.cfg.local_node_id;
@@ -35239,6 +35244,8 @@ pub const DataServer = struct {
                     }) catch return error.RaftBatchWriteOutcomeUnknown;
                 }
                 if (proposal_req.sync_level != .propose and proposal_req.sync_level != .write) {
+                    const index_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+                    defer index_timer.end(.index_wait_ns);
                     // A forwarded write spends its remaining budget on
                     // visibility after apply has already been confirmed.
                     var visibility_clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
@@ -36053,6 +36060,8 @@ pub const DataServer = struct {
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
+        const wait_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        defer wait_timer.end(.raft_apply_wait_ns);
         const apply_started_ns = self.dataRaftMonotonicNs();
         self.statement_stats.add(.local_apply_waits, 1);
         defer self.statement_stats.add(.local_apply_wait_ns, self.dataRaftMonotonicNs() -| apply_started_ns);
