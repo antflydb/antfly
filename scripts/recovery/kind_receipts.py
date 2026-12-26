@@ -216,11 +216,16 @@ class DataProgress:
     def write_observer(self):
         # Pin the target once. A faster shard need not advance a second time
         # while another shard is catching up.
-        prior = self.progress.positions.copy()
+        # A lagging replica can advance by replaying old writes. Every node
+        # must pass the highest position already observed for that shard.
+        prior = {
+            group: max(self.progress.positions[node, group] for node in nodes)
+            for group, nodes in self.members((4, 5, 6)).items()
+        }
 
         def observe(reports):
             current = self.sample(reports, (4, 5, 6))
-            if any(index <= prior[key] for key, index in current.items()):
+            if any(index <= prior[group] for (_, group), index in current.items()):
                 return None
             return reports
 
@@ -230,14 +235,37 @@ class DataProgress:
         if self.write_observer()(reports) is None:
             raise ValueError("kind shard did not advance after recovery write")
 
+    def after_isolation(self, rows):
+        # These are independent cold reads of one unchanged configuration.
+        # Combine them before checking the write following the last rotation.
+        isolated = {}
+        for row, voter in zip(rows, ("4", "5", "6"), strict=True):
+            sample = row.get("data_checkpoints")
+            if not isinstance(sample, dict) or sample.keys() != {voter}:
+                raise ValueError("wrong isolated QuePaxa checkpoint voter")
+            isolated.update(sample)
+        self.after_write(isolated)
+
     def prepare_restart(self, before, voter):
-        self.sample(before, (4, 5, 6))
+        if self.progress.positions:
+            # The fixture writes once more after each voter rejoins.
+            self.after_write(before)
+        else:
+            self.sample(before, (4, 5, 6))
         return RestartCheckpointCapture(self.progress, str(voter), require_write=True)
 
     def restart(self, captures, voter):
-        self.progress.restart(
-            captures, str(voter), self.members((4, 5, 6)), require_write=True
-        )
+        if not isinstance(captures, dict) or captures.keys() != {
+            "before",
+            "during",
+            "after",
+        }:
+            raise ValueError("missing kind restart checkpoints")
+        capture = self.prepare_restart(captures["before"], voter)
+        if capture.during(captures["during"]) is None:
+            raise ValueError("kind survivors missed the outage write")
+        if capture.after(captures["after"]) is None:
+            raise ValueError("kind voter missed the outage cut")
 
 
 def data_roster(groups):

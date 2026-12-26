@@ -2240,3 +2240,45 @@ def test_kind_write_freezes_pre_write_positions_across_polls():
     with pytest.raises(ValueError, match="progress"):
         observe(reports(4, 9))
     assert observe(reports(5, 9)) == reports(5, 9)
+
+
+@pytest.mark.parametrize("phase", ["rejoined", "cold", "recovered", "restored"])
+def test_kind_write_requires_every_replica_past_the_prior_shard_maximum(phase):
+    report = multi_volume_report()
+    isolated = report["isolated_reopens"]
+    if phase == "rejoined":
+        before = report["rolling_checks"][1]["data_checkpoints"]["before"]
+        before["4"]["25"] = data_cursor(25, 19, 11)
+    elif phase == "cold":
+        # The last voter wrote once more after rejoining.
+        isolated[0]["data_checkpoints"]["4"]["25"] = data_cursor(25, 19, 15)
+    elif phase == "recovered":
+        # A cold read on 6 already witnessed position 17. Peers reaching 17
+        # from 16 have only caught up to that earlier write.
+        isolated[2]["data_checkpoints"]["6"]["25"] = data_cursor(25, 19, 17)
+        report["post_recovery_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        report["restored_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        for row in report["post_restore_checkpoints"].values():
+            row["25"] = data_cursor(25, 19, 19)
+    else:
+        report["restored_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        report["post_restore_checkpoints"]["6"]["25"] = data_cursor(25, 19, 19)
+    with pytest.raises(ValueError, match="advance"):
+        qualify_report(report, None)
+
+
+def test_kind_independent_cold_reads_are_not_membership_changes():
+    report = multi_volume_report()
+    first = report["isolated_reopens"][0]
+    first["data_checkpoints"]["4"]["25"] = data_cursor(25, 19, 17)
+    for field, index in (
+        ("post_recovery_checkpoints", 18),
+        ("restored_checkpoints", 18),
+        ("post_restore_checkpoints", 19),
+    ):
+        for row in report[field].values():
+            row["25"] = data_cursor(25, 19, index)
+    qualify_report(report, None)
+    first["data_checkpoints"]["5"] = first["data_checkpoints"]["4"]
+    with pytest.raises(ValueError, match="isolated"):
+        qualify_report(report, None)

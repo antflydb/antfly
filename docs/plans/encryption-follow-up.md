@@ -1167,3 +1167,19 @@ voter stops. Mounted QuePaxa progress from an earlier PR build lacks
 `mounted_data_prefixes` and needs fresh verification. Keep the operator
 checkpoint trusted. The verifier cannot independently reproduce historical
 disk samples from the current mounts.
+
+### Kind recovery write evidence
+
+Based at `5d0ed40cd7`, the kind drill and receipt verifier require each
+replica to pass the highest prior applied index on its shard after a
+recovery write. The drill carries progress between voter restarts. The
+three isolated cold reads form one configuration, so the order in which
+the operator reopens the PVCs does not impose a new membership boundary.
+
+All 413 kind recovery, volume and receipt tests passed locally with CLI
+`6d7a4a1181e9` and library `09083e75f644`. Offline replay of the three-shard
+volume report `b608fb7b3701` accepted the original Linux arm64 run and
+rejected all 45 stale substitutions across three voters, three shards
+and five boundaries. Those boundaries were the two subsequent pre-stop
+samples, isolated reopen, post-recovery write and post-restore write.
+The revised collector still needs a fresh live run.

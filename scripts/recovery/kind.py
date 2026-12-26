@@ -477,9 +477,9 @@ def _verify_fleet(report, audit):
     for row, voter in zip(report["isolated_reopens"], (4, 5, 6), strict=True):
         _count(row, "voter", voter)
         _count(row, "local_rows", 7 * width)
-        progress.sample(row.get("data_checkpoints"), [voter])
         if row["pvc_uid"] != claims[voter]:
             raise ValueError("isolated recovery PVC changed")
+    progress.after_isolation(report["isolated_reopens"])
     progress.after_write(report.get("post_recovery_checkpoints"))
     _count(report, "post_recovery_writes", width)
     _count(report, "writes", (9 if volumes else 8) * width)

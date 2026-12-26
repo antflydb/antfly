@@ -58,6 +58,7 @@ class DataDrill(Drill):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
         self.applied_indexes = {}
+        self.rotation_progress = None
         self.checkpoint_prefixes = CheckpointPrefixes()
 
     @property
@@ -508,9 +509,9 @@ class DataDrill(Drill):
             targets = self.stores(voter, capture=captures["before"])
             if voter == node:
                 self.targets = targets
-        capture = DataProgress(self.applications).prepare_restart(
-            captures["before"], node
-        )
+        if self.rotation_progress is None:
+            self.rotation_progress = DataProgress(self.applications)
+        capture = self.rotation_progress.prepare_restart(captures["before"], node)
         self.disconnect(node)
         run(self.kube + ["delete", "pod", name, "--wait=true"])
         self.write(next(n for n in DATA if n != node))
@@ -523,7 +524,6 @@ class DataDrill(Drill):
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)
-        DataProgress(self.applications).restart(captures, node)
         self.write(node)
         self.complete_rotation(node, receipts)
         self.checkpoints[-1].update(
@@ -563,6 +563,7 @@ class DataDrill(Drill):
             )
             self.disconnect(node)
             run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.rotation_progress.after_isolation(verified)
         return verified
 
     def exercise(self):
