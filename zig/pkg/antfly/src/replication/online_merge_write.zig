@@ -156,7 +156,7 @@ pub const Outcome = enum(u8) {
     pub fn fromError(err: anyerror) Outcome {
         return switch (err) {
             error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => .invalid,
-            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => .authority_changed,
+            error.ShardWorkChanged, error.TopologyChanged, error.RestoreStagingScopeChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => .authority_changed,
             error.Canceled, error.Cancelled => .canceled,
             error.Timeout, error.DeadlineExceeded => .timed_out,
             error.UnsupportedRaftBatchProtocolVersion => .upgrade_required,

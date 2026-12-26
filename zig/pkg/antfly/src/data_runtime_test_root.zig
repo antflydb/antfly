@@ -540,10 +540,10 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
                         defer done.set(std.testing.io);
                         const clock = @import("antfly_platform").time;
                         const budget = 50 * std.time.ns_per_ms;
-                        try std.testing.expectError(error.DeadlineExceeded, host.term(host.ptr, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expectError(error.DeadlineExceeded, host.term.?(host.ptr, .{ .deadline_ns = clock.monotonicNs() + budget }));
                         try std.testing.expectError(error.DeadlineExceeded, host.controlled_read.?(host.ptr, std.testing.allocator, .{ .deadline_ns = clock.monotonicNs() + budget }));
                         var sent = false;
-                        try std.testing.expectError(error.DeadlineExceeded, host.propose(host.ptr, bytes, term, &sent, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expectError(error.DeadlineExceeded, host.propose.?(host.ptr, bytes, term, &sent, .{ .deadline_ns = clock.monotonicNs() + budget }));
                         try std.testing.expect(!sent);
                     }
                 };
@@ -4449,7 +4449,7 @@ const QuePaxaWorkHandoff = struct {
                 }
             };
 
-            fn apply(server: *runtime.DataServer, req: app.db.types.BatchRequest, assignment: @FieldType(wire.Request, "owner"), rewrite: wire.Rewrite) !void {
+            fn apply(server: *runtime.DataServer, req: app.db.types.BatchRequest, assignment: @FieldType(wire.Request, "owner"), rewrite: wire.Rewrite) !wire.Outcome {
                 const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(a, req);
                 defer a.free(body);
                 const port = server.onlineMergeWritePort();
@@ -4544,7 +4544,7 @@ const QuePaxaWorkHandoff = struct {
         var stale = current;
         stale.worker.generation -= 1;
         const admit: app.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = scope } } };
-        try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&first.server, admit, assignment, stale));
+        try std.testing.expectEqual(wire.Outcome.authority_changed, try Fixtures.apply(&first.server, admit, assignment, stale));
         var mixed = admit;
         mixed.deletes = &.{"doc:a"};
         try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(a, mixed, placement, group));
@@ -4553,10 +4553,10 @@ const QuePaxaWorkHandoff = struct {
         const missing = try std.json.parseFromSlice(merge_io.SourceStatus, a, missing_json, .{});
         defer missing.deinit();
         try std.testing.expect(missing.value.progress == null);
-        try Fixtures.apply(&first.server, admit, assignment, current);
+        try std.testing.expectEqual(wire.Outcome.applied, try Fixtures.apply(&first.server, admit, assignment, current));
         const certificate = try voters[0].bound.owner.prepareOnlineSourcePublication(a, group, binding.table, scope, .{});
         const publish: app.db.types.BatchRequest = .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } };
-        try Fixtures.apply(&first.server, publish, assignment, current);
+        try std.testing.expectEqual(wire.Outcome.applied, try Fixtures.apply(&first.server, publish, assignment, current));
 
         var next: Dispatcher = undefined;
         try next.init(io, &voters[1], catalog);
@@ -4570,12 +4570,12 @@ const QuePaxaWorkHandoff = struct {
         new_assignment.token = new_work.encode();
         const begin: app.db.types.BatchRequest = .{ .relational_topology = .{ .fence = scope.fence, .action = .begin } };
         const calls = authority.calls;
-        try std.testing.expectError(error.ShardWorkChanged, Fixtures.apply(&first.server, begin, assignment, current));
+        try std.testing.expectEqual(wire.Outcome.authority_changed, try Fixtures.apply(&first.server, begin, assignment, current));
         try std.testing.expectEqual(calls, authority.calls);
-        try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&next.server, begin, new_assignment, current));
+        try std.testing.expectEqual(wire.Outcome.authority_changed, try Fixtures.apply(&next.server, begin, new_assignment, current));
         authority.state = .importing;
-        try Fixtures.apply(&next.server, begin, new_assignment, current);
-        try Fixtures.apply(&next.server, .{ .online_source = .{ .final_fence = .{ .scope = scope, .expected_sequence = certificate.cut.retained_start } } }, new_assignment, current);
+        try std.testing.expectEqual(wire.Outcome.applied, try Fixtures.apply(&next.server, begin, new_assignment, current));
+        try std.testing.expectEqual(wire.Outcome.applied, try Fixtures.apply(&next.server, .{ .online_source = .{ .final_fence = .{ .scope = scope, .expected_sequence = certificate.cut.retained_start } } }, new_assignment, current));
         const frozen_json = try next.server.onlineMergeReadPort().execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, new_assignment, .{});
         defer a.free(frozen_json);
         const frozen = try std.json.parseFromSlice(merge_io.SourceStatus, a, frozen_json, .{});
