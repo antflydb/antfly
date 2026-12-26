@@ -585,6 +585,21 @@ def scratch_environment(base, arm):
     return env
 
 
+def merge_scratch_coverage(name, scratch):
+    if not scratch or not scratch["scratch_admitted"]:
+        raise ValueError("missing merge scratch measurements")
+    checkpoint = SCRATCH_DOMAINS.index("checkpoint")
+    admitted = scratch["scratch_admitted"][-1][checkpoint]
+    denied = scratch["scratch_denied"][-1][checkpoint]
+    if not MERGE_CASES[name][1]:
+        if admitted or denied:
+            raise ValueError("unexpected merge scratch activity in " + name)
+        return "disabled"
+    if admitted:
+        return "admitted"
+    return "denied" if denied else "unexercised"
+
+
 def scratch_coverage(arm, scratch):
     if not scratch or not scratch["scratch_admitted"]:
         raise ValueError("missing scratch measurements")
@@ -844,6 +859,11 @@ def main():
         parser.error(
             "use --read-repeats with both indexes and at most 100000 repetitions"
         )
+    compare_merges = any(c in ("merge_scratch", "merge_both") for c in args.cases)
+    if compare_merges and (
+        args.scratch_arms or not set(args.cases) <= MERGE_CASES.keys()
+    ):
+        parser.error("use only merge cases without --scratch-arms for merge scratch")
     if args.scratch_arms and not args.filtered:
         parser.error("--scratch-arms requires --filtered")
     if args.exact_small is not None and (
@@ -915,6 +935,9 @@ def main():
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
         env = merge_environment(env, name)
+        if compare_merges:
+            # Keep other checkpoint users out of the shared scratch counters.
+            env[SCRATCH_KEYS["checkpoint"]] = "0"
         if name in ("capture", "capture_pool"):
             env["ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"] = "1"
         root = Path(".zig-cache/tmp")
@@ -1021,6 +1044,7 @@ def main():
                         "TRANSIENT_ADMISSION",
                         "FLEX_REPLAY",
                         "LSM_MERGE_READS",
+                        "LSM_MERGE_SCRATCH",
                         "SNAPSHOT_ORDINAL_RANGES",
                         "SNAPSHOT_ORDINAL_WINDOWS",
                         "ORDINAL_EXPAND",
@@ -1034,6 +1058,8 @@ def main():
                     )
                 }
             }
+        if compare_merges:
+            summary["merge_scratch_coverage"] = merge_scratch_coverage(name, scratch)
         if arm is not None:
             summary["scratch_arm"] = arm
             summary["scratch_coverage"] = scratch_coverage(arm, scratch)

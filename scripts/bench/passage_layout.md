@@ -696,6 +696,43 @@ Keep this separate from `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE=all`, which
 changes the vector writer. Check process and device bytes, page faults,
 write volume and latency for each phase before attributing a gain.
 
+### Page-backed merge scratch and idle attribution
+
+`ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH=1` independently requests up to
+128 KiB per stream, capped at 2 MiB per forward merge, under the shared
+checkpoint and LSM compaction limits. Each input keeps its own decoded
+block alive through duplicate-key comparisons. A stream resets its space
+when moving to another block. Retiring the merge releases the pages.
+Denied reservations, oversized blocks and unrecognized allocators use
+the original allocation path. This experiment and merge read-ahead are
+both off by default.
+
+Compare all four settings in reverse order on the second pass. Set the
+device to the major and minor numbers of the volume under test.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MAINTENANCE_IO=1 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect merge_scratch merge_both merge_reads merge_reads merge_both merge_scratch collect \
+  --cycles 1 --rows 65536 --filtered --transition-queries 128 --idle-ms 15000 \
+  --cycle-truth --check-order
+```
+
+Compare `merge_scratch` with `collect` and `merge_both` with `merge_reads`.
+Check checkpoint scratch admissions, declines and spills (array index 1)
+and verify that current scratch is zero at database close. Checkpoints
+can share these counters, so isolate other scratch experiments. Compare
+post-idle anonymous memory, device reads and search latency together.
+
+On Linux, `lsm` groups for each maintenance interval include a
+`by_work` breakdown when available. Each event describes one outer step
+and its selected branch, which can include other required work and
+publication. Thread bytes and major faults are additive within a group.
+Anonymous memory and resource charges are process or manager samples
+that may include concurrent work. The report keeps the observed range
+of changes within single steps. Missing samples are omitted when a
+manager lock is busy. Use uninstrumented repeats for timing decisions.
+
 ### Allocation controls
 
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of

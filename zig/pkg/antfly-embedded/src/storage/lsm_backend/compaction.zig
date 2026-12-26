@@ -9047,6 +9047,26 @@ test "persisted merge bounds fan-in across split streams and retains tombstone p
         try std.testing.expectError(error.Cancelled, makePersistedRunsFromSelectedRunsWithGc(PersistedBoundsTestBackend, &backend, pointers, 1, drop_tombstones));
         try std.testing.expect(cancel.calls >= 5);
         try std.testing.expectEqual(before_files, memory.files.count());
+
+        // Cancel after heap construction, while both streams own blocks.
+        // Use a separate observer so the bounded allocator above remains intact.
+        const CancelAdmitted = struct {
+            fn check(raw: *const anyopaque) !void {
+                const m: *const resource_manager_mod.ResourceManager = @ptrCast(@alignCast(raw));
+                if (m.lifetimes.current.load(.monotonic) != 0) return error.Cancelled;
+            }
+        };
+        manager.lifetimes = .{ .limit = 8 * 1024 * 1024, .merge_scratch = true, .test_merge_parent = a };
+        manager.lsm_merge_reads = true;
+        var active: PersistedBoundsTestBackend = .{ .allocator = a, .storage = memory.storage() };
+        active.options.resource_manager = &manager;
+        active.options.bulk_cancellation = .{ .ptr = &manager, .check_fn = CancelAdmitted.check };
+        try std.testing.expectError(error.Cancelled, makePersistedRunsFromSelectedRunsWithGc(PersistedBoundsTestBackend, &active, pointers[0..2], 1, drop_tombstones));
+        try std.testing.expectEqual(1, manager.lifetimes.snapshot().acquired[1]);
+        try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
+        try std.testing.expectEqual(0, manager.sliceStats(.lsm_compaction_work).used_bytes);
+        try std.testing.expectEqual(0, manager.sliceStats(.lsm_table_builder_working_set).used_bytes);
+        try std.testing.expectEqual(before_files, memory.files.count());
     }
 }
 

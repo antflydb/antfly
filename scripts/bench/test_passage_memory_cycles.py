@@ -29,6 +29,7 @@ from passage_memory_cycles import (
     history_summary,
     main,
     merge_environment,
+    merge_scratch_coverage,
     ordinal_environment,
     paired_admission,
     pressure_counts,
@@ -69,6 +70,19 @@ def receipt(purge=False):
 
 
 class MemoryCycles(unittest.TestCase):
+    def test_merge_scratch_distinguishes_no_work_from_denied_admission(self):
+        data = dict(scratch_admitted=[[2, 0, 1]], scratch_denied=[[0, 0, 1]])
+        self.assertEqual(merge_scratch_coverage("collect", data), "disabled")
+        self.assertEqual(merge_scratch_coverage("merge_scratch", data), "unexercised")
+        data["scratch_denied"][0][1] = 1
+        self.assertEqual(merge_scratch_coverage("merge_scratch", data), "denied")
+        data["scratch_admitted"][0][1] = 1
+        self.assertEqual(merge_scratch_coverage("merge_both", data), "admitted")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            merge_scratch_coverage("merge_reads", data)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            merge_scratch_coverage("merge_both", None)
+
     def test_merge_flags_are_independent_in_all_four_cases(self):
         reads = "ANTFLY_EXPERIMENT_LSM_MERGE_READS"
         scratch = "ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"
