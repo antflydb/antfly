@@ -48,3 +48,46 @@ behavior.
 - [ ] Measure large restores, backup throughput, peak memory, encrypted index
   builds and queries with `-Doptimize=ReleaseFast -Dstrip=true`. Record dataset
   size and comparison baseline. Use focused correctness tests between milestones.
+
+## Follow-up evidence
+
+### Merged-head CI on macOS arm64
+
+- At `ea8c0866cc`, the locked `scripts/ci/check.sh format python` check
+  passed for 5,192 files. The five reformatted inference scripts have the
+  same parsed Python syntax trees as the merged versions.
+- At `8306ebd44a`, Zig 0.17.0 Debug with `-fstrip` passed all 107 tests
+  in `lib/runtime/src/runtime_boundary_test_root.zig` with the embedded
+  test runner. The four test expectations now pin ABI v3 values following
+  the three Azure details already allocated on main. The runtime IDs are
+  unchanged.
+- Hosted CI is still required. The merged-head Colony pin job stopped at
+  candidate validation. No Colony publication was attempted locally.
+
+### Mixed vector replacement on macOS arm64
+
+- At `f7010b7ca9`, the Zig 0.17.0 stripped Debug build passed all 91
+  steps of `antfly-data-runtime-test` with the heartbeat and system catalog
+  placement filters. All three tests passed, including voter fingerprint
+  changes and rejection of stale heartbeat baselines. Four focused mounted
+  table tests passed with the same engine changes, including owner admission
+  and encrypted catalog session restart.
+- At `024ad7f646`, the local recovery matrix includes 52 cases. The 562
+  local transport checks and 13 focused membership and identity tests passed.
+  Matrix collection does not establish live recovery.
+- The 300-row `test_encrypted_vector_lost_volume` runs used the engine at
+  `f7010b7ca9` and tests at `024ad7f646`, disposable encrypted APFS volumes,
+  and Zig 0.17.0 with `-Doptimize=Debug -Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+  The first run during a cold build failed during fixture setup on both
+  engines. In a separate run without that build, `raft-mixed` passed in
+  408 seconds. Both QuePaxa variants stopped at the 90-second admission
+  gate. All metadata endpoints agreed on the roster but a successor had
+  unknown or absent voter evidence. The logs included interrupted staging
+  and exhausted replay budgets.
+- A second arm64 host built the CLI successfully (84/84 steps). The
+  Raft drill passed there in 364 seconds. Both
+  `quepaxa-mixed` and `quepaxa-mixed-cold` passed initial admission but
+  failed local row verification after rejoin. The staged run recorded 503s
+  and read timeouts on the returning replica while apply retried writer
+  admission. Neither path established final ranking, retained inventory
+  and key rotation after rejoin. Keep the gate open until both pass.
