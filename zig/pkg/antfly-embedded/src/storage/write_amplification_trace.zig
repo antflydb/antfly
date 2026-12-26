@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const atomic = @import("antfly_platform").atomic;
 
 /// True only inside test binaries. Every function below is a no-op (and,
 /// because this is comptime-known, dead code eliminated) when false.
@@ -76,11 +77,11 @@ pub const Process = struct {
     };
     var counts: Totals = .{};
     pub fn record(comptime field: std.meta.FieldEnum(Totals), bytes: u64) void {
-        if (bytes != 0) _ = @atomicRmw(u64, &@field(counts, @tagName(field)), .Add, bytes, .monotonic);
+        if (bytes != 0) _ = atomic.fetchAdd(u64, &@field(counts, @tagName(field)), bytes, .monotonic);
     }
     pub fn snapshot() Totals {
         var result: Totals = .{};
-        inline for (@typeInfo(Totals).@"struct".field_names) |field| @field(result, field) = @atomicLoad(u64, &@field(counts, field), .monotonic);
+        inline for (@typeInfo(Totals).@"struct".field_names) |field| @field(result, field) = atomic.load(u64, &@field(counts, field), .monotonic);
         return result;
     }
 };
