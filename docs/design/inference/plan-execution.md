@@ -10042,8 +10042,14 @@ Not done (this subsection):
 - Diarizer device memory is 24% over PyTorch bf16 (689 against 555 MiB).
 - The TF32 and tensor-core defaults were measured on the GB10 only; SM89
   takes the same routes untimed.
-- The Debug test build covers the new routes' unit tests; the unfiltered
-  suite was not run.
+- Debug tests on the GB10 (filters: the query-tile oracle, the GLiNER
+  boundary attention, the prefix-schedule policy and arena tests, the
+  EmbeddingGemma 2 CUDA and identity tests, Gemma 4 vision F16 attention,
+  the diarizer tests) passed except "embeddinggemma2 CUDA vision graphs
+  replay fresh batches with bounded geometry ownership", which assumed the
+  tiled prefix default; the fixture now pins the tiled schedule
+  (140c3efa55), and that rerun was not done (the build lock was
+  over-subscribed). The unfiltered suite was not run.
 
 ## Gemma 4 on Metal: image attention on A4B, multimodal requests and the short-prompt gaps, 2026-12-26
 
