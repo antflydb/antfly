@@ -7882,6 +7882,54 @@ tokens that growth is what near-tied expert routing would give (inferred;
 the routes were not compared). The served outputs above at 31,770 and
 119,630 tokens are the only check of chunked prefill on real text.
 
+### Empty text at 119,630 tokens
+
+What failed: later served requests at 119,630 prompt tokens returned no
+text with 512 completion tokens, on both the materialized prefill
+(1,728 s) and the flash prefill (320 s), while 63,510 tokens were right.
+The 1,735 s row above, from a binary built before the 8 GiB temporary
+cache commit (316c9f9d6c), had the right summary, and nothing on
+DiffusionGemma's path changed between it and the failing builds.
+
+Verified cause: not the arithmetic. With the session logging each
+committed block's first ids (`ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES=1`), the
+first block at 119,630 tokens was `100, 45518, 101, 101, 818, ...`:
+`<|channel>thought<channel|><channel|>The history ...`. At 122 tokens it
+was `100, 45518, 107, 101, 818`, with the newline (107) the thought
+header expects. The model left out the newline and committed the close
+twice. The Gemma 4 channel projection (`pipelines/gemma4_channels.zig`)
+closed the turn on a header that is not the full header, and on any
+`<channel|>` in the answer, so all 512 tokens were private. vLLM's text at
+119,630 tokens also lacks the newline ("thoughtThe history ..."). The
+server's draws repeat for a prompt: a later fixed run committed the same
+first ids as the failing one. The earlier correct run most likely drew the
+newline there from slightly different arithmetic in that build (inferred:
+its ids were not logged, and whether that position is a near tie was not
+checked).
+
+Fix: `<channel|>` inside the header closes an empty thought and opens the
+answer. A header that leaves the expected tokens opens private thought
+content, which `<channel|>` closes as usual. A `<channel|>` right after
+the one that closed the thought is skipped. The projection test covers
+these cases with the served ids' shape. It fails on the old projection
+and passes now (`zig test` of the file). The projection is shared with
+Gemma 4's autoregressive serving and `generate`.
+
+Served on glowworm (measured; one request a cell, the first fixed
+119,630 request after a warm-up request at 122 tokens):
+
+| Prompt tokens | Before (rel1 base 920974eb32, flash) | Fixed | vLLM (earlier) |
+| ---: | --- | --- | --- |
+| 122 | right summary, 4.3 s | right summary | right summary |
+| 119,630 | empty text, 291 to 320 s | "The history of Paris spans over two thousand years, beginning as a Celtic settlement on an island in the Seine. ...", 289.5 s; again 352.9 s as a cold server's first request, ids `100, 45518, 101, 101, 818`, 252 public tokens | "thoughtThe history of Paris spans over two thousand years, evolving from an early Celtic settlement ...", 92.9 s |
+
+The "before" column is the earlier failing runs (cattn rel1 binary). A
+first build here, with only the header rule, still showed none of the
+text (296.5 s, `public=0`): the repeated `<channel|>` closed the answer,
+which is why the projection skips it. Fixed rows were built from 2c44d6136a (ReleaseFast,
+`-Dstrip=true`, CUDA). Time is unchanged: the fix touches only which
+tokens are shown.
+
 ### Decider past 8,192 keys and 40,000 tokens
 
 What failed: ours was 2.2x the publisher's PyTorch graph at 16,384 tokens
