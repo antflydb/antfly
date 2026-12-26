@@ -25933,9 +25933,9 @@ fn cropStampRejection(stamp: []const u8, line: []const u8) ?RegionRecoveryOutcom
     var echo = false;
     var tokens = std.mem.tokenizeAny(u8, line, " \t\r\n:|,;[](){}<>.!?\"'");
     while (tokens.next()) |token| {
-        if (!document_extraction_mod.footerIdentifier(token) or !std.mem.startsWith(u8, token, stamp[0..2])) continue;
-        if (!std.mem.eql(u8, stamp, token)) return .reference_mismatch;
-        echo = true;
+        if (std.mem.eql(u8, stamp, token)) {
+            echo = true;
+        } else if (document_extraction_mod.competingFooter(stamp, token)) return .reference_mismatch;
     }
     return if (echo) .footer_echo else null;
 }
@@ -62749,6 +62749,11 @@ test "content aware OCR crop review distinguishes omitted stamps from conflictin
     try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "", "alternate") == .empty_band_result);
     try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "ABCD00000013", "alternate") == .reference_mismatch);
     try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "ABCD00000012", "alternate") == .footer_echo);
+    try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "BACD00000012", "alternate") == .reference_mismatch);
+    try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "ABCD00000012\nZZ00000012", "alternate") == .reference_mismatch);
+    try std.testing.expect(document_extraction_mod.identifiersConflict("ABCD00000012", "BACD00000012. ABCD00000012"));
+    try std.testing.expect(!document_extraction_mod.identifiersConflict("ABCD00000012", "Serial GH00000015. ABCD00000012"));
+    try std.testing.expect(cropStampRejection("ABCD00000012", "Serial GH00000015") == null);
     try std.testing.expect(!document_extraction_mod.hasGroundedCandidate(unit));
     try std.testing.expect(try retainDetectedReview(a, a, &unit, box, "OPEN", "alternate") == .review_only);
     try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "OPEN") != null);

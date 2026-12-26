@@ -1579,6 +1579,19 @@ pub fn uncertainIdentifier(text: []const u8) bool {
     for ([_][]const u8{ "serial no", "serial number", "s/n:", "s/n ", "wwn:", "model:", "part no", "p/n:" }) |label| if (std.ascii.findIgnoreCase(text, label) != null) return true;
     return false;
 }
+// A crop need not include a footer. If it does, a substitution or
+// transposition at the start of its prefix must not evade comparison.
+// Preserve the existing same-series guard and also check the full numeric
+// suffix. A distinct code with a different suffix may be a real label.
+pub fn competingFooter(stamp: []const u8, candidate: []const u8) bool {
+    if (!footerIdentifier(stamp) or !footerIdentifier(candidate)) return false;
+    const a = std.mem.trim(u8, stamp, &std.ascii.whitespace);
+    const b = std.mem.trim(u8, candidate, &std.ascii.whitespace);
+    if (std.mem.eql(u8, a, b)) return false;
+    return std.mem.eql(u8, a[0..2], b[0..2]) or
+        std.mem.eql(u8, std.mem.trimStart(u8, a, std.ascii.uppercase), std.mem.trimStart(u8, b, std.ascii.uppercase));
+}
+
 pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
     if (!footerIdentifier(old) and !uncertainIdentifier(old)) return false;
     if (old.len > 4096 or new.len > 65536) return true;
@@ -1594,7 +1607,7 @@ pub fn identifiersConflict(old: []const u8, new: []const u8) bool {
         var found = false;
         var candidates = std.mem.tokenizeAny(u8, new, separators);
         while (candidates.next()) |value| {
-            if (std.mem.eql(u8, id, value)) found = true else if (footerIdentifier(id) and footerIdentifier(value) and std.mem.eql(u8, id[0..2], value[0..2])) return true;
+            if (std.mem.eql(u8, id, value)) found = true else if (competingFooter(id, value)) return true;
         }
         if (!found) return true;
     }
