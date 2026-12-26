@@ -22,6 +22,17 @@ results apply only to the tested revision. **Activation is disabled.**
   (409 apply timeout and 500 MembershipChangeFenced). Never replay a
   mutation with unknown outcome. Diagnose the run 1845 scoped restore
   timeout separately even though the later suite passed.
+- [x] Merged origin/main through 83f24bc1b5 in 3bb1b51ea6. Run 1859
+  built the server with diagnostics. Run 1861 passed 40 replacements
+  on four shards with the temporal index defined at creation.
+- [ ] Repair the first write after index DDL. Run 1864 reproduced
+  `MembershipChangeFenced` in `test_hourly_index_activation_write[late]`
+  with one shard and two documents. The initial-index control passed.
+  The durable route and proposed target digests differed with projection
+  and applied positions both 5 and no pending configuration. Run 1860
+  showed the same target mismatch on one and four shards. Require both
+  controls, backfill and replacement to pass without weakening follower
+  descriptor validation. Keep the independent 409 investigation open.
 - [ ] Requalify after upstream updates. Recheck the 120k workload with
   no competing compilers. Use `slow_commits.paired_delivery` to isolate
   acknowledgment time from remaining delivery time on matched writes.

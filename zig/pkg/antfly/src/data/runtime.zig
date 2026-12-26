@@ -2037,12 +2037,21 @@ pub const RaftTableApplyStateMachine = struct {
         const admission = @import("merge_membership_admission.zig");
         if (!try admission.needsObservation(self.alloc, context.proposed_entries)) return;
         const store = self.topology_apply_store orelse return error.MembershipChangeFenced;
-        const observation = store.observeMergeMembership(self.alloc, context.group_id) catch return error.MembershipChangeFenced;
+        const observation = store.observeMergeMembership(self.alloc, context.group_id) catch |err| {
+            std.log.debug("membership observation failed group={} err={s}", .{ context.group_id, @errorName(err) });
+            return error.MembershipChangeFenced;
+        };
+        var phase: enum { applied, target, authorize } = .applied;
+        errdefer std.log.debug("membership admission rejected group={} phase={s} projection={} applied={} first={} pending={} installed={} permitted={}", .{
+            context.group_id, @tagName(phase), observation.applied_index, context.applied_index, context.first_index, context.pending_conf_index, observation.statement_target != null, self.statement_permit != null,
+        });
         const permit = if (self.statement_permit) |p| blk: {
             if (context.group_id != p.group or context.applied_index != p.completed) return error.MembershipChangeFenced;
+            phase = .target;
             if (!std.meta.eql(observation.statement_target, p.target)) return error.MembershipChangeFenced;
             break :blk p.bytes;
         } else null;
+        phase = .authorize;
         try admission.checkAuthorized(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null);
     }
 

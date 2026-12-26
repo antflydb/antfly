@@ -3215,3 +3215,47 @@ def parked_worker_recorded(evidence, operation, group, position):
                 assert cpu < event["wall_ns"] // 2
             slow.add((event["start_ns"] + event["wall_ns"], event["wall_ns"]))
     return bool(slow & captured)
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") != "1",
+    reason="requires a disposable enrolled Raft fixture",
+)
+@pytest.mark.parametrize("create_late", [False, True], ids=["initial", "late"])
+def test_hourly_index_activation_write(stateful_api, create_late):
+    assert not os.getenv("ANTFLY_STATEFUL_URL")
+    assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+    assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+    api = stateful_api
+    enroll_local_owner(api)
+    hours, _ = hourly_fields()
+    name = f"hourly_activation_{time.time_ns()}"
+    path = f"/tables/{name}"
+    config, recipe = hourly_config(1, "backfill" if create_late else "indexed")
+    finish_create_table(api, name, api._request("POST", path, config))
+    confirm_batch(api, name, {"first": {"at": hours[0]}}, indexed=not create_late)
+    if create_late:
+        api._request("POST", path + "/indexes/counts", recipe).raise_for_status()
+
+    def verify(total):
+        deadline = time.monotonic() + 30
+        while True:
+            response = api._request(
+                "POST", path + "/query", hourly_query(hours, "h", 0, False, False)
+            )
+            payload = api._check(response)
+            result = payload.get("responses", [payload])[0]
+            assert result["status"] == 200
+            assert result["hits"]["total"]["relation"] == "exact"
+            assert result["hits"]["total"]["value"] == total
+            buckets = result["aggregations"]["h"]["buckets"]
+            assert not list(histogram_errors("h", buckets, {hours[0]: 1}))
+            route = result["profile"]["aggregation_execution"]
+            if route == "materialized_temporal":
+                return
+            assert time.monotonic() < deadline, route
+            time.sleep(0.1)
+
+    verify(1)
+    confirm_batch(api, name, {"missing": {"other": hours[0]}}, indexed=True)
+    verify(2)
