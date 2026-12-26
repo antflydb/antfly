@@ -1568,3 +1568,50 @@ after an inherited restriction changed. It stopped before promotion at
 the subsequent post-seed key withdrawal, which returned HTTP 503 on that
 build. The worker now forwards callback errors to the test thread. This
 case and the strict two-leg ALPN relay require the rebuilt CLI.
+
+## December 26 local recovery and managed SQL checks
+
+At `171f36960f`, managed point writes admit bounded, deterministic SQL
+expressions over supplied values. The stripped Debug managed-relation
+suite on spiderbeetle passed 20 tests. The PostgreSQL 18 comparison
+passed on reader `6d7a4a1181e9` for prepared digest, HMAC and AES-CBC
+writes and binary readback. That comparison exercises ordinary SQL.
+The clustered managed writer and ticket replay case needs a build with
+the new admission code.
+
+At `f480413a0f`, 1,466 focused Python tests and 52 subtests passed
+across transport, retained backups, kind recovery, volume replacement
+and query authorization. The interrupted staging test resumes a
+file of 16 MiB plus 19 bytes at an unaligned boundary using one 1 MiB
+buffer per attempt. It checks the resumed source offset and final
+digest. Throughput and peak process RSS remain unmeasured in this test.
+A transport plan can now pin a per-request `probe_id` on every TLS leg.
+Matching proxy builds alone cannot identify which route served a probe.
+
+The local kind Lite drill and independent replay passed with stripped
+Debug Linux arm64 CLI `2c349093904a` and report digest
+`a88eddfe7d52fe4b7e60b6f95302ad326083f5f3d66f8db885f21254f8413abe`.
+Regenerate earlier voter reports for this verifier. Each restarted voter
+must now have a commitment covering its successor envelopes, checkpoint,
+worker pods, PVC and binary. Keep an independent digest of the complete
+report for replay with `--report-sha256`.
+
+The full scratch, storage, authorization and proof policy suite together
+with managed lifecycle tests passed 467 tests and 886 subtests at
+`f480413a0f`. This overlaps the focused authorization run above. The
+local CLI and embedded library used by the integration cases were
+`6d7a4a1181e9` and `09083e75f644`, respectively.
+
+The first six-volume attempt returned HTTP 202 with
+`committed_repair_required` at table creation. The drill stopped without
+retrying the mutation. The updated collector waits for each live data
+store to advance its report generation before issuing the single create.
+A fresh three-shard QuePaxa kind run with the same Linux CLI rotated
+three data and three catalog voters, cold-opened the data voters in
+isolation, replaced all six volumes and verified 48 envelopes and 27
+writes, including three after restore. Independent replay passed with
+report SHA-256
+`fc4a8bb63031c60090ecd32ed4df4d0d08ef17c37fb831d63ab298dc76b49e42`.
+Changing each envelope digest and store ID separately caused all 96
+replays to fail. This covers the local fixture only. Hosted recovery and
+the engine's behavior during early table creation still need qualification.
