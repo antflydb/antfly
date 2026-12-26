@@ -667,16 +667,44 @@ def test_pdf_transcript_edit_republishes_without_reader(
     }
     batch = f"/tables/{table}/batch"
 
-    def rejected():
-        result = stateful_api._request(
-            "POST",
-            batch,
-            {"transforms": [transform], "sync_level": "write"},
-        )
-        assert not result.ok or result.json().get("errors"), result.text[:300]
+    # v0.3.x binds the row through the transaction read set. A standalone
+    # public batch has no per-transform version predicate on this branch.
+    unguarded = stateful_api._request(
+        "POST", batch, {"transforms": [transform], "sync_level": "write"}
+    )
+    assert unguarded.status_code in (400, 409) or (
+        unguarded.ok and unguarded.json().get("errors")
+    ), unguarded.text[:300]
 
-    rejected()
-    transform["expected_version"] = version
+    def submit_repair(key):
+        return stateful_api._request(
+            "POST",
+            "/transactions/commit",
+            {
+                "tables": {
+                    table: {"transforms": [transform]},
+                    journal: {"inserts": {key: {"id": edit["event"]}}},
+                },
+                "sync_level": "write",
+                "read_set": [
+                    {"table": table, "key": "pdf", "version": version},
+                    {"table": journal, "key": key, "version": "0"},
+                ],
+            },
+        )
+
+    def rejected():
+        result = submit_repair("rejected")
+        assert result.status_code in (400, 409) or (
+            result.ok and result.json().get("status") == "aborted"
+        ), result.text[:300]
+        assert (
+            stateful_api._request(
+                "GET", f"/tables/{journal}/documents/rejected"
+            ).status_code
+            == 404
+        )
+
     if disposition:
         del edit["disposition"]
         rejected()
@@ -687,24 +715,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     edit["text_sha256"] = "b" * 64
     rejected()
     edit["text_sha256"] = prior_hash
-    del transform["expected_version"]
-    result = stateful_api.post(
-        "/transactions/commit",
-        {
-            "tables": {
-                table: {"transforms": [transform]},
-                journal: {"inserts": {"event": {"id": edit["event"]}}},
-            },
-            "sync_level": "write",
-            "read_set": [
-                {"table": table, "key": "pdf", "version": version},
-                {"table": journal, "key": "event", "version": "0"},
-            ],
-        },
-    )
-    assert result["status"] == "committed", result
+    result = submit_repair("event")
+    assert result.ok and result.json()["status"] == "committed", result.text[:300]
     assert stateful_api.get(f"/tables/{journal}/documents/event")["id"] == edit["event"]
-    transform["expected_version"] = version
     rejected()
     assert wait_until(
         lambda: published().get("generation") == generation + 1, timeout_s=60
@@ -771,10 +784,12 @@ def test_pdf_transcript_edit_republishes_without_reader(
             text_sha256=sha256(sibling["text"].encode()).hexdigest(),
             event="c" * 64,
         )
-        second = stateful_api.post(
-            batch, {"transforms": [transform], "sync_level": "write"}
+        second = submit_repair("second")
+        assert second.ok and second.json()["status"] == "committed", second.text[:300]
+        assert (
+            stateful_api.get(f"/tables/{journal}/documents/second")["id"]
+            == edit["event"]
         )
-        assert not second.get("errors"), second
         assert wait_until(
             lambda: published().get("generation") == generation + 2, timeout_s=45
         )
@@ -823,7 +838,6 @@ def test_pdf_transcript_edit_republishes_without_reader(
 
     guard["generation"] = generation + 2
     edit["text_sha256"] = sha256(edit["text"].encode()).hexdigest()
-    del transform["expected_version"]
     ready = Barrier(2)
 
     def submit(letter):

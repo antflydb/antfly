@@ -499,9 +499,10 @@ suggestion remains private and requires review.
 
 Read the current PDF manifest, unit and source row version. For a pinned
 content-aware reader using `recovery_render`, `compare_with` or `preserve_from`,
-submit a seed-only transform with the observed row
-version in the batch predicate or the transaction read set. Use the same
-transaction to append the authenticated decision to a private journal.
+submit a seed-only transform through `/transactions/commit` with the observed
+row version in the transaction read set. On v0.3.x a standalone public
+batch cannot supply this predicate. Use the same transaction to append
+the authenticated decision to a private journal.
 The public unit carries only an opaque event digest. For example, the
 operation for a repair of the second page is
 
