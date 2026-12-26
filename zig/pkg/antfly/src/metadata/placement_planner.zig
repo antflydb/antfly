@@ -218,6 +218,7 @@ pub const PlacementPlanner = struct {
                 current
             else
                 extra_tables.get(range.table_id) orelse return error.UnknownTable;
+            try table.storage.requireServerPrimaryAvailable();
             // Native-local owners are pinned by the enrolled Boot/descriptor,
             // not members of a DataRaft replica set. A heartbeat or generic
             // balancing policy must never relocate a volatile generation.
@@ -1204,6 +1205,24 @@ fn containsNode(nodes: []const u64, node_id: u64) bool {
 
 fn freeIntent(alloc: std.mem.Allocator, intent: raft_reconciler.PlacementIntent) void {
     raft_reconciler.freeIntentOwned(alloc, intent);
+}
+
+test "managed primary placement cannot generate ordinary intents or public routes" {
+    const a = std.testing.allocator;
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    const settings = @import("antfly_local_sources").common_table_storage;
+    var tables = [_]table_manager.TableRecord{.{ .table_id = 7, .name = "protected", .storage = .{ .primary_key_policy_id = try settings.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff") } }};
+    var ranges = [_]table_manager.RangeRecord{.{ .table_id = 7, .group_id = 31, .start_key = "" }};
+    try manager.upsertTable(tables[0]);
+    try manager.upsertRange(ranges[0]);
+    var planner = PlacementPlanner.init(a);
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, planner.planLocalIntents(&manager, 4, &.{4}));
+
+    const generation = @import("../api/table_catalog.zig").RoutingGeneration;
+    const cut: @import("api.zig").CatalogRoutingSnapshot = .{ .tables = &tables, .ranges = &ranges };
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, generation.createFromFullRecords(a, cut, .{}));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, generation.create(a, cut, .{}));
 }
 
 test "placement planner derives stable local intents from topology" {

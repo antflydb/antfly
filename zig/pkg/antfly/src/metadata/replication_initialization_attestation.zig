@@ -19,9 +19,23 @@ const std = @import("std");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
+const pq_context = detached.Family.cdc.context();
+const detached = @import("hybrid_proof.zig").detached;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+const EncodedPqSignature = detached.EncodedSignature;
 
 pub const route = "/internal/v1/replication-snapshot-attestation";
 pub const max_request_bytes = 4096;
+const proof_floor = @import("hybrid_proof.zig").GroupFloor.replication_bootstrap.descriptor();
+pub const pqRequiredKey = proof_floor.key;
+pub const pq_required_marker = proof_floor.marker;
+
+pub fn hasHybridProof(command: anytype) bool {
+    if (command.initialization) |initialization| {
+        return initialization.snapshot.proof.mldsa87 != null;
+    }
+    return if (command.page_proof) |page| page.mldsa87 != null else false;
+}
 
 pub const Expected = struct {
     metadata_group_id: u64,
@@ -87,6 +101,15 @@ pub const Proof = struct {
     identity: enrollment.Identity,
     reporter_incarnation: u64,
     signature: [64]u8,
+    mldsa87: ?EncodedPqSignature = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     fn message(self: @This()) ![32]u8 {
         if (self.version != 1 or self.reporter_incarnation == 0)
@@ -104,6 +127,11 @@ pub const Proof = struct {
         hash.update("antfly/cdc-source-initialization-ready/v1\x00");
         hash.update(&[_]u8{self.version});
         hash.update(&(try self.identity.digest()));
+        self.hashFacts(&hash);
+        return hash.finalResult();
+    }
+
+    fn hashFacts(self: *const @This(), hash: anytype) void {
         var number: [8]u8 = undefined;
         for ([_]u64{ self.metadata_group_id, self.expected_generation, self.reporter_incarnation }) |value| {
             std.mem.writeInt(u64, &number, value, .little);
@@ -113,14 +141,49 @@ pub const Proof = struct {
         hash.update(&self.txn_id);
         hash.update(&self.request_digest);
         hash.update(&self.retained_digest);
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
-        return digest;
+    }
+
+    fn pqMessage(self: *const @This(), key_id: [32]u8) ![Sha384.digest_length]u8 {
+        if (self.version != 1) return error.InvalidReplicationPayloadAdmission;
+        const identity = &self.identity;
+        if (identity.pq_key_id != null) return error.InvalidReplicationPayloadAdmission;
+        var hash = Sha384.init(.{});
+        hash.update(pq_context ++ "\x00");
+        hash.update(&.{self.version});
+        hash.update(&identity.metadata_incarnation);
+        var numbers: [32]u8 = undefined;
+        std.mem.writeInt(u64, numbers[0..8], identity.node_id, .little);
+        std.mem.writeInt(u64, numbers[8..16], identity.store_id, .little);
+        std.mem.writeInt(u128, numbers[16..32], identity.root_incarnation, .little);
+        hash.update(&numbers);
+        hash.update(&identity.public_key);
+        hash.update(&key_id);
+        self.hashFacts(&hash);
+        hash.update(&self.signature);
+        return hash.finalResult();
+    }
+
+    /// Call after verify, with the public key from the exact root's enrollment.
+    pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey) !void {
+        const evidence = detached.Family.cdc.require(public, &self.mldsa87) catch return error.InvalidReplicationPayloadAdmission;
+        evidence.verify(&try self.pqMessage(evidence.keyId())) catch return error.InvalidReplicationPayloadAdmission;
     }
 
     /// The caller must first verify actual bytes, ordered target headers, and
     /// closure custody. Only the private root owner may supply this key.
+    pub fn signHybrid(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State, pq: *const signing.PqIdentity) !@This() {
+        if (pq.root_incarnation != identity.root_incarnation) return error.InvalidReplicationPayloadAdmission;
+        var result = try signRoot(expected, identity, reporter_incarnation, root);
+        result.mldsa87 = try detached.Family.cdc.sign(pq, &try result.pqMessage(pq.key_id));
+        return result;
+    }
+
     pub fn sign(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State) !@This() {
+        if (!@import("builtin").is_test) @compileError("Classical initialization receipts are historical fixtures only");
+        return signRoot(expected, identity, reporter_incarnation, root);
+    }
+
+    fn signRoot(expected: Expected, identity: enrollment.Identity, reporter_incarnation: u64, root: signing.State) !@This() {
         try expected.validate();
         if (!std.mem.eql(u8, &expected.metadata_incarnation, &identity.metadata_incarnation) or
             root.root_incarnation != identity.root_incarnation or
@@ -177,6 +240,7 @@ test "CDC initialization attestation binds draft ready body current root and rep
             changed.metadata_incarnation = "ffffffffffffffffffffffffffffffff".*;
         } else switch (@TypeOf(@field(changed, field))) {
             u64 => @field(changed, field) += 1,
+            bool => @field(changed, field) = true,
             else => @field(changed, field)[0] ^= 1,
         }
         try std.testing.expectError(error.InvalidReplicationPayloadAdmission, proof.verify(changed));
@@ -209,4 +273,45 @@ test "Source READY attestation cannot reuse a receiving row signature" {
     var unborn = expected;
     unborn.expected_generation = 0;
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, unborn.validate());
+}
+
+test "CDC initialization attestation ML-DSA proof binds the classical signature and enrolled physical root" {
+    const a = std.testing.allocator;
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const identity: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    const root: signing.State = .{ .root_incarnation = 7, .seed = seed, .public_key = identity.public_key };
+    const expected: Expected = .{ .metadata_group_id = 1, .metadata_incarnation = identity.metadata_incarnation, .source_digest = @splat(2), .expected_generation = 4, .txn_id = @splat(3), .request_digest = @splat(4), .retained_digest = @splat(5) };
+    var proof = try Proof.sign(expected, identity, 9, root);
+    const legacy = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+
+    const pq_seed: [32]u8 = @splat(11);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, proof.verifyPq(&public));
+    const historical = proof;
+    proof = try Proof.signHybrid(expected, identity, 9, root, &pq);
+    try std.testing.expectEqualSlices(u8, &historical.signature, &proof.signature);
+    const hybrid = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(hybrid);
+    const parsed = try std.json.parseFromSlice(Proof, a, hybrid, .{});
+    defer parsed.deinit();
+    try parsed.value.verify(expected);
+    try parsed.value.verifyPq(&public);
+
+    var changed = try Proof.sign(expected, identity, 10, root);
+    changed.mldsa87 = proof.mldsa87;
+    try changed.verify(expected);
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.verifyPq(&public));
+
+    changed = proof;
+    changed.mldsa87.?[0] = '!';
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.verifyPq(&public));
+    var wrong_root = pq;
+    wrong_root.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, Proof.signHybrid(expected, identity, 9, root, &wrong_root));
 }

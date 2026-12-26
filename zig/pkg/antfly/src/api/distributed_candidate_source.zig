@@ -69,22 +69,28 @@ pub const DistributedCandidateSource = struct {
     read_filter: ?struct {
         ptr: *anyopaque,
         get: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]const u8,
+        confirm: *const fn (*anyopaque) anyerror!void,
     } = null,
 
-    fn queryRequest(self: *@This(), a: std.mem.Allocator, physical: []const u8, input: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
-        var req = input;
-        req.execution_deadline_ns = self.readDeadline();
-        if (self.read_filter) |policy| {
-            const filter = try policy.get(policy.ptr, a, physical);
-            if (filter.len > 0) {
-                req.filter_query_json = filter;
-                req.authorization_filter_query_json = filter;
-            }
-        }
-        if (self.request_context) |context| {
-            req.cancellation = context.cancellation;
-        }
-        return req;
+    fn confirmRead(self: *const @This()) !void {
+        if (self.read_filter) |policy| try policy.confirm(policy.ptr);
+    }
+
+    /// Point, bulk and ranked reads all bind the physical table's own grant.
+    /// Derive after binding so candidate selectors survive but cached predicate
+    /// results or authorization from a previous operation cannot carry over.
+    fn queryCandidates(self: *@This(), a: std.mem.Allocator, physical: []const u8, input: @import("query_authorization.zig").Operation) !?@import("antfly_local_sources").api_query.QueryResponse {
+        const filter = if (self.read_filter) |policy| try policy.get(policy.ptr, a, physical) else "";
+        const req = @import("query_authorization.zig").derive(.{
+            .authorization_filter_query_json = filter,
+            .execution_deadline_ns = self.readDeadline(),
+            .cancellation = if (self.request_context) |context| context.cancellation else null,
+        }, .authorized_rows, input);
+        var result = try self.reads.query(a, physical, req, self.consistency);
+        errdefer if (result) |*response| response.deinit(a);
+        // Even absence is a result. Confirm before inspecting the owner reply.
+        try self.confirmRead();
+        return result;
     }
 
     fn lookupDocument(self: *@This(), a: std.mem.Allocator, physical: []const u8, key: []const u8, options: db_mod.types.LookupOptions) !?[]u8 {
@@ -92,15 +98,14 @@ pub const DistributedCandidateSource = struct {
             // Filter before projection in one query snapshot. A projected
             // description lookup must not evaluate policy on missing fields
             // or admit an asset using a separate, racy primary-document read.
-            const req = try self.queryRequest(a, physical, .{
+            var response = (try self.queryCandidates(a, physical, .{
                 .filter_doc_ids = &.{key},
                 .filter_doc_ids_positive = true,
                 .limit = 1,
                 .include_stored = true,
                 .fields = options.fields,
                 .include_all_fields = options.include_all_fields,
-            });
-            var response = (try self.reads.query(a, physical, req, self.consistency)) orelse return null;
+            })) orelse return null;
             defer response.deinit(a);
             const One = struct {
                 a: std.mem.Allocator,
@@ -114,7 +119,7 @@ pub const DistributedCandidateSource = struct {
             };
             var one: One = .{ .a = a, .key = key };
             errdefer if (one.value) |bytes| a.free(bytes);
-            try consumeQueryHits(a, response.json, &one, One.consume);
+            try consumeQueryHits(self, a, response.json, &one, One.consume);
             return one.value;
         }
         var opts = options;
@@ -171,6 +176,7 @@ pub const DistributedCandidateSource = struct {
         }
         var context = self.request_context orelse @import("antfly_local_sources").storage_db_enrichment_asset_producer.InvocationContext{};
         context.io = io;
+        try self.confirmRead();
         return @import("antfly_local_sources").functions_resolver_adjudication.modelRevision(a, runtime.producer(), context, specification, timeout_ms);
     }
 
@@ -184,6 +190,7 @@ pub const DistributedCandidateSource = struct {
         }
         var context = self.request_context orelse @import("antfly_local_sources").storage_db_enrichment_asset_producer.InvocationContext{};
         context.io = io;
+        try self.confirmRead();
         return @import("antfly_local_sources").functions_resolver_adjudication.executeBatch(a, runtime.producer(), context, requests);
     }
 
@@ -199,6 +206,7 @@ pub const DistributedCandidateSource = struct {
         var context = self.request_context orelse @import("antfly_local_sources").storage_db_enrichment_asset_producer.InvocationContext{};
         context.io = io;
         context.deadline_ns = if (context.deadline_ns) |caller| @min(caller, deadline) else deadline;
+        try self.confirmRead();
         return runtime.producer().withInvocationContext(context).produce(a, .{ .producer_type = .decision, .config_json = request.specification_json, .source_text = request.input, .source_fingerprint = request.source_fingerprint });
     }
 
@@ -225,6 +233,7 @@ pub const DistributedCandidateSource = struct {
                 try self.embedders.put(arena, table, value);
                 break :blk value;
             };
+            try self.raw.confirmRead();
             return embedder.denseInterface().embedDenseBatch(a, index, texts, dims);
         }
         fn resolve(self: *@This(), table: []const u8) !?[]const u8 {
@@ -328,15 +337,15 @@ pub const DistributedCandidateSource = struct {
         var start: usize = 0;
         while (start < keys.len) {
             const end = @min(start + max_keys, keys.len);
-            var response = (try self.reads.query(alloc, physical, try self.queryRequest(alloc, physical, .{
+            var response = (try self.queryCandidates(alloc, physical, .{
                 .filter_doc_ids = keys[start..end],
                 .filter_doc_ids_positive = true,
                 .limit = @intCast(end - start),
                 .include_stored = true,
                 .include_all_fields = true,
-            }), self.consistency)) orelse return error.TableNotFound;
+            })) orelse return error.TableNotFound;
             defer response.deinit(alloc);
-            try consumeQueryHits(alloc, response.json, ctx, consume);
+            try consumeQueryHits(self, alloc, response.json, ctx, consume);
             start = end;
         }
     }
@@ -368,8 +377,10 @@ pub const DistributedCandidateSource = struct {
         if (self.request_context) |context| {
             scan_options.cancellation = context.cancellation;
         }
-        var resp = (try self.reads.scan(allocator, physical, prefix, upper, scan_options, self.consistency)) orelse return;
-        defer resp.deinit(allocator);
+        var result = try self.reads.scan(allocator, physical, prefix, upper, scan_options, self.consistency);
+        defer if (result) |*response| response.deinit(allocator);
+        try self.confirmRead();
+        const resp = result orelse return;
 
         // Scan envelopes differ between legacy and relational tables. Only
         // `_id` is shared and reserved. Hydrate logical documents through the
@@ -413,6 +424,7 @@ pub const DistributedCandidateSource = struct {
             }
         };
         const jobs = try a.alloc(Job, queries.len);
+        defer a.free(jobs);
         for (jobs, queries) |*job, query| job.* = .{ .source = self, .table = table, .query = query };
         defer for (jobs) |*job| job.arena.deinit();
         var offset: usize = 0;
@@ -427,6 +439,7 @@ pub const DistributedCandidateSource = struct {
             for (jobs[offset..end]) |job| if (job.failure) |err| return err;
             offset = end;
         }
+        try self.confirmRead();
         const result = try a.alloc([]const CandidateSource.CandidateDocument, jobs.len);
         for (jobs, result) |job, *out| {
             const docs = try a.alloc(CandidateSource.CandidateDocument, job.documents.items.len);
@@ -454,8 +467,7 @@ pub const DistributedCandidateSource = struct {
             .index_name = query.index_name,
             .query = dense_query,
         }};
-        const req = db_mod.types.SearchRequest{
-            .execution_deadline_ns = self.readDeadline(),
+        var resp = (try self.queryCandidates(allocator, physical, .{
             .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .match_all = {} },
             .index_name = if (query.lexical != null) query.index_name else null,
             .dense = if (query.lexical == null and query.index_name.len == 0) dense_query else null,
@@ -465,10 +477,9 @@ pub const DistributedCandidateSource = struct {
             .fields = query.fields,
             .include_all_fields = query.fields.len == 0,
             .filter_prefix = query.key_prefix,
-        };
-        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return error.TableNotFound;
+        })) orelse return error.TableNotFound;
         defer resp.deinit(allocator);
-        try consumeQueryHits(allocator, resp.json, ctx, consume);
+        try consumeQueryHits(self, allocator, resp.json, ctx, consume);
     }
 };
 
@@ -496,6 +507,7 @@ fn scanLineKey(a: std.mem.Allocator, line: []const u8) ![]const u8 {
 /// (see `query_contract`). Re-serialize each hit's `_source` document and hand
 /// it to the worker keyed by `_id`.
 fn consumeQueryHits(
+    source: *const DistributedCandidateSource,
     allocator: std.mem.Allocator,
     body: []const u8,
     ctx: *anyopaque,
@@ -508,6 +520,8 @@ fn consumeQueryHits(
     if (parsed.responses.len != 1 or (parsed.responses[0].status != null and parsed.responses[0].status.? >= 400)) return error.InvalidCandidateResponse;
     for (parsed.responses[0].hits.hits) |hit| {
         if (hit._source.json.len == 0 or hit._source.json[0] != '{') return error.InvalidCandidateResponse;
+        // A previous consumer can block or trigger a policy change.
+        try source.confirmRead();
         try consume(ctx, hit._id, hit._source.json);
     }
 }
@@ -517,6 +531,7 @@ const testing = std.testing;
 /// Fake routing-aware read source: serves a single table from in-memory maps so
 /// the adapter's three blocking modes can be exercised without a live cluster.
 const FakeTableReadSource = struct {
+    revoke_on_read: ?*bool = null,
     alloc: std.mem.Allocator,
     table: []const u8,
     docs: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -567,6 +582,9 @@ const FakeTableReadSource = struct {
         try testing.expect(opts.execution_deadline_ns != null);
         _ = consistency;
         const self: *FakeTableReadSource = @ptrCast(@alignCast(ptr));
+        defer if (self.revoke_on_read) |denied| {
+            denied.* = true;
+        };
         if (self.expected_filter) |filter| try testing.expectEqualStrings(filter, opts.filter_query_json);
         if (!std.mem.eql(u8, table_name, self.table)) return null;
 
@@ -596,7 +614,13 @@ const FakeTableReadSource = struct {
         _ = consistency;
         try testing.expect(req.execution_deadline_ns != null);
         const self: *FakeTableReadSource = @ptrCast(@alignCast(ptr));
-        if (self.expected_filter) |filter| try testing.expectEqualStrings(filter, req.filter_query_json);
+        defer if (self.revoke_on_read) |denied| {
+            denied.* = true;
+        };
+        if (self.expected_filter) |filter| {
+            try testing.expectEqualStrings(filter, req.filter_query_json);
+            try testing.expectEqualStrings(filter, req.authorization_filter_query_json);
+        }
         if (!std.mem.eql(u8, table_name, self.table)) return null;
         if (req.filter_doc_ids_positive) {
             try testing.expect(req.filter_doc_ids.len <= 256);
@@ -862,7 +886,7 @@ test "DistributedCandidateSource system catalog bulk reads are bounded and prese
     try testing.expectEqual(@as(usize, 2), collected.keys.items.len);
     try testing.expectEqualStrings("first", collected.keys.items[0]);
     try testing.expectEqualStrings("last", collected.keys.items[1]);
-    try testing.expectError(error.InvalidCandidateResponse, consumeQueryHits(alloc, "{\"responses\":[{\"status\":503}]}", &collected, CollectCtx.consume));
+    try testing.expectError(error.InvalidCandidateResponse, consumeQueryHits(&adapter, alloc, "{\"responses\":[{\"status\":503}]}", &collected, CollectCtx.consume));
 }
 
 test "DistributedCandidateSource serving policy survives binding and protects every read mode" {
@@ -874,9 +898,12 @@ test "DistributedCandidateSource serving policy survives binding and protects ev
             for (out) |*name| name.* = try alloc.dupe(u8, "table:entities");
             return out;
         }
-        fn filter(ptr: *anyopaque, _: std.mem.Allocator, physical: []const u8) ![]const u8 {
+        fn confirm(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.denied) return error.Forbidden;
+        }
+        fn filter(ptr: *anyopaque, _: std.mem.Allocator, physical: []const u8) ![]const u8 {
+            try confirm(ptr);
             try testing.expectEqualStrings("table:entities", physical);
             return "{\"term\":{\"tier\":\"public\"}}";
         }
@@ -887,7 +914,7 @@ test "DistributedCandidateSource serving policy survives binding and protects ev
     const doc = "{\"canonical_name\":\"Visible\",\"_artifacts\":{\"summary\":{\"value\":\"Visible description\"}}}";
     try fake.docs.put(a, "concept/a", doc);
     fake.query_body = "{\"responses\":[{\"hits\":{\"hits\":[{\"_id\":\"concept/a\",\"_source\":{\"canonical_name\":\"Visible\"}}]}}]}";
-    var adapter = DistributedCandidateSource{ .reads = fake.source(), .read_filter = .{ .ptr = &policy, .get = Policy.filter }, .catalog_binding = .{ .ptr = &policy, .bind_fn = Policy.bind } };
+    var adapter = DistributedCandidateSource{ .reads = fake.source(), .read_filter = .{ .ptr = &policy, .get = Policy.filter, .confirm = Policy.confirm }, .catalog_binding = .{ .ptr = &policy, .bind_fn = Policy.bind } };
     const batch = try adapter.candidateSource().beginBatch(a, &.{"entities"});
     defer batch.deinit(a);
     const value = (try batch.source.get(a, "entities", "concept/a")).?;
@@ -901,7 +928,51 @@ test "DistributedCandidateSource serving policy survives binding and protects ev
     try batch.source.scanPrefix(a, "entities", "concept/", .{ .limit = 10 }, &rows, CollectCtx.consume);
     try batch.source.nearest(a, "entities", .{ .embedding = &.{ 1, 0 }, .k = 10, .index_name = "names" }, &rows, CollectCtx.consume);
     try testing.expectEqual(@as(usize, 3), rows.keys.items.len);
-    policy.denied = true;
+    // A consumer can block long enough for permission to change between
+    // hits in a single response. Only the first hit may cross the boundary.
+    const RevokeAfterFirst = struct {
+        policy: *Policy,
+        delivered: usize = 0,
+        fn consume(raw: *anyopaque, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.delivered += 1;
+            self.policy.denied = true;
+        }
+    };
+    var consumer = RevokeAfterFirst{ .policy = &policy };
+    const two_hits =
+        \\{"responses":[{"hits":{"hits":[{"_id":"a","_source":{}},{"_id":"b","_source":{}}]}}]}
+    ;
+    try testing.expectError(error.Forbidden, consumeQueryHits(&adapter, a, two_hits, &consumer, RevokeAfterFirst.consume));
+    try testing.expectEqual(@as(usize, 1), consumer.delivered);
+    policy.denied = false;
+
+    // Revoke between owner dispatch and delivery, including a missing table,
+    // an empty scan and a missing document. No consumer should see another row.
+    fake.revoke_on_read = &policy.denied;
+    fake.table = "other";
+    try testing.expectError(error.Forbidden, batch.source.get(a, "entities", "concept/a"));
+    fake.table = "table:entities";
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.get(a, "entities", "missing"));
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.get(a, "entities", "concept/a"));
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.getDescription(a, "entities", "concept/a", "summary"));
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.getMany(a, "entities", &.{"concept/a"}, &rows, CollectCtx.consume));
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.scanPrefix(a, "entities", "missing/", .{ .limit = 10 }, &rows, CollectCtx.consume));
+    policy.denied = false;
+    try testing.expectError(error.Forbidden, batch.source.nearest(a, "entities", .{ .embedding = &.{ 1, 0 }, .k = 10, .index_name = "names" }, &rows, CollectCtx.consume));
+    try testing.expect(policy.denied);
+    try testing.expectEqual(@as(usize, 3), rows.keys.items.len);
+
+    fake.revoke_on_read = null;
+    try testing.expectError(error.Forbidden, batch.source.getMany(a, "entities", &.{"concept/a"}, &rows, CollectCtx.consume));
+    try testing.expectError(error.Forbidden, batch.source.scanPrefix(a, "entities", "concept/", .{ .limit = 10 }, &rows, CollectCtx.consume));
+    try testing.expectError(error.Forbidden, batch.source.nearest(a, "entities", .{ .embedding = &.{ 1, 0 }, .k = 10, .index_name = "names" }, &rows, CollectCtx.consume));
+    try testing.expectEqual(@as(usize, 3), rows.keys.items.len);
     try testing.expectError(error.Forbidden, batch.source.get(a, "entities", "concept/a"));
     try testing.expectError(error.Forbidden, batch.source.getDescription(a, "entities", "concept/a", "summary"));
 }

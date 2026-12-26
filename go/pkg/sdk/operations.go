@@ -614,26 +614,15 @@ func (c *AntflyClient) LookupKey(ctx context.Context, tableName, key string) (ma
 // - Exclusions: "-_chunks.*._embedding"
 // - Special fields: "_embeddings,_summaries,_chunks"
 func (c *AntflyClient) LookupKeyWithFields(ctx context.Context, tableName, key, fields string) (map[string]any, error) {
-	var params *oapi.LookupKeyParams
-	if fields != "" {
-		params = &oapi.LookupKeyParams{Fields: fields}
-	}
-	resp, err := c.client.LookupKey(ctx, tableName, key, params)
-	if err != nil {
-		return nil, fmt.Errorf("looking up key: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("looking up key: %w", readErrorResponse(resp))
-	}
+	return c.LookupKeyWithOptions(ctx, tableName, key, LookupKeyParams{Fields: fields})
+}
 
-	// Parse the response
-	var document map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&document); err != nil {
-		return nil, fmt.Errorf("parsing response: %w", err)
-	}
-
-	return document, nil
+// LookupKeyWithOptions requests a projected document. Decrypt must be true
+// to read protected fields on a managed table. An empty Fields string means
+// every field authorized for this read.
+func (c *AntflyClient) LookupKeyWithOptions(ctx context.Context, tableName, key string, opts LookupKeyParams) (map[string]any, error) {
+	doc, _, err := c.LookupKeyWithVersionAndOptions(ctx, tableName, key, opts)
+	return doc, err
 }
 
 // SQLExecutionError preserves SQLSTATE and an optional native reconciliation receipt.
@@ -761,6 +750,22 @@ func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
 	return readSQLBody(resp, false)
 }
 
+// ErrTenantOperationUnavailable identifies the tenant endpoint's HTTP 503.
+// The outcome of a write may be unknown. Check durable progress before
+// continuing a restore. Do not replay arbitrary SQL on this signal.
+var ErrTenantOperationUnavailable = errors.New("tenant operation unavailable")
+
+// ErrTenantMutationOutcomeUnknown means the coordinator could not confirm
+// a tenant mutation. Resolve its durable outcome before issuing more writes.
+var ErrTenantMutationOutcomeUnknown = errors.New("tenant mutation outcome unknown")
+
+type sqlHTTPError struct {
+	status  int
+	message string
+}
+
+func (e *sqlHTTPError) Error() string { return e.message }
+
 func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -805,7 +810,16 @@ func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 		if !truncated && json.Unmarshal(body, &diagnostic) == nil && len(diagnostic.Code) == 5 && diagnostic.Message != "" {
 			return nil, &SQLExecutionError{StatusCode: resp.StatusCode, Diagnostic: diagnostic}
 		}
-		return nil, fmt.Errorf("executing SQL: HTTP %d: %s", resp.StatusCode, body)
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"migration fence unavailable"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, errMigrationFenceUnavailable)
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant mutation outcome unknown"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantMutationOutcomeUnknown)
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant operation unavailable"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantOperationUnavailable)
+		}
+		return nil, &sqlHTTPError{resp.StatusCode, fmt.Sprintf("executing SQL: HTTP %d: %s", resp.StatusCode, body)}
 	}
 	body, truncated, err := readLimitedBody(resp.Body, 16<<20)
 	if err != nil {
@@ -1699,7 +1713,38 @@ func (c *AntflyClient) MultiBatchWithOptions(ctx context.Context, request MultiB
 // LookupKeyWithVersion looks up a document by key and returns its version token.
 // The version can be used with Transaction.Read for OCC transactions.
 func (c *AntflyClient) LookupKeyWithVersion(ctx context.Context, tableName, key string) (map[string]any, uint64, error) {
-	resp, err := c.client.LookupKey(ctx, tableName, key, nil)
+	return c.LookupKeyWithVersionAndOptions(ctx, tableName, key, LookupKeyParams{})
+}
+
+// LookupKeyWithVersionAndOptions returns the projected document and the
+// version of the same read. Decryption requires an explicit Decrypt opt-in.
+func (c *AntflyClient) LookupKeyWithVersionAndOptions(ctx context.Context, tableName, key string, opts LookupKeyParams) (map[string]any, uint64, error) {
+	var params *oapi.LookupKeyParams
+	if opts != (LookupKeyParams{}) {
+		params = &opts
+	}
+	// The generated client serializes optional zero-value strings. Omit
+	// them so the server can distinguish no projection from fields=.
+	resp, err := c.client.LookupKey(ctx, tableName, key, params, func(_ context.Context, req *http.Request) error {
+		if params == nil {
+			return nil
+		}
+		q := req.URL.Query()
+		if opts.Fields != "" && (len(q["fields"]) != 1 || q.Get("fields") != opts.Fields) {
+			return errors.New("lookup field projection changed during request encoding")
+		}
+		changed := false
+		for _, name := range []string{"fields", "artifact_view", "consistency"} {
+			if len(q[name]) == 1 && q.Get(name) == "" {
+				q.Del(name)
+				changed = true
+			}
+		}
+		if changed {
+			req.URL.RawQuery = q.Encode()
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("looking up key: %w", err)
 	}

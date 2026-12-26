@@ -1,0 +1,3742 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import fcntl
+import hashlib
+import json
+import os
+import secrets
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from recovery.evidence import canonical_json_sha256
+from recovery.lifecycle import advance
+
+
+def rotation():
+    return dict(
+        operation="rotate",
+        table="docs",
+        operation_id="aa" * 16,
+        expected_file_id="bb" * 16,
+        file_key_id="new",
+        field_key_id="new",
+        max_rows=2,
+    )
+
+
+def test_rotate_checkpoint_and_cancel(tmp_path):
+    db = Mock()
+    table = db.protected_table.return_value
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    plan = rotation()
+
+    def run(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    assert run(dry_run=True)["phase"] == "planned"
+    assert not path.exists() and not db.mock_calls
+    table.rekey_field.return_value = dict(
+        rows_copied=2, cancelled=False, complete=False, file_id="bb" * 16
+    )
+    assert run()["rows"] == 2
+    before = path.stat()
+    assert run(dry_run=True)["rows"] == 2
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    table.rekey_field.assert_called_once()
+    with pytest.raises(ValueError, match="operator secret required"):
+        advance(None, plan, path, operator_secret=None, dry_run=True)
+    assert not path.stat().st_mode & 0o077
+    with pytest.raises(ValueError, match="plan changed"):
+        advance(db, dict(plan, max_rows=1), path, operator_secret=secret)
+    with pytest.raises(ValueError, match="stalled"):
+        run()
+    table.key_dependencies.return_value = dict(file_id="cc" * 16)
+    previous = path.read_bytes()
+    calls = table.rekey_field.call_count
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        run(cancel=True)
+    assert path.read_bytes() == previous
+    assert table.rekey_field.call_count == calls
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    table.rekey_field.return_value = dict(cancelled=True, cleanup="deferred")
+    with pytest.raises(ValueError, match="deferred"):
+        run(cancel=True)
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        run()
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        run(dry_run=True)
+    assert run(dry_run=True, cancel=True)["phase"] == "cancelling"
+    intent = path.stat()
+    calls = table.rekey_field.call_count
+    table.key_dependencies.return_value = dict(file_id="cc" * 16)
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        run(cancel=True)
+    assert table.rekey_field.call_count == calls
+    assert os.path.samestat(path.stat(), intent)
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    table.rekey_field.return_value = dict(
+        cancelled=True, file_id=plan["expected_file_id"]
+    )
+    with pytest.raises(ValueError, match="unconfirmed rotation cleanup"):
+        run(cancel=True)
+    table.rekey_field.return_value["cleanup"] = "absent"
+    version = "ab" * 16
+    stale = dict(role="cancelled", presence="missing", version=version)
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file", version=None), stale]
+    )
+    table.policy.return_value = {}
+    with pytest.raises(ValueError, match="missing cancellation record"):
+        run(cancel=True)
+    assert os.path.samestat(path.stat(), intent)
+    assert path.stat().st_mtime_ns == intent.st_mtime_ns
+    record = dict(
+        version=list(bytes.fromhex(version)),
+        keys=dict(
+            file_id=list(bytes.fromhex(version)),
+            file_wrapping_key_id="new",
+            field_wrapping_key_id="new",
+        ),
+        cancelled_rekey=dict(
+            operation_id=list(bytes.fromhex(plan["operation_id"])),
+            source_file_id=list(bytes.fromhex(plan["expected_file_id"])),
+        ),
+    )
+    table.policy.return_value = dict(retired_generations=dict(files=[record]))
+    cancelled = run(cancel=True)
+    assert (
+        cancelled["phase"] == "cancelled" and cancelled["cancelled_version"] == version
+    )
+    table.rekey_field.reset_mock()
+    assert run() == cancelled
+    record["keys"]["file_wrapping_key_id"] = "other"
+    with pytest.raises(ValueError, match="identity changed"):
+        run()
+    record["keys"]["file_wrapping_key_id"] = "new"
+    stale["presence"] = "file"
+    with pytest.raises(ValueError, match="cleanup unverified"):
+        run()
+    table.rekey_field.assert_not_called()
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), phase="planned")))
+    with pytest.raises(ValueError, match="unauthenticated"):
+        run()
+
+
+@pytest.mark.parametrize("fault", ["sync", "replace", "directory"])
+def test_lifecycle_requires_durable_resume_before_next_page(
+    tmp_path, monkeypatch, fault
+):
+    db = Mock()
+    table = db.protected_table.return_value
+    table.rekey_field.return_value = dict(
+        rows_copied=2, cancelled=False, complete=False, file_id="bb" * 16
+    )
+    secret = secrets.token_bytes(32)
+    root = tmp_path / "state"
+    root.mkdir()
+    path = root / "member"
+    plan = rotation()
+    assert advance(db, plan, path, operator_secret=secret)["rows"] == 2
+    sync = os.fsync
+
+    def interrupted(fd):
+        if fault == "sync":
+            raise OSError("unsynced resume")
+        sync(fd)
+        if fault == "directory":
+            root.rename(tmp_path / "original")
+            root.mkdir()
+            return
+        other = root / "other"
+        other.write_bytes(path.read_bytes())
+        other.chmod(0o600)
+        other.replace(path)
+
+    monkeypatch.setattr(os, "fsync", interrupted)
+    with pytest.raises(
+        (ValueError, OSError), match="unsynced resume|checkpoint.*changed"
+    ):
+        advance(db, plan, path, operator_secret=secret)
+    table.rekey_field.assert_called_once()
+
+
+@pytest.mark.parametrize("during", ["native", "staging", "preflight"])
+@pytest.mark.parametrize("fault", ["replace", "delete", "rewrite"])
+def test_resume_never_overwrites_changed_cursor(tmp_path, monkeypatch, during, fault):
+    db = Mock()
+    table = db.protected_table.return_value
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "cursor"
+    plan = rotation()
+    receipt = dict(
+        rows_copied=2, cancelled=False, complete=False, file_id=plan["expected_file_id"]
+    )
+    table.rekey_field.return_value = receipt
+    assert advance(db, plan, path, operator_secret=secret)["rows"] == 2
+    original = path.read_bytes()
+    table.rekey_field.reset_mock()
+
+    def change():
+        if fault == "delete":
+            path.unlink()
+        elif fault == "rewrite":
+            path.write_bytes(original + b" ")
+        else:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(original)
+            replacement.chmod(0o600)
+            replacement.replace(path)
+
+    def next_page(**kwargs):
+        if during == "native":
+            change()
+        return dict(receipt, rows_copied=4)
+
+    sync = os.fsync
+
+    def after_sync(fd):
+        sync(fd)
+        if during == "staging" and table.rekey_field.called:
+            change()
+
+    table.rekey_field.side_effect = next_page
+    monkeypatch.setattr(os, "fsync", after_sync)
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            check_current=change if during == "preflight" else None,
+        )
+    assert table.rekey_field.call_count == int(during != "preflight")
+    assert not list(tmp_path.glob(".lifecycle-*"))
+    if fault == "delete":
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == original + (b" " if fault == "rewrite" else b"")
+
+
+@pytest.mark.parametrize("fault", ["remove", "same_bytes"])
+def test_lost_initial_intent_stops_before_native_operation(
+    tmp_path, monkeypatch, fault
+):
+    from recovery import lifecycle
+
+    db = Mock()
+    save = lifecycle._save
+
+    def remove_after_sync(path, *args):
+        saved = save(path, *args)
+        if fault == "remove":
+            path.unlink()
+        else:
+            copy = tmp_path / "copy"
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+            copy.replace(path)
+        return saved
+
+    monkeypatch.setattr(lifecycle, "_save", remove_after_sync)
+    with pytest.raises(ValueError, match="checkpoint changed after publication"):
+        advance(
+            db, rotation(), tmp_path / "cursor", operator_secret=secrets.token_bytes(32)
+        )
+    db.protected_table.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [True, 0, 129])
+def test_invalid_page(tmp_path, rows):
+    with pytest.raises(ValueError, match="batch size"):
+        advance(
+            None,
+            dict(rotation(), max_rows=rows),
+            tmp_path / "missing",
+            operator_secret=None,
+            dry_run=True,
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+@pytest.mark.parametrize("rewrap", [False, True])
+def test_embedded_lifecycle(tmp_path, monkeypatch, rewrap):
+    import antfly_embedded as af
+
+    source = tmp_path / "plain.aflite"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        writer.batch_json(
+            {"inserts": {str(i): {"notes": "private", "count": i} for i in range(5)}}
+        )
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+    }
+    for scope in ("file_keyring", "field_keyring"):
+        path = tmp_path / scope
+        with path.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(
+                {
+                    "active": "old",
+                    "keys": [
+                        {"id": key, "key": secrets.token_hex(32)}
+                        for key in ("old", "new")
+                    ],
+                },
+                stream,
+            )
+        options[scope] = str(path)
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "decryptor",
+        },
+    }
+    migration = dict(
+        operation="migrate",
+        table="docs",
+        schema=schema,
+        source=str(source),
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+
+    def step(plan, **kwargs):
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            return advance(
+                db, plan, tmp_path / plan["operation"], operator_secret=secret, **kwargs
+            )
+
+    staged = step(migration)
+    assert staged["phase"] == "staged" and staged["rows"] == 5
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert staged["staged_file_sha256"] == job["file_sha256"]
+    source.unlink()
+    from recovery import lifecycle
+
+    save = lifecycle._save
+
+    def interrupted(path, directory, state, secret, prior, *guards):
+        if state["phase"] in {"complete", "cancelled"}:
+            raise OSError("lost reply")
+        return save(path, directory, state, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with pytest.raises(OSError, match="lost reply"):
+            step(migration)
+    assert step(migration)["phase"] == "complete"
+    completed = step(migration)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        active = db.protected_table("docs").key_dependencies(
+            operator_secret=secret, include_descriptors=True
+        )
+    assert completed == dict(
+        staged,
+        phase="complete",
+        active_dependencies_sha256=canonical_json_sha256(active),
+    )
+    from recovery import managed
+
+    # An abandoned partial successor must not remain a permanent blocker
+    # after the native cleanup has removed its only file.
+    cancelled = dict(
+        rotation(), operation_id="ee" * 16, expected_file_id=staged["file_id"]
+    )
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        state = advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
+        assert state["phase"] == "copying"
+    with pytest.raises(ValueError, match="unexpected managed generation"):
+        managed.inspect(tmp_path / "db", options, secret)
+    (candidate_path,) = (tmp_path / "db" / "embedded" / "tables").glob("*-*.aflite")
+    candidate_bytes = candidate_path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            with pytest.raises(OSError, match="lost reply"):
+                advance(
+                    db,
+                    cancelled,
+                    tmp_path / "aborted",
+                    operator_secret=secret,
+                    cancel=True,
+                )
+    assert not candidate_path.exists()
+    assert json.loads((tmp_path / "aborted").read_bytes())["phase"] == "cancelling"
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        state = advance(
+            db, cancelled, tmp_path / "aborted", operator_secret=secret, cancel=True
+        )
+        assert state["phase"] == "cancelled"
+    after_cancel = managed.inspect(tmp_path / "db", options, secret)
+    (candidate,) = after_cancel["tables"]["docs"]["retired"]
+    assert candidate["role"] == "cancelled" and candidate["presence"] == "missing"
+    assert candidate["reclaim_plan_sha256"] is None
+    assert not candidate_path.exists()
+    assert state["cancelled_version"] == candidate["version"]
+    # Reintroduce the exact abandoned generation after cleanup. A retry
+    # must report it and leave the recovered bytes untouched.
+    candidate_path.write_bytes(candidate_bytes)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(ValueError, match="cleanup unverified"):
+            advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
+    assert candidate_path.read_bytes() == candidate_bytes
+    recovered = managed.inspect(tmp_path / "db", options, secret)
+    (abandoned,) = recovered["tables"]["docs"]["retired"]
+    assert abandoned["role"] == "cancelled" and abandoned["presence"] == "file"
+    for role in ("file", "field"):
+        assert (
+            abandoned["key_dependencies"][role]["key_reference"]
+            == abandoned[role + "_wrapping_key_id"]
+        )
+    candidate_path.unlink()
+    rotate = dict(rotation(), expected_file_id=staged["file_id"])
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with pytest.raises(OSError, match="lost reply"):
+            for _ in range(4):
+                step(rotate)
+    previous = (tmp_path / "rotate").read_bytes()
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        step(rotate, cancel=True)
+    assert (tmp_path / "rotate").read_bytes() == previous
+    state = step(rotate)
+    assert state["phase"] == "complete" and state["rows"] == 5
+    assert step(rotate) == state
+    with pytest.raises(ValueError, match="active file changed"):
+        step(migration)
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        retired = next(
+            item
+            for item in db.protected_table("docs").policy()["retired_generations"][
+                "files"
+            ]
+            if item["version"] is None
+        )
+        digest = retired["keys"]["file_envelope_sha256"]
+        digest = (digest.encode() if isinstance(digest, str) else bytes(digest)).hex()
+    verify = dict(
+        operation="recover",
+        table="docs",
+        version=None,
+        expected_file_id=state["file_id"],
+        envelope_sha256=digest,
+    )
+    with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(ValueError, match="digest changed"):
+            advance(
+                db,
+                dict(verify, envelope_sha256="00" * 32),
+                tmp_path / "wrong",
+                operator_secret=secret,
+            )
+    assert step(verify)["phase"] == "complete"
+    retire = dict(verify, operation="retire")
+
+    def preview_retirement(**flags):
+        return advance(
+            None,
+            retire,
+            tmp_path / "retire",
+            operator_secret=secret,
+            dry_run=True,
+            **flags,
+        )
+
+    with pytest.raises(ValueError, match="verify before reclaim"):
+        preview_retirement(reclaim=True)
+    with pytest.raises(ValueError, match="verify before reclaim"):
+        step(retire, reclaim=True)
+    verification = step(retire)
+    assert verification["phase"] == "verified"
+    receipt = (tmp_path / "retire").stat()
+    assert step(retire) == verification
+    assert os.path.samestat(receipt, (tmp_path / "retire").stat())
+    if rewrap:
+        # Returning to the original key ID still creates a new envelope.
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("docs")
+            auth = {"operator_secret": secret}
+            before = table.key_dependencies(**auth, include_descriptors=True)
+            for target in ("old", "new"):
+                assert table.rewrap_key("field", target, **auth)
+            after = table.key_dependencies(**auth, include_descriptors=True)
+            for key in ("file_id", "file_wrapping_key_id", "field_wrapping_key_id"):
+                assert after[key] == before[key]
+            previous, current = before["key_dependencies"], after["key_dependencies"]
+            assert current["field"] == previous["field"]
+            assert current["field_envelope_sha256"] != previous["field_envelope_sha256"]
+            assert current["file_envelope_sha256"] == previous["file_envelope_sha256"]
+        for plan in (rotate, verify, retire):
+            with pytest.raises(ValueError, match="active dependencies changed"):
+                step(plan, reclaim=plan is retire)
+        assert os.path.samestat(receipt, (tmp_path / "retire").stat())
+        # Independent fresh verification must still be able to read the predecessor.
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            fresh = advance(db, verify, tmp_path / "fresh", operator_secret=secret)
+            assert fresh["active_dependencies_sha256"] == canonical_json_sha256(after)
+        return
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with pytest.raises(OSError, match="lost reply"):
+            step(retire, reclaim=True)
+    with pytest.raises(ValueError, match="explicit reclaim"):
+        step(retire)
+    with pytest.raises(ValueError, match="explicit reclaim"):
+        preview_retirement()
+    assert preview_retirement(reclaim=True)["phase"] == "reclaiming"
+    assert step(retire, reclaim=True)["phase"] == "complete"
+    assert step(retire, reclaim=True)["phase"] == "complete"
+    with pytest.raises(ValueError, match="missing predecessor"):
+        step(verify)
+
+
+@pytest.mark.parametrize(
+    "fault", ["plan", "ring", "store", "embedded", "tables", "open_table", "after_page"]
+)
+def test_managed_cli_rechecks_authority_at_durable_boundaries(
+    tmp_path, monkeypatch, fault
+):
+    import managed_lifecycle
+
+    directory = tmp_path / "db"
+    (directory / "embedded/tables").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    ring = tmp_path / "ring"
+    ring.write_text("{}")
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation()))
+    checkpoint = tmp_path / "checkpoint"
+    db = Mock()
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    page = db.protected_table.return_value.rekey_field
+
+    def step():
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(directory),
+                "--operator-secret-file",
+                str(secret),
+                "--options",
+                str(options),
+                "advance",
+                "--plan",
+                str(plan),
+                "--checkpoint",
+                str(checkpoint),
+            ]
+        )
+
+    def copy(**kwargs):
+        if fault == "after_page":
+            ring.write_text("changed")
+        return dict(
+            rows_copied=2,
+            cancelled=False,
+            complete=False,
+            file_id=rotation()["expected_file_id"],
+        )
+
+    if fault == "open_table":
+
+        def open_table(name):
+            ring.write_text("changed")
+            return db.protected_table.return_value
+
+        db.protected_table.side_effect = open_table
+    page.side_effect = copy
+    sync = os.fsync
+
+    def during_sync(fd):
+        sync(fd)
+        if not os.path.samestat(tmp_path.stat(), os.fstat(fd)):
+            return
+        if fault == "store":
+            directory.rename(tmp_path / "original")
+            (directory / "embedded").mkdir(parents=True)
+        elif fault in ("embedded", "tables"):
+            target = directory / (
+                "embedded" if fault == "embedded" else "embedded/tables"
+            )
+            target.rename(tmp_path / "original")
+            target.mkdir()
+        elif fault in ("plan", "ring"):
+            target = tmp_path / fault
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", during_sync)
+        with pytest.raises(ValueError, match="managed (authority|store) changed"):
+            step()
+    assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+    assert page.call_count == int(fault == "after_page")
+    if fault in ("plan", "ring"):
+        assert step()["phase"] == "copying"
+        page.assert_called_once()
+
+
+@pytest.mark.parametrize("boundary", ["open", "configure", "lock"])
+@pytest.mark.parametrize("kind", ["rotate", "migrate", "recover", "retire"])
+def test_first_intent_keeps_admitted_checkpoint_directory(
+    tmp_path, monkeypatch, boundary, kind
+):
+    from recovery import lifecycle
+
+    plan = rotation()
+    if kind == "migrate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            source=str(tmp_path / "source"),
+            source_sha256="ab" * 32,
+            schema={"storage_mode": "protected_document"},
+        )
+    elif kind != "rotate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+    state = tmp_path / "receipts"
+    original = tmp_path / "original"
+    state.mkdir()
+    af = Mock()
+    db = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    advance_locked = lifecycle.advance
+
+    def replace(when):
+        if when == boundary:
+            state.rename(original)
+            state.mkdir()
+
+    def open_store(*args, **kwargs):
+        replace("open")
+        return nullcontext(db)
+
+    def lock(*args, **kwargs):
+        replace("lock")
+        return advance_locked(*args, **kwargs)
+
+    af.open.side_effect = open_store
+    db.configure_protected_tables.side_effect = lambda *a, **kw: replace("configure")
+    monkeypatch.setattr(lifecycle, "advance", lock)
+    with pytest.raises(ValueError, match="checkpoint directory changed before resume"):
+        lifecycle.advance_offline(
+            tmp_path / "store",
+            {},
+            {},
+            plan,
+            state / "cursor",
+            operator_secret=secrets.token_bytes(32),
+            store={"name": "offline"},
+            check_current=lambda: None,
+        )
+    assert db.configure_protected_tables.call_count == int(boundary != "open")
+    db.protected_table.assert_not_called()
+    assert not list(original.iterdir())
+    assert not list(state.iterdir())
+
+
+@pytest.mark.parametrize("boundary", ["stage", "publish"])
+def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        schema={"storage_mode": "protected_document"},
+        source=str(tmp_path / "source"),
+        source_sha256="ab" * 32,
+    )
+    receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=3)
+    db.migrate_plaintext_table.return_value = receipt
+    db.list_tables.return_value = []
+    db.pending_plaintext_migrations.return_value = [
+        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    ]
+    table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file")]
+    )
+
+    def step():
+        return advance(db, plan, cursor, operator_secret=secret)
+
+    preflight = db.protected_table
+    if boundary == "publish":
+        assert step()["phase"] == "staged"
+        db.migrate_plaintext_table.reset_mock()
+        preflight = db.pending_plaintext_migrations
+
+    def replace_cursor(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(cursor.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(cursor)
+        return preflight.return_value
+
+    preflight.side_effect = replace_cursor
+    with pytest.raises(ValueError, match="checkpoint changed during operation"):
+        step()
+    db.migrate_plaintext_table.assert_not_called()
+    preflight.side_effect = None
+    assert step()["phase"] == ("staged" if boundary == "stage" else "complete")
+    db.migrate_plaintext_table.assert_called_once()
+    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] == (
+        boundary == "stage"
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "copying", "file_sha256": None},
+        {"state": "copying"},
+        {"state": "cancelling"},
+        {"state": None},
+        {"rows": False},
+        {"rows": 0.0},
+        {"file_sha256": None},
+        {"file_sha256": "ab"},
+        {"file_sha256": "aa" * 32},
+    ],
+)
+def test_migration_resume_requires_verified_native_stage(tmp_path, change):
+    # A valid empty import and an interrupted copy can both have zero rows.
+    # Only the verified reservation can publish after the source is unmounted.
+    db = Mock()
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        schema={"storage_mode": "protected_document"},
+        source=str(tmp_path / "offline"),
+        source_sha256="ab" * 32,
+    )
+    receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=0)
+    db.migrate_plaintext_table.return_value = receipt
+    db.list_tables.return_value = []
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file")]
+    )
+    verified = dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    # A native return without a matching authenticated catalog reservation
+    # must leave the durable intent retryable, never advance it to staged.
+    db.pending_plaintext_migrations.return_value = [dict(verified, file_sha256=None)]
+    with pytest.raises(ValueError, match="digest"):
+        advance(db, plan, cursor, operator_secret=secret)
+    assert json.loads(cursor.read_bytes())["phase"] == "planned"
+    db.pending_plaintext_migrations.return_value = [verified]
+    staged = advance(db, plan, cursor, operator_secret=secret)
+    assert staged["phase"] == "staged"
+    assert staged["staged_file_sha256"] == verified["file_sha256"]
+    original = cursor.read_bytes()
+    db.migrate_plaintext_table.reset_mock()
+    db.pending_plaintext_migrations.return_value = [dict(verified, **change)]
+    with pytest.raises(ValueError):
+        advance(db, plan, cursor, operator_secret=secret)
+    db.migrate_plaintext_table.assert_not_called()
+    assert cursor.read_bytes() == original
+
+    db.pending_plaintext_migrations.return_value = [verified]
+    assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "complete"
+    db.migrate_plaintext_table.assert_called_once()
+    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] is False
+
+
+def test_scope_binds_checkpoint_to_store(tmp_path):
+    import managed_lifecycle
+
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(rotation()))
+    db = Mock()
+    secret = secrets.token_bytes(32)
+    checkpoint = tmp_path / "rotation"
+    preview = managed_lifecycle.run(
+        [
+            "--directory",
+            str(tmp_path),
+            "--options",
+            "unused",
+            "--operator-secret-file",
+            "unused",
+            "advance",
+            "--plan",
+            str(plan),
+            "--checkpoint",
+            str(checkpoint),
+            "--dry-run",
+        ]
+    )
+    assert preview["phase"] == "planned" and not checkpoint.exists()
+    db.protected_table.return_value.rekey_field.return_value = dict(
+        cancelled=False,
+        complete=False,
+        rows_copied=1,
+        file_id=rotation()["expected_file_id"],
+    )
+    advance(db, rotation(), checkpoint, operator_secret=secret, store="a")
+    with pytest.raises(ValueError, match="store changed"):
+        advance(db, rotation(), checkpoint, operator_secret=secret, store="b")
+    db.protected_table.return_value.rekey_field.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["migrate", "rotate", "retire"])
+def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "checkpoint"
+    file_id = "cc" * 16
+    plan = {
+        "rotate": rotation(),
+        "migrate": dict(
+            operation="migrate",
+            table="docs",
+            source="source",
+            source_sha256="ea" * 32,
+            schema={"managed_encryption": {}},
+        ),
+        "retire": dict(
+            operation="retire",
+            table="docs",
+            expected_file_id=file_id,
+            version=None,
+            envelope_sha256="ee" * 32,
+        ),
+    }[kind]
+    db = Mock()
+    db.list_tables.return_value = ["docs"]
+    table = db.protected_table.return_value
+    keys = dict(
+        file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
+    )
+    table.key_dependencies.return_value = keys
+    retired = dict(role="retired", version=None, presence="missing")
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    history = dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))
+    table.policy.return_value = dict(retired_generations=dict(files=[history]))
+
+    def retry():
+        return advance(db, plan, path, operator_secret=secret, reclaim=kind == "retire")
+
+    state = advance(db, plan, path, operator_secret=secret, dry_run=True)
+    state["phase"] = "complete"
+    state["active_dependencies_sha256"] = canonical_json_sha256(keys)
+    if kind != "retire":
+        state.update(file_id=file_id, rows=42)
+    if kind == "migrate":
+        state.update(staged_file_sha256="ef" * 32)
+    path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+    path.chmod(0o600)
+    original = path.stat()
+    assert retry() == state
+    if kind == "migrate":
+        db.list_tables.return_value = []
+        with pytest.raises(ValueError, match="no longer published"):
+            retry()
+        db.list_tables.return_value = ["docs"]
+    elif kind == "rotate":
+        # Matching key labels alone cannot turn the source into a successor.
+        stale = tmp_path / "stale"
+        keys["file_id"] = plan["expected_file_id"]
+        stale.write_bytes(
+            lifecycle._checkpoint_bytes(dict(state, file_id=keys["file_id"]), secret)
+        )
+        stale.chmod(0o600)
+        with pytest.raises(ValueError, match="rotation did not publish"):
+            advance(db, plan, stale, operator_secret=secret)
+        keys["file_id"] = file_id
+        keys["field_wrapping_key_id"] = "old"
+        with pytest.raises(ValueError, match="unexpected successor key"):
+            retry()
+    else:
+        retired["presence"] = "file"
+        with pytest.raises(ValueError, match="reappeared"):
+            retry()
+        retired["presence"] = "missing"
+        history["keys"]["file_envelope_sha256"] = [0] * 32
+        with pytest.raises(ValueError, match="digest changed"):
+            retry()
+    keys["file_id"] = "aa" * 16
+    with pytest.raises(ValueError, match="active file changed"):
+        retry()
+    db.migrate_plaintext_table.assert_not_called()
+    table.rekey_field.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
+    assert os.path.samestat(original, path.stat())
+    assert original.st_mtime_ns == path.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize("fault", ["sync", "replace", "publishing"])
+def test_completed_retirement_requires_durable_receipt(tmp_path, monkeypatch, fault):
+    from recovery import lifecycle
+
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="aa" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    store = [str(tmp_path), 123, 456, "alice"]
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "retired"
+    state = dict(
+        lifecycle._initial(plan, "retire", store),
+        phase="complete",
+        active_dependencies_sha256="cd" * 32,
+    )
+    sync = os.fsync
+
+    def interrupted(fd):
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            raise OSError("unsynced retirement")
+        sync(fd)
+
+    def replace(fd):
+        sync(fd)
+        other = tmp_path / "replacement"
+        other.write_bytes(path.read_bytes())
+        other.chmod(0o600)
+        other.replace(path)
+
+    def read():
+        return lifecycle.completed_retirement(
+            plan, path, operator_secret=secret, store=store
+        )
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A lost directory sync leaves a readable, authenticated receipt.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupted)
+            with pytest.raises(OSError, match="unsynced retirement"):
+                lifecycle._save(
+                    path,
+                    directory,
+                    state,
+                    secret,
+                    lifecycle._generation(path, directory),
+                )
+        assert path.exists()
+        if fault == "publishing":
+            with pytest.raises(BlockingIOError):
+                read()
+    finally:
+        os.close(directory)
+    with monkeypatch.context() as patch:
+        if fault == "sync":
+            patch.setattr(os, "fsync", interrupted)
+            with pytest.raises(OSError, match="unsynced retirement"):
+                read()
+        elif fault == "replace":
+            patch.setattr(os, "fsync", replace)
+            with pytest.raises(ValueError, match="checkpoint changed"):
+                read()
+    assert read() == state["plan_sha256"]
+
+
+def test_completed_retirement_requires_exact_bound_plan(tmp_path):
+    from recovery import lifecycle
+
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="aa" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    store = [str(tmp_path), 123, 456, "alice"]
+    path = tmp_path / "retired"
+    secret = secrets.token_bytes(32)
+
+    def read(target=plan, binding=store):
+        return lifecycle.completed_retirement(
+            target, path, operator_secret=secret, store=binding
+        )
+
+    with pytest.raises(ValueError, match="missing completed"):
+        read()
+    state = advance(None, plan, path, operator_secret=secret, dry_run=True, store=store)
+    state["active_dependencies_sha256"] = "ab" * 32
+    for phase in ("verified", "reclaiming", "complete"):
+        state["phase"] = phase
+        path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+        path.chmod(0o600)
+        if phase != "complete":
+            with pytest.raises(ValueError, match="missing completed"):
+                read()
+    assert read() == state["plan_sha256"]
+    with pytest.raises(ValueError, match="expected retirement"):
+        read(dict(plan, operation="recover"))
+    with pytest.raises(ValueError, match="plan changed"):
+        read(dict(plan, version="ff" * 16))
+    with pytest.raises(ValueError, match="store changed"):
+        read(binding=[str(tmp_path), 123, 789, "alice"])
+    with pytest.raises(ValueError, match="missing lifecycle store"):
+        read(binding=None)
+    with pytest.raises(ValueError, match="unauthenticated"):
+        lifecycle.completed_retirement(
+            plan, path, operator_secret=secrets.token_bytes(32), store=store
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
+)
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "column"])
+def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
+    import antfly_embedded as af
+    import managed_fleet
+    import managed_lifecycle
+    from recovery import lifecycle
+
+    # Reuse the released writer digests, schema and principal bindings from
+    # embedded qualification. Keep the original fixture outside the rollout.
+    monkeypatch.syspath_prepend(
+        Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
+    )
+    from test_protected_tables import (
+        _column_schemas,
+        _proof,
+        released_column_export,
+        released_field_export,
+    )
+
+    def private(name, data):
+        path = tmp_path / name
+        with path.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+        return path
+
+    control = private("control", secrets.token_bytes(32))
+    for role in ("file", "field", "directory"):
+        private(
+            role,
+            json.dumps(
+                dict(
+                    active="old",
+                    keys=[
+                        dict(id=key, key=secrets.token_hex(32))
+                        for key in ("old", "new")
+                    ],
+                )
+            ).encode(),
+        )
+    options = dict(
+        database="main",
+        issuer="hospital",
+        auth_revision=7,
+        catalog_epoch=4,
+        file_keyring="file",
+        field_keyring="field",
+    )
+    private("options", json.dumps(options).encode())
+    schema = dict(
+        storage_mode="protected_document",
+        managed_encryption=dict(
+            field="notes", read_role="r", write_role="w", decrypt_role="d"
+        ),
+    )
+    rows = []
+    for i in range(2):
+        directory = tmp_path / f"db{i}"
+        operator = private(f"secret{i}", secrets.token_bytes(32))
+        with af.open(
+            directory,
+            storage=af.Storage.DIRECTORY,
+            directory_owner=f"node{i}",
+            directory_keyring=tmp_path / "directory",
+        ) as db:
+            db.create_table("ordinary", {})
+        if i == 0:
+            source = tmp_path / "source0.aflite"
+            with af.create(source, storage=af.Storage.LITE) as writer:
+                writer.batch_json(
+                    {
+                        "inserts": {
+                            str(n): {"notes": "private", "n": n} for n in range(5)
+                        }
+                    }
+                )
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        elif relational:
+            source, digest = released_column_export(tmp_path)
+            _, roles, schema = _column_schemas()
+        else:
+            fixture, digest = released_field_export()
+            source = private("released.afb", fixture.read_bytes())
+            roles = ["r", "w", "d"]
+        plan = dict(
+            operation="migrate",
+            table="docs",
+            schema=schema,
+            source=str(source),
+            source_sha256=digest,
+        )
+        private(f"migrate{i}", json.dumps(plan).encode())
+        rows.append(
+            dict(
+                directory=directory.name,
+                operator_secret=operator.name,
+                directory_owner=f"node{i}",
+                directory_keyring="directory",
+                options="options",
+            )
+        )
+
+    def campaign(name):
+        state = tmp_path / (name + "-state")
+        state.mkdir(mode=0o700)
+        manifest = private(
+            name + ".json",
+            json.dumps(
+                dict(
+                    version=1,
+                    members=[
+                        dict(row, plan=f"{name}{i}") for i, row in enumerate(rows)
+                    ],
+                )
+            ).encode(),
+        )
+
+        def step(*flags):
+            return managed_fleet.run(
+                [
+                    "--plan",
+                    str(manifest),
+                    "--state-dir",
+                    str(state),
+                    "--operator-secret-file",
+                    str(control),
+                    *flags,
+                ]
+            )
+
+        return step, state
+
+    def retry_receipt(step, state, phase="complete", *flags):
+        # A retry still cold-opens the roster, but must work without another
+        # publication and must preserve all previously pinned file identities.
+        paths = [state / "fleet.json", *(state / "members").glob("*.json")]
+        original = [path.stat() for path in paths]
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", Mock(side_effect=OSError("no space")))
+            receipt = step(*flags)
+            checked = step("--verify-phase", phase)
+            assert checked["verified_members"] == checked["count"] == len(rows)
+            assert checked["phase"] == phase
+            assert all(
+                target["progress"]["phase"] == phase for target in checked["targets"]
+            )
+        assert receipt["phase"] == phase and receipt["step"] is None
+        for path, info in zip(paths, original, strict=True):
+            assert os.path.samestat(info, path.stat())
+
+    migrate, state = campaign("migrate")
+    assert migrate("--dry-run")["count"] == 2 and not list(state.iterdir())
+    later = source
+    original = later.read_bytes()
+    later.write_bytes(original[:-1])
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="fleet migration source changed"):
+            migrate(*flags)
+        assert not list(state.iterdir())
+    later.write_bytes(original)
+    save = lifecycle._save
+
+    def lost_stage(path, directory, progress, secret, prior, *guards):
+        if progress["operation"] == "fleet" and progress["phase"] == "running":
+            raise OSError("lost staging reply")
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_stage)
+        with pytest.raises(OSError, match="lost staging reply"):
+            migrate()
+    (tmp_path / "source0.aflite").unlink()
+    # The fleet still says planned. Only the first source is dispensable.
+    later.write_bytes(original[:-1])
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="fleet migration source changed"):
+            migrate(*flags)
+    later.write_bytes(original)
+    preview = migrate("--dry-run")
+    assert preview["phase"] == "planned"
+    first_stage = preview["targets"][0]["progress"]
+    assert first_stage["phase"] == "staged" and first_stage["rows"] == 5
+    assert preview["targets"][1]["progress"] is None
+    resumed = migrate()
+    assert resumed["cursor"] == 1
+    assert resumed["step"]["file_id"] == first_stage["file_id"]
+    assert resumed["step"]["staged_file_sha256"] == first_stage["staged_file_sha256"]
+    first = state / "members" / "0.json"
+    saved = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="missing published fleet member"):
+        migrate()
+    assert not (state / "members" / "1.json").exists()
+    private(first, saved)
+    later.write_bytes(original[:-1])
+    with pytest.raises(ValueError, match="fleet migration source changed"):
+        migrate("--dry-run")
+    assert not (state / "members" / "1.json").exists()
+    later.write_bytes(original)
+    assert migrate("--dry-run")["cursor"] == 1
+    pending = migrate()
+    staged = pending["step"]
+    assert pending["pending_file_sha256"] == staged["staged_file_sha256"]
+    assert staged["phase"] == "staged"
+    assert staged["rows"] == (1025 if relational else 1)
+    later.unlink()
+    assert migrate("--dry-run")["targets"][1]["progress"]["phase"] == "staged"
+    # A lost reply after publication must reconcile the staged identity
+    # without the plaintext export or a second import.
+    save = lifecycle._save
+
+    def lose_publication(path, directory, progress, secret, prior, *guards):
+        if progress["operation"] == "migrate" and progress["phase"] == "complete":
+            raise OSError("lost publication")
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lose_publication)
+        with pytest.raises(OSError, match="lost publication"):
+            migrate()
+    assert migrate()["phase"] == "verifying"
+    assert migrate()["phase"] == "complete"
+    retry_receipt(migrate, state)
+    for i in range(2):
+        published = json.loads((state / "members" / f"{i}.json").read_bytes())
+        for name in ("cancel", "rotate"):
+            plan = dict(
+                rotation(),
+                operation_id=secrets.token_hex(16),
+                max_rows=128 if i else 2,
+                expected_file_id=published["file_id"],
+            )
+            private(f"{name}{i}", json.dumps(plan).encode())
+
+    for i in range(len(rows)):
+        private(f"stop{i}", (tmp_path / f"cancel{i}").read_bytes())
+    stop, stopped_state = campaign("stop")
+    assert stop("--cancel")["phase"] == "cancelled"
+    assert stop()["cancelled_member"] is False
+    assert not list((stopped_state / "members").iterdir())
+    private(stopped_state / "members" / "0.json", b"unexpected")
+    with pytest.raises(ValueError, match="unexpected cancelled fleet member"):
+        stop()
+
+    cancel, cancelled_state = campaign("cancel")
+    assert cancel()["step"]["phase"] == "copying"
+    later_receipt = private(cancelled_state / "members/1.json", b"unexpected")
+    with pytest.raises(ValueError, match="unexpected cancelled fleet member"):
+        cancel("--cancel")
+    later_receipt.unlink()
+    assert cancel("--cancel")["phase"] == "cancelled"
+    assert cancel()["phase"] == "cancelled"
+    receipt = cancelled_state / "members" / "0.json"
+    saved = receipt.read_bytes()
+    receipt.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        cancel()
+    private(receipt, saved)
+    assert cancel()["phase"] == "cancelled"
+    rotate, state = campaign("rotate")
+    save = lifecycle._save
+
+    def replace_peer_plan(path, directory, progress, secret, prior, *guards):
+        result = save(path, directory, progress, secret, prior, *guards)
+        if progress["operation"] == "rotate" and progress["phase"] == "planned":
+            peer_plan = tmp_path / "rotate1"
+            private("replacement-plan", peer_plan.read_bytes()).replace(peer_plan)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", replace_peer_plan)
+        with pytest.raises(ValueError, match="fleet authority changed"):
+            rotate()
+    assert json.loads((state / "members/0.json").read_bytes())["phase"] == "planned"
+    # Closing the embedded handle after a page cannot silently rebase the
+    # coordinator on a different copy of the just-published receipt.
+    step = managed_fleet.Member.step
+
+    def replace_completed_page(member, **kwargs):
+        result = step(member, **kwargs)
+        assert result["rows"] == 2
+        private("copied-page", member.checkpoint.read_bytes()).replace(
+            member.checkpoint
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", replace_completed_page)
+        with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+            rotate()
+    preview = rotate("--dry-run")
+    assert preview["phase"] == "planned"
+    assert preview["targets"][0]["progress"] == {"phase": "copying", "rows": 2}
+    assert rotate()["step"]["rows"] == 4
+    first = state / "members" / "0.json"
+    saved = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="missing in-progress"):
+        rotate("--cancel")
+    private(first, saved)
+    saved = (tmp_path / "rotate1").read_bytes()
+    (tmp_path / "rotate1").write_bytes(saved + b" ")
+    with pytest.raises(ValueError, match="plan changed"):
+        rotate()
+    (tmp_path / "rotate1").write_bytes(saved)
+    assert rotate()["cursor"] == 1
+    # Do not stop successfully if an earlier published rotation lost its receipt.
+    published = first.read_bytes()
+    first.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        rotate("--cancel")
+    private(first, published)
+    for _ in range(16):
+        progress = rotate()
+        if progress["phase"] == "verifying":
+            break
+    assert progress["phase"] == "verifying"
+    # The last publication must still refer to the cursor read before the
+    # cold roster checks. Replacing even identical bytes requires a retry.
+    fleet_cursor = state / "fleet.json"
+    verified = fleet_cursor.read_bytes()
+
+    def swap_before_stage(path, directory, progress, secret, prior, *guards):
+        assert path == fleet_cursor
+        private("replaced-cursor", verified).replace(path)
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", swap_before_stage)
+        with pytest.raises(ValueError, match="checkpoint changed during staging"):
+            rotate()
+    assert fleet_cursor.read_bytes() == verified
+    assert rotate()["phase"] == "complete"
+    retry_receipt(rotate, state)
+    for i, row in enumerate(rows):
+        current = json.loads((state / "members" / f"{i}.json").read_bytes())
+        assert current["rows"] == (5 if i == 0 else staged["rows"])
+        with af.open(
+            tmp_path / row["directory"],
+            storage=af.Storage.DIRECTORY,
+            directory_owner=row["directory_owner"],
+            directory_keyring=tmp_path / "directory",
+        ) as db:
+            db.configure_protected_tables(
+                dict(
+                    options,
+                    file_keyring=str(tmp_path / "file"),
+                    field_keyring=str(tmp_path / "field"),
+                ),
+                signing_secret=(tmp_path / row["operator_secret"]).read_bytes(),
+            )
+            history = db.protected_table("docs").policy()["retired_generations"][
+                "files"
+            ]
+            retired = next(item for item in history if item["version"] is None)
+            digest = retired["keys"]["file_envelope_sha256"]
+            digest = (
+                digest.encode() if isinstance(digest, str) else bytes(digest)
+            ).hex()
+        inspection = managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / row["directory"]),
+                "--directory-owner",
+                row["directory_owner"],
+                "--directory-keyring",
+                str(tmp_path / "directory"),
+                "--operator-secret-file",
+                str(tmp_path / row["operator_secret"]),
+                "--options",
+                str(tmp_path / "options"),
+                "inspect",
+                "--ordinary-table",
+                "ordinary",
+            ]
+        )
+        inspected = inspection["tables"]["docs"]
+        predecessor = next(
+            item for item in inspected["retired"] if item["version"] is None
+        )
+        assert (
+            predecessor["file_id"]
+            != current["file_id"]
+            == inspected["active"]["file_id"]
+        )
+        prior = predecessor["key_dependencies"]
+        active = inspected["active"]["key_dependencies"]
+        assert prior["kind"] == ("relational" if i and relational else "document")
+        assert prior["primary_binding"] == active["primary_binding"]
+        for role in ("file", "field"):
+            assert prior[role]["key_reference"] == "old"
+            assert active[role]["key_reference"] == "new"
+            assert prior[role]["member"] != active[role]["member"]
+        for kind in ("recover", "retire"):
+            plan = dict(
+                operation=kind,
+                table="docs",
+                expected_file_id=current["file_id"],
+                version=None,
+                envelope_sha256=digest,
+            )
+            private(f"{kind}{i}", json.dumps(plan).encode())
+    recover, recover_state = campaign("recover")
+    assert recover()["cursor"] == 1
+    assert recover()["phase"] == "verifying"
+    assert recover()["phase"] == "complete"
+    retry_receipt(recover, recover_state)
+    retire, state = campaign("retire")
+    assert retire()["cursor"] == 1
+    with pytest.raises(ValueError, match="verify all"):
+        retire("--reclaim")
+    assert retire()["phase"] == "verifying"
+    # A verification pass must never rewrite a peer receipt or accept an
+    # equivalent replacement between the native check and roster capture.
+    peer = state / "members" / "1.json"
+    step = managed_fleet.Member.step
+
+    def swap_verified(member, **kwargs):
+        receipt = step(member, **kwargs)
+        if kwargs.get("verify_phase") == "verified" and member.checkpoint == peer:
+            private("other-receipt", peer.read_bytes()).replace(peer)
+        return receipt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", swap_verified)
+        with pytest.raises(ValueError, match="fleet verification failed"):
+            retire()
+    generation = peer.stat()
+    assert retire()["phase"] == "verified"
+    assert os.path.samestat(generation, peer.stat())
+    retry_receipt(retire, state, "verified")
+    approval = private("retire-preview", json.dumps(retire("--dry-run")).encode())
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        retire("--reclaim", "--expect-progress", str(approval))
+    assert retire("--dry-run")["phase"] == "verified"
+    # No earlier store can be reclaimed if another member loses its receipt.
+    peer = state / "members" / "1.json"
+    saved = peer.read_bytes()
+    peer.unlink()
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        retire("--reclaim")
+    private(peer, saved)
+    assert recover()["phase"] == "complete"
+    save = lifecycle._save
+
+    # Replace the active receipt while the fleet's intent file is syncing.
+    # The final admission check must prevent even the coordinator rename.
+    current = state / "members/0.json"
+    sync = os.fsync
+
+    def replace_target(fd):
+        sync(fd)
+        if any(state.glob(".lifecycle-*")):
+            private("target-copy", current.read_bytes()).replace(current)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", replace_target)
+        with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+            retire("--reclaim")
+    assert retire("--dry-run")["phase"] == "verified"
+    assert json.loads(current.read_bytes())["phase"] == "verified"
+    assert recover()["phase"] == "complete"
+
+    # Neither a durable fleet intent nor a durable member intent permits
+    # removal if another store's verification is no longer current.
+    for operation in ("fleet", "retire"):
+
+        def replace_peer(path, directory, progress, secret, prior, *guards):
+            result = save(path, directory, progress, secret, prior, *guards)
+            if progress["operation"] == operation and progress["phase"] == "reclaiming":
+                replacement = private("replacement", peer.read_bytes())
+                replacement.replace(peer)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", replace_peer)
+            with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+                retire("--reclaim")
+        assert recover()["phase"] == "complete"
+
+    # Resume must bind the receipt checked by the coordinator to the
+    # exact checkpoint loaded under the member lock.
+    def swap_before_resume(member, **kwargs):
+        if kwargs.get("reclaim"):
+            private("resume-copy", current.read_bytes()).replace(current)
+        return step(member, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_fleet.Member, "step", swap_before_resume)
+        with pytest.raises(ValueError, match="checkpoint changed before resume"):
+            retire("--reclaim")
+    assert recover()["phase"] == "complete"
+
+    def lost_reply(path, directory, progress, secret, prior, *guards):
+        if progress["operation"] == "fleet" and progress["cursor"] == 1:
+            raise OSError("lost fleet reply")
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_reply)
+        with pytest.raises(OSError, match="lost fleet reply"):
+            retire("--reclaim")
+    for flags in ((), ("--dry-run",)):
+        with pytest.raises(ValueError, match="explicit fleet reclaim"):
+            retire(*flags)
+    preview = retire("--dry-run", "--reclaim")
+    assert preview["phase"] == "reclaiming" and preview["cursor"] == 0
+    assert preview["targets"][0]["progress"]["phase"] == "complete"
+    assert preview["targets"][1]["progress"]["phase"] == "verified"
+    assert preview["requested_action"] == "reclaim"
+    approval.write_text(json.dumps(preview))
+    assert retire("--reclaim", "--expect-progress", str(approval))["cursor"] == 1
+    assert retire("--reclaim")["phase"] == "confirming"
+    assert retire("--reclaim")["phase"] == "complete"
+    retry_receipt(retire, state, "complete", "--reclaim")
+    assert retire()["phase"] == "complete"
+    with pytest.raises(ValueError, match="missing predecessor"):
+        recover()
+    # Reopen after removing both retired table keys. The directory key is
+    # independent and remains necessary to read the protected catalog.
+    for keyring in ("file", "field"):
+        path = tmp_path / keyring
+        new = [
+            key for key in json.loads(path.read_bytes())["keys"] if key["id"] == "new"
+        ]
+        path.write_text(json.dumps(dict(active="new", keys=new)))
+    for i, row in enumerate(rows):
+        managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / row["directory"]),
+                "--operator-secret-file",
+                str(tmp_path / row["operator_secret"]),
+                "--directory-owner",
+                row["directory_owner"],
+                "--directory-keyring",
+                str(tmp_path / "directory"),
+                "--options",
+                str(tmp_path / "options"),
+                "inspect",
+                "--ordinary-table",
+                "ordinary",
+                "--reclaimed",
+                str(tmp_path / f"retire{i}"),
+                str(state / "members" / f"{i}.json"),
+            ]
+        )
+
+    row = rows[1]
+    secret = (tmp_path / row["operator_secret"]).read_bytes()
+    with af.open(
+        tmp_path / row["directory"],
+        storage=af.Storage.DIRECTORY,
+        directory_owner=row["directory_owner"],
+        directory_keyring=tmp_path / "directory",
+    ) as db:
+        db.configure_protected_tables(
+            dict(
+                options,
+                file_keyring=str(tmp_path / "file"),
+                field_keyring=str(tmp_path / "field"),
+            ),
+            signing_secret=secret,
+        )
+        table = db.protected_table("docs")
+        policy = table.policy()["policy"]
+
+        def grants():
+            return (
+                _proof(secret, policy, roles[:1], "read", relational=relational),
+                _proof(
+                    secret, policy, [roles[0], roles[2]], "read", relational=relational
+                ),
+            )
+
+        if relational:
+            for index in range(1025):
+                if index % 128 == 0:
+                    read, decrypt = grants()
+                key = f"row-{index:05d}"
+                value = (
+                    b"binary-private-legacy-\x00\xff"
+                    + index.to_bytes(4, "little")
+                    + b"x" * 1024
+                )
+                assert table.get(read, key) == ({"visits": index}, None)
+                assert table.get(decrypt, key, decrypt=True) == (
+                    {"visits": index},
+                    value,
+                )
+        else:
+            read, decrypt = grants()
+            assert table.get(read, "a") == ({"count": 1}, None)
+            assert table.get(decrypt, "a", decrypt=True) == (
+                {"count": 1, "notes": "released-test-value"},
+                None,
+            )
+
+
+def mock_fleet(tmp_path):
+    import managed_fleet
+
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    for name in ("left", "right"):
+        (tmp_path / name / "embedded").mkdir(parents=True)
+    (tmp_path / "ring").write_text("{}")
+    (tmp_path / "options").write_text(
+        json.dumps(dict(file_keyring="ring", field_keyring="ring"))
+    )
+    (tmp_path / "rotate").write_text(json.dumps(rotation()))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    plan = tmp_path / "fleet"
+    rows = [
+        dict(directory=name, plan="rotate", operator_secret="secret", options="options")
+        for name in ("left", "right")
+    ]
+
+    def call(*flags):
+        plan.write_text(json.dumps(dict(version=1, members=rows)))
+        return managed_fleet.run(
+            [
+                "--plan",
+                str(plan),
+                "--operator-secret-file",
+                str(secret),
+                "--state-dir",
+                str(state),
+                *flags,
+            ]
+        )
+
+    return call, rows, state
+
+
+def fleet_receipt(root, store, path, **progress):
+    from recovery import lifecycle, managed
+
+    identity = managed.store_identity(root / store, None)
+    state = lifecycle._initial(rotation(), "rotate", identity)
+    state.update(progress)
+    if state["phase"] == "complete":
+        state["active_dependencies_sha256"] = "ab" * 32
+    path.write_bytes(lifecycle._checkpoint_bytes(state, (root / "secret").read_bytes()))
+    path.chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"phase": "invalid"},
+        {"phase": "running", "cursor": -1},
+        {"phase": "running", "cursor": True},
+        {"phase": "running", "cursor": 2},
+        {"phase": "running", "pending": True, "pending_rows": 0},
+        {"phase": "running", "pending": True, "pending_rows": True},
+        {"phase": "running", "pending": True, "pending_rows": 2**64},
+        {"phase": "complete", "cursor": 1},
+        {"phase": "verified"},
+        {"phase": "reclaiming"},
+        {"phase": "confirming", "cursor": 2},
+        {"phase": "cancelled", "cancelled_member": 1},
+        {"phase": "cancelled", "cancelled_member": False, "cursor": 2},
+    ],
+)
+def test_fleet_rejects_inconsistent_signed_cursor(tmp_path, monkeypatch, fault):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    preview = call("--dry-run")
+    progress = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=preview["plan_sha256"],
+        cursor=0,
+        pending=False,
+    )
+    progress.update(fault)
+    control = state / "fleet.json"
+    signed = lifecycle._checkpoint_bytes(progress, (tmp_path / "secret").read_bytes())
+    control.write_bytes(signed)
+    control.chmod(0o600)
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    for flags in ((), ("--dry-run",), ("--cancel",)):
+        with pytest.raises(ValueError, match="fleet checkpoint"):
+            call(*flags)
+    assert control.read_bytes() == signed
+    step.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, cancel):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    current = state / "members/0.json"
+
+    def copy_page(**kwargs):
+        fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
+        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
+            current
+        ).generation
+        return {"phase": "copying", "rows": 4}
+
+    step = Mock(side_effect=copy_page)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    assert call()["pending_rows"] == 4
+    prior = (state / "fleet.json").read_bytes()
+    for progress in ({"phase": "planned"}, {"phase": "copying", "rows": 2}):
+        fleet_receipt(tmp_path, "left", current, **progress)
+        with pytest.raises(ValueError, match="checkpoint regressed"):
+            call(*(["--cancel"] if cancel else []))
+        assert (state / "fleet.json").read_bytes() == prior
+    step.assert_called_once()
+
+    # An interrupted cancellation needs explicit consent even during preview.
+    fleet_receipt(tmp_path, "left", current, phase="cancelling", rows=4)
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="explicit cancellation"):
+            call(*flags)
+    preview = call("--dry-run", "--cancel")
+    assert preview["targets"][0]["progress"]["phase"] == "cancelling"
+    fleet_receipt(
+        tmp_path, "left", current, phase="complete", rows=6, file_id="dd" * 16
+    )
+    for flags in (("--dry-run", "--cancel"), ("--cancel",)):
+        with pytest.raises(ValueError, match="cannot cancel published member"):
+            call(*flags)
+    step.assert_called_once()
+    assert (state / "fleet.json").read_bytes() == prior
+
+    # A lost fleet reply leaves the member ahead. The coordinator can resume.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=6)
+    step.side_effect = None
+    step.return_value = {"phase": "cancelled"} if cancel else {"phase": "complete"}
+    resumed = call(*(["--cancel"] if cancel else []))
+    assert resumed["phase"] == ("cancelled" if cancel else "running")
+    assert "pending_rows" not in resumed
+
+
+@pytest.mark.parametrize("phase", ["staged", "complete"])
+def test_fleet_migration_resume_checks_staged_file_and_rows(phase):
+    import managed_fleet
+
+    member = Mock(plan={"operation": "migrate"})
+    progress = dict(
+        pending_file_id="ab" * 16, pending_rows=0, pending_file_sha256="cd" * 32
+    )
+    receipt = dict(phase=phase, file_id="ab" * 16, rows=0, staged_file_sha256="cd" * 32)
+    member.progress.return_value = receipt
+    managed_fleet._check_pending(progress, member)
+    for conflict in (
+        dict(file_id="ff" * 16),
+        dict(rows=1),
+        dict(phase="planned"),
+        dict(staged_file_sha256="ff" * 32),
+    ):
+        member.progress.return_value = dict(receipt, **conflict)
+        with pytest.raises(ValueError, match="checkpoint regressed"):
+            managed_fleet._check_pending(progress, member)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        dict(version=True),
+        dict(operation="recover", phase="complete"),
+        dict(phase="reclaiming"),
+        dict(phase="copying", rows=False),
+        dict(phase="copying", rows=2**64),
+        dict(phase="cancelling", rows=0),
+        dict(phase="cancelled", rows=2, cancelled_version=None),
+        dict(phase="cancelled", cancelled_version="not-a-file"),
+        dict(phase="complete", file_id="ab" * 16),
+    ],
+)
+def test_rotation_rejects_inconsistent_signed_state(tmp_path, invalid):
+    from recovery import lifecycle
+
+    plan = rotation()
+    db = Mock()
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    state = dict(lifecycle._initial(plan, "rotate", None), **invalid)
+    encoded = lifecycle._checkpoint_bytes(state, secret)
+    path.write_bytes(encoded)
+    path.chmod(0o600)
+    with pytest.raises(
+        ValueError, match="invalid lifecycle checkpoint|invalid identifier"
+    ):
+        advance(db, plan, path, operator_secret=secret, cancel=True)
+    assert path.read_bytes() == encoded
+    assert not db.mock_calls
+
+
+@pytest.mark.parametrize("boundary", ["secret", "open", "configure"])
+@pytest.mark.parametrize("fault", ["keyring", "checkpoint", "member", "state"])
+def test_fleet_rechecks_authority_at_native_boundaries(
+    tmp_path, monkeypatch, boundary, fault
+):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    current = state / "members/0.json"
+    db = Mock()
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    original = managed_fleet.read_secret
+
+    def change():
+        if fault == "keyring":
+            (tmp_path / "ring").write_text("changed")
+        elif fault in {"member", "state"}:
+            (current.parent if fault == "member" else state).chmod(0o750)
+        else:
+            fleet_receipt(tmp_path, "left", current, phase="copying", rows=2)
+
+    def secret(path):
+        value = original(path)
+        if boundary == "secret" and current.parent.exists():
+            change()
+        return value
+
+    def open_store(*args, **kwargs):
+        if boundary == "open":
+            change()
+        return nullcontext(db)
+
+    monkeypatch.setattr(managed_fleet, "read_secret", secret)
+    af.open.side_effect = open_store
+    if boundary == "configure":
+        db.configure_protected_tables.side_effect = lambda *args, **kwargs: change()
+    with pytest.raises(
+        ValueError,
+        match="authority changed|checkpoint changed before resume|directory changed or no longer private",
+    ):
+        call()
+    assert af.open.call_count == int(boundary != "secret")
+    assert db.configure_protected_tables.call_count == int(boundary == "configure")
+    db.protected_table.assert_not_called()
+    assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+
+
+def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch):
+    import managed_fleet
+    from recovery.lifecycle import CheckpointPin
+
+    call, _, state = mock_fleet(tmp_path)
+    first = state / "members/0.json"
+    later = state / "members/1.json"
+    control = state / "fleet.json"
+
+    def unexpected_successor(**kwargs):
+        later.write_bytes(b"out of order")
+        return {"phase": "complete"}
+
+    step = Mock(side_effect=unexpected_successor)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+        call()
+    planned = control.read_bytes()
+    assert json.loads(planned)["phase"] == "planned"
+    with pytest.raises(ValueError, match="unexpected future fleet member"):
+        call()
+    later.unlink()
+    later.symlink_to("missing")
+    with pytest.raises(ValueError, match="invalid fleet member checkpoint"):
+        call()
+    later.unlink()
+    assert control.read_bytes() == planned
+    step.assert_called_once()
+
+    # Reconcile a lost response for the active member, then resume the next
+    # member in the middle of a copy without reopening the previous store.
+    fleet_receipt(tmp_path, "left", first, phase="complete", rows=4, file_id="cd" * 16)
+    step.side_effect = None
+    step.return_value = {"phase": "complete"}
+    assert call()["cursor"] == 1
+    verify = Mock(return_value=(first, CheckpointPin(first).generation))
+    monkeypatch.setattr(managed_fleet.Member, "verify", verify)
+    fleet_receipt(tmp_path, "right", later, phase="copying", rows=2)
+    step.return_value = {"phase": "copying", "rows": 2}
+    assert call()["pending"]
+    pending = control.read_bytes()
+    fleet_receipt(tmp_path, "left", first, phase="copying", rows=2)
+    with pytest.raises(ValueError, match="published fleet member checkpoint regressed"):
+        call()
+    first.unlink()
+    with pytest.raises(ValueError, match="missing published fleet member"):
+        call()
+    assert control.read_bytes() == pending
+    assert step.call_count == 3
+    verify.assert_called_once()
+
+
+@pytest.mark.parametrize("boundary", ["reclaims", "open", "configure", "coverage"])
+def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, boundary):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    db = Mock()
+    db.pending_plaintext_migrations.return_value = []
+    db.list_tables.return_value = ["docs"]
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    monkeypatch.setattr(managed, "_collect", Mock(return_value={}))
+
+    def replace_tables(*args):
+        tables.rename(tmp_path / "old_tables")
+        tables.mkdir()
+        return {}
+
+    if boundary == "open":
+
+        def replace_during_open(*args, **kwargs):
+            replace_tables()
+            return nullcontext(db)
+
+        af.open.side_effect = replace_during_open
+    elif boundary == "configure":
+        db.configure_protected_tables.side_effect = lambda *args, **kwargs: (
+            replace_tables()
+        )
+    else:
+        monkeypatch.setattr(
+            managed,
+            "_completed_reclaims" if boundary == "reclaims" else "_components",
+            replace_tables,
+        )
+    with pytest.raises(ValueError, match="store changed during inspection"):
+        managed.inspect(tmp_path, {}, secrets.token_bytes(32))
+    assert af.open.call_count == int(boundary != "reclaims")
+    assert db.configure_protected_tables.call_count == int(
+        boundary in {"configure", "coverage"}
+    )
+    assert db.list_tables.call_count == int(boundary == "coverage")
+
+
+@pytest.mark.parametrize("target", ["left/embedded", "left", "state"])
+def test_fleet_rejects_aliased_embedded_roots(tmp_path, monkeypatch, target):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    other = tmp_path / "right/embedded"
+    other.rmdir()
+    other.symlink_to(tmp_path / target, target_is_directory=True)
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="independent managed storage"):
+            call(*flags)
+    step.assert_not_called()
+    assert not list(state.iterdir())
+
+
+@pytest.mark.parametrize("target", ["left/embedded/tables", "state", "state/members"])
+@pytest.mark.parametrize("during_step", [False, True])
+def test_fleet_migration_checks_table_mounts(
+    tmp_path, monkeypatch, target, during_step
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    (tmp_path / "rotate").write_text(
+        json.dumps(
+            dict(
+                operation="migrate",
+                table="docs",
+                schema={"storage_mode": "protected_document"},
+                source=str(source),
+                source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+            )
+        )
+    )
+    (tmp_path / "left/embedded/tables").mkdir()
+    right = tmp_path / "right/embedded/tables"
+    path_type = type(right)
+    original = path_type.lstat
+
+    def mount(**kwargs):
+        def mounted(path):
+            return original(tmp_path / target if path == right else path)
+
+        monkeypatch.setattr(path_type, "lstat", mounted)
+        return dict(phase="staged", rows=1, file_id="ab" * 16)
+
+    step = Mock(side_effect=mount)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    if not during_step:
+        if target == "state/members":
+            # Resume after the coordinator created its private member directory.
+            initial = dict(
+                version=1,
+                operation="fleet",
+                phase="planned",
+                cursor=0,
+                plan_sha256=call("--dry-run")["plan_sha256"],
+            )
+            control = state / "fleet.json"
+            saved = lifecycle._checkpoint_bytes(
+                initial, (tmp_path / "secret").read_bytes()
+            )
+            control.write_bytes(saved)
+            control.chmod(0o600)
+            (state / "members").mkdir(mode=0o700)
+        mount()
+        with pytest.raises(ValueError, match="duplicate or nested|keep fleet state"):
+            call("--dry-run")
+    with pytest.raises(ValueError, match="duplicate or nested|keep fleet state"):
+        call()
+    if during_step:
+        step.assert_called_once()
+        assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    else:
+        step.assert_not_called()
+        if target == "state/members":
+            assert control.read_bytes() == saved
+            assert not list((state / "members").iterdir())
+        else:
+            assert not list(state.iterdir())
+
+
+def test_fleet_approval_and_progress_bind_embedded_directory(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    embedded = tmp_path / "right/embedded"
+    original = tmp_path / "original"
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    preview = call("--dry-run")
+    embedded.rename(original)
+    embedded.mkdir()
+    with pytest.raises(ValueError, match="approved plan"):
+        call("--expect-plan-sha256", preview["plan_sha256"])
+    step.assert_not_called()
+    assert not list(state.iterdir())
+
+    def swap_peer(**kwargs):
+        embedded.rmdir()
+        original.rename(embedded)
+        return {"phase": "complete"}
+
+    step.side_effect = swap_peer
+    with pytest.raises(ValueError, match="store changed"):
+        call()
+    control = state / "fleet.json"
+    saved = control.read_bytes()
+    assert json.loads(saved)["phase"] == "planned"
+    for flags in (("--dry-run",), (), ("--cancel",)):
+        with pytest.raises(ValueError, match="plan changed"):
+            call(*flags)
+    assert control.read_bytes() == saved
+    step.assert_called_once()
+
+
+def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, rows, state = mock_fleet(tmp_path)
+    step = Mock(return_value=dict(phase="copying", rows=2))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    rows[1]["directory"] = "left"
+    with pytest.raises(ValueError, match="duplicate"):
+        call()
+    rows[1]["directory"] = "right"
+    rows[1]["directory_owner"] = "missing-keyring"
+    with pytest.raises(ValueError, match="invalid managed fleet member"):
+        call()
+    del rows[1]["directory_owner"]
+    # A remounted, byte-identical keyring between steps preserves approval.
+    ring = tmp_path / "ring"
+    ring.rename(tmp_path / "ring1")
+    ring.symlink_to("ring1")
+    preview = call("--dry-run")
+    (tmp_path / "ring2").write_bytes(ring.read_bytes())
+    ring.unlink()
+    ring.symlink_to("ring2")
+    assert preview["targets"][0]["store"] != preview["targets"][1]["store"]
+    assert not list(state.iterdir())
+    rows.reverse()
+    with pytest.raises(ValueError, match="approved plan"):
+        call("--expect-plan-sha256", preview["plan_sha256"])
+    rows.reverse()
+    assert not list(state.iterdir())
+    step.assert_not_called()
+    assert (
+        call("--expect-plan-sha256", preview["plan_sha256"])["plan_sha256"]
+        == preview["plan_sha256"]
+    )
+    rows.reverse()
+    with pytest.raises(ValueError, match="plan changed"):
+        call()
+    rows.reverse()
+    (tmp_path / "ring").write_text("changed")
+    with pytest.raises(ValueError, match="plan changed"):
+        call()
+    step.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "length",
+    [0, 31, -8, -1, None],
+    ids=["empty", "partial", "partial-tag", "missing-brace", "synced"],
+)
+def test_fleet_restarts_interrupted_first_intent(tmp_path, monkeypatch, length):
+    import managed_fleet
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    (tmp_path / "db/embedded").mkdir(parents=True)
+    (tmp_path / "ring").write_text("{}")
+    (tmp_path / "options").write_text(
+        json.dumps(dict(file_keyring="ring", field_keyring="ring"))
+    )
+    (tmp_path / "rotate").write_text(json.dumps(rotation()))
+    member = dict(
+        directory="db", plan="rotate", operator_secret="secret", options="options"
+    )
+    plan = tmp_path / "fleet"
+    plan.write_text(json.dumps(dict(version=1, members=[member])))
+
+    def call(*flags):
+        return managed_fleet.run(
+            [
+                "--plan",
+                str(plan),
+                "--state-dir",
+                str(state),
+                "--operator-secret-file",
+                str(secret),
+                *flags,
+            ]
+        )
+
+    step = Mock(return_value=dict(phase="copying", rows=2))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    # Keep a copy of the actual private staging file as it would appear
+    # after process death. Normal exception cleanup removes the original.
+    orphan = state / (".lifecycle-" + secrets.token_hex(16))
+
+    def interrupt(source, target, **kwargs):
+        assert target == "fleet.json"
+        orphan.write_bytes((state / source).read_bytes()[:length])
+        orphan.chmod(0o600)
+        raise OSError("interrupted initial rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted initial rename"):
+            call()
+    step.assert_not_called()
+    original = orphan.read_bytes()
+    assert call("--dry-run")["phase"] == "planned"
+    assert list(state.iterdir()) == [orphan]
+    orphan.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="unexpected lifecycle staging"):
+        call()
+    if length is None:
+        contents = json.loads(original)
+        contents["tag"] = "0" * 64
+        orphan.write_bytes(json.dumps(contents).encode())
+        with pytest.raises(ValueError, match="unexpected lifecycle staging"):
+            call()
+    orphan.write_bytes(original)
+    orphan.chmod(0o644)
+    with pytest.raises(ValueError, match="invalid lifecycle checkpoint"):
+        call()
+    orphan.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="expected empty fleet"):
+        call()
+    (state / "members").rmdir()
+    step.assert_not_called()
+    assert call()["phase"] == "running"
+    assert orphan.read_bytes() == original
+    step.assert_called_once()
+
+
+def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch):
+    from recovery import lifecycle
+
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    path = directory / "member"
+    secret = secrets.token_bytes(32)
+    state = lifecycle._initial(rotation(), "rotate", None)
+    sync = os.fsync
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+
+    def substitute(target):
+        sync(target)
+        if target == fd:
+            contents = path.read_bytes()
+            directory.rename(tmp_path / "original")
+            directory.mkdir(mode=0o700)
+            path.write_bytes(contents)
+            path.chmod(0o600)
+
+    try:
+        with pytest.raises(ValueError, match="oversized"):
+            lifecycle._save(path, fd, dict(state, extra="x" * 4096), secret, None)
+        assert not path.exists()
+        monkeypatch.setattr(os, "fsync", substitute)
+        with pytest.raises(ValueError, match="checkpoint changed during sync"):
+            lifecycle._save(path, fd, state, secret, lifecycle._generation(path, fd))
+        with pytest.raises(ValueError, match="checkpoint directory changed"):
+            lifecycle._save(path, fd, state, secret, lifecycle._generation(path, fd))
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["migrate", "rotate", "recover", "retire"])
+@pytest.mark.parametrize(
+    "change", ["rollback", "authority", "late_authority", "replace"]
+)
+def test_terminal_retry_binds_live_verification_to_checkpoint(
+    tmp_path, operation, change, monkeypatch
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    file_id = "cc" * 16
+    if operation == "migrate":
+        plan = dict(
+            operation=operation,
+            table="docs",
+            source="source",
+            source_sha256="ea" * 32,
+            schema={"managed_encryption": {}},
+        )
+    elif operation == "rotate":
+        plan = rotation()
+    else:
+        plan = dict(
+            operation=operation,
+            table="docs",
+            expected_file_id=file_id,
+            version=None,
+            envelope_sha256="ee" * 32,
+        )
+    db = Mock()
+    db.list_tables.return_value = ["docs"]
+    table = db.protected_table.return_value
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            dict(
+                role="retired",
+                version=None,
+                presence="missing" if operation == "retire" else "file",
+            ),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+    initial = advance(db, plan, path, operator_secret=secret, dry_run=True)
+
+    def publish(state):
+        path.write_text(json.dumps(dict(state, tag=lifecycle._tag(state, secret))))
+        path.chmod(0o600)
+
+    active = dict(
+        file_id=file_id, file_wrapping_key_id="new", field_wrapping_key_id="new"
+    )
+    complete = dict(
+        initial,
+        phase="complete",
+        active_dependencies_sha256=canonical_json_sha256(active),
+    )
+    if operation in ("migrate", "rotate"):
+        complete.update(file_id=file_id, rows=6)
+    if operation == "migrate":
+        complete.update(staged_file_sha256="ac" * 32)
+    publish(complete)
+
+    def inspect(**kwargs):
+        if change == "rollback":
+            publish(initial)
+        return active
+
+    table.key_dependencies.side_effect = inspect
+
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        receipt = load(*args, **kwargs)
+        if table.key_dependencies.called:
+            if change == "replace":
+                path.rename(tmp_path / "old")
+                publish(complete)
+            elif change == "late_authority":
+                revoked = True
+        return receipt
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+
+    def check():
+        if revoked or (change == "authority" and table.key_dependencies.called):
+            raise ValueError("authority changed")
+
+    with pytest.raises(
+        ValueError,
+        match="authority changed" if "authority" in change else "checkpoint changed",
+    ):
+        advance(db, plan, path, operator_secret=secret, check_current=check)
+    db.migrate_plaintext_table.assert_not_called()
+    table.rekey_field.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["complete", "cancelled", "verified"])
+def test_fleet_verification_never_starts_missing_operation(tmp_path, phase):
+    path = tmp_path / "missing"
+    db = Mock()
+    plan = (
+        rotation()
+        if phase != "verified"
+        else dict(
+            operation="retire",
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+    )
+    with pytest.raises(ValueError, match="unexpected fleet member"):
+        advance(
+            db, plan, path, operator_secret=secrets.token_bytes(32), verify_phase=phase
+        )
+    assert not path.exists() and not db.mock_calls
+
+
+@pytest.mark.parametrize("fault", ["replace", "authority"])
+def test_resume_checks_cancellation_intent_after_blocking_read(
+    tmp_path, monkeypatch, fault
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = rotation()
+    db = Mock()
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    intent = dict(lifecycle._initial(plan, "rotate", None), phase="cancelling", rows=2)
+    original = lifecycle._checkpoint_bytes(intent, secret)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        state = load(*args, **kwargs)
+        if table.key_dependencies.called:
+            if fault == "authority":
+                revoked = True
+            else:
+                copy = tmp_path / "replacement"
+                copy.write_bytes(original)
+                copy.chmod(0o600)
+                copy.replace(path)
+        return state
+
+    def check():
+        if revoked:
+            raise ValueError("authority changed")
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+    with pytest.raises(ValueError, match="authority changed|checkpoint changed"):
+        advance(
+            db, plan, path, operator_secret=secret, cancel=True, check_current=check
+        )
+    table.rekey_field.assert_not_called()
+    assert path.read_bytes() == original
+
+
+def test_retirement_rechecks_authority_after_reading_unlink_intent(
+    tmp_path, monkeypatch
+):
+    from recovery import lifecycle
+
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    monkeypatch.setattr(lifecycle, "_predecessor_observation", lambda *_: ("file", {}))
+    assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        receipt = load(*args, **kwargs)
+        if receipt["phase"] == "reclaiming":
+            revoked = True
+        return receipt
+
+    def check():
+        if revoked:
+            raise ValueError("authority changed")
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+    with pytest.raises(ValueError, match="authority changed"):
+        advance(
+            db, plan, path, operator_secret=secret, reclaim=True, check_current=check
+        )
+    table.reclaim_retired_file.assert_not_called()
+    assert json.loads(path.read_text())["phase"] == "reclaiming"
+
+
+@pytest.mark.parametrize("boundary", ["authenticate", "approval", "reclaim"])
+@pytest.mark.parametrize("change", ["active", "presence", "digest"])
+def test_predecessor_stays_bound_across_lifecycle_steps(tmp_path, boundary, change):
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = dict(
+        operation="recover" if boundary == "authenticate" else "retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    db = Mock()
+    table = db.protected_table.return_value
+    keys = dict(file_id=plan["expected_file_id"])
+    table.key_dependencies.return_value = keys
+    retired = dict(role="retired", version=None, presence="file")
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    envelope = dict(file_envelope_sha256=[238] * 32)
+    table.policy.return_value = dict(
+        retired_generations=dict(files=[dict(version=None, keys=envelope)])
+    )
+
+    def drift(*args, **kwargs):
+        if boundary == "reclaim":
+            retired["presence"] = "missing"
+        if change == "active":
+            keys["file_id"] = "bb" * 16
+        elif change == "presence":
+            retired["presence"] = "file" if boundary == "reclaim" else "missing"
+        else:
+            envelope["file_envelope_sha256"] = [0] * 32
+
+    def step(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    if boundary == "authenticate":
+        table.verify_retired_file.side_effect = drift
+    else:
+        assert step()["phase"] == "verified"
+        if boundary == "reclaim":
+            table.reclaim_retired_file.side_effect = drift
+
+    with pytest.raises(ValueError, match="changed|reclaim not confirmed"):
+        step(
+            reclaim=boundary != "authenticate",
+            before_reclaim=drift if boundary == "approval" else None,
+        )
+    if boundary != "reclaim":
+        table.reclaim_retired_file.assert_not_called()
+    assert json.loads(path.read_text())["phase"] == (
+        "planned" if boundary == "authenticate" else "reclaiming"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,phase,cursor,receipts",
+    [
+        ("recover", "complete", 2, ["complete", None]),
+        ("recover", "verifying", 2, ["complete", "planned"]),
+        ("retire", "verified", 0, ["verified", "reclaiming"]),
+        ("retire", "reclaiming", 1, ["verified", "verified"]),
+        ("retire", "reclaiming", 0, ["reclaiming", "complete"]),
+        ("retire", "confirming", 2, ["complete", "verified"]),
+        ("retire", "complete", 2, ["reclaiming", "complete"]),
+        ("retire", "running", 1, ["verified", "complete"]),
+    ],
+)
+def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
+    tmp_path, monkeypatch, kind, phase, cursor, receipts
+):
+    import managed_fleet
+    from recovery import lifecycle, managed
+
+    call, members, state = mock_fleet(tmp_path)
+    plan = dict(
+        operation=kind,
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=None,
+        envelope_sha256="cd" * 32,
+    )
+    (tmp_path / kind).write_text(json.dumps(plan))
+    for row in members:
+        row["plan"] = kind
+    preview = call("--dry-run")
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=preview["plan_sha256"],
+        phase=phase,
+        cursor=cursor,
+        pending=False,
+    )
+    secret = (tmp_path / "secret").read_bytes()
+
+    def save(path, value):
+        path.write_bytes(lifecycle._checkpoint_bytes(value, secret))
+        path.chmod(0o600)
+
+    save(state / "fleet.json", control)
+    (state / "members").mkdir(mode=0o700)
+    for index, status in enumerate(receipts):
+        if status:
+            store = managed.store_identity(tmp_path / members[index]["directory"], None)
+            receipt = lifecycle._initial(plan, kind, store)
+            if status in ("verified", "reclaiming", "complete"):
+                receipt["active_dependencies_sha256"] = "ef" * 32
+            save(state / "members" / f"{index}.json", dict(receipt, phase=status))
+
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    flags = ["--reclaim"] if phase in ("verified", "reclaiming") else []
+    for opts in (["--dry-run", *flags], flags):
+        with pytest.raises(ValueError, match="fleet member checkpoint"):
+            call(*opts)
+    step.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["verifying", "complete"])
+def test_fleet_pins_all_recovery_receipts_before_first_cold_check(
+    tmp_path, monkeypatch, phase
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase=phase,
+        cursor=2,
+        pending=False,
+    )
+    path = state / "fleet.json"
+    path.write_bytes(
+        lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
+    )
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    later = state / "members/1.json"
+    for i, store in enumerate(("left", "right")):
+        fleet_receipt(
+            tmp_path,
+            store,
+            state / f"members/{i}.json",
+            phase="complete",
+            rows=4,
+            file_id="cd" * 16,
+        )
+    original = path.read_bytes()
+
+    def swap(member, **kwargs):
+        if member.checkpoint != later:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(later.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(later)
+        kwargs["check_current"]()
+        return {"phase": "complete"}
+
+    monkeypatch.setattr(managed_fleet.Member, "step", swap)
+    with pytest.raises(ValueError, match="fleet member checkpoint changed"):
+        call()
+    assert path.read_bytes() == original
+
+    # Even a read-only retry must check the coordinator after the final
+    # member returns, when there is no following publication to guard it.
+    def replace_control(member, **kwargs):
+        kwargs["check_current"]()
+        if member.checkpoint == later:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(original)
+            replacement.chmod(0o600)
+            replacement.replace(path)
+        return {"phase": "complete"}
+
+    monkeypatch.setattr(managed_fleet.Member, "step", replace_control)
+    with pytest.raises(ValueError, match="lifecycle checkpoint changed"):
+        call()
+
+
+@pytest.mark.parametrize("removed", [False, True, 1, None])
+def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    db = Mock()
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    # Only a retry with durable removal intent may already be absent.
+    missing = removed is True
+    retired = dict(
+        role="retired", version=None, presence="missing" if missing else "file"
+    )
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="aa" * 16, presence="file"),
+            retired,
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+
+    state = lifecycle._initial(plan, "retire", None)
+    state["phase"] = "reclaiming" if missing else "verified"
+    state["active_dependencies_sha256"] = canonical_json_sha256(
+        table.key_dependencies.return_value
+    )
+    path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
+    path.chmod(0o600)
+
+    def remove(*args, **kwargs):
+        retired["presence"] = "missing"
+        return removed
+
+    table.reclaim_retired_file.side_effect = remove
+    with pytest.raises(ValueError, match="reclaim outcome"):
+        advance(db, plan, path, operator_secret=secret, reclaim=True)
+    assert json.loads(path.read_text())["phase"] == "reclaiming"
+
+    # A retry confirms durable absence through the native directory sync.
+    table.reclaim_retired_file.side_effect = None
+    table.reclaim_retired_file.return_value = False
+    assert (
+        advance(db, plan, path, operator_secret=secret, reclaim=True)["phase"]
+        == "complete"
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["plan", "store", "operation", "phase", "rows", "regression", "terminal"]
+)
+def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "rotation"
+    initial = lifecycle._initial(rotation(), "rotate", "left")
+    state = dict(initial, phase="copying", rows=4)
+    if fault == "terminal":
+        state.update(
+            phase="complete", file_id="cc" * 16, active_dependencies_sha256="ab" * 32
+        )
+    path.write_bytes(lifecycle._checkpoint_bytes(state, secret))
+    path.chmod(0o600)
+    old = path.stat(), path.read_bytes()
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
+        invalid = dict(initial, phase="copying", rows=6)
+        invalid.update(
+            {
+                "plan": dict(plan_sha256="ff" * 32),
+                "store": dict(store="aa" * 32),
+                "operation": dict(operation="migrate"),
+                "phase": dict(phase="staged"),
+                "rows": dict(rows=True),
+                "regression": dict(rows=2),
+                "terminal": {},
+            }[fault]
+        )
+        with pytest.raises(ValueError):
+            cursor.save(invalid)
+        assert path.read_bytes() == old[1]
+        assert os.path.samestat(path.stat(), old[0])
+        assert (
+            lifecycle.LockedCheckpoint(path, directory, secret, initial).state == state
+        )
+        if fault != "terminal":
+            assert cursor.save(dict(state, rows=6))["rows"] == 6
+    finally:
+        os.close(directory)
+
+
+def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
+    db = Mock()
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        source="source",
+        source_sha256="ea" * 32,
+        schema={"managed_encryption": {"field_key_id": "approved"}},
+    )
+    path = tmp_path / "migration"
+    secret = secrets.token_bytes(32)
+    approved = advance(db, plan, path, operator_secret=secret, dry_run=True)
+
+    def reopen(name):
+        plan["schema"]["managed_encryption"]["field_key_id"] = "different"
+
+    db.protected_table.side_effect = reopen
+    db.migrate_plaintext_table.return_value = dict(
+        source_sha256=plan["source_sha256"], file_id="cc" * 16, rows=2
+    )
+    db.pending_plaintext_migrations.return_value = [
+        dict(
+            db.migrate_plaintext_table.return_value,
+            table="docs",
+            state="verified",
+            file_sha256="ef" * 32,
+        )
+    ]
+    result = advance(db, plan, path, operator_secret=secret)
+    assert result["plan_sha256"] == approved["plan_sha256"]
+    assert db.migrate_plaintext_table.call_args.args[1] == {
+        "managed_encryption": {"field_key_id": "approved"}
+    }
+
+
+@pytest.mark.parametrize(
+    "operation,phase,target",
+    [
+        ("retire", "planned", "reclaiming"),
+        ("retire", "verified", "verified"),
+        ("rotate", "cancelling", "cancelling"),
+        ("retire", "verified", "complete"),
+        ("retire", "reclaiming", "verified"),
+        ("recover", "complete", "planned"),
+        ("migrate", "planned", "complete"),
+        ("rotate", "copying", "cancelled"),
+        ("rotate", "cancelling", "complete"),
+    ],
+)
+def test_member_cannot_skip_or_reverse_durable_intent(operation, phase, target):
+    from recovery import lifecycle
+
+    with pytest.raises(ValueError, match="checkpoint transition"):
+        lifecycle._validate_transition(
+            dict(operation=operation, phase=phase), dict(phase=target)
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(file_id="cc" * 16), dict(rows=1), dict(staged_file_sha256="ab" * 32)],
+)
+def test_staged_migration_must_preserve_file_and_count(change):
+    from recovery import lifecycle
+
+    staged = dict(
+        operation="migrate",
+        phase="staged",
+        file_id="bb" * 16,
+        rows=0,
+        staged_file_sha256="cd" * 32,
+    )
+    complete = dict(staged, phase="complete")
+    lifecycle._validate_transition(staged, complete)
+    with pytest.raises(ValueError, match="changed"):
+        lifecycle._validate_transition(staged, dict(complete, **change))
+
+
+@pytest.mark.parametrize(
+    "kind,phase",
+    [
+        ("migrate", "complete"),
+        ("rotate", "complete"),
+        ("rotate", "cancelled"),
+        ("recover", "complete"),
+        ("retire", "verified"),
+        ("retire", "complete"),
+    ],
+)
+def test_managed_verify_rechecks_receipt_without_progress(
+    tmp_path, monkeypatch, kind, phase
+):
+    import managed_lifecycle
+    from recovery import lifecycle, managed
+
+    directory = tmp_path / "db"
+    (directory / "embedded/tables").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    (tmp_path / "ring").write_text("{}")
+    plan_file = tmp_path / "plan"
+    checkpoint = tmp_path / "checkpoint"
+    active = "cc" * 16
+    progress = {}
+    if kind == "rotate":
+        plan = rotation()
+        if phase == "cancelled":
+            active = plan["expected_file_id"]
+            progress = dict(cancelled_version=None)
+        else:
+            progress = dict(file_id=active, rows=2)
+    elif kind == "migrate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            schema={"name": "docs"},
+            source="source.lite",
+            source_sha256="00" * 32,
+        )
+        progress = dict(file_id=active, rows=1, staged_file_sha256="ef" * 32)
+    else:
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id=active,
+            version=None,
+            envelope_sha256="00" * 32,
+        )
+    plan_file.write_text(json.dumps(plan))
+    args = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(secret),
+        "--options",
+        str(options),
+        "verify",
+        "--phase",
+        phase,
+        "--plan",
+        str(plan_file),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+    db = Mock()
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    db.list_tables.return_value = ["docs"]
+    keys = dict(file_id=active, file_wrapping_key_id="new", field_wrapping_key_id="new")
+    table.key_dependencies.return_value = keys
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", presence="file", version=active),
+            dict(
+                role="retired",
+                presence="missing"
+                if (kind, phase) == ("retire", "complete")
+                else "file",
+                version=None,
+            ),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=bytes(32)))]
+        )
+    )
+
+    with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
+        managed_lifecycle.run(args)
+    assert not checkpoint.exists()
+    initial = lifecycle._initial(
+        plan, kind, managed.store_identity(directory, None, migration=kind == "migrate")
+    )
+
+    def write(state):
+        checkpoint.write_bytes(lifecycle._checkpoint_bytes(state, secret.read_bytes()))
+        checkpoint.chmod(0o600)
+
+    write(initial)
+    with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
+        managed_lifecycle.run(args)
+    resume = [*args[:6], "advance", *args[9:]]
+    preview = [*resume, "--dry-run"]
+    checkpoint.write_text("{}")
+    for command in (args, resume, preview):
+        with pytest.raises(ValueError, match="unauthenticated"):
+            managed_lifecycle.run(command)
+    for field in ("store", "plan_sha256"):
+        write(dict(initial, **{field: "00" * 32}))
+        with pytest.raises(ValueError, match="lifecycle (store|plan) changed"):
+            managed_lifecycle.run(resume)
+    af.open.assert_not_called()
+    state = dict(initial, phase=phase, **progress)
+    state["active_dependencies_sha256"] = canonical_json_sha256(keys)
+    write(state)
+    tables = directory / ("embedded" if kind == "migrate" else "embedded/tables")
+    tables.rename(tmp_path / "old_tables")
+    tables.mkdir()
+    for command in (args, resume, preview):
+        with pytest.raises(ValueError, match="lifecycle store changed"):
+            managed_lifecycle.run(command)
+    af.open.assert_not_called()
+    tables.rmdir()
+    (tmp_path / "old_tables").rename(tables)
+    before = checkpoint.stat()
+    assert managed_lifecycle.run(preview) == state
+    approval = tmp_path / "approval"
+    approval.write_text(json.dumps(initial))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        managed_lifecycle.run([*resume, "--expect-progress", str(approval)])
+    if phase == "verified":
+        reclaim = managed_lifecycle.run([*preview, "--reclaim"])
+        assert reclaim == dict(state, requested_action="reclaim")
+        for approved, flags in ((state, ["--reclaim"]), (reclaim, [])):
+            approval.write_text(json.dumps(approved))
+            with pytest.raises(ValueError, match="differs from approved preview"):
+                managed_lifecycle.run(
+                    [*resume, "--expect-progress", str(approval), *flags]
+                )
+        table.reclaim_retired_file.assert_not_called()
+    af.open.assert_not_called()
+    assert managed_lifecycle.run(args) == state
+    if kind == "recover" or phase == "verified":
+        table.verify_retired_file.assert_called_once()
+    if phase == "verified":
+        assert managed_lifecycle.run(resume) == state
+        assert table.verify_retired_file.call_count == 2
+    keys["key_dependencies"] = {"field": {"envelope_sha256": "cd" * 32}}
+    with pytest.raises(ValueError, match="active dependencies changed"):
+        managed_lifecycle.run(args)
+    del keys["key_dependencies"]
+    keys["file_id"] = "dd" * 16
+    if phase == "verified":
+        with pytest.raises(ValueError, match="active file changed"):
+            managed_lifecycle.run(resume)
+    with pytest.raises(ValueError, match="active file changed"):
+        managed_lifecycle.run(args)
+    assert checkpoint.stat().st_mtime_ns == before.st_mtime_ns
+    assert os.path.samestat(checkpoint.stat(), before)
+
+    def swap(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(checkpoint.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(checkpoint)
+        return nullcontext(db)
+
+    af.open.side_effect = swap
+    with pytest.raises(ValueError, match="checkpoint changed before resume"):
+        managed_lifecycle.run(args)
+
+    # A same-byte replacement while the preview reads its authority files
+    # must not be reported as the cursor observed at admission.
+    read_secret = managed_lifecycle.read_secret
+
+    def swap_on_read(path):
+        swap()
+        return read_secret(path)
+
+    monkeypatch.setattr(managed_lifecycle, "read_secret", swap_on_read)
+    with pytest.raises(ValueError, match="checkpoint changed before resume"):
+        managed_lifecycle.run(preview)
+    table.rekey_field.assert_not_called()
+    db.migrate_plaintext_table.assert_not_called()
+    table.reclaim_retired_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,phase,cursor,update",
+    [
+        ("recover", "running", 1, dict(cursor=3, phase="verifying")),
+        ("rotate", "running", 1, dict(cursor=1)),
+        ("rotate", "running", 1, dict(pending=True, pending_rows=3)),
+        ("rotate", "running", 1, dict(pending=True, pending_rows=4)),
+        ("retire", "verifying", 3, dict(phase="complete")),
+        ("retire", "verified", 0, dict(phase="reclaiming", cursor=1)),
+        ("retire", "reclaiming", 1, dict(phase="verified", cursor=0)),
+        ("retire", "reclaiming", 1, dict(phase="confirming", cursor=3)),
+        ("recover", "complete", 3, dict(phase="running", cursor=1)),
+        ("recover", "complete", 3, {}),
+        ("retire", "verified", 0, {}),
+    ],
+)
+def test_fleet_publication_preserves_last_valid_cursor(
+    tmp_path, kind, phase, cursor, update
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "control"
+    initial = dict(
+        version=1, operation="fleet", plan_sha256="ab" * 32, phase="planned", cursor=0
+    )
+    state = dict(initial, phase=phase, cursor=cursor, pending=False)
+    if update.get("pending"):
+        state.update(pending=True, pending_rows=4)
+    data = lifecycle._checkpoint_bytes(state, secret)
+    path.write_bytes(data)
+    path.chmod(0o600)
+    original = path.stat()
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        checkpoint = lifecycle.LockedCheckpoint(
+            path, directory, secret, initial, fleet=(kind, 3)
+        )
+        with pytest.raises(ValueError):
+            checkpoint.save(dict(state, **update))
+        assert checkpoint.state == state
+        assert path.read_bytes() == data
+        assert os.path.samestat(path.stat(), original)
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.parametrize(
+    "boundary", ["inventory", "verification", "approval", "between_steps"]
+)
+def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
+    secret = secrets.token_bytes(32)
+    db = Mock()
+    table = db.protected_table.return_value
+    path = tmp_path / "checkpoint"
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    active = dict(
+        file_id=plan["expected_file_id"],
+        key_dependencies={"file": {"envelope_sha256": "ad" * 32}},
+    )
+    table.key_dependencies.return_value = active
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="ac" * 16, presence="file"),
+            dict(role="retired", version=None, presence="file"),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+    assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
+    checkpoint = path.read_bytes()
+    rewrapped = dict(active, key_dependencies={"file": {"envelope_sha256": "ae" * 32}})
+
+    def replace_active(*args, **kwargs):
+        table.key_dependencies.return_value = rewrapped
+        return table.file_inventory.return_value
+
+    if boundary == "between_steps":
+        replace_active()
+    elif boundary == "inventory":
+        table.file_inventory.side_effect = replace_active
+    elif boundary == "verification":
+        table.verify_retired_file.side_effect = replace_active
+    with pytest.raises(
+        ValueError, match="active dependencies changed|predecessor changed"
+    ):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            reclaim=True,
+            before_reclaim=replace_active if boundary == "approval" else None,
+        )
+    table.reclaim_retired_file.assert_not_called()
+    if boundary == "approval":
+        assert json.loads(path.read_bytes())["phase"] == "reclaiming"
+        with pytest.raises(ValueError, match="active dependencies changed"):
+            advance(db, plan, path, operator_secret=secret, reclaim=True)
+        table.reclaim_retired_file.assert_not_called()
+    else:
+        assert path.read_bytes() == checkpoint
+
+
+def test_fleet_inventory_rechecks_active_envelopes():
+    from recovery import managed
+
+    secret = secrets.token_bytes(32)
+    table = Mock()
+    table.policy.return_value = dict(policy=dict(table_id=1))
+    table.file_inventory.return_value = dict(
+        table_id=1,
+        file_generations=[dict(role="active", version=None, presence="file")],
+    )
+    active = dict(file_id="ab" * 16, field_wrapping_key_id="old")
+    table.key_dependencies.side_effect = [
+        active,
+        dict(active, field_wrapping_key_id="new"),
+    ]
+    with pytest.raises(ValueError, match="active dependencies changed"):
+        managed._collect("docs", table, secret, {})
+
+
+@pytest.mark.parametrize("fault", ["writer", "sync", "replace"])
+def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch, fault):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="running",
+        cursor=0,
+        pending=True,
+        pending_rows=2,
+    )
+    path = state / "fleet.json"
+    original = lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
+    path.write_bytes(original)
+    path.chmod(0o600)
+    child = state / "members"
+    child.mkdir(mode=0o700)
+    current = child / "0.json"
+    # A lost reply left the active member one page ahead of the coordinator.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
+    step = Mock(return_value=dict(phase="copying", rows=4))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    sync = os.fsync
+
+    def interrupt(fd):
+        if os.path.samestat(os.fstat(fd), child.stat()):
+            if fault == "sync":
+                raise OSError("member directory sync interrupted")
+            replacement = tmp_path / "replacement"
+            fleet_receipt(tmp_path, "left", replacement, phase="copying", rows=4)
+            replacement.replace(current)
+        sync(fd)
+
+    if fault == "writer":
+        fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for flags in ((), ("--dry-run",)):
+                with pytest.raises(BlockingIOError):
+                    call(*flags)
+        finally:
+            os.close(fd)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt)
+            assert call("--dry-run")["targets"][0]["progress"]["rows"] == 4
+            with pytest.raises(
+                OSError if fault == "sync" else ValueError,
+                match="member directory sync interrupted|fleet member checkpoint changed",
+            ):
+                call()
+    step.assert_not_called()
+    assert path.read_bytes() == original
+    assert call()["pending_rows"] == 4
+    step.assert_called_once()
+
+
+@pytest.mark.parametrize("target", ["single", "active", "peer"])
+@pytest.mark.parametrize(
+    "fault", ["replace", "remove", "create_then_replace", "create"]
+)
+def test_migration_pins_table_mounts_for_entire_invocation(
+    tmp_path, monkeypatch, target, fault
+):
+    import managed_lifecycle
+
+    fleet, _, state = mock_fleet(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    plan = tmp_path / "rotate"
+    plan.write_text(
+        json.dumps(
+            dict(
+                operation="migrate",
+                table="docs",
+                schema={"storage_mode": "protected_document"},
+                source=str(source),
+                source_sha256=digest,
+            )
+        )
+    )
+    tables = tmp_path / ("right" if target == "peer" else "left") / "embedded/tables"
+    if fault in {"replace", "remove"}:
+        tables.mkdir()
+
+    checkpoint = state / "members/0.json" if target != "single" else state / "receipt"
+
+    def call():
+        if target != "single":
+            return fleet()
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / "left"),
+                "--operator-secret-file",
+                str(tmp_path / "secret"),
+                "--options",
+                str(tmp_path / "options"),
+                "advance",
+                "--plan",
+                str(plan),
+                "--checkpoint",
+                str(checkpoint),
+            ]
+        )
+
+    af = Mock()
+    db = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+
+    def open_store(*args, **kwargs):
+        if fault.startswith("create"):
+            tables.mkdir()
+        return nullcontext(db)
+
+    def stage(*args, **kwargs):
+        assert kwargs["stage_only"]
+        if fault != "create":
+            tables.rename(tmp_path / "displaced")
+            if fault != "remove":
+                tables.mkdir()
+        return dict(rows=1, file_id="ab" * 16, source_sha256=digest)
+
+    af.open.side_effect = open_store
+    db.pending_plaintext_migrations.return_value = [
+        dict(
+            table="docs",
+            state="verified",
+            file_sha256="ef" * 32,
+            rows=1,
+            file_id="ab" * 16,
+            source_sha256=digest,
+        )
+    ]
+    db.migrate_plaintext_table.side_effect = stage
+    if fault == "create":
+        result = call()
+        assert result["phase"] == ("staged" if target == "single" else "running")
+        assert json.loads(checkpoint.read_bytes())["phase"] == "staged"
+        # The ephemeral mount must not become part of the durable plan.
+        if target != "single":
+            assert fleet("--dry-run")["pending_file_id"] == "ab" * 16
+    else:
+        with pytest.raises(ValueError, match="managed store changed"):
+            call()
+        assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+        if target != "single":
+            assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    db.migrate_plaintext_table.assert_called_once()
+
+
+@pytest.mark.parametrize("mount", ["directory", "fleet", "state", "directory_keyring"])
+def test_fleet_rechecks_configured_mount_and_target_at_publication(
+    tmp_path, monkeypatch, mount
+):
+    import managed_fleet
+
+    call, rows, state = mock_fleet(tmp_path)
+    alias = tmp_path / mount
+    if mount == "directory":
+        rows[1]["directory"] = mount
+        alias.symlink_to("right", target_is_directory=True)
+    elif mount == "fleet":
+        alias.symlink_to("roster")
+    elif mount == "state":
+        state.rename(tmp_path / "cursor")
+        state = tmp_path / "cursor"
+        alias.symlink_to(state, target_is_directory=True)
+    else:
+        rows[1].update(directory_owner="right", directory_keyring=mount)
+        original = tmp_path / "keys"
+        original.mkdir()
+        (original / "root").write_text("{}")
+        alias.symlink_to(original / "root")
+
+    def swap(**kwargs):
+        alias.unlink()
+        if mount == "directory":
+            alias.symlink_to("left", target_is_directory=True)
+        elif mount == "fleet":
+            # Keep the original plan untouched and rebind only the mount.
+            alias.write_bytes((tmp_path / "roster").read_bytes())
+        elif mount == "state":
+            alias.mkdir(mode=0o700)
+        else:
+            # The mount still names the same inode but its original resolved
+            # target now holds a different file with identical bytes.
+            moved = tmp_path / "moved"
+            original.rename(moved)
+            alias.symlink_to(moved / "root")
+            original.mkdir()
+            (original / "root").write_bytes(alias.read_bytes())
+        return dict(phase="copying", rows=2)
+
+    step = Mock(side_effect=swap)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(
+        ValueError, match="authority changed|store changed|directory changed"
+    ):
+        call()
+    assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    step.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [[], ["open"], ["open", "configure"], ["open", "configure", "advance", "close"]],
+    ids=["before-open", "before-configure", "before-advance", "after-close"],
+)
+@pytest.mark.parametrize("replace", ["checkpoint", "parent"])
+def test_offline_resume_rechecks_receipt_after_authority_scan(
+    tmp_path, monkeypatch, previous, replace
+):
+    from contextlib import contextmanager
+    from recovery import lifecycle
+
+    parent = tmp_path / "state"
+    parent.mkdir()
+    path = parent / "operation.json"
+    plan = rotation()
+    store = {"directory": "fixture"}
+    secret = secrets.token_bytes(32)
+    saved = lifecycle._checkpoint_bytes(
+        lifecycle._initial(plan, "rotate", store), secret
+    )
+    path.write_bytes(saved)
+    path.chmod(0o600)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    calls = []
+
+    @contextmanager
+    def open_store(*args, **kwargs):
+        calls.append("open")
+        yield db
+        calls.append("close")
+
+    af.open.side_effect = open_store
+    db.configure_protected_tables.side_effect = lambda *a, **k: calls.append(
+        "configure"
+    )
+    monkeypatch.setattr(lifecycle, "advance", lambda *a, **k: calls.append("advance"))
+
+    def check():
+        if calls == previous:
+            if replace == "parent":
+                parent.rename(tmp_path / "old")
+                parent.mkdir()
+            copy = parent / "copy"
+            copy.write_bytes(saved)
+            copy.chmod(0o600)
+            copy.replace(path)
+
+    with pytest.raises(
+        ValueError, match="checkpoint (directory )?changed before resume"
+    ):
+        lifecycle.advance_offline(
+            tmp_path / "store",
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=store,
+            check_current=check,
+        )
+    assert calls == previous
+
+
+def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monkeypatch):
+    import managed_lifecycle
+
+    directory = tmp_path / "db"
+    (directory / "embedded/tables").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    (tmp_path / "ring").write_text("{}")
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation()))
+    checkpoint = tmp_path / "checkpoint"
+    approval = tmp_path / "approved.json"
+    command = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(secret),
+        "--options",
+        str(options),
+        "advance",
+        "--plan",
+        str(plan),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+    guarded = [*command, "--expect-progress", str(approval)]
+    af = Mock()
+    db = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    page = db.protected_table.return_value.rekey_field
+    page.side_effect = [
+        dict(
+            rows_copied=rows,
+            cancelled=False,
+            complete=False,
+            file_id=rotation()["expected_file_id"],
+        )
+        for rows in (2, 4)
+    ]
+
+    # A stale preview must fail before the first side effect, even with no
+    # checkpoint on disk. Compare canonical JSON, including numeric types.
+    preview = managed_lifecycle.run([*command, "--dry-run"])
+    for change in (
+        None,
+        dict(store="00" * 32),
+        dict(plan_sha256="00" * 32),
+        dict(version=True),
+    ):
+        approval.write_text(
+            json.dumps(None if change is None else dict(preview, **change))
+        )
+        with pytest.raises(ValueError, match="preview"):
+            managed_lifecycle.run(guarded)
+    af.open.assert_not_called()
+    assert not checkpoint.exists()
+
+    for rows in (2, 4):
+        cancel = managed_lifecycle.run([*command, "--dry-run", "--cancel"])
+        assert cancel == dict(preview, requested_action="cancel")
+        approval.write_text(json.dumps(cancel))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run(guarded)
+        approval.write_text(json.dumps(preview, indent=2, sort_keys=True))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run([*guarded, "--cancel"])
+        result = managed_lifecycle.run(guarded)
+        assert result["phase"] == "copying" and result["rows"] == rows
+        # The first retry carries an old phase. The second has the right
+        # phase but an older row cursor. Neither can start another page.
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run(guarded)
+        preview = managed_lifecycle.run([*command, "--dry-run"])
+        assert preview == result
+    assert page.call_count == af.open.call_count == 2
+
+    approval.write_text(json.dumps(preview))
+
+    def change_approval(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(approval.read_bytes())
+        replacement.replace(approval)
+        return nullcontext(db)
+
+    af.open.side_effect = change_approval
+    with pytest.raises(ValueError, match="authority changed"):
+        managed_lifecycle.run(guarded)
+    assert page.call_count == 2
+    assert managed_lifecycle.run([*command, "--dry-run"]) == preview
+
+
+def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    approval = tmp_path / "approval"
+    guarded = ("--expect-progress", str(approval))
+    current = state / "members/0.json"
+    initial = call("--dry-run")
+    approval.write_text(json.dumps(dict(initial, cursor=1)))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*guarded)
+    assert not list(state.iterdir())
+
+    def copy_page(**kwargs):
+        rows = (step.call_count + 1) * 2
+        fleet_receipt(tmp_path, "left", current, phase="copying", rows=rows)
+        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
+            current
+        ).generation
+        return {"phase": "copying", "rows": rows}
+
+    step = Mock(side_effect=copy_page)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    approval.write_text(json.dumps(initial))
+    assert call(*guarded)["pending_rows"] == 4
+    approval.write_text(json.dumps(call("--dry-run")))
+    prior = (state / "fleet.json").read_bytes()
+    # Native progress committed and the member receipt landed before the
+    # coordinator reply was lost. Its plan and cursor remain unchanged.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=5)
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*guarded)
+    step.assert_called_once()
+    assert (state / "fleet.json").read_bytes() == prior
+    approval.write_text(json.dumps(call("--dry-run")))
+    assert call(*guarded)["pending_rows"] == 6
+
+
+def test_fleet_preview_binds_cancel_before_first_intent(tmp_path):
+    call, _, state = mock_fleet(tmp_path)
+    approval = tmp_path / "approval"
+    guarded = ("--expect-progress", str(approval))
+    ordinary = call("--dry-run")
+    cancel = call("--dry-run", "--cancel")
+    assert cancel == dict(ordinary, requested_action="cancel")
+    for approved, flags in ((ordinary, ["--cancel"]), (cancel, [])):
+        approval.write_text(json.dumps(approved))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            call(*guarded, *flags)
+        assert not list(state.iterdir())
+    result = call(*guarded, "--cancel")
+    assert result["phase"] == "cancelled"
+    assert "requested_action" not in result
+
+
+def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    initial = lifecycle._initial(rotation(), "rotate", "left")
+    path = tmp_path / "rotation"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cursor = lifecycle.LockedCheckpoint(path, directory, secret, initial)
+        progress = dict(initial, phase="copying", rows=4)
+        initial["plan_sha256"] = "ff" * 32
+        saved = cursor.save(progress, before_publish=lambda: progress.update(rows=1))
+        assert saved["rows"] == 4
+        for alias in (progress, saved, cursor.state):
+            alias["rows"] = 1
+            with pytest.raises(ValueError, match="rotation progress regressed"):
+                cursor.save(dict(alias, rows=2))
+            assert cursor.state["rows"] == 4
+        assert (
+            lifecycle.LockedCheckpoint(
+                path,
+                directory,
+                secret,
+                lifecycle._initial(rotation(), "rotate", "left"),
+            ).state
+            == cursor.state
+        )
+    finally:
+        os.close(directory)
+
+
+def test_fleet_verification_requires_the_approved_terminal_cut(tmp_path, monkeypatch):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    step = Mock(side_effect=AssertionError("unexpected native operation"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(ValueError, match="unexpected fleet checkpoint phase"):
+        call("--verify-phase", "complete")
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        call("--verify-phase", "verified")
+    assert not list(state.iterdir())
+
+    pending = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="verifying",
+        cursor=2,
+        pending=False,
+    )
+    path = state / "fleet.json"
+    secret = (tmp_path / "secret").read_bytes()
+    path.write_bytes(lifecycle._checkpoint_bytes(pending, secret))
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    for i, store in enumerate(("left", "right")):
+        fleet_receipt(
+            tmp_path,
+            store,
+            state / f"members/{i}.json",
+            phase="complete",
+            rows=3,
+            file_id="cd" * 16,
+        )
+    approved = tmp_path / "approval"
+    approved.write_text(json.dumps(call("--dry-run")))
+    with pytest.raises(ValueError, match="unexpected fleet checkpoint phase"):
+        call("--verify-phase", "complete")
+    assert path.read_bytes() == lifecycle._checkpoint_bytes(pending, secret)
+    path.write_bytes(
+        lifecycle._checkpoint_bytes(dict(pending, phase="complete"), secret)
+    )
+    flags = ("--verify-phase", "complete", "--expect-progress", str(approved))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*flags)
+    step.assert_not_called()
+    approved.write_text(json.dumps(call("--dry-run")))
+    step.side_effect = None
+    step.return_value = {"phase": "complete"}
+    result = call(*flags)
+    assert result["verified_members"] == step.call_count == 2
+    assert all(c.kwargs["verify_phase"] == "complete" for c in step.call_args_list)
+
+
+def test_fleet_verification_distinguishes_cancelled_and_untouched(
+    tmp_path, monkeypatch
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="cancelled",
+        cursor=1,
+        pending=False,
+        cancelled_member=False,
+    )
+    secret = (tmp_path / "secret").read_bytes()
+    path = state / "fleet.json"
+    path.write_bytes(lifecycle._checkpoint_bytes(control, secret))
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    fleet_receipt(
+        tmp_path,
+        "left",
+        state / "members/0.json",
+        phase="complete",
+        rows=3,
+        file_id="cd" * 16,
+    )
+    step = Mock(return_value={"phase": "complete"})
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    result = call("--verify-phase", "cancelled")
+    assert result["verified_members"] == step.call_count == 1
+    assert result["targets"][1]["progress"] is None
+    assert step.call_args.kwargs["verify_phase"] == "complete"
+    assert not (state / "members/1.json").exists()
+
+
+def test_unpublished_checkpoint_stays_bound_to_lock_directory(tmp_path):
+    from recovery.lifecycle import CheckpointPin
+
+    parent = tmp_path / "receipts"
+    parent.mkdir()
+    pin = CheckpointPin(parent / "cursor")
+    parent.rename(tmp_path / "detached")
+    parent.mkdir()
+    with pytest.raises(ValueError, match="checkpoint directory changed"):
+        pin.check()

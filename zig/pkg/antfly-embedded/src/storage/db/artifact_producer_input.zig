@@ -90,6 +90,8 @@ pub const Token = struct {
     effect_protocol: u16 = 14,
     /// Process-local authority from before the provider attempt.
     work_token: ?publication.WorkToken = null,
+    /// A replica without an assignment may verify an existing receipt only.
+    observation_only: bool = false,
 
     pub fn deinit(self: *@This()) void {
         if (self.output_guard) |guard| self.alloc.free(@constCast(guard.key));
@@ -151,8 +153,11 @@ pub const Token = struct {
     /// The input recheck prevents an old receipt from crediting new work.
     pub fn authoredAccepted(self: *const Token, txn: anytype) !bool {
         const active = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
-        if (active.epoch != self.authority_epoch or !std.mem.eql(u8, &active.namespace, &self.namespace) or
-            !std.mem.eql(u8, &active.catalog_digest, &self.catalog_digest)) return error.ArtifactCatalogDrift;
+        if (!std.mem.eql(u8, &active.namespace, &self.namespace)) return error.ArtifactCatalogDrift;
+        // A newer authority invalidates this capture, including when a
+        // later catalog restores the same definition. Recapture the input.
+        if (active.epoch > self.authority_epoch) return error.EnrichmentSourceChanged;
+        if (active.epoch != self.authority_epoch or !std.mem.eql(u8, &active.catalog_digest, &self.catalog_digest)) return error.ArtifactCatalogDrift;
         const current_catalogs = try inventory.catalogs(txn);
         if (!std.mem.eql(u8, &current_catalogs.digest(), &self.catalog_digest)) return error.ArtifactCatalogDrift;
         const artifact = try keys.embeddingArtifactKeyForDocumentAlloc(self.alloc, self.source.document_key, self.artifact_name);
@@ -504,6 +509,25 @@ test "ordered artifact inventory resolved execution refreshes vectors and fences
         try std.testing.expect(try authored.authoredAccepted(&read));
     }
     try std.testing.expect(try Factory.accepted(&db, &authored));
+    var stale = authored;
+    stale.authority_epoch += 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
+    stale = authored;
+    stale.catalog_digest[0] ^= 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var next = catalog;
+        next.previous = catalog.binding;
+        next.binding.epoch += 1;
+        try inventory.stageOrdered(a, &txn, next, 10);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.EnrichmentSourceChanged, Factory.accepted(&db, &authored));
+    stale = authored;
+    stale.namespace[0] ^= 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, Factory.accepted(&db, &stale));
 }
 
 test "ordered artifact inventory grouped sources production catalog activation upgrades and preserves protocol floors" {

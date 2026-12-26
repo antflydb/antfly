@@ -18,6 +18,7 @@ const query_post_processing = @import("query_post_processing.zig");
 const aggregation_plan = @import("aggregation_plan.zig");
 const physical_local_query = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_query;
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
 const builtin = @import("builtin");
 const storage_source_options = @import("storage_source_options");
@@ -2360,6 +2361,7 @@ fn encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
 ) !?[]u8 {
+    if (req.recorded_context_audience != null) return null;
     const candidate = algebraicVectorWorkerCandidateForSearchRequest(alloc, req) orelse return null;
     const constraints = query_contract.nativeDocIdConstraintEnvelopeFromSearchRequest(req);
     var tensor_program = (try algebraic_planner.planVectorSearchTensorProgramAlloc(alloc, candidate.index_name, candidate.layout, constraints.hasConstraints())) orelse return null;
@@ -3244,6 +3246,7 @@ pub const BoundTableReadSource = struct {
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (req.topology_epoch != 0) return error.TopologyChanged;
         try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
+        if (req.artifact_scope != null) return try scopedGraphEdges(alloc, self.db, req);
         var raw_graph = try self.db.beginRawGraphReadLease();
         defer raw_graph.release();
         const graph_entry = self.db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
@@ -3615,7 +3618,15 @@ pub const ProvisionedTableReadSource = struct {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         var client = http_client.ApiHttpClient.init(alloc, self.distributed_executor.?);
         _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        return client.executeRequest(request);
+        return client.executeRequest(request) catch |err| {
+            // A retained capture or page may already have advanced. Only
+            // inform future routing decisions, never replay this request.
+            if (self.distributed_router) |router| {
+                if (router.observeReadEndpointFailure(request.uri, err) and @import("builtin").mode == .debug)
+                    std.log.warn("managed_read_failure stage=endpoint class={s}", .{@errorName(err)});
+            }
+            return err;
+        };
     }
 
     pub fn withIncomingGraphRoutes(
@@ -4339,10 +4350,11 @@ pub const ProvisionedTableReadSource = struct {
             for (participants.items, owner_routes, owner_schema_versions) |participant, owner_route, schema_version| {
                 const input = scans[participant.scan_index];
                 const prepared = &retained.prepared[participant.scan_index];
-                const local_source = self.groupLocalSourceWithFence(prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation));
+                // Remote coordinators may have no local storage owner.
+                const route_fence = prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation);
                 const fence = (switch (owner_route) {
-                    .local => local_source.tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
-                    .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, prepared.fenceAt(participant.group_index, input.opts.execution_deadline_ns, input.opts.cancellation), schema_version, input.opts.execution_deadline_ns),
+                    .local => self.groupLocalSourceWithFence(route_fence).tryStatementReadFenceGroupLocal(alloc, prepared.group_ids[participant.group_index], input.table, input.opts, if (prepared.routes[participant.group_index].execution == .native_local) .read_index else .stale),
+                    .remote => |remote| @import("retained_read_client.zig").Client.capture(alloc, self.distributedInternalExecutor(), remote.base_uri, input.table, route_fence, schema_version, input.opts.execution_deadline_ns),
                 } catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     // A frozen read-index capture can lose a tryLock or lag
@@ -5622,6 +5634,7 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -7165,13 +7178,6 @@ pub const HostedProvisionedTableReadSource = struct {
         return consistency == .read_index and @import("antfly_local_sources").api_table_read_source.PrivateLookup.isHandoff(key, opts);
     }
 
-    fn observeReadEndpointFailure(self: *const HostedProvisionedTableReadSource, uri: []const u8, err: anyerror) bool {
-        if (!read_operational_errors.isReadEndpointFailure(err)) return false;
-        const observe = self.router.vtable.observe_read_endpoint_failure orelse return false;
-        observe(self.router.ptr, uri);
-        return true;
-    }
-
     fn executeInternalRequestStream(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -7249,7 +7255,7 @@ pub const HostedProvisionedTableReadSource = struct {
         };
         var fence_writer = FenceWriter{ .downstream = writer, .require_ack = encoded_fence != null };
         return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err| {
-            _ = self.observeReadEndpointFailure(request.uri, err);
+            _ = self.router.observeReadEndpointFailure(request.uri, err);
             return normalizeDistributedReadTransportError(err);
         }) orelse false;
     }
@@ -7301,7 +7307,7 @@ pub const HostedProvisionedTableReadSource = struct {
             }
         }
         var response = client.executeRequest(routed_request) catch |err| {
-            if (self.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
+            if (self.router.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
                 return error.ReadPeerEndpointUnavailable;
             // Primary prefetch can drain its siblings before retrying an
             // unsent request when the local transport lane is saturated.
@@ -7816,7 +7822,20 @@ pub const HostedProvisionedTableReadSource = struct {
             lookupRoutingDeadline(hosted.catalog, opts),
         );
         var fence = routed.fence() orelse return lookupWithoutRoute(consistency);
-        if (!try @import("native_sql_lock_read.zig").isPrivateControl(alloc, key, opts, fence))
+        // Restore validation reads the unpublished generation. Preserve its
+        // exact scope before taking the native route, including when the
+        // public table of the same name still refers to the lost generation.
+        var native_opts = opts;
+        const native_scope = if (fence.route.execution == .native_local) try hosted.catalog.restoreScopeForGroup(table_name, fence.route.group_id) else null;
+        if (native_scope) |scope| {
+            const plan = (try hosted.catalog.restorePlanForGroup(table_name, fence.route.group_id)) orelse return error.RestoreStagingScopeChanged;
+            if (consistency != .read_index) return error.RestoreStagingScopeChanged;
+            if (opts.restore_staging_scope) |prior| if (!std.mem.eql(u8, &prior, &scope)) return error.RestoreStagingScopeChanged;
+            if (opts.restore_staging_plan_id) |prior| if (!std.mem.eql(u8, &prior, &plan)) return error.RestoreStagingScopeChanged;
+            try hosted.catalog.pinNativeRestoreParticipant(alloc, table_name, &fence, scope, plan, lookupRoutingDeadline(hosted.catalog, opts));
+            native_opts.restore_staging_scope = scope;
+            native_opts.restore_staging_plan_id = plan;
+        } else if (!try @import("native_sql_lock_read.zig").isPrivateControl(alloc, key, opts, fence))
             try bindLookupRelationOwner(&fence, opts);
         var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
         var pinned = routePinnedCatalogForFence(hosted.catalog, table_name, fence, &route_storage);
@@ -7828,9 +7847,20 @@ pub const HostedProvisionedTableReadSource = struct {
         if (try self.catalog.restoreScopeForGroup(table_name, group_id)) |scope| scoped_opts.restore_staging_scope = scope;
         if (try self.catalog.restorePlanForGroup(table_name, group_id)) |plan| scoped_opts.restore_staging_plan_id = plan;
         if (fence.route.execution == .native_local) {
+            if (native_scope != null) {
+                // The scoped group-local receiver is deliberately local. Do
+                // the single-owner hop here, retaining the pinned route.
+                var destination = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(native_opts)), fence, .prefer_leader)) orelse return error.SqlRelationOwnerUnavailable;
+                defer destination.deinit(alloc);
+                if (destination == .remote)
+                    return lookupRemote(self.internalExecutor(), alloc, destination.remote.base_uri, group_id, table_name, key, native_opts, consistency) catch |err| switch (err) {
+                        error.AuthoritativeLookupMissing => null,
+                        else => return err,
+                    };
+            }
             var captured_source = self.source();
             captured_source.route_fence = fence;
-            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, scoped_opts, consistency);
+            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, native_opts, consistency);
         }
         try checkLookupOptionsActive(opts);
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse {
@@ -8499,10 +8529,11 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            try distributed_graph.requireArtifactTraversal(alloc, req);
             // Graph-only queries still need a generation stamp before
             // traversal. Obtain it where ordered enrichment can progress.
             var graph_source = self.*;
-            graph_source.prefer_projection_owner = !graphRequestHasRetrievalLane(req) and !searchRequestHasUnserializableResolvedDocFilter(req);
+            graph_source.prefer_projection_owner = needsProjectionOwner(req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -9557,7 +9588,13 @@ fn collectProvisionedSearchRequestTextStatsParallel(
 fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
     if (searchRequestHasUnserializableResolvedDocFilter(req)) return false;
     if (req.native_query_cut) |cut| return cut.create;
-    return req.hierarchy_children != null;
+    // Capture the projection requirement before reachable filters become
+    // document IDs and before graph coordination strips the retrieval lanes.
+    // A follower may have the base rows but cannot finish ordered enrichment.
+    return req.hierarchy_children != null or req.graph_queries.len != 0 or
+        req.full_text != null or req.dense != null or req.sparse != null or
+        req.full_text_queries.len != 0 or req.dense_queries.len != 0 or
+        req.sparse_queries.len != 0 or distributed_reachable.requestHasLeaf(req);
 }
 
 // The endpoint is only a hint. The selected replica still validates the
@@ -10001,7 +10038,7 @@ fn completeGraphMatchAnchorRequest(
     req: db_mod.types.SearchRequest,
     search_after: []const std.json.Value,
 ) db_mod.types.SearchRequest {
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .index_name = req.index_name,
         .primary_text_index_name = req.primary_text_index_name,
         .include_all_fields = false,
@@ -10009,10 +10046,7 @@ fn completeGraphMatchAnchorRequest(
         .order_by = &complete_match_anchor_order,
         .search_after = search_after,
         .limit = distributed_graph.complete_match_anchor_page_size,
-        .graph_table_read_authorizer = req.graph_table_read_authorizer,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 /// Builds the identity-scan predicate for one canonical MATCH. Named operations
@@ -10972,6 +11006,19 @@ fn requiresDistributedGraphCoordinator(
 fn graphCoordinatorBaseRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var base = req;
     base.clearGraphQueries();
+    // Protected root KNN already passed the singleton admission checks.
+    // Send it as an embedding, never as a full_text_search expression.
+    if (req.recorded_context_audience != null) switch (req.query) {
+        .dense_knn => |dense| {
+            base.dense = dense;
+            base.query = .{ .match_all = {} };
+        },
+        .sparse_knn => |sparse| {
+            base.sparse = sparse;
+            base.query = .{ .match_all = {} };
+        },
+        else => {},
+    };
     if (!graphRequestHasRetrievalLane(req)) base.query = .{ .match_none = {} };
     return base;
 }
@@ -12122,34 +12169,26 @@ fn hydrateHostedHierarchyNavigationHits(
 fn graphMetricScoreRequest(req: db_mod.types.SearchRequest, ids: []const []const u8) db_mod.types.SearchRequest {
     var rerank = req.graph_metric_rerank.?;
     rerank.candidate_count = @intCast(ids.len);
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .filter_doc_ids = ids,
         .filter_doc_ids_positive = true,
         .graph_metric_rerank = rerank,
         .limit = @intCast(ids.len),
         .include_stored = false,
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 /// One aggregation read over a relation's members: the members' documents,
 /// read exactly as the request reads its own, with the ordinary engine.
 fn relationAggregationRequest(req: db_mod.types.SearchRequest, ids: []const []const u8, aggregations_json: []const u8) db_mod.types.SearchRequest {
-    return .{
+    return query_authorization.derive(req, .authorized_rows, .{
         .query = if (ids.len == 0) .{ .match_none = {} } else .match_all,
         .filter_doc_ids = ids,
         .filter_doc_ids_positive = true,
         .aggregations_json = aggregations_json,
         .limit = 0,
         .include_stored = false,
-        .authorization_filter_query_json = req.authorization_filter_query_json,
-        .privacy_policy_version = req.privacy_policy_version,
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns,
-        .cancellation = req.cancellation,
-    };
+    });
 }
 
 fn readProvisionedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
@@ -13335,6 +13374,7 @@ fn executeProvisionedGraphGetEdgesAttempt(
     );
     defer db_owner.deinit();
     _ = try currentIdentityReadGenerationForDb(req.identity_read_generation, db_owner.db());
+    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, db_owner.db(), req);
     var raw_graph = try db_owner.db().beginRawGraphReadLease();
     defer raw_graph.release();
     const graph_entry = db_owner.db().core.graphIndex(req.index_name) orelse return error.IndexNotFound;
@@ -13363,6 +13403,14 @@ fn executeHostedGraphGetEdges(
     };
 }
 
+// Routing and the Raft barrier have already validated topology. Use the
+// owner path to bind producer admission to the same lease as the edge read.
+fn scopedGraphEdges(alloc: std.mem.Allocator, db: *db_mod.DB, req: distributed_graph.GraphEdgesRequest) !distributed_graph.GraphEdgesResponse {
+    var local = req;
+    local.topology_epoch = 0;
+    return executeStorageKernelGraphEdges(alloc, db, local);
+}
+
 fn graphGetEdgesLocal(
     alloc: std.mem.Allocator,
     replica_root_dir: []const u8,
@@ -13387,6 +13435,7 @@ fn graphGetEdgesLocal(
     const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareLookupWithConsistency(group_id, req.key, .{}, consistency);
 
+    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, &db, req);
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
     const graph_entry = db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
@@ -16515,6 +16564,7 @@ fn encodeExplicitTextStatsRequestForSearchRequest(
     items: []const OwnedTextStatsFieldRequest,
     req: db_mod.types.SearchRequest,
 ) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -16563,6 +16613,7 @@ fn encodeBackgroundTextStatsRequestForSearchRequest(
     items: []const OwnedBackgroundTextStatsFieldRequest,
     req: db_mod.types.SearchRequest,
 ) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -20057,6 +20108,13 @@ fn consumerTests() type {
             req.native_query_cut.?.create = false;
             try std.testing.expect(!needsProjectionOwner(req));
             try std.testing.expect(!needsProjectionOwner(.{}));
+            req.dense = .{ .vector = &.{ 1, 0 }, .k = 2 };
+            try std.testing.expect(!needsProjectionOwner(req));
+            req.native_query_cut = null;
+            try std.testing.expect(needsProjectionOwner(req));
+            req.dense = null;
+            req.filter_query_json = "{\"reachable\":{}}";
+            try std.testing.expect(needsProjectionOwner(req));
             const Fixture = struct {
                 fn route(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
                     try std.testing.expectEqual(@as(u64, 7), group);
@@ -22001,6 +22059,7 @@ fn consumerTests() type {
                 .filter_doc_ids_positive = true,
                 .exclude_doc_ids = &excluded_doc_ids,
                 .execution_deadline_ns = 1234,
+                .recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} },
                 .require_algebraic_filter_resolution = true,
             }, &.{});
 
@@ -22020,7 +22079,7 @@ fn consumerTests() type {
 
             try std.testing.expect(anchors.filter_text == null);
             try std.testing.expect(anchors.exclusion_text == null);
-            try std.testing.expectEqualStrings("", anchors.filter_query_json);
+            try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"authorized\"}}", anchors.filter_query_json);
             try std.testing.expectEqualStrings("", anchors.exclusion_query_json);
             try std.testing.expectEqualStrings("", anchors.filter_prefix);
             try std.testing.expectEqual(@as(usize, 0), anchors.filter_ids.len);
@@ -22031,6 +22090,8 @@ fn consumerTests() type {
             try std.testing.expect(anchors.resolved_doc_filter == null);
             try std.testing.expect(anchors.resolved_text_doc_filter == null);
             try std.testing.expectEqual(@as(?u64, 1234), anchors.execution_deadline_ns);
+            try std.testing.expectEqualStrings("brief", anchors.recorded_context_audience.?.artifacts[0]);
+            try std.testing.expectEqualStrings("t:1", anchors.recorded_context_audience.?.allowed_source_ids[0]);
             try std.testing.expect(!anchors.require_algebraic_filter_resolution);
 
             var filtered_anchors = anchors;
@@ -24315,12 +24376,38 @@ fn consumerTests() type {
             };
             var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 2 };
             var meta = query_api.QueryResponseMeta{};
-            _ = try applyReranker(alloc, .{
+            const Gate = struct {
+                remaining: usize,
+                fn check(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.remaining == 0) return error.Forbidden;
+                    self.remaining -= 1;
+                }
+            };
+            var gate = Gate{ .remaining = hits.len };
+            const request = db_mod.types.SearchRequest{
                 .reranker = .{ .provider = .antfly, .model = "colqwen", .template = "{{body}}{{#if page}}{{media url=page}}{{/if}}" },
                 .reranker_query_text = "invoice total",
                 .limit = 2,
-            }, &result, &meta, .{ .antfly_provider = local });
+                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check),
+            };
+            // Both templates were authorized. Revoke before the model call.
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            try std.testing.expectEqual(@as(usize, 0), state.text_calls);
+            gate.remaining = hits.len + 1;
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
+            try std.testing.expectEqual(@as(usize, 0), state.document_calls);
+            // Revoke while the model is computing. Its output must never
+            // become the input window for a subsequent graph/evaluation stage.
+            gate.remaining = hits.len + 2;
+            try std.testing.expectError(error.Forbidden, applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local }));
             try std.testing.expectEqual(@as(usize, 1), state.document_calls);
+            try std.testing.expectEqualStrings("doc:1", result.hits[0].id);
+            try std.testing.expect(result.hits[0].score == null and meta.reranker == null);
+            gate.remaining = hits.len + 3;
+            _ = try applyReranker(alloc, request, &result, &meta, .{ .antfly_provider = local });
+            try std.testing.expectEqual(@as(usize, 2), state.document_calls);
             try std.testing.expectEqual(@as(usize, 0), state.text_calls);
             try std.testing.expectEqualStrings("doc:2", result.hits[0].id);
 
@@ -24333,7 +24420,7 @@ fn consumerTests() type {
                 .limit = 1,
             }, &text_result, &meta, .{ .antfly_provider = local });
             try std.testing.expectEqual(@as(usize, 1), state.text_calls);
-            try std.testing.expectEqual(@as(usize, 1), state.document_calls);
+            try std.testing.expectEqual(@as(usize, 2), state.document_calls);
         }
 
         test "reranker paging preserves the underlying retrieval total" {
@@ -29894,6 +29981,103 @@ fn consumerTests() type {
                 .graph_queries = &graph_queries,
             });
             try std.testing.expect(retrieval.full_text.? == .match);
+        }
+
+        test "artifact graph expansion binds direct dense and sparse roots through the shard wire" {
+            const alloc = std.testing.allocator;
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const access = @import("context_index_access.zig");
+            const catalog =
+                \\{"body_text":{"type":"full_text","_index_incarnation":40},"links":{"type":"graph","_index_incarnation":41},"vectors":{"type":"embeddings","_index_incarnation":42,"sources":[{"artifact":"brief"}]},"terms":{"type":"embeddings","sparse":true,"_index_incarnation":43,"sources":[{"artifact":"tokens"}]}}
+            ;
+            const graph = db_mod.types.NamedGraphQuery{
+                .name = "walk",
+                .query = .{ .query_type = .traverse, .index_name = "links", .start_nodes = .{ .result_ref = .{ .ref = "$query_results", .limit = 1 } } },
+            };
+            const dense = db_mod.types.DenseKnnQuery{ .vector = &.{ 1, 0 }, .k = 3 };
+            const sparse = db_mod.types.SparseKnnQuery{ .indices = &.{2}, .values = &.{1}, .k = 3 };
+            for ([_]db_mod.types.SearchRequest{
+                .{ .dense = dense },
+                .{ .query = .{ .dense_knn = dense } },
+                .{ .sparse = sparse },
+                .{ .query = .{ .sparse_knn = sparse } },
+            }, 0..) |input, i| {
+                var req = input;
+                req.limit = 3;
+                req.graph_queries = &.{graph};
+                req.index_name = if (i < 2) "vectors" else "terms";
+                const selected = try access.selectAlloc(arena.allocator(), catalog, req);
+                try std.testing.expectEqual(1, selected.roots.len);
+                try std.testing.expectEqualStrings(if (i < 2) "brief" else "tokens", selected.roots[0]);
+                try std.testing.expectEqual(2, selected.index_fences.len);
+                req.recorded_context_audience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{"t:1"} };
+                req.index_alias_fences = selected.index_fences[0..1];
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
+                req.index_alias_fences = selected.index_fences;
+                try distributed_graph.requireArtifactTraversal(alloc, req);
+                const encoded = try encodeQueryRequest(alloc, graphCoordinatorBaseRequest(req));
+                defer alloc.free(encoded);
+                var parsed = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+                defer parsed.deinit(alloc);
+                const worker = parsed.req;
+                try std.testing.expectEqualDeep(req.recorded_context_audience, worker.recorded_context_audience);
+                try std.testing.expectEqualDeep(req.index_alias_fences, worker.index_alias_fences);
+                try std.testing.expect(worker.graph_queries.len == 0 and worker.full_text == null);
+                if (i < 2) {
+                    try std.testing.expectEqual(1, worker.dense_queries.len);
+                    try std.testing.expectEqualStrings("vectors", worker.dense_queries[0].index_name);
+                    try std.testing.expectEqualDeep(dense, worker.dense_queries[0].query);
+                } else {
+                    try std.testing.expectEqual(1, worker.sparse_queries.len);
+                    try std.testing.expectEqualStrings("terms", worker.sparse_queries[0].index_name);
+                    try std.testing.expectEqualDeep(sparse, worker.sparse_queries[0].query);
+                }
+                var ambiguous = req;
+                ambiguous.dense = dense;
+                ambiguous.sparse = sparse;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, ambiguous));
+                var filtered = req;
+                filtered.filter_text = .{ .match = .{ .field = "body", .text = "public" } };
+                filtered.primary_text_index_name = req.index_name;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, filtered));
+                filtered.primary_text_index_name = "body_text";
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, filtered));
+                filtered.index_alias_fences = &.{};
+                const combined = try access.selectAlloc(arena.allocator(), catalog, filtered);
+                try std.testing.expectEqual(3, combined.index_fences.len);
+                filtered.index_alias_fences = combined.index_fences;
+                try distributed_graph.requireArtifactTraversal(alloc, filtered);
+                req.index_name = null;
+                try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
+            }
+        }
+
+        test "graph coordinator base request retains the ranked and edge audience on the shard wire" {
+            const alloc = std.testing.allocator;
+            var public = try query_contract.parsePublicQueryRequest(alloc, null, "docs",
+                \\{"full_text_index":"brief_search","full_text_search":{"field":"body","match":"hello"},
+                \\ "graph_queries":{"links":{"index":"graph_v1","traverse":{"start":{"result_ref":"$query_results","limit":1},"max_depth":1}}}}
+            );
+            defer public.deinit(alloc);
+            var req = public.req;
+            req.recorded_context_audience = .{ .artifacts = &.{ "brief", "edges" }, .allowed_source_ids = &.{ "t:1", "t:2" } };
+            req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 } };
+            try distributed_graph.requireArtifactTraversal(alloc, req);
+            const encoded = try encodeQueryRequest(alloc, graphCoordinatorBaseRequest(req));
+            defer alloc.free(encoded);
+            var round_trip = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+            defer round_trip.deinit(alloc);
+            try std.testing.expectEqualDeep(req.recorded_context_audience, round_trip.req.recorded_context_audience);
+            try std.testing.expectEqualDeep(req.index_alias_fences, round_trip.req.index_alias_fences);
+            try std.testing.expectEqualStrings("brief_search", round_trip.req.full_text_queries[0].index_name);
+            try std.testing.expectEqual(0, round_trip.req.graph_queries.len);
+            req.dense_queries = &.{.{ .name = "dense", .index_name = "vectors", .query = .{ .vector = &.{1} } }};
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
+            req.index_alias_fences = &.{ .{ .name = "graph_v1", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 }, .{ .name = "vectors", .incarnation = 92 } };
+            try distributed_graph.requireArtifactTraversal(alloc, req);
+            req.sparse_queries = &.{.{ .name = "sparse", .index_name = "other", .query = .{ .indices = &.{1}, .values = &.{1} } }};
+            try std.testing.expectError(error.UnsupportedQueryRequest, distributed_graph.requireArtifactTraversal(alloc, req));
         }
 
         test "unsupported graph query modes fail closed" {
@@ -39439,4 +39623,21 @@ test "time series owner envelopes retain budgets without native cuts" {
 
 test {
     _ = distributed_reachable;
+}
+
+test "artifact graph expansion and relation subqueries retain owner authorization after planning" {
+    // Include both operator contracts even in the focused HTTP test root.
+    _ = distributed_graph_retrievers;
+    _ = distributed_reachable;
+    const fixture = @import("query_authorization_test.zig");
+    var revoked = false;
+    const parent = fixture.request(&revoked);
+    for ([_]db_mod.types.SearchRequest{
+        completeGraphMatchAnchorRequest(parent, &.{}),
+        graphMetricScoreRequest(parent, &.{"other"}),
+        relationAggregationRequest(parent, &.{"other"}, "{}"),
+    }) |child| {
+        try fixture.expectInherited(parent, child, &revoked, parent.authorization_filter_query_json);
+        try std.testing.expect(child.full_text == null and child.fields.len == 0);
+    }
 }

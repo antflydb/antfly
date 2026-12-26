@@ -21,6 +21,14 @@ const parallel = @import("parallel.zig");
 const transfer = @import("transfer.zig");
 const types = @import("types.zig");
 
+// A failed or cancelled restore can leave fetched bodies waiting for
+// an earlier range. The window owns those bytes until release, including
+// responses that fail validation before reaching the consumer.
+fn release(result: *types.GetResult, alloc: std.mem.Allocator) void {
+    std.crypto.secureZero(u8, result.body);
+    result.deinit(alloc);
+}
+
 pub const Read = struct {
     key: []const u8,
     /// Pins the read to one version of the object. Null is for bytes that the
@@ -49,7 +57,7 @@ pub const Read = struct {
             if (err == error.InvalidRange and self.object_size != null) return error.PreconditionFailed;
             return err;
         };
-        errdefer result.deinit(store.allocator);
+        errdefer release(&result, store.allocator);
         if (self.object_size) |expected| {
             if (result.response_range) |range| {
                 if (range.offset != self.offset or range.total != expected) return error.PreconditionFailed;
@@ -104,7 +112,7 @@ fn Window(comptime Context: type) type {
         consuming: bool = false,
 
         fn deinit(self: *@This()) void {
-            for (&self.results) |*slot| if (slot.*) |*result| result.deinit(self.store.allocator);
+            for (&self.results) |*slot| if (slot.*) |*result| release(result, self.store.allocator);
         }
 
         pub fn run(self: *@This(), index: usize, _: []u8, cancellation: ?types.CancellationToken) !void {
@@ -121,7 +129,7 @@ fn Window(comptime Context: type) type {
                 const at = self.next;
                 self.next += 1;
                 self.mutex.unlock();
-                defer ready.deinit(self.store.allocator);
+                defer release(&ready, self.store.allocator);
                 // On failure `consuming` stays set, so nothing later is consumed.
                 if (cancellation) |token| try token.check();
                 try self.context.consume(self.first + at, ready.body);

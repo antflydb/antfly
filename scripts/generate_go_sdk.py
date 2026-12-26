@@ -29,6 +29,27 @@ import subprocess
 import sys
 
 
+def install_transport(path: Path) -> None:
+    """Require the SDK policy on all generated clients, including typed nils."""
+    source = path.read_text()
+    for old, new in (
+        (
+            '\t"github.com/getkin/kin-openapi/openapi3"',
+            '\t"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"\n'
+            '\t"github.com/getkin/kin-openapi/openapi3"',
+        ),
+        (
+            "if client.Client == nil {\n\t\tclient.Client = &http.Client{}",
+            "if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {\n"
+            "\t\tclient.Client = hybridtls.DefaultClient()",
+        ),
+    ):
+        if source.count(old) != 1:
+            raise RuntimeError(f"unexpected generated HTTP client in {path}")
+        source = source.replace(old, new)
+    path.write_text(source)
+
+
 def main() -> None:
     policy = json.loads(
         (Path(__file__).parent / "ci/toolchain-policy.json").read_text()
@@ -38,6 +59,13 @@ def main() -> None:
     # The public SDK is only valid after its checked transport hooks run.
     # Keep this in the generator entry point so direct regeneration is safe too.
     sdk_root = Path(__file__).resolve().parents[1] / "go/pkg/sdk"
+    output = {
+        sdk_root: "oapi/client.gen.go",
+        sdk_root / "admin": "oapi/client.gen.go",
+        sdk_root / "query": "query.gen.go",
+    }.get(Path.cwd().resolve())
+    if output:
+        install_transport(Path(output))
     if Path.cwd().resolve() == sdk_root:
         subprocess.run(["go", "run", "./internal/gensqlpolicy"], env=env, check=True)
 

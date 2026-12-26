@@ -57,12 +57,14 @@ class GeneratorTests(unittest.TestCase):
         sdk_root = Path(generator.__file__).resolve().parents[1] / "go/pkg/sdk"
         with (
             patch.object(Path, "cwd", return_value=sdk_root),
+            patch.object(generator, "install_transport") as install,
             patch.object(
                 sys, "argv", ["generate_go_sdk.py", "--config=cfg.yaml", "schema.yaml"]
             ),
             patch.object(generator.subprocess, "run") as run,
         ):
             generator.main()
+        install.assert_called_once_with(Path("oapi/client.gen.go"))
         self.assertEqual(len(run.call_args_list), 2)
         first, hooks = run.call_args_list
         self.assertEqual(hooks.args[0], ["go", "run", "./internal/gensqlpolicy"])
@@ -74,8 +76,52 @@ class GeneratorTests(unittest.TestCase):
         failure = generator.subprocess.CalledProcessError(1, "gensqlpolicy")
         with (
             patch.object(Path, "cwd", return_value=sdk_root),
+            patch.object(generator, "install_transport") as install,
             patch.object(sys, "argv", ["generate_go_sdk.py"]),
             patch.object(generator.subprocess, "run", side_effect=[None, failure]),
         ):
             with self.assertRaises(generator.subprocess.CalledProcessError):
                 generator.main()
+        install.assert_called_once_with(Path("oapi/client.gen.go"))
+
+    def test_generated_transport_targets(self):
+        root = Path(generator.__file__).resolve().parents[1] / "go/pkg/sdk"
+        for subdir, output in (
+            ("admin", "oapi/client.gen.go"),
+            ("query", "query.gen.go"),
+        ):
+            with (
+                self.subTest(subdir=subdir),
+                patch.object(Path, "cwd", return_value=root / subdir),
+                patch.object(generator, "install_transport") as install,
+                patch.object(generator.subprocess, "run") as run,
+            ):
+                generator.main()
+                install.assert_called_once_with(Path(output))
+                run.assert_called_once()
+
+    def test_generated_transport_requires_one_default(self):
+        imports = '\t"github.com/getkin/kin-openapi/openapi3"\n'
+        constructor = (
+            "if client.Client == nil {\n\t\tclient.Client = &http.Client{}\n\t}"
+        )
+        path = Path("client.gen.go")
+        with (
+            patch.object(Path, "read_text", return_value=imports + constructor) as read,
+            patch.object(Path, "write_text") as write,
+        ):
+            generator.install_transport(path)
+            result = write.call_args.args[0]
+            self.assertIn("hybridtls.DefaultClient()", result)
+            self.assertIn("client.Client.(*http.Client)", result)
+            self.assertNotIn("&http.Client{}", result)
+            for source in (
+                imports,
+                constructor,
+                imports + constructor * 2,
+                imports * 2 + constructor,
+            ):
+                read.return_value = source
+                with self.assertRaises(RuntimeError):
+                    generator.install_transport(path)
+            write.assert_called_once()

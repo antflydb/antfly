@@ -31,7 +31,10 @@ pub fn sessionRequiresPhysicalRecovery(progress: registry.CommitProgress, record
 /// that SAME identity; it never authorizes another SQL submission.
 pub fn sessionPhysicalRecoveryFailure(err: anyerror) anyerror {
     return switch (err) {
-        error.CatalogGenerationChanged, error.CommitDecisionUnknown => error.MetadataMutationOutcomeUnknown,
+        // A concurrent metadata publication can supersede the exact
+        // prefix of the phase-two ACK. Reobserve the retained seal under
+        // the same deadline before advancing the existing operation.
+        error.MetadataMutationNotApplied, error.CatalogGenerationChanged, error.CommitDecisionUnknown => error.MetadataMutationOutcomeUnknown,
         else => err,
     };
 }
@@ -80,6 +83,7 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
             if (self.acknowledged) return true;
             if (self.unknown) return error.MetadataMutationOutcomeUnknown;
             if (!self.committed) self.release_quanta += 1;
+            if (self.release_quanta == 2) return sessionPhysicalRecoveryFailure(error.MetadataMutationNotApplied);
             if (self.lose_reply and self.release_quanta == 5) {
                 self.lose_reply = false;
                 return error.MetadataMutationOutcomeUnknown;
@@ -93,6 +97,7 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
     };
     // A definite rejected admission still has more than one full work quantum
     // of retained native locks. Lost replies never mean completion by absence.
+    try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, sessionPhysicalRecoveryFailure(error.ExternalTransactionDecisionChanged));
     var rejected: Driver = .{};
     try drainSealedSession(&rejected);
     try std.testing.expectEqual(@as(usize, 19), rejected.release_quanta);

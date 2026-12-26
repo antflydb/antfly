@@ -243,6 +243,7 @@ pub const GeneratedDagPublicationInput = struct {
     table: []const u8,
     transaction: [16]u8,
     upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+    standby_journal: bool = false,
     source_seal: @import("distributed_txn.zig").GeneratedDagSourceSeal,
     source: ?@import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence = null,
     authorities: ?[]const @import("distributed_txn.zig").ExternalPreparation.GeneratedAuthority = null,

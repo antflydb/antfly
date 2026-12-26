@@ -353,6 +353,7 @@ jobs:
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
+            scripts/ci/test_zig_scratch_policy.py scripts/ci/proof_domains.json \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \
@@ -406,6 +407,81 @@ jobs:
             ts/package.json ts/pnpm-lock.yaml ts/pnpm-workspace.yaml \
             scripts/ci/test-embedded-sdk-native.sh \
             scripts/ci/test_embedded_sdk_native.py \
+            ':(glob)scripts/recovery/**' \
+            scripts/kind_encrypted_recovery.py \
+            scripts/kind_encrypted_voters.py \
+            scripts/kind_encrypted_data.py \
+            scripts/test_kind_recovery.py \
+            scripts/test_kind_receipts.py \
+            scripts/kind_encrypted_volumes.py \
+            scripts/test_kind_volumes.py \
+            scripts/revoke_cluster_access.py \
+            scripts/test_revoke_cluster_access.py \
+            scripts/managed_fleet.py \
+            scripts/managed_lifecycle.py \
+            scripts/managed_restore_worker.py \
+            scripts/test_managed_lifecycle.py \
+            scripts/test_recovery_authority.py \
+            scripts/test_recovery_digest.py \
+            scripts/test_raft_placement.py \
+            scripts/test_rolling_recovery.py \
+            scripts/rewrap_stopped_metadata.py \
+            scripts/rewrap_stopped_consensus.py \
+            scripts/rewrap_stopped_raft_snapshots.py \
+            scripts/rewrap_stopped_voter.py \
+            scripts/test_rewrap_stopped_metadata.py \
+            scripts/test_rewrap_stopped_consensus.py \
+            scripts/test_rewrap_stopped_raft_snapshots.py \
+            scripts/test_consensus_rotation.py \
+            scripts/test_rewrap_stopped_voter.py \
+            scripts/test_retained_voter_rotation.py \
+            scripts/test_local_transport.py \
+            scripts/test_native_primary.py \
+            scripts/test_sdk_packages.py \
+            scripts/test_transport.py \
+            scripts/verify_artifact_recovery.py \
+            scripts/test_verify_artifact_recovery.py \
+            scripts/stage_native_recovery.py \
+            scripts/verify_local_backup_recovery.py \
+            scripts/test_verify_local_backup_recovery.py \
+            scripts/test_storage_callback_abi.py \
+            scripts/bench/embedded_archive_restore.py \
+            scripts/bench/lite_backup_encryption.py \
+            scripts/bench/test_lite_backup_encryption.py \
+            scripts/bench/test_embedded_archive_restore.py \
+            scripts/bench/test_embedded_volume_recovery.py \
+            scripts/bench/vector_fixture.py \
+            scripts/bench/test_directory_primary_encryption.py \
+            scripts/bench/directory_primary_encryption.py \
+            scripts/test_key_dependency.py \
+            scripts/collect_quepaxa_catalog_inventory.py \
+            scripts/verify_quepaxa_activation.py \
+            scripts/collect_quepaxa_data_inventory.py \
+            scripts/test_collect_quepaxa_catalog_inventory.py \
+            scripts/test_collect_quepaxa_data_inventory.py \
+            scripts/test_quepaxa_history.py \
+            scripts/test_quepaxa_journals.py \
+            scripts/test_compacted_dependencies.py \
+            scripts/collect_raft_snapshot_inventory.py \
+            scripts/collect_vector_inventory.py \
+            scripts/test_collect_vector_inventory.py \
+            scripts/test_repair_checkpoint_inventory.py \
+            scripts/test_collect_raft_snapshot_inventory.py \
+            scripts/test_frozen_inventory.py \
+            scripts/verify_retained_backup_keys.py \
+            scripts/test_verify_retained_backup_keys.py \
+            scripts/verify_key_retirement_evidence.py \
+            scripts/test_verify_key_retirement_evidence.py \
+            scripts/verify_gcs_retirement.py \
+            scripts/test_verify_gcs_retirement.py \
+            scripts/verify_gcs_native_copies.py \
+            scripts/test_verify_gcs_native_copies.py \
+            scripts/verify_gcs_backup_recovery.py \
+            scripts/test_verify_gcs_backup_recovery.py \
+            scripts/verify_aws_storage_encryption.py \
+            scripts/test_verify_aws_storage_encryption.py \
+            scripts/verify_gcp_disk_retirement.py \
+            scripts/test_verify_gcp_disk_retirement.py \
             scripts/test_pgwire_drivers.py \
             ':(glob)scripts/pgwire_drivers/**' \
             ':(glob)go/pkg/sdk/admin/**' \
@@ -775,6 +851,17 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
+
+      - name: Check storage, authorization and hybrid proof boundaries
+        run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
+
+      - name: Verify encrypted LEANN persistence and bounded graph serialization
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: >-
+          zig build leann-storage-test lib-vectorindex-test
+          -Dtest-filter='leann: serialization' -Dtest-filter='leann: rabitq serialization'
+          -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify Zig source cache round trip
         env:
@@ -2135,6 +2222,18 @@ jobs:
           ANTFLY_SDK_NATIVE_REPORT_DIR: ${{ runner.temp }}/embedded-sdk-native-reports
         run: scripts/ci/test-embedded-sdk-native.sh "${RUNNER_TEMP}/native-sdk" "${{ matrix.sdk }}"
 
+      - name: Verify managed rotation and retirement with the installed C ABI
+        if: matrix.sdk == 'python' && matrix.python_shard == 'core'
+        env:
+          ANTFLY_LIBRARY: ${{ runner.temp }}/native-sdk/lib/libantfly.so
+          PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
+        run: >-
+          uv run --project py/packages/embedded --locked python -m pytest -q
+          scripts/test_managed_lifecycle.py
+          scripts/test_recovery_authority.py
+          scripts/test_recovery_digest.py
+          scripts/test_verify_key_retirement_evidence.py::test_managed_live_and_retained_fleet
+
       - name: Retain Python native test results and timings
         if: always() && matrix.sdk == 'python'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2208,7 +2307,7 @@ jobs:
     name: pgwire-driver-conformance
     needs: [admission, e2e-base-build, e2e-full-build]
     runs-on: arc-antfly-standard-runtime
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       GOWORK: 'off'
     steps:
@@ -2258,6 +2357,67 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Verify encryption dependency reports and recovery with the candidate CLI
+        env:
+          ANTFLY_BIN: zig/zig-out/bin/antfly
+          ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
+        run: >-
+          uv run --no-project --with pytest --with cryptography --with requests --with blake3 python -m pytest -q
+          scripts/test_verify_local_backup_recovery.py
+          scripts/test_storage_callback_abi.py
+          scripts/bench/test_lite_backup_encryption.py
+          scripts/bench/test_directory_primary_encryption.py
+          scripts/bench/test_embedded_archive_restore.py
+          scripts/bench/test_embedded_volume_recovery.py
+          scripts/test_key_dependency.py
+          scripts/test_kind_recovery.py
+          scripts/test_kind_receipts.py
+          zig/bench/consensus/test_packaged_voter_recovery.py
+          scripts/test_kind_volumes.py
+          scripts/test_revoke_cluster_access.py
+          scripts/test_raft_placement.py
+          scripts/test_rolling_recovery.py
+          scripts/test_rewrap_stopped_metadata.py
+          scripts/test_rewrap_stopped_consensus.py
+          scripts/test_rewrap_stopped_raft_snapshots.py
+          scripts/test_consensus_rotation.py
+          scripts/test_rewrap_stopped_voter.py
+          scripts/test_retained_voter_rotation.py
+          scripts/test_local_transport.py
+          scripts/test_native_primary.py
+          scripts/test_sdk_packages.py
+          scripts/test_transport.py
+          scripts/test_verify_artifact_recovery.py
+          scripts/test_collect_quepaxa_catalog_inventory.py
+          scripts/test_collect_quepaxa_data_inventory.py
+          scripts/test_quepaxa_history.py
+          scripts/test_quepaxa_journals.py
+          scripts/test_compacted_dependencies.py
+          scripts/test_collect_raft_snapshot_inventory.py
+          scripts/test_frozen_inventory.py
+          scripts/test_verify_retained_backup_keys.py
+          scripts/test_verify_key_retirement_evidence.py
+          scripts/test_verify_gcs_retirement.py
+          scripts/test_verify_gcs_native_copies.py
+          scripts/test_verify_gcs_backup_recovery.py
+          scripts/test_verify_aws_storage_encryption.py
+          scripts/test_verify_gcp_disk_retirement.py
+      - name: Verify retained tenant generations on Raft and QuePaxa
+        timeout-minutes: 10
+        env:
+          ANTFLY_TENANT_SDK_PROBE: ${{ runner.temp }}/tenant-sdk-probe
+          PYTHONPATH: ${{ github.workspace }}/scripts
+        run: |
+          go -C go/pkg/sdk test -c -ldflags="-s -w" -o "$ANTFLY_TENANT_SDK_PROBE" .
+          uv run --locked --project zig/e2e/antfly python -m recovery.local_transport \
+            --focus tenant-fleet-recovery --binary zig/zig-out/bin/antfly \
+            > "${RUNNER_TEMP}/tenant-fleet-recovery.json"
+      - name: Retain tenant recovery measurements and build digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tenant-fleet-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tenant-fleet-recovery.json
+          if-no-files-found: error
       - name: Set up pnpm for Kysely conformance
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -3023,6 +3183,18 @@ jobs:
           mkdir -p zig/zig-out
           tar -xzf "${RUNNER_TEMP}/libantfly-e2e-full/libantfly-e2e-${{ inputs.full_validation && 'base' || 'full' }}.tar.gz" -C zig/zig-out
           echo "ANTFLY_LIBRARY=${GITHUB_WORKSPACE}/zig/zig-out/lib/libantfly.so" >> "$GITHUB_ENV"
+
+      - name: Verify vector inventories and kind rotation with the candidate CLI and embedded library
+        if: matrix.suite == 'antfly-recovery-0'
+        env:
+          ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
+          ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
+          PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
+        run: |
+          test -f "$ANTFLY_LIBRARY"
+          uv run --project zig/e2e/antfly python -m pytest -q \
+            scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py \
+            scripts/test_kind_recovery.py::test_kind_rotation_authenticates_real_controls_across_interruption
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

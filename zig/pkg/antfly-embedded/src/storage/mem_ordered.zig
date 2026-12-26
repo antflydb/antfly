@@ -64,6 +64,44 @@ pub fn compareKeys(a_name: ?[]const u8, a_key: []const u8, b_name: ?[]const u8, 
     return std.mem.order(u8, a_key, b_key);
 }
 
+// Path copying changes links, not the catalog records they index. Keep the
+// immutable bytes in one allocation independent of the links so rotations and
+// long-lived snapshots share even multi-megabyte inline text segments.
+const Payload = struct {
+    refs: std.atomic.Value(usize) = .init(1),
+    allocation_len: usize,
+    // Only adopted records store their immutable value outside this block.
+    adopted: []const u8 = &.{},
+
+    fn retainRef(self: *Payload) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn releaseRef(self: *Payload, alloc: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const data: [*]align(@alignOf(Payload)) u8 = @ptrCast(self);
+        alloc.free(self.adopted);
+        alloc.free(data[0..self.allocation_len]);
+    }
+};
+
+pub const min_lease_bytes: usize = 4096;
+
+/// Pins one immutable value independently of the tree or its snapshots.
+/// Release once with the allocator that owns the tree.
+pub const ValueLease = struct {
+    owner: *Payload,
+    value: []const u8,
+
+    pub fn bytes(self: ValueLease) []const u8 {
+        return self.value;
+    }
+
+    pub fn release(self: ValueLease, alloc: Allocator) void {
+        self.owner.releaseRef(alloc);
+    }
+};
+
 const Node = struct {
     // Atomic: nodes are shared across snapshots, and the backend mutates these
     // refcounts off the backend mutex — a writer `retain`s shared path nodes
@@ -73,6 +111,7 @@ const Node = struct {
     // panic). The node *contents* stay immutable after makeNode (copy-on-write),
     // so only this counter needs synchronization.
     refs: usize,
+    payload: *Payload,
     name: ?[]const u8,
     key: []const u8,
     value: []const u8,
@@ -102,9 +141,7 @@ fn releaseNode(alloc: Allocator, node: ?*Node) void {
     if (@atomicRmw(usize, &present.refs, .Sub, 1, .acq_rel) > 1) return;
     releaseNode(alloc, present.left);
     releaseNode(alloc, present.right);
-    if (present.name) |namespace| alloc.free(namespace);
-    alloc.free(present.key);
-    alloc.free(present.value);
+    present.payload.releaseRef(alloc);
     alloc.destroy(present);
 }
 
@@ -116,7 +153,7 @@ fn makeNode(
     alloc: Allocator,
     name: ?[]const u8,
     key: []const u8,
-    value: []const u8,
+    value: anytype,
     priority: u64,
     left: ?*Node,
     right: ?*Node,
@@ -127,17 +164,54 @@ fn makeNode(
     }
     const node = try alloc.create(Node);
     errdefer alloc.destroy(node);
-    const name_copy = if (name) |namespace| try alloc.dupe(u8, namespace) else null;
-    errdefer if (name_copy) |namespace| alloc.free(namespace);
-    const key_copy = try alloc.dupe(u8, key);
-    errdefer alloc.free(key_copy);
-    const value_copy = try alloc.dupe(u8, value);
+    const name_len = if (name) |ns| ns.len else 0;
+    const adopt = @TypeOf(value) == *[]u8;
+    const total = @sizeOf(Payload) +| name_len +| key.len +| (if (adopt) 0 else value.len);
+    const storage = try alloc.alignedAlloc(u8, .of(Payload), total);
+    errdefer alloc.free(storage);
+    const payload: *Payload = @ptrCast(storage.ptr);
+    payload.* = .{ .allocation_len = storage.len };
+    const data = storage[@sizeOf(Payload)..];
+    if (name) |ns| @memcpy(data[0..name_len], ns);
+    @memcpy(data[name_len..][0..key.len], key);
+    const dest = data[name_len + key.len ..];
+    if (adopt) {
+        payload.adopted = value.*;
+        value.* = &.{};
+    } else if (comptime @TypeOf(value) == []const u8) {
+        @memcpy(dest, value);
+    } else {
+        try value.readInto(dest);
+    }
     node.* = .{
         .refs = 1,
-        .name = name_copy,
-        .key = key_copy,
-        .value = value_copy,
+        .payload = payload,
+        .name = if (name != null) data[0..name_len] else null,
+        .key = data[name_len..][0..key.len],
+        .value = if (adopt) payload.adopted else dest,
         .priority = priority,
+        .left = left,
+        .right = right,
+    };
+    return node;
+}
+
+// Borrows the original and takes both child references, including on OOM.
+// Never copy the original's node refcount, which concurrent readers mutate.
+fn cloneNode(alloc: Allocator, original: *const Node, left: ?*Node, right: ?*Node) !*Node {
+    errdefer {
+        releaseNode(alloc, left);
+        releaseNode(alloc, right);
+    }
+    const node = try alloc.create(Node);
+    original.payload.retainRef();
+    node.* = .{
+        .refs = 1,
+        .payload = original.payload,
+        .name = original.name,
+        .key = original.key,
+        .value = original.value,
+        .priority = original.priority,
         .left = left,
         .right = right,
     };
@@ -147,8 +221,8 @@ fn makeNode(
 // Consumes `node` on success; leaves it owned by the caller on error.
 fn rotateRight(alloc: Allocator, node: *Node) !*Node {
     const left = node.left.?;
-    const new_right = try makeNode(alloc, node.name, node.key, node.value, node.priority, retain(left.right), retain(node.right));
-    const new_root = makeNode(alloc, left.name, left.key, left.value, left.priority, retain(left.left), new_right) catch |err| return err;
+    const new_right = try cloneNode(alloc, node, retain(left.right), retain(node.right));
+    const new_root = cloneNode(alloc, left, retain(left.left), new_right) catch |err| return err;
     releaseNode(alloc, node);
     return new_root;
 }
@@ -156,8 +230,8 @@ fn rotateRight(alloc: Allocator, node: *Node) !*Node {
 // Consumes `node` on success; leaves it owned by the caller on error.
 fn rotateLeft(alloc: Allocator, node: *Node) !*Node {
     const right = node.right.?;
-    const new_left = try makeNode(alloc, node.name, node.key, node.value, node.priority, retain(node.left), retain(right.left));
-    const new_root = makeNode(alloc, right.name, right.key, right.value, right.priority, new_left, retain(right.right)) catch |err| return err;
+    const new_left = try cloneNode(alloc, node, retain(node.left), retain(right.left));
+    const new_root = cloneNode(alloc, right, new_left, retain(right.right)) catch |err| return err;
     releaseNode(alloc, node);
     return new_root;
 }
@@ -166,7 +240,7 @@ const InsertResult = struct { root: *Node, added: bool };
 
 // Borrows `node` (never consumes it); returns a new owned root sharing untouched
 // subtrees, or an error after cleaning up any partial work.
-fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, value: []const u8, priority: u64) !InsertResult {
+fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, value: anytype, priority: u64) !InsertResult {
     const current = node orelse {
         const leaf = try makeNode(alloc, name, key, value, priority, null, null);
         return .{ .root = leaf, .added = true };
@@ -178,7 +252,7 @@ fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, va
         },
         .lt => {
             const child = try insert(alloc, current.left, name, key, value, priority);
-            var new_node = makeNode(alloc, current.name, current.key, current.value, current.priority, child.root, retain(current.right)) catch |err| return err;
+            var new_node = cloneNode(alloc, current, child.root, retain(current.right)) catch |err| return err;
             if (new_node.left.?.priority > new_node.priority) {
                 new_node = rotateRight(alloc, new_node) catch |err| {
                     releaseNode(alloc, new_node);
@@ -189,7 +263,7 @@ fn insert(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8, va
         },
         .gt => {
             const child = try insert(alloc, current.right, name, key, value, priority);
-            var new_node = makeNode(alloc, current.name, current.key, current.value, current.priority, retain(current.left), child.root) catch |err| return err;
+            var new_node = cloneNode(alloc, current, retain(current.left), child.root) catch |err| return err;
             if (new_node.right.?.priority > new_node.priority) {
                 new_node = rotateLeft(alloc, new_node) catch |err| {
                     releaseNode(alloc, new_node);
@@ -210,7 +284,7 @@ fn mergeTreaps(alloc: Allocator, left: ?*Node, right: ?*Node) !?*Node {
             releaseNode(alloc, l);
             return err;
         };
-        const node = makeNode(alloc, l.name, l.key, l.value, l.priority, retain(l.left), merged_right) catch |err| {
+        const node = cloneNode(alloc, l, retain(l.left), merged_right) catch |err| {
             releaseNode(alloc, l);
             return err;
         };
@@ -221,7 +295,7 @@ fn mergeTreaps(alloc: Allocator, left: ?*Node, right: ?*Node) !?*Node {
             releaseNode(alloc, r);
             return err;
         };
-        const node = makeNode(alloc, r.name, r.key, r.value, r.priority, merged_left, retain(r.right)) catch |err| {
+        const node = cloneNode(alloc, r, merged_left, retain(r.right)) catch |err| {
             releaseNode(alloc, r);
             return err;
         };
@@ -246,7 +320,7 @@ fn removeKey(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8)
                 releaseNode(alloc, child.root);
                 return .{ .root = retain(current).?, .removed = false };
             }
-            const new_node = makeNode(alloc, current.name, current.key, current.value, current.priority, child.root, retain(current.right)) catch |err| return err;
+            const new_node = cloneNode(alloc, current, child.root, retain(current.right)) catch |err| return err;
             return .{ .root = new_node, .removed = true };
         },
         .gt => {
@@ -255,7 +329,7 @@ fn removeKey(alloc: Allocator, node: ?*Node, name: ?[]const u8, key: []const u8)
                 releaseNode(alloc, child.root);
                 return .{ .root = retain(current).?, .removed = false };
             }
-            const new_node = makeNode(alloc, current.name, current.key, current.value, current.priority, retain(current.left), child.root) catch |err| return err;
+            const new_node = cloneNode(alloc, current, retain(current.left), child.root) catch |err| return err;
             return .{ .root = new_node, .removed = true };
         },
     }
@@ -289,11 +363,11 @@ pub const Tree = struct {
         return self.len;
     }
 
-    pub fn get(self: Tree, name: ?[]const u8, key: []const u8) ?[]const u8 {
+    fn find(self: Tree, name: ?[]const u8, key: []const u8) ?*Node {
         var node = self.root;
         while (node) |present| {
             node = switch (present.order(name, key)) {
-                .eq => return present.value,
+                .eq => return present,
                 .gt => present.left,
                 .lt => present.right,
             };
@@ -301,9 +375,35 @@ pub const Tree = struct {
         return null;
     }
 
+    pub fn get(self: Tree, name: ?[]const u8, key: []const u8) ?[]const u8 {
+        return (self.find(name, key) orelse return null).value;
+    }
+
+    /// Small values can be copied into caller staging buffers. Large values
+    /// may outlive a transaction without keeping an entire tree snapshot.
+    pub fn retainValue(self: Tree, name: ?[]const u8, key: []const u8) ?ValueLease {
+        const node = self.find(name, key) orelse return null;
+        if (node.value.len < min_lease_bytes) return null;
+        node.payload.retainRef();
+        return .{ .owner = node.payload, .value = node.value };
+    }
+
     /// Returns a new tree with `key` set to `value`, sharing untouched subtrees
     /// with `self`. `self` remains valid (and must still be released).
     pub fn put(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: []const u8) !Tree {
+        return self.putFrom(alloc, name, key, value);
+    }
+
+    /// Transfer a unique allocation from this tree's allocator. An empty slot
+    /// indicates consumption even on error (path copying can fail afterwards).
+    pub fn putOwned(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: *[]u8) !Tree {
+        return self.putFrom(alloc, name, key, value);
+    }
+
+    /// Read directly into a fresh immutable payload. The synchronous reader
+    /// supplies len, fills the entire slice and must not retain it. An error
+    /// discards the incomplete node without changing any existing snapshot.
+    pub fn putFrom(self: Tree, alloc: Allocator, name: ?[]const u8, key: []const u8, value: anytype) !Tree {
         const result = try insert(alloc, self.root, name, key, value, priorityFor(name, key));
         return .{ .root = result.root, .len = self.len + @intFromBool(result.added) };
     }
@@ -543,6 +643,36 @@ test "put/get/remove and update" {
     try expectGet(tree, null, "c", "3");
 }
 
+test "path copies share large payloads and leases survive replacement and tree release" {
+    const Check = struct {
+        fn run(alloc: Allocator) !void {
+            const payload: [min_lease_bytes]u8 = @splat(0xab);
+            var base = try Tree.empty.put(alloc, "segments", "s", &payload);
+            defer base.release(alloc);
+            const lease = base.retainValue("segments", "s") orelse return error.MissingLease;
+            defer lease.release(alloc);
+            try testing.expect(base.retainValue(null, "s") == null);
+            var sibling = try base.put(alloc, "meta", "s", "tiny");
+            defer sibling.release(alloc);
+            try testing.expect(sibling.retainValue("meta", "s") == null);
+            try testing.expect(base.root != sibling.root);
+            try testing.expect(lease.bytes().ptr == sibling.get("segments", "s").?.ptr);
+            var pruned = try sibling.remove(alloc, "meta", "s");
+            defer pruned.release(alloc);
+            try testing.expect(lease.bytes().ptr == pruned.get("segments", "s").?.ptr);
+            var changed = try pruned.put(alloc, "segments", "s", "replacement");
+            defer changed.release(alloc);
+            try expectGet(changed, "segments", "s", "replacement");
+            try testing.expectEqualSlices(u8, &payload, base.get("segments", "s").?);
+            base.release(alloc);
+            sibling.release(alloc);
+            pruned.release(alloc);
+            try testing.expectEqualSlices(u8, &payload, lease.bytes());
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
+}
+
 test "snapshots are isolated from later writes" {
     const alloc = testing.allocator;
     var base: Tree = .empty;
@@ -769,4 +899,61 @@ test "concurrent snapshot retain/release does not corrupt the refcount" {
     // out from under `base` (caught by the allocator on the final release).
     try expectGet(base, null, "128", "v");
     try testing.expectEqual(@as(usize, 256), base.count());
+}
+
+test "native catalog reader fills the pinned payload and rolls back partial reads" {
+    const a = std.testing.allocator;
+    const Reader = struct {
+        len: usize = min_lease_bytes,
+        address: ?[*]const u8 = null,
+        fail: bool = false,
+
+        pub fn readInto(self: *@This(), dest: []u8) !void {
+            self.address = dest.ptr;
+            @memset(dest[0 .. dest.len / 2], 'a');
+            if (self.fail) return error.InvalidNativeValueChain;
+            @memset(dest[dest.len / 2 ..], 'b');
+        }
+    };
+    var reader = Reader{};
+    var original = try Tree.empty.putFrom(a, "segments", "key", &reader);
+    defer original.release(a);
+    const lease = original.retainValue("segments", "key").?;
+    defer lease.release(a);
+    try std.testing.expect(lease.bytes().ptr == reader.address.?);
+    reader.fail = true;
+    try std.testing.expectError(error.InvalidNativeValueChain, original.putFrom(a, "segments", "key", &reader));
+    try std.testing.expectError(error.InvalidNativeValueChain, original.putFrom(a, "segments", "new", &reader));
+    try std.testing.expectEqual(@as(usize, 1), original.count());
+    var replacement = try original.put(a, "segments", "key", "replacement");
+    defer replacement.release(a);
+    original.release(a);
+    try std.testing.expectEqual(@as(u8, 'a'), lease.bytes()[0]);
+    try std.testing.expectEqual(@as(u8, 'b'), lease.bytes()[reader.len - 1]);
+}
+
+test "catalog adopted payload survives path copies and partial allocation failures" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            const empty = Tree{};
+            var base = try empty.put(a, null, "a", "original");
+            defer base.release(a);
+            var bytes = try a.alloc(u8, min_lease_bytes);
+            defer a.free(bytes);
+            @memset(bytes, 42);
+            const ptr = bytes.ptr;
+            var adopted = try base.putOwned(a, null, "b", &bytes);
+            defer adopted.release(a);
+            try std.testing.expectEqual(@as(usize, 0), bytes.len);
+            const pin = adopted.retainValue(null, "b").?;
+            defer pin.release(a);
+            try std.testing.expect(pin.bytes().ptr == ptr);
+            var updated = try adopted.put(a, null, "b", "replacement");
+            defer updated.release(a);
+            try std.testing.expectEqualStrings("replacement", updated.get(null, "b").?);
+            try std.testing.expect(std.mem.allEqual(u8, pin.bytes(), 42));
+            try std.testing.expect(base.get(null, "b") == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

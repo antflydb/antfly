@@ -429,6 +429,12 @@ type BackupOutcomeAmbiguousError struct {
 	Retryable        bool
 	BackupID         string
 	ArtifactBackupID string
+	RawBody          json.RawMessage
+}
+
+// Unwrap exposes the same bounded HTTP failure to generic API error handlers.
+func (e *BackupOutcomeAmbiguousError) Unwrap() error {
+	return &APIError{StatusCode: e.StatusCode, Code: e.Code, Message: e.Message, RawBody: e.RawBody}
 }
 
 func (e *BackupOutcomeAmbiguousError) Error() string {
@@ -521,6 +527,7 @@ func readErrorResponse(resp *http.Response) error {
 				Retryable:        false,
 				BackupID:         errResp.BackupID,
 				ArtifactBackupID: errResp.ArtifactBackupID,
+				RawBody:          respBody,
 			}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests &&
@@ -606,6 +613,10 @@ func readErrorResponse(resp *http.Response) error {
 		}
 	}
 	stableCode := errResp.Error
+	if resp.StatusCode == http.StatusServiceUnavailable && errResp.Code == "backup_decoder_unavailable" {
+		// The backup wire contract uses error for the human-readable label.
+		stableCode = errResp.Code
+	}
 	if stableCode == "" {
 		// Stateful Antfly historically used code for some error families. Keep
 		// that transport compatibility at the SDK boundary while exposing one

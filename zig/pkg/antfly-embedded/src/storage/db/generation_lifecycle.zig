@@ -999,7 +999,7 @@ pub const StagedGeneration = struct {
         if (self.closed or self.published) return error.InvalidGenerationTransition;
         try self.manager.validateStaging(self.transition_id, self.live_path);
         if (!pathExists(io, self.staging_path)) return error.GenerationStagingMissing;
-        try syncTreePortable(self.alloc, io, self.staging_path);
+        try syncTreePortable(self.alloc, io, self.staging_path, .files_and_directories);
         const parent = std.fs.path.dirname(self.staging_path) orelse if (std.fs.path.isAbsolute(self.staging_path)) "/" else ".";
         try fs_paths.syncDirPortable(io, parent);
         self.sealed = true;
@@ -1011,18 +1011,25 @@ pub const StagedGeneration = struct {
     /// admission. Every successful call must be followed by commitPublication
     /// or rollbackPublication.
     pub fn publishPrepared(self: *StagedGeneration) !PublicationOutcome {
-        if (self.io) |io| return try self.publishPreparedWithIo(io);
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        return try self.publishPreparedWithIo(io_impl.io());
+        return self.preparePublication(.replace);
     }
 
-    fn publishPreparedWithIo(self: *StagedGeneration, io: std.Io) !PublicationOutcome {
+    const Destination = enum { replace, create };
+
+    fn preparePublication(self: *StagedGeneration, destination: Destination) !PublicationOutcome {
+        if (self.io) |io| return try self.publishPreparedWithIo(io, destination);
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        return try self.publishPreparedWithIo(io_impl.io(), destination);
+    }
+
+    fn publishPreparedWithIo(self: *StagedGeneration, io: std.Io, destination: Destination) !PublicationOutcome {
         if (self.closed or self.published) return error.InvalidGenerationTransition;
         try self.manager.validateExclusive(self.transition_id, self.live_path);
         if (!pathExists(io, self.staging_path)) return error.GenerationStagingMissing;
         const parent = std.fs.path.dirname(self.live_path) orelse if (std.fs.path.isAbsolute(self.live_path)) "/" else ".";
         const had_live_generation = pathExists(io, self.live_path);
+        if (destination == .create and had_live_generation) return error.PathAlreadyExists;
         try writePublicationMarker(self.alloc, io, self.staging_path, .{
             .phase = .prepared,
             .retained_name = std.fs.path.basename(self.staging_path),
@@ -1045,7 +1052,11 @@ pub const StagedGeneration = struct {
             return outcome;
         }
 
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), self.staging_path, std.Io.Dir.cwd(), self.live_path, io);
+        const cwd = std.Io.Dir.cwd();
+        switch (destination) {
+            .create => try cwd.renamePreserve(self.staging_path, cwd, self.live_path, io),
+            .replace => try cwd.rename(self.staging_path, cwd, self.live_path, io),
+        }
 
         self.published = true;
         const outcome = syncPublishedParent(io, parent);
@@ -1159,6 +1170,14 @@ pub const StagedGeneration = struct {
     /// validation step.
     pub fn publish(self: *StagedGeneration) !PublicationOutcome {
         const outcome = try self.publishPrepared();
+        try self.commitPublication();
+        return outcome;
+    }
+
+    /// Atomically admits a new generation only if the destination still does
+    /// not exist, including when a competing creator bypasses the lease.
+    pub fn publishNew(self: *StagedGeneration) !PublicationOutcome {
+        const outcome = try self.preparePublication(.create);
         try self.commitPublication();
         return outcome;
     }
@@ -1806,22 +1825,57 @@ fn reconcilePublishedGenerationExclusive(
     return reconciled;
 }
 
+/// A distributed control runtime needs only the generation lease, without
+/// importing the physical DB type required by the complete engine adapter.
+pub const PublicationLeaseBoundary = struct {
+    const runtime = @import("antfly_runtime_abi");
+    const Method = *const fn (Allocator, []const u8, ?runtime.native_abi.IoBorrow) @import("../native_outcome.zig").Outcome(?ReadLease);
+    const Boundary = runtime.callback_abi.Boundary(struct { acquirePublicationReadLease: Method });
+
+    pub const Descriptor = extern struct {
+        version: u32 = 1,
+        method_layout: runtime.native_abi.TypeContract = runtime.native_abi.TypeContract.of(Method),
+        dispatch: runtime.callback_abi.CallbackDispatch,
+    };
+
+    extern fn antfly_storage_engine_get_publication_lease_descriptor_v1() callconv(.c) *const Descriptor;
+    extern fn antfly_storage_engine_acquirePublicationReadLease_v37() callconv(.c) *const anyopaque;
+
+    fn acquire(alloc: Allocator, path: []const u8, io: ?std.Io) !?ReadLease {
+        const descriptor = antfly_storage_engine_get_publication_lease_descriptor_v1();
+        if (descriptor.version != 1 or !descriptor.method_layout.matches(runtime.native_abi.TypeContract.of(Method)))
+            return error.UnsupportedVersion;
+        const method: Method = @ptrCast(@alignCast(antfly_storage_engine_acquirePublicationReadLease_v37()));
+        const borrow = if (io) |transport| runtime.native_abi.IoBorrow.init(&transport) else null;
+        const result = try Boundary.callRemote("acquirePublicationReadLease", descriptor.dispatch, method, .{ alloc, path, borrow });
+        if (result.failure.ptr) |name| return @import("storage_engine_errors").fromName(name[0..result.failure.len]);
+        if (result.value) |lease| try lease.validate();
+        return result.value;
+    }
+};
+
 pub fn acquirePublishedGenerationRead(alloc: Allocator, path: []const u8) !?ReadLease {
-    if (comptime @import("../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, @as(?std.Io, null) });
-    return try acquirePublishedGenerationReadWithRuntime(alloc, path, null);
+    return acquirePublishedGenerationReadWithRuntime(alloc, path, null);
+}
+
+fn acquirePublicationReadThroughOwner(alloc: Allocator, path: []const u8, io: ?std.Io) !?ReadLease {
+    const source = @import("antfly_source_root").antfly_sources;
+    if (comptime @hasDecl(source, "storage_engine"))
+        return source.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
+    return PublicationLeaseBoundary.acquire(alloc, path, io);
 }
 
 pub fn acquirePublishedGenerationReadWithRuntime(alloc: Allocator, path: []const u8, runtime: ?*background_runtime.BackendRuntime) !?ReadLease {
     if (comptime @import("../engine_selection.zig").enabled) {
         const io: ?std.Io = if (runtime) |active| active.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else null;
-        return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
+        return acquirePublicationReadThroughOwner(alloc, path, io);
     }
-    return try acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, runtime, null);
+    return acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, runtime, null);
 }
 
 pub fn acquirePublishedGenerationReadWithIo(alloc: Allocator, path: []const u8, io: std.Io) !?ReadLease {
-    if (comptime @import("../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
-    return try acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, null, io);
+    if (comptime @import("../engine_selection.zig").enabled) return acquirePublicationReadThroughOwner(alloc, path, io);
+    return acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, null, io);
 }
 
 fn acquirePublishedGenerationReadWithRuntimeAndIo(
@@ -1890,7 +1944,7 @@ fn acquirePublishedGenerationReadWithRuntimeAndIo(
     return read_lease;
 }
 
-fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
+pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: enum { files_and_directories, directories }) !void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
 
     var dir = if (std.fs.path.isAbsolute(root))
@@ -1901,10 +1955,11 @@ fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
 
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
+        if (mode == .directories and entry.kind != .directory) continue;
         const child = try std.fs.path.join(alloc, &.{ root, entry.name });
         defer alloc.free(child);
         switch (entry.kind) {
-            .directory => try syncTreePortable(alloc, io, child),
+            .directory => try syncTreePortable(alloc, io, child, mode),
             .file => {
                 const file = if (std.fs.path.isAbsolute(child))
                     try std.Io.Dir.openFileAbsolute(io, child, .{})

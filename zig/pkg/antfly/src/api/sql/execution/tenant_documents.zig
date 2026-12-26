@@ -556,7 +556,12 @@ pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: 
         .{ .table_name = stream.name, .writes = tx.writes.items, .deletes = tx.deletes, .predicates = tx.guards.items },
     }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     const commit = switch (result) {
-        .conflict => return error.VersionConflict,
+        .conflict => |conflict| {
+            // A restore can reconcile a transient participant failure via
+            // its durable checkpoint. Preserve every real conflict as 409.
+            if (req.op == .restore and conflict.participant_unavailable) return error.ReadUnavailable;
+            return error.VersionConflict;
+        },
         .committed => |c| c,
     };
     const pending = commit.propagation_pending or commit.visibility_pending or commit.visibility_repair_required;

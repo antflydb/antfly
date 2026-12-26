@@ -333,6 +333,9 @@ test {
 
     // Raft integration
     _ = raft;
+    // The catalog-host filter excludes raft/mod.zig's integration test,
+    // which would otherwise be the only reference to the managed host.
+    _ = raft.managed_host;
     _ = raft_vopr;
     _ = @import("raft/reconciler.zig");
     _ = extensions;

@@ -1730,7 +1730,7 @@ test "durable enrichment scoped retry references cannot alias inline IDs and rej
     try std.testing.expectError(error.InvalidEnrichmentState, state.dueWithReferences(a, 10, resolver, 0));
 }
 
-test "durable enrichment scoped retry persists incremental records and migrates legacy clocks" {
+test "durable enrichment scoped retry persists incremental records and migrates ESR2 clocks" {
     const a = std.testing.allocator;
     const backend_mod = @import("../../mem_backend.zig");
     var backend = backend_mod.Backend.init(a, .{});
@@ -1740,18 +1740,15 @@ test "durable enrichment scoped retry persists incremental records and migrates 
     const Guard = struct {
         pub fn validate(_: @This(), _: anytype) !void {}
     };
-    // Seed the released single-value ESR2 format before migrating to rows.
-    var snapshot = scoped_retries.State{ .scanned_sequence = 100 };
-    defer snapshot.deinit(a);
-    try snapshot.park(a, .{ .doc_key = "doc", .sequence = 2 }, 3_601_000, .{
-        .fingerprint = 17,
-        .logical_fingerprint = 7,
-        .failures = 2,
-        .waits = 3,
-    }, null);
-    const old = try snapshot.encode(a);
-    defer a.free(old);
-    try saveScopedRetries(store, old);
+    // A retained ESR2 snapshot contains an ESQ2 cursor and one EST2 ticket
+    // with a deadline of 3,601,000 ms, two failures and three waits.
+    const snapshot_hex = "455352321b000000" ++
+        "455351320000000000000000640000000000000000000000010000" ++
+        "4f0000004553543203000000646f63" ++
+        "0200000000000000000068f236000000000001000000000000000100" ++
+        "11000000000000000700000000000000020000000300000068f23600000000000100000000000000";
+    var snapshot: [snapshot_hex.len / 2]u8 = undefined;
+    try saveScopedRetries(store, try std.fmt.hexToBytes(&snapshot, snapshot_hex));
     var migrated = try loadScopedRetries(a, store);
     defer migrated.deinit(a);
     try saveScopedRetryState(a, store, &migrated, Guard{});

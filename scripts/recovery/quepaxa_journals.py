@@ -1,0 +1,322 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stopped QuePaxa journal layout checks shared by collection and rotation."""
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+
+from .evidence import file_generation
+from .quepaxa import (
+    CheckpointPrefixes,
+    Shard,
+    applied_checkpoint,
+    parse_consensus_owner,
+    require_install_claim,
+)
+
+SELECTOR_NAME = "quepaxa-voter-wal.v1"
+SNAPSHOT_NAME = "quepaxa-compaction-snapshot.v1"
+HISTORY_PACKAGE = "quepaxa-handoff-archive.v1"
+# These are separately wrapped images, not payloads under wal/directory.key.
+# Even a partial transfer can already contain a recoverable key envelope.
+TRANSFER_NAMES = frozenset(
+    name + suffix
+    for name in (
+        HISTORY_PACKAGE,
+        SNAPSHOT_NAME,
+        "quepaxa-learner-source.v1",
+        "quepaxa-snapshot-download.v1",
+    )
+    for suffix in ("", ".partial")
+)
+
+
+def transfer_member(name):
+    # Successor control spools beside the voter root before it has a WAL.
+    return name in TRANSFER_NAMES or bool(
+        re.fullmatch(
+            r"node-[1-9][0-9]*-learner(?:\.partial|-[0-9a-f]{64}\.snapshot)", name
+        )
+    )
+
+
+def require_transfer_coverage(generations, approved=()):
+    """Only explicitly pinned history packages have a native replay receipt."""
+    expected = set(approved)
+    actual = {p for p in generations if transfer_member(p.name)}
+    if actual != expected or any(
+        not generations[p][2] or not stat.S_ISREG(p.lstat().st_mode) for p in actual
+    ):
+        extra = sorted({p.name for p in actual - expected})
+        raise ValueError(
+            f"unaccounted or missing QuePaxa snapshot package (unexpected={extra[:4]}, missing={len(expected - actual)})"
+        )
+
+
+def _read_member(path, generations, limit, *, offset=0):
+    # Read only fixed-size metadata, never the complete journal or snapshot.
+    generation = generations.get(path)
+    if generation is None:
+        raise ValueError("missing QuePaxa result journal member")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb", buffering=0) as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or file_generation(info) != generation:
+            raise ValueError("changed QuePaxa result journal member")
+        if offset:
+            stream.seek(offset)
+        data = stream.read(limit)
+        if file_generation(os.fstat(fd)) != generation:
+            raise ValueError("changed QuePaxa result journal member")
+    return data, generation[2]
+
+
+@dataclass(frozen=True)
+class WalGeneration:
+    wal: Path
+    checkpoint_dir: Path
+    checkpoint: str = "root"
+    generation_id: bytes | None = None
+    snapshot: Path | None = None
+    cut_index: int | None = None
+    cut_hash: bytes | None = None
+    snapshot_index: int | None = None
+    snapshot_hash: bytes | None = None
+    selector_sha256: str | None = None
+    install_tag: str | None = None
+
+    def pin(self, group, transfer_scope):
+        return dict(
+            group=group,
+            transfer_scope=transfer_scope,
+            id=self.generation_id.hex() if self.generation_id is not None else None,
+            selector_sha256=self.selector_sha256,
+            snapshot_index=self.snapshot_index,
+            snapshot_hash=self.snapshot_hash.hex(),
+            cut_index=self.cut_index,
+            cut_hash=self.cut_hash.hex() if self.cut_hash is not None else None,
+            **(
+                {"install_tag": self.install_tag}
+                if self.install_tag is not None
+                else {}
+            ),
+        )
+
+
+def _pinned(path, generations, *, directory=False):
+    info = path.lstat()
+    valid = stat.S_ISDIR if directory else stat.S_ISREG
+    if not valid(info.st_mode) or file_generation(info) != generations.get(path):
+        raise ValueError("changed or invalid QuePaxa generation member")
+
+
+def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
+    """Resolve voter_wal.Generation.read against a pinned physical walk.
+
+    A missing selector alone selects the initial WAL. Never scan for the newest
+    directory or fall back to the original after a failed publication. The
+    caller must still verify the snapshot and log before trusting their cut.
+    """
+    root = Path(voter_root)
+    try:
+        if not root.is_absolute() or root.resolve(strict=True) != root:
+            raise ValueError("expected a physical QuePaxa voter root")
+        _pinned(root, generations, directory=True)
+        selector = root / SELECTOR_NAME
+        if selector not in generations:
+            try:
+                selector.lstat()
+            except FileNotFoundError:
+                _pinned(root / "wal", generations, directory=True)
+                _pinned(root, generations, directory=True)
+                package = root / SNAPSHOT_NAME
+                if package in generations:
+                    # A replacement voter without a selector retains the
+                    # predecessor's authenticated base beside its initial WAL.
+                    # Read only a candidate anchor. The CLI verifies the MAC.
+                    header, size = _read_member(package, generations, 88)
+                    if len(header) != 88 or header[:8] != b"AFQASNP4" or size <= 88:
+                        raise ValueError("invalid QuePaxa successor snapshot")
+                    index = int.from_bytes(header[24:32], "big")
+                    if not index:
+                        raise ValueError("invalid QuePaxa successor snapshot index")
+                    return WalGeneration(
+                        wal=root / "wal",
+                        checkpoint_dir=root,
+                        checkpoint="successor",
+                        snapshot=package,
+                        snapshot_index=index,
+                        snapshot_hash=header[32:64],
+                    )
+                return WalGeneration(wal=root / "wal", checkpoint_dir=root)
+            raise ValueError("unlisted QuePaxa generation selector")
+
+        _pinned(selector, generations)
+        raw, size = _read_member(selector, generations, 132)
+        kinds = {b"QWG1": "root", b"QWG2": "install_snapshot", b"QWG3": "copied"}
+        if size != 132 or len(raw) != size or raw[:4] not in kinds:
+            raise ValueError("invalid QuePaxa generation selector")
+        try:
+            from blake3 import blake3
+        except ImportError as exc:
+            raise ValueError("QuePaxa generation verification requires blake3") from exc
+        if blake3(raw[:100]).digest() != raw[100:]:
+            raise ValueError("wrong QuePaxa generation checksum")
+        checkpoint = kinds[raw[:4]]
+        identifier = raw[4:20]
+        cut = int.from_bytes(raw[20:28], "little")
+        snapshot = int.from_bytes(raw[60:68], "little")
+        if (
+            not 0 < snapshot <= cut
+            or (checkpoint == "install_snapshot" and snapshot != cut)
+            or (snapshot == cut and raw[68:100] != raw[28:60])
+        ):
+            raise ValueError("invalid QuePaxa generation anchors")
+        selected = root / ("quepaxa-wal-" + identifier.hex())
+        payload = selected / SNAPSHOT_NAME
+        _pinned(selected, generations, directory=True)
+        _pinned(selected / "wal", generations, directory=True)
+        _pinned(payload, generations)
+        if not generations[payload][2]:
+            raise ValueError("empty QuePaxa generation snapshot")
+        install_tag = None
+        if checkpoint == "install_snapshot":
+            # application_snapshot.Snapshot stores its authenticated tag in
+            # the final 32 bytes. Native replay still verifies the full MAC.
+            size = generations[payload][2]
+            if size <= 88 + 32:
+                raise ValueError("truncated QuePaxa installation package")
+            tag, _ = _read_member(payload, generations, 32, offset=size - 32)
+            if len(tag) != 32:
+                raise ValueError("short QuePaxa installation tag")
+            install_tag = tag.hex()
+        _pinned(selector, generations)
+        _pinned(root, generations, directory=True)
+        return WalGeneration(
+            wal=selected / "wal",
+            checkpoint_dir=root if checkpoint == "root" else selected,
+            checkpoint=checkpoint,
+            generation_id=identifier,
+            snapshot=payload,
+            cut_index=cut,
+            cut_hash=raw[28:60],
+            snapshot_index=snapshot,
+            snapshot_hash=raw[68:100],
+            selector_sha256=hashlib.sha256(raw).hexdigest(),
+            install_tag=install_tag,
+        )
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("missing or inaccessible QuePaxa generation member") from exc
+
+
+def _archive_end(path, generations, cursor):
+    # Compare the fixed header with other observed cuts. Native replay
+    # also checks the prefix against the local log and verifies the records.
+    from blake3 import blake3
+
+    header, size = _read_member(path, generations, 100)
+    layouts = {b"QRA1": (84, 0), b"QRA2": (52, 0), b"QRA3": (36, 74), b"QRA4": (32, 86)}
+    if len(header) != 100 or header[:4] not in layouts or header[4:20] != cursor[4:20]:
+        raise ValueError("invalid QuePaxa result archive header")
+    if blake3(header[:68]).digest() != header[68:100]:
+        raise ValueError("wrong QuePaxa result archive checksum")
+    base = int.from_bytes(header[20:28], "little")
+    end = int.from_bytes(header[28:36], "little")
+    index = int.from_bytes(cursor[20:28], "little")
+    snapshot = int.from_bytes(cursor[60:68], "big") if len(cursor) == 132 else 0
+    if not (base < end <= index and snapshot <= end) or (
+        end == index and header[36:68] != cursor[28:60]
+    ):
+        raise ValueError("wrong QuePaxa result archive cut")
+    records = end - base
+    width, overhead = layouts[header[:4]]
+    extra = size - 100 - width * records - overhead * ((records + 15) // 16)
+    max_extra = 4 * records if header[:4] == b"QRA4" else 0
+    if not 0 <= extra <= max_extra or extra % 4:
+        raise ValueError("wrong QuePaxa result archive length")
+    return end, header[36:68]
+
+
+def check_result_journals(root, generations, targets, *, prefixes=None):
+    """Check settled data cursors with their compact or legacy outcome files.
+
+    Results are checksummed outcome records with no independent wrapping key.
+    Keep them in the stopped disk's generation pin instead of inventing a DEK.
+    """
+    if prefixes is None:
+        prefixes = CheckpointPrefixes()
+    for target in targets:
+        if target.role != "wal":
+            continue
+        _, app, group, epoch, _, _ = parse_consensus_owner(target.owner)
+        wal = root / target.path
+        voter = wal.parent
+        if voter.name.startswith("quepaxa-wal-"):
+            voter = voter.parent
+        selected = resolve_generation(voter, generations)
+        if selected.wal != wal:
+            raise ValueError("QuePaxa WAL is not the selected generation")
+        directory = selected.checkpoint_dir
+        checkpoint = directory / "quepaxa-applied.v1"
+        legacy = directory / "quepaxa-results.v1"
+        compact = directory / "quepaxa-results.v2"
+        archive = directory / "quepaxa-results-prefix.v1"
+        if selected.snapshot is None and not any(
+            path in generations for path in (checkpoint, legacy, compact, archive)
+        ):
+            continue
+        cursor, _ = _read_member(checkpoint, generations, 133)
+        application, index = applied_checkpoint(cursor, group)
+        if application != app:
+            raise ValueError("wrong QuePaxa checkpoint application")
+        shard = Shard(group, app, epoch)
+        prefixes.observe(shard, index, cursor[28:60])
+        for anchor, prefix in (
+            (selected.cut_index, selected.cut_hash),
+            (selected.snapshot_index, selected.snapshot_hash),
+        ):
+            if anchor is not None:
+                prefixes.observe(shard, anchor, prefix)
+        if selected.checkpoint == "successor":
+            header, _ = _read_member(selected.snapshot, generations, 88)
+            if (
+                epoch <= 1
+                or index < selected.snapshot_index
+                or int.from_bytes(header[8:16], "big") != group
+                or int.from_bytes(header[16:24], "big") != app
+            ):
+                raise ValueError("wrong QuePaxa successor snapshot identity")
+        require_install_claim(cursor, selected.snapshot_index, selected.install_tag)
+        tail = legacy if cursor[:4] in (b"QPC2", b"QPC3") else compact
+        width = 256 if tail == legacy else 128
+        _, length = _read_member(tail, generations, 0)
+        # A native Raft import may have a nonzero base. The exact base is
+        # available here only for an archived prefix. Recovery may encounter
+        # up to one additional (possibly incomplete) frame after the cursor.
+        end = 0
+        if cursor[:4] in (b"QPC6", b"QPC7"):
+            end, prefix = _archive_end(archive, generations, cursor)
+            prefixes.observe(shard, end, prefix)
+            if selected.checkpoint == "copied" and end < selected.snapshot_index:
+                raise ValueError("QuePaxa result archive predates selected snapshot")
+            if length < (index - end) * width:
+                raise ValueError("truncated QuePaxa result journal")
+        if length > (index - end + 1) * width:
+            raise ValueError("oversized QuePaxa result journal")

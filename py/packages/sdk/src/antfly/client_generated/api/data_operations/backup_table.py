@@ -7,6 +7,7 @@ import httpx
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.backup_already_exists_conflict import BackupAlreadyExistsConflict
+from ...models.backup_decoder_unavailable_error import BackupDecoderUnavailableError
 from ...models.backup_outcome_ambiguous_conflict import BackupOutcomeAmbiguousConflict
 from ...models.backup_request import BackupRequest
 from ...models.backup_table_response_201 import BackupTableResponse201
@@ -45,10 +46,11 @@ def _parse_response(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
     | None
 ):
     if response.status_code == 201:
@@ -104,7 +106,9 @@ def _parse_response(
 
     if response.status_code == 503:
 
-        def _parse_response_503(data: object) -> MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError:
+        def _parse_response_503(
+            data: object,
+        ) -> BackupDecoderUnavailableError | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
@@ -115,11 +119,21 @@ def _parse_response(
                 return componentsschemas_backup_metadata_unavailable_error_type_0
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_backup_metadata_unavailable_error_type_1 = MetadataLeaderUnavailableError.from_dict(
+                    data
+                )
+
+                return componentsschemas_backup_metadata_unavailable_error_type_1
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_backup_metadata_unavailable_error_type_1 = MetadataLeaderUnavailableError.from_dict(data)
+            componentsschemas_backup_metadata_unavailable_error_type_2 = BackupDecoderUnavailableError.from_dict(data)
 
-            return componentsschemas_backup_metadata_unavailable_error_type_1
+            return componentsschemas_backup_metadata_unavailable_error_type_2
 
         response_503 = _parse_response_503(response.json())
 
@@ -137,10 +151,11 @@ def _build_response(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
 ]:
     return Response(
         status_code=HTTPStatus(response.status_code),
@@ -159,10 +174,11 @@ def sync_detailed(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
 ]:
     """Backup a table
 
@@ -178,7 +194,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupTableResponse201 | Error | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError]
+        Response[BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupDecoderUnavailableError | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError | BackupTableResponse201 | Error]
     """
 
     kwargs = _get_kwargs(
@@ -202,10 +218,11 @@ def sync(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
     | None
 ):
     """Backup a table
@@ -222,7 +239,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupTableResponse201 | Error | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError
+        BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupDecoderUnavailableError | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError | BackupTableResponse201 | Error
     """
 
     return sync_detailed(
@@ -241,10 +258,11 @@ async def asyncio_detailed(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
 ]:
     """Backup a table
 
@@ -260,7 +278,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupTableResponse201 | Error | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError]
+        Response[BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupDecoderUnavailableError | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError | BackupTableResponse201 | Error]
     """
 
     kwargs = _get_kwargs(
@@ -282,10 +300,11 @@ async def asyncio(
     BackupAlreadyExistsConflict
     | BackupOutcomeAmbiguousConflict
     | TableCatalogChangedConflict
-    | BackupTableResponse201
-    | Error
+    | BackupDecoderUnavailableError
     | MetadataCapabilityUnavailableError
     | MetadataLeaderUnavailableError
+    | BackupTableResponse201
+    | Error
     | None
 ):
     """Backup a table
@@ -302,7 +321,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupTableResponse201 | Error | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError
+        BackupAlreadyExistsConflict | BackupOutcomeAmbiguousConflict | TableCatalogChangedConflict | BackupDecoderUnavailableError | MetadataCapabilityUnavailableError | MetadataLeaderUnavailableError | BackupTableResponse201 | Error
     """
 
     return (

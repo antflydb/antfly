@@ -577,15 +577,17 @@ pub fn create(b: *std.Build) ?Artifacts {
     }) });
     b.step("lib-tile-test", "Run shared portable Tile operation tests").dependOn(&b.addRunArtifact(shared_tile_tests).step);
     const leann_storage_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/leann_store.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/leann_storage_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    leann_storage_mod.addImport("antfly_vector", vector_mod);
-    leann_storage_mod.addImport("antfly_vectorindex", vectorindex_mod);
-    leann_storage_mod.addImport("antfly_hash", hash_mod);
-    leann_storage_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
-    const leann_storage_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = leann_storage_mod });
+    production_antfly_imports.configureStorage(b, leann_storage_mod, true);
+    production_antfly_imports.storage_boundary.configureSources(leann_storage_mod, false, false);
+    const leann_storage_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .filters = &.{"storage.leann_"},
+        .root_module = leann_storage_mod,
+    });
     b.step("leann-storage-test", "Run local and replicated LEANN storage tests")
         .dependOn(&b.addRunArtifact(leann_storage_tests).step);
 
@@ -1195,7 +1197,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("antfly-retained-graph-db-test", "Verify primary and graph snapshots share one completed replay cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
 
     const native_fk_generation_tests = b.addTest(.{
-        .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "unacknowledged policy generations replay", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest" },
+        .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest", "native dense vector storage authority", "unacknowledged policy generations replay" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly-embedded/src/native_fk_generation_test_root.zig"),

@@ -240,6 +240,25 @@ def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 
 
+@pytest.fixture
+def pinned_plaintext_writer():
+    """Require a distinct, independently pinned released CLI on both sides of the drill."""
+    from recovery_files import file_sha256
+
+    source = os.environ.get("ANTFLY_RELEASED_RAFT_BIN")
+    pin = os.environ.get("ANTFLY_RELEASED_RAFT_SHA256")
+    if not source or not pin:
+        pytest.skip("requires a digest-pinned released plaintext writer")
+    released = Path(resolve_binary_path(source))
+    candidate = Path(
+        resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    )
+    assert file_sha256(released).hex() == pin
+    assert file_sha256(candidate).hex() != pin
+    yield str(released)
+    assert file_sha256(released).hex() == pin
+
+
 def preserve_e2e_root() -> bool:
     value = os.environ.get("ANTFLY_E2E_PRESERVE_ROOT", "")
     return value != "" and value not in {"0", "false", "False"}
@@ -1310,8 +1329,11 @@ class StatefulAntflyServer:
         auth_enabled: bool = False,
         data_config: dict | None = None,
         metadata_config: dict | None = None,
+        metadata_binary: str | None = None,
+        root_parent: Path | None = None,
     ):
         self.binary = binary
+        self.metadata_binary = metadata_binary
         self.host = host
         self.auth_enabled = auth_enabled
         # Both roles must recognize prepared SQL and Cypher writes across
@@ -1328,7 +1350,7 @@ class StatefulAntflyServer:
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url, binary=binary)
             self.tempdir = tempfile.TemporaryDirectory(
-                prefix="antfly-zig-stateful-e2e-"
+                prefix="antfly-zig-stateful-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
@@ -1400,7 +1422,7 @@ class StatefulAntflyServer:
             self.metadata_log_file = self.metadata_log_path.open("w")
             self.data_log_file = self.data_log_path.open("w")
         metadata_command = _metadata_command(
-            self.binary,
+            self.metadata_binary or self.binary,
             host=self.host,
             raft_port=self.metadata_port,
             admin_port=self.metadata_admin_port,
@@ -1777,6 +1799,8 @@ class InferenceRerankerServer:
         port = find_free_port()
         self.url = f"http://{host}:{port}"
 
+        self.requests_received = 0
+        self.before_reply = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1790,6 +1814,7 @@ class InferenceRerankerServer:
                     self.send_error(404)
                     return
 
+                outer.requests_received += 1
                 content_length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(content_length)
                 payload = json.loads(raw.decode("utf-8") or "{}")
@@ -1804,6 +1829,8 @@ class InferenceRerankerServer:
                     else:
                         scores.append(0.1)
 
+                if callback := outer.before_reply:
+                    callback()
                 body = json.dumps({"scores": scores}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -2284,6 +2311,7 @@ class OpenAiEmbeddingServer:
         self.response_delay_s = response_delay_s
         self.rate_limit_after_requests = rate_limit_after_requests
         self.rate_limit_input_substring: str | None = None
+        self.before_reply = None
         self._request_count = 0
         self._request_lock = threading.Lock()
         self._accepted_requests = 0
@@ -2376,6 +2404,8 @@ class OpenAiEmbeddingServer:
                         },
                     }
                 ).encode("utf-8")
+                if callback := outer.before_reply:
+                    callback(inputs)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -2994,6 +3024,20 @@ def _env_truthy(name: str) -> bool:
     return os.environ.get(name, "").lower() in {"1", "true", "yes", "on"}
 
 
+@pytest.fixture
+def encrypted_owner_workspace(monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    with encrypted_image("cluster-owner", size_gib=8) as root:
+        # Ensure subprocess and Python temporary state share the cluster disk.
+        monkeypatch.setenv("TMPDIR", str(root))
+        monkeypatch.setattr(tempfile, "tempdir", str(root))
+        for backend in ("RAFT", "QUEPAXA"):
+            for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+                monkeypatch.delenv(f"ANTFLY_{backend}_{role}_KEYRING", raising=False)
+        yield root
+
+
 @pytest.fixture(scope="session")
 def serverless_runtime():
     url = os.environ.get("ANTFLY_SERVERLESS_URL")
@@ -3241,10 +3285,15 @@ def serverless_api(serverless_runtime):
 
 
 @pytest.fixture(scope="function")
-def inference_reranker():
+def inference_reranker_server():
     server = InferenceRerankerServer()
-    yield server.url
+    yield server
     server.stop()
+
+
+@pytest.fixture(scope="function")
+def inference_reranker(inference_reranker_server):
+    return inference_reranker_server.url
 
 
 @pytest.fixture(scope="function")

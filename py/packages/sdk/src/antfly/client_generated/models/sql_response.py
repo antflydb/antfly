@@ -12,6 +12,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.sql_catalog_operation_receipt import SQLCatalogOperationReceipt
     from ..models.sql_column import SQLColumn
+    from ..models.sql_managed_write_result import SQLManagedWriteResult
     from ..models.sql_notice import SQLNotice
     from ..models.sqlddl_receipt import SQLDDLReceipt
 
@@ -47,6 +48,7 @@ class SQLResponse:
                 not
                 cause the statement to be replayed. Pending or repair outcomes require
                 visibility convergence or operator action rather than another write.
+            managed_write (SQLManagedWriteResult | Unset):
             ddl_receipt (SQLDDLReceipt | Unset): Durable DDL operation receipt. admission_unknown means admission has
                 not been confirmed; retain the matching restore job, FK publication ID,
                 index publication token, or schema validation token and reconcile its
@@ -83,6 +85,7 @@ class SQLResponse:
     resolved_indexes: list[str] | Unset = UNSET
     sql_nulls: list[list[bool]] | Unset = UNSET
     mutation_outcome: SQLMutationOutcome | Unset = UNSET
+    managed_write: SQLManagedWriteResult | Unset = UNSET
     ddl_receipt: SQLDDLReceipt | Unset = UNSET
     catalog_receipt: SQLCatalogOperationReceipt | Unset = UNSET
     transaction_id: str | Unset = UNSET
@@ -128,6 +131,10 @@ class SQLResponse:
         if not isinstance(self.mutation_outcome, Unset):
             mutation_outcome = self.mutation_outcome.value
 
+        managed_write: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.managed_write, Unset):
+            managed_write = self.managed_write.to_dict()
+
         ddl_receipt: dict[str, Any] | Unset = UNSET
         if not isinstance(self.ddl_receipt, Unset):
             ddl_receipt = self.ddl_receipt.to_dict()
@@ -162,6 +169,8 @@ class SQLResponse:
             field_dict["sql_nulls"] = sql_nulls
         if mutation_outcome is not UNSET:
             field_dict["mutation_outcome"] = mutation_outcome
+        if managed_write is not UNSET:
+            field_dict["managed_write"] = managed_write
         if ddl_receipt is not UNSET:
             field_dict["ddl_receipt"] = ddl_receipt
         if catalog_receipt is not UNSET:
@@ -179,6 +188,7 @@ class SQLResponse:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.sql_catalog_operation_receipt import SQLCatalogOperationReceipt
         from ..models.sql_column import SQLColumn
+        from ..models.sql_managed_write_result import SQLManagedWriteResult
         from ..models.sql_notice import SQLNotice
         from ..models.sqlddl_receipt import SQLDDLReceipt
 
@@ -228,6 +238,13 @@ class SQLResponse:
         else:
             mutation_outcome = SQLMutationOutcome(_mutation_outcome)
 
+        _managed_write = d.pop("managed_write", UNSET)
+        managed_write: SQLManagedWriteResult | Unset
+        if isinstance(_managed_write, Unset):
+            managed_write = UNSET
+        else:
+            managed_write = SQLManagedWriteResult.from_dict(_managed_write)
+
         _ddl_receipt = d.pop("ddl_receipt", UNSET)
         ddl_receipt: SQLDDLReceipt | Unset
         if isinstance(_ddl_receipt, Unset):
@@ -262,6 +279,7 @@ class SQLResponse:
             resolved_indexes=resolved_indexes,
             sql_nulls=sql_nulls,
             mutation_outcome=mutation_outcome,
+            managed_write=managed_write,
             ddl_receipt=ddl_receipt,
             catalog_receipt=catalog_receipt,
             transaction_id=transaction_id,

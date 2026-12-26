@@ -859,6 +859,7 @@ pub const Plan = struct {
         // external parents became an optional part of the envelope.
         if (std.mem.eql(u8, name, "expected_incarnation")) return self.expected_incarnation == null;
         return (std.mem.eql(u8, name, "catalog_binding") and self.catalog_binding == null) or
+            (std.mem.eql(u8, name, "audience_bindings") and self.audience_bindings.len == 0) or
             (std.mem.eql(u8, name, "external_fk_parents") and self.external_fk_parents.len == 0) or
             (std.mem.eql(u8, name, "constraint_name_guard") and self.constraint_name_guard == null) or
             (std.mem.eql(u8, name, "type_retirement") and self.type_retirement == null) or
@@ -871,6 +872,7 @@ pub const Plan = struct {
     /// Authenticated server-issued aggregate manifest identity, not an
     /// independent set of user-selected table snapshot timestamps.
     cohort_digest: Digest,
+    audience_bindings: []const OwnerContract.AudienceBinding = &.{},
     source_location: []const u8 = "",
     source_connection: []const u8 = "",
     skipped_tables: []const []const u8 = &.{},
@@ -885,6 +887,50 @@ pub const Plan = struct {
 
     pub fn jsonStringify(self: Plan, jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("antfly_local_sources").storage_db_relational_integrity_json.write(self, jw);
+    }
+
+    /// Called after verifying every selected table against the same aggregate
+    /// backup proof. Skipped and schema-only tables carry no restored rows.
+    pub fn bindCohortAudiences(self: *Plan, alloc: std.mem.Allocator, include_single: bool) !void {
+        var count: usize = 0;
+        for (self.targets) |target| if (!target.empty_generation) {
+            count += 1;
+        };
+        if (count == 0 or (count == 1 and !include_single)) return;
+        const bindings = try alloc.alloc(OwnerContract.AudienceBinding, count);
+        errdefer alloc.free(bindings);
+        var index: usize = 0;
+        for (self.targets) |target| {
+            if (target.empty_generation) continue;
+            bindings[index] = .{ .source_table = target.source_table_id, .target_table = target.table.table_id };
+            index += 1;
+        }
+        std.mem.sort(OwnerContract.AudienceBinding, bindings, {}, OwnerContract.AudienceBinding.lessThan);
+        try self.validateCohortAudienceBindings(bindings);
+        self.audience_bindings = bindings;
+    }
+
+    fn validateCohortAudienceBindings(self: Plan, bindings: []const OwnerContract.AudienceBinding) !void {
+        if (bindings.len == 0) return;
+        if (self.preparing_sources) return error.InvalidRestoreStaging;
+        try OwnerContract.AudienceBinding.validateList(bindings);
+        var first: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = null;
+        var expected_count: usize = 0;
+        for (self.targets) |target| {
+            if (target.empty_generation) continue;
+            if (target.rewrite != null or target.population != null or target.source_artifacts.len == 0 or
+                OwnerContract.AudienceBinding.lookup(bindings, target.source_table_id) != target.table.table_id) return error.InvalidRestoreStaging;
+            expected_count += 1;
+            for (target.source_artifacts) |artifact| {
+                const seal = artifact.cohort_seal orelse return error.InvalidRestoreStaging;
+                const fence = seal.fence;
+                if (fence.role != .backup_snapshot or !fence.namespace.eql(artifact.source_namespace)) return error.InvalidRestoreStaging;
+                if (first) |prior| {
+                    if (prior.transition_id != fence.transition_id or prior.attempt != fence.attempt) return error.InvalidRestoreStaging;
+                } else first = fence;
+            }
+        }
+        if (bindings.len != expected_count) return error.InvalidRestoreStaging;
     }
 
     pub fn constraintNameTarget(self: Plan) !?Target {
@@ -983,6 +1029,7 @@ pub const Plan = struct {
         }
         if (std.mem.allEqual(u8, &self.id, 0) or std.mem.allEqual(u8, &self.cohort_digest, 0) or
             self.targets.len == 0 or self.targets.len > 128 or self.external_fk_parents.len > 128) return error.InvalidRestoreStaging;
+        try self.validateCohortAudienceBindings(self.audience_bindings);
         if (try self.constraintNameTarget()) |target| {
             const guard = self.constraint_name_guard.?;
             const before = target.replace.?.table;
@@ -1798,6 +1845,7 @@ pub fn ownerScope(alloc: std.mem.Allocator, plan: Plan, plan_digest: Digest, tar
         .target_namespace = .{ .table_id = target.table.table_id, .shard_id = tables.rangeDocIdentityShardId(range), .range_id = tables.rangeDocIdentityRangeId(range) },
         .target_schema_digest = schema_digest,
         .preserve_artifacts = artifact.rewrite == null,
+        .audience_bindings = plan.audience_bindings,
         .rewrite = artifact.rewrite,
     };
 }
@@ -2330,6 +2378,38 @@ pub const AuthorityResponse = struct {
         if (self.job_json) |json| if (json.len == 0 or json.len > max_encoded_bytes) return error.InvalidRestoreStaging;
     }
 
+    /// Keep preparation, cancellation, activation and acknowledgement on
+    /// the same read-index contract. The returned parent borrows the parsed job.
+    pub const ParentControl = struct {
+        job: std.json.Parsed(Job),
+        parent: ExternalFkParent,
+    };
+
+    pub fn parentControl(self: AuthorityResponse, alloc: std.mem.Allocator, request: AuthorityRequest, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence, expected: State) !ParentControl {
+        try self.validate(request);
+        switch (expected) {
+            .cutover, .canceling, .activating => if (request.receipt != null) return error.RestoreActivationDecisionMissing,
+            .published => if (request.receipt == null or request.receipt.?.state != .activating or request.receipt.?.owner_group != fence.owner_group_id) return error.RestoreActivationDecisionMissing,
+            else => return error.RestoreActivationDecisionMissing,
+        }
+        if (!request.include_plan or request.owner_group != fence.owner_group_id or fence.role != .truncate_parent or
+            self.progress == null or self.progress.?.state != expected or self.job_json == null) return error.RestoreActivationDecisionMissing;
+        var job = try std.json.parseFromSlice(Job, alloc, self.job_json.?, .{});
+        errdefer job.deinit();
+        if (job.value.state != expected or job.value.revision != self.progress.?.revision or
+            job.value.completed_owners != self.progress.?.completed_owners or
+            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
+            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc))) return error.RestoreActivationDecisionMissing;
+        try job.value.plan.validate(alloc);
+        for (job.value.plan.external_fk_parents) |parent| {
+            if (parent.table.table_id != fence.namespace.table_id) continue;
+            for (parent.fences) |candidate| {
+                if (candidate.eql(fence)) return .{ .job = job, .parent = parent };
+            }
+        }
+        return error.RestoreActivationDecisionMissing;
+    }
+
     /// Validate a parent activation decision from a *direct*, authenticated
     /// leader read-index response. These fields are not a signed bearer token:
     /// passing a coordinator-provided copy to the storage apply path would be
@@ -2342,31 +2422,12 @@ pub const AuthorityResponse = struct {
         fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence,
         pending: @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.Pending,
     ) !ParentActivationDecision {
-        try self.validate(request);
         const acknowledging = request.receipt != null;
-        const expected_state: State = if (acknowledging) .published else .activating;
-        if (!request.include_plan or request.owner_group != fence.owner_group_id or
-            (request.receipt != null and (request.receipt.?.state != .activating or request.receipt.?.owner_group != fence.owner_group_id)) or
-            self.progress == null or self.progress.?.state != expected_state or
-            self.job_json == null or !pending.fence.eql(fence) or fence.role != .truncate_parent)
-            return error.RestoreActivationDecisionMissing;
-        var job = try std.json.parseFromSlice(Job, alloc, self.job_json.?, .{});
-        defer job.deinit();
-        if (job.value.state != expected_state or job.value.revision != self.progress.?.revision or
-            job.value.completed_owners != self.progress.?.completed_owners or
-            !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
-            !std.mem.eql(u8, &job.value.plan_digest, &pending.plan_digest) or
-            !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc)))
-            return error.RestoreActivationDecisionMissing;
-        try job.value.plan.validate(alloc);
-        const parent = for (job.value.plan.external_fk_parents) |candidate| {
-            if (candidate.table.table_id == fence.namespace.table_id) break candidate;
-        } else return error.RestoreActivationDecisionMissing;
-        const planned_fence = for (parent.fences) |candidate| {
-            if (candidate.owner_group_id == fence.owner_group_id) break candidate;
-        } else return error.RestoreActivationDecisionMissing;
-        if (!planned_fence.eql(fence) or parent.foreign_keys.len != pending.entryCount())
-            return error.RestoreActivationDecisionMissing;
+        var control = try self.parentControl(alloc, request, fence, if (acknowledging) .published else .activating);
+        defer control.job.deinit();
+        const parent = control.parent;
+        if (!pending.fence.eql(fence) or !std.mem.eql(u8, &control.job.value.plan_digest, &pending.plan_digest) or
+            parent.foreign_keys.len != pending.entryCount()) return error.RestoreActivationDecisionMissing;
         for (parent.foreign_keys) |fk| {
             if (!pending.containsTransition(fk.child_table_id, fk.generation, fk.next_generation)) return error.RestoreActivationDecisionMissing;
             const reference: @import("antfly_local_sources").storage_db_relational_integrity_contract.Reference = .{
@@ -2459,6 +2520,9 @@ pub const PopulationProgress = struct {
     }
 };
 
+const max_legacy_native_receipt_bytes: usize = 8192;
+const max_native_receipt_bytes: usize = 16 * 1024;
+
 pub const OwnerReceipt = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "restored_document_version") and self.restored_document_version == 0) or
@@ -2495,11 +2559,12 @@ pub const OwnerReceipt = struct {
         } else if (self.population != null) return error.InvalidRestoreStaging;
     }
     pub fn encodeDurable(self: @This(), a: std.mem.Allocator) ![]u8 {
-        if (self.native_empty_acceptance != null) {
+        if (self.native_empty_acceptance) |accepted| {
             try self.validateNative();
             const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
             errdefer a.free(bytes);
-            if (bytes.len > 8192) return error.InvalidRestoreStaging;
+            const max_bytes = if (accepted.native_restore_mldsa87 != null) max_native_receipt_bytes else max_legacy_native_receipt_bytes;
+            if (bytes.len > max_bytes) return error.InvalidRestoreStaging;
             return bytes;
         }
         return a.dupe(u8, &self.completion_digest);
@@ -2508,15 +2573,17 @@ pub const OwnerReceipt = struct {
         const accepted = self.native_empty_acceptance orelse return error.InvalidRestoreStaging;
         if (self.population != null or self.frozen_population != null or accepted.group_id != self.group_id or accepted.range_id != self.range_id or
             !std.mem.eql(u8, &accepted.plan_digest, &self.plan_digest) or
-            !std.mem.eql(u8, &try accepted.digest(), &self.completion_digest)) return error.InvalidRestoreStaging;
+            !std.mem.eql(u8, &try accepted.completionDigest(), &self.completion_digest)) return error.InvalidRestoreStaging;
         try accepted.verify();
     }
     pub fn decodeNative(a: std.mem.Allocator, bytes: []const u8) !@This() {
-        if (bytes.len <= 32 or bytes.len > 8192) return error.InvalidRestoreStaging;
+        if (bytes.len <= 32 or bytes.len > max_native_receipt_bytes) return error.InvalidRestoreStaging;
         var parsed = try std.json.parseFromSlice(@This(), a, bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.validateNative();
+        if (value.native_empty_acceptance.?.native_restore_mldsa87 == null and bytes.len > max_legacy_native_receipt_bytes)
+            return error.InvalidRestoreStaging;
         const canonical = try std.json.Stringify.valueAlloc(a, value, .{});
         defer a.free(canonical);
         if (!std.mem.eql(u8, bytes, canonical)) return error.InvalidRestoreStaging;
@@ -2751,10 +2818,10 @@ pub const ReceiptRecord = struct {
 
     pub fn decode(bytes: []const u8) !ReceiptRecord {
         if (bytes.len == @sizeOf(Digest)) return .{ .payload = bytes };
-        if (bytes.len > @sizeOf(Digest) and bytes[0] == '{' and bytes.len <= 8192) return .{ .payload = bytes };
+        if (bytes.len > @sizeOf(Digest) and bytes[0] == '{' and bytes.len <= max_native_receipt_bytes) return .{ .payload = bytes };
         if (!std.mem.startsWith(u8, bytes, magic) or bytes.len < header + @sizeOf(Digest)) return error.InvalidRestoreStaging;
         const payload = bytes[header..];
-        if (payload.len != @sizeOf(Digest) and (payload[0] != '{' or payload.len > 8192)) return error.InvalidRestoreStaging;
+        if (payload.len != @sizeOf(Digest) and (payload[0] != '{' or payload.len > max_native_receipt_bytes)) return error.InvalidRestoreStaging;
         return .{ .identity = bytes[magic.len..header][0..@sizeOf(Digest)].*, .payload = payload };
     }
 };
@@ -2946,6 +3013,20 @@ test "relational integrity restore staging pins an untouched FK parent and exact
     const job_json = try std.json.Stringify.valueAlloc(alloc, Job{ .plan = plan, .plan_digest = digest, .state = .activating, .revision = 4 }, .{});
     defer alloc.free(job_json);
     var response: AuthorityResponse = .{ .node_id = 7, .plan_id = id, .metadata_group_id = 1, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .metadata_epoch = 9, .progress = .{ .state = .activating, .revision = 4 }, .job_json = job_json };
+    for ([_]State{ .cutover, .canceling }) |phase| {
+        var preparing = response;
+        preparing.progress.?.state = phase;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentControl(alloc, request, parent_fence, phase));
+        const encoded = try std.json.Stringify.valueAlloc(alloc, Job{ .plan = plan, .plan_digest = digest, .state = phase, .revision = 4 }, .{});
+        defer alloc.free(encoded);
+        preparing.job_json = encoded;
+        var control = try preparing.parentControl(alloc, request, parent_fence, phase);
+        defer control.job.deinit();
+        try std.testing.expectEqual(parent.table.table_id, control.parent.table.table_id);
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentActivationDecision(alloc, request, parent_fence, pending));
+        preparing.progress.?.revision += 1;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, preparing.parentControl(alloc, request, parent_fence, phase));
+    }
     const decision = try response.parentActivationDecision(alloc, request, parent_fence, pending);
     try std.testing.expectEqual(@as(u64, 501), decision.owner_group_id);
     var ack_request = request;
@@ -3005,6 +3086,55 @@ test "relational integrity restore staging pins an untouched FK parent and exact
     wrong.fences = &.{wrong_fence};
     bad.external_fk_parents = &.{wrong};
     try std.testing.expectError(error.InvalidRestoreStaging, bad.validate(alloc));
+}
+
+test "relational integrity restore staging binds audiences only across a verified common cut" {
+    const alloc = std.testing.allocator;
+    const ns_a: @FieldType(OwnerContract.Scope, "source_namespace") = .{ .table_id = 7, .shard_id = 101, .range_id = 101 };
+    const ns_b: @FieldType(OwnerContract.Scope, "source_namespace") = .{ .table_id = 9, .shard_id = 102, .range_id = 102 };
+    const common: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = .{
+        .role = .backup_snapshot,
+        .transition_id = 55,
+        .attempt = 3,
+        .peer_group_id = 101,
+        .owner_group_id = 101,
+        .namespace = ns_a,
+        .catalog_digest = @splat(1),
+    };
+    var second = common;
+    second.namespace = ns_b;
+    second.peer_group_id = 102;
+    second.owner_group_id = 102;
+    const first: SourceArtifact = .{ .target_group_id = 201, .source_namespace = ns_a, .format = .native, .snapshot_path = "first", .artifact_size_bytes = 1, .artifact_sha256 = @splat(1), .cohort_seal = .{ .fence = common, .digest = @splat(2) } };
+    var other = [_]SourceArtifact{.{ .target_group_id = 202, .source_namespace = ns_b, .format = .native, .snapshot_path = "second", .artifact_size_bytes = 1, .artifact_sha256 = @splat(2), .cohort_seal = .{ .fence = second, .digest = @splat(3) } }};
+    const targets = [_]Target{
+        .{ .source_table_id = 9, .table = .{ .table_id = 19, .name = "b" }, .ranges = &.{}, .source_artifacts = &other },
+        .{ .source_table_id = 7, .table = .{ .table_id = 17, .name = "a" }, .ranges = &.{}, .source_artifacts = &.{first} },
+        .{ .source_table_id = 11, .table = .{ .table_id = 21, .name = "schema_only" }, .ranges = &.{}, .empty_generation = true },
+    };
+    var plan: Plan = .{ .id = @splat(1), .cohort_digest = @splat(4), .targets = &targets };
+    try plan.bindCohortAudiences(alloc, false);
+    defer alloc.free(plan.audience_bindings);
+    const expected = [_]OwnerContract.AudienceBinding{ .{ .source_table = 7, .target_table = 17 }, .{ .source_table = 9, .target_table = 19 } };
+    try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, &expected), plan.audience_bindings);
+    var single: Plan = .{ .id = plan.id, .cohort_digest = plan.cohort_digest, .targets = targets[1..] };
+    try single.bindCohortAudiences(alloc, false);
+    try std.testing.expectEqual(@as(usize, 0), single.audience_bindings.len);
+    try single.bindCohortAudiences(alloc, true);
+    defer alloc.free(single.audience_bindings);
+    try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, expected[0..1]), single.audience_bindings);
+    try std.testing.expectError(error.InvalidRestoreStaging, single.validateCohortAudienceBindings(expected[1..]));
+    var unsealed_artifact = first;
+    unsealed_artifact.cohort_seal = null;
+    var without_seal = targets[1];
+    without_seal.source_artifacts = &.{unsealed_artifact};
+    single.targets = &.{without_seal};
+    try std.testing.expectError(error.InvalidRestoreStaging, single.validateCohortAudienceBindings(single.audience_bindings));
+
+    const changed = [_]OwnerContract.AudienceBinding{ expected[0], .{ .source_table = 9, .target_table = 21 } };
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(&changed));
+    other[0].cohort_seal.?.fence.attempt += 1;
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(plan.audience_bindings));
 }
 
 test "relational integrity restore staging shares one plan across document and typed tables" {

@@ -19,19 +19,24 @@ package embedded
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
 
 func TestBundledCABIHeaderMatchesSourceTree(t *testing.T) {
@@ -40,7 +45,7 @@ func TestBundledCABIHeaderMatchesSourceTree(t *testing.T) {
 		t.Fatalf("read bundled C ABI header: %v", err)
 	}
 
-	sourcePath := filepath.Join("..", "..", "..", "zig", "pkg", "antfly", "include", "antfly.h")
+	sourcePath := filepath.Join("..", "..", "..", "zig", "pkg", "antfly-embedded", "include", "antfly.h")
 	source, err := os.ReadFile(sourcePath)
 	if os.IsNotExist(err) {
 		t.Skip("source-tree C ABI header is not present in this module checkout")
@@ -2895,5 +2900,281 @@ func TestResolverIdentityManagement(t *testing.T) {
 	}
 	if deleted, err := db.DropResolverIdentity("concepts"); err != nil || deleted {
 		t.Fatalf("repeat drop: %v %v", deleted, err)
+	}
+}
+
+func TestPortableArchiveBuffers(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Create(filepath.Join(dir, "source.aflite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.BatchJSON([]byte(`{"inserts":{"row":{"value":"roundtrip"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "export.afb")
+	if err := db.BackupToFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BackupToFileJSON(file, []byte(`{"tables":["default"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BackupToFileJSON(file, []byte(`{"tables":["missing"]}`)); err == nil {
+		t.Fatal("accepted missing table")
+	}
+	if err := db.BackupToFile(file + "\x00suffix.afb"); err == nil {
+		t.Fatal("accepted embedded NUL in backup path")
+	}
+	target := filepath.Join(dir, "file.aflite")
+	if err := RestoreFile(target, file+"\x00suffix.afb", RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("restore source with NUL: %v", err)
+	}
+	if err := RestoreFile(target+"\x00suffix.aflite", file, RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("restore destination with NUL: %v", err)
+	}
+	if err := Restore(target+"\x00suffix.aflite", []byte{1}, RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("memory restore destination with NUL: %v", err)
+	}
+	if err := RestoreFile(target, file, RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, scoped := range []bool{false, true} {
+		var archive []byte
+		if scoped {
+			archive, err = db.BackupJSON([]byte(`{"tables":["default"]}`))
+		} else {
+			archive, err = db.Backup()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := borrowInput(archive)
+		if len(archive) == 0 || unsafe.Pointer(view.ptr) != unsafe.Pointer(&archive[0]) || int(view.len) != len(archive) {
+			t.Fatal("archive input is not borrowed intact")
+		}
+		original := bytes.Clone(archive)
+		if err := Restore(filepath.Join(dir, fmt.Sprintf("restore-%t.aflite", scoped)), archive, RestoreOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		dest, err := Create(filepath.Join(dir, fmt.Sprintf("import-%t.aflite", scoped)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dest.Close()
+		if err := dest.ImportBackup(archive); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(archive, original) {
+			t.Fatal("modified archive input")
+		}
+		if row, err := dest.LookupJSON("row"); err != nil || !bytes.Contains(row, []byte("roundtrip")) {
+			t.Fatalf("unexpected recovery: %v", err)
+		}
+	}
+}
+
+func TestEncryptedLiteSQLConnection(t *testing.T) {
+	const verified = "verified cold Lite recovery"
+	if args := flag.Args(); len(args) == 2 && args[0] == "-cold-lite-reader" {
+		verifyColdLiteRestore(t, args[1])
+		fmt.Println(verified)
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.aflite")
+	keyring := func(name, value string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		keys := fmt.Sprintf(`{"active":"k","keys":[{"id":"k","key":"%s"}]}`, strings.Repeat(value, 32))
+		if err := os.WriteFile(path, []byte(keys), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// The same key ID with different material must not make the source,
+	// archive and recovered file interchangeable.
+	ring := keyring("file keyring.json", "ab")
+	archiveRing := keyring("archive.json", "cd")
+	destinationRing := keyring("destination.json", "ef")
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{"file_keyring": {ring}}.Encode()}
+	conn, err := (sqlDriver{}).Open(dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if unkeyed, err := Open(path); err == nil {
+		unkeyed.Close()
+		t.Fatal("opened encrypted database without a keyring")
+	}
+	db, err := OpenWithOptions(path, OpenOptions{FileKeyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.BatchJSON([]byte(`{"inserts":{"record":{"title":"encrypted archive"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "logical.afe")
+	if err := db.BackupEncryptedFile(archive, archiveRing, nil); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := CreateWithOptions(filepath.Join(dir, "restored.aflite"), OpenOptions{FileKeyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if err := recovered.ImportEncryptedFile(archive, archiveRing, ""); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := recovered.LookupJSON("record"); err != nil || !strings.Contains(string(row), "encrypted archive") {
+		t.Fatalf("recovered record %s: %v", row, err)
+	}
+
+	// A second backup of the same database is independently authenticated
+	// but has a different ciphertext identity.
+	again := filepath.Join(dir, "second.afe")
+	if err := db.BackupEncryptedFile(again, archiveRing, nil); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	_, copyErr := io.Copy(hash, stream)
+	if err := errors.Join(copyErr, stream.Close()); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", hash.Sum(nil))
+	target := filepath.Join(dir, "pinned.aflite")
+	pinned, err := CreateWithOptions(target, OpenOptions{FileKeyring: destinationRing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	if err := pinned.ImportEncryptedFilePinned(archive, ring, "", digest); err == nil {
+		t.Fatal("source file key opened the archive")
+	}
+	for _, bad := range []string{"", digest[:63], digest + "0", strings.Repeat("z", 64)} {
+		if err := pinned.ImportEncryptedFilePinned(archive, archiveRing, "", bad); !errors.Is(err, InvalidArgument) {
+			t.Fatalf("malformed digest: got %v, want InvalidArgument", err)
+		}
+	}
+	if err := pinned.ImportEncryptedFilePinned(again, archiveRing, "", digest); !errors.Is(err, InvalidArgument) || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("different archive generation: expected digest rejection, got %v", err)
+	}
+	if err := pinned.ImportEncryptedFilePinned(archive, archiveRing, "", digest); err != nil {
+		t.Fatalf("retry after digest failure: %v", err)
+	}
+	if row, err := pinned.LookupJSON("record"); err != nil || !strings.Contains(string(row), "encrypted archive") {
+		t.Fatalf("pinned recovery: %s: %v", row, err)
+	}
+	if err := pinned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen just the database and its own wrapping key in a fresh process.
+	cold := t.TempDir()
+	for _, file := range []string{target, destinationRing} {
+		if err := os.Rename(file, filepath.Join(cold, filepath.Base(file))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{archive, again, ring, archiveRing} {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, "-test.run=^TestEncryptedLiteSQLConnection$", "--", "-cold-lite-reader", cold)
+	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte(verified)) {
+		t.Fatalf("cold reader: %v: %s", err, output)
+	}
+}
+
+func verifyColdLiteRestore(t *testing.T, dir string) {
+	t.Helper()
+	target := filepath.Join(dir, "pinned.aflite")
+	if unkeyed, err := OpenReadonly(target); err == nil {
+		unkeyed.Close()
+		t.Fatal("cold reader opened the recovered database without a key")
+	}
+	db, err := OpenWithOptions(target, OpenOptions{
+		Mode: OpenModeReadonly, FileKeyring: filepath.Join(dir, "destination.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	row, err := db.LookupJSON("record")
+	var record map[string]string
+	if err != nil || json.Unmarshal(row, &record) != nil || len(record) != 1 || record["title"] != "encrypted archive" {
+		t.Fatalf("cold lookup: %s: %v", row, err)
+	}
+	check, err := db.CheckJSON()
+	var result struct {
+		Valid bool `json:"valid"`
+	}
+	if err != nil || json.Unmarshal(check, &result) != nil || !result.Valid {
+		t.Fatalf("cold integrity check: %s: %v", check, err)
+	}
+}
+
+func TestManagedDirectoryKeyring(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store")
+	ring := filepath.Join(dir, "keyring.json")
+	keys := fmt.Sprintf(`{"active":"a","keys":[{"id":"a","key":"%s"}]}`, strings.Repeat("ab", 32))
+	if err := os.WriteFile(ring, []byte(keys), 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := OpenOptions{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: "store-17", Path: ring}}
+	db, err := OpenWithOptions(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateTableJSON("orders", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	table, err := db.OpenTable("orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	if err := table.Batch([]WriteIntent{{Key: "order-1", Value: []byte(`{"note":"packed"}`)}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []OpenOptions{
+		{Storage: StorageDirectory},
+		{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: "different-owner", Path: ring}},
+		{Storage: StorageDirectory, DirectoryKeyring: options.DirectoryKeyring, FileKeyring: ring},
+	} {
+		if unexpected, err := OpenWithOptions(path, invalid); err == nil {
+			unexpected.Close()
+			t.Fatal("opened managed directory with invalid credentials")
+		}
+	}
+	reader, err := OpenWithOptions(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	orders, err := reader.OpenTable("orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orders.Close()
+	if row, err := orders.LookupJSON("order-1"); err != nil || !strings.Contains(string(row), "packed") {
+		t.Fatalf("reopened named table row %q: %v", row, err)
 	}
 }

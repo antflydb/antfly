@@ -159,6 +159,10 @@ pub fn provisioningFingerprint(
         hasher.update(&range.restore_admission_fingerprint);
         hasher.update(std.mem.asBytes(&table.table_id));
         hashBytes(&hasher, table.name);
+        if (table.storage.primary_key_policy_id) |id| {
+            hashBytes(&hasher, "managed-primary-key-policy-v1");
+            hashBytes(&hasher, &id.bytes);
+        }
         if (table.storage.dense_embeddings != .primary_lsm) hashBytes(&hasher, @tagName(table.storage.dense_embeddings));
         hashBytes(&hasher, table.schema_json);
         hashBytes(&hasher, table.read_schema_json);
@@ -200,6 +204,7 @@ pub fn reconcileReplicaRootWithOptions(
         if (group_id == metadata_group_id) continue;
         const range = findRange(ranges, group_id) orelse continue;
         const table = findTable(tables, range.table_id) orelse continue;
+        try table.storage.requireServerPrimaryAvailable();
         summary.groups_considered += 1;
 
         const path = try groupDbPathFromReplicaRoot(alloc, replica_root_dir, group_id);
@@ -320,6 +325,7 @@ pub fn collectLocalSchemaProgressWithOptions(
         const range = findRange(ranges, group_id) orelse continue;
         const table = findTable(tables, range.table_id) orelse continue;
         if (table.read_schema_json.len == 0) continue;
+        try table.storage.requireServerPrimaryAvailable();
 
         const version = try schemaVersion(alloc, table.schema_json);
         const read_version = try schemaVersion(alloc, table.read_schema_json);
@@ -683,6 +689,7 @@ fn collectLocalRestoreProgressFromSources(
         if (group_id == metadata_group_id) continue;
         const owner = restores.active.getPtr(group_id) orelse continue;
         const restore = resolveRestoreIntent(owner.range.*) orelse continue;
+        try owner.table.storage.requireServerPrimaryAvailable();
 
         var state: restore_state_contract.State = if (options.shard_db_adapter) |adapter|
             (try adapter.restoreState(alloc, owner.table_name, group_id)) orelse continue
@@ -800,6 +807,7 @@ pub fn applyRestoreIntentIfNeededWithRuntime(
     open_options: backups_api.OpenOptions,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
 ) !void {
+    try table.storage.requireServerPrimaryAvailable();
     const restore = resolveRestoreIntent(range) orelse return;
     try backup_restore.applyRestoreSnapshotToPathWithOptions(alloc, path, group_id, .{
         .backup_id = restore.backup_id,
