@@ -361,6 +361,14 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const model_dir = whisperSmallMetalModelDir(&path) orelse return error.SkipZigTest;
+    // A float32 checkpoint's decoder runs without the planned schedule by
+    // default; this test checks the planned one, kept behind its switch.
+    const planned_name = "ANTFLY_WHISPER_METAL_PLANNED_DECODER";
+    const planned_preset = std.c.getenv(planned_name) != null;
+    _ = setenv(planned_name, "1", 1);
+    defer if (!planned_preset) {
+        _ = unsetenv(planned_name);
+    };
     // Exact float16 decoder slots (the default) have no multi-row route in
     // an assigned plan, so the prompt rows take the ordinary step; with
     // float32 slots the prompt is the prepared packed prefill.

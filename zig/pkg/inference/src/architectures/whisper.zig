@@ -967,6 +967,17 @@ fn residentProjection(cb: *const ComputeBackend, tensor: CT) !CT {
 }
 
 /// A projection with an optional bias.
+/// A float32 checkpoint's decoder runs as a float16 checkpoint's does on
+/// Metal, without the planned schedule: every decoder projection (self
+/// Q/K/V and cross K/V too) is a half slot of the checkpoint's exact float16
+/// values and the cross-attention cache is half planes. Same transcripts as
+/// the planned float32 decoder on every measured clip, 15% faster and 70 to
+/// 200 MB smaller for small and medium (M4 Max). ANTFLY_WHISPER_METAL_PLANNED_DECODER=1
+/// keeps the planned schedule with its F32 Q/K/V and cross slabs.
+pub fn metalUnplannedHalfDecoder() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_PLANNED_DECODER");
+}
+
 pub const Linear = struct {
     w: CT,
     b: ?CT,
@@ -1296,6 +1307,8 @@ pub const PreparedDecoderWeights = struct {
                 try fetcher.linear(layer, "self_attn.k_proj", &name),
                 try fetcher.linear(layer, "self_attn.v_proj", &name),
             };
+            const exact = beginHalfQkvScope(cb);
+            defer endExactF16DecoderScope(exact);
             groups[count] = (try ensureQkvSlots(cb, projections, width, .publish)) orelse break;
             count += 1;
         }
@@ -1314,6 +1327,16 @@ pub const PreparedDecoderWeights = struct {
         if (comptime !@import("build_options").enable_metal) return {};
         if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
         return @import("../ops/metal_compute.zig").MetalCompute.beginExactF16LinearScope(cb);
+    }
+
+    /// The self Q/K/V and cross K/V slots in half precision too, for a
+    /// decoder that runs without the planned schedule
+    /// (`metalUnplannedHalfDecoder`); the planned schedule's fused kernels
+    /// read them as F32.
+    fn beginHalfQkvScope(cb: *const ComputeBackend) ExactF16DecoderScope {
+        if (comptime !@import("build_options").enable_metal) return {};
+        if (!metalUnplannedHalfDecoder()) return null;
+        return beginExactF16DecoderScope(cb);
     }
 
     fn endExactF16DecoderScope(scope: ExactF16DecoderScope) void {
@@ -1344,6 +1367,8 @@ pub const PreparedDecoderWeights = struct {
             // The cross K/V projections run once per window over every
             // encoder row and never on a single decode row.
             const many_rows = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_CROSS_KV_MATRIX_PRODUCT");
+            const half_kv = beginHalfQkvScope(cb);
+            defer endExactF16DecoderScope(half_kv);
             for ([_][]const u8{ "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
                 const linear = try fetcher.linear(layer, suffix, &name);
                 if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = many_rows })) == null) return count;
@@ -1395,8 +1420,12 @@ pub const PreparedDecoderWeights = struct {
         // Slots live in the backend runtime; a backend without them (or one
         // that ran out of slots) leaves the separate projections in place.
         const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled()) .reuse else .request;
-        for (layer_weights) |*lw| {
-            lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
+        {
+            const exact = beginHalfQkvScope(cb);
+            defer endExactF16DecoderScope(exact);
+            for (layer_weights) |*lw| {
+                lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
+            }
         }
         const embed = try fetcher.fetch("model.decoder.embed_tokens.weight");
         var lm_head_source: @FieldType(PreparedDecoderWeights, "lm_head_source") = .projection;
@@ -1711,6 +1740,7 @@ pub const PreparedSingleToken = struct {
 
     pub fn specSource(cb: *const ComputeBackend, data: *const anyopaque, config: Config, rows: usize, weights: *const PreparedDecoderWeights, query_rows: usize, initial: bool) !?SpecSource {
         if (!dense_backend.available(cb) or weights.cross == null or weights.weights.layers.len != config.decoder_layers or weights.cross.?.len != config.decoder_layers) return null;
+        if (cb.kind() == .metal and metalUnplannedHalfDecoder()) return null;
         if (cb.kind() != .metal) for (weights.weights.layers) |w| if (w.qkv_slots != null) return null;
         const embed = try dense_backend.heldWeight(cb, data, weights.weights.embed, "model.decoder.embed_tokens.weight");
         const position = try dense_backend.heldWeight(cb, data, weights.weights.positions, "model.decoder.embed_positions.weight");
