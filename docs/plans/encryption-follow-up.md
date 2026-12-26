@@ -1010,3 +1010,13 @@ At `c579426351`, the replay observer separately counts known admission,
 apply and rejection reasons without emitting producer names or row
 values. All four focused observer and vector probe tests passed. The
 drill keeps its original deadlines.
+
+A separate APFS run at `c579426351` on spiderbeetle used the earlier
+stripped Debug CLI `9d6b3ba8a665` and a freshly synced locked Python
+environment. It failed in 142.89 seconds during the initial profile
+probe, before volume loss. The four logs reported 41 `baseline_pending`
+publication rejections, 290 `NotLeader` admission deferrals and 30
+`RaftApplyWriterUnavailable` apply deferrals in total. The final eight
+rank probes recorded four HTTP 503 responses and four read timeouts.
+This result does not identify the cause of the later restart timeout
+on the other host. Both cases remain open.
