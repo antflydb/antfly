@@ -179,9 +179,8 @@ pub fn main(init: std.process.Init) !void {
 
     const query = try allocator.alloc(i64, context);
     defer allocator.free(query);
-    // One runtime reset between chunks, as the serving session reuses its
-    // runtime: a runtime created per chunk without a reset attends the
-    // previous chunk's pages.
+    // One runtime, reset between chunks, as the serving session reuses its
+    // runtime. A chunk's rows do not depend on the chunks before it.
     var runtime = try executor.createRuntime(allocator);
     defer runtime.deinit();
     _ = try runtime.prepare(allocator, .{ .kv_tokens_hint = context });
