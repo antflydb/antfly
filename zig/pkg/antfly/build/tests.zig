@@ -4268,6 +4268,29 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The full recovery root links the physical storage and inference
+    // libraries. Proof fixtures only need enrollment and transport code.
+    const managed_proof_mod = b.createModule(.{
+        .root_source_file = managed_raft_recovery_mod.root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, managed_proof_mod, true);
+    managed_proof_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const managed_proof_tests = b.addTest(.{
+        .root_module = managed_proof_mod,
+        .filters = &.{
+            "managed checkpoint proof",
+            "managed checkpoint route digest",
+            "managed checkpoint activation",
+            "managed checkpoint grant binds",
+            "managed checkpoint snapshot routes negotiate",
+            "managed conditional decoder activation",
+        },
+        .test_runner = managed_raft_recovery_tests.test_runner,
+    });
+    b.step("antfly-managed-raft-proof-test", "Verify managed voter activation and checkpoint proofs without the recovery cluster")
+        .dependOn(&b.addRunArtifact(managed_proof_tests).step);
     const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
     const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
     b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);

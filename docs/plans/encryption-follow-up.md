@@ -1115,3 +1115,23 @@ The offline AWS suite passed 22 tests and 205 subtests with local CLI
 `6d7a4a1181e9`. Coverage includes split values and encodings, truncated
 gzip trailers, duplicate fields, changed inputs, per-record limits,
 and conflicting event metadata. No AWS or Colony deployment was used.
+
+### Managed Raft proof enforcement
+
+Managed row activation, checkpoint activation and snapshot negotiation now
+use the shared storage root verifier for the classical signature. Their
+ML-DSA-87 checks remain mandatory. A snapshot offer requires the proof
+field during JSON decoding. The sender constructs the offer only after
+signing its request or probe. This keeps complete offers wire compatible.
+
+On spiderbeetle, Zig 0.17.0 stripped Debug `antfly-managed-raft-proof-test`
+passed all 36 build steps. Of 49 passing tests across the two runners,
+ten exercised managed activation, checkpoint proof, negotiation, policy
+recovery and grant semantics. The remaining tests were discovery and
+module checks. The negotiation fixture rejected a missing PQ field,
+a changed verifier and a damaged publication signature. This fixture
+uses a local executor and does not qualify a deployed network path.
+The architecture suite passed 183 tests and 863 subtests. The primitive
+verifier inventory allows no direct Ed25519 verification in server
+production functions under `zig/pkg/antfly/src`. The shared embedded
+identity implementation still verifies the classical half of hybrid proofs.

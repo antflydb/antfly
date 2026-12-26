@@ -374,7 +374,7 @@ pub const Authority = struct {
         try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
         {
             const credentials = &access.checkpoint;
-            const extension = try enrollment.decodeHex(pq.hybrid_size, offer.value.pq_offer orelse return error.CheckpointProofDowngrade);
+            const extension = try enrollment.decodeHex(pq.hybrid_size, offer.value.pq_offer);
             const context = credentials.context();
             if (t.bootstrap_read) {
                 try context.verifyRequest(offer.value.capsule, offer.value.signature, &extension);
@@ -451,17 +451,19 @@ pub const Authority = struct {
         const name = std.fmt.bytesToHex(scope, .lower);
         const capsule = try record.seal(a, access.io, ring.provider(), capsuleIdentity(&name), &challenge);
         defer a.free(capsule);
-        var offer: Offer = .{ .transfer = t, .version = access.protocolVersion(), .capsule = capsule, .signature = try access.root.sign(&digest("offer", scope, capsule)) };
-        var encoded: [2 * pq.hybrid_size]u8 = undefined;
-        {
-            const credentials = &access.checkpoint;
-            const context = credentials.context();
-            var extension: [pq.hybrid_size]u8 = undefined;
-            const transcript = if (t.bootstrap_read) context.request(capsule, offer.signature) else context.probeRequest(capsule, offer.signature);
-            try access.signCheckpoint(a, transcript, &extension);
-            encoded = std.fmt.bytesToHex(extension, .lower);
-            offer.pq_offer = &encoded;
-        }
+        const signed_offer = try access.root.sign(&digest("offer", scope, capsule));
+        const offer_context = access.checkpoint.context();
+        const transcript = if (t.bootstrap_read) offer_context.request(capsule, signed_offer) else offer_context.probeRequest(capsule, signed_offer);
+        var extension: [pq.hybrid_size]u8 = undefined;
+        try access.signCheckpoint(a, transcript, &extension);
+        const encoded = std.fmt.bytesToHex(extension, .lower);
+        const offer: Offer = .{
+            .transfer = t,
+            .version = access.protocolVersion(),
+            .capsule = capsule,
+            .signature = signed_offer,
+            .pq_offer = &encoded,
+        };
         const body = try std.json.Stringify.valueAlloc(a, offer, .{ .emit_null_optional_fields = false });
         defer a.free(body);
         if (body.len > limit) return error.RequestTooLarge;
@@ -896,7 +898,7 @@ pub fn cohortMembership(t: Transfer, role: Role, voters: []const u64, status: @i
     return expected;
 }
 
-const Offer = struct { transfer: Transfer, version: u16, capsule: []const u8, signature: Signature, pq_offer: ?[]const u8 = null };
+const Offer = struct { transfer: Transfer, version: u16, capsule: []const u8, signature: Signature, pq_offer: []const u8 };
 
 fn capsuleIdentity(name: []const u8) record.Identity {
     return .{ .scope = "antfly/raft/managed-peer-challenge/v1", .key = name, .revision = 1 };
@@ -912,9 +914,7 @@ fn digest(domain: []const u8, scope: [32]u8, bytes: []const u8) [32]u8 {
 }
 
 fn verify(key: [32]u8, domain: []const u8, scope: [32]u8, bytes: []const u8, sig: Signature) !void {
-    const ed = std.crypto.sign.Ed25519;
-    const public = try ed.PublicKey.fromBytes(key);
-    ed.Signature.fromBytes(sig).verify(&digest(domain, scope, bytes), public) catch return error.ManagedSnapshotPeerRejected;
+    signing.verify(key, &digest(domain, scope, bytes), sig) catch return error.ManagedSnapshotPeerRejected;
 }
 
 pub const Image = @import("../../replication/native_snapshot_delegate.zig").Image;
@@ -1027,6 +1027,17 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     const authority = fixture.authority();
     const executor: http.RequestExecutor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
     const transfer: Transfer = .{ .group = 18, .from = 1, .to = 2, .generation = @splat(7), .bootstrap_read = true, .bootstrap_term = 3, .cohort = @splat(11) };
+    // An incomplete offer must fail decoding before resolving any peer
+    // credentials. The sender cannot construct this shape using Offer.
+    const incomplete = try std.json.Stringify.valueAlloc(a, .{
+        .transfer = transfer,
+        .version = protocol.native_managed_snapshot_protocol_version,
+        .capsule = "incomplete",
+        .signature = @as(Signature, @splat(0)),
+    }, .{});
+    defer a.free(incomplete);
+    try t.expectError(error.MissingField, authority.respond(a, incomplete));
+
     var cancellation: http.RequestCancellation = .{};
     const grant = try authority.negotiateRead(a, executor, "https://checkpoint.invalid", transfer, 1000, &cancellation);
     const offset = ReadGrant.proofOffset(transfer);

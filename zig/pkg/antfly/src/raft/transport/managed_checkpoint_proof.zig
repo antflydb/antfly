@@ -155,9 +155,7 @@ pub const activation_context = Family.raft_checkpoint_policy_activation.context(
 /// Activation voters sign the same cut with both keys. Keep this domain
 /// separate from the route extension that commits to a classical signature.
 pub fn verifyActivation(expected: KeyId, public: *const PublicKey, classical_key: [32]u8, message: *const RouteDigest, classical_signature: ClassicalSignature, pq: *const Signature) !void {
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const classical = try Ed25519.PublicKey.fromBytes(classical_key);
-    try Ed25519.Signature.fromBytes(classical_signature).verify(message, classical);
+    try root_signing.verify(classical_key, message, classical_signature);
     try verifyEnrolled(expected, public, message, .raft_checkpoint_policy_activation, pq);
 }
 

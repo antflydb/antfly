@@ -1151,7 +1151,7 @@ class HybridProofPolicy(unittest.TestCase):
             observed,
             [
                 ("api/relational_fk_generation_publication.zig", "validate", "root"),
-                ("data/managed_row_log.zig", "verifyPinned", "ed25519"),
+                ("data/managed_row_log.zig", "verifyPinned", "root"),
                 ("metadata/fk_initial_retirement_auth.zig", "verifyRoot", "root"),
                 ("metadata/fk_initial_retirement_wire.zig", "verify", "root"),
                 ("metadata/managed_replica_cohort.zig", "verify", "root"),
@@ -1175,7 +1175,7 @@ class HybridProofPolicy(unittest.TestCase):
                 (
                     "raft/transport/managed_checkpoint_proof.zig",
                     "verifyActivation",
-                    "ed25519",
+                    "root",
                 ),
                 *[
                     ("raft/transport/managed_cohort.zig", function, "root")
@@ -1190,7 +1190,7 @@ class HybridProofPolicy(unittest.TestCase):
                         "collectRowActivation",
                     )
                 ],
-                ("raft/transport/managed_snapshot_peer.zig", "verify", "ed25519"),
+                ("raft/transport/managed_snapshot_peer.zig", "verify", "root"),
                 (
                     "storage/backup_manifest_attestation.zig",
                     "manifestVerifier",
@@ -1496,7 +1496,10 @@ class HybridProofPolicy(unittest.TestCase):
             accept.index("tryproof.verifyActivation("), accept.index("return.{")
         )
         approval = function_flow(codec, "verifyActivation")
-        self.assertIn(".verify(message,classical)", approval)
+        self.assertIn(
+            "tryroot_signing.verify(classical_key,message,classical_signature);",
+            approval,
+        )
         self.assertIn(
             "tryverifyEnrolled(expected,public,message,.raft_checkpoint_policy_activation,pq)",
             approval,
@@ -2713,6 +2716,14 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(ordinary.count("CheckpointCredentials.fromPins("), 2)
         snapshot = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
         self.assertIn("checkpoint: CheckpointCredentials,", snapshot)
+        offer = snapshot.split("const Offer = struct", 1)[1].split("};", 1)[0]
+        self.assertRegex(offer, r"\bpq_offer:\s*\[\]const u8\s*(?:,|$)")
+        response = function_flow(snapshot, "respond")
+        for verifier in ("verifyRequest", "verifyProbe"):
+            self.assertLess(
+                response.index(f"context.{verifier}("),
+                response.index("record.open("),
+            )
         negotiation = function_flow(snapshot, "negotiateProof")
         # Authenticate the peer before issuing a publication or upload proof.
         for verifier in ("verifyGrant", "verifyReceipt"):
