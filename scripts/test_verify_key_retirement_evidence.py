@@ -12842,6 +12842,7 @@ def test_retirement_across_mounted_handoff(
     )
     frozen.parent.mkdir(parents=True)
     frozen.write_bytes(b"retained-frozen")
+    frozen.with_name("manifest.bin").write_bytes(b"sealed")
     digest = hashlib.sha256(frozen.read_bytes()).hexdigest()
     root = f"{4:032x}"
     recovery = plan["voter_recovery"]

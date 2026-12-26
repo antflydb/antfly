@@ -1359,3 +1359,149 @@ def test_primary_spool_uses_the_same_scope_across_both_renames(voter):
     stage.rename(source)
     published = check(source)
     assert len({pending, staged, published}) == 3
+
+
+@pytest.mark.parametrize("journal", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "marker",
+        "head",
+        "checkpoint",
+        "appearing",
+        "plaintext",
+        "wrong_key",
+        "unlogged",
+        "unlogged_legacy",
+        "unlogged_segment",
+    ],
+)
+def test_restart_rechecks_frozen_wal_controls(
+    voter, tmp_path, journal, change, monkeypatch
+):
+    from recovery.generations import current_generations
+    from recovery.restart_files import RestartFiles
+
+    _, group, collect = voter
+    frozen, _, _ = history(group)
+    store = frozen / "change_journal" if journal else frozen
+    if change.startswith("unlogged"):
+        import collect_vector_inventory as indexes
+
+        # The fixture has synthetic markers. Exercise the real collector
+        # and restart reader while substituting native marker verification.
+        monkeypatch.setattr(indexes.ReplicaIndexes, "sealed_ring", lambda *_: None)
+        monkeypatch.setattr(indexes, "verify_directory_control", lambda *_: None)
+        for directory in (frozen, frozen / "change_journal"):
+            (directory / "wal/index").unlink()
+    else:
+        (store / "wal/checkpoint.index").write_bytes(b"c" * 68)
+    document = collect()
+    rows = document["copies"]
+    if change == "wrong_key":
+        marker = next(
+            row for row in rows if Path(row["path"]) == store / "wal.protection"
+        )
+        marker["envelope"] = str(group / "table-db/directory.key")
+    inventory = tmp_path / "frozen.json"
+    inventory.write_text(json.dumps(document))
+    scope = dict(
+        id="disk",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [scope])
+    index = {
+        "key": [
+            dict(
+                cluster="cluster",
+                voter="4",
+                scope_id="disk",
+                ref=row["ref"],
+                envelope_sha256=row["sha256"],
+                retained="frozen" in Path(row["path"]).relative_to(group).as_posix(),
+            )
+            for row in rows
+            if row["format"] == "directory_key"
+            and Path(row["path"]).is_relative_to(group)
+            and Path(row["path"]).relative_to(group).parts[0].startswith("table-db")
+        ]
+    }
+
+    def check():
+        return files.check("cluster", ["4"], index)
+
+    if change == "wrong_key":
+        with pytest.raises(ValueError, match="differs from approved store"):
+            check()
+        return
+    check()
+    # A live peer can advance its WAL between successive observations.
+    (group / "table-db/wal/index").write_bytes(b"l" * 68)
+    pins = check()
+    target = (
+        store
+        / {
+            "marker": "wal.protection",
+            "head": "wal/index",
+            "checkpoint": "wal/checkpoint.index",
+            "appearing": "wal/replay.index",
+            "plaintext": "wal/replay.segments",
+            "unlogged": "wal/index",
+            "unlogged_legacy": "wal.log",
+            "unlogged_segment": "wal/00001.log",
+        }[change]
+    )
+    target.write_bytes(b"x" * (target.stat().st_size if target.exists() else 68))
+    assert not current_generations(pins)
+    with pytest.raises(ValueError, match="differs from audit|unexpected restart"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lease_directory",
+        "lease_data",
+        "lease_link",
+        "missing_enrollment",
+        "missing_seal",
+        "missing_manifest",
+    ],
+)
+def test_frozen_restart_requires_physical_leases_and_enrollment(voter, fault):
+    from recovery.restart_files import _check_table_group
+    from recovery.generations import current_generations
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    files = {
+        Path(item["path"])
+        for item in collect()["copies"]
+        if item["format"] == "directory_key"
+    }
+    pins = set()
+    _check_table_group(group, files, pins)
+    if fault == "missing_enrollment":
+        frozen.with_name(frozen.name + ".enrolled").unlink()
+    elif fault == "missing_seal":
+        (image / "generation-image.json").unlink()
+    elif fault == "missing_manifest":
+        (archive / "manifest.bin").unlink()
+    elif fault == "lease_data":
+        image.with_suffix(".lease").write_bytes(b"not a lease")
+    elif fault == "lease_link":
+        lease = archive.with_suffix(".lease")
+        lease.unlink()
+        lease.symlink_to(image.with_suffix(".lease"))
+    else:
+        lease = frozen.with_name(frozen.name + ".lease")
+        lease.unlink()
+        lease.mkdir()
+    with pytest.raises(ValueError, match="frozen restart"):
+        _check_table_group(group, files, set())
+    try:
+        assert not current_generations(pins)
+    except FileNotFoundError:
+        assert fault.startswith("missing_")

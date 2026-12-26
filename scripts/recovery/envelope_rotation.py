@@ -392,7 +392,8 @@ def table_control_inventory(envelope, authenticated_controls=None):
         yield from control_inventory(envelope, controls)
 
 
-def check_store_controls(store, kind, key, members, receipts, *, pins=None):
+def store_control_members(store, kind, key, members):
+    """Select the complete WAL control set bound to one physical envelope."""
     if kind not in ("wal_protection", "unlogged_protection"):
         raise ValueError("invalid voter storage mode")
     expected = {store / "wal.protection": kind}
@@ -411,22 +412,30 @@ def check_store_controls(store, kind, key, members, receipts, *, pins=None):
         if path not in members:
             raise ValueError("missing voter WAL control")
         item = members[path]
-        row = receipts[item["ref"]]
         if (
             item["format"] != "directory_manifest_artifact"
-            or row.get("status") == "unverified"
             or item["kind"] != control
             or "lsm_scope" in item
             or item["envelope"] != key["path"]
             or item["envelope_sha256"] != key["sha256"]
             or item["owner"] != key["owner"]
-            or row["object_id"] != receipts[key["ref"]]["object_id"]
-            or row["wrapping_key_id"] != receipts[key["ref"]]["wrapping_key_id"]
             or item.get("recovery_profile") != key.get("recovery_profile")
         ):
             raise ValueError("voter control differs from approved store")
+        yield path, item
+
+
+def check_store_controls(store, kind, key, members, receipts, *, pins=None):
+    for _, item in store_control_members(store, kind, key, members):
+        row = receipts[item["ref"]]
+        if (
+            row.get("status") == "unverified"
+            or row["object_id"] != receipts[key["ref"]]["object_id"]
+            or row["wrapping_key_id"] != receipts[key["ref"]]["wrapping_key_id"]
+        ):
+            raise ValueError("voter control differs from approved store")
         if pins is not None:
-            pins[control] = item["sha256"]
+            pins[item["kind"]] = item["sha256"]
     return members[store / "wal.protection"]["sha256"]
 
 

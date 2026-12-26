@@ -22,13 +22,16 @@ import stat
 from pathlib import Path
 
 from .authority import pin_file, read_bytes
+from .envelope_rotation import store_control_members
 from .evidence import (
     enrollment_envelopes,
     file_generation,
+    mutable_table_primary,
     pin_inventory_file,
     unique_fields,
 )
 from .generations import ReservedDirectories, current_generations, path_absent
+from .index_controls import WAL_CONTROLS, WAL_RECEIPTS
 from .key_dependency import quepaxa_package_digest, validate_wal_owner
 from .quepaxa import (
     Shard,
@@ -48,7 +51,12 @@ from .replica_directories import (
     replica_table_path,
     replica_wal_path,
 )
-from .retained_inventory import inventory, match_history_pin, table_sibling_snapshot
+from .retained_inventory import (
+    frozen_enrollment_markers,
+    inventory,
+    match_history_pin,
+    table_sibling_snapshot,
+)
 
 
 def _check_raft_directory(directory, files, observed, *, retained=False):
@@ -193,6 +201,21 @@ def _check_table_group(group, files, observed):
                 or name.startswith(("frozen-archive-", "change_journal"))
             ):
                 continue
+            # Frozen readers lock an empty sibling file for the lifetime of
+            # a cut. It is neither a store nor evidence of an enrolled key.
+            if name.endswith(".lease"):
+                _, role = replica_table_path(path.with_suffix(""))
+                info = path.lstat()
+                if (
+                    not role
+                    or not role["frozen"]
+                    or role["journal"]
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_size
+                ):
+                    raise ValueError("invalid frozen restart lease")
+                observed.add((path, file_generation(info)))
+                continue
             # Generation exchange leaves locks and an empty cleanup
             # directory behind. A pending cleanup can still retire a cut.
             prefix, sep, suffix = name.rpartition(".antfly-generation")
@@ -238,6 +261,9 @@ def _check_table_group(group, files, observed):
             else:
                 if name != "table-db" and path / "directory.key" not in files:
                     raise ValueError("unlisted restart table generation")
+                for marker in frozen_enrollment_markers(path):
+                    if path_absent(marker):
+                        raise ValueError("missing frozen restart enrollment")
                 pending.append(path)
 
 
@@ -253,6 +279,7 @@ class RestartFiles:
         self.scopes = {}
         self.loaded = {}
         self.packages = {}
+        self.frozen_controls = {}
         self.cache = {}
         for entry in scopes:
             if entry["audit"] != "retained-backup-keys":
@@ -276,6 +303,48 @@ class RestartFiles:
         if hashlib.sha256(data).hexdigest() != entry["report_sha256"]:
             raise ValueError("QuePaxa restart report differs from plan")
         return json.loads(data, object_pairs_hook=unique_fields), pins
+
+    def _frozen_wal(self, scope, directory, key, expect, observed):
+        """Recheck frozen controls without treating live WAL progress as drift."""
+        if scope not in self.frozen_controls:
+            base, copies, _ = self._scope(scope)
+            controls = {}
+            for item in copies.values():
+                if (
+                    item["format"] != "directory_manifest_artifact"
+                    or item["kind"] not in WAL_RECEIPTS
+                    or "lsm_scope" in item
+                ):
+                    continue
+                path = base / item["path"]
+                if path in controls:
+                    raise ValueError("duplicate restart WAL control")
+                controls[path] = item
+            self.frozen_controls[scope] = controls
+        controls = self.frozen_controls[scope]
+        mode = controls.get(directory / "wal.protection", {}).get("kind")
+        for path, item in store_control_members(directory, mode, key, controls):
+            expect(path, item["sha256"])
+        wal = directory / "wal"
+        if mode == "unlogged_protection":
+            expect(directory / "wal.log", None)
+        try:
+            info = wal.lstat()
+        except FileNotFoundError:
+            if mode != "unlogged_protection":
+                raise ValueError("missing frozen restart WAL") from None
+            observed.add((wal, None))
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid frozen restart WAL directory")
+        observed.add((wal, file_generation(info)))
+        if mode == "unlogged_protection":
+            if any(wal.iterdir()):
+                raise ValueError("unexpected restart WAL in unlogged store")
+            return
+        for name in WAL_CONTROLS:
+            if wal / name not in controls:
+                expect(wal / name, None)
 
     def _scope(self, scope):
         if scope not in self.loaded:
@@ -492,6 +561,11 @@ class RestartFiles:
                     _, table = replica_table_path(directory)
                     if table:
                         table_groups.add(directory.parents[table["table"].count("/")])
+                        primary = directory.parent if table["journal"] else directory
+                        if table["frozen"] and mutable_table_primary(primary):
+                            self._frozen_wal(
+                                use["scope_id"], directory, item, expect, observed
+                            )
                 if not use.get("retained") and "transfer_role" not in use:
                     covered.add((use["cluster"], use["voter"]))
                 if path.parts[-3:] == (
@@ -599,6 +673,8 @@ class RestartFiles:
         for path, expected in files.items():
             if expected is None:
                 if not path_absent(path):
+                    if path.name == "wal.log" or path.name in WAL_CONTROLS:
+                        raise ValueError("unexpected restart WAL control")
                     raise ValueError("unexpected restart selector or snapshot")
                 observed.add((path, None))
                 continue

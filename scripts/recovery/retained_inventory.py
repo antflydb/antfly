@@ -667,6 +667,21 @@ def inventory(raw):
     return copies
 
 
+def frozen_enrollment_markers(path):
+    """Return the physical enrollment files shared by audit and restart."""
+    if frozen_checkpoint(path):
+        if path.parent.name.endswith(".generation-images"):
+            return path / "manifest.bin", path / "generation-image.json"
+        return (path / "manifest.bin",)
+    if (
+        path.name.startswith("table-db.frozen-import-")
+        and mutable_table_primary(path)
+        and ".restore-stage-" not in path.name
+    ):
+        return (path.with_name(path.name + ".enrolled"),)
+    return ()
+
+
 def _retained_table_roles(groups, generations):
     for path in generations:
         frozen = True
@@ -676,36 +691,20 @@ def _retained_table_roles(groups, generations):
             and mutable_table_primary(path)
         ):
             group = path.parent
-            if ".restore-stage-" in path.name:
-                # Generation exchange keeps the source owner, but each
-                # physical pair needs its own keys and journal inventory.
-                frozen = path.name.startswith("table-db.frozen-import-")
-                required = (
-                    path / "directory.key",
-                    path / "change_journal/directory.key",
-                )
-            else:
-                marker = path.with_name(path.name + ".enrolled")
-                if marker not in generations:
-                    raise ValueError(f"missing frozen table enrollment: {path}")
-                required = enrollment_envelopes(marker)
         elif path.parent.parent in groups and frozen_checkpoint(path):
             group = path.parent.parent
-            marker = path / "manifest.bin"
-            required = enrollment_envelopes(marker)
-            if (
-                not required
-                or marker not in generations
-                or (
-                    path.parent.name.endswith(".generation-images")
-                    and path / "generation-image.json" not in generations
-                )
-            ):
-                raise ValueError(
-                    f"invalid or incomplete frozen table checkpoint: {path}"
-                )
         else:
             continue
+        markers = frozen_enrollment_markers(path)
+        if markers:
+            required = enrollment_envelopes(markers[0])
+            if not required or any(marker not in generations for marker in markers):
+                raise ValueError(f"incomplete frozen table enrollment: {path}")
+        else:
+            # Generation exchange keeps the source owner, but each
+            # physical pair needs its own keys and journal inventory.
+            frozen = path.name.startswith("table-db.frozen-import-")
+            required = path / "directory.key", path / "change_journal/directory.key"
         for index, envelope in enumerate(required):
             if envelope not in generations:
                 raise ValueError("missing retained table envelope")
