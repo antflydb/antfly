@@ -1615,3 +1615,51 @@ report SHA-256
 Changing each envelope digest and store ID separately caused all 96
 replays to fail. This covers the local fixture only. Hosted recovery and
 the engine's behavior during early table creation still need qualification.
+
+## December 26 retirement, authorization and backup memory checks
+
+- At `41c9c51629`, 54 volume cases passed. A capture is synced and
+  checked by streaming decryption into a local digest. Only the restore
+  step needs an encrypted rewindable spool. Both paths validate the tag,
+  archive identity and ciphertext receipt. Injected sync failure on the
+  last capture preserved all six original volumes. A local 128 MiB
+  capture reduced peak Python allocations from 3,161,474 to 2,103,707
+  bytes under tracemalloc. The previous live kind drill predates this
+  optimization.
+- At `4d8abf25cb`, 597 stopped-index tests passed. Detached runs need
+  the manifest for their lane and generation even if a sibling copy
+  has one. The six new missing-manifest cases failed before the fix.
+- At `34e18113c6`, 325 offline Google recovery and 106 fleet checks
+  passed. A partial listing or truncated metadata cannot establish that
+  all retained versions have been accounted for. Hosted IAM and KMS
+  behavior remain unverified.
+- At `a3245f6a8d`, the ranked retrieval regrant cases passed for encrypted
+  Raft and QuePaxa with CLI `6d7a4a1181e9`. A role assigned after token
+  issuance restricted a foreign source while an answer was in flight.
+  JSON and SSE withheld the answer even after immediate regrant. Further
+  denied requests made no model calls. The public row stayed readable.
+
+### Backup stream measurements on macOS arm64
+
+At `f193db4b5f`, the [focused targets](../../zig/BACKUPS.md#backup-stream-benchmark)
+ran on spiderbeetle with Zig 0.17.0, `-Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+Debug passed 13 tests with no skips or leaks. The 1,074,004,039-byte
+ReleaseFast workload previously failed to open the sparse reader within
+768 KiB. Reusing the cleared 256 KiB scan frame reduced the final fixed
+allocator offset to 528,472 bytes for 4,098 groups. Both encrypted trials
+checked every byte sequentially and then in reverse group order across
+the first AES key change. A separate 320 KiB regression checks that the
+cache starts cleared and is erased again on authentication failure.
+
+| File mode | Physical bytes | Write with sync | Sequential read and compare |
+| --- | ---: | ---: | ---: |
+| Plaintext | 1,074,004,039 | 369–479 ms | 76–90 ms |
+| AES-256-GCM | 1,074,086,312 | 493–534 ms | 448–452 ms |
+
+The encrypted index scan took 1.115 seconds in both trials. Reverse
+reads and comparisons took 761–765 ms. A separate invocation of test
+binary `4c23338ab511a4c5cae7d375ea4219f910dbf73bbd101c2482244173f66e7580`
+passed with maximum resident set size 3,588,096 bytes from macOS
+`/usr/bin/time -l`. This is a warm file codec comparison with a synthetic
+repeated payload. Clustered restore, index rebuild and SDK process
+memory require separate measurements.
