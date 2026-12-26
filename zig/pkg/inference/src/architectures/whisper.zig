@@ -284,6 +284,7 @@ fn encoderForwardOutput(
     profile.mark(cb, "positions");
 
     // 3. Encoder blocks.
+    const mlp_tiles = encoderFeedForwardStorage(config, if (comptime @import("build_options").enable_metal) linear_scope != null else false);
     for (0..config.encoder_layers) |layer| {
         const w = EncoderLayerWeights{
             .self_ln = try fetcher.norm(layer, "self_attn_layer_norm", &buf),
@@ -325,13 +326,19 @@ fn encoderForwardOutput(
         defer cb.free(after_attn.normed);
         profile.mark(cb, "out_proj");
 
-        const fc1_out = try w.fc1.apply(cb, after_attn.normed, total, d_model, ffn_dim);
-        defer cb.free(fc1_out);
-        const activated = try cb.gelu(fc1_out);
-        defer cb.free(activated);
-        profile.mark(cb, "fc1");
-        const fc2_out = try w.fc2.apply(cb, activated, total, ffn_dim, d_model);
-        profile.mark(cb, "fc2");
+        const fc2_out = if (try encoderFeedForwardTiles(cb, &w, after_attn.normed, total, d_model, ffn_dim, mlp_tiles)) |fused| fused: {
+            profile.mark(cb, "ffn");
+            break :fused fused;
+        } else unfused: {
+            const fc1_out = try w.fc1.apply(cb, after_attn.normed, total, d_model, ffn_dim);
+            defer cb.free(fc1_out);
+            const activated = try cb.gelu(fc1_out);
+            defer cb.free(activated);
+            profile.mark(cb, "fc1");
+            const out = try w.fc2.apply(cb, activated, total, ffn_dim, d_model);
+            profile.mark(cb, "fc2");
+            break :unfused out;
+        };
 
         cb.free(stream.sum);
         stream.sum = after_attn.sum;
@@ -364,6 +371,37 @@ fn encoderForwardOutput(
     const result = try cb.toFloat32(normed, allocator);
     profile.mark(cb, "readback");
     return result;
+}
+
+/// How the encoder's feed-forward pair may run on float16 tiles: the first
+/// projection's GELU in its store, the hidden rows in half precision for a
+/// checkpoint published in half precision (its reference runs them so), in
+/// F32 otherwise. ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS=1 or 0 picks
+/// the hidden storage for every checkpoint; ANTFLY_WHISPER_METAL_DISABLE_ENCODER_FFN_TILES=1
+/// runs the projections and the activation as separate kernels.
+fn encoderFeedForwardStorage(config: Config, dense_scope: bool) @FieldType(ops.DenseMlp2Request, "f16_tiles") {
+    if (!dense_scope or platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_ENCODER_FFN_TILES")) return .off;
+    const half = platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS", config.half_precision_checkpoint);
+    return if (half) .f16_hidden else .f32_hidden;
+}
+
+fn encoderFeedForwardTiles(cb: *const ComputeBackend, w: *const EncoderLayerWeights, normed: CT, rows: usize, d_model: usize, ffn_dim: usize, storage: @FieldType(ops.DenseMlp2Request, "f16_tiles")) !?CT {
+    if (storage == .off) return null;
+    const first_bias = w.fc1.b orelse return null;
+    const second_bias = w.fc2.b orelse return null;
+    return cb.denseMlp2(&.{
+        .input = normed,
+        .first_weight = w.fc1.w,
+        .first_bias = first_bias,
+        .second_weight = w.fc2.w,
+        .second_bias = second_bias,
+        .rows = rows,
+        .in_dim = d_model,
+        .hidden_dim = ffn_dim,
+        .out_dim = d_model,
+        .activation = .gelu,
+        .f16_tiles = storage,
+    });
 }
 
 /// A 1-D convolution as im2col plus one dense linear over the backend's
@@ -801,6 +839,25 @@ fn whisperMetalParallelRowKernels() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS");
 }
 
+pub const DecoderHostNormScope = if (@import("build_options").enable_metal) ?@import("../ops/metal_compute.zig").MetalCompute.HostVisibleLayerNormScope else void;
+
+/// A decoder step's layer norms take request slots in host-visible storage,
+/// as the encoder's do. A private slot is filled by a blit the caller waits
+/// for, and the wait drains the open frame: a float16 checkpoint's prompt
+/// made its 97 slots that way, one wait each, and spent 35 of its 50 ms
+/// (large-v3) waiting. ANTFLY_WHISPER_METAL_DISABLE_DECODER_HOST_NORM_SLOTS=1
+/// keeps private slots.
+pub fn beginDecoderHostNormScope(cb: *const ComputeBackend) DecoderHostNormScope {
+    if (comptime !@import("build_options").enable_metal) return {};
+    if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_DECODER_HOST_NORM_SLOTS")) return null;
+    return @import("../ops/metal_compute.zig").MetalCompute.beginHostVisibleLayerNormScope(cb);
+}
+
+pub fn endDecoderHostNormScope(scope: DecoderHostNormScope) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    if (scope) |value| value.deinit();
+}
+
 fn whisperMetalProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_WHISPER_METAL_PROFILE");
 }
@@ -839,6 +896,9 @@ const StepProfile = struct {
     in_place_kv: u32 = 0,
     device_choice: bool = false,
     planned_scope: bool = false,
+    /// ANTFLY_WHISPER_METAL_HOST_PROFILE=1: the marks do not flush, so each
+    /// bucket is the host's time encoding its ops while the device runs.
+    host_only: bool = false,
     totals: [std.enums.values(Bucket).len]u64 = @as([std.enums.values(Bucket).len]u64, @splat(0)),
 
     fn start(self: *StepProfile) void {
@@ -847,7 +907,7 @@ const StepProfile = struct {
 
     fn mark(self: *StepProfile, cb: *const ComputeBackend, bucket: Bucket) void {
         if (!self.enabled) return;
-        if (self.frame_active.*) cb.decoderRuntimeFlushActiveFrame() catch {};
+        if (self.frame_active.* and !self.host_only) cb.decoderRuntimeFlushActiveFrame() catch {};
         const now = platform.time.monotonicNs();
         self.totals[@backingInt(bucket)] += now -| self.last_ns;
         self.last_ns = now;
@@ -855,7 +915,7 @@ const StepProfile = struct {
 
     fn report(self: *const StepProfile, step: usize, rows: usize) void {
         if (!self.enabled) return;
-        std.debug.print("whisper_metal_step position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={} schedule={}", .{ step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope, self.assigned != null });
+        std.debug.print("whisper_metal_step host_only={} position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={} schedule={}", .{ self.host_only, step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope, self.assigned != null });
         for (std.enums.values(Bucket), 0..) |bucket, i| {
             std.debug.print(" {s}={d}us", .{ @tagName(bucket), self.totals[i] / std.time.ns_per_us });
         }
@@ -2317,7 +2377,8 @@ fn decodeBlockCached(
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
     }
-    var profile = StepProfile{ .enabled = frame.owns and !pipelined and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
+    const host_profile = platform.env.getenvBool("ANTFLY_WHISPER_METAL_HOST_PROFILE");
+    var profile = StepProfile{ .enabled = frame.owns and !pipelined and (whisperMetalProfileEnabled() or host_profile), .frame_active = &frame.owns, .host_only = host_profile };
     var attend_to_cache = start != 0;
     if (!pipelined) if (cache.native_program) |*program| {
         if (start == 0) profile.assigned = try program.beginInitial(tokens);
@@ -2362,7 +2423,7 @@ fn decodeBlockCached(
     // Hand the device each group of layers as it is encoded: a frame held
     // back until the whole step is encoded leaves the GPU idle meanwhile,
     // and an idle Apple GPU clocks down.
-    const stream_layers: usize = if (frame.owns and !pipelined and !profile.enabled) whisperMetalStreamLayers() else 0;
+    const stream_layers: usize = if (frame.owns and !pipelined and (!profile.enabled or profile.host_only)) whisperMetalStreamLayers() else 0;
     for (0..config.decoder_layers) |layer| {
         try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
         if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();

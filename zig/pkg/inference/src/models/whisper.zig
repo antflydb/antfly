@@ -35,6 +35,9 @@ pub const Config = struct {
     max_source_positions: u32 = 1500,
     max_target_positions: u32 = 448,
     scale_embedding: bool = false,
+    /// The checkpoint was published in half precision (`torch_dtype` or
+    /// `dtype` float16 or bfloat16), so its reference runs in it too.
+    half_precision_checkpoint: bool = false,
 
     // Token IDs
     bos_token_id: i32 = 50257,
@@ -95,6 +98,9 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     if (obj.get("scale_embedding")) |v| {
         if (v == .bool) config.scale_embedding = v.bool;
     }
+    for ([_][]const u8{ "torch_dtype", "dtype" }) |key| if (obj.get(key)) |v| {
+        if (v == .string) config.half_precision_checkpoint = std.mem.eql(u8, v.string, "float16") or std.mem.eql(u8, v.string, "bfloat16");
+    };
     if (obj.get("bos_token_id")) |v| if (jsonI32(v)) |val| {
         config.bos_token_id = val;
     };
@@ -166,9 +172,10 @@ fn metaI32(view: gguf_metadata.View, key: []const u8) ?i32 {
 test "parse whisper tiny config" {
     const allocator = std.testing.allocator;
     const json =
-        \\{"model_type": "whisper", "d_model": 384, "encoder_layers": 4, "decoder_layers": 4, "encoder_attention_heads": 6, "decoder_attention_heads": 6, "num_mel_bins": 80, "vocab_size": 51865}
+        \\{"model_type": "whisper", "d_model": 384, "encoder_layers": 4, "decoder_layers": 4, "encoder_attention_heads": 6, "decoder_attention_heads": 6, "num_mel_bins": 80, "vocab_size": 51865, "torch_dtype": "float32"}
     ;
     const config = try parseConfig(allocator, json);
+    try std.testing.expect(!config.half_precision_checkpoint);
     try std.testing.expectEqual(@as(u32, 384), config.d_model);
     try std.testing.expectEqual(@as(u32, 4), config.encoder_layers);
     try std.testing.expectEqual(@as(u32, 80), config.num_mel_bins);
@@ -178,9 +185,10 @@ test "parse whisper tiny config" {
 test "parse whisper large-v3 config" {
     const allocator = std.testing.allocator;
     const json =
-        \\{"model_type": "whisper", "d_model": 1280, "encoder_layers": 32, "decoder_layers": 32, "encoder_attention_heads": 20, "decoder_attention_heads": 20, "num_mel_bins": 128, "vocab_size": 51866}
+        \\{"model_type": "whisper", "d_model": 1280, "encoder_layers": 32, "decoder_layers": 32, "encoder_attention_heads": 20, "decoder_attention_heads": 20, "num_mel_bins": 128, "vocab_size": 51866, "torch_dtype": "float16"}
     ;
     const config = try parseConfig(allocator, json);
+    try std.testing.expect(config.half_precision_checkpoint);
     try std.testing.expectEqual(@as(u32, 1280), config.d_model);
     try std.testing.expectEqual(@as(u32, 128), config.num_mel_bins);
     try std.testing.expectEqual(@as(u32, 64), config.encoderHeadDim());

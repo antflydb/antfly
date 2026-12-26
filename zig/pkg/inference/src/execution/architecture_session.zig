@@ -5657,6 +5657,9 @@ pub const WhisperNativeDecoder = struct {
     fn stepWithImpl(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput) !whisper_arch.StepResult {
         if (self.encoded_position_pending) return error.FrameAlreadyActive;
         if (self.cb.backend.execution_control) |control| try control.check();
+        // Set on the backend itself, so a planned step's ops see it at flush.
+        const norm_scope = whisper_arch.beginDecoderHostNormScope(&self.cb.backend);
+        defer whisper_arch.endDecoderHostNormScope(norm_scope);
         const workspace: ?usize = if (self.cache.positions == 0 and tokens.len > 1) budget: {
             const base = if (self.base_permit) |*permit| permit else break :budget null;
             if (base.lease == null) break :budget null;
