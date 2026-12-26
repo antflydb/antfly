@@ -131,9 +131,13 @@ pub fn Features(comptime Hooks: type) type {
                 // A replacement page shares the decoder with pages already
                 // generating. Return to the scheduler between prefix chunks.
                 // Admission uses this same row bound for transient storage.
+                // A packed step holds at most 4,096 query rows, so the 0.8B
+                // Metal profile chunks too: a full page's prompt is 4,110
+                // rows, and a 16,384-token page's 16,398.
                 .prepared_prefill_chunk_rows = switch (profile) {
                     .cuda_lighton4b => 256,
                     .metal_lighton4b => 512,
+                    .metal_lighton08 => 1024,
                     else => 0,
                 },
                 .packed_shared_frame = !cuda,
@@ -433,8 +437,11 @@ test "LightOnOCR3 selected reader profiles retain admission ownership row caps a
         const expected_rows: u16 = switch (profile) {
             .cuda_lighton4b => 256,
             .metal_lighton4b => 512,
+            .metal_lighton08 => 1024,
             else => 0,
         };
+        // Every chunk, with a decode row for each other page, fits one packed step.
+        if (expected_rows != 0) try std.testing.expect(@as(usize, expected_rows) + selected.scheduling_rows <= 4096);
         try std.testing.expectEqual(expected_rows, selected.prepared_prefill_chunk_rows);
     }
 }
