@@ -8027,7 +8027,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const host = self.context_host orelse return .invalid_argument;
         const out = host.callWithCancellation(self.alloc, op, group_id, table_name.slice(), request.slice(), .fromAtomic(&callback.proposals_paused)) catch |err| {
             std.log.debug("context host call deferred op={d} group_id={d} error={s}", .{ op, group_id, @errorName(err) });
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(op, err);
         };
         defer self.alloc.free(out);
         return consume(consume_ctx, .fromSlice(out));
@@ -8051,7 +8051,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         port.enqueue(group_id, namespace.*, command.slice()) catch |err| {
             std.log.debug("artifact publication admission deferred group_id={d} error={s}", .{ group_id, @errorName(err) });
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         };
         return .ok;
     }
@@ -8062,7 +8062,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const enqueue = port.enqueue_tracked_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         enqueue(port.ptr, group_id, namespace.*, command.slice(), receipt) catch |err|
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         return .ok;
     }
 
@@ -8070,7 +8070,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         const port = self.artifact_publications orelse return .invalid_argument;
         const capture = port.acquire_work_fn orelse return .invalid_argument;
-        const token = capture(port.ptr, group_id) catch |err| return kernel_error_identity.statusFromError(err);
+        const token = capture(port.ptr, group_id) catch |err| return workerCallbackStatus(null, err);
         out.* = token orelse @splat(0);
         return .ok;
     }
@@ -8081,7 +8081,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         enqueue(port.ptr, group_id, namespace.*, command.slice(), token.*, receipt) catch |err|
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         return .ok;
     }
 
@@ -16606,6 +16606,100 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
             else => return err,
         };
         return;
+    }
+}
+
+const ContextOperation = @import("antfly_local_sources").storage_db_context_host_wire.Op;
+
+// Translate only after host routing, so an inbox can still be redirected
+// before dispatch. A stale work token must restart the bounded pipeline
+// without parking the document or acknowledging its replay cursor.
+fn workerCallbackStatus(context_op: ?u32, err: anyerror) abi.Status {
+    const status = kernel_error_identity.statusFromError(err);
+    if (status != .internal) return status;
+    if (context_op) |raw| {
+        const op = std.enums.fromInt(ContextOperation, raw) orelse return status;
+        switch (op) {
+            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .request, .topology => {
+                const operational = @import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
+                if (operational == error.DistributedQueryUnavailable or err == error.CatalogRoutingUnavailable)
+                    return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
+                return status;
+            },
+            .begin_work, .propose_work, .propose, .deliver => {},
+            else => return status,
+        }
+    }
+    return switch (err) {
+        error.ShardWorkChanged,
+        error.TableNotMounted,
+        error.PrefixChanged,
+        error.GroupLeaderUnavailable,
+        error.PreDispatchDecisionAdmissionUnavailable,
+        error.QuorumUnavailable,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted,
+        error.ConfigurationSealed,
+        => if (context_op != null) .context_dependency_not_owner else .not_leader,
+        else => status,
+    };
+}
+
+test "enrichment callback handoff issues neither a context plan nor an artifact work token" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Host = @import("context_host.zig").Host;
+    const Harness = struct {
+        fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64) ![]u8 {
+            return error.ShardWorkChanged;
+        }
+
+        fn acquire(_: *anyopaque, _: u64) !?abi.ArtifactWorkToken {
+            return error.PreDispatchDecisionAdmissionUnavailable;
+        }
+
+        fn unexpected(_: ?*anyopaque, _: abi.BorrowedBytes) callconv(.c) abi.Status {
+            unreachable;
+        }
+    };
+
+    var source = Source.init(std.testing.allocator, "", undefined, undefined);
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &source;
+    host.primitives.begin_work_fn = Harness.begin;
+    source.context_host = &host;
+    var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
+    const status = Source.contextCall(&callback, @backingInt(ContextOperation.begin_work), 7, .fromSlice("docs"), .fromSlice(""), null, Harness.unexpected);
+    try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(status));
+
+    source.artifact_publications = .{ .ptr = &source, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
+    const sentinel: abi.ArtifactWorkToken = @splat(17);
+    var out = sentinel;
+    try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&source, 7, &out)));
+    try std.testing.expectEqualSlices(u8, &sentinel, &out);
+}
+
+test "enrichment callback preserves work handoff across the storage owner ABI" {
+    const begin = @backingInt(ContextOperation.begin_work);
+    const lookup = @backingInt(ContextOperation.lookup);
+    for ([_]anyerror{
+        error.ShardWorkChanged,         error.TableNotMounted,                         error.PrefixChanged,
+        error.GroupLeaderUnavailable,   error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable,
+        error.ReadSlotUnavailable,      error.PayloadUnavailable,                      error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted, error.ConfigurationSealed,
+    }) |err| {
+        try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(workerCallbackStatus(begin, err)));
+        try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(workerCallbackStatus(null, err)));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.TopologyChanged, error.ConcurrencyUnavailable, error.CatalogRoutingUnavailable }) |err|
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, kernel_error_identity.statusToError(workerCallbackStatus(lookup, err)));
+    try std.testing.expectEqual(kernel_error_identity.statusFromError(error.ConnectionReset), workerCallbackStatus(@backingInt(ContextOperation.propose_work), error.ConnectionReset));
+    for ([_]anyerror{ error.Canceled, error.OutOfMemory, error.RowPolicyDenied, error.ArtifactCatalogDrift, error.UnknownVoter, error.UnsupportedRaftBatchProtocolVersion }) |err| {
+        const expected = kernel_error_identity.statusFromError(err);
+        try std.testing.expectEqual(expected, workerCallbackStatus(begin, err));
+        try std.testing.expectEqual(expected, workerCallbackStatus(lookup, err));
+        try std.testing.expectEqual(expected, workerCallbackStatus(null, err));
     }
 }
 
