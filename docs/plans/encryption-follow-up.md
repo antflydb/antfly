@@ -1509,3 +1509,28 @@ response selection tests passed. A loopback OpenSSL session with a
 CA-signed ML-DSA-87 leaf, SecP384r1MLKEM1024 and AES-256-GCM confirmed
 selection and omission with the updated client. Full CLI relay and
 hosted qualification remain open.
+
+### Exact policy removal and fleet recovery preflight
+
+Initial row-filter inserts and exact removals check the durable subject
+and table prefix inside the write transaction. Duplicate predicates
+block local reopen and portable seed admission. A lost deletion reply
+is reconciled before a same-value set can be accepted. When readback
+also fails, an exact deletion retry must resolve the outstanding change.
+Authorization management reads copy their results under the manager's
+snapshot lease and release the copies with the owning allocator.
+
+The stripped Debug storage and user-manager suites passed 83 tests with
+no skips or leaks. Cases included a lost deletion acknowledgement with
+and without readback, a refused deletion, same-value restoration, stale
+insert and delete, duplicate policy records and empty wildcard inputs.
+The HTTP architecture checks passed 64 tests and 52 subtests. Runtime
+coverage of the changed endpoints still requires a rebuilt CLI.
+
+Fleet rotation preflight now rejects invalid native operation and file
+IDs and key references before changing any member. Cancellation must
+account for pending members and agree with the native copy outcome.
+Retirement checks reject conflicting retained formats, misplaced key
+claims and conflicting S3 archive identities. Both retirement suites
+passed all 2,781 tests with the existing local CLI and embedded library.
+These offline results do not establish hosted recovery readiness.

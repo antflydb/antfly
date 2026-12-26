@@ -5359,6 +5359,17 @@ def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
         retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))
 
 
+def test_retirement_never_reinterprets_a_managed_archive_as_a_plain_stream():
+    args = SimpleNamespace(retiring_keys={"historical-field-key"})
+    stream = dict(format="afe", wrapping_key_id="current")
+    assert (
+        retention.retirement_result(args, stream, stream)["status"]
+        == "verified_other_key"
+    )
+    result = retention.retirement_result(args, {"format": "managed_afe"}, stream)
+    assert result == {"status": "unverified", "reason": "verification_failed"}
+
+
 def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports():
     tables = [
         dict(

@@ -189,6 +189,39 @@ def raft_directory_ciphers(copy):
     return frozenset(suites), manifest["unverified_checkpoints"] == 0
 
 
+# These claims are meaningful only at the level that decodes them. In
+# particular, a provider projection must not silently discard an additional
+# application key or a second set of managed table descriptors.
+SINGLE_KEY_FIELDS = frozenset({"wrapping_key_id", "key_dependency"})
+TABLE_KEY_FIELDS = frozenset(
+    {"file_wrapping_key_id", "field_wrapping_key_id", "key_dependencies"}
+)
+COMPONENT_FIELDS = (
+    SINGLE_KEY_FIELDS
+    | TABLE_KEY_FIELDS
+    | {
+        "data_key_id",
+        "wrappers",
+        "native_primaries",
+        "tables",
+        "managed_tables",
+        "ordinary_tables",
+    }
+)
+
+
+def _check_component_fields(row, allowed):
+    if not (COMPONENT_FIELDS - allowed).isdisjoint(row):
+        raise ValueError("unexpected key claim outside its retained component")
+
+
+def _check_leaf(row, *, table=False):
+    # A nested primary is an envelope only, never an independent journal
+    # inventory. Its outer artifact must account for any recovery components.
+    check_nested_dependencies(None, row)
+    _check_component_fields(row, TABLE_KEY_FIELDS if table else SINGLE_KEY_FIELDS)
+
+
 def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
@@ -245,6 +278,14 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         or fmt in RAFT_WRAPPER_ROLES
         or fmt == "native_repository"
     )
+    allowed = {"wrappers"} if wrapped else set(SINGLE_KEY_FIELDS)
+    if fmt == "managed_afe":
+        allowed.update(("tables", "ordinary_tables"))
+    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        allowed.add("native_primaries")
+    elif fmt in ARTIFACT_ROOTS:
+        allowed.add("data_key_id")
+    _check_component_fields(copy, allowed)
     if (
         ("wrappers" in copy) != wrapped
         or ("wrapping_key_id" in copy) == wrapped
@@ -256,6 +297,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         wrappers = evidence_rows(copy["wrappers"])
         if not wrappers:
             raise ValueError("missing retained wrappers")
+        for row in wrappers:
+            _check_leaf(row)
         descriptors = {}
         if fmt in RAFT_COHORT_COMPONENTS:
             descriptors = cohort_descriptors(copy)
@@ -327,6 +370,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if pairs and envelope is None:
                 raise ValueError("missing managed archive stream descriptor")
             for table in tables:
+                _check_leaf(table, table=True)
                 pair = pairs.get(table["table"], {})
                 add(
                     "file",
@@ -344,6 +388,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             for row in copy["native_primaries"]:
+                _check_leaf(row)
                 inner, classified = native_primary_ciphers(row)
                 add(
                     "primary",
@@ -507,6 +552,15 @@ def s3_dependencies(copy, check_ciphers):
     fmt = copy.get("format", "afe")
     validate_archive_metadata(fmt, copy)
     check_nested_dependencies(fmt, copy)
+    allowed = set(SINGLE_KEY_FIELDS)
+    if fmt == "managed_afe":
+        allowed.update(("tables", "ordinary_tables", "managed_tables"))
+    _check_component_fields(copy, allowed)
+    if (
+        copy.get("stream_id", copy.get("object_id")) != copy.get("object_id")
+        or copy.get("archive_cipher", copy["cipher"]) != copy["cipher"]
+    ):
+        raise ValueError("conflicting S3 archive identity or cipher")
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],
@@ -640,6 +694,8 @@ def validate_root_evidence(row):
 def retirement_result(args, copy, evidence):
     retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
     try:
+        if "format" in evidence and evidence["format"] != copy["format"]:
+            raise ValueError("retained evidence differs from inventory format")
         row = {"format": copy["format"], **evidence}
         if getattr(args, "require_key_descriptors", False):
             require_descriptors(row)

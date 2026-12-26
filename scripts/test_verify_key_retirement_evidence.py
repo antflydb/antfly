@@ -278,6 +278,35 @@ def test_s3_requires_complete_managed_table_evidence(retirement, change):
     assert rejected == ["s3"]
 
 
+@pytest.mark.parametrize(
+    ("audit", "nested", "claim"),
+    [
+        ("local", False, {"managed_tables": [{"file_wrapping_key_id": "old"}]}),
+        ("local", False, {"data_key_id": "old"}),
+        ("local", False, {"field_wrapping_key_id": "old"}),
+        ("s3", False, {"wrappers": [{"wrapping_key_id": "old"}]}),
+        ("s3", False, {"native_primaries": [{"wrapping_key_id": "old"}]}),
+        ("s3", False, {"stream_id": "ab" * 16, "object_id": "cd" * 16}),
+        ("s3", False, {"archive_cipher": "unknown"}),
+        ("s3", True, {"wrapping_key_id": "old"}),
+        ("s3", True, {"key_dependency": {"key_reference": "old"}}),
+        ("s3", True, {"restore_spools": {"scope": {"wrapping_key_id": "old"}}}),
+    ],
+)
+def test_retirement_rejects_key_claims_outside_their_component(
+    retirement, audit, nested, claim
+):
+    _, reports, write, now = retirement
+    copy = reports[audit]["copies"][0]
+    target = copy["managed_tables"][0] if nested else copy
+    target.update(claim)
+    checked = evidence.reconcile(write(), lambda: now)
+    assert checked["status"] == evidence.UNVERIFIED
+    assert [
+        row["id"] for row in checked["scopes"] if row["status"] == "unverified"
+    ] == [audit]
+
+
 def test_s3_key_only_audit_accepts_managed_tables_without_cipher_evidence(retirement):
     plan, reports, write, now = retirement
     scope = next(s for s in plan["scopes"] if s["id"] == "s3")
