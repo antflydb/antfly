@@ -1199,3 +1199,29 @@ func TestDiscoveryRejectsRepeatedContinuation(t *testing.T) {
 		t.Fatal("counted the same page repeatedly")
 	}
 }
+
+func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		calls := 0
+		rows, err := inventoryUnits(map[string]any{"fields": []string{"provenance.method"}}, true, func(body map[string]any) ([]map[string]any, error) {
+			calls++
+			row := scanPageForTest()
+			if changed {
+				row["text"] = "different text"
+			}
+			if calls == 1 {
+				delete(row, "text")
+				delete(object(row["provenance"]), "grounded_page_json")
+			}
+			return []map[string]any{{"_source": row}}, nil
+		})
+		if err != nil || len(rows) != 1 || calls != 2 {
+			t.Fatalf("inventory: %d %v", calls, err)
+		}
+		src := object(rows[0]["_source"])
+		p := object(src["provenance"])
+		if (object(p["quality"])["status"] == "accepted") == changed || p["ocr_output_quality"] != nil || p["grounded_page_json"] != nil || src["text"] != nil {
+			t.Fatal("incorrect or unfiltered scan evidence")
+		}
+	}
+}

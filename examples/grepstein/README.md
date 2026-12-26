@@ -1918,6 +1918,16 @@ completed reader call. A visible stamp or a caption cannot confirm the
 other text on the scan. A correction preserves the OCR attempt count,
 including zero. Publish or discard edits before verifying the indexed text.
 
+For fresh `v3_preserved` processing, eligible hidden layers can cost one
+additional full-page grounding read. Antfly preserves the PDF text and
+citation spans. Only a matching independent literal can produce an
+`embedded_text_proof`. Qualification checks the page, PDF, text, pinned
+reader and grounding receipt together. A matching receipt only resolves
+the hidden-layer flag. Check every other hold, including a difference
+with either frozen generation. Inspecting a saved publication does not
+initiate inference or grant human verification. An old publication
+without proof still needs review or explicit fresh processing.
+
 `literal_comparison_unsupported` means the comparator could not safely
 interpret a transcript. This requires manual comparison even when all
 three strings match. A confirmed loss against the other reference retains

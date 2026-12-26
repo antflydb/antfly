@@ -465,11 +465,46 @@ page-policy extractions with partial semantic coverage, non-text visuals,
 at least one invisible run, at least half of all runs invisible and more
 fallback than directly mapped glyphs. One visible stamp can account for
 half the runs or add a few direct mappings without validating the scan.
-When the reader runs but the system keeps the native text
-(`completed_embedded_preferred`), the OCR task is partial. A generated
-description supplies no literal proof. A native-only page keeps its OCR
-task `not_applicable`. This signal does not schedule another reader call. Check the visible page before
-verifying a transcript. A complete native literal page uses the same repair
+
+### Automatic corroboration
+
+On fresh extraction, content-aware auto OCR with a pinned Antfly reader and
+the grounding prompt schedules one primary full-page read for an otherwise
+usable suspect layer. The reader sees the raster without the native
+transcript. The native extraction must be complete, with resolved glyphs,
+all runs emitted, positioned and ordered, no unrendered annotations and
+no native table payload. Short and damaged pages keep their ordinary
+fallback and recovery paths. A native-only producer makes no new calls.
+
+Keep the PDF transcript, spans and attribution even on disagreement.
+Compare the independent literal blocks before stamp repair, numeric
+merging, recovery or comparison with a frozen witness. Captions cannot
+support a literal match. Require complete, warning-free output from
+the pinned reader, acceptable text quality on both sides, and confidence
+of at least 0.70 if reported. Conflicting or composite attribution cannot
+corroborate the page. Plain lines must match in order, including digits,
+case and punctuation. Allow blank lines, outer spaces, CRLF and straight
+versus curly quotes. Require exact bytes for tabs, double spaces, pipes,
+backticks or angle-bracket markup. Frozen comparisons keep their own
+rules.
+
+Store a versioned `ocr_output_quality.embedded_text_proof` in the unit
+fingerprint. Bind it to the PDF digest, page number, pinned reader and
+SHA-256 digests of the native text, independent literal and grounding
+frame. The receipt does not store another transcript. A match retains
+`pdf_text`, `completed_embedded_preferred`, `ocr_attempted: true` and
+`ocr_used: false`. It clears only the hidden-layer hold. Detector omissions,
+redactions, conflicting witnesses and other quality checks remain in force.
+This is machine evidence and cannot set human verification.
+
+An attempted read without matching proof leaves the retained text under
+review with partial OCR. Disagreement alone cannot trigger crop recovery
+or substitute a prior transcript. A native-only page keeps its OCR task
+`not_applicable`. Inspection and incomplete-only resume of completed
+pages do not initiate corroboration. Existing generations keep their
+identity. Use explicit fresh processing to obtain new evidence.
+
+Check the visible page before verifying a transcript. A complete native literal page uses the same repair
 transaction and digest guards as a page with an OCR attempt. This includes
 a native page marked `skipped_covered` when the router kept its text and
 skipped the reader. Frozen transcripts can still disagree with that text.

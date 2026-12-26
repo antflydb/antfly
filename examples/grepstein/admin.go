@@ -732,7 +732,8 @@ func inventoryUnits(body map[string]any, corrected bool, query func(map[string]a
 			method, _ := prov["method"].(string)
 			status, _ := object(prov["quality"])["status"].(string)
 			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
-			return needsAlternate(method, status, outcome)
+			trigger, _ := prov["ocr_trigger_reasons"].(string)
+			return needsAlternate(method, status, outcome) || needsScanProof(method, status, trigger)
 		}) {
 			withGrounding = true
 			continue
@@ -771,6 +772,7 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		delete(src, "text")
 		return nil
 	}
+	receipt, _ := prov["ocr_output_quality"].(string)
 	crop := reviewCrop(prov)
 	delete(prov, "ocr_output_quality")
 	// Only copy the bounded, marked crop. Discard unsolicited projections.
@@ -782,15 +784,32 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		delete(prov, "grounded_page_json")
 		return nil
 	}
-	checkInventoryReading(src)
+	defer checkInventoryReading(src)
 	quality := object(prov["quality"])
-	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" {
+	if (native != nil || prov["ocr_trigger_reasons"] == "unverified_text_layer") && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" {
 		raw, err := json.Marshal(native)
 		var layer nativeLayer
 		if err != nil || json.Unmarshal(raw, &layer) != nil {
 			return errors.New("invalid native layer diagnostics")
 		}
-		if layer.unverified() {
+		if layer.unverified() || prov["ocr_trigger_reasons"] == "unverified_text_layer" {
+			tasks := object(prov["tasks"])
+			if layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
+				prov["extraction_status"] == "completed_embedded_preferred" && prov["ocr_trigger_reasons"] == "unverified_text_layer" {
+				text, _ := src["text"].(string)
+				var evidence struct {
+					alternateEvidence
+					PDF  string `json:"source_sha256"`
+					Page int    `json:"page_number"`
+				}
+				// Keep the large grounding out of the metadata round trip.
+				evidence.Grounding, _ = prov["grounded_page_json"].(string)
+				delete(prov, "grounded_page_json")
+				raw, err := json.Marshal(prov)
+				if err == nil && json.Unmarshal(raw, &evidence) == nil && evidence.scanConfirmed(receipt, evidence.Page, evidence.PDF, text) {
+					return nil
+				}
+			}
 			quality["status"] = "needs_review"
 			quality["reasons"] = []string{"unverified_text_layer"}
 		}
@@ -893,7 +912,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		first, _ := object(src["metadata"])["page_start"].(float64)
 		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.method", "provenance.ocr_attempted", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
 		if p.units == correctedUnits {
-			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
+			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons", "provenance.source_sha256")
 		}
 		units, e := inventoryUnits(children, p.units == correctedUnits, query)
 		if publicationFailed(e) {
