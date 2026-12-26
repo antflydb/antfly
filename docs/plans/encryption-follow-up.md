@@ -1044,3 +1044,36 @@ The focused artifact port test passed on spiderbeetle with zero leaks.
 It simulates cancellation inside discovery and repeats the call after
 close. The architecture checks passed 183 tests and 863 subtests.
 The linked owner suite requires a larger build host than spiderbeetle.
+
+The stripped Debug privacy build completed all 38 steps on spiderbeetle.
+Its three runners reported 2, 213 and 97 passes with no skips or leaks.
+The focused context host test exercised cancellation during planning and
+submission and passed. The linked owner tests passed type checking only.
+
+### Large recovery evidence fields
+
+The shared JSON receipt hasher escapes strings in 16,384-code-point
+chunks, including object keys. It retains the previous sorted ASCII
+encoding, compact separators and rejection of non-finite values.
+The digest tests compare against `json.dumps`, including nested repeated
+values, split surrogate pairs and escaped control characters.
+
+On local Python 3.12.11, one comparison against the previous streaming
+encoder at `4b77762405` measured the following peak traced allocations.
+The input was already decoded. Each pair produced identical SHA-256
+receipts. CPU time was measured separately with tracing off.
+
+| Input | Previous peak bytes | New peak bytes | Previous CPU ms | New CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| One 16 MiB ASCII field | 16,911,973 | 49,959 | 31.57 | 27.22 |
+| One field with 4,194,304 four-byte Unicode characters | 50,466,445 | 459,578 | 33.16 | 30.83 |
+| 16,384 rows with an integer ID and 1 KiB ASCII field | 6,342 | 3,114 | 46.55 | 46.67 |
+
+Sorting still uses memory proportional to object width. These measurements
+cover only evidence hashing. They exclude archive decoding, database
+restore, CLI output buffering and JSON parsing.
+
+The digest, rolling, GCS and local restore, retirement and managed
+lifecycle suites passed 2,901 tests with the local embedded Python SDK,
+CLI `6d7a4a1181e9` and library `09083e75f644`. Provider calls were
+simulated. The binaries predate the storage owner cancellation changes.

@@ -83,23 +83,63 @@ def audit_timestamp():
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def canonical_json_sha256(value):
-    """Hash the existing sorted ASCII JSON representation incrementally.
+_JSON_ENCODER = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+)
+_STRING_CHARS = 16 * 1024
 
-    The encoder still sorts each object and can emit a whole string token.
-    Bound the additional byte copy even for a single large document field.
-    """
-    encoder = json.JSONEncoder(
-        sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
+
+def _hash_json_string(update, text):
+    # ASCII JSON escapes each code point independently. Keep the enclosing
+    # quotes only once, even for surrogate pairs split across chunks.
+    if len(text) <= _STRING_CHARS:
+        update(_JSON_ENCODER.encode(text).encode("ascii"))
+        return
+    update(b'"')
+    for start in range(0, len(text), _STRING_CHARS):
+        quoted = _JSON_ENCODER.encode(text[start : start + _STRING_CHARS])
+        update(memoryview(quoted.encode("ascii"))[1:-1])
+    update(b'"')
+
+
+def _hash_json(update, value, active):
+    if isinstance(value, str):
+        _hash_json_string(update, value)
+        return
+    if not isinstance(value, (dict, list, tuple)):
+        update(_JSON_ENCODER.encode(value).encode("ascii"))
+        return
+    identity = id(value)
+    if identity in active:
+        raise ValueError("Circular reference detected")
+    active.add(identity)
+    if isinstance(value, dict):
+        update(b"{")
+        for index, (key, child) in enumerate(sorted(value.items())):
+            if index:
+                update(b",")
+            if not isinstance(key, str):
+                if key is not None and not isinstance(key, (int, float)):
+                    raise TypeError("invalid JSON object key")
+                key = _JSON_ENCODER.encode(key)
+            _hash_json_string(update, key)
+            update(b":")
+            _hash_json(update, child, active)
+        update(b"}")
+    else:
+        update(b"[")
+        for index, child in enumerate(value):
+            if index:
+                update(b",")
+            _hash_json(update, child, active)
+        update(b"]")
+    active.remove(identity)
+
+
+def canonical_json_sha256(value):
+    """Hash sorted ASCII JSON with bounded string escaping and per-object sorting."""
     digest = hashlib.sha256()
-    chunk = 64 * 1024
-    for token in encoder.iterencode(value):
-        if len(token) <= chunk:
-            digest.update(token.encode("ascii"))
-        else:
-            for start in range(0, len(token), chunk):
-                digest.update(token[start : start + chunk].encode("ascii"))
+    _hash_json(digest.update, value, set())
     return digest.hexdigest()
 
 
