@@ -1122,7 +1122,14 @@ const ObserverKey = struct {
 /// owner can destroy its callback context immediately after unregister returns.
 pub const ReclaimerFn = *const fn (context: *anyopaque, target_bytes: u64) u64;
 
-const ReadTrimFn = *const fn (context: *anyopaque, target_bytes: u64, write_epoch: u64) u64;
+// A pressure episode can begin without a write, and can overlap the
+// post-ingest pass. Each pass needs a stable, independent access cutoff.
+pub const ReadTrimPass = struct {
+    id: u64,
+    kind: enum { post_ingest, pressure } = .post_ingest,
+};
+
+const ReadTrimFn = *const fn (context: *anyopaque, target_bytes: u64, pass: ReadTrimPass) u64;
 
 const ReclaimerSlot = struct {
     identity: u64 = 0,
@@ -1527,7 +1534,7 @@ test "storage io reservations preserve replay and interactive progress under che
 pub const ResourceManager = struct {
     serving_wal: ServingWalMemory = .{},
     trace_budgeted: bool = false,
-    requested: [slice_count]std.atomic.Value(u64) = @splat(.init(0)),
+    requested: [slice_count]@import("antfly_platform").atomic.Value(u64) = @splat(.init(0)),
     lifetimes: Lifetime.Ledger = .{},
     ordinal_maps: @import("ordinal_map_budget.zig").Budget = .{},
     // Scheduling hint only. Includes finished builders until handoff or
@@ -1570,7 +1577,7 @@ pub const ResourceManager = struct {
     dense_search_waiters: DenseSearchWaiters = .{},
     // All writers hold dense_search_admission_mutex. Pinned scans can
     // sample contention without taking that mutex at every leaf.
-    dense_search_queued_queries: std.atomic.Value(u64) = .init(0),
+    dense_search_queued_queries: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_search_peak_queued_queries: u64 = 0,
     dense_search_admissions: u64 = 0,
     dense_search_waits: u64 = 0,
@@ -1594,6 +1601,7 @@ pub const ResourceManager = struct {
     file_lock: std.atomic.Mutex = .unlocked,
     rss_trim: bool = false,
     rss_next_ns: u64 = 0,
+    rss_episode_ns: u64 = 0,
     rss_left: u64 = 0,
     rss_armed: bool = true,
     rss_misses: u8 = 0,
@@ -2314,6 +2322,7 @@ pub const ResourceManager = struct {
         if (debt == 0) return ledger.skip(.trim_below);
         if (self.rss_armed) {
             self.rss_armed = false;
+            self.rss_episode_ns = now;
             self.rss_left = @min(debt, cache_soft / 8);
             self.rss_misses = 0;
         }
@@ -2321,6 +2330,7 @@ pub const ResourceManager = struct {
         var calls: u8 = read_trim_step / trim_chunk_bytes;
         const freed = self.reclaimToTarget(.lsm_block_table_cache, 0, .{
             .epoch = epoch,
+            .pressure_episode = self.rss_episode_ns,
             .limit = @min(self.rss_left, anonymous - target, read_trim_step),
             .remaining_calls = &calls,
         });
@@ -2402,6 +2412,7 @@ pub const ResourceManager = struct {
 
     const Trim = struct {
         epoch: u64,
+        pressure_episode: ?u64 = null,
         limit: u64,
         remaining_calls: ?*u8 = null,
 
@@ -2452,7 +2463,11 @@ pub const ResourceManager = struct {
             const bytes = if (guard.remaining_calls) |left| blk: {
                 const callback = invocation.trim_during_reads orelse break;
                 left.* -= 1;
-                break :blk callback(invocation.context, chunk, guard.epoch);
+                const pass: ReadTrimPass = if (guard.pressure_episode) |start|
+                    .{ .kind = .pressure, .id = start }
+                else
+                    .{ .id = guard.epoch };
+                break :blk callback(invocation.context, chunk, pass);
             } else reclaim(invocation.context, chunk);
             released +|= bytes;
             if (bytes == 0 or released >= target or (bytes < chunk and invocation.trim == null and guard.remaining_calls == null)) break;
@@ -6983,7 +6998,7 @@ test "post-ingest trim makes bounded progress through a steady stream of readers
         fn unsafe(_: *anyopaque, _: u64) u64 {
             @panic("ordinary pressure callback during foreground queries");
         }
-        fn cold(raw: *anyopaque, target: u64, _: u64) u64 {
+        fn cold(raw: *anyopaque, target: u64, _: ReadTrimPass) u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             const amount = @min(target, self.bytes);
@@ -7068,6 +7083,40 @@ test "post-ingest trim makes bounded progress through a steady stream of readers
     try std.testing.expectEqual(0, manager.trimForAnonymousAt(20 * second, 9 * step));
 }
 
+test "post-ingest trim makes bounded progress in successive pressure episodes without writes" {
+    const Cache = @import("lsm_backend/cache.zig").Cache;
+    const alloc = std.testing.allocator;
+    const second = std.time.ns_per_s;
+    const mib = 1024 * 1024;
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = mib } });
+    defer manager.deinit(alloc);
+    manager.rss_trim = true;
+    var cache = Cache.init(alloc, mib);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    for (0..16) |i| {
+        var block = try cache.putRunTableBlock("reopen", 1, 1, i, 4, try alloc.dupe(u8, "data"));
+        block.release();
+    }
+    const initial = cache.currentBytes();
+    manager.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes = initial;
+    try std.testing.expectEqual(0, manager.trimEpoch());
+    try std.testing.expect(manager.trimForAnonymousAt(10 * second, 2 * mib) > 0);
+    try std.testing.expect(cache.currentBytes() < initial);
+    // Refill and re-touch every block. The same episode must not chase
+    // them, but a new one must be able to establish its own cold cutoff.
+    for (0..16) |i| {
+        var block = cache.retainRunTableBlock("reopen", 1, 1, i, 4) orelse
+            try cache.putRunTableBlock("reopen", 1, 1, i, 4, try alloc.dupe(u8, "data"));
+        block.release();
+    }
+    try std.testing.expectEqual(initial, cache.currentBytes());
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(11 * second, 2 * mib));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(12 * second, mib / 2));
+    try std.testing.expect(manager.trimForAnonymousAt(13 * second, 2 * mib) > 0);
+    try std.testing.expect(cache.currentBytes() < initial);
+}
+
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
     const Owner = struct {
         manager: *ResourceManager,
@@ -7108,7 +7157,7 @@ test "post-ingest trim shares one cold block budget across idle and active servi
         fn unsafe(_: *anyopaque, _: u64) u64 {
             @panic("cold eviction must protect the active working set");
         }
-        fn cold(raw: *anyopaque, target: u64, _: u64) u64 {
+        fn cold(raw: *anyopaque, target: u64, _: ReadTrimPass) u64 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.manager.observeUsage(.lsm_block_table_cache, &self.bytes, self.bytes - target);
             return target;

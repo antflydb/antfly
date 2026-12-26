@@ -10275,7 +10275,12 @@ pub const DataServer = struct {
             // when there is no room for the third.
             const required: usize = if (lane == .maintenance) 2 else 1;
             if (lane == .maintenance and self.provisioned_storage.resource_manager.monitorFilePressure()) {
-                slot.* = runtime.acquireWorkers(.{ .capacity = required + 1 }) catch |err| switch (err) {
+                slot.* = runtime.acquireWorkers(.{
+                    .capacity = required + 1,
+                    // Store reports start lazily. Leave their slot available
+                    // when maintenance wins the race to start first.
+                    .leave_free = if (self.store_report_worker_lease == null) 1 else 0,
+                }) catch |err| switch (err) {
                     error.WorkerCapacityExceeded => null,
                     else => return err,
                 };
@@ -49272,7 +49277,15 @@ fn consumerTests() type {
                 .listener_cfg = undefined,
             };
             defer server.deinit();
+            // Start maintenance before the first report, with just enough
+            // slots for the two mandatory workers and the report worker.
+            server.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(server.alloc, .{ .lane_limits = .{ .worker_capacity = 3 } });
+            server.backend_runtime = server.owned_backend_runtime.?.ptr();
+            server.provisioned_storage.resource_manager.lifetimes.io_signal = true;
             const io = try server.ensureBackgroundWorkerIo(.maintenance);
+            _ = try server.ensureBackgroundWorkerIo(.store_report);
+            try std.testing.expectEqual(2, server.maintenance_worker_lease.?.capacity);
+            try std.testing.expectEqual(3, server.backend_runtime.?.laneStats().reserved_workers);
             var release: std.Io.Event = .unset;
             const Worker = struct {
                 fn run(task_io: std.Io, event: *std.Io.Event) void {
