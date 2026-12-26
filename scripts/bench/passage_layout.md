@@ -14,8 +14,11 @@ snapshot ordinal ranges bypasses both policies. The cache shares resolved
 vector IDs across authorized selections of the same pinned primary snapshot
 and index.
 Each aligned window holds up to 1,920 IDs and 240 bytes of validity bits in
-the existing 16 KiB slot. Sparse selections spanning more than eight ordinals
-per requested ID or more than 2,048 windows use compact selection pages.
+the existing 16 KiB slot. On Linux, a selection spanning more than 16
+ordinals per requested ID or more than 2,048 windows at the default
+budget uses compact selection pages. The first successful lookup of at
+least 120 positions in an aligned window can fill a vacant slot. A
+replacement still needs reuse. Publication rechecks vacancy after I/O.
 Missing mappings still require primary proof. No page stores a permission
 decision or extends the lifetime of a snapshot.
 
@@ -76,17 +79,50 @@ measure warm filtering on generated data. The default keeps the existing
 cache ceiling and snapshot proof. First-pass latency after a full
 replacement build needs separate measurement.
 
+### Same-tree window comparison
+
+The Linux policy was selected on a 3,901,463-row four-bit cosine index at
+v0.3.x revision `93f10f50b1`. The test used four virtual CPUs, 8 GiB RAM
+and 6,000 read IOPS. Each process reopened the same tree on the same VM,
+ran two timed passes of 408 tenant-scoped searches, waited 60 seconds and
+profiled a third pass. The guest page cache survived process restarts.
+
+| Policy in execution order | First p95 (ms) | Repeat p95 (ms) | Profiled mapping hit rate |
+| --- | ---: | ---: | ---: |
+| Both switches off | 977 | 888 | 58.0% |
+| Expanded windows and first fill | 396 | 150 | 93.1% |
+| Also allow the three-position cursor | 317 | 215 | 95.4% |
+| Also allow the three-position cursor | 399 | 163 | 95.4% |
+| Expanded windows and first fill | 489 | 242 | 93.1% |
+| Both switches off | 499 | 279 | 62.4% |
+
+All 7,344 responses preserved candidate and projection order. Compared
+with the previous policy, paired p95 fell 37% on first passes and 62%
+on repeats. Resampling the 90 original questions together with their
+variants gave conditional 95% intervals of 27–49% and 35–71% reductions.
+The extra cursor had inconclusive intervals. Every profiled position
+fit the expanded windows, so the overflow prefix was inapplicable.
+Both additional options remain experimental.
+
+Idle device reads fell from 266,534 to zero across these six processes.
+The paired results do not capture all variation across builds or
+background activity. On the fresh build with both switches active, write
+p95 was 203 ms and all 8,378 scheduled reads succeeded. Dense p95 before
+restart was still 1,834 ms at 26.46% page recall@20. The 795 ms
+post-ingestion target and the separate 300-IOPS stress test remain open.
+
 ### Ordinal reuse diagnostics
 
 These experiments require snapshot ordinal windows and snapshot range reads.
-The default policy keeps the 32 MiB ceiling, full snapshot identity, admission
-on reuse and a minimum density of one in eight for aligned windows.
+The Linux policy keeps the 32 MiB ceiling and full snapshot identity.
+To restore the previous density and admission policy, set both switches
+below to zero. On other platforms these two switches default to zero.
 
 | Extra setting | Treatment |
 | --- | --- |
-| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=0` | Require at least 1/8 density within the selected ordinal span |
 | `ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1` | Reuse positions across unrelated memtable writes when the pinned LSM view proves the index's ordinal key prefix is unaffected |
-| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1` | Allow the first successful lookup of at least 120 positions in one aligned 1,920-ordinal window to populate an empty slot. Keep normal probation for replacements, compact selections and sparse tails. Recheck vacancy at publication and charge the same optional page budget |
+| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0` | Require reuse before filling an empty slot |
 | `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
 | `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
@@ -169,8 +205,8 @@ writable directory. The example uses a native build.
 zig build -Dstrip=true antfly-ordinal-lookup-test
 zig build -Dstrip=true -Doptimize=fast install-ordinal-lookup-bench
 export ANTFLY_BENCH_ORDINAL_GROUPS=380
-./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
-ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=0 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
 ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
 ```
 
