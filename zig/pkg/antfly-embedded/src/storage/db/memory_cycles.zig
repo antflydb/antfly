@@ -543,6 +543,11 @@ const Transition = struct {
 
     fn pass(self: Transition, fixture: Fixture, db: anytype, cycle: usize, phase: enum { indexed, idle, intervention, reopened, warm }) !void {
         if (self.reference.len == 0) return;
+        // A fresh manager on reopen must keep the same experimental policy.
+        try std.testing.expectEqual(platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL"), fixture.manager.serving_wal.pool_enabled);
+        if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
+            try std.testing.expectEqual(8 * 1024 * 1024, fixture.manager.lifetimes.limit);
+        }
         const start = platform.process_memory.snapshot();
         const io = platform.process_memory.processDiskBytes();
         const faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
@@ -901,6 +906,10 @@ const Fixture = struct {
         // Independently require the current vector at cosine one with an
         // exact ID constraint. Keep this outside the measured search.
         if (search.rank != 1) {
+            // Keep a forced HBC route on the measured query only. Verify
+            // the stored vector independently of approximate retrieval.
+            execution.passage_route = "exact";
+            execution.passage_selected = null;
             var exact = try db.search(a, .{
                 .index_name = "vec",
                 .primary_text_index_name = if (self.text) "text" else null,
@@ -910,6 +919,7 @@ const Fixture = struct {
                 .search_effort = 1,
             });
             defer exact.deinit();
+            try std.testing.expectEqualStrings("exact_native_filter", execution.passage_selected orelse return error.MissingRouteDecision);
             try std.testing.expectEqual(1, exact.hits.len);
             try std.testing.expectEqualStrings(key, exact.hits[0].id);
             try std.testing.expectApproxEqAbs(@as(f32, 1), exact.hits[0].score orelse return error.MissingVectorScore, 0.00001);
@@ -965,6 +975,19 @@ fn finishCollection(db: anytype, rows: usize, cycle: usize) !void {
             platform.time.yieldBriefly();
         }
     }
+}
+
+// Both opens use the same treatment. Recreate the counters and cache
+// on reopen, keeping the fixture overrides independent of server defaults.
+fn initCycleManager() Manager {
+    var manager = Manager.init(.{});
+    if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
+        manager.lifetimes.limit = 8 * 1024 * 1024;
+        manager.lifetimes.pressured.store(true, .monotonic);
+        manager.lifetimes.admission_level.store(4, .monotonic);
+    }
+    manager.serving_wal.pool_enabled = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL");
+    return manager;
 }
 
 pub fn run(comptime DB: type, path: []const u8) !void {
@@ -1049,14 +1072,8 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var initial: Sample = .{ .phase = "baseline", .cycle = 0 };
     try initial.emit(&counter);
     {
-        var manager = Manager.init(.{});
-        // Diagnostic only. The flags still independently control admission
-        // and replay sizing. Keep this synthetic signal out of server code.
-        if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
-            manager.lifetimes.limit = 8 * 1024 * 1024;
-            manager.lifetimes.pressured.store(true, .monotonic);
-            manager.lifetimes.admission_level.store(4, .monotonic);
-        }
+        var manager = initCycleManager();
+        defer manager.deinit(a);
         const paired = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED");
         if (paired) {
             if (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")) return error.InvalidFixture;
@@ -1065,8 +1082,6 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             manager.lifetimes.adaptive_blocks = true;
             manager.lifetimes.admission_level.store(0, .monotonic);
         }
-        manager.serving_wal.pool_enabled = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL");
-        defer manager.deinit(a);
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
         defer cache.deinit();
@@ -1173,7 +1188,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (transition_count != 0) {
         // Drop every DB handle and the cache and manager, preserving the
         // process allocator and kernel cache. This is an embedded reopen.
-        var manager = Manager.init(.{});
+        var manager = initCycleManager();
         defer manager.deinit(a);
         var cache = Cache.init(a, 16 * 1024 * 1024);
         cache.attachResourceManager(&manager);
