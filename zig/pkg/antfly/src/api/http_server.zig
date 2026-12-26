@@ -399,14 +399,10 @@ pub const QueryBuilderRuntimeQueryRequestValidatorContext = struct {
         query_request: metadata_openapi.QueryRequest,
     ) !?[]const u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        var semantic_resolver = self.server.semanticStatusResolver(self.query_embedding_security_scope.domain, self.query_embedding_security_scope.value);
-        semantic_resolver.attribution_principal = self.query_embedding_security_scope.attribution_principal;
-        semantic_resolver.attribution_metadata_json = self.query_embedding_security_scope.attribution_metadata_json;
-        if (self.request_context) |context| {
-            try context.check();
-            semantic_resolver.query_embedding_deadline_ns = context.deadline_ns;
-            semantic_resolver.query_cancellation = context.cancellation;
-        }
+        var catalog = std.heap.ArenaAllocator.init(alloc);
+        defer catalog.deinit();
+        var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = catalog.allocator() };
+        var semantic_resolver = try self.semanticResolver(&resolver);
         const encoded = try std.json.Stringify.valueAlloc(alloc, query_request, .{ .emit_null_optional_fields = false });
         defer alloc.free(encoded);
         var parsed = query_api.parsePublicQueryRequest(alloc, semantic_resolver.iface(), self.table_name, encoded) catch |err| {
@@ -420,14 +416,7 @@ pub const QueryBuilderRuntimeQueryRequestValidatorContext = struct {
             return err;
         };
         defer parsed.deinit(alloc);
-        self.server.applyGraphExecutionLimits(&parsed.req);
-        if (self.request_context) |context| {
-            if (context.deadline_ns) |deadline| parsed.req.execution_deadline_ns = if (parsed.req.execution_deadline_ns) |existing| @min(existing, deadline) else deadline;
-            parsed.req.cancellation = context.cancellation;
-        }
-        try self.applyMandatoryRowFilter(alloc, &parsed.req);
-
-        var summary = (self.source.preflightQuery(alloc, self.table_name, parsed.req, .read_index, 0) catch |err| switch (err) {
+        var summary = (self.authorizedPreflight(alloc, &resolver, &parsed.req, 0) catch |err| switch (err) {
             error.InvalidArgument, error.IndexNotFound, error.UnsupportedQueryRequest => return try std.fmt.allocPrint(alloc, "query_request failed runtime preflight: {s}", .{@errorName(err)}),
             else => return err,
         }) orelse return null;
@@ -451,6 +440,24 @@ pub const QueryBuilderRuntimeQueryRequestValidatorContext = struct {
         query_request: metadata_openapi.QueryRequest,
         max_work: u32,
     ) !?db_mod.RuntimePreflightSummary {
+        var catalog = std.heap.ArenaAllocator.init(alloc);
+        defer catalog.deinit();
+        var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = catalog.allocator() };
+        var semantic_resolver = try self.semanticResolver(&resolver);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, query_request, .{ .emit_null_optional_fields = false });
+        defer alloc.free(encoded);
+        var parsed = query_api.parsePublicQueryRequest(alloc, semantic_resolver.iface(), self.table_name, encoded) catch |err| {
+            if (query_api.isPublicQueryValidationError(err)) return null;
+            return err;
+        };
+        defer parsed.deinit(alloc);
+        return self.authorizedPreflight(alloc, &resolver, &parsed.req, max_work) catch |err| switch (err) {
+            error.InvalidArgument, error.IndexNotFound => null,
+            else => return err,
+        };
+    }
+
+    fn semanticResolver(self: *@This(), resolver: *ApiHttpServer.CatalogQueryResolver) !SemanticStatusResolver {
         var semantic_resolver = self.server.semanticStatusResolver(self.query_embedding_security_scope.domain, self.query_embedding_security_scope.value);
         semantic_resolver.attribution_principal = self.query_embedding_security_scope.attribution_principal;
         semantic_resolver.attribution_metadata_json = self.query_embedding_security_scope.attribution_metadata_json;
@@ -459,24 +466,39 @@ pub const QueryBuilderRuntimeQueryRequestValidatorContext = struct {
             semantic_resolver.query_embedding_deadline_ns = context.deadline_ns;
             semantic_resolver.query_cancellation = context.cancellation;
         }
-        const encoded = try std.json.Stringify.valueAlloc(alloc, query_request, .{ .emit_null_optional_fields = false });
-        defer alloc.free(encoded);
-        var parsed = query_api.parsePublicQueryRequest(alloc, semantic_resolver.iface(), self.table_name, encoded) catch |err| {
-            if (query_api.isPublicQueryValidationError(err)) return null;
+        semantic_resolver.catalog_resolver = resolver;
+        if (self.authenticated_identity) |identity| semantic_resolver.source_access = .{ .reads = self.source, .identity = identity };
+        return semantic_resolver;
+    }
+
+    fn authorizedPreflight(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        resolver: *ApiHttpServer.CatalogQueryResolver,
+        req: *db_mod.types.SearchRequest,
+        max_work: u32,
+    ) !?db_mod.RuntimePreflightSummary {
+        self.server.applyGraphExecutionLimits(req);
+        if (self.request_context) |context| {
+            if (context.deadline_ns) |deadline| req.execution_deadline_ns = if (req.execution_deadline_ns) |existing| @min(existing, deadline) else deadline;
+            req.cancellation = context.cancellation;
+        }
+        try self.applyMandatoryRowFilter(alloc, req);
+
+        // Audience and alias fences borrow the catalog arena. Never attach
+        // them to the parser-owned request or return them in the summary.
+        var scoped = req.*;
+        const grant = if (self.authenticated_identity) |identity|
+            try self.server.requireContextIndexQueryRead(resolver, self.source, self.table_name, &scoped, identity)
+        else
+            null;
+        var summary = self.source.preflightQuery(alloc, self.table_name, scoped, .read_index, max_work) catch |err| {
+            if (grant) |read| try read.revalidate();
             return err;
         };
-        defer parsed.deinit(alloc);
-        self.server.applyGraphExecutionLimits(&parsed.req);
-        if (self.request_context) |context| {
-            if (context.deadline_ns) |deadline| parsed.req.execution_deadline_ns = if (parsed.req.execution_deadline_ns) |existing| @min(existing, deadline) else deadline;
-            parsed.req.cancellation = context.cancellation;
-        }
-        try self.applyMandatoryRowFilter(alloc, &parsed.req);
-
-        return self.source.preflightQuery(alloc, self.table_name, parsed.req, .read_index, max_work) catch |err| switch (err) {
-            error.InvalidArgument, error.IndexNotFound => null,
-            else => return err,
-        };
+        errdefer if (summary) |*result| result.deinit(alloc);
+        if (grant) |read| try read.revalidate();
+        return summary;
     }
 
     fn applyMandatoryRowFilter(
@@ -61166,12 +61188,25 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             .{ .table_id = 9, .name = "private" },
         },
         audience_reads: usize = 0,
+        preflights: usize = 0,
+        permissions: ?*[2]usermgr.Permission = null,
+
         replace_during_lookup: bool = false,
         ranges: [1]metadata_table_manager.RangeRecord = .{
             .{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" },
         },
 
         const routing = table_catalog.TestAdminRoutingAdapter(snapshot, release);
+        fn preflight(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, work: u32) anyerror!?db_mod.RuntimePreflightSummary {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const grants = self.permissions orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
+            self.preflights += 1;
+            grants[1] = grants[0];
+            if (work == 0) return error.IndexNotFound;
+            return null;
+        }
+
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -61223,7 +61258,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         .identity = .{ .username = @constCast("reader"), .permissions = permissions[0..1] },
         .resolver = &resolver,
         .context = .{},
-        .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .scan = undefined, .query = undefined } },
+        .reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .lookup_group_local = Fixture.lookupGroup, .preflight_query = Fixture.preflight, .scan = undefined, .query = undefined } },
     };
     const authorize = ApiHttpServer.CatalogGraphReadContext.authorizeProjection;
     // A current declaration must reject the request even when the
@@ -61244,6 +61279,17 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     semantic.source_access = .{ .reads = binding.reads.?, .identity = binding.identity.? };
     try std.testing.expectError(error.Forbidden, SemanticStatusResolver.resolveQueryKind(true, &semantic, a_ctx, "entities", "vectors", "query", null, 10));
     try std.testing.expect(normalizePublicQueryParseError(error.Forbidden) == error.Forbidden);
+    var builder = QueryBuilderRuntimeQueryRequestValidatorContext{
+        .server = &server,
+        .source = binding.reads.?,
+        .table_name = "entities",
+        .authenticated_identity = binding.identity,
+    };
+    const projected = metadata_openapi.QueryRequest{ .table = "entities", .fields = &.{"_artifacts.declared"} };
+    try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, projected, 17));
+    try std.testing.expectError(error.Forbidden, QueryBuilderRuntimeQueryRequestValidatorContext.validateQueryRequest(&builder, a_ctx, projected));
+    const ranked = metadata_openapi.QueryRequest{ .table = "entities", .indexes = &.{"vectors"}, .semantic_search = "query" };
+    try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, ranked, 17));
     try std.testing.expectEqual(@as(usize, 0), fixture.audience_reads);
 
     // Projected documents include current declarations. Remove the
@@ -61270,6 +61316,18 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, binding.identity, .{}, resolver.revision));
     permissions[1] = prior;
     try read.revalidate();
+
+    // A provider may finish with either a summary or a diagnostic after
+    // revocation. Neither path can release preflight information.
+    fixture.permissions = &permissions;
+    builder.authenticated_identity = binding.identity;
+    const historical = metadata_openapi.QueryRequest{ .table = "entities", .fields = fields };
+    try std.testing.expectError(error.Forbidden, builder.runtimePreflightQueryRequest(a_ctx, historical, 17));
+    permissions[1] = prior;
+    try std.testing.expectError(error.Forbidden, QueryBuilderRuntimeQueryRequestValidatorContext.validateQueryRequest(&builder, a_ctx, historical));
+    permissions[1] = prior;
+    try std.testing.expectEqual(@as(usize, 2), fixture.preflights);
+
     var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(arena.allocator(), "private", "{\"term\":{\"tenant\":\"acme\"}}")};
     binding.identity.?.row_filter = &filters;
     try std.testing.expectError(error.Forbidden, authorize(&binding, "entities", fields));

@@ -4666,6 +4666,32 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn(f"self.object_tables.{call}(", flow[dispatch:release])
         self.assertEqual(source.count("self.object_tables.handle"), 2)
 
+    def test_query_builder_preflight_retains_producer_grants(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        start = source.index(
+            "pub const QueryBuilderRuntimeQueryRequestValidatorContext"
+        )
+        builder = source[
+            start : source.index("const QueryBuilderIndexContextType", start)
+        ]
+        self.assertIn(
+            "semantic_resolver.source_access=",
+            function_flow(builder, "semanticResolver"),
+        )
+        for name in ("validateQueryRequest", "runtimePreflightQueryRequest"):
+            flow = function_flow(builder, name)
+            parse = flow.index("query_api.parsePublicQueryRequest(")
+            self.assertLess(flow.index("self.semanticResolver("), parse)
+            self.assertGreater(flow.index("self.authorizedPreflight("), parse)
+        self.assertEqual(builder.count(".preflightQuery("), 1)
+        flow = function_flow(builder, "authorizedPreflight")
+        check = flow.index("self.server.requireContextIndexQueryRead(")
+        execute = flow.index("self.source.preflightQuery(")
+        self.assertLess(flow.index("self.applyMandatoryRowFilter("), check)
+        self.assertLess(check, execute)
+        self.assertIn("read.revalidate();returnerr;", flow[execute:])
+        self.assertIn("read.revalidate();returnsummary;", flow[execute:])
+
     def test_semantic_source_grants_precede_embedding_and_cover_final_plan(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn resolveQueryKind(")
