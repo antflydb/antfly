@@ -18539,6 +18539,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const hidden_dim = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidTensorShape;
+        if (try self.tryCrossAttentionF16Kv(q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim)) |half| return half;
         if (try self.tryCrossAttentionResidentBatch(q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim, hidden_dim)) |resident| return resident;
 
         if (strictFlorence2ResidentMetal()) return error.UnsupportedFlorence2ResidentMetal;
@@ -18572,6 +18573,43 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         );
         defer native_ctx.cb.free(n_output);
         return self.exportCtFromHostNative(&native_ctx, n_output, &q_shape);
+    }
+
+    /// A cross-attention cache retained at half the bytes: the encoder's
+    /// projected keys and values are read on every decode step and never
+    /// written again, so a step reads half as much of them. Taken when the
+    /// runtime has the half split schedule and the planes are whole
+    /// 64-wide heads (`ANTFLY_METAL_DISABLE_F16_CROSS_KV=1` keeps F32).
+    fn prepareCrossKvOp(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl)) return null;
+        const k_tensor = toBuf(k_ct).metal_tensor orelse return null;
+        const v_tensor = toBuf(v_ct).metal_tensor orelse return null;
+        if (k_tensor.dtype != .f32 or v_tensor.dtype != .f32 or k_tensor.elemCount() != v_tensor.elemCount()) return null;
+        const dims = k_tensor.shape();
+        if (dims.len != 2 or @mod(dims[1], 64) != 0) return null;
+        var k_half = (try self.deviceHalfCopy(k_ct)) orelse return null;
+        errdefer self.retireFailedWorkspaceTensor(&k_half);
+        var v_half = (try self.deviceHalfCopy(v_ct)) orelse {
+            self.retireFailedWorkspaceTensor(&k_half);
+            return null;
+        };
+        errdefer self.retireFailedWorkspaceTensor(&v_half);
+        return try self.takeTensorResults(ops.LinearNoBiasPairResult, .{ .first = k_half, .second = v_half });
+    }
+
+    /// Cross attention over a half cache made by `prepareCrossKvOp`.
+    fn tryCrossAttentionF16Kv(self: *MetalCompute, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]const i64, batch: usize, dec_seq: usize, enc_seq: usize, num_heads: usize, head_dim: usize) !?CT {
+        const k_tensor = toBuf(k_ct).metal_tensor orelse return null;
+        const v_tensor = toBuf(v_ct).metal_tensor orelse return null;
+        if (k_tensor.dtype != .i16 and v_tensor.dtype != .i16) return null;
+        if (k_tensor.dtype != .i16 or v_tensor.dtype != .i16) return error.UnsupportedTensorType;
+        if (enc_mask) |mask| if (std.mem.indexOfScalar(i64, mask[0..@min(mask.len, batch * enc_seq)], 0) != null) return error.UnsupportedTensorType;
+        if (batch != 1) return error.UnsupportedTensorType;
+        var q_mt = try self.ownedDeviceMetalTensorFromCt(q_ct);
+        defer self.retireTemporaryWorkspaceValue(&q_mt);
+        const out = (try metal_runtime.decoderRuntimeCrossAttentionRowsF16Kv(self.provider_impl, q_mt, k_tensor, v_tensor, dec_seq, enc_seq, num_heads, head_dim)) orelse return error.UnsupportedTensorType;
+        return try self.takeTensor(out);
     }
 
     fn tryCrossAttentionResidentBatch(
@@ -42712,6 +42750,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.commands.setPipelinedFrames = decoderRuntimeSetPipelinedFramesOp;
         vt.regions.commands.detachActivationViews = detachFrameActivationViewsOp;
         vt.regions.sequence_projection.retireInput = retireProjectionInputOp;
+        vt.regions.sequence_projection.prepareCrossKv = prepareCrossKvOp;
         vt.regions.commands.releaseActivationViews = releaseFrameActivationViewsOp;
         vt.regions.commands.submitFrame = decoderRuntimeSubmitFrameOp;
         vt.regions.commands.waitSubmittedFrame = decoderRuntimeWaitSubmittedFrameOp;
@@ -58338,6 +58377,57 @@ test "Metal cross attention outside a schedule takes the split kernels for every
         const single = try cb.toFloat32(alone, a);
         defer a.free(single);
         try std.testing.expectEqualSlices(f32, single, actual[row * width ..][0..width]);
+    }
+}
+
+test "Metal cross attention over a half key and value cache matches the F32 cache within half rounding" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    if (!metal_runtime_mod.decoderRuntimeCrossAttentionF16KvReady(compute.provider_impl)) return error.SkipZigTest;
+    const heads = 4;
+    const dim = 64;
+    const width = heads * dim;
+    // A full encoder window's keys: twelve split chunks, the last partial.
+    const keys = 1500;
+    var prng = std.Random.DefaultPrng.init(0x5eed_f16c);
+    const random = prng.random();
+    const k_values = try a.alloc(f32, keys * width);
+    defer a.free(k_values);
+    const v_values = try a.alloc(f32, keys * width);
+    defer a.free(v_values);
+    for (k_values) |*value| value.* = random.float(f32) * 4 - 2;
+    for (v_values) |*value| value.* = random.float(f32) * 4 - 2;
+    const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ keys, width }));
+    defer cb.free(k);
+    const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ keys, width }));
+    defer cb.free(v);
+    const pair = (try cb.prepareCrossAttentionKv(k, v)) orelse return error.TestExpectedHalfCache;
+    defer cb.free(pair.first);
+    defer cb.free(pair.second);
+    try std.testing.expectEqual(metal_tensor_mod.DType.i16, MetalCompute.toBuf(pair.first).metal_tensor.?.dtype);
+    // A decode step's one row and a prompt's four.
+    for ([_]usize{ 1, 4 }) |queries| {
+        const q_values = try a.alloc(f32, queries * width);
+        defer a.free(q_values);
+        for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+        const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @as(i32, @intCast(queries)), width }));
+        defer cb.free(q);
+        const full = try cb.crossAttention(q, k, v, null, 1, queries, keys, heads, dim);
+        defer cb.free(full);
+        const half = try cb.crossAttention(q, pair.first, pair.second, null, 1, queries, keys, heads, dim);
+        defer cb.free(half);
+        const expected = try cb.toFloat32(full, a);
+        defer a.free(expected);
+        const actual = try cb.toFloat32(half, a);
+        defer a.free(actual);
+        // Inputs of magnitude 2 round to half with an error under 1e-3; the
+        // softmax-weighted values keep it there.
+        for (expected, actual) |e, h| try std.testing.expectApproxEqAbs(e, h, 2e-3);
     }
 }
 

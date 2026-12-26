@@ -8287,6 +8287,34 @@ extern fn antfly_metal_decode_runtime_cast_typed_device(runtime: ?*anyopaque, in
 
 /// f32 <-> IEEE half on the device. Half tensors use 2-byte `.i16` storage;
 /// only this cast interprets their bits.
+/// Whether this runtime attends over a half cross-attention cache
+/// (`decoderRuntimeCrossAttentionRowsF16Kv`).
+pub fn decoderRuntimeCrossAttentionF16KvReady(self: anytype) bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    return antfly_metal_decode_runtime_ready(runtime) != 0 and antfly_metal_cross_attention_f16kv_ready(runtime) != 0;
+}
+
+/// One sequence's cross attention, every key visible, over half `[keys,
+/// heads * 64]` key and value planes (`.i16` storage) and F32 queries.
+/// Null when the runtime has no half schedule or the shape is not its own.
+pub fn decoderRuntimeCrossAttentionRowsF16Kv(self: anytype, q: MetalTensor, k: MetalTensor, v: MetalTensor, queries: usize, keys: usize, heads: usize, dim: usize) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (!decoderRuntimeCrossAttentionF16KvReady(self)) return null;
+    if (dim != 64 or q.dtype != .f32 or k.dtype != .i16 or v.dtype != .i16) return null;
+    if (!q.isDevice() or !k.isDevice() or !v.isDevice()) return null;
+    const width = std.math.mul(usize, heads, dim) catch return null;
+    if (q.elemCount() != (std.math.mul(usize, queries, width) catch return null)) return null;
+    const kv_count = std.math.mul(usize, keys, width) catch return null;
+    if (k.elemCount() != kv_count or v.elemCount() != kv_count) return null;
+    const shape = [_]i32{ std.math.cast(i32, queries) orelse return null, std.math.cast(i32, width) orelse return null };
+    var output = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .f32, .private, &shape);
+    errdefer output.deinit();
+    try attentionDeviceCompleted(antfly_metal_cross_attention_rows_f16kv(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), queries, keys, heads, dim, output.deviceHandle(), output.deviceByteOffset()));
+    return output;
+}
+extern fn antfly_metal_cross_attention_f16kv_ready(runtime: ?*anyopaque) c_int;
+extern fn antfly_metal_cross_attention_rows_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize) c_int;
+
 pub fn decoderRuntimeCastHalfDevice(self: anytype, input: MetalTensor, to_half: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;

@@ -2018,6 +2018,9 @@ typedef struct antfly_metal_decode_runtime {
     // Fewest keys the split form takes; below it one threadgroup a head
     // walks them all.
     uint32_t attention_1x_split_min_keys;
+    // The split stage over half keys and values: a cross-attention cache
+    // retained at half the bytes (`antfly_metal_cross_attention_rows_f16kv`).
+    id<MTLComputePipelineState> attention_f16kv_decode_1x_hd64_split_stage_pipeline;
     ANTFLY_METAL_PIPELINE_GROUP_4(ANTFLY_METAL_DECLARE_PIPELINE)
     id<MTLComputePipelineState> attention_f32_dense_sg_pipeline;
     id<MTLComputePipelineState> attention_f32_dense_sg_q16_pipeline;
@@ -24739,6 +24742,49 @@ static NSString *antfly_metal_shader_source(void) {
            "    local[(p.query_abs_start + row) * p.head_dim + d] = input[gid];\n"
            "}\n"
            // tile-codegen:end attention.direct.24 family
+           // tile-codegen:begin attention.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_attention_f32q_f16kv_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]], device float *partials [[buffer(3)]], constant antfly_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint NSG = 4u;\n"
+           "    // As the F32 split stage, over half keys and values (a retained cross-attention cache); scores and sums stay F32.\n"
+           "    const uint h = tg.x; const uint s = tg.y; if (p.q_len == 0u) return; const uint row = tg.z; const uint b = row / p.q_len;\n"
+           "    if (h >= p.num_heads || b >= p.batch || p.head_dim != 64u || chunk == 0u) return;\n"
+           "    const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_h = h / heads_per_group;\n"
+           "    const uint q_stride = p.num_heads * p.head_dim; const uint kv_stride = p.num_kv_heads * p.head_dim;\n"
+           "    const uint q_base = row * q_stride + h * p.head_dim; const uint kv_batch_base = b * p.kv_len * kv_stride; const uint kv_head_off = kv_h * p.head_dim;\n"
+           "    const uint splits = (p.kv_len + chunk - 1u) / chunk;\n"
+           "    const uint part_base = ((row * p.num_heads + h) * splits + s) * 72u;\n"
+           "    const uint start = s * chunk; const uint end = min(start + chunk, p.kv_len);\n"
+           "    const uint query_pos = p.query_position_offset + (row - b * p.q_len); const float scale = rsqrt(float(p.head_dim)); const float neg_inf = -3.402823466e+38f;\n"
+           "    threadgroup float *scores = shmem; threadgroup float *part = shmem + chunk; threadgroup float *acc = shmem + chunk + 8u;\n"
+           "    const uint d = (uint(sgitg) & 1u) * 32u + uint(lane); const uint parity = uint(sgitg) >> 1u;\n"
+           "    if (start >= end) {\n"
+           "        if (parity == 0u) partials[part_base + 2u + d] = 0.0f;\n"
+           "        if (sgitg == 0u && lane == 0u) { partials[part_base] = neg_inf; partials[part_base + 1u] = 0.0f; }\n"
+           "        return;\n"
+           "    }\n"
+           "    const float q0 = q[q_base + uint(lane)]; const float q1 = q[q_base + 32u + uint(lane)];\n"
+           "    float local_best = neg_inf;\n"
+           "    for (uint ki = start + uint(sgitg); ki < end; ki += NSG) {\n"
+           "        const uint key_pos = p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window;\n"
+           "        if (p.reserved0 != 0u) allowed = mask[b * p.kv_len + ki] != 0u;\n"
+           "        float dot = 0.0f; if (allowed) { const uint k_base = kv_batch_base + ki * kv_stride + kv_head_off; dot = q0 * float(k[k_base + uint(lane)]) + q1 * float(k[k_base + 32u + uint(lane)]); }\n"
+           "        dot = simd_sum(dot);\n"
+           "        if (lane == 0u) { const float score = allowed ? dot * scale : neg_inf; scores[ki - start] = score; local_best = max(local_best, score); }\n"
+           "    }\n"
+           "    if (lane == 0u) part[uint(sgitg)] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float best_candidate = uint(lane) < NSG ? part[uint(lane)] : neg_inf; const float best = simd_max(best_candidate);\n"
+           "    if (sgitg == 0u && lane == 0u) part[NSG] = best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float shared_best = part[NSG]; const uint count = end - start; float local_sum = 0.0f;\n"
+           "    for (uint i = uint(sgitg) * 32u + uint(lane); i < count; i += NSG * 32u) { const float score = scores[i]; const float e = (score > -3.0e+38f && shared_best > -3.0e+38f) ? exp(score - shared_best) : 0.0f; scores[i] = e; local_sum += e; }\n"
+           "    local_sum = simd_sum(local_sum); if (lane == 0u) part[uint(sgitg)] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float denom = part[0] + part[1] + part[2] + part[3];\n"
+           "    float value = 0.0f;\n"
+           "    for (uint i = parity; i < count; i += 2u) { if (p.reserved0 != 0u && scores[i] == 0.0f) continue; const uint v_base = kv_batch_base + (start + i) * kv_stride + kv_head_off; value += scores[i] * float(v[v_base + d]); }\n"
+           "    if (parity == 1u) acc[d] = value; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (parity == 0u) partials[part_base + 2u + d] = value + acc[d];\n"
+           "    if (sgitg == 0u && lane == 0u) { partials[part_base] = shared_best; partials[part_base + 1u] = denom; }\n"
+           "}\n"
+           // tile-codegen:end attention.direct.32 family
            // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_compressed_attention_store_component(device const float *projected_in [[buffer(0)]], device const float *gate_in [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], constant antfly_metal_compressed_attention_component_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint projected_total = p.query_rows * p.row_dim;\n"
@@ -42898,6 +42944,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
             runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ATTENTION_1X_SPLIT"));
+        runtime->attention_f16kv_decode_1x_hd64_split_stage_pipeline =
+            (runtime->attention_1x_split_enabled &&
+                !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_F16_CROSS_KV")))
+            ? antfly_metal_make_pipeline(device, precise_library, @"antfly_attention_f32q_f16kv_decode_1x_hd64_split_stage")
+            : nil;
         // One query row over 32 keys or more: measured on Whisper decode
         // steps, where the split form is faster from there on.
         runtime->attention_1x_split_min_keys = 32u;
@@ -49130,6 +49181,96 @@ int antfly_metal_cross_attention_planned(antfly_metal_decode_runtime *runtime,
     if (__builtin_add_overflow(keys, queries, &total)) return -5;
     return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, 1,
         queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes, true);
+}
+
+int antfly_metal_cross_attention_f16kv_ready(antfly_metal_decode_runtime *runtime) {
+    return runtime != NULL && runtime->attention_f16kv_decode_1x_hd64_split_stage_pipeline != nil &&
+        runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil ? 1 : 0;
+}
+
+// Cross attention of one sequence with every key visible over a half key
+// and value cache: the split stage reads half rows and keeps its scores,
+// sums and partials in F32; the reduce is the F32 schedule's. Every query
+// row (a decode step's one, or a prompt's few) splits its keys.
+int antfly_metal_cross_attention_rows_f16kv(antfly_metal_decode_runtime *runtime,
+    void *q_handle, size_t q_offset, void *k_handle, size_t k_offset, void *v_handle, size_t v_offset,
+    size_t queries, size_t keys, size_t heads, size_t dim, void *output_handle, size_t output_offset) {
+    if (antfly_metal_cross_attention_f16kv_ready(runtime) == 0) return -2;
+    if (q_handle == NULL || k_handle == NULL || v_handle == NULL || output_handle == NULL) return -1;
+    if (queries == 0 || keys == 0 || heads == 0 || dim != 64u) return -3;
+    if (queries > UINT32_MAX || keys > UINT32_MAX || heads > UINT32_MAX) return -5;
+    @autoreleasepool {
+        id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
+        id<MTLBuffer> k_buffer = (__bridge id<MTLBuffer>)k_handle;
+        id<MTLBuffer> v_buffer = (__bridge id<MTLBuffer>)v_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        size_t width, q_bytes, kv_bytes, total;
+        if (!antfly_metal_size_mul(heads, dim, &width) ||
+            !antfly_metal_size_mul(queries * width, sizeof(float), &q_bytes) ||
+            !antfly_metal_size_mul(keys * width, sizeof(uint16_t), &kv_bytes) ||
+            __builtin_add_overflow(keys, queries, &total) || total > UINT32_MAX) return -6;
+        if (!antfly_metal_buffer_range_valid(q_buffer, q_offset, q_bytes) ||
+            !antfly_metal_buffer_range_valid(k_buffer, k_offset, kv_bytes) ||
+            !antfly_metal_buffer_range_valid(v_buffer, v_offset, kv_bytes) ||
+            !antfly_metal_buffer_range_valid(output_buffer, output_offset, q_bytes)) return -7;
+        const size_t split_chunk = ANTFLY_METAL_ATTENTION_SPLIT_CHUNK;
+        const size_t split_count = (keys + split_chunk - 1u) / split_chunk;
+        size_t partial_bytes;
+        if (!antfly_metal_size_mul(heads * split_count * ANTFLY_METAL_ATTENTION_SPLIT_WORDS * sizeof(float), queries, &partial_bytes)) return -6;
+        if (runtime->attention_split_partials_buffer == nil || runtime->attention_split_partials_capacity < partial_bytes) {
+            id<MTLBuffer> partials = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
+            if (partials == nil) return -10;
+            runtime->attention_split_partials_buffer = partials;
+            runtime->attention_split_partials_capacity = partial_bytes;
+        }
+        id<MTLBuffer> split_partials = runtime->attention_split_partials_buffer;
+        antfly_metal_attention_f32_params params = {
+            .q_len = (uint32_t)queries,
+            .kv_len = (uint32_t)keys,
+            .num_heads = (uint32_t)heads,
+            .num_kv_heads = (uint32_t)heads,
+            .head_dim = (uint32_t)dim,
+            .query_position_offset = (uint32_t)keys,
+            .kv_position_offset = 0u,
+            .sliding_window = 0u,
+            .total_sequence_len = (uint32_t)total,
+            .has_bias = 0u,
+            .has_mask = 0u,
+            .batch = 1u,
+            .reserved0 = 0u,
+        };
+        const bool frame_owned = (runtime->active_frame_cb == nil);
+        id<MTLCommandBuffer> command_buffer = frame_owned
+            ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+            : runtime->active_frame_cb;
+        if (command_buffer == nil) return -8;
+        id<MTLComputeCommandEncoder> encoder = frame_owned ? nil : runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_ATTENTION);
+        if (encoder == nil) return -9;
+        const uint32_t chunk32 = (uint32_t)split_chunk;
+        const uint32_t splits32 = (uint32_t)split_count;
+        const uint8_t no_mask = 0;
+        antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f16kv_decode_1x_hd64_split_stage_pipeline));
+        [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16((split_chunk + 8u + 64u) * sizeof(float)) atIndex:0];
+        antfly_metal_bind_four_buffers(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, split_partials, 0, &params, sizeof(params));
+        [encoder setBytes:&chunk32 length:sizeof(chunk32) atIndex:5];
+        [encoder setBytes:&no_mask length:sizeof(no_mask) atIndex:6];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(heads, split_count, queries), MTLSizeMake(128u, 1, 1));
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline));
+        antfly_metal_bind_two_buffers(encoder, split_partials, 0, output_buffer, output_offset, &params, sizeof(params));
+        [encoder setBytes:&splits32 length:sizeof(splits32) atIndex:3];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(heads, queries, 1), MTLSizeMake(64u, 1, 1));
+        runtime->attention_1x_hd64_dispatches += 1;
+        if (!planned_encoder) [encoder endEncoding];
+        if (frame_owned) {
+            antfly_metal_commit(command_buffer);
+            antfly_metal_wait(command_buffer);
+            return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -10;
+        }
+        return 0;
+    }
 }
 
 // Cross attention of one sequence with every key visible, outside a
