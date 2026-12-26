@@ -12720,6 +12720,36 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
     assert "dependency_manifest" not in rejected
 
 
+def _check_handoff_audit_omissions(plan, reports, blocked):
+    """An independently pinned incomplete audit must not authorize a restart."""
+    assert plan["version"] == 9 and plan["require_audit_pins"]
+    for entry in plan["scopes"]:
+        scope = entry["id"]
+        report = reports[scope]
+        if entry["audit"] == evidence.EBS:
+            groups = [report["snapshots"]]
+        elif entry["audit"] == evidence.VAULTS:
+            groups = [vault["recovery_points"] for vault in report["vaults"]]
+        else:
+            groups = [report["copies"]]
+        original = entry["report_sha256"]
+        for rows in groups:
+            for index in range(len(rows)):
+                withheld = rows.pop(index)
+                try:
+                    # Re-pin just the shortened audit. Its digest is valid and the
+                    # original inventory, files and recovery receipts are intact.
+                    entry["report_sha256"] = hashlib.sha256(
+                        json.dumps(report).encode()
+                    ).hexdigest()
+                    failures = blocked()
+                    assert scope in failures, (scope, index)
+                    assert failures[scope] != "audit digest differs from plan"
+                finally:
+                    rows.insert(index, withheld)
+                    entry["report_sha256"] = original
+
+
 @pytest.mark.parametrize("voter_plan", [4], indirect=True)
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_retirement_across_mounted_handoff(
@@ -12864,10 +12894,17 @@ def test_retirement_across_mounted_handoff(
         proof["live_inputs"]["4"]["available_keys"] = keys
 
     def blocked():
-        rejected = reconcile(**options)
+        unpublished = tmp_path / "unverified-progress.json"
+        rejected = reconcile(
+            **options,
+            checkpoint_out=unpublished if options["rotation_progress"] else None,
+        )
+        assert not unpublished.exists()
         assert rejected["status"] == evidence.UNVERIFIED, rejected
-        assert "clusters" not in rejected and "dependency_manifest" not in rejected
-        return {row["check"] for row in rejected["failures"]}
+        assert {"clusters", "dependency_manifest", "voter_key_index"}.isdisjoint(
+            rejected
+        )
+        return {row["check"]: row["reason"] for row in rejected["failures"]}
 
     for missing in keys[1:]:
         pin["keyrings"]["4"] = [k for k in keys if k != missing]
@@ -12900,6 +12937,7 @@ def test_retirement_across_mounted_handoff(
             assert "voter_recovery" in blocked()
         peer_cursor.write_bytes(original_cursor)
     checkpoint = tmp_path / "progress-0.json"
+    _check_handoff_audit_omissions(plan, reports, blocked)
     if backend == "quepaxa":
         publish_checkpoint = evidence.publish_checkpoint
 
@@ -12918,7 +12956,10 @@ def test_retirement_across_mounted_handoff(
     initial = reconcile(**options, checkpoint_out=checkpoint)
     assert initial["status"] == evidence.PROGRESS, initial
     assert initial["clusters"]["cluster-1"]["voter"] == "1"
-    index = initial["voter_key_index"]
+    original_checkpoint = checkpoint
+    original_bytes = checkpoint.read_bytes()
+    index = json.loads(original_bytes)["voter_key_index"]
+    assert index == initial["voter_key_index"]
     if backend == "raft":
         assert {row["transfer_role"] for row in index["native"]} == {
             "primary",
@@ -13022,7 +13063,7 @@ def test_retirement_across_mounted_handoff(
         checkpoint = tmp_path / f"progress-{count}.json"
         progress = reconcile(**options, checkpoint_out=checkpoint)
         assert progress["status"] == evidence.PROGRESS, progress
-        assert progress["voter_key_index"] == initial["voter_key_index"]
+        assert progress["voter_key_index"] == index
         options["resume_from"] = checkpoint
     assert progress["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
     options.update(rotation_progress=False, dependency_manifest=True)
@@ -13062,8 +13103,28 @@ def test_retirement_across_mounted_handoff(
     result = reconcile(**options)
     assert result["status"] == evidence.CLEAR, result
     manifest = result["dependency_manifest"]
-    assert manifest["voter_key_index"] == initial["voter_key_index"]
-    assert manifest["standby_copies"][0]["ref"] == "seed-a"
+    assert original_checkpoint.read_bytes() == original_bytes
+    assert manifest["voter_key_index"] == index
+    scopes = manifest_scopes(result)
+    for entry in plan["scopes"]:
+        if entry["audit"] == evidence.LOCAL:
+            audited = reports[entry["id"]]["copies"]
+            resources = scopes[entry["id"]]["resources"]
+            assert sorted(row["resource"]["ref"] for row in resources) == sorted(
+                row["ref"] for row in audited
+            )
+    backups = {
+        row["resource"]["ref"]: row["backup_recovery"]["report_sha256"]
+        for row in scopes["local"]["resources"]
+        if "backup_recovery" in row
+    }
+    assert backups == dict.fromkeys(
+        ("daily", "offline"), plan["backup_recovery"]["sha256"]
+    )
+    (standby,) = manifest["standby_copies"]
+    assert standby["ref"] == "seed-a"
+    for role, source in plan["standby_recovery"]["snapshot_scopes"]["seed-a"].items():
+        assert standby["restored_from"][role]["local_scope_id"] == source
 
 
 def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby_cli):
