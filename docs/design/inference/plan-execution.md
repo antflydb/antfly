@@ -11256,6 +11256,15 @@ requests by under 1% (below).
 
 ### Float32 checkpoints decode as float16 ones
 
+**Reverted (user, 2026-12-26).** The default described below (float32
+checkpoints decoding without the planned schedule) was reverted before it
+was pushed: the goal of this work is plans at parity with or faster than
+every comparative, our own non-plan code included, so that the non-plan
+decoders can be deleted. The numbers below are the target the planned
+decoder has to reach: half decoder slots, a half cross-attention cache and
+the float16 stem, taken through plan rewrites. The wide split attention
+stage and the fused GELU stay; they serve both paths.
+
 Small, medium, base and tiny are float32 checkpoints whose values are
 exact float16 numbers. Their decoder ran the planned float32 schedule:
 its fused kernels read the self Q/K/V and cross K/V slots as F32, and its
