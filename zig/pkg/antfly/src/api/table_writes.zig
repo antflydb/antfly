@@ -19,6 +19,7 @@ const server_query_visibility = @import("../storage/server_query_visibility.zig"
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
+const CommitTelemetry = @import("antfly_local_sources").api_query_contract.operation_trace;
 const local_write_contract = @import("antfly_local_sources").api_local_write_contract;
 const physical_local_write = @import("antfly_local_sources").api_local_table_writes.physical_local_write;
 
@@ -12069,6 +12070,8 @@ pub const ProvisionedTableWriteSource = struct {
             };
             const pair: CancellationPair = .{ .request = cancellation, .admission = fence.admission_cancellation };
             budget.cancellation = if (pair.admission.ptr == null or std.meta.eql(pair.request, pair.admission)) pair.request else if (pair.request.ptr == null) pair.admission else .{ .ptr = &pair, .check_fn = CancellationPair.check, .is_cancelled_fn = CancellationPair.cancelled };
+            const timer = CommitTelemetry.IoTimer.begin();
+            defer timer.end(.decision_validate_ns);
             table_catalog.validateRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
@@ -25176,9 +25179,13 @@ pub const ProvisionedTableWriteSource = struct {
                 if (budget.deadlineFrom(.{ .deadline_ns = request.admission_deadline_ns })) |limit|
                     budget.deadline_ns = @min(budget.deadline_ns.?, limit);
                 budget.cancellation = cancellation;
-                var fence = table_catalog.raftDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, budget) catch |err| switch (err) {
-                    error.TopologyChanged, error.TableNotFound => return error.DecisionNotProposed,
-                    else => return err,
+                var fence = route: {
+                    const timer = CommitTelemetry.IoTimer.begin();
+                    defer timer.end(.decision_route_ns);
+                    break :route table_catalog.raftDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, budget) catch |err| switch (err) {
+                        error.TopologyChanged, error.TableNotFound => return error.DecisionNotProposed,
+                        else => return err,
+                    };
                 };
                 fence.admission_deadline_ns = budget.deadline_ns;
                 fence.admission_deadline_io = budget.io;

@@ -199,6 +199,8 @@ def delivery_breakdown(windows):
                 "proposal_wait_ns",
                 "proposal_hold_ns",
                 "route_lookup_ns",
+                "decision_route_ns",
+                "decision_validate_ns",
                 "index_wait_ns",
             )
         ):
@@ -214,8 +216,12 @@ def delivery_breakdown(windows):
         hold = tail["proposal_hold_ns"]
         assert queued + worker <= critical <= elapsed - ack - rediscovery
         route = tail["route_lookup_ns"]
+        discovery = tail["decision_route_ns"]
+        validation = tail["decision_validate_ns"]
         visibility = tail["index_wait_ns"]
-        assert wait + hold + apply + route + visibility <= worker
+        assert (
+            wait + hold + apply + route + discovery + validation + visibility <= worker
+        )
         samples += 1
         totals.update(
             ack_ns=ack,
@@ -225,8 +231,17 @@ def delivery_breakdown(windows):
             proposal_hold_ns=hold,
             local_apply_ns=apply,
             route_lookup_ns=route,
+            decision_route_ns=discovery,
+            decision_validate_ns=validation,
             index_wait_ns=visibility,
-            other_worker_ns=worker - wait - hold - apply - route - visibility,
+            other_worker_ns=worker
+            - wait
+            - hold
+            - apply
+            - route
+            - discovery
+            - validation
+            - visibility,
             # Includes earlier windows, launch of earlier tasks and fanout join.
             other_ns=elapsed - ack - rediscovery - queued - worker,
         )
@@ -247,6 +262,8 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
             proposal_wait_ns=5,
             proposal_hold_ns=10,
             route_lookup_ns=2,
+            decision_route_ns=1,
+            decision_validate_ns=2,
             index_wait_ns=3,
             cpu_ns=23,
             sync_ns=3,
@@ -266,7 +283,7 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     event["matched_write"] = True
     result = delivery_breakdown([{"overlap": summary}])
     assert result["samples"] == 1
-    assert result["phases"]["other_worker_ns"] == 5
+    assert result["phases"]["other_worker_ns"] == 2
     assert sum(result["phases"].values()) == 100
     event["delivery_tail"]["local_apply_ns"] = 60
     with pytest.raises(AssertionError):

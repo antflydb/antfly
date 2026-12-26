@@ -30,9 +30,11 @@ const IoCounters = struct {
     proposal_wait_ns: u64 = 0,
     proposal_hold_ns: u64 = 0,
     route_lookup_ns: u64 = 0,
+    decision_route_ns: u64 = 0,
+    decision_validate_ns: u64 = 0,
     index_wait_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v2", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v3", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -302,6 +304,8 @@ pub const Delivery = struct {
     proposal_wait_ns: ?u64 = null,
     proposal_hold_ns: ?u64 = null,
     route_lookup_ns: ?u64 = null,
+    decision_route_ns: ?u64 = null,
+    decision_validate_ns: ?u64 = null,
     index_wait_ns: ?u64 = null,
     sync_ns: ?u64,
     backend_ns: ?u64,
@@ -362,6 +366,8 @@ pub const Span = struct {
             .proposal_wait_ns = self.ioElapsed(.proposal_wait_ns),
             .proposal_hold_ns = self.ioElapsed(.proposal_hold_ns),
             .route_lookup_ns = self.ioElapsed(.route_lookup_ns),
+            .decision_route_ns = self.ioElapsed(.decision_route_ns),
+            .decision_validate_ns = self.ioElapsed(.decision_validate_ns),
             .index_wait_ns = self.ioElapsed(.index_wait_ns),
             .sync_ns = self.ioElapsed(.append_fsync_ns),
             .backend_ns = if (same) lockWaitTotal() -% self.backend_start else null,

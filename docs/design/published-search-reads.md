@@ -10,6 +10,19 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ### Main integration and qualification
 
+- [x] Runs 1914/15 passed medium controls. Optimized runs 1916–20
+  (120k rows, 16 shards) passed 27,495 reads and 6,000 confirmed writes.
+  Maximum observed materialized, forced scan and confirmed write times
+  were 364.7, 755.6 and 789.2 ms. Exclude 1911–13 and 1921–22 for compiler
+  overlap. The maximums apply only to these five clean local runs.
+- [ ] Meet 50/200/250 ms p99 for materialized/scan/full-index commit.
+  Immediate 1916 measured 144/397/305 ms. Pausing five seconds every
+  200 writes gave 122/399/282 ms. Write-only durability with readers
+  gave 115/378/185 ms. Spaced frontier runs measured 125/393/178 and
+  124/384/165 ms. Accepted closes fell from 25,469 to 19,853/19,724.
+  Isolate this effect with repeated interleaved trials. Route discovery
+  averaged only 2.2 ms on 1916's 22 slow deliveries, versus 63 ms for
+  acknowledgments and 49 ms for visibility. Preserve route validation.
 - [x] Main through 83f24bc1b5, runs 1905/1907/1908/1909. Paired all
   4,800 optimized replacements with coordinator events and kept worker
   timings from the last finisher in each fanout. Writes-only p99 was

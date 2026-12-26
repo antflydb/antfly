@@ -1226,6 +1226,8 @@ def slow_operation_summary(stream, *, pair_commit=False):
                             "proposal_wait_ns",
                             "proposal_hold_ns",
                             "route_lookup_ns",
+                            "decision_route_ns",
+                            "decision_validate_ns",
                             "index_wait_ns",
                             "sync_ns",
                             "backend_ns",
