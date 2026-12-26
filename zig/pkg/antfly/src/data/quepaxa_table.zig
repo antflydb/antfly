@@ -348,6 +348,33 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
     return error.CatalogRouteFenceRequired;
 }
 
+const WorkProbe = struct {
+    const interval_ns = 250 * std.time.ns_per_ms;
+    const grace_ns = 2 * std.time.ns_per_s;
+    // Transaction recovery scans every five seconds. Allow for
+    // scheduler jitter and a delayed scan between owner probes.
+    const max_gap_ns = 15 * std.time.ns_per_s;
+
+    owner: WorkToken,
+    checked_ns: i128,
+    unavailable_since_ns: ?i128,
+};
+
+const RemoteWorkProbe = struct {
+    mutex: std.Io.Mutex = .init,
+    sample: ?WorkProbe = null,
+
+    // Called from a native storage callback. A remote holder or an in-flight
+    // probe can only defer scheduling. Never wait for a peer, consult the
+    // projection, or authorize a publication here.
+    fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
+        if (!self.mutex.tryLock()) return true;
+        defer self.mutex.unlock(io);
+        const last = self.sample orelse return false;
+        return now_ns -| last.checked_ns < WorkProbe.interval_ns;
+    }
+};
+
 /// Local application dispatch for one storage node in one metadata incarnation.
 /// Keep the application mount, its peer and its sink alive until unmount returns.
 /// mountReplica also drains inbound peer RPCs. Join background workers separately.
@@ -391,6 +418,7 @@ pub const TableHost = struct {
     const Work = struct {
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
+        remote_probe: *RemoteWorkProbe,
         owner_hint: *const fn (*anyopaque) ?u64,
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
@@ -588,9 +616,25 @@ pub const TableHost = struct {
     pub fn deferWork(self: *TableHost, group: u64) !DeferredWork {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        return self.deferredWorkLocked(group, null);
+    }
+
+    /// Unowned controls are retried from the durable ledger. Apply follower
+    /// backpressure before reserving queue capacity and maintenance workers.
+    /// Authored results keep their original ownership token and bypass this.
+    pub fn deferArtifactControl(self: *TableHost, group: u64) !DeferredWork {
+        if (!self.mutex.tryLock()) return error.ShardWorkChanged;
+        defer self.mutex.unlock(self.io);
+        return self.deferredWorkLocked(group, std.Io.Clock.now(.awake, self.io).nanoseconds);
+    }
+
+    fn deferredWorkLocked(self: *TableHost, group: u64, control_ns: ?i128) !DeferredWork {
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
         if (entry.retiring) return error.TableNotMounted;
+        if (control_ns) |now_ns| {
+            if (entry.work.remote_probe.deferControl(self.io, now_ns)) return error.ShardWorkChanged;
+        }
         return .{ .group = group, .generation = entry.generation };
     }
 
@@ -1023,25 +1067,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         max_local_batch: usize = 1,
         return_source_mutex: std.Io.Mutex = .init,
         write_queue: WriteQueue = .{},
-        work_probe_mutex: std.Io.Mutex = .init,
-        work_probe: ?WorkProbe = null,
+        work_probe: RemoteWorkProbe = .{},
         context_owner: std.atomic.Value(bool) = .init(false),
         context_activated: std.atomic.Value(bool) = .init(false),
 
-        const WorkProbe = struct {
-            const interval_ns = 250 * std.time.ns_per_ms;
-            const grace_ns = 2 * std.time.ns_per_s;
-            // Transaction recovery scans every five seconds. Allow for
-            // scheduler jitter and a delayed scan between owner probes.
-            const max_gap_ns = 15 * std.time.ns_per_s;
-
-            owner: WorkToken,
-            checked_ns: i128,
-            unavailable_since_ns: ?i128,
-        };
-
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .context_owner = &self.context_owner, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .context_owner = &self.context_owner, .remote_probe = &self.work_probe, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -2178,9 +2209,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // interval without reading the quorum for each queued producer.
             // A new local assignment or an expired probe still takes the
             // normal quorum path. The hint can never grant authority.
-            if (self.work_probe_mutex.tryLock()) {
-                const probe = self.work_probe;
-                self.work_probe_mutex.unlock(self.peer.io);
+            if (self.work_probe.mutex.tryLock()) {
+                const probe = self.work_probe.sample;
+                self.work_probe.mutex.unlock(self.peer.io);
                 if (probe) |last| {
                     const elapsed = std.Io.Clock.now(.awake, self.peer.io).nanoseconds -| last.checked_ns;
                     if (elapsed < WorkProbe.interval_ns and mountedWorkOwnerHint(self) == last.owner.node)
@@ -2198,10 +2229,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             // One caller samples a remote holder and attempts its takeover.
             // This mutex is independent of the RPC and storage locks.
-            if (!self.work_probe_mutex.tryLock()) return error.ShardWorkChanged;
-            defer self.work_probe_mutex.unlock(self.peer.io);
+            if (!self.work_probe.mutex.tryLock()) return error.ShardWorkChanged;
+            defer self.work_probe.mutex.unlock(self.peer.io);
             const started_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
-            const previous: ?WorkProbe = if (self.work_probe) |last| relevant: {
+            const previous: ?WorkProbe = if (self.work_probe.sample) |last| relevant: {
                 if (!last.owner.equals(owner)) break :relevant null;
                 const elapsed = started_ns -| last.checked_ns;
                 if (elapsed < WorkProbe.interval_ns) return error.ShardWorkChanged;
@@ -2214,7 +2245,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             const checked_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
             const since_ns = if (previous) |last| last.unavailable_since_ns orelse checked_ns else checked_ns;
-            self.work_probe = .{
+            self.work_probe.sample = .{
                 .owner = owner,
                 .checked_ns = checked_ns,
                 .unavailable_since_ns = if (healthy) null else since_ns,
@@ -2224,7 +2255,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // A probe supplies scheduling evidence. The second quorum read
             // and conditional proposal below must still authorize the same
             // predecessor. No probe or elapsed interval authorizes writes.
-            return self.claimWorkWithin(owner.generation, quorum);
+            const claimed = try self.claimWorkWithin(owner.generation, quorum);
+            self.work_probe.sample = null;
+            return claimed;
         }
 
         /// The caller's scheduler chooses when to take over. Repeating a claim
@@ -4182,6 +4215,36 @@ const RowBatch = struct {
         return false;
     }
 };
+
+test "QuePaxa slot admission distinguishes remote probes from eligible artifact controls" {
+    const io = std.testing.io;
+    var probe: RemoteWorkProbe = .{};
+    try std.testing.expect(!probe.deferControl(io, 0));
+    const owner: WorkToken = .{
+        .group = 17,
+        .application = 42,
+        .incarnation = @splat(1),
+        .configuration = 2,
+        .node = 4,
+        .generation = 7,
+        .decision = 1,
+    };
+    probe.sample = .{ .owner = owner, .checked_ns = 10, .unavailable_since_ns = null };
+    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns - 1));
+    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    // A failed liveness probe still waits for the next attempt. The normal
+    // worker remains responsible for the grace period and quorum takeover.
+    probe.sample.?.unavailable_since_ns = 10;
+    try std.testing.expect(probe.deferControl(io, 10));
+    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    {
+        try probe.mutex.lock(io);
+        defer probe.mutex.unlock(io);
+        try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    }
+    var reopened: RemoteWorkProbe = .{};
+    try std.testing.expect(!reopened.deferControl(io, 10));
+}
 
 test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
     const io = std.testing.io;
