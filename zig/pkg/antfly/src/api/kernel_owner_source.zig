@@ -2155,9 +2155,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         projection_failure: ?anyerror = null, // Completed result, protected by the registry mutex.
         prepare_graph_indexes: bool = false,
         refresh_serving_catalog: bool = false,
-        // Control worker only. Keep refresh_serving_catalog set until the
-        // historical owner opens so apply cannot borrow a stale warm lease.
-        serving_catalog_refreshed: bool = false,
+        // The control worker publishes completion to the owner close path.
+        // Keep refresh_serving_catalog set until the historical owner opens
+        // so apply cannot borrow a stale warm lease.
+        serving_catalog_refreshed: std.atomic.Value(bool) = .init(false),
         // Registry mutex. A close can outlast the entire control retry
         // interval. Start the cold handoff only once the tombstone is gone.
         cold_handoff_until_ns: u64 = 0,
@@ -2716,7 +2717,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireApplyControlOwner(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, projection_failure: *?anyerror) !Lease {
-        if (request.refresh_serving_catalog and !request.serving_catalog_refreshed) {
+        if (request.refresh_serving_catalog and !request.serving_catalog_refreshed.load(.acquire)) {
             const result = try self.reconcileServingCatalogAtRoot(request.group_id, request.table_name, .{
                 .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             });
@@ -2726,7 +2727,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // retire the serving owner and yield for a retry. Repeating the
             // refresh on every retry would recreate that same owner forever.
             if (result.state == .complete or result.state == .repair_pending)
-                request.serving_catalog_refreshed = true;
+                request.serving_catalog_refreshed.store(true, .release);
         }
         var physical = self.acquireOwnerCatalog(request.group_id, request.descriptor) catch |err| switch (err) {
             error.CatalogProjectionBusy => return error.StorageKernelOwnerTransitionRequired,
@@ -6744,7 +6745,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // between every retirement and the committed writer's next turn.
         // Bound the preference even if the control worker stops progressing.
         if (self.apply_control_requests.get(.{ .group_id = entry.group_id, .table_name = entry.table_name })) |pending| {
-            if (pending.entry != null and pending.projection_failure == null and !pending.refresh_serving_catalog)
+            // A refresh needs its own serving open. Once it completes, the
+            // next cold turn belongs to the exact committed descriptor.
+            if (pending.entry != null and pending.projection_failure == null and
+                (!pending.refresh_serving_catalog or pending.serving_catalog_refreshed.load(.acquire)))
                 pending.cold_handoff_until_ns = platform_time.monotonicNs() +| 100 * std.time.ns_per_ms;
         }
         self.physical_catalogs.forget(entry.group_id);
@@ -16637,15 +16641,32 @@ test "committed owner apply resumes the historical open after serving refresh" {
     request.entry = .{ .term = 1, .index = 2 };
     request.refresh_serving_catalog = true;
     request.prepare_graph_indexes = true;
-    try std.testing.expect(!request.serving_catalog_refreshed);
+    try std.testing.expect(!request.serving_catalog_refreshed.load(.acquire));
+    try source.apply_control_requests.put(a, request.key(), request);
+    defer {
+        source.forgetApplyOpenLocked(request);
+        source.apply_control_requests.deinit(a);
+        source.apply_control_requests = .empty;
+    }
     var serving = historical;
     serving.schema_json = "{\"version\":2}";
     var lease = try source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{});
     lease.deinit();
-    request.serving_catalog_refreshed = true;
+    // A close before refresh must still allow the serving open it needs.
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, historical, .shared, .resident, .{ .historical_raft_apply = true }));
+    try std.testing.expectEqual(@as(u64, 0), request.cold_handoff_until_ns);
+    var refreshed = try source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{});
+    refreshed.deinit();
+    request.serving_catalog_refreshed.store(true, .release);
+    // Completing the refresh must not release the entry fence early even
+    // if another caller presents the warm serving descriptor.
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, source.acquireApplyOnlyWithCatalog(1, "docs", serving, false, request.entry));
     var failure: ?anyerror = null;
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireApplyControlOwner(request, &failure));
     try std.testing.expect(failure == null and request.refresh_serving_catalog);
+    try std.testing.expect(request.cold_handoff_until_ns != 0);
+    request.cold_handoff_until_ns = std.math.maxInt(u64);
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
     var opened = try source.acquireApplyControlOwner(request, &failure);
     defer opened.deinit();
     try std.testing.expect(opened.entry.opened_for_historical_apply);

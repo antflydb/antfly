@@ -363,6 +363,9 @@ const WorkProbe = struct {
 const RemoteWorkProbe = struct {
     mutex: std.Io.Mutex = .init,
     sample: ?WorkProbe = null,
+    last_control_ns: ?i128 = null,
+    // A scheduling hint only. The worker still needs a fresh quorum proof.
+    local_owner: std.atomic.Value(bool) = .init(false),
 
     // Called from a native storage callback. A remote holder or an in-flight
     // probe can only defer scheduling. Never wait for a peer, consult the
@@ -370,8 +373,17 @@ const RemoteWorkProbe = struct {
     fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
         if (!self.mutex.tryLock()) return true;
         defer self.mutex.unlock(io);
-        const last = self.sample orelse return false;
-        return now_ns -| last.checked_ns < WorkProbe.interval_ns;
+        if (self.local_owner.load(.acquire)) return false;
+        if (self.sample) |last| {
+            if (now_ns -| last.checked_ns < WorkProbe.interval_ns) return true;
+        }
+        // Reserve the discovery turn here. Waiting until the first worker
+        // completes its read lets a cold follower fill the maintenance queue.
+        if (self.last_control_ns) |last| {
+            if (now_ns -| last < WorkProbe.interval_ns) return true;
+        }
+        self.last_control_ns = now_ns;
+        return false;
     }
 };
 
@@ -414,7 +426,7 @@ pub const TableHost = struct {
         retiring: bool = false,
         drained: std.Io.Condition = .init,
     };
-    const WorkMode = enum { current, recover, context };
+    const WorkMode = enum { current, recover, context, artifact_control };
     const Work = struct {
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
@@ -611,7 +623,7 @@ pub const TableHost = struct {
 
     /// Native callbacks cannot wait for quorum while holding a DB lease.
     /// Remember the registration without pinning the entry across queueing.
-    pub const DeferredWork = struct { group: u64, generation: u64 };
+    pub const DeferredWork = struct { group: u64, generation: u64, artifact_control: bool = false };
 
     pub fn deferWork(self: *TableHost, group: u64) !DeferredWork {
         try self.mutex.lock(self.io);
@@ -635,7 +647,7 @@ pub const TableHost = struct {
         if (control_ns) |now_ns| {
             if (entry.work.remote_probe.deferControl(self.io, now_ns)) return error.ShardWorkChanged;
         }
-        return .{ .group = group, .generation = entry.generation };
+        return .{ .group = group, .generation = entry.generation, .artifact_control = control_ns != null };
     }
 
     pub fn acquireAvailableWorkAt(self: *TableHost, group: u64, cancellation: types.CancellationToken, scheduled: ?DeferredWork) !WorkToken {
@@ -646,7 +658,7 @@ pub const TableHost = struct {
         if (scheduled) |work| {
             if (work.group != group or work.generation != entry.generation) return error.ShardWorkChanged;
         }
-        return entry.work.acquire(entry.work.ptr, cancellation, .recover);
+        return entry.work.acquire(entry.work.ptr, cancellation, if (scheduled != null and scheduled.?.artifact_control) .artifact_control else .recover);
     }
 
     /// An applied assignment is a routing hint. The destination still
@@ -1465,7 +1477,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             return switch (mode) {
                 .current => self.acquireWork(cancellation),
-                .recover => self.acquireAvailableWork(cancellation),
+                .recover, .artifact_control => self.acquireAvailableWork(cancellation, mode == .artifact_control),
                 .context => self.acquireContextWork(cancellation),
             };
         }
@@ -1731,6 +1743,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         const WorkObservation = struct {
             mount: *Self,
+            artifact_control: bool = false,
             assignment: ?shard_work.Assignment = null,
             decision: u256 = 0,
 
@@ -1740,11 +1753,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const group = self.peer.log.config.group;
                 capture.assignment = null;
                 capture.decision = 0;
-                defer if (capture.assignment == null or capture.assignment.?.claim.node != self.peer.log.config.node or
-                    capture.assignment.?.configuration != self.peer.log.config.epoch)
-                {
-                    self.context_owner.store(false, .release);
-                };
+                defer {
+                    const is_local = if (capture.assignment) |observed|
+                        observed.claim.node == self.peer.log.config.node and observed.configuration == self.peer.log.config.epoch
+                    else
+                        false;
+                    self.work_probe.local_owner.store(is_local, .release);
+                    if (!is_local) self.context_owner.store(false, .release);
+                }
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
                 const decision = (try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode())) orelse return error.InvalidShardWorkClaim;
@@ -2158,6 +2174,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // it can apply the prefix that authorizes the assignment.
                 return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        // Unowned controls can retry from the durable ledger.
+                        // Leave replay to the follower instead of issuing
+                        // a fresh quorum read every millisecond for each job.
+                        if (observation.artifact_control) {
+                            self.work_probe.local_owner.store(false, .release);
+                            return error.ShardWorkChanged;
+                        }
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
                     },
@@ -2176,7 +2199,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn acquireContextWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
-            const token = try self.acquireAvailableWork(cancellation);
+            const token = try self.acquireAvailableWork(cancellation, false);
             // Members in earlier builds advertise higher, unrelated decoder
             // numbers. Require explicit context support once per mount, even
             // when the protected snapshot floor already exceeds this floor.
@@ -2203,7 +2226,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return token;
         }
 
-        fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+        fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken, artifact_control: bool) !WorkToken {
             try cancellation.check();
             // Repeated scheduling on a follower can defer during the probe
             // interval without reading the quorum for each queued producer.
@@ -2220,7 +2243,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const quorum = self.workWait(cancellation);
-            var observation: WorkObservation = .{ .mount = self };
+            var observation: WorkObservation = .{ .mount = self, .artifact_control = artifact_control };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, entropy.interface() });
             const assignment = observation.assignment orelse return self.claimWorkWithin(0, quorum);
             const owner = assignment.token(self.peer.log.config, observation.decision) orelse
@@ -4220,6 +4243,13 @@ test "QuePaxa slot admission distinguishes remote probes from eligible artifact 
     const io = std.testing.io;
     var probe: RemoteWorkProbe = .{};
     try std.testing.expect(!probe.deferControl(io, 0));
+    try std.testing.expect(probe.deferControl(io, 1));
+    try std.testing.expect(probe.deferControl(io, WorkProbe.interval_ns - 1));
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    probe.local_owner.store(true, .release);
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    probe = .{};
     const owner: WorkToken = .{
         .group = 17,
         .application = 42,
@@ -4234,9 +4264,10 @@ test "QuePaxa slot admission distinguishes remote probes from eligible artifact 
     try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
     // A failed liveness probe still waits for the next attempt. The normal
     // worker remains responsible for the grace period and quorum takeover.
+    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
     probe.sample.?.unavailable_since_ns = 10;
     try std.testing.expect(probe.deferControl(io, 10));
-    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
+    try std.testing.expect(!probe.deferControl(io, 10 + 2 * WorkProbe.interval_ns));
     {
         try probe.mutex.lock(io);
         defer probe.mutex.unlock(io);

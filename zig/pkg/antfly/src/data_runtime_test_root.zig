@@ -34,6 +34,7 @@ test {
     _ = @import("quepaxa/handoff_client.zig");
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
+    _ = @import("data/quepaxa_replica.zig");
     _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;
     _ = runtime_status;
@@ -1376,6 +1377,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     .cut = successor_cut.?,
                     .predecessor = donor,
                     .max_replay_entries = 1,
+                }));
+                try std.testing.expect(!successor_host.groups.contains(successor_group));
+                // A zero-budget inspection cannot apply the remaining seal or
+                // publish this partially replayed voter.
+                try std.testing.expectError(error.ApplyBudgetExhausted, Replica.stageSuccessor(&successor_host, successor_options, .{
+                    .plan = plan,
+                    .cut = successor_cut.?,
+                    .predecessor = donor,
+                    .max_replay_entries = 0,
                 }));
                 try std.testing.expect(!successor_host.groups.contains(successor_group));
                 const prepared = try Replica.stageSuccessor(&successor_host, successor_options, .{
@@ -5142,7 +5152,7 @@ const QuePaxaWorkHandoff = struct {
         defer a.free(proposal);
         const original_port = original_dispatch.server.artifactPublicationPort();
         const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
-        const suspended = try original.acquireWork(group, .none);
+        const suspended = try original.acquireContextWork(group, .none);
         try std.testing.expectEqual(suspended.encode(), producer_before);
         // An unowned control job obtains authority when it runs. Queue
         // this result with the producer's current token before the handoff.
@@ -5246,12 +5256,17 @@ const QuePaxaWorkHandoff = struct {
         try voters[1].expectRow(io, "{\"count\":2}");
 
         const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
+        // Each mount negotiates context support independently, even if
+        // another voter already published the decoder floor.
+        try std.testing.expectError(error.UnsupportedTableCommand, successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement));
+        try std.testing.expectEqualDeep(replacement, try successor.acquireContextWork(group, .none));
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
         const inbox: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .inbox = &.{"context-notice"} } };
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
-        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none));
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
+        try successor.batchOwned(a, fence, binding.table, inbox, .none, replacement);
 
         const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
             .action = .begin,
