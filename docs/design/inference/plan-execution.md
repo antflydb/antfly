@@ -11565,6 +11565,137 @@ and `metal-artifacts-inputs-check` passed on the laptop; tile codegen was
 run twice and the Metal artifacts regenerated (785 pipelines in each
 shader library).
 
+## Whisper on Metal: the planned decoder against the non-plan one, by kernel, 2026-12-26
+
+Same host and clips as the section above, ReleaseFast with `-Dstrip=true`,
+load average 1 to 2. `w3` is the reverted non-plan default (float32
+checkpoints decoding as float16 ones), the target; `w4` is this section's
+tree (9a028c22cb, 5c8a6cc171), which keeps the planned decoder as the
+default. Every transcript below is the same hash in all three
+configurations and as `n4`'s.
+
+### What runs where
+
+A float32 checkpoint's request builds the planned program (its schedule,
+self and cross slabs) and runs its prompt through it, but its decode steps
+are pipelined (`whisperPipelinedDecodeEnabled`), and a pipelined step does
+not take the program (`if (!pipelined) if (cache.native_program)`): it runs
+the non-plan step over the program's slabs. So the default "planned"
+decoder is a planned prompt with non-plan steps, and what the planned
+program imposed on those steps was its F32 Q/K/V slots and its F32 cross
+slabs. With `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` every step runs
+the planned schedule.
+
+### The step, by kernel
+
+Small, a 30 s request, per-kernel GPU time a step (each kernel its own
+encoder, so totals are inflated; 178 steps), measured:
+
+| Kernel | planned step, before (`w2`) | planned step, `w4` | non-plan step (`w3`) |
+|--------|-----------------------------|--------------------|----------------------|
+| float16 one-row GEMV | 817 µs (59.6) | 1,034 µs (94.8: Q, K and V separate) | 840 µs (59.6: packed Q/K/V) + 201 µs (11.7, fc1 with the GELU) |
+| F32 one-row products (Q, K, V) | 506 µs (35.2) | none | none |
+| cross attention, stage and reduce | 430 µs, F32 slab | 428 µs, F32 slab | 277 µs, half planes |
+| self-attention, wide stage | 98 µs | 93 µs | 96 µs |
+| add and layer norm | 214 µs | 210 µs | 207 µs |
+| GELU | 47 µs | 45 µs | in the fc1 store |
+| step total | 2,981 µs (205.7 encoders) | 2,690 µs (205.7) | 2,181 µs (170.9) |
+
+Request times, two rounds each, ms (`w2` rows from the earlier session at
+load 1.5 to 4):
+
+| Size | Clip | planned prompt + pipelined non-plan steps, `w2` | same, `w4` | planned steps (no pipelining), `w2` | planned steps, `w4` | non-plan, `w3` |
+|------|------|------|------|------|------|------|
+| small | 5 s | 94.9, 95.2 | 89.5, 89.6 | 96.9, 98.3 | 90.7, 92.3 | 88.2, 88.3 |
+| | 30 s | 233.2, 235.0 | 228.9, 216.0 | 252.6, 253.8 | 230.3, 237.2 | 219.2, 217.8 |
+| | 180 s | 1,604.4, 1,605.4 | 1,454.9, 1,457.3 | | 1,592.4, 1,589.5 | 1,370.3, 1,375.4 |
+| | dense | | 1,259.8, 1,259.9 | | 1,400.4, 1,397.6 | 1,188.6, 1,170.9 |
+| | peak MB | 962 to 1,005 | 907 to 950 | | 908 to 943 | 883 to 918 |
+| medium | 5 s | 238.7, 242.5 | 231.5, 229.6 | | 232.3, 231.7 | 226.3, 226.8 |
+| | 30 s | 567.2, 571.7 | 543.0, 531.5 | | 566.0, 566.5 | 508.8, 511.5 |
+| | 180 s | 4,009.7, 4,016.7 | 3,718.7, 3,642.6 | | 3,861.1, 3,866.9 | 3,475.2, 3,486.2 |
+| | dense | | 2,969.4, 2,970.1 | | 3,120.2, 3,124.3 | 2,686.4, 2,691.8 |
+| | peak MB | 2,218 to 2,261 | 2,065 to 2,106 | | 2,061 to 2,103 | 2,007 to 2,054 |
+
+So the half Q/K/V slots closed about half of the planned decoder's gap
+(small 180 s 1,605 → 1,456 against the non-plan 1,373; medium 4,013 →
+3,681 against 3,481). The planned steps are a further 9% (small 180 s)
+to 5% (medium) slower than the pipelined non-plan steps over the same
+slots. What is left, by measurement:
+
+- **The cross slabs are F32.** 428 against 277 µs a small step (cross
+  attention over half planes), and 55 MB (small) to 150 MB (medium) of
+  peak. The planned schedule declares its cross slabs as F32 external
+  parameters (`PreparedSingleToken.resolve`), projects the encoder rows
+  into them through an assigned multi-row route, and its Metal attention
+  route takes only F32 key and value operands (`hostInputMetalDType`,
+  `physicalTensorViewOp`). Half slabs need: f16 cross-slab roles, half KV
+  planes from `KvPair.allocate` (the Metal physical view refuses an f16
+  plane at an offset today), a projection into F32 scratch converted into
+  the half slab (or a multi-row route over half output), and the dense
+  attention route dispatching the half split stage
+  (`antfly_metal_cross_attention_rows_f16kv` with the caller's workspace).
+  Not done.
+- **The cross K/V slots stay F32** (57 MB small, 101 MB medium of
+  weights): with half slots the program's cross projection has no
+  assigned multi-row route and preparation declines
+  (`validateCrossDestinations`, measured as `MissingPreparedWhisperSchedule`).
+- **Q, K and V are three dispatches** (36 a small step more than the
+  packed projection) and **the GELU is its own kernel** (45 µs): the
+  schedule authors three linears and a separate activation; a plan
+  rewrite to the packed Q/K/V and to the GELU in the fc1 store is not
+  done.
+- **Planned steps are not pipelined.** The schedule's token is a host
+  input, so a step cannot be encoded before the previous token is known;
+  the non-plan step embeds the device-chosen token
+  (`embeddingLookupDeviceToken`) and streams ahead. Planned steps against
+  pipelined steps over the same slots (`w4`): small 7 to 14 ms at 30 s
+  and 135 ms at 180 s, medium 23 to 35 ms and 142 to 224 ms. Not done.
+- **Large-v3 and large-v3-turbo have no planned decoder at all**:
+  preparation stops at their float16 held weight planes
+  (`heldHostProjectionPlane` is F32-only). Not done.
+
+No non-plan Whisper decoder code was removed: the plan does not yet match
+it.
+
+### The gate failures
+
+Two tests failed in the full Metal gate on the tree with the wide split
+stage:
+
+- "metal one-row attention splits its keys from 32 keys on and a block of
+  rows from 256" (expected 0, found 1,728): the workspace query still
+  counted the ordered stage (128-key chunks, one row split from 32 keys)
+  while the wide stage splits one row from its first key into 256-key
+  chunks and writes a single chunk directly. Fixed in the code: the
+  schedule now sizes partials by the wide stage when it is loaded (none up
+  to 256 keys), which also halves a planned cross attention's workspace.
+  The test's expectation was obsolete; it now asserts the schedule the
+  runtime has (ordered or wide). Two more tests asserted 128-key chunk
+  counts and one asserted a non-zero workspace at 256 keys ("Metal planned
+  cross attention binds split-K workspace...", "...live prefix reuses
+  assigned workspace...", "...takes the split kernels with or without a
+  rows binding"); same change.
+- "native incremental actual Metal owned provider preserves source lease
+  and two KV steps across retries" (TestUnexpectedResult): passed alone on
+  both the gate's tree and this one, and passes in a full ordered run of
+  this tree. The cause in the gate run was not reproduced; the workspace
+  disagreement above (a planned attention funded for partials the
+  schedule did not ask for) is the likely one, inferred, not verified.
+
+### Tests
+
+The full Metal test suite, unfiltered, as the gate runs it (`zig build
+test -Dstrip=true -Dinference-test-compile-memory-mb=30720
+-Dinference-compile-memory-mb=30720`), Debug, on wolfspider, on this
+section's tree: exit 0; the inference binary selected 10,893 tests, 9,867
+passed and 1,026 skipped, every other binary's selected tests passed. Both
+gate failures pass there, as do "Whisper Small Metal checkpoint runs
+assigned packed prefill" (with the half Q/K/V slots its decode program
+still prepares; with half cross K/V slots it did not) and "Metal Whisper
+prepared initial rows and decode match ordinary execution". `zig build
+check` (Metal and `-Dcuda=true`) passed on the laptop.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
