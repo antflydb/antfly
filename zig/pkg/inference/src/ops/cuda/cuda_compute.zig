@@ -24107,6 +24107,15 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
 /// the kernels' largest packet. The kernels round the query and the tile
 /// probabilities to F16 and accumulate in F32.
 pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32) !?CT {
+    return headMajorCausalFlashAttentionSpans(cb, query, key, value, window, score_scale, &.{});
+}
+
+/// As `headMajorCausalFlashAttention`, with visible spans: `[first, end)` key
+/// indices whose rows see each other (an image's soft tokens). A span longer
+/// than a non-zero window returns null: the kernels keep the window below a
+/// row. Non-empty spans take the grouped flash kernels directly, at any
+/// length and on every layer.
+pub fn headMajorCausalFlashAttentionSpans(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: usize, score_scale: f32, spans: []const [2]u32) !?CT {
     if (!owns(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
@@ -24125,6 +24134,7 @@ pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, k
     const slices = std.math.divCeil(usize, rows, max_packet) catch unreachable;
     const packet = std.math.divCeil(usize, rows, slices) catch unreachable;
     const prefix = keys - rows;
+    if (spans.len != 0) return headMajorSpanFlashAttention(self, query, key, value, .{ .heads = heads, .rows = rows, .dim = dim, .kv_heads = kv_heads, .keys = keys }, window, score_scale, spans);
     const profile: kernels_mod.Q16FlashPrefill = .both;
     // Every slice must take a flash kernel; the shortest is the last.
     var probe: kernels_mod.GqaAttentionRequest = .{
@@ -24215,6 +24225,54 @@ pub fn headMajorCausalFlashAttention(cb: *const ops.ComputeBackend, query: CT, k
     return output.intoTensor();
 }
 
+const SpanGeometry = struct { heads: usize, rows: usize, dim: usize, kv_heads: usize, keys: usize };
+
+fn headMajorSpanFlashAttention(self: *CudaCompute, query: CT, key: CT, value: CT, g: SpanGeometry, window: usize, score_scale: f32, spans: []const [2]u32) !?CT {
+    const cb = &self.computeBackend();
+    if (!kernels_mod.visibleSpansOrdered(spans)) return error.InvalidShape;
+    for (spans) |span| if (span[1] > g.keys or (window != 0 and span[1] - span[0] > window)) return null;
+    if (!@import("unmasked_gqa_flash.zig").supported(self.ctx.info.compute_major, self.ctx.info.driver_version, g.heads, g.kv_heads, g.dim)) return null;
+    const words = try self.allocator.alloc(u32, 1 + 2 * spans.len);
+    defer self.allocator.free(words);
+    words[0] = @intCast(spans.len);
+    for (spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
+    var span_buffer = try uploadTempU32(self, words);
+    defer releaseDeviceBuffer(self, &span_buffer);
+    const q = [3]i64{ @intCast(g.heads), @intCast(g.rows), @intCast(g.dim) };
+    const query_tokens = try cb.primTranspose(query, &.{ 1, 0, 2 }, &q);
+    defer cb.free(query_tokens);
+    const query_rows = tensorFromCt(query_tokens);
+    try ensureF32(query_rows);
+    const kv_count = try checkedMul(g.keys, g.kv_heads * g.dim);
+    var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&operands) |*buffer| releaseDeviceBuffer(self, buffer);
+    for (&operands, [_]CT{ key, value }) |*buffer, source| {
+        const tensor = tensorFromCt(source);
+        try ensureF32(tensor);
+        buffer.* = try allocOperationScratch(self, try checkedMul(kv_count, @sizeOf(u16)));
+        try self.kernels.grouped_flash.headMajorToTokenF16(&self.ctx, buffer.*, tensor.buffer, g.keys, g.kv_heads, g.dim, 0);
+    }
+    var output = try OwnedF32Output.alloc(self, &.{ q[1], q[0], q[2] }, g.rows * g.heads * g.dim);
+    defer output.deinit();
+    if (!try self.kernels.grouped_flash.run(&self.ctx, .{
+        .out = output.buffer,
+        .q = query_rows.buffer,
+        .k = operands[0],
+        .v = operands[1],
+        .rows = g.rows,
+        .keys = g.keys,
+        .heads = g.heads,
+        .kv_heads = g.kv_heads,
+        .dim = g.dim,
+        .scale = score_scale,
+        .causal = true,
+        .query_offset = g.keys - g.rows,
+        .window = window,
+        .spans = span_buffer,
+    })) return null;
+    return output.intoTensor();
+}
+
 /// Keys and values of one span of an unmasked attention, head-major F32
 /// [kv_heads, rows, dim] each.
 pub const KvSegment = struct { key: CT, value: CT };
@@ -24282,6 +24340,21 @@ pub fn headMajorUnmaskedFlashAttention(cb: *const ops.ComputeBackend, query: CT,
         .scale = score_scale,
     })) return null;
     return output.intoTensor();
+}
+
+/// Sliding-window prefill rows inside a visible span see its later keys
+/// (`ComputeBackend.decoderRuntimeSetPrefillVisibleSpans`): the paged
+/// attention sends every such chunk to the grouped flash kernels, which read
+/// the spans. False (none kept) for spans that are not ordered and disjoint
+/// or when `ANTFLY_INFERENCE_CUDA_PREFILL_VISIBLE_SPANS=0`.
+fn decoderRuntimeSetPrefillVisibleSpansOp(ctx: *anyopaque, spans: []const [2]u32) bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (spans.len != 0 and (self.ctx.info.compute_major < 8 or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_VISIBLE_SPANS", true))) return false;
+    if (spans.len == 0 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_VISIBLE_SPANS"))
+        std.debug.print("prefill_visible_spans: launches={d}\n", .{self.kernels.prefill_visible_span_launches});
+    const set = self.kernels.setPrefillVisibleSpans(&self.ctx, self.allocator, spans) catch false;
+    if (spans.len != 0 and set) self.kernels.prefill_visible_span_launches = 0;
+    return set;
 }
 
 pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
@@ -39182,6 +39255,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .deviceWarmup = &debugCudaDeviceWarmup,
         },
         .decoder = .{
+            .setPrefillVisibleSpans = &decoderRuntimeSetPrefillVisibleSpansOp,
             .prepareGreedy = &decoderRuntimePrepareGreedyOp,
             .prepareOrReuseFamily = &decoderRuntimePrepareOrReuseFamilyOp,
             .ready = &decoderRuntimeReadyOp,
@@ -44613,6 +44687,114 @@ test "CUDA head-major unmasked flash attention agrees with an F64 oracle at both
         // F16 keys, values, queries and tile probabilities.
         try std.testing.expect(worst < 4e-3);
     }
+}
+
+test "CUDA backend takes ordered visible spans for sliding-window prefill and clears them" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    try std.testing.expect(cb.decoderRuntimeSetPrefillVisibleSpans(&.{ .{ 3, 9 }, .{ 12, 20 } }));
+    try std.testing.expect(compute.kernels.prefill_visible_spans.ptr != 0);
+    // Overlapping spans are refused and none are kept.
+    try std.testing.expect(!cb.decoderRuntimeSetPrefillVisibleSpans(&.{ .{ 3, 9 }, .{ 8, 20 } }));
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.kernels.prefill_visible_spans.ptr);
+    try std.testing.expect(cb.decoderRuntimeSetPrefillVisibleSpans(&.{.{ 3, 9 }}));
+    try std.testing.expect(cb.decoderRuntimeSetPrefillVisibleSpans(&.{}));
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.kernels.prefill_visible_spans.ptr);
+}
+
+test "CUDA causal flash attention with visible spans agrees with an F64 oracle at both widths" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    // Two image spans after a text prefix and one at the prompt's end, a
+    // window that cuts below the later rows, and query rows after a prefix
+    // of keys (positions are key indices).
+    const Case = struct { kv_heads: usize, dim: usize, window: usize, rows: usize, prefix: usize };
+    const spans = [_][2]u32{ .{ 40, 300 }, .{ 301, 561 }, .{ 700, 777 } };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .window = 512, .rows = 777, .prefix = 0 },
+        .{ .kv_heads = 2, .dim = 512, .window = 0, .rows = 777, .prefix = 0 },
+        .{ .kv_heads = 8, .dim = 256, .window = 1024, .rows = 500, .prefix = 277 },
+    }) |case| {
+        const heads: usize = 16;
+        const keys = case.rows + case.prefix;
+        var prng = std.Random.DefaultPrng.init(keys * 31 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, heads * case.rows * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, case.kv_heads * keys * case.dim);
+        defer a.free(k);
+        const v = try a.alloc(f32, case.kv_heads * keys * case.dim);
+        defer a.free(v);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (k, v) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(heads), @intCast(case.rows), @intCast(case.dim) }));
+        defer cb.free(query);
+        const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k, &.{ @intCast(case.kv_heads), @intCast(keys), @intCast(case.dim) }));
+        defer cb.free(key);
+        const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v, &.{ @intCast(case.kv_heads), @intCast(keys), @intCast(case.dim) }));
+        defer cb.free(value);
+        const mixed = (try headMajorCausalFlashAttentionSpans(cb, query, key, value, case.window, 1.0, &spans)) orelse return error.SkipZigTest;
+        defer cb.free(mixed);
+        const actual = try a.alloc(f32, case.rows * heads * case.dim);
+        defer a.free(actual);
+        const got = try cb.toFloat32(mixed, a);
+        defer a.free(got);
+        @memcpy(actual, got);
+        var worst: f64 = 0;
+        const scores = try a.alloc(f64, keys);
+        defer a.free(scores);
+        for ([_]usize{ 0, 39, 40, 41, 299, 300, 301, 450, 560, 561, 699, 700, 776 }) |position| {
+            if (position < case.prefix or position >= keys) continue;
+            const row = position - case.prefix;
+            var last = position;
+            for (spans) |span| if (position >= span[0] and position < span[1]) {
+                last = span[1] - 1;
+            };
+            const first = if (case.window != 0 and position + 1 > case.window) position + 1 - case.window else 0;
+            for (0..heads) |head| {
+                const kv_head = head / (heads / case.kv_heads);
+                var maximum: f64 = -std.math.inf(f64);
+                for (first..last + 1) |token| {
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(head * case.rows + row) * case.dim + d]) * @as(f64, k[(kv_head * keys + token) * case.dim + d]);
+                    scores[token] = dot;
+                    maximum = @max(maximum, dot);
+                }
+                var denominator: f64 = 0;
+                for (first..last + 1) |token| {
+                    scores[token] = @exp(scores[token] - maximum);
+                    denominator += scores[token];
+                }
+                for (0..case.dim) |d| {
+                    var numerator: f64 = 0;
+                    for (first..last + 1) |token| numerator += scores[token] * @as(f64, v[(kv_head * keys + token) * case.dim + d]);
+                    worst = @max(worst, @abs(@as(f64, actual[(row * heads + head) * case.dim + d]) - numerator / denominator));
+                }
+            }
+        }
+        try std.testing.expect(worst < 4e-3);
+    }
+    // A span longer than the window keeps the caller's path.
+    const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([16 * 8 * 256]f32, @splat(0)), &.{ 16, 8, 256 }));
+    defer cb.free(query);
+    const kv = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([8 * 8 * 256]f32, @splat(0)), &.{ 8, 8, 256 }));
+    defer cb.free(kv);
+    try std.testing.expect((try headMajorCausalFlashAttentionSpans(cb, query, kv, kv, 4, 1.0, &.{.{ 1, 7 }})) == null);
 }
 
 test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {

@@ -1754,8 +1754,24 @@ const GqaFlashPrefillRequest = struct {
 /// Shorter chunks keep their kernels: short prompts' continuations were
 /// qualified on them.
 pub fn groupedFlashPrefillEligible(r: *const GqaAttentionRequest) bool {
+    return r.q_seq_len >= 512 and groupedFlashPrefillLayout(r);
+}
+
+/// Spans of one prompt must be ordered, non-empty and disjoint.
+pub fn visibleSpansOrdered(spans: []const [2]u32) bool {
+    var previous: u32 = 0;
+    for (spans) |span| {
+        if (span[0] >= span[1] or span[0] < previous) return false;
+        previous = span[1];
+    }
+    return spans.len <= std.math.maxInt(u16);
+}
+
+/// The layouts the grouped flash kernels take for a causal chunk at any
+/// length (visible spans need every chunk).
+pub fn groupedFlashPrefillLayout(r: *const GqaAttentionRequest) bool {
     const row_bytes = r.num_kv_heads *| r.head_dim *| @sizeOf(u16);
-    return r.batch == 1 and r.q_seq_len >= 512 and (r.head_dim == 256 or r.head_dim == 512) and
+    return r.batch == 1 and r.q_seq_len >= 2 and (r.head_dim == 256 or r.head_dim == 512) and
         r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0 and
         r.format == 2 and r.value_format == 2 and r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0 and
         r.key_row_bytes == row_bytes and r.base_key_row_bytes == row_bytes and r.value_row_bytes == row_bytes and
@@ -1806,6 +1822,15 @@ test "grouped flash prefill takes long causal F16 chunks of width 256 or 512 onl
     r.kv_seq_len = 40000;
     r.total_sequence_len = 40000;
     try std.testing.expect(!groupedFlashPrefillEligible(&r));
+    // Visible spans take short chunks too.
+    r.kv_seq_len = 32048;
+    r.total_sequence_len = 32048;
+    r.q_seq_len = 300;
+    r.query_position_offset = 32048 - 300;
+    try std.testing.expect(!groupedFlashPrefillEligible(&r) and groupedFlashPrefillLayout(&r));
+    try std.testing.expect(visibleSpansOrdered(&.{ .{ 2, 6 }, .{ 6, 9 } }));
+    try std.testing.expect(!visibleSpansOrdered(&.{ .{ 2, 6 }, .{ 5, 9 } }));
+    try std.testing.expect(!visibleSpansOrdered(&.{.{ 4, 4 }}));
 }
 
 pub const Q16FlashPrefill = enum {
@@ -3100,6 +3125,12 @@ pub const KernelModule = struct {
     /// on F16 pages (`groupedFlashPrefillEligible`), and unmasked callers.
     grouped_flash: @import("unmasked_gqa_flash.zig").Module = .{},
     grouped_flash_prefill_enabled: bool = false,
+    /// Visible spans (`setPrefillVisibleSpans`): a count, then disjoint
+    /// (first, end) prompt positions whose rows see each other on
+    /// sliding-window prefill attention. Every sliding-window prefill chunk
+    /// takes the grouped flash kernels while they are set; empty when none.
+    prefill_visible_spans: buffer_mod.DeviceBuffer = .{},
+    prefill_visible_span_launches: usize = 0,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
     gqa_score_prework_mode: GeneratedGqaScorePreworkMode = .automatic,
@@ -4534,6 +4565,8 @@ pub const KernelModule = struct {
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
         self.memorilla_program.deinit(ctx);
         self.grouped_flash.deinit(ctx);
+        if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
+        self.prefill_visible_spans = .{};
         self.memorilla_tiled_prefill_unavailable = false;
         if (self.paged_prefill_program.function(.causal) != null or self.paged_prefill_program.pending_modules[0] != null)
             self.paged_prefill_program.deinit(ctx);
@@ -11605,7 +11638,27 @@ pub const KernelModule = struct {
             .causal = true,
             .query_offset = r.query_position_offset,
             .window = r.sliding_window,
+            .spans = if (self.prefill_visible_spans.ptr != 0 and r.sliding_window != 0) self.prefill_visible_spans else null,
         });
+    }
+
+    /// Set (or, empty, clear) the visible spans. False when they are not
+    /// ordered, non-empty and disjoint; none are kept then.
+    pub fn setPrefillVisibleSpans(self: *KernelModule, ctx: *context_mod.CudaContext, allocator: std.mem.Allocator, spans: []const [2]u32) !bool {
+        if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
+        self.prefill_visible_spans = .{};
+        if (spans.len == 0) return true;
+        if (!visibleSpansOrdered(spans)) return false;
+        const words = try allocator.alloc(u32, 1 + 2 * spans.len);
+        defer allocator.free(words);
+        words[0] = @intCast(spans.len);
+        for (spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
+        var buffer = try buffer_mod.DeviceBuffer.alloc(ctx, words.len * @sizeOf(u32));
+        errdefer buffer.free(ctx);
+        try buffer.copyFromHost(ctx, std.mem.sliceAsBytes(words));
+        try ctx.synchronize();
+        self.prefill_visible_spans = buffer;
+        return true;
     }
 
     pub fn launchGqaAttentionDecodeTurboquantF32(
@@ -11616,6 +11669,15 @@ pub const KernelModule = struct {
         if (r.head_dim > 512 or r.key_row_bytes == 0 or r.base_key_row_bytes == 0 or r.value_row_bytes == 0 or r.base_key_row_bytes > r.key_row_bytes) return error.CudaKernelUnavailable;
         const q_count = try r.preflight(.paged);
         if (q_count == 0) return .{ .kind = .none };
+        // Visible spans change which keys a sliding-window prefill row sees;
+        // only the grouped flash kernels read them, so such a chunk takes
+        // them at any length or fails, never a kernel that would ignore them.
+        const spans_apply = self.prefill_visible_spans.ptr != 0 and r.q_seq_len > 1 and r.sliding_window != 0;
+        if (spans_apply) {
+            if (!groupedFlashPrefillLayout(r) or !try self.launchGroupedFlashPrefill(ctx, r)) return error.UnsupportedVisibleSpans;
+            self.prefill_visible_span_launches += 1;
+            return .{ .kind = .prefill_flash_f16_sm89 };
+        }
         if (self.grouped_flash_prefill_enabled and groupedFlashPrefillEligible(r)) {
             if (try self.launchGroupedFlashPrefill(ctx, r)) return .{ .kind = .prefill_flash_f16_sm89 };
         }

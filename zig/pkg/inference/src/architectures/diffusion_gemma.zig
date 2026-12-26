@@ -1695,6 +1695,23 @@ fn flashTextAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: 
     return try publishBf16(cb, mixed);
 }
 
+/// A media prompt's causal attention, its image (or frame) spans seeing
+/// themselves both ways, through the grouped flash kernels with visible
+/// spans instead of a materialized score plane: a row inside a span sees
+/// the span's later keys. Every layer takes the spans, as the materialized
+/// mask does; a span longer than a sliding window keeps the materialized
+/// path (the kernels keep the window below a row, the mask does not).
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_MEDIA_ATTENTION=0` keeps it always.
+fn flashMediaAttention(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, query: CT, key: CT, value: CT, mask: CausalTextMask) !?CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_MEDIA_ATTENTION", true)) return null;
+    const spans = try allocator.alloc([2]u32, mask.vision.starts.len);
+    defer allocator.free(spans);
+    for (spans, mask.vision.starts, mask.vision.counts) |*span, start, count| span.* = .{ std.math.cast(u32, start) orelse return null, std.math.cast(u32, start + count) orelse return null };
+    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttentionSpans(cb, query, key, value, mask.window, 1.0, spans)) orelse return null;
+    return try publishBf16(cb, mixed);
+}
+
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
@@ -1705,6 +1722,7 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
     const keys: usize = @intCast(k[1]);
     const vision = if (causal) |mask| mask.vision.starts.len != 0 else false;
     if (causal) |mask| if (!vision) if (try flashTextAttention(cb, query, key, value, mask.window)) |flash| return flash;
+    if (causal) |mask| if (vision) if (try flashMediaAttention(cb, mask.allocator, query, key, value, mask)) |flash| return flash;
     const block = attentionBlockRows(@intCast(q[0]), rows, keys);
     if (block >= rows or vision or cb.vtable.copyRows2D == null) return attendRows(cb, query, key, value, causal);
     const width: usize = @intCast(q[0] * q[2]);

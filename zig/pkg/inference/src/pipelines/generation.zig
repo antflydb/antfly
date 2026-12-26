@@ -8800,10 +8800,10 @@ pub const NativeGenerationPipeline = struct {
             }
         };
         // An image's soft tokens see each other on the sliding layers of the
-        // checkpoints whose reference does so. Metal applies the runs in its
-        // prefill attention; other backends keep the causal mask until they
-        // are qualified with it.
-        if (image_rows != null and prepared.attn_or_mask == null and self.cb.kind() == .metal and
+        // checkpoints whose reference does so. Metal and CUDA apply the runs
+        // in their prefill attention; other backends keep the causal mask
+        // until they are qualified with it.
+        if (image_rows != null and prepared.attn_or_mask == null and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
             gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config) and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY", true))
         {

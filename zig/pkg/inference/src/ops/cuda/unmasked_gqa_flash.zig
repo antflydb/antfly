@@ -134,6 +134,10 @@ pub const Module = struct {
         causal: bool = false,
         query_offset: usize = 0,
         window: usize = 0,
+        /// Causal only: device u32s, a count then disjoint (first, end)
+        /// position pairs; a row inside a span also sees the span's later
+        /// rows (an image's soft tokens attending to each other).
+        spans: ?Buffer = null,
     };
 
     /// Returns false when the device or the geometry is not supported,
@@ -170,7 +174,9 @@ pub const Module = struct {
         var offset: u32 = @intCast(r.query_offset);
         var window: u32 = @intCast(r.window);
         var causal: u32 = @intFromBool(r.causal);
-        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal };
+        if (r.spans) |spans| if (!r.causal or spans.len < @sizeOf(u32) or spans.ptr % 4 != 0) return error.InvalidShape;
+        var spans: driver.CUdeviceptr = if (r.spans) |b| b.ptr else 0;
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans };
         const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
         const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
         try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));

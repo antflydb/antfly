@@ -20,7 +20,9 @@
 // Grouped-query flash attention for head widths 256 and 512. Unmasked, every
 // query row sees every key (a square segment, or query rows over a longer
 // key span); causal, query row r sits at position `query_offset + r` and
-// sees the keys up to it, the last `window` of them when `window` is set.
+// sees the keys up to it, the last `window` of them when `window` is set,
+// and a row inside a visible span (an image's soft tokens) also sees the
+// span's later rows.
 // Queries are token-major F32 rows of `heads * width` and the output the
 // same; keys and values are F16 rows of `kv_heads * width`, read either in
 // logical order or through a table of 16-row pages (`table`, with
@@ -66,9 +68,23 @@ __device__ __forceinline__ unsigned physical_row(unsigned key, unsigned keys, co
 }
 
 // Keys a row at `position` sees: all of them unmasked; causally those up to
-// its own, the last `window` of them when `window` is not zero.
-__device__ __forceinline__ bool visible(unsigned key, unsigned keys, unsigned position, unsigned window, unsigned causal) {
-    return key < keys && (!causal || (key <= position && (window == 0 || position - key < window)));
+// `last` (its own position, or the end of its visible span), and of those
+// before it the last `window` when `window` is not zero.
+__device__ __forceinline__ bool visible(unsigned key, unsigned keys, unsigned position, unsigned last, unsigned window, unsigned causal) {
+    return key < keys && (!causal || (key <= last && (window == 0 || key > position || position - key < window)));
+}
+
+// The last key a causal row at `position` sees: its own, or the last of the
+// visible span holding it (`spans`: a count, then disjoint (first, end)
+// pairs; null for none), so the rows of one span see each other.
+__device__ __forceinline__ unsigned visible_last(const unsigned* spans, unsigned position) {
+    if (spans == nullptr) return position;
+    const unsigned count = spans[0];
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned first = spans[1 + 2 * i], end = spans[2 + 2 * i];
+        if (position >= first && position < end) return end - 1;
+    }
+    return position;
 }
 
 // The online-softmax shift of a row: its running maximum, or zero while
@@ -81,7 +97,7 @@ __device__ __forceinline__ float shift(float maximum) {
 template <bool Causal>
 __device__ __forceinline__ void flash_hd256(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window) {
+    unsigned query_offset, unsigned window, const unsigned* spans) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
@@ -109,10 +125,13 @@ __device__ __forceinline__ void flash_hd256(
     // the last row's own position.
     const unsigned cta_first = blockIdx.x * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
-    const unsigned key_end = causal ? min(keys, query_offset + cta_last + 1) : keys;
+    // A span holding an earlier row holds the last row too (spans are
+    // disjoint runs), so the last row's visible end bounds the CTA's keys.
+    const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kKeyTile;
     const unsigned key_tiles_count = (key_end + kKeyTile - 1) / kKeyTile;
     const unsigned position_upper = query_offset + row0 + g, position_lower = position_upper + 8;
+    const unsigned last_upper = visible_last(spans, position_upper), last_lower = visible_last(spans, position_lower);
     auto fetch = [&](unsigned tile) {
         if (tile < key_tiles_count) {
             const unsigned stage = tile & 1u;
@@ -148,10 +167,10 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
             const unsigned key = tile * kKeyTile + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, window, causal)) score[j][3] = -INFINITY;
+            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -217,9 +236,9 @@ __device__ __forceinline__ void flash_hd256(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd256_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal) {
-    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window);
-    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
+    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
 }
 
 // Width 512: the 64-register query fragment and 256-register accumulator of
@@ -240,7 +259,7 @@ constexpr unsigned kWideQuarter = kWideDim / 4;
 template <bool Causal>
 __device__ __forceinline__ void flash_hd512(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window) {
+    unsigned query_offset, unsigned window, const unsigned* spans) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
@@ -273,10 +292,11 @@ __device__ __forceinline__ void flash_hd512(
     // the last row's own position.
     const unsigned cta_first = blockIdx.x * kWideRows / group, cta_last = (min(blockIdx.x * kWideRows + kWideRows, pairs) - 1) / group;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
-    const unsigned key_end = causal ? min(keys, query_offset + cta_last + 1) : keys;
+    const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kWideKeys;
     const unsigned key_tiles_count = (key_end + kWideKeys - 1) / kWideKeys;
     const unsigned position_upper = query_offset + pair_upper / group, position_lower = query_offset + pair_lower / group;
+    const unsigned last_upper = visible_last(spans, position_upper), last_lower = visible_last(spans, position_lower);
     auto fetch = [&](unsigned tile) {
         if (tile < key_tiles_count) {
             const unsigned stage = tile & 1u;
@@ -335,10 +355,10 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
             const unsigned key = tile * kWideKeys + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, window, causal)) score[j][3] = -INFINITY;
+            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -399,9 +419,9 @@ __device__ __forceinline__ void flash_hd512(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd512_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal) {
-    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window);
-    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
+    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
 }
 
 // Head-major F32 rows [kv_heads][rows][width] to token-major F16 rows of

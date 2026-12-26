@@ -21,7 +21,8 @@
 #   server.sh start <name> <port> vllm <model dir>      # $VLLM_PY -m vllm ... serve, served as <name>, $VLLM_ARGS appended
 #   server.sh stop <name>
 #
-# LLAMA_CTX is llama-server's context (default 8192).
+# LLAMA_CTX is llama-server's context (default 8192); LLAMA_EXTRA adds
+# arguments (e.g. "--mmproj <projector.gguf>" for image requests).
 #
 # vLLM runs offline from a local checkpoint directory with VLLM_PY (default
 # ~/ref/torch/bin/python) and one sequence at a time. Pass its context and
@@ -78,7 +79,7 @@ elif [ "$kind" = vllm ]; then
     --host 127.0.0.1 --port "$port" --max-num-seqs 1 $VLLM_ARGS > "$D/$name.log" 2>&1 &
   echo $! > "$pidfile")
 else
-  LD_LIBRARY_PATH=$LLAMA_BIN $SETSID nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
+  LD_LIBRARY_PATH=$LLAMA_BIN $SETSID nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 $LLAMA_EXTRA > "$D/$name.log" 2>&1 &
 fi
 [ "$kind" = vllm ] || echo $! > "$pidfile"
 for i in $(seq "${START_WAIT:-180}"); do
