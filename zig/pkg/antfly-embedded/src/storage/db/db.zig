@@ -158172,22 +158172,71 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
-    try qualifyDenseStreaming(doc_count, batch_docs, false, false);
+    try qualifyDenseStreaming(doc_count, batch_docs, .{});
+}
+
+test "db dense streaming budget rejection releases the write batch once" {
+    const memory = process_memory_mod.pressureSnapshot();
+    if (!memory.available or memory.resident_bytes <= 1) return error.SkipZigTest;
+    try std.testing.expectError(error.ResourceBudgetExceeded, qualifyDenseStreaming(128, 128, .{ .max_rss_bytes = 1 }));
 }
 
 test "db dense replay subtrees serve new vectors through catch-up and reopen" {
     // Withhold executor notification while writing to make replay debt
     // deterministic. This exercises the actual derived worker and capture.
-    try qualifyDenseStreaming(40 * 128, 128, true, false);
+    try qualifyDenseStreaming(40 * 128, 128, .{ .mode = .replay });
 }
 
 test "db dense replay subtrees fit bounded scratch under pressure and publish once" {
-    try qualifyDenseStreaming(40 * 128, 128, true, true);
+    try qualifyDenseStreaming(40 * 128, 128, .{ .mode = .pressured_replay });
 }
 
-fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool, pressure: bool) !void {
+fn writeDenseStreamingBatch(db: *DB, alloc: std.mem.Allocator, first: usize, count: usize) !void {
+    const writes = try alloc.alloc(types.BatchWrite, count);
+    var initialized: usize = 0;
+    defer {
+        for (writes[0..initialized]) |write| {
+            alloc.free(write.key);
+            alloc.free(write.value);
+        }
+        alloc.free(writes);
+    }
+    for (writes, 0..) |*write, offset| {
+        const doc_id = first + offset;
+        const key = try std.fmt.allocPrint(alloc, "doc:{d}", .{doc_id});
+        errdefer alloc.free(key);
+        const value = try std.fmt.allocPrint(
+            alloc,
+            "{{\"title\":\"doc-{d}\",\"_embeddings\":{{\"dense_idx\":[{d},{d},{d},{d},{d},{d},{d},{d}]}}}}",
+            .{
+                doc_id,
+                (doc_id *% 17 +% 3) % 997,
+                (doc_id *% 31 +% 5) % 991,
+                (doc_id *% 43 +% 7) % 983,
+                (doc_id *% 59 +% 11) % 977,
+                (doc_id *% 71 +% 13) % 971,
+                (doc_id *% 83 +% 17) % 967,
+                (doc_id *% 97 +% 19) % 953,
+                (doc_id *% 109 +% 23) % 947,
+            },
+        );
+        write.* = .{
+            .key = key,
+            .value = value,
+        };
+        initialized += 1;
+    }
+    try db.batch(.{ .writes = writes, .sync_level = .write });
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, options: struct {
+    mode: enum { ordinary, replay, pressured_replay } = .ordinary,
+    max_rss_bytes: ?u64 = null,
+}) !void {
+    const replay_case = options.mode != .ordinary;
+    const pressure = options.mode == .pressured_replay;
     const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
-    const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
+    const max_rss_bytes = options.max_rss_bytes orelse readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
     var peak_rss_bytes: u64 = 0;
     var peak_working_set_bytes: u64 = 0;
@@ -158236,46 +158285,7 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool,
                 bulk_open = true;
             }
             const count = @min(batch_docs, doc_count - first);
-            const writes = try alloc.alloc(types.BatchWrite, count);
-            var initialized: usize = 0;
-            errdefer {
-                for (writes[0..initialized]) |write| {
-                    alloc.free(write.key);
-                    alloc.free(write.value);
-                }
-                alloc.free(writes);
-            }
-            for (writes, 0..) |*write, offset| {
-                const doc_id = first + offset;
-                const key = try std.fmt.allocPrint(alloc, "doc:{d}", .{doc_id});
-                errdefer alloc.free(key);
-                const value = try std.fmt.allocPrint(
-                    alloc,
-                    "{{\"title\":\"doc-{d}\",\"_embeddings\":{{\"dense_idx\":[{d},{d},{d},{d},{d},{d},{d},{d}]}}}}",
-                    .{
-                        doc_id,
-                        (doc_id *% 17 +% 3) % 997,
-                        (doc_id *% 31 +% 5) % 991,
-                        (doc_id *% 43 +% 7) % 983,
-                        (doc_id *% 59 +% 11) % 977,
-                        (doc_id *% 71 +% 13) % 971,
-                        (doc_id *% 83 +% 17) % 967,
-                        (doc_id *% 97 +% 19) % 953,
-                        (doc_id *% 109 +% 23) % 947,
-                    },
-                );
-                write.* = .{
-                    .key = key,
-                    .value = value,
-                };
-                initialized += 1;
-            }
-            try db.batch(.{ .writes = writes, .sync_level = .write });
-            for (writes) |write| {
-                alloc.free(write.key);
-                alloc.free(write.value);
-            }
-            alloc.free(writes);
+            try writeDenseStreamingBatch(&db, alloc, first, count);
             const memory = process_memory_mod.pressureSnapshot();
             peak_rss_bytes = @max(peak_rss_bytes, memory.resident_bytes);
             const working_set_bytes = process_memory_mod.pressureWorkingSetBytes(memory);

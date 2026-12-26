@@ -998,6 +998,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (recycle and (selected != .small or exact != 0)) return error.InvalidFixture;
     var heap_live = true;
     defer if (heap_live) {
+        slabs.deinit();
         _ = heap.deinit();
     };
     var census: Census = .{};
