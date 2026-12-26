@@ -1476,9 +1476,9 @@ pub fn Peer(comptime Log: type) type {
             defer if (retained) |frame| frame.deinit();
             var batch: ?LearnedBatch = null;
             defer if (batch) |*pending| pending.response.deinit(self.alloc);
-            // A short writer handoff need not discard the rest of an
-            // authenticated range. Bound the wait across the entire poll,
-            // including across successful entries, for scheduler fairness.
+            // Keep a fresh WAL frame across a short writer handoff, even
+            // for a single reply or the last entry in a learned range.
+            // Successful entries do not reset the poll's wait budget.
             var retry_delay_ms: u8 = 0;
             var retries_left: u8 = 2;
             while (remaining > 0) {
@@ -1502,7 +1502,8 @@ pub fn Peer(comptime Log: type) type {
                         // The sink has kept its durable cursor at the previous
                         // entry. Retry the same slot when owner admission opens.
                         if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) {
-                            if (retries_left == 0 or batch == null or batch.?.range.count == 0 or
+                            const pending_range = batch != null and batch.?.range.count != 0;
+                            if (retries_left == 0 or (retained == null and !pending_range) or
                                 (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
                                 return .unavailable;
                             retries_left -= 1;

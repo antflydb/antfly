@@ -1158,6 +1158,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     };
     const Sink = struct {
         index: u64 = 0,
+        refuse_at: u64 = 1,
         refusals: usize = 0,
         failure: anyerror = error.RaftApplyWriterUnavailable,
 
@@ -1174,7 +1175,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             try std.testing.expectEqual(self.index + 1, entry.slot.index);
             try std.testing.expectEqual(@as(u128, self.index + 1), entry.content.request);
             try std.testing.expectEqualStrings("payload", entry.content.bytes());
-            if (self.refusals > 0) {
+            if (entry.slot.index == self.refuse_at and self.refusals > 0) {
                 self.refusals -= 1;
                 return self.failure;
             }
@@ -1189,9 +1190,9 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, handoff, persistent, uncertain };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, handoff, tail_handoff, single_handoff, persistent, uncertain };
     const modes: []const Mode = if (operation == .follow)
-        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure, .handoff, .persistent, .uncertain }
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure, .handoff, .tail_handoff, .single_handoff, .persistent, .uncertain }
     else
         &.{ .full, .limited, .oversized, .local_limit };
     for (modes) |mode| {
@@ -1203,7 +1204,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .inner = cluster.http.executor(),
             .key = cfg.peerKey(donor.config.key),
             .fail_allocation = mode == .allocation_pressure,
-            .limit_response = mode == .local_limit,
+            .limit_response = mode == .local_limit or mode == .single_handoff,
             .range_error = switch (mode) {
                 .oversized => 413,
                 .invalid => 400,
@@ -1227,7 +1228,10 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         };
         var sink: Sink = .{};
         const before_reads = wal.reads;
-        if (mode == .handoff) sink.refusals = 2;
+        if (mode == .handoff or mode == .tail_handoff or mode == .single_handoff) {
+            sink.refuse_at = if (mode == .tail_handoff) 5 else 1;
+            sink.refusals = 2;
+        }
         if (mode == .persistent or mode == .uncertain) {
             sink.refusals = 4;
             sink.failure = if (mode == .persistent) error.StorageOwnerAdmissionPending else error.ApplicationRecoveryRequired;
@@ -1260,23 +1264,24 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         }
         try std.testing.expectEqual(5, sink.index);
+        try std.testing.expectEqual(0, sink.refusals);
         // Fresh decisions, including a retried writer handoff, already
         // have a validated frame. Applying them needs no WAL payload read.
         try std.testing.expectEqual(before_reads, wal.reads);
         try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
         const ranges: usize = switch (mode) {
-            .full, .handoff => if (operation == .follow) 2 else 1,
+            .full, .handoff, .tail_handoff => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
             .oversized => if (operation == .follow) 3 else 2,
-            .local_limit => if (operation == .follow) 6 else 4,
+            .local_limit, .single_handoff => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
             .invalid, .persistent, .uncertain => unreachable,
         };
         const singles: usize = switch (mode) {
-            .full, .handoff => 0,
+            .full, .handoff, .tail_handoff => 0,
             .limited => if (operation == .follow) 0 else 1,
             .oversized => 1,
-            .local_limit => 5,
+            .local_limit, .single_handoff => 5,
             .allocation_pressure => 0,
             .invalid, .persistent, .uncertain => unreachable,
         };
