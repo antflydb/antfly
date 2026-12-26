@@ -7930,6 +7930,230 @@ which is why the projection skips it. Fixed rows were built from 2c44d6136a (Rel
 `-Dstrip=true`, CUDA). Time is unchanged: the fix touches only which
 tokens are shown.
 
+### DiffusionGemma's image and video inputs, 2026-12-25
+
+Text was the only DiffusionGemma modality measured against a reference.
+This round served images and video on both engines. "Measured" means
+timed or checked on the named host in this round, "earlier" means copied
+from the qualification log (`scripts/gemma4/qualification/diffusiongemma-26b-a4b.md`),
+"inferred" means derived without a direct test.
+
+**What the checkpoint takes** (measured from its `config.json`,
+`processor_config.json` and safetensors index, the projector GGUF and our
+code):
+
+| Input | Checkpoint | Ours | vLLM 0.35 | llama.cpp |
+| --- | --- | --- | --- | --- |
+| Text | yes | yes | yes | fork only (#24423), text only |
+| One image | yes: Gemma 4 vision tower, 70 to 1,120 soft tokens an image (default 280) | yes, 280 tokens at most (`default_max_image_tokens`); no per-request or per-model budget | yes, `max_soft_tokens` 70/140/280/560/1,120 through `--mm-processor-kwargs` | no: the fork's diffusion driver takes token ids only, its prefill masks image peers causally |
+| Several images | yes | yes, up to 8 media parts a request (`max_generate_media_parts_per_item`) | yes, `--limit-mm-per-prompt` | no |
+| Video | yes: frames as images at 70 tokens, up to 32 frames, `mm:ss` timestamps | one clip a request, one frame a second up to 32, not mixed with images | yes, 32 frames sampled uniformly | no |
+| Audio | no: the processor carries Gemma 4's audio extractor but the checkpoint has no audio tower or audio weights (no `audio_config`, no audio tensor in the index) | refused (`UnsupportedDiffusionOption`) | refused (`has_audio` is false for this model) | no |
+
+A clip of N whole seconds at one frame a second gives both engines N
+frames at 0, 1, ... s, and both resize to the same grid, so prompts carry
+the same tokens: every case below has identical prompt token counts on both
+servers (297 to 2,370). vLLM's DiffusionGemma encoder runs causal
+attention and takes image spans through its generic `mm_prefix` mechanism;
+whether TRITON_ATTN honours it was not checked, so vLLM is the speed
+reference and Transformers (the earlier qualification) the correctness
+oracle.
+
+Checkpoints (measured): the GB10 (glowworm) holds the BF16 safetensors
+snapshot in `~/.antfly/inference/models/google/diffusiongemma-26B-A4B-it`,
+the BF16 text GGUF and projector in `…/diffusiongemma-26B-A4B-it-bf16-gguf`,
+and served media through a sibling directory of hard links
+(`…-bf16-gguf-media`: text GGUF, projector named `mmproj-*.gguf`, the
+snapshot's tokenizer files). wolfspider holds the same two GGUFs on its
+external T9 SSD (`/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma`,
+now with the tokenizer files) and symlinks them into its model store for
+the tests; stinkbug and the laptop hold no copy (31 GB and 2.6 GB free).
+
+#### What failed, and fixes
+
+- **The store's GGUF directory resolved to the projector** (verified
+  cause, fixed). Projector discovery matched `mmproj` only as a prefix or
+  suffix of the file stem, so `goal-diffusion-mmproj-bf16-verified.gguf`
+  competed with `text-bf16.gguf` as the model GGUF and sorted first (the
+  `clip` architecture of the earlier section). `mmproj` as any delimited
+  token of the stem now marks a projector, in discovery and in the
+  download classifier; a manifest test covers the store's names.
+- **The media tests never ran in a gate.** Every projector test read
+  `ANTFLY_DIFFUSIONGEMMA_VISION_GGUF` and a clip path from the environment
+  and skipped without them. They now fall back to the model store's
+  projector and a committed four-second counting clip
+  (`src/testdata/video/counting-1fps-4s.mp4`, 7.7 KB), and a new device
+  test projects the committed invoice and the clip and checks the
+  processor's shapes (270 rows; four 64-row frames at whole seconds) and
+  finite values. Measured: on the GB10 (CUDA Debug) and wolfspider (Metal
+  Debug) these ran and passed; the store has the projector on both hosts.
+  The text-model tests (50 GB) and the reference-fixture tests stay
+  behind their environment variables: their fixtures are not in a
+  standard location on any gate host, and loading the 50 GB checkpoint
+  inside a shared gate was not wanted.
+
+#### CUDA against vLLM (GB10)
+
+Served on glowworm under the GPU lock, one engine at a time, warm
+servers, three requests a case, medians, EOS allowed (at most one 256-token
+canvas). Both sample with the checkpoint's schedule; every question starts
+"Request N." so vLLM's prefix cache cannot serve a repeat, and vLLM ran
+with `--no-enable-prefix-caching --mm-processor-cache-gb 0` (a first vLLM
+run without them was 1.1 to 3.4 times faster on repeated media and is not
+used). Ours: `rel2` (ReleaseFast `-Dstrip=true` CUDA from 2c44d6136a).
+vLLM: the developer guide's flags with `--max-model-len 16384
+--limit-mm-per-prompt {"image":8,"video":1}`. Media from
+`cuda_reference/diffusion_media.py`, requests from
+`diffusion_media_bench.py`.
+
+| Case | Prompt tokens | Answer, ours / vLLM (3 of 3 each) | Ours request ms | vLLM request ms | Ours / vLLM |
+| --- | ---: | --- | ---: | ---: | ---: |
+| invoice (1,200 x 360) | 297 | 12345 / 12345 | 4,303 | **1,150** | 3.7x |
+| one 4,032 x 3,024 card | 295 | 58 / 58 | 3,910 | **1,297** | 3.0x |
+| 4 images (768 x 512) | 1,081 | 10 17 24 31 / same | 9,019 | **1,764** | 5.1x |
+| 8 images (ours' maximum) | 2,129 | all 8 / all 8 | 16,709 | **3,126** | 5.3x |
+| video, 4 frames | 326 | 1 2 3 4 / same | 2,676 | **914** | 2.9x |
+| video, 16 frames | 1,202 | 1..16 / 1..16 | 6,787 | **1,834** | 3.7x |
+| video, 32 frames (maximum) | 2,370 | 1..32 / 1..32 | 14,803 | **3,006** | 4.9x |
+
+A request's first text is its only committed block here, so time to
+first text equals the request time on both engines (within 35 ms).
+
+Where our time goes (measured, phase markers added in this round, one
+server, medians). The binary (`flash1`) also had the media flash prefill
+tried below, so the prefill column is that path's; the projection and
+refinement columns do not depend on it. The vision projection is most of
+the time.
+
+| Case | Projection ms | Prompt prefill ms | Refinement ms (passes) |
+| --- | ---: | ---: | ---: |
+| invoice | 3,089 | 333 | 879 (3) |
+| 4 images | 6,902 | 1,266 | 631 (2) |
+| 8 images | 12,402 | 3,012 | 1,145 (3) |
+| video, 4 frames | 1,844 | 337 | 589 (2) |
+| video, 32 frames | 7,907 | 5,817 (about 5.0 s on the materialized path, inferred from rel2's trace) | 1,511 (4) |
+
+An nsys trace of two warm invoice requests (rel2) shows why the projection
+is slow: in 8.4 s the GPU ran 3.6 s of kernels, while the host spent 3.1 s
+in 1,173 `cuMemAlloc` calls, 0.9 s in `cuMemFree`, and 1.8 s uploading
+2.5 GB (the projector's 1.2 GB again on every request), with 1.3 s waiting
+in stream synchronization. The serving session runs the tower in the
+CUDA source arithmetic (the resident text switch enables
+`ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE` behaviour for the projector too):
+the path the earlier qualification made bit-exact against Transformers,
+with padded 2,520-row F32 score planes, BF16 publication after every
+operation, and weights widened to F32 per request.
+
+Tried, measured, and dropped or kept:
+
+- **Flash prefill for media prompts** (dropped). Every row through the
+  causal flash kernels, then each image span's rows again through the
+  materialized path over the keys up to the span's end. Prefill at 8
+  images fell from about 3.5 to 3.0 s, but at 16 and 32 frames the 32
+  small spans' extra materialized calls made it slower (video 16: 6.8 →
+  7.8 s, video 32: 14.8 → 15.3 s), and no request got faster overall.
+  Media prompts keep the materialized path.
+- **Projector weights kept across requests** (opt-in,
+  `ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE=1`, not measured). The
+  session can turn on the CUDA backend's Gemma 4 projector weight cache,
+  which keeps uploaded tower matrices up to its 1 GiB ceiling (about half
+  the F32-widened tower) instead of uploading them per request. It
+  compiles and the Debug media tests pass with it, but the release build
+  to time it never got the shared GB10's build lock, so it holds memory
+  between requests for an unmeasured gain and stays off by default.
+- `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY=1` did nothing for this
+  session (4,711 against 4,303 ms at the invoice): its constants are kept
+  only for the Gemma 4 capability profile.
+- The opt-in 8 GiB CUDA temporary cache took the invoice from 4,303 to
+  3,955 ms, 4 images from 9,019 to 7,934 and video 16 from 6,787 to 6,272
+  (measured, two requests each); it stays opt-in for the memory reason
+  given above.
+
+Device memory, MiB (measured peaks nvidia-smi attributes to our server;
+vLLM derived from its startup log: model 48.58 GiB, CUDA graphs 0.64 GiB,
+1.6 GiB kept for activations, plus KV for prompt and canvas at its pool's
+rate, 18.92 GiB for 210,519 tokens, which averages sliding and global
+layers, so inferred):
+
+| Case | Ours peak | vLLM derived | Ours against vLLM |
+| --- | ---: | ---: | --- |
+| invoice | 69,192 | 52,091 | +33% |
+| 8 images | 70,122 | 52,260 | +34% |
+| video, 4 frames | 55,287 | 52,093 | +6% |
+| video, 32 frames | 58,268 | 52,282 | +11% |
+
+Text at 122 tokens peaked at 50,126 MiB in the earlier section, so an
+image adds about 19 GB at its peak and a video frame far less. The image
+path's extra memory was not attributed: the per-request F32 copy of the
+tower (2.2 GB inferred) and the 2,520-row padded score planes (406 MB a
+plane, inferred) explain only part of it.
+
+#### Metal (wolfspider)
+
+Served on wolfspider (M4 Max, 36 GB) from the T9 SSD, under the host
+lock, by a ReleaseFast `-Dstrip=true` Metal build of this branch before the
+projector cache (which is CUDA only), default budgets, one request a case
+after a warm-up request (single runs; measured):
+
+| Case | Answer | Request s | Refinement s (passes) | Device: footprint peak MiB |
+| --- | --- | ---: | ---: | ---: |
+| invoice | 12345 | 168.7 | 113.3 (3) | 15,363 |
+| one 4,032 x 3,024 card | 58 | 256.5 | 203.1 (5) | 14,339 |
+| video, 4 frames | 1 2 3 4 | 125.1 | 73.0 (2) | 14,339 |
+| video, 16 frames | 1..16 | 174.1 | 107.9 (3) | 14,339 |
+| 4 images | refused: scratch 12.5 GB against the 7.25 GB cap | – | – | – |
+| 8 images | refused: scratch 22.3 GB against 7.25 GB | – | – | – |
+| video, 32 frames | refused (`MODEL_RESOURCE_LIMIT`, no run admission logged; not traced) | – | – | – |
+
+Every answer that ran is right and matches CUDA's. Refinement passes take
+25 to 43 s each (experts stream from the external SSD), so time is
+refinement first and projection plus prefill (52 to 66 s) second. A first
+attempt with `--scratch-budget-mb 4096` (the earlier qualification's
+setting) refused even the invoice: its request now asks for 5.6 GB of
+scratch (2.4 GB in the earlier qualification), and the default cap, a
+quarter of the unified pool since the earlier unified-pool change, is 7.25
+GB. The image workspace is summed over every image of a request
+(`MediaRequest.prepare`), though the projector encodes images in groups of
+four and frees each group, so 8 images ask for twice what they can use
+(inferred from the code; the actual peak was not measured).
+
+There is no Metal reference for media: vllm-metal's DiffusionGemma pull
+request (#994) is unmerged and was not installed, the BF16 checkpoint
+(50.5 GB) does not fit a 36 GB Mac without streaming experts, which none
+of the references do, and the llama.cpp fork cannot condition on media.
+
+Tests (Debug, `-Dstrip=true`, filters `DiffusionGemma` and `manifest
+gguf discovery`): on the GB10 (CUDA), on this branch before the cache
+switch became opt-in, 904 passed, 47 skipped, none failed (the
+finetune-tests binary exits 1 on filters it does not match); on wolfspider
+(Metal), on an earlier tree with the same tests, the main binary passed 19
+and skipped 24. The new projector, clip and discovery tests ran and passed
+on both.
+
+#### Not done (this section)
+
+- Ours is 2.9 to 5.3 times vLLM on every image and video case on the GB10,
+  most of it the vision tower in the CUDA source arithmetic (allocation
+  churn, F32 widening, padded score planes) and the rest prompt prefill
+  and refinement passes, which share text's gap. A tower that keeps its
+  BF16 weights, workspaces and score planes resident (or the ordinary
+  Gemma 4 tower, after requalifying its agreement with Transformers) is
+  the next step.
+- Image requests peak 33 to 34% over vLLM's derived memory; not
+  attributed.
+- On Metal, 4 and 8 images exceed the default scratch cap and 32 frames
+  are refused for a reason not traced. Charging the image workspace for
+  the largest group of four instead of every image would halve the 8-image
+  request; the Metal tower's per-image workspace (about 3.1 GB charged) is
+  what keeps 4 images over the cap.
+- There is no Metal speed or memory reference for media (see above), and
+  the Metal rows are single runs from an external SSD.
+- Our image budget is fixed at 280 tokens; the checkpoint and vLLM serve
+  560 and 1,120. Images over 280 tokens, more than 8 media parts, and a
+  video mixed with images were not run on either engine.
+- vLLM's handling of bidirectional image spans in its diffusion encoder
+  under TRITON_ATTN was not checked; answers agreed on every case.
+
 ### Decider past 8,192 keys and 40,000 tokens
 
 What failed: ours was 2.2x the publisher's PyTorch graph at 16,384 tokens
@@ -8007,6 +8231,10 @@ of the reference PyTorch environment) and the vLLM server at
 
 ### Not done
 
+- DiffusionGemma's images and video: 2.9 to 5.3 times vLLM on the GB10,
+  image requests up to 34% over its memory, and on Metal 4 and 8 images
+  and 32 frames refused by default; see DiffusionGemma's image and video
+  inputs and its Not done.
 - (Prefill attention now streams through the flash kernels: 2.6x vLLM at
   3,480 and 2.4x at 31,770; see Attention at depth on the GB10 without
   cuDNN.) DiffusionGemma was 1.3x vLLM at 122 tokens, 3.5x at 3,480, 6.2x at
