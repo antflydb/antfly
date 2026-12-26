@@ -529,3 +529,59 @@ test "CPU limited maintenance capacity preserves dependency progress slots" {
     try std.testing.expectEqual(@as(usize, 8), Scheduler.cpuLimitedCapacity(8, 16));
     try std.testing.expectEqual(@as(usize, 4), Scheduler.cpuLimitedCapacity(8, 4));
 }
+
+test "maintenance scheduler sustains competing classes through live cancellation and replacement" {
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn step(self: *@This()) ?u64 {
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 0; // No voluntary parking, including the first task of each class.
+        }
+    };
+    const classes = [_]Scheduler.Class{ .maintenance, .producer, .derived, .propagation };
+    const owners = classes.len * 2;
+    for ([_]usize{ 1, 4 }) |capacity| {
+        var threaded = Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(6) });
+        defer threaded.deinit();
+        const io = threaded.io();
+        const scheduler = try Scheduler.create(std.testing.allocator, io, capacity);
+        defer scheduler.destroy();
+        var probes: [owners + 1]Probe = @splat(.{});
+        var handles: [owners]?Scheduler.Handle = @splat(null);
+        defer for (&handles) |*slot| {
+            if (slot.*) |*handle| handle.cancel(io);
+        };
+        for (&handles, 0..) |*slot, i| {
+            slot.* = try scheduler.registerClass(classes[i % classes.len], &probes[i], Probe.step);
+        }
+        var before: [owners + 1]usize = @splat(0);
+        for (0..2) |phase| {
+            if (phase == 1) {
+                handles[0].?.cancel(io);
+                handles[0] = null;
+                for (&probes, &before) |*probe, *count| count.* = probe.calls.load(.acquire);
+                handles[0] = try scheduler.registerClass(classes[0], &probes[owners], Probe.step);
+            }
+            const deadline = Io.Clock.awake.now(io).nanoseconds + 10 * std.time.ns_per_s;
+            while (true) {
+                const stats = scheduler.snapshot();
+                try std.testing.expect(stats.peak_active <= capacity);
+                try std.testing.expectEqual(owners, stats.registrations);
+                for (stats.active_by_class) |active| try std.testing.expect(active <= stats.max_active_per_class);
+                for (phase..owners + phase) |i| {
+                    if (probes[i].calls.load(.acquire) < before[i] + 16) break;
+                } else break;
+                if (Io.Clock.awake.now(io).nanoseconds >= deadline) return error.TestUnexpectedResult;
+                try io.sleep(Io.Duration.fromMilliseconds(1), .awake);
+            }
+        }
+        for (&handles) |*slot| {
+            slot.*.?.await(io);
+            slot.* = null;
+        }
+        try std.testing.expectEqual(before[0], probes[0].calls.load(.acquire));
+        const idle = scheduler.snapshot();
+        try std.testing.expectEqual(0, idle.active);
+        try std.testing.expectEqual(0, idle.registrations);
+    }
+}

@@ -789,9 +789,11 @@ antfly_statement_visibility_waits_total antfly_statement_visibility_wait_ns_tota
 
 
 def debt_sample(server):
+    sent = time.monotonic_ns()
     response = requests.get(
         server.health_url + "/metrics", timeout=5, allow_redirects=False
     )
+    received = time.monotonic_ns()
     response.raise_for_status()
     values = {}
     for line in response.text.splitlines():
@@ -810,6 +812,11 @@ def debt_sample(server):
             response.headers["X-Antfly-Metrics-Generation"]
         )
         values["metrics_age_ms"] = int(response.headers["X-Antfly-Metrics-Age-Ms"])
+        # Cache age is the difference of two truncated millisecond clocks.
+        # Bound publication in the client clock without synchronized hosts.
+        age_ns = values["metrics_age_ms"] * 1_000_000
+        values["published_earliest_ns"] = sent - age_ns - 1_000_000
+        values["published_latest_ns"] = received - max(0, age_ns - 1_000_000)
     cadence = os.getenv("ANTFLY_TEST_CLOSE_CADENCE")
     if cadence:
         expected = ("immediate", "paced", "spaced").index(cadence)
@@ -820,12 +827,30 @@ def debt_sample(server):
     return values
 
 
-def maintenance_windows(receipts, samples):
+def publication_interval(left, right, origin, slow):
+    """Bound overlap with publication, without inferring causality or sample time."""
+    if origin is None or any("published_earliest_ns" not in s for s in (left, right)):
+        return None
+    start = left["published_earliest_ns"] - origin
+    end = right["published_latest_ns"] - origin
+    return dict(
+        min_ns=max(0, right["published_earliest_ns"] - left["published_latest_ns"]),
+        max_ns=end - start,
+        possible_slow_batches=[
+            r["batch"]
+            for r in slow
+            if r["start_ns"] < end and r["start_ns"] + r["confirmed_ns"] > start
+        ],
+    )
+
+
+def maintenance_windows(receipts, samples, origin=None):
     """Compare distinct counter observations. The server caches metrics for 5s.
 
     These are scrape boundaries, not commit timestamps. Missing counters
     and resets are not zero work. A pause can straddle a cache refresh.
     """
+    slow = [r for r in receipts if r.get("confirmed_ns", 0) > 250000000]
     windows = []
     previous = None
     left = {}
@@ -879,6 +904,9 @@ def maintenance_windows(receipts, samples):
                 after_batch=first,
                 through_batch=last,
                 elapsed_ns=right["time_ns"] - left["time_ns"],
+                publication=None
+                if phase == "restart"
+                else publication_interval(left, right, origin, slow),
                 slow_batches=[
                     r["batch"] for r in group if r.get("confirmed_ns", 0) > 250000000
                 ],
@@ -1943,7 +1971,7 @@ def test_hourly_comparison(stateful_api):
         reader_mode=reader_mode,
         pauses=pauses,
         debt=snapshots,
-        maintenance=maintenance_windows(receipts, snapshots),
+        maintenance=maintenance_windows(receipts, snapshots, clock[0]),
         chronological=chronological_writes(receipts),
         slow_write_windows=[
             {
@@ -2243,3 +2271,28 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     )
     if os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
         require_retirement(api, len(seen))
+
+
+def test_cached_publication_can_precede_scrape_by_several_batches():
+    origin = 5000000000
+    samples = [
+        dict(
+            batch=i,
+            time_ns=origin + i * 1000000000,
+            after_pause=False,
+            metrics_generation=g,
+            sync_total=g,
+            published_earliest_ns=origin + t - 1000000,
+            published_latest_ns=origin + t + 1000000,
+        )
+        for i, g, t in [(0, 1, -100000000), (1, 1, -100000000), (2, 2, 500000000)]
+    ]
+    receipts = [
+        dict(batch=i + 1, start_ns=i * 1000000000, confirmed_ns=300000000)
+        for i in range(2)
+    ]
+    (window,) = maintenance_windows(receipts, samples, origin)
+    assert window["slow_batches"] == [1, 2]
+    assert window["publication"] == dict(
+        min_ns=598000000, max_ns=602000000, possible_slow_batches=[1]
+    )
