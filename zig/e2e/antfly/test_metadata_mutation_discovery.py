@@ -646,6 +646,8 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         assert prepared.ok and prepared.json() is None, prepared.text
         before = catalog(0, snapshot, pending)
         before.raise_for_status()
+        decoder_header = "X-Antfly-Sql-Sequence-Decoder"
+        assert before.headers.get(decoder_header) == "1"
         cut = before.json()
         entry = cut["entries"][0]
         assert entry["value"] == {"absent": {}}
@@ -668,11 +670,13 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         assert unavailable.status_code in (503, 504), unavailable.text
         catalog_unavailable = catalog(0, snapshot, pending)
         assert catalog_unavailable.status_code in (503, 504), catalog_unavailable.text
+        assert decoder_header not in catalog_unavailable.headers
         assert local_commits() == initial_commits
 
         cluster.restart_crashed_node(metadata=True, index=1)
         after = catalog(0, snapshot, pending)
         after.raise_for_status()
+        assert after.headers.get(decoder_header) == "1"
         assert after.json()["entries"][0]["value"] == {"absent": {}}
         admitted = catalog(0, "sql_sequence_mutate", mutation)
         admitted.raise_for_status()

@@ -179,6 +179,9 @@ pub const RequestContext = struct {
     catalog_compare_rejected: ?*bool = null,
     /// Optional capability from the same authoritative prepared snapshot.
     sql_scope_supersession_ready: ?*bool = null,
+    /// Output for one sequence snapshot. Only elides redundant decoder
+    /// preparation. The mutation still verifies current membership.
+    sql_sequence_decoder_ready: ?*bool = null,
     /// Borrowed native ingress capability. The coordinator must reserve an
     /// owner proof before sealing a mutation; never deserialize this from SQL.
     sql_completion: ?struct {

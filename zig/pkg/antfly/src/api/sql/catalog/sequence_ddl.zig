@@ -30,6 +30,7 @@ const authorize = @import("catalog_auth.zig").authorizeTarget;
 
 fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.SnapshotRequest) !seq.Snapshot {
     try context.ensureActive();
+    if (context.sql_sequence_decoder_ready) |ready| ready.* = false;
     const bytes = server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
         else => return err,
@@ -124,6 +125,8 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     }
     var private = context;
     private.setting_admin = true;
+    var decoder_ready = false;
+    private.sql_sequence_decoder_ready = &decoder_ready;
     var cut = try snapshot(server, a, private, .{ .targets = targets[0..used], .include_counters = ddl.action == .alter_sequence });
     var entry = (try selected(cut, creating, path_lookup, ddl.conditional)) orelse {
         if (ddl.conditional) return .{};
@@ -179,11 +182,16 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     // Only the fully validated, authorized mutating request may activate the
     // decoder. Read-only name binding and conditional no-ops stay read-only.
-    const prepared = server.source.systemCatalog(a, private, .sql_sequence_prepare) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
-        else => return err,
-    };
-    a.free(prepared);
+    private.sql_sequence_decoder_ready = null;
+    // The snapshot only attests to the ordinary decoder. Fenced commands
+    // need a higher floor. Older owners omit the hint altogether.
+    if (!decoder_ready or context.sql_command_fence != null) {
+        const prepared = server.source.systemCatalog(a, private, .sql_sequence_prepare) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
+            else => return err,
+        };
+        a.free(prepared);
+    }
     try context.ensureActive();
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);

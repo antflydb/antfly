@@ -2385,6 +2385,8 @@ test "SQL sequence intent cannot fall back to physical resource creation before 
 const SequenceProducerFixture = struct {
     const seq = @import("../../../system_catalog/sequence_catalog.zig");
     const Reply = enum { success, rejected, not_applied, lost, malformed, invalid_identity, missing };
+    prepares: usize = 0,
+    ready_snapshot: ?usize = null,
     existing: enum { absent, sequence, other } = .absent,
     reply: Reply = .success,
     observed: Reply = .success,
@@ -2448,9 +2450,13 @@ const SequenceProducerFixture = struct {
                     .relation_epoch = .{ .revision = 9, .incarnation = @splat(7) },
                 }, .{});
             },
-            .sql_sequence_prepare => return a.dupe(u8, "null"),
+            .sql_sequence_prepare => {
+                self.prepares += 1;
+                return a.dupe(u8, "null");
+            },
             .sql_sequence_snapshot => |value| {
                 self.reads += 1;
+                if (self.ready_snapshot == self.reads) context.sql_sequence_decoder_ready.?.* = true;
                 try value.validate();
                 const record = try seq.sequence.Record.create(.{ .start = 100, .restart = .{ .value = 7 } });
                 const entries = try a.alloc(seq.Snapshot.Entry, value.targets.len);
@@ -2536,6 +2542,18 @@ const SequenceProducerFixture = struct {
         return @import("../recovery/catalog_recovery.zig").recover(&server, self.identity, self.context, a, token);
     }
 };
+
+test "SQL sequence intent producer skips preparation only for the current ready snapshot" {
+    var source: SequenceProducerFixture = .{ .ready_snapshot = 1 };
+    try source.runCommitted("CREATE SEQUENCE counter AS bigint");
+    try std.testing.expectEqual(@as(usize, 0), source.prepares);
+    // A second snapshot for OWNED BY must not inherit the first hint.
+    source = .{ .ready_snapshot = 1 };
+    try source.runCommitted("CREATE SEQUENCE counter OWNED BY owner_rows.id");
+    try std.testing.expectEqual(@as(usize, 2), source.reads);
+    try std.testing.expectEqual(@as(usize, 1), source.prepares);
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+}
 
 test "SQL sequence intent producer binds typed options and actual identities without table receipts" {
     for ([_]struct { sql: []const u8, integer: SequenceProducerFixture.seq.sequence.Integer }{
