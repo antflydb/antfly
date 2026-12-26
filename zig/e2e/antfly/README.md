@@ -535,7 +535,12 @@ loading, SQL population and lock recovery, collation rename, security
 labels, role grants and revocation, publication capture, schema evolution,
 guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
-rolling restarts and tenant isolation. The changefeed cases check expiry
+rolling restarts and tenant isolation. The online merge scenarios interrupt
+snapshot transfer with an active graph index or a DAG whose cycle authority
+is on the receiver or a third shard. The foreign-key cases check retained
+references after owner crashes and a lost release reply. Donor-owned DAG
+authority and five-voter recovery run separately in the QuePaxa suite.
+The changefeed cases check expiry
 after losing the catalog worker and distinguish a delayed quota report
 from confirmed storage pressure.
 The enrichment tests hold a provider response across a worker handoff,
