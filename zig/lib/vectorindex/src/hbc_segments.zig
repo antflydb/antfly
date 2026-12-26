@@ -401,10 +401,24 @@ pub fn Controller(comptime Host: type) type {
             }
         }
 
+        const Merge = struct { view: *const View, plan: Plan };
+
+        pub fn publish(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?Merge) !void {
+            return self.publishImpl(candidate, span, epoch, merge, null);
+        }
+
+        /// A fourth append can immediately trigger consolidation. Retain its
+        /// exact searchable view before the merger can replace those inputs.
+        pub fn appendAndPin(self: *Self, candidate: *Run, span: Span, epoch: u64) !View {
+            var view: View = undefined;
+            try self.publishImpl(candidate, span, epoch, null, &view);
+            return view;
+        }
+
         /// Serialize the small manifest commit, never the construction. On
         /// failure the caller still owns the candidate. After an uncertain
         /// durable rename the host must retain both copies and force reopen.
-        pub fn publish(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?struct { view: *const View, plan: Plan }) !void {
+        fn publishImpl(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?Merge, capture: ?*View) !void {
             self.publication.lockUncancelable(self.io);
             defer self.publication.unlock(self.io);
             if (self.stopping.load(.acquire)) return error.Cancelled;
@@ -438,6 +452,7 @@ pub fn Controller(comptime Host: type) type {
             };
             self.gate.lockUncancelable(self.io);
             self.live = next;
+            if (capture) |view| view.* = self.retainLocked();
             self.high_water = @max(self.high_water, next.layout.len);
             if (merge != null) {
                 self.merges += 1;
@@ -525,6 +540,32 @@ const Fixture = struct {
     }
 };
 
+test "HBC geometry retains the four-run publication through immediate consolidation" {
+    const io = std.testing.io;
+    var host = Fixture{ .io = io };
+    var service = Controller(Fixture){ .io = io, .host = &host, .live = .{ .layout = .{ .epoch = 1 } } };
+    var inputs: [4]Fixture.Run = @splat(.{});
+    for (0..3) |i| try service.publish(&inputs[i], .{ .start = i * 10, .end = i * 10 + 10, .generation = 0 }, 1, null);
+    var before = try service.appendAndPin(&inputs[3], .{ .start = 30, .end = 40, .generation = 0 }, 1);
+
+    defer service.live.release(&host);
+    defer before.release(&host);
+    // The worker can publish a four-way merge before drain or the
+    // querying thread's next instruction. Reproduce that order directly.
+    {
+        var basis = service.pin();
+        defer basis.release(&host);
+        const plan = basis.layout.planMerge(false) orelse return error.MissingMerge;
+        try service.publish(&host.merged[0], .{ .start = 0, .end = 40, .generation = 0 }, 1, .{ .view = &basis, .plan = plan });
+    }
+    try std.testing.expectEqual(@as(usize, 1), service.live.items().len);
+    try std.testing.expectEqual(@as(usize, 4), before.items().len);
+    for (&inputs, before.items()) |*input, pinned| {
+        try std.testing.expect(input == pinned and input.retired.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), input.refs.load(.acquire));
+    }
+}
+
 test "pinned reader and new append survive a paused worker and failed manifest" {
     for ([_]bool{ false, true }) |inject| {
         const io = std.testing.io;
@@ -571,7 +612,8 @@ test "failed manifest fences already admitted appends" {
     var candidate = Fixture.Run{};
     defer host.release(&candidate);
     const span = Span{ .start = 0, .end = 10, .generation = 0 };
-    try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
+    try std.testing.expectError(error.InterruptedPublication, service.appendAndPin(&candidate, span, 1));
+    try std.testing.expectEqual(@as(usize, 1), candidate.refs.load(.acquire));
     host.fail = false;
     try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
     try std.testing.expectError(error.InterruptedPublication, service.waitForSlot());
