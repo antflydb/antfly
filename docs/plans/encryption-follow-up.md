@@ -1153,3 +1153,17 @@ The final focused run passed 1,151 tests across rolling recovery,
 compacted dependencies, frozen inventory and the retirement suite's
 gate, rolling, restart and handoff cases. These checks exercise local
 fixtures and do not qualify a hosted fleet.
+
+### QuePaxa prefix continuity across resumes
+
+On the branch based at `de58e9bc05`, the local rolling, retirement,
+compacted dependency and frozen inventory suites passed 2,904 tests
+using CLI `6d7a4a1181e9` and embedded library `09083e75f644`. The mounted
+handoff fixture advanced one peer from 40 through 41 to 42 across separate
+checkpoints. A different peer reporting a conflicting prefix at 41 blocked
+publication. A matching observation allowed the verifier to discard the
+extra entry. The live restart gate also checks these prefixes before a
+voter stops. Mounted QuePaxa progress from an earlier PR build lacks
+`mounted_data_prefixes` and needs fresh verification. Keep the operator
+checkpoint trusted. The verifier cannot independently reproduce historical
+disk samples from the current mounts.

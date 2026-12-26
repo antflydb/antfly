@@ -1200,6 +1200,15 @@ pass the decimal voter **string** as `offline`. The result maps voter IDs
 to group IDs to lowercase hex of the complete checkpoint. The collector
 uses the WAL generation selected by the audited inventory.
 
+Keep the entire verified restart step in trusted operator storage.
+For mounted QuePaxa recovery this includes `mounted_data_checkpoints`
+and `mounted_data_prefixes`. The latter maps each affected group to
+sorted pairs of log index and prefix hash. For example, if one voter
+moves from 41 to 42 while another remains at 40, the verifier keeps the
+prefix at 41 until a current checkpoint covers it or every voter has
+passed it. A later sample at 41 must match even after multiple resumes.
+When no intermediate prefixes are needed, keep the empty object.
+
 The pre-stop gate reads the mounted checkpoints after the live roster
 observation. If the callback includes `data_checkpoints`, the gate also
 checks that the mounted positions have reached those observations and

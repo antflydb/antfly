@@ -148,6 +148,25 @@ class CheckpointPrefixes:
         if self._prefixes.setdefault(key, prefix) != prefix:
             raise ValueError("conflicting QuePaxa log prefix at the same index")
 
+    def between(self, shards, positions):
+        """Keep only witnessed indexes still reachable by a lagging voter."""
+        current = {}
+        for (_, group), index in positions.items():
+            current.setdefault(group, set()).add(index)
+        bounds = {
+            (shards[name].group, shards[name].application): (name, min(seen), max(seen))
+            for name, seen in current.items()
+        }
+        pending = {}
+        for (group, app, index), prefix in self._prefixes.items():
+            if boundary := bounds.get((group, app)):
+                name, low, high = boundary
+                if low < index < high and index not in current[name]:
+                    pending.setdefault(name, []).append([index, prefix.hex()])
+        for rows in pending.values():
+            rows.sort()
+        return pending
+
 
 class DataProgress:
     """Replay settled checkpoints by shard, epoch and voter across one rotation."""
@@ -211,6 +230,27 @@ class DataProgress:
             self.roster = {group: set(nodes) for group, nodes in members.items()}
         self.positions.update(positions)
         return positions
+
+    def resume_mounted(self, reports, members, pending):
+        """Recover witnessed prefixes without advancing the slowest voter."""
+        positions = self.sample(reports, members)
+        if not isinstance(pending, dict) or not pending.keys() <= members.keys():
+            raise ValueError("invalid mounted QuePaxa prefix groups")
+        for group, rows in pending.items():
+            if not isinstance(rows, list):
+                raise ValueError("invalid mounted QuePaxa prefixes")
+            for row in rows:
+                if (
+                    not isinstance(row, list)
+                    or len(row) != 2
+                    or not _positive(row[0], 64)
+                    or not isinstance(row[1], str)
+                    or not re.fullmatch("[0-9a-f]{64}", row[1])
+                ):
+                    raise ValueError("invalid mounted QuePaxa prefix")
+                self.prefixes.observe(self.shards[group], row[0], bytes.fromhex(row[1]))
+        if self.prefixes.between(self.shards, positions) != pending:
+            raise ValueError("inconsistent mounted QuePaxa prefix history")
 
     def restart(self, captures, voter, members, *, require_write=False):
         if not isinstance(captures, dict) or captures.keys() != {

@@ -596,12 +596,13 @@ class MountedCheckpoints:
             count,
             step["mounted_data_checkpoints"],
             stage["placement"]["generations"],
+            step.get("mounted_data_prefixes"),
         )
 
     def sample(self, cluster, key_index, members, data):
         current = self.read(cluster, key_index, members)
-        data.sample(current, members)
-        self.latest[cluster] = current
+        positions = data.sample(current, members)
+        self.latest[cluster] = current, data.prefixes.between(data.shards, positions)
 
     def receipt_history(self):
         # Only independently replayed samples can advance without changing
@@ -612,12 +613,15 @@ class MountedCheckpoints:
         for cluster in self.latest:
             step = clusters[cluster].copy()
             del step["mounted_data_checkpoints"]
+            del step["mounted_data_prefixes"]
             clusters[cluster] = step
         return dict(self.previous, clusters=clusters)
 
     def attach(self, progress):
-        for cluster, sample in self.latest.items():
-            progress["clusters"][cluster]["mounted_data_checkpoints"] = sample
+        for cluster, (sample, prefixes) in self.latest.items():
+            progress["clusters"][cluster].update(
+                mounted_data_checkpoints=sample, mounted_data_prefixes=prefixes
+            )
 
 
 def _restart_stage(step, pin, voter, cluster):
@@ -789,8 +793,12 @@ def prepare_restart(
             prior["restart"]["data_checkpoints"]["after"],
             previous["placement"]["generations"],
         )
-    if data and "mounted_data_checkpoints" in step:
-        data.sample(step["mounted_data_checkpoints"], stage["placement"]["generations"])
+    if data and ("mounted_data_checkpoints" in step or "mounted_data_prefixes" in step):
+        data.resume_mounted(
+            step.get("mounted_data_checkpoints"),
+            stage["placement"]["generations"],
+            step.get("mounted_data_prefixes"),
+        )
     files = list(restart_files.check(cluster, step["expected_processes"], key_index))
     sample = observe()
     if (
@@ -1328,7 +1336,7 @@ def check_rolling_recovery(
                 )
             if data:
                 if prior_mount and prior_mount[0] == completed_count - 1:
-                    data.sample(*prior_mount[1:])
+                    data.resume_mounted(*prior_mount[1:])
                     prior_mount = None
                 data.restart(
                     restart["data_checkpoints"],
@@ -1386,7 +1394,7 @@ def check_rolling_recovery(
                 raise ValueError("incomplete readiness or lost group quorum")
 
         if prior_mount and prior_mount[0] == completed_count:
-            data.sample(*prior_mount[1:])
+            data.resume_mounted(*prior_mount[1:])
             prior_mount = None
         mounted_stage = stage
         if progress or record_steps:
@@ -1462,7 +1470,7 @@ def check_rolling_recovery(
             data.sample(result["data_checkpoints"], members)
             if mounted_checkpoints is not None:
                 if prior_mount:
-                    data.sample(*prior_mount[1:])
+                    data.resume_mounted(*prior_mount[1:])
                 mounted_checkpoints.sample(cluster, key_index, members, data)
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}

@@ -3034,6 +3034,55 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         check()
 
 
+def test_mounted_quepaxa_history_keeps_only_reachable_prefixes():
+    import struct
+    from blake3 import blake3
+    from recovery.quepaxa import DataProgress, Shard
+
+    def sample(*positions):
+        rows = {}
+        for node, index in enumerate(positions):
+            raw = b"QPC4" + struct.pack("<QQQ", 17, 10, index) + bytes([index]) * 32
+            rows[str(node)] = {"17": (raw + blake3(raw).digest()).hex()}
+        return rows
+
+    shards = {"17": Shard(17, 10)}
+    members = {"17": ["0", "1", "2"]}
+    progress = DataProgress(shards)
+    progress.sample(sample(5, 6, 7), members)
+    mounted = sample(5, 8, 9)
+    positions = progress.sample(mounted, members)
+    pending = progress.prefixes.between(shards, positions)
+    assert pending == {"17": [[6, "06" * 32], [7, "07" * 32]]}
+    resumed = DataProgress(shards)
+    resumed.resume_mounted(mounted, members, pending)
+    positions = resumed.sample(sample(6, 8, 10), members)
+    assert resumed.prefixes.between(shards, positions) == {
+        "17": [[7, "07" * 32], [9, "09" * 32]]
+    }
+    positions = resumed.sample(sample(10, 10, 10), members)
+    assert resumed.prefixes.between(shards, positions) == {}
+
+    for invalid in (
+        None,
+        {"99": []},
+        {"17": {}},
+        {"17": []},
+        {"17": pending["17"][::-1]},
+        {"17": pending["17"] * 2},
+        {"17": [[True, "01" * 32]]},
+        {"17": [[6, "ff"]]},
+        {"17": [[4, "04" * 32]]},
+        {"17": [[8, "08" * 32]]},
+        {"17": [[10, "0a" * 32]]},
+    ):
+        with pytest.raises(ValueError, match="prefix"):
+            DataProgress(shards).resume_mounted(mounted, members, invalid)
+    # Replaying receipts already supplies these prefixes independently.
+    with pytest.raises(ValueError, match="prefix"):
+        progress.resume_mounted(mounted, members, {})
+
+
 def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_evidence():
     import struct
     from blake3 import blake3

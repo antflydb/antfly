@@ -13073,6 +13073,22 @@ def test_retirement_across_mounted_handoff(
             "17"
         ] == _checkpoint(41)
         options["resume_from"] = checkpoint
+        # No voter is at 41 any more. A lagging peer must still agree with
+        # the prefix recorded there two verification passes ago.
+        peer_cursor.write_bytes(bytes.fromhex(_checkpoint(42)))
+        checkpoint = tmp_path / "progress-lag.json"
+        lag = reconcile(**options, checkpoint_out=checkpoint)
+        assert lag["clusters"]["cluster-1"]["mounted_data_prefixes"] == {
+            "17": [[41, (b"h" * 32).hex()]]
+        }
+        options["resume_from"] = checkpoint
+        cursors["3"].write_bytes(bytes.fromhex(_checkpoint(41, prefix=b"x")))
+        assert "voter_recovery" in blocked()
+        cursors["3"].write_bytes(bytes.fromhex(_checkpoint(41)))
+        checkpoint = tmp_path / "progress-caught-up.json"
+        caught = reconcile(**options, checkpoint_out=checkpoint)
+        assert caught["clusters"]["cluster-1"]["mounted_data_prefixes"] == {}
+        options["resume_from"] = checkpoint
         # A subsequent receipt cannot report a lower pre-stop cursor even
         # when the disk has caught up by the time the verifier runs.
         before = voters[0]["restart"]["data_checkpoints"]["before"]["2"]
@@ -17525,10 +17541,24 @@ def test_rolling_gate_replays_approved_placement_floor(
         supplied = live.pop("data_checkpoints")
         assert check(prior)["data_checkpoints"] == mounted
         step["mounted_data_checkpoints"] = deepcopy(mounted)
+        step["mounted_data_prefixes"] = {}
         mounted["2"]["17"] = original
         with pytest.raises(ValueError, match="progress"):
             check(prior)
+        # The latest sample straddles a prefix observed on an earlier pass.
+        # Check it before the operator takes the next voter offline.
+        witness = 10 * (count + 1) + 1
+        step["mounted_data_checkpoints"]["2"]["17"] = _checkpoint(witness + 1)
+        step["mounted_data_prefixes"] = {"17": [[witness, (b"h" * 32).hex()]]}
+        mounted["2"]["17"] = _checkpoint(witness + 1)
+        mounted["3"]["17"] = _checkpoint(witness, prefix=b"x")
+        with pytest.raises(ValueError, match="prefix"):
+            check(prior)
+        mounted["3"]["17"] = _checkpoint(witness)
+        assert check(prior)["data_checkpoints"] == mounted
+        mounted["3"]["17"] = original
         del step["mounted_data_checkpoints"]
+        del step["mounted_data_prefixes"]
         live["data_checkpoints"] = supplied
         mounted["2"]["17"] = original
         if not after_handoff:
