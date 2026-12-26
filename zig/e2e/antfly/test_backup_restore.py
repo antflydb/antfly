@@ -96,7 +96,13 @@ with pytest.MonkeyPatch.context() as patch:
     from collect_vector_inventory import ReplicaIndexes
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id
-    from recovery.retained_inventory import directory_envelope_members
+    from recovery.key_dependency import restore_decoder_owner
+    from recovery.retained_inventory import (
+        restore_primary_envelopes,
+        directory_envelope_members,
+        restore_source_envelopes,
+        restore_spool_inventory,
+    )
     from recovery.quepaxa_history import collect_archive
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
@@ -21230,6 +21236,100 @@ class _IndexedHandoff:
         self.check(cluster, groups, edge)
 
 
+def _interrupt_native_migration(
+    target, session, table, documents, read_job, terminal, _owner
+):
+    """Lose the data quorum after the hidden decoder has started writing."""
+    roots = [
+        target.data_volumes[node - 4] / f"data-{node}-replicas"
+        for node in target.data_node_ids
+    ]
+
+    def staged():
+        return next(
+            (
+                source.name.split("restore-source-", 1)[1][:64]
+                for root in roots
+                for source in root.glob("group-*/table-db.restore-source-*")
+                if source.is_dir()
+                for body in source.glob("**/.restore-primary-spool/*/body.enc")
+                if body.is_file()
+            ),
+            None,
+        )
+
+    staged_scope = wait_until(staged, timeout_s=60, interval_s=0.005)
+    if staged_scope is None:
+        observed = read_job() or {}
+        pytest.fail(
+            "no protected staging observed, phase=%s error=%s published=%s"
+            % tuple(
+                observed.get(key) for key in ("phase", "error", "published_table_count")
+            )
+        )
+    for proc in target.data_procs[:2]:
+        proc.kill()
+    for proc in target.data_procs[:2]:
+        proc.wait(timeout=10)
+    job = wait_until(read_job, timeout_s=15)
+    assert job and job["phase"] not in terminal, job and job["phase"]
+    assert job.get("published_table_count", 0) == 0
+    response = session.get(f"{target.data_api_urls[2]}/tables/{table}", timeout=10)
+    assert response.status_code == 404, response.status_code
+    target.data_procs[2].kill()
+    target.data_procs[2].wait(timeout=10)
+
+    markers = [
+        marker for row in documents.values() for marker in _retained_row_markers(row)
+    ]
+    enrolled = set()
+    for node, root in zip(target.data_node_ids, roots, strict=True):
+        before = directory_envelope_members(root, track_payloads=True)
+        envelopes, required, _, _ = before
+        assert required <= envelopes, required - envelopes
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        ring = Path(
+            target.process_env[f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"]
+        )
+
+        def primary_owner(group):
+            number = int(group.name.removeprefix("group-"))
+            return _table_directory_stores(root, number, identity, target.backend)[0][1]
+
+        decoders = set()
+        for group, scope, key in restore_primary_envelopes(before[2]):
+            owner = restore_decoder_owner(scope, primary_owner(group))
+            _verify_directory_key(
+                target.cli_binary, key.parent, owner, ring, "migration"
+            )
+            decoders.add(key)
+            enrolled.add(scope)
+        assert set(restore_source_envelopes(None, before[2])) <= decoders
+        for primary, scopes in restore_spool_inventory(before[2]).items():
+            for scope, key in scopes.items():
+                receipt = json.loads(
+                    subprocess.check_output(
+                        [
+                            target.cli_binary,
+                            "storage",
+                            "verify-restore-spool-key",
+                            key,
+                            primary_owner(primary.parent),
+                            scope,
+                            ring,
+                        ],
+                        timeout=10,
+                    )
+                )
+                assert receipt["format"] == "restore_spool_key"
+                assert receipt["wrapping_key_id"] == "migration"
+                assert receipt["sha256"] == file_sha256(key).hex()
+        assert_voter_no_cleartext(root.parent, node, markers)
+        assert directory_envelope_members(root, track_payloads=True) == before
+    assert staged_scope in enrolled
+    target.restart_crashed_nodes(metadata=False, indices=range(3))
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -21659,8 +21759,26 @@ def _cross_backend_table_recovery(
                 archive.unlink()
                 recovery.unlink()
             else:
+                if released_raft_binary is not None and target_backend == "quepaxa":
+                    target._enroll_store_roots()
                 completed = _restore_fresh_tables(
-                    target, session, repository, request_key=f"migrate-{backup_format}"
+                    target,
+                    session,
+                    repository,
+                    request_key=f"migrate-{backup_format}",
+                    before_wait=(
+                        partial(
+                            _interrupt_native_migration,
+                            target,
+                            session,
+                            table,
+                            documents,
+                        )
+                        if released_raft_binary is not None
+                        and (target_backend == "quepaxa" or protect_raft_replica)
+                        and backup_format == "native"
+                        else None
+                    ),
                 )
                 assert completed["result"]["committed_table_count"] == 1, completed
             assert wait_until(
