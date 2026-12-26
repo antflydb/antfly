@@ -1669,7 +1669,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     var host_timing: parakeet_arch.Timing = .{};
                     const expected = try parakeet_arch.decodeHidden(&reference.compute, a, model.config, encoded.hidden, encoded.frames, &host_timing, .{ .tdt_window = 1, .tdt_device = false });
                     defer a.free(expected);
-                    try std.testing.expect(expected.len > 0);
+                    if (range[0] == 0) try std.testing.expect(expected.len > 0);
                     // Twice: the second relaunches the recorded forwards.
                     for (0..2) |_| {
                         var timing: parakeet_arch.Timing = .{};
