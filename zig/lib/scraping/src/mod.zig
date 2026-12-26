@@ -1519,6 +1519,7 @@ const StoreClient = union(enum) {
                 errdefer cfg.deinit(alloc);
                 try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
                 cfg.http_client_config = http;
+                cfg.http_client_config.?.tls_key_exchange = objectstore.Azure.default_tls_key_exchange;
                 return .{ .azure = try objectstore.Azure.Client.init(alloc, cfg) };
             },
         }

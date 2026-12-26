@@ -18941,7 +18941,7 @@ test "remote backup directories transfer and verify files in parallel" {
     try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
 
     var actual = std.crypto.hash.sha2.Sha256.init(.{});
-    const scan = try store.scanNativeArtifact(alloc, "backups/snap/", &actual, null);
+    const scan = try store.scanNativeArtifact(alloc, "backups/snap/", &actual, null, null, null, .none);
     try std.testing.expectEqual(12, scan.file_count);
     try std.testing.expectEqualSlices(u8, &expected.finalResult(), &actual.finalResult());
     try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
@@ -18959,7 +18959,7 @@ test "remote backup directories transfer and verify files in parallel" {
 
     fake.denied = "nested/07";
     try std.testing.expectError(error.AccessDenied, store.uploadDirectoryRecursive(alloc, io, source_path, "again", .none));
-    try std.testing.expectError(error.AccessDenied, store.scanNativeArtifact(alloc, "backups/snap/", &actual, null));
+    try std.testing.expectError(error.AccessDenied, store.scanNativeArtifact(alloc, "backups/snap/", &actual, null, null, null, .none));
     try std.testing.expectError(error.AccessDenied, store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", restored_path, 100, .none));
 }
 
