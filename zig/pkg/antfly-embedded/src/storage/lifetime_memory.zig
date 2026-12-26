@@ -526,7 +526,7 @@ pub const Monitor = struct {
         // With a VM-inherited limit, current is only anonymous memory.
         // Require sustained file refaults as well as I/O wait. Initial cold
         // reads and CPU scheduling alone are not cache pressure.
-        const io_us = if (prev.?.io_us != 0 and sample.io_us >= prev.?.io_us) sample.io_us - prev.?.io_us else 0;
+        const io_us = if (prev.?.io_us) |prior| (sample.io_us orelse prior) -| prior else 0;
         const io_wait = ledger.io_signal and io_us >= elapsed / std.time.ns_per_us / 10;
         const busy = sample.current >= sample.limit - sample.limit / 4;
         const io = io_wait and busy and refault >= 256;
@@ -632,6 +632,20 @@ test "lifetime scratch captures a previously lowered snapshot filter without byp
     try std.testing.expectEqual(1, stats.declined[2]);
 }
 
+test "lifetime pressure counts the first busy interval from zero IO stalls" {
+    var ledger = Ledger{ .io_signal = true };
+    var monitor = Monitor{};
+    var sample: Pressure = .{ .current = 811, .limit = 1000, .major = 0, .refault = 0, .stalled_us = 0 };
+    // Neither a missing counter nor a reset can start a high interval.
+    for ([_]?u64{ null, 250000, 375000, null, 500000, 0, 125000, 250000 }, 1..) |total, tick| {
+        sample.io_us = total;
+        sample.refault += 500;
+        monitor.observe(&ledger, tick * std.time.ns_per_s, sample);
+        try std.testing.expectEqual(tick == 8, ledger.pressured.load(.monotonic));
+    }
+    try std.testing.expectEqual(3, ledger.events[@backingInt(Event.high_io)].load(.monotonic));
+}
+
 test "lifetime pressure requires refaults alongside IO stalls and ramps admission back" {
     const sec = std.time.ns_per_s;
     var ledger = Ledger{};
@@ -639,7 +653,7 @@ test "lifetime pressure requires refaults alongside IO stalls and ramps admissio
     var sample: Pressure = .{ .current = 811, .limit = 1000, .major = 0, .refault = 0, .stalled_us = 0, .io_us = 1 };
     monitor.observe(&ledger, sec, sample);
     for (2..9) |i| {
-        sample.io_us += 125000;
+        sample.io_us.? += 125000;
         if (i != 5) sample.refault += 500;
         if (i == 4) ledger.io_signal = true;
         sample.current = if (i == 6) 600 else 811;
@@ -689,7 +703,7 @@ test "lifetime pressure expires without waiting for maintenance to run again" {
     const sec = std.time.ns_per_s;
     for (1..4) |tick| {
         sample.refault += 512;
-        sample.io_us += 150000;
+        sample.io_us.? += 150000;
         monitor.observe(&ledger, tick * sec, sample);
     }
     const active = ledger.snapshotAt(3 * sec);
@@ -710,7 +724,7 @@ test "lifetime pressure expires without waiting for maintenance to run again" {
     // Re-arm only after two new complete observations.
     for (0..3) |tick| {
         sample.refault += 512;
-        sample.io_us += 150000;
+        sample.io_us.? += 150000;
         const now = later + tick * sec;
         monitor.observe(&ledger, now, sample);
         try std.testing.expectEqual(tick == 2, ledger.snapshotAt(now).pressured != 0);

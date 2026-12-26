@@ -29503,8 +29503,7 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     try std.testing.expectEqual(@as(u64, charge), manager.sliceStats(.lsm_block_table_cache).used_bytes);
     // Voluntary trimming cannot recover any bytes from this lease. Normal
     // replacement can still detach it to make space for the next block.
-    manager.foreground_write_quiet_until_ns.store(1, .release);
-    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(0, manager.trimAfterIdleForTest(1));
     try std.testing.expectEqual(1, backend.run_block_cache.items.len);
     _ = try backend.putCachedRunBlock("/spare", 3, 0, 8, try a.dupe(u8, "neighbor"));
     probe.mutex = &backend.mu;
