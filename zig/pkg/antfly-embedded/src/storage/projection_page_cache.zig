@@ -825,8 +825,7 @@ test "projection page cache idle trim preserves probation and resumes after a de
     var out: [1]u8 = undefined;
     try std.testing.expectEqual(.miss, cache.copyExact(1, 0, &out));
     try std.testing.expectEqual(.miss, cache.copy(2, 0, 0, &out));
-    manager.foreground_write_quiet_until_ns.store(1, .release);
-    try std.testing.expectEqual(0, manager.trimAfterIngest());
+    try std.testing.expectEqual(0, manager.trimAfterIdleForTest(1));
     try std.testing.expectEqual(.admit, cache.copyExact(1, 0, &out));
     try std.testing.expectEqual(.admit, cache.copy(2, 0, 0, &out));
     workspace.release();
@@ -841,9 +840,7 @@ test "projection page cache idle trim preserves probation and resumes after a de
     cache.put(3, first, "a");
     cache.put(3, second, "b");
     for (2..4) |epoch| {
-        manager.foreground_write_quiet_until_ns.store(epoch, .release);
-        manager.trim_resume_ns.store(0, .release);
-        try std.testing.expectEqual(page_size, manager.trimAfterIngest());
+        try std.testing.expectEqual(page_size, manager.trimAfterIdleForTest(epoch));
         if (epoch == 2) cache.put(3, first, "c");
     }
     try std.testing.expectEqual(.hit, cache.copy(3, first, 0, &out));
