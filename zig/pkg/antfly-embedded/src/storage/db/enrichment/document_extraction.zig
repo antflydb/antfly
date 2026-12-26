@@ -1574,7 +1574,16 @@ pub const PageQuality = struct {
         return std.meta.stringToEnum(@import("../types.zig").ReviewReason, self.reasons[0]);
     }
 
+    // Matching the only visible stamp on a solid panel can avoid an
+    // automatic second read. The page is still partial and needs review.
+    fn matchedPanel(self: @This(), u: Unit) bool {
+        return self.retryReason(u) == .footer_only and !u.ocr_used and u.extraction_warning == null and u.grounded_page_json != null and
+            std.mem.startsWith(u8, u.ocr_trigger_reasons orelse "", @import("ocr_routing.zig").panel_prefix) and
+            std.mem.endsWith(u8, u.ocr_output_quality orelse "", ",\"panel_footer_match\":true}");
+    }
+
     pub fn plainReviewReason(self: @This(), u: Unit) bool {
+        if (self.matchedPanel(u)) return false;
         return switch (self.retryReason(u) orelse return false) {
             .footer_only, .garbled_text, .table_fragment => true,
             else => false,
@@ -1584,6 +1593,7 @@ pub const PageQuality = struct {
     pub fn reviewReason(self: @This(), u: Unit, version: u8) ?@import("../types.zig").ReviewReason {
         const reason = self.retryReason(u) orelse return null;
         if (version == 1) return reason;
+        if (self.matchedPanel(u)) return null;
         if (@import("pdf_corroboration.zig").requested(u) or std.mem.eql(u8, u.method, "ocr_retained")) return null;
         // Legacy photo candidates still need one local projection against
         // the verified native stamp. Quarantined prose alone cannot trigger
