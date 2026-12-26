@@ -428,8 +428,9 @@ test "Inkling Metal bidirectional attention follows the F64 reference across que
 
 test "Inkling Metal grouped vision matches separate projections on the released checkpoint" {
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
-    const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    const dir = try schema.releasedCheckpointDir(a, "ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
+    defer a.free(dir);
     var source = try checkpoint.Checkpoint.open(a, dir);
     defer source.deinit();
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();

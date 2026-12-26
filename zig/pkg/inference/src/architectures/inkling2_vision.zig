@@ -162,6 +162,24 @@ pub const WorkspacePlan = struct {
 
 pub const max_image_side = 4096;
 
+/// The released checkpoint for released-weight tests: `variable` when set,
+/// else `thinkingmachines/Inkling-2-Mini` in the shared model store when it
+/// holds a config, so hosts that keep the checkpoint run them by default.
+pub fn releasedCheckpointDir(a: std.mem.Allocator, variable: [:0]const u8) !?[]u8 {
+    if (@import("antfly_platform").env.getenv(variable)) |dir| return try a.dupe(u8, dir);
+    const models = try @import("../host/runtime_paths.zig").defaultModelsDirForDataDirAlloc(a, "");
+    defer a.free(models);
+    const dir = try std.fs.path.join(a, &.{ models, "thinkingmachines", "Inkling-2-Mini" });
+    errdefer a.free(dir);
+    const config = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(config);
+    if (!@import("../util/c_file.zig").fileExists(a, config)) {
+        a.free(dir);
+        return null;
+    }
+    return dir;
+}
+
 /// Test fixture for the 64-wide-head bidirectional attention stage: BF16
 /// query, key and value rows of `width` columns from a fixed generator, and
 /// the F64 reference softmax(q k^T / 8) v per head.
