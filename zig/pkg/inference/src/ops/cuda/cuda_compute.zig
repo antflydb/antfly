@@ -21,6 +21,20 @@ const gated_delta_core = @import("gated_delta_core.zig");
 const gemma4_family = @import("families/gemma4/compute.zig");
 /// Whether weight uploads drop the copied file-mapped pages (default on).
 pub const releaseUploadedPages = gemma4_family.releaseUploadedPages;
+
+/// Copy `source` into `dest` in 64 MiB windows; with `release`, a window's
+/// pages are dropped once copied. Only for read-only file mappings.
+fn copyReleasingMappedPages(dest: []u8, source: []const u8, release: bool) void {
+    std.debug.assert(dest.len == source.len);
+    const window = 64 * 1024 * 1024;
+    var offset: usize = 0;
+    while (offset < source.len) {
+        const len = @min(window, source.len - offset);
+        @memcpy(dest[offset..][0..len], source[offset..][0..len]);
+        if (release) c_file.MmapRegion.adviseBytesDontNeed(source[offset..][0..len]);
+        offset += len;
+    }
+}
 const glide_family = @import("families/qwen35/glide/compute.zig");
 const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
@@ -9154,7 +9168,10 @@ pub const CudaCompute = struct {
         const mapped = try buffer_mod.MappedHostBuffer.allocAdmitted(&self.ctx, storage.raw_bytes.len, &self.gemma4.ple_host_lease);
         // Own the original quantized bytes independently of the temporary
         // native session. Existing device-token gathers need no host readback.
-        @memcpy(mapped.host.bytes(), storage.raw_bytes);
+        // A mapped table is copied window by window, each window's file pages
+        // dropped once copied, so the load never holds the table twice
+        // (pinned copy plus faulted checkpoint pages: 1.8 GB more for E2B).
+        copyReleasingMappedPages(mapped.host.bytes(), storage.raw_bytes, storage.raw_mmap_backed and releaseUploadedPages());
         self.resident_weights.putAssumeCapacityNoClobber(owned_key, .{
             .buffer = mapped.view(),
             .dtype = .u8,
