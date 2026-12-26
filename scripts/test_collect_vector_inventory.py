@@ -909,6 +909,48 @@ def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
         verify_leann_inventory([primary], copies[:1], "profiles", replicated=replicated)
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_leann_inventory_requires_frozen_owner(tmp_path, replicated):
+    from recovery.encrypted_indexes import verify_leann_inventory
+
+    primary = tmp_path / "table-db"
+    frozen = primary / ("frozen-archive-" + "ab" * 32)
+    filename = "leann.replica" if replicated else "leann.store"
+    copies = []
+    for owner in (primary, frozen):
+        path = owner / "indexes/profiles" / filename
+        path.parent.mkdir(parents=True)
+        path.touch()
+        copies.append(
+            dict(
+                path=str(path),
+                envelope=str(owner / "directory.key"),
+                format="directory_index_artifact",
+                index_name="profiles",
+                artifact_id=int(replicated),
+                kind="leann_graph",
+            )
+        )
+
+    def check(rows):
+        verify_leann_inventory([primary], rows, "profiles", replicated=replicated)
+
+    with pytest.raises(ValueError, match="missing retained LEANN envelope"):
+        check(copies)
+    key = dict(format="directory_key", path=str(frozen / "directory.key"))
+    check([key, *copies])
+    live, archived = copies
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        check([key, live])
+    with pytest.raises(ValueError, match="unexpected LEANN graph or envelope"):
+        check([key, live, dict(archived, envelope=live["envelope"])])
+    with pytest.raises(ValueError, match="missing retained LEANN envelope"):
+        check([dict(key, disposition="removed"), *copies])
+    path.rename(path.with_suffix(".tmp"))
+    with pytest.raises(ValueError, match="unexpected LEANN graph file"):
+        check([key, live])
+
+
 def test_native_leann_graph_inventory(tmp_path, capsys):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
@@ -2485,3 +2527,38 @@ def test_graph_inventory_reconciles_each_primary_and_retained_generation(
     rows[-2]["envelope"] = str(b / "directory.key")
     with pytest.raises(ValueError, match="unexpected graph"):
         verify_graph_inventory([a, b], rows)
+
+
+@pytest.mark.parametrize(
+    "member,changes",
+    [
+        ("vector-blocks/block-7-1.afvb", {"artifact_id": 8}),
+        ("vector-blocks/block-7-1.afvb", {"shard": True}),
+        ("source-vectors/block-7-1.afvb", {"kind": "exact_vector_block"}),
+        ("source-vectors/SOURCE_DIRECTORY", {"control_name": "SOURCE_CHECKPOINT"}),
+        ("source-vectors/wal-2.afvw", {"generation": 3}),
+        ("vector-blocks/CURRENT", {"kind": "source_vector"}),
+        ("indexes/terms/posting-segments/segment-9.afps", {"artifact_id": 8}),
+        ("indexes/terms/posting-segments/wal-3.afpw", {"generation": 2}),
+    ],
+)
+def test_detached_native_vector_identity(tmp_path, member, changes):
+    from recovery.index_controls import native_member, secondary_commitment
+
+    store, parent, binding = _detached_secondary(tmp_path)
+    path = store.parents[1] / member
+    if "posting-segments" not in member:
+        del binding["index_name"]
+    record = dict(binding, **native_member(path), path=str(path), ref="vector")
+
+    def replay(row):
+        return secondary_commitment(
+            tmp_path, tmp_path, [parent, row], {"vector": {"status": "verified"}}
+        )
+
+    assert replay(record)
+    with pytest.raises(ValueError, match="vector identity"):
+        replay(dict(record, **changes))
+    for displaced in (path.with_name("renamed"), store.parents[1] / "renamed"):
+        with pytest.raises(ValueError, match="vector identity|posting index owner"):
+            replay(dict(record, path=str(displaced)))

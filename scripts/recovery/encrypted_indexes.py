@@ -620,13 +620,21 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
 
 
+def _leann_generations(primaries, name):
+    for primary in primaries:
+        if any(p in primaries for p in primary.parents):
+            continue
+        for path in primary.rglob("indexes/*/leann.*"):
+            if path.parent.name != name:
+                continue
+            if path.name not in LEANN_FILES or not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError(f"unexpected LEANN graph file: {path}")
+            yield _index_owner(path, primaries), path
+
+
 def _leann_paths(primary, name, filename):
     paths = [
-        path
-        for path in primary.rglob("indexes/*/leann.*")
-        if path.name in LEANN_FILES
-        and path.parent.name == name
-        and _index_owner(path, {primary}) == primary
+        path for owner, path in _leann_generations({primary}, name) if owner == primary
     ]
     if primary / "indexes" / name / filename not in paths:
         raise ValueError(f"missing live LEANN graph: {primary}")
@@ -639,15 +647,26 @@ def _leann_paths(primary, name, filename):
 def verify_leann_inventory(primaries, copies, name, *, replicated):
     """Reconcile live and repair graphs against their owning envelopes."""
     filename = "leann.replica" if replicated else "leann.store"
-    expected = {
-        path: primary / "directory.key"
-        for primary in primaries
-        for path in _leann_paths(primary, name, filename)
-    }
-    if not expected:
+    primaries = set(primaries)
+    if not primaries:
         raise ValueError("no LEANN primary supplied")
+    expected = {}
+    retained = set()
+    for owner, path in _leann_generations(primaries, name):
+        if path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+        expected[path] = owner / "directory.key"
+        if owner not in primaries:
+            retained.add(expected[path])
+    for primary in primaries:
+        if primary / "indexes" / name / filename not in expected:
+            raise ValueError(f"missing live LEANN graph: {primary}")
     for row in copies:
-        if "disposition" in row or row.get("index_name") != name:
+        if "disposition" in row:
+            continue
+        if row.get("format") == "directory_key":
+            retained.discard(Path(row["path"]))
+        if row.get("index_name") != name:
             continue
         if row.get("kind") != "leann_graph":
             continue
@@ -660,6 +679,8 @@ def verify_leann_inventory(primaries, copies, name, *, replicated):
             format="directory_index_artifact",
             artifact_id=LEANN_FILES[filename],
         )
+    if retained:
+        raise ValueError("missing retained LEANN envelope")
     if expected:
         raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
 

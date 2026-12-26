@@ -1032,6 +1032,17 @@ def secondary_commitment(root, base, copies, results):
             )
         ):
             raise ValueError("misplaced secondary index payload or store")
+        vector = (
+            item["format"]
+            in (
+                "directory_index_control",
+                "directory_index_wal",
+                "directory_source_control",
+            )
+            or item.get("kind") in CONTROL_SEGMENT_KINDS.values()
+        )
+        if vector and path.parent.name not in INDEX_DIRECTORIES:
+            raise ValueError("misplaced native vector identity")
         if (
             not journal
             and not unlogged_marker
@@ -1059,9 +1070,14 @@ def secondary_commitment(root, base, copies, results):
             and len(relative) - relative.index("indexes") >= 3
         ):
             _check_leann_identity(item, relative, sealed)
-        if sealed:
-            identity = native_member(path)
-            if identity is not None:
+        # A retained live generation can outlast its CURRENT. Check the
+        # native file identity even when there is no checkpoint to link it.
+        identity = native_member(path)
+        if vector and identity is None:
+            raise ValueError("unrecognized native vector identity")
+        if identity is not None:
+            _require_vector_identity(identity, item)
+            if sealed:
                 if (
                     identity["format"]
                     in ("directory_index_wal", "directory_index_artifact")
@@ -1727,6 +1743,14 @@ def validated_index_wal_counts(report):
     return {cipher for cipher, count in counts.items() if count}
 
 
+def _require_vector_identity(identity, item):
+    if any(
+        type(item.get(key)) is not type(value) or item[key] != value
+        for key, value in identity.items()
+    ):
+        raise ValueError("native vector identity differs from filename")
+
+
 class VectorInventory:
     """Bind one recovery scope's vector receipts to native checkpoint paths."""
 
@@ -1747,11 +1771,7 @@ class VectorInventory:
                 raise ValueError("missing mounted vector checkpoint member")
 
     def register(self, path, identity, item, audit):
-        if any(
-            type(item.get(k)) is not type(v) or item[k] != v
-            for k, v in identity.items()
-        ):
-            raise ValueError("mounted vector identity differs from filename")
+        _require_vector_identity(identity, item)
         if identity.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(path, item)
         control = item.get("control_ref")
