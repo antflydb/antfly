@@ -59,6 +59,11 @@ fn Module(comptime ImageOwner: ?type, comptime entries: anytype) type {
             ctx.noteKernelLaunch();
         }
 
+        pub inline fn launch3(self: *const Self, ctx: *context.CudaContext, entry: Entry, grid: [3]u32, threads: u32, args: []?*anyopaque) driver.Error!void {
+            try ctx.launchKernel(self.function(entry), grid[0], grid[1], grid[2], threads, 1, 1, 0, ctx.stream, args.ptr, null);
+            ctx.noteKernelLaunch();
+        }
+
         pub fn init(self: *Self, ctx: *context.CudaContext) !void {
             try ctx.makeCurrent();
             if (self.module != null) return;

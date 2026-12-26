@@ -355,9 +355,12 @@ extern "C" __global__ void lighton_prefix_conv_normalize_cached_gates(
     float *next_history, float *out, int seq, int channels, int initialized,
     const float *beta, const float *a, const float *a_log, const float *dt_bias,
     float *cached, int value_heads) {
+    // Tokens past gridDim.y's 65,535 continue in blockIdx.z.
+    const int t = blockIdx.y + blockIdx.z * gridDim.y;
+    if (t >= seq) return;
     prefix_conv_normalize_cached_gates(x, weight, history, next_history, out,
         seq, channels, initialized, beta, a, a_log, dt_bias, cached, value_heads,
-        blockIdx.x, blockIdx.y);
+        blockIdx.x, t);
 }
 
 struct PrefixBatchParams { BatchParams base; int seq, reserved; };

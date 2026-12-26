@@ -170,6 +170,29 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @import("embedded_module.zig").profile(catalog.gated_delta).image;
 }, catalog.gated_delta_entries);
 
+/// Launch grid of the prefix convolution: channel heads in x, tokens in y
+/// up to 65,535 a row of z.
+pub fn prefixConvGrid(channel_heads: usize, seq: usize) [3]u32 {
+    const rows = @min(seq, max_grid_y);
+    return .{ @intCast(channel_heads), @intCast(rows), @intCast(std.math.divCeil(usize, seq, rows) catch unreachable) };
+}
+const max_grid_y: usize = 65535;
+
+/// Prefix tokens a recurrent core takes: the kernels index rows of
+/// `channels` F32 values with 32-bit signed offsets.
+pub fn maxPrefixTokens(channels: usize) usize {
+    return (@as(usize, std.math.maxInt(i32)) + 1) / channels;
+}
+
+test "recurrent prefix convolution grid covers tokens past 65,535 with 32-bit offsets" {
+    try std.testing.expectEqual([3]u32{ 64, 40000, 1 }, prefixConvGrid(64, 40000));
+    try std.testing.expectEqual([3]u32{ 64, 65535, 1 }, prefixConvGrid(64, 65535));
+    try std.testing.expectEqual([3]u32{ 64, 65535, 2 }, prefixConvGrid(64, 65536));
+    try std.testing.expectEqual([3]u32{ 64, 65535, 5 }, prefixConvGrid(64, 262144));
+    // The Decider's 8,192 channels reach the backbone's 262,144 positions.
+    try std.testing.expectEqual(@as(usize, 262144), maxPrefixTokens((2 * 16 + 32) * 128));
+}
+
 /// Geometry implemented by the existing independent-page packet kernels.
 /// Generic recurrent shapes retain their established ordinary core path.
 pub fn packetGeometrySupported(key_heads: usize, value_heads: usize, dim: usize, value_dim: usize, conv_kernel: usize) bool {
@@ -309,6 +332,13 @@ pub const Module = struct {
 
     fn launch(self: *Module, ctx: *context.CudaContext, entry: Program.Entry, grid_x: usize, grid_y: usize, args: []?*anyopaque) !void {
         try self.program.launch(ctx, entry, @intCast(grid_x), @intCast(grid_y), 128, args);
+    }
+
+    /// The prefix convolution takes one block per token in y; past y's
+    /// 65,535 the tokens continue in z (the kernel skips the padding).
+    fn launchPrefixConv(self: *Module, ctx: *context.CudaContext, channel_heads: usize, seq: usize, args: []?*anyopaque) !void {
+        const grid = prefixConvGrid(channel_heads, seq);
+        try self.program.launch3(ctx, .prefix_conv_normalize_cached_gates, grid, 128, args);
     }
 
     pub fn runFusedDecode(self: *Module, ctx: *context.CudaContext, params: *RaggedParams) !void {
@@ -465,7 +495,7 @@ pub const Module = struct {
         var valid: i32 = 0;
         var vh: i32 = @intCast(value_heads);
         var args = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
-        try self.launch(ctx, .prefix_conv_normalize_cached_gates, channel_heads, seq, &args);
+        try self.launchPrefixConv(ctx, channel_heads, seq, &args);
     }
     pub fn finishGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
         var p = pointers;
@@ -489,7 +519,10 @@ pub const Module = struct {
         var conv = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid };
         if (cached_gates) {
             var cached = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
-            try self.launch(ctx, if (parallel_prefix) .prefix_conv_normalize_cached_gates else .conv_cached_gates, (@as(usize, @intCast(channels)) + 127) / 128, if (parallel_prefix) seq else 1, &cached);
+            if (parallel_prefix)
+                try self.launchPrefixConv(ctx, (@as(usize, @intCast(channels)) + 127) / 128, seq, &cached)
+            else
+                try self.launch(ctx, .conv_cached_gates, (@as(usize, @intCast(channels)) + 127) / 128, 1, &cached);
         } else try self.launch(ctx, .causal_conv, (@as(usize, @intCast(channels)) + 127) / 128, 1, &conv);
         var norm = [_]?*anyopaque{ &p[4], &channels, &kh };
         if (parallel_prefix)

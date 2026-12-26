@@ -129,7 +129,9 @@ pub const DecisionConfig = struct {
 };
 
 pub const default_encoder_max_len: usize = 7999;
-pub const default_decoder_max_len: usize = 40000;
+/// The Qwen3.5 decoder backbones' `max_position_embeddings`; a joint
+/// Decider config sets no other (`max_length: null`).
+pub const default_decoder_max_len: usize = 262144;
 pub const default_trunc_head: usize = 1024;
 
 fn jsonUsize(value: std.json.Value) ?usize {

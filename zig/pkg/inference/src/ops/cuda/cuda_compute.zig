@@ -44250,6 +44250,68 @@ test "CUDA head-major causal flash attention agrees with an F64 oracle in both s
     }
 }
 
+test "CUDA recurrent prefix convolution past 65,535 tokens matches the same rows of a short prefix" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    // One key head and one value head: 384 channels. Rows from three past
+    // 65,532 depend only on inputs from 65,532, so a prefix that starts
+    // there (one launch row in z) must give the long prefix's rows (two
+    // rows in z) bit for bit.
+    const kh: usize = 1;
+    const vh: usize = 1;
+    const channels = (2 * kh + vh) * 128;
+    const long: usize = 70000;
+    const start: usize = 65532;
+    const short = long - start;
+    var prng = std.Random.DefaultPrng.init(65536);
+    const random = prng.random();
+    const x = try a.alloc(f32, long * channels);
+    defer a.free(x);
+    for (x) |*value| value.* = random.floatNorm(f32);
+    const gates = try a.alloc(f32, long * vh * 2);
+    defer a.free(gates);
+    for (gates) |*value| value.* = random.floatNorm(f32);
+    const weights = try a.alloc(f32, channels * 4 + 2 * vh);
+    defer a.free(weights);
+    for (weights) |*value| value.* = random.floatNorm(f32) * 0.5;
+    try compute.lighton.recurrent.init(&compute.ctx);
+    var outputs: [2][]f32 = undefined;
+    var cached: [2][]f32 = undefined;
+    for ([_]usize{ long, short }, [_]usize{ 0, start }, 0..) |n, first, i| {
+        var buffers: [14]buffer_mod.DeviceBuffer = @splat(.{});
+        defer for (&buffers) |*buffer| if (buffer.ptr != 0) buffer.free(&compute.ctx);
+        const sizes = [14]usize{ n * channels, channels * 4, channels * 4, channels * 4, n * channels, n * vh, n * vh, vh, vh, 4, 4, 4, 4, n * vh * 128 };
+        for (&buffers, sizes) |*buffer, count| buffer.* = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 4);
+        try buffers[0].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(x[first * channels ..][0 .. n * channels]));
+        try buffers[1].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(weights[0 .. channels * 4]));
+        try buffers[5].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(gates[first * vh ..][0 .. n * vh]));
+        try buffers[6].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(gates[long * vh + first * vh ..][0 .. n * vh]));
+        try buffers[7].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(weights[channels * 4 ..][0..vh]));
+        try buffers[8].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(weights[channels * 4 + vh ..][0..vh]));
+        var pointers: [14]driver_mod.CUdeviceptr = undefined;
+        for (&pointers, buffers) |*pointer, buffer| pointer.* = buffer.ptr;
+        try compute.lighton.recurrent.prepareGlide(&compute.ctx, pointers, n, kh, vh);
+        outputs[i] = try a.alloc(f32, short * channels);
+        cached[i] = try a.alloc(f32, short * vh * 128);
+        const row = n - short;
+        try (try buffers[4].borrowRange(row * channels * 4, short * channels * 4)).copyToHost(&compute.ctx, std.mem.sliceAsBytes(outputs[i]));
+        try (try buffers[13].borrowRange(row * vh * 128 * 4, short * vh * 128 * 4)).copyToHost(&compute.ctx, std.mem.sliceAsBytes(cached[i]));
+        try compute.ctx.synchronize();
+    }
+    defer for (outputs ++ cached) |values| a.free(values);
+    try std.testing.expectEqualSlices(f32, outputs[1][3 * channels ..], outputs[0][3 * channels ..]);
+    for (3..short) |t| try std.testing.expectEqualSlices(f32, cached[1][t * vh * 128 ..][0..2], cached[0][t * vh * 128 ..][0..2]);
+    // The rows past 65,535 were written.
+    var nonzero = false;
+    for (outputs[0][(65535 - start) * channels ..]) |value| nonzero = nonzero or value != 0;
+    try std.testing.expect(nonzero);
+}
+
 test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;

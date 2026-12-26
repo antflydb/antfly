@@ -153,10 +153,14 @@ pub fn gateUpWorkspaceBytes(qualified: bool, rows: usize, hidden: usize, interme
         0;
 }
 
+/// The tiled FFN works a row tile at a time; its bound is the Qwen3.5
+/// backbones' 262,144 positions, not the scratch.
+pub const max_ffn_rows: usize = 262144;
+
 pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN") or
-        request.activation != .silu or request.rows == 0 or request.rows > 40000 or
+        request.activation != .silu or request.rows == 0 or request.rows > max_ffn_rows or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     const rows = request.rows;
     const hidden = request.hidden_size;

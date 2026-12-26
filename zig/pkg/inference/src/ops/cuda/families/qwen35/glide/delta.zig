@@ -35,7 +35,9 @@ comptime {
 }
 pub const Layout = struct { offsets: [5]usize, sizes: [5]usize, total: usize };
 pub fn layout(tokens: usize, heads: usize) !Layout {
-    if (tokens == 0 or tokens > 65535 or (heads != 16 and heads != 32 and heads != 48)) return error.InvalidShape;
+    if (tokens == 0 or (heads != 16 and heads != 32 and heads != 48)) return error.InvalidShape;
+    // The prefix convolution before it bounds the tokens (16 key heads).
+    if (tokens > @import("../../../gated_delta.zig").maxPrefixTokens((2 * 16 + heads) * 128)) return error.InvalidShape;
     const rows = try std.math.mul(usize, std.mem.alignForward(usize, tokens, 32), heads);
     var result = Layout{ .offsets = undefined, .sizes = .{ rows * 256, rows * 64, rows * 256, rows * 512, rows * 4 }, .total = 0 };
     for (&result.offsets, result.sizes) |*offset, size| {
@@ -47,7 +49,7 @@ pub fn layout(tokens: usize, heads: usize) !Layout {
 }
 
 test "GLiDE CUDA chunk workspace bounds and aligned nonoverlapping regions" {
-    for ([_]usize{ 1, 31, 32, 33, 256, 5129, 40000, 65535 }) |tokens| {
+    for ([_]usize{ 1, 31, 32, 33, 256, 5129, 40000, 65535, 65536, 262144 }) |tokens| {
         const value = try layout(tokens, 16);
         try std.testing.expect(value.total <= std.mem.alignForward(usize, tokens, 32) * 17472 + 1280);
         for (value.offsets, value.sizes, 0..) |offset, size, i| {
@@ -57,7 +59,7 @@ test "GLiDE CUDA chunk workspace bounds and aligned nonoverlapping regions" {
         }
     }
     try std.testing.expectError(error.InvalidShape, layout(0, 16));
-    try std.testing.expectError(error.InvalidShape, layout(65536, 16));
+    try std.testing.expectError(error.InvalidShape, layout(262145, 32));
     try std.testing.expectError(error.InvalidShape, layout(256, 8));
 }
 pub const Module = struct {
