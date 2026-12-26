@@ -10880,7 +10880,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
         var txn = try db.core.store.beginReadTxn();
         defer txn.abort();
         const observed = try publication.inspectColdRetirement(&txn, parsed.value);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, observed, .{});
+        const encoded = try std.json.Stringify.valueAlloc(owner_buffer_allocator, observed, .{});
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         return;
     }

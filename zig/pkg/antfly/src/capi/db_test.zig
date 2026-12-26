@@ -9971,6 +9971,31 @@ test "capi SQL document ranked hydration pins old primary bytes and retires each
     try Fixture.run(std.testing.allocator, true);
 }
 
+test "storage owner cold retirement response outlives its scratch allocator" {
+    var directory = try TestDirectory.init("cold-retirement-response");
+    defer directory.cleanup();
+    const ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 7 };
+    var db = try db_mod.DB.open(std.testing.allocator, directory.path(), .{ .identity_namespace = ns, .start_optional_runtimes = false });
+    defer db.close();
+    const token = try std.json.Stringify.valueAlloc(std.testing.allocator, ns, .{});
+    defer std.testing.allocator.free(token);
+    var scratch: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var output: kernel_owner_abi.OwnedBytes = .{};
+    try hiddenRestoreJson(fixed.allocator(), &db, &.{
+        .operation = .inspect_initial_child_retirement,
+        .table_id = ns.table_id,
+        .snapshot_token = .fromSlice(token),
+    }, &output);
+    try std.testing.expect(!fixed.ownsPtr(output.ptr.?));
+    defer storageOwnerBufferDestroy(&output);
+    @memset(&scratch, 0);
+    const State = @import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState;
+    var decoded = try std.json.parseFromSlice(State, std.testing.allocator, output.slice(), .{});
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .unprovisioned);
+}
+
 test "storage owner remote content source refreshes policy and retains in-flight snapshots (#1221)" {
     const Source = struct {
         policy: []const u8 = "{\"allowed_paths\":[\"/first\"]}",
