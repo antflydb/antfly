@@ -26,6 +26,7 @@ from .authority import digest_pinned, pin_file
 from .evidence import frozen_checkpoint
 from .generations import current_generations, recovery_generation, root_generation
 from .index_controls import (
+    LEANN_FILES,
     IndexPayloads,
     SecondaryWal,
     checkpoint_members,
@@ -497,6 +498,44 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         raise ValueError("missing retained text envelope")
     if expected:
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
+
+
+@_stable_index_scan
+def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
+    """Authenticate each graph against the selected placement's writer role."""
+    filename = "leann.replica" if replicated else "leann.store"
+    role = LEANN_FILES[filename]
+    paths = [
+        path
+        for path in primary.rglob("indexes/*/leann.*")
+        if path.name in LEANN_FILES
+        and path.parent.name == name
+        and _index_owner(path, {primary}) == primary
+    ]
+    if primary / "indexes" / name / filename not in paths:
+        raise ValueError(f"missing live LEANN graph: {primary}")
+    for path in paths:
+        if path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+        report = _verify_index_file(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            "index-artifact",
+            path,
+            "leann_graph",
+            str(role),
+            name,
+        )
+        _require_fields(
+            report,
+            path,
+            kind="leann_graph",
+            artifact_id=role,
+            index_cipher="aes256-gcm",
+        )
 
 
 @_stable_index_scan

@@ -123,6 +123,7 @@ with pytest.MonkeyPatch.context() as patch:
         verify_graph_files,
         verify_index_lsm,
         verify_index_repair,
+        verify_leann_files,
         verify_text_inventory,
         verify_text_segments,
     )
@@ -6948,7 +6949,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
 )
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "admission", ["resident", "backfill", "immediate", "generated", "chunked"]
+    "admission", ["resident", "backfill", "immediate", "generated", "chunked", "leann"]
 )
 def test_encrypted_vector_indexes_cold_restart(
     request, monkeypatch, backend, admission
@@ -6963,7 +6964,7 @@ def test_encrypted_vector_indexes_cold_restart(
             provider = request.getfixturevalue("rate_limited_openai_embedder")
             provider.allow_all_requests()
             monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
-        if admission in ("backfill", "generated", "chunked"):
+        if admission in ("backfill", "generated", "chunked", "leann"):
             for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
                 monkeypatch.delenv(
                     f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False
@@ -6983,10 +6984,77 @@ def test_encrypted_vector_indexes_cold_restart(
                     _exercise_generated_vectors(
                         cluster, session, provider, chunked=admission == "chunked"
                     )
+                elif admission == "leann":
+                    _exercise_encrypted_leann(cluster, session)
                 else:
                     _exercise_encrypted_vectors(cluster, session, admission)
         finally:
             cluster.stop()
+
+
+def _exercise_encrypted_leann(cluster, session):
+    from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
+
+    table, index = "encrypted_leann", "profiles"
+    _create_cluster_table_when_admitted(
+        cluster,
+        session,
+        table,
+        {"num_shards": 1, "indexes": {index: _leann_index_definition()}},
+    )
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology, cluster.debug_logs()
+    (group,) = topology[1]
+    keys = [secrets.token_hex(24) for _ in range(300)]
+    successor = secrets.token_hex(24)
+    markers = _retained_row_markers({0: keys[7], 1: keys[-1], 2: successor})
+    markers.append(struct.pack("<8f", *_leann_vector(7)))
+
+    # DataServer.enablesReplicatedLeann selects the committed graph for
+    # QuePaxa. Raft rebuilds the graph locally on each shard owner.
+    replicated = cluster.backend == "quepaxa"
+    filename = "leann.replica" if replicated else "leann.store"
+
+    def verify(binary, primary, owner, ring):
+        verify_leann_files(binary, primary, owner, ring, index, replicated=replicated)
+
+    previous = None
+    for replaced in (False, True):
+        expected = successor if replaced else keys[7]
+        docs = (
+            {successor: _leann_doc(index, 7)}
+            if replaced
+            else {key: _leann_doc(index, i) for i, key in enumerate(keys)}
+        )
+        result = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts=docs,
+            deletes=(keys[7],) if replaced else (),
+            sync_level="full_index",
+            timeout_s=60,
+        )
+        assert result is not None and result["inserted"] == len(docs), (
+            cluster.debug_logs()
+        )
+        probes = [
+            (index, _leann_vector(7), expected),
+            (index, _leann_vector(299), keys[-1]),
+        ]
+        _check_vector_probes(cluster, session, table, probes)
+        for node in cluster.data_node_ids:
+            primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+            assert wait_until(
+                lambda: (primary / "indexes" / index / filename).is_file(),
+                timeout_s=30,
+            ), cluster.debug_logs()
+        previous = _restart_index_voters(
+            cluster, group, markers, verify, rotate=True, previous=previous
+        )
+        _check_vector_probes(cluster, session, table, probes)
 
 
 def _create_generated_index(session, api, table, provider, *, chunked):

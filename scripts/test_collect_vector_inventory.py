@@ -939,10 +939,28 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
                 "sync_level": "full_index",
             }
         )
-    from recovery.encrypted_indexes import verify_graph_files
+    from recovery.encrypted_indexes import verify_graph_files, verify_leann_files
 
     verify_graph_files(binary, primary, "primary", ring)
     (graph,) = primary.rglob("leann.store")
+    verify_leann_files(binary, primary, "primary", ring, "profiles", replicated=False)
+    with pytest.raises(ValueError, match="missing live LEANN"):
+        verify_leann_files(
+            binary, primary, "primary", ring, "profiles", replicated=True
+        )
+    # A second writer role must not be accepted alongside the local graph.
+    other = graph.with_name("leann.replica")
+    other.write_bytes(graph.read_bytes())
+    with pytest.raises(ValueError, match="unexpected LEANN writer"):
+        verify_leann_files(
+            binary, primary, "primary", ring, "profiles", replicated=False
+        )
+    graph.unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        verify_leann_files(
+            binary, primary, "primary", ring, "profiles", replicated=True
+        )
+    other.rename(graph)
     envelope = primary / "directory.key"
     journal = primary / "change_journal/wal.protection"
     parent = dict(
