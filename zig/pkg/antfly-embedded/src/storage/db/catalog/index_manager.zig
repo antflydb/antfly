@@ -36707,7 +36707,10 @@ pub const IndexManager = struct {
             // after the I/O permit is returned. Keep the snapshot but drop
             // each batch's block pins as soon as its IDs are copied out.
             const alloc = platform.allocator.reclaimingScratch(self.alloc);
-            var points = try self.txn.openReadScope(alloc);
+            // Planning and result buffers outlive the encoded keys. Keep
+            // them on the transaction allocator so the query region can
+            // unwind its key workspace in reverse order on every batch.
+            var points = try self.txn.openReadScope(self.txn.alloc);
             defer points.close();
             var scratch: [snapshot_ordinal_batch]?[]const u8 = undefined;
             const values = scratch[0..ids.len];
@@ -36821,15 +36824,15 @@ pub const IndexManager = struct {
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
 
         const lookup_ordinals = missing.items;
-        const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
-        defer alloc.free(values);
-        const range_storage = if (useDenseOrdinalRange(lookup_ordinals)) try alloc.alloc([8]u8, lookup_ordinals.len) else null;
-        defer if (range_storage) |storage| alloc.free(storage);
-        if (range_storage) |storage| {
-            try readDenseOrdinalRange(alloc, txn, index_name, lookup_ordinals, values, storage);
-        } else {
-            try readDenseOrdinalMappings(alloc, txn, index_name, lookup_ordinals, values);
-        }
+        const read_alloc = platform.allocator.reclaimingScratch(alloc);
+        // Dense intervals use one forward cursor and copy out the values.
+        // Sparse probes must drop borrowed blocks between sorted batches,
+        // including when a capped cache leaves the entire filter unresolved.
+        const range_storage = if (useDenseOrdinalRange(lookup_ordinals)) try read_alloc.alloc([8]u8, lookup_ordinals.len) else null;
+        defer if (range_storage) |storage| read_alloc.free(storage);
+        const batch_size = if (range_storage != null) lookup_ordinals.len else @min(lookup_ordinals.len, snapshot_ordinal_batch);
+        const values = try read_alloc.alloc(?[]const u8, batch_size);
+        defer read_alloc.free(values);
 
         var out = cached_out;
         cached_out = .empty;
@@ -36837,22 +36840,33 @@ pub const IndexManager = struct {
         var missing_count: usize = 0;
         pos = 0;
         while (pos < lookup_ordinals.len) {
-            const part = entry.ordinal_vector_ids.stripe(lookup_ordinals[pos]);
-            part.gate.lockExclusive();
-            defer part.gate.unlockExclusive();
-            const cache_current = entry.ordinal_vector_ids.revision() == observed_epoch;
-            const Cache = @TypeOf(entry.ordinal_vector_ids);
-            const page = Cache.page(lookup_ordinals[pos]);
-            while (pos < lookup_ordinals.len and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
-                const raw = values[pos] orelse {
-                    lookup_ordinals[missing_count] = lookup_ordinals[pos];
-                    missing_count += 1;
-                    continue;
-                };
-                if (raw.len != 8) return error.InvalidDenseVectorMetadata;
-                const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                if (cache_current) try entry.ordinal_vector_ids.putLocked(self.alloc, lookup_ordinals[pos], vector_id);
-                try out.append(alloc, vector_id);
+            const start = pos;
+            const end = start + @min(batch_size, lookup_ordinals.len - start);
+            var points = if (range_storage == null) try txn.openReadScope(txn.allocator) else null;
+            defer if (points) |*scope| scope.close();
+            if (points) |*scope| {
+                try readDenseOrdinalMappings(read_alloc, scope, index_name, lookup_ordinals[start..end], values[0 .. end - start]);
+            } else {
+                try readDenseOrdinalRange(read_alloc, txn, index_name, lookup_ordinals, values, range_storage.?);
+            }
+            while (pos < end) {
+                const part = entry.ordinal_vector_ids.stripe(lookup_ordinals[pos]);
+                part.gate.lockExclusive();
+                defer part.gate.unlockExclusive();
+                const cache_current = entry.ordinal_vector_ids.revision() == observed_epoch;
+                const Cache = @TypeOf(entry.ordinal_vector_ids);
+                const page = Cache.page(lookup_ordinals[pos]);
+                while (pos < end and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
+                    const raw = values[pos - start] orelse {
+                        lookup_ordinals[missing_count] = lookup_ordinals[pos];
+                        missing_count += 1;
+                        continue;
+                    };
+                    if (raw.len != 8) return error.InvalidDenseVectorMetadata;
+                    const vector_id = std.mem.readInt(u64, raw[0..8], .little);
+                    if (cache_current) try entry.ordinal_vector_ids.putLocked(self.alloc, lookup_ordinals[pos], vector_id);
+                    try out.append(alloc, vector_id);
+                }
             }
         }
         if (missing_count == 0) return try out.toOwnedSlice(alloc);
@@ -36860,9 +36874,8 @@ pub const IndexManager = struct {
         // A cold or capped cache can leave an entire legacy filter here
         // on every query. Reuse the current-format scratch and only encode
         // a bounded batch of decimal keys at a time.
-        var scratch = std.heap.ArenaAllocator.init(alloc);
+        var scratch = std.heap.ArenaAllocator.init(read_alloc);
         defer scratch.deinit();
-        var mutable_txn = txn;
         var legacy_hits: usize = 0;
         const linear_limit = 8;
         pos = 0;
@@ -36876,16 +36889,17 @@ pub const IndexManager = struct {
             }
             sortDenseOrdinalProbes(keys, batch);
             const legacy_values = values[0..batch.len];
-            @memset(legacy_values, null);
-            try mutable_txn.getManySorted(keys, legacy_values);
+            var scope = try txn.openReadScope(txn.allocator);
+            defer scope.close();
+            try scope.getManySorted(keys, legacy_values);
             for (legacy_values, batch) |maybe_raw, ordinal| {
                 const vector_id = if (maybe_raw) |raw| blk: {
                     if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                     break :blk std.mem.readInt(u64, raw[0..8], .little);
                 } else blk: {
-                    const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, mutable_txn, ordinal)) orelse continue;
+                    const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, &scope, ordinal)) orelse continue;
                     defer self.alloc.free(doc_key);
-                    break :blk (try self.lookupDenseVectorIdForDocKeyTxn(mutable_txn, index_name, doc_key)) orelse continue;
+                    break :blk (try self.lookupDenseVectorIdForDocKeyTxn(&scope, index_name, doc_key)) orelse continue;
                 };
                 try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
                 legacy_hits += 1;
@@ -41686,33 +41700,51 @@ fn sortDenseOrdinalProbes(keys: [][]const u8, ordinals: []doc_identity.DocOrdina
 test "ordinal map budget keeps mixed current and legacy probes bounded and distinct" {
     const alloc = std.testing.allocator;
     const count = dense_ordinal_probe_batch * 2 + 4;
-    const Probe = struct {
-        calls: usize = 0,
-        storage: [count][8]u8 = undefined,
-        pub fn openCursor(_: *@This()) !docstore_mod.DocStore.Txn.CursorAdapter {
-            return error.UnexpectedRange;
-        }
-        pub fn get(_: *@This(), _: []const u8) anyerror![]const u8 {
-            return error.NotFound;
-        }
-        pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
-            defer self.calls += 1;
-            @memset(values, null);
-            if (self.calls == 0) {
-                // The first ordinal already has a current mapping.
-                values[0] = &self.storage[0];
-                return;
+    var storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var cache = lsm_backend_mod.Cache.init(alloc, 1024 * 1024);
+    defer cache.deinit();
+    var backend = try lsm_backend_mod.Backend.open(alloc, "/bounded-legacy-probes", .{
+        .storage = storage.storage(),
+        .cache = &cache,
+        .local_block_cache_enabled = false,
+    });
+    defer backend.close();
+    var ordinals: [count]u32 = undefined;
+    {
+        var write = try backend.beginWrite();
+        errdefer write.abort();
+        // The last two legacy results repeat a current and an earlier
+        // legacy mapping. The final ordinal is absent from all layouts.
+        for (&ordinals, 0..) |*ordinal, i| {
+            ordinal.* = @intCast(i + 1);
+            if (i == count - 1) break;
+            const key = if (i == 0)
+                try denseOrdinalMappingKey(alloc, "dense", ordinal.*)
+            else
+                try legacyDenseOrdinalMappingKey(alloc, "dense", ordinal.*);
+            defer alloc.free(key);
+            var raw: [8]u8 = undefined;
+            std.mem.writeInt(u64, &raw, i % (count - 3) + 1, .little);
+            try write.put(.{ .name = "docs" }, key, &raw);
+            if (i < count - 3) {
+                const reverse = if (i == 0)
+                    try denseVectorOrdinalMappingKey(alloc, "dense", i + 1)
+                else
+                    try legacyDenseVectorOrdinalMappingKey(alloc, "dense", i + 1);
+                defer alloc.free(reverse);
+                var value: [4]u8 = undefined;
+                std.mem.writeInt(u32, &value, ordinal.*, .little);
+                try write.put(.{ .name = "docs" }, reverse, &value);
             }
-            try std.testing.expect(keys.len <= dense_ordinal_probe_batch);
-            for (keys, values, 0..) |key, *value, i| {
-                if (i != 0) try std.testing.expect(std.mem.lessThan(u8, keys[i - 1], key));
-                const split = std.mem.lastIndexOfScalar(u8, key, ':').?;
-                const ordinal = try std.fmt.parseInt(u32, key[split + 1 ..], 10);
-                try std.testing.expect(ordinal > 1);
-                if (ordinal < count) value.* = &self.storage[ordinal - 1];
-            }
         }
-    };
+        try write.commit();
+    }
+    try backend.sync(true);
+    var runtime = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer runtime.deinit();
+    var read = try runtime.beginRead();
+    defer read.abort();
     var manager = try IndexManager.init(alloc, "bounded-legacy-probes");
     defer manager.deinit();
     var apply_mutex = std.atomic.Mutex.unlocked;
@@ -41729,21 +41761,33 @@ test "ordinal map budget keeps mixed current and legacy probes bounded and disti
         .ordinal_vector_ids = .{ .local = .{ .limit = 0 } },
     };
     defer entry.ordinal_vector_ids.deinit(alloc);
-    var probe: Probe = .{};
-    var ordinals: [count]u32 = undefined;
-    // The last two legacy results repeat a current and an earlier legacy
-    // mapping. The final ordinal is absent from all layouts.
-    for (&ordinals, &probe.storage, 0..) |*ordinal, *raw, i| {
-        ordinal.* = @intCast(i + 1);
-        std.mem.writeInt(u64, raw, i % (count - 3) + 1, .little);
-    }
-    const ids = try manager.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &probe, &entry, "dense", &ordinals, 0);
+    const before = backend.snapshotReadStats();
+    const ids = try manager.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &read, &entry, "dense", &ordinals, 0);
     defer alloc.free(ids);
-    try std.testing.expectEqual(4, probe.calls);
+    try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
+    _ = cache.reclaimUnpinnedForTest();
+    try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    const after = backend.snapshotReadStats();
+    // Two binary batches and three decimal batches, each in byte order.
+    try std.testing.expectEqual(5, after.get_many_sorted_calls - before.get_many_sorted_calls);
+    try std.testing.expectEqual(before.get_many_sorted_out_of_order_pairs, after.get_many_sorted_out_of_order_pairs);
     try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
     try std.testing.expectEqual(count - 3, ids.len);
     std.mem.sort(u64, ids, {}, std.sort.asc(u64));
     for (ids, 1..) |id, i| try std.testing.expectEqual(i, id);
+
+    // A ranked page can also span many batches when the reverse map
+    // cannot grow. Each decoded page must release its blocks independently.
+    var start: usize = 0;
+    while (start < ids.len) : (start += dense_ordinal_probe_batch) {
+        const batch = ids[start..@min(ids.len, start + dense_ordinal_probe_batch)];
+        var decoded: [dense_ordinal_probe_batch]?u32 = @splat(null);
+        try readDenseVectorOrdinalMisses(alloc, &read, "dense", batch, decoded[0..batch.len]);
+        for (batch, decoded[0..batch.len]) |id, ordinal| try std.testing.expectEqual(id, ordinal.?);
+        try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
 }
 
 test "legacy dense ordinal probes are byte-ordered for sorted multi-gets" {
@@ -41806,7 +41850,14 @@ const dense_ordinal_probe_batch = 128;
 
 /// Resolve a page in the ranking's original order at one transaction snapshot.
 /// Current keys shadow legacy decimal keys, including malformed current values.
-fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: anytype, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
+fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: *backend_erased.ReadTxn, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
+    if (std.mem.indexOfScalar(?doc_identity.DocOrdinal, out, null) == null) return;
+    var scope = try txn.openReadScope(txn.allocator);
+    defer scope.close();
+    try readDenseVectorOrdinalBatch(platform.allocator.reclaimingScratch(alloc), &scope, index_name, ids, out);
+}
+
+fn readDenseVectorOrdinalBatch(alloc: Allocator, txn: anytype, index_name: []const u8, ids: []const u64, out: []?doc_identity.DocOrdinal) !void {
     std.debug.assert(ids.len == out.len and ids.len <= dense_ordinal_probe_batch);
     var keys: [dense_ordinal_probe_batch][]const u8 = undefined;
     var slots: [dense_ordinal_probe_batch]u32 = undefined;
@@ -41940,13 +41991,13 @@ test "cold reverse ordinal misses batch sorted current and legacy keys" {
     var probe: Probe = .{ .current = current, .legacy = legacy };
     const ids = [_]u64{ 999, 8, 10, 99, 999 };
     var out = [_]?doc_identity.DocOrdinal{ null, 7, null, null, null };
-    try readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out);
+    try readDenseVectorOrdinalBatch(alloc, &probe, "v", &ids, &out);
     try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, &.{ 102, 7, 33, null, 102 }, &out);
     try std.testing.expectEqual(@as(usize, 2), probe.calls);
     probe.calls = 0;
     probe.malformed = true;
     out = .{ null, 7, null, null, null };
-    try std.testing.expectError(error.InvalidDenseVectorMetadata, readDenseVectorOrdinalMisses(alloc, &probe, "v", &ids, &out));
+    try std.testing.expectError(error.InvalidDenseVectorMetadata, readDenseVectorOrdinalBatch(alloc, &probe, "v", &ids, &out));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
 
@@ -47776,6 +47827,21 @@ test "dense bulk-ingest populates primary ordinal pages for scattered filters wi
     try std.testing.expect(cache.snapshotStats().data_block_used_bytes > 0);
     _ = cache.reclaimUnpinnedForTest();
     try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    // A large filter reuses its key workspace from batch to batch. The
+    // storage planner must not strand encoded keys in the query region.
+    {
+        const lifetime = resource_manager_mod.Lifetime;
+        resources.lifetimes.enabled[@backingInt(lifetime.Domain.query)] = true;
+        resources.lifetimes.limit = 1024 * 1024;
+        var region = lifetime.Region.init(&resources, .query, alloc, 512 * 1024);
+        defer region.deinit();
+        try std.testing.expect(region.usage != null);
+        var sparse = Reader{ .alloc = region.allocator(), .txn = &pinned, .index_name = "vec" };
+        defer sparse.close();
+        for (0..64) |_| try sparse.read(ordinals[0..n], ids[0..n], false);
+        try std.testing.expectEqualSlices(u64, reference[0..n], ids[0..n]);
+        try std.testing.expectEqual(0, resources.lifetimes.snapshot().spills[@backingInt(lifetime.Domain.query)]);
+    }
     for ([_]bool{ false, true }) |enabled| {
         resources.dense_snapshot_ordinal_windows = enabled;
         for (0..3) |pass| {
