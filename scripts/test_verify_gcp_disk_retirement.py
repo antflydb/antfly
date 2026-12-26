@@ -349,6 +349,9 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
             self.status = status
             return self
 
+        def getheader(self, name):
+            return None
+
         def read1(self, limit):
             nonlocal body
             result, body = body[:limit], body[limit:]

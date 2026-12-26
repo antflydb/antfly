@@ -876,3 +876,82 @@ def test_gcs_rechecks_paginated_deleted_buckets_before_clearance(
                 "malformed": "invalid GCS inventory page",
             }[change]
         ]
+
+
+@pytest.mark.parametrize("listing", ["versions", "softDeleted", "buckets"])
+@pytest.mark.parametrize("unexpected", ["error", "prefixes", "next_page_token"])
+def test_gcs_partial_response_cannot_clear_retained_keys(
+    provider, tmp_path, capsys, monkeypatch, listing, unexpected
+):
+    inventory, _, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    request = gcp.metadata_client("fixture", compute=False)
+    scans = 0
+
+    def get(path, params, *, timeout):
+        nonlocal scans
+        page = request(path, params, timeout=timeout)
+        selected = (
+            path == "/storage/v1/b"
+            if listing == "buckets"
+            else path == BUCKET + "/o" and listing in params
+        )
+        if selected and "nextPageToken" not in page:
+            scans += 1
+            if scans == 2:
+                return {**page, unexpected: ["uninspected"]}
+        return page
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
+    status, report = run_audit(tmp_path, capsys, inventory, VERSION)
+    assert scans == 2
+    assert len(report["copies"]) == 3
+    assert status == 2 and report["status"] == "unverified"
+    assert "uninspected" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("compute", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "chunked",
+        "truncated",
+        "range",
+        "duplicate_length",
+        "ambiguous",
+        "error",
+    ],
+)
+def test_google_kms_metadata_requires_complete_response(monkeypatch, compute, change):
+    import io
+    from unittest.mock import Mock
+
+    payload = {"kmsKeyName": VERSION}
+    if change == "error":
+        payload["error"] = {"code": 403}
+    body = json.dumps(payload).encode()
+    headers = {"Content-Length": str(len(body))}
+    if change == "chunked":
+        headers = {"Transfer-Encoding": "chunked"}
+    if change == "ambiguous":
+        headers["Transfer-Encoding"] = "chunked"
+    if change == "truncated":
+        headers["Content-Length"] = str(len(body) + 1)
+    if change == "duplicate_length":
+        headers["Content-Length"] += f", {len(body)}"
+    if change == "range":
+        headers["Content-Range"] = f"bytes 0-{len(body) - 1}/{len(body) + 1}"
+    stream = io.BytesIO(body)
+    stream.status = 200
+    stream.getheader = headers.get
+    connection = Mock()
+    connection.getresponse.return_value = stream
+    monkeypatch.setattr(gcp.http.client, "HTTPSConnection", lambda *a, **kw: connection)
+    get = gcp.metadata_client("fixture", compute=compute)
+    if change in ("complete", "chunked"):
+        assert get("/fixture", {}, timeout=30) == payload
+    else:
+        with pytest.raises(ValueError, match="Google Cloud"):
+            get("/fixture", {}, timeout=30)
+    connection.close.assert_called_once()
