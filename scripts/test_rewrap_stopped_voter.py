@@ -1853,3 +1853,40 @@ def test_strict_detached_receipts_require_explicit_root_even_after_copy_is_renam
             require_voter_roots([item], tmp_path, roots)
     require_voter_roots([item], tmp_path, [tmp_path / "retained"])
     require_voter_roots([item], tmp_path, [tmp_path / "retained/cache"])
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_resume_syncs_uncertain_successor_before_progress(voter, monkeypatch, last):
+    import os
+
+    command = [*voter.command, "--max-envelopes", "5"]
+    if last:
+        rotate.run([*voter.command, "--max-envelopes", "4"])
+    native = rotate.subprocess.run
+
+    def lose_reply(argv, **kwargs):
+        result = native(argv, **kwargs)
+        if argv[2] == "rewrap-directory-primary":
+            raise subprocess.TimeoutExpired(argv, 1)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotate.subprocess, "run", lose_reply)
+        with pytest.raises(subprocess.TimeoutExpired):
+            rotate.run(command)
+    written = voter.writes.copy()
+    directory = written[-1].stat()
+    sync = os.fsync
+
+    def unavailable(fd):
+        if os.path.samestat(os.fstat(fd), directory):
+            raise OSError("lost publication barrier")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", unavailable)
+        with pytest.raises(OSError, match="lost publication barrier"):
+            rotate.run(command)
+    assert voter.writes == written
+    assert rotate.run(command)["phase"] == "rewrapped"
+    assert voter.writes == voter.paths

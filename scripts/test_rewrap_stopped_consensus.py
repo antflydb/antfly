@@ -525,3 +525,27 @@ def test_consensus_checks_frozen_approval_before_rewrap(voter, fault, tmp_path):
             ]
         )
     assert not voter.writes
+
+
+def test_lost_consensus_reply_rechecks_inputs_across_directory_sync(voter, monkeypatch):
+    import os
+
+    voter.lose_reply = True
+    command = [*voter.approved, "--advance"]
+    with pytest.raises(subprocess.TimeoutExpired):
+        rotate.run(command)
+    (first,) = voter.writes
+    directory = (voter.root / first).stat()
+    sync = os.fsync
+
+    def replace_plan(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), directory):
+            path = voter.root.parent / "plan.json"
+            path.write_bytes(path.read_bytes() + b" ")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", replace_plan)
+        with pytest.raises(ValueError, match="rotation inputs changed"):
+            rotate.run(command)
+    assert voter.writes == [first]

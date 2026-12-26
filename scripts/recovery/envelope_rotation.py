@@ -34,6 +34,7 @@ from .evidence import (
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .native import verify_directory_control
+from .staging import sync_directory
 from .quepaxa import (
     CATALOG_STORES,
     catalog_directory,
@@ -336,6 +337,11 @@ def inspect_rotation(
         )
     require(row["sha256"] == digest, "directory receipt differs from disk")
     authenticate_controls(binary, path, owner, ring, digest, controls)
+    if not pending and not after_write:
+        # The previous native writer may have exited between rename and
+        # directory sync. Resume skips that writer, so repeat its publication
+        # barrier before the coordinator accepts the successor as progress.
+        sync_directory(path)
     return row, pending
 
 
