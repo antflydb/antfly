@@ -1663,3 +1663,17 @@ passed with maximum resident set size 3,588,096 bytes from macOS
 `/usr/bin/time -l`. This is a warm file codec comparison with a synthetic
 repeated payload. Clustered restore, index rebuild and SDK process
 memory require separate measurements.
+
+At `afccea5e1f`, the two ranked revocation and regrant cases also
+passed on disposable encrypted APFS in 29.42 seconds with CLI
+`6d7a4a1181e9`. The stripped Debug baseline build on spiderbeetle
+passed all 52 build steps for `antfly-managed-raft-proof-test` and
+`antfly-metadata-proof-policy-test`. The Raft target ran 30 local-source
+and 19 owner tests. The metadata target ran 56 tests. No tests skipped
+or leaked. A full released catalog replay remains outstanding.
+
+At `997d099cdb`, the offline AWS suite passed 26 tests and 230 subtests
+with the same local CLI. Fourteen partial-listing cases failed before
+the change. KMS alias pagination, multipart starting markers, incomplete
+EC2 and Backup listings and invalid CloudTrail response metadata now
+prevent acceptance. No AWS resources or Colony configuration changed.
