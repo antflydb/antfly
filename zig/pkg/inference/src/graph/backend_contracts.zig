@@ -1336,17 +1336,10 @@ pub const AttentionSinkMetadata = struct {
 pub const DenseAttentionPrefixBinding = struct {
     live_key_rows: usize,
     mask: ?[]const i64 = null,
-    /// See `DenseAttentionRowsBinding.shared_decode_schedule`.
-    shared_decode_schedule: bool = false,
 };
 
 pub const DenseAttentionRowsBinding = struct {
     mask: ?[]const i64 = null,
-    /// The caller accepts the shared decode attention schedule
-    /// (`lib/tile/src/decode_attention.zig`) for fully visible keys. Its sums
-    /// land in a different order than the backend's own dense kernels, so
-    /// only a caller that has qualified its outputs on it asks.
-    shared_decode_schedule: bool = false,
 };
 
 /// Lexical same-forward K/V sharing. Resolved at the compute facade before

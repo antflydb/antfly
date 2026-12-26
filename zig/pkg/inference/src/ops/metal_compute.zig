@@ -15015,7 +15015,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (descriptor.operation == .add_mul_scalar and !metal_runtime.assignedAddMulScalarAvailable(self.provider_impl)) return false;
         const dense_attention = descriptor.operation == .dense_attention_rows or descriptor.operation == .dense_attention_prefix;
         var attention_geometry: ?ops.kernel_descriptor.DenseAttentionRows = null;
-        var attention_shared_decode = false;
         var attention_workspace: ops.kernel_descriptor.WorkspaceRequirement = .{};
         if (dense_attention) {
             if (request.auxiliaries.len != 0 or !directRouteSupported(ctx, descriptor)) return false;
@@ -15031,11 +15030,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.InvalidAssignedWorkspace;
             if (request.attention) |binding| {
                 if (binding.attn_or_mask != null or binding.attention_sink.hasMetadata()) return false;
-                if (binding.dense_attention_rows) |rows| {
-                    if (rows.mask != null) return false;
-                    attention_shared_decode = rows.shared_decode_schedule;
-                }
-                if (binding.dense_attention_prefix) |prefix| attention_shared_decode = attention_shared_decode or prefix.shared_decode_schedule;
+                if (binding.dense_attention_rows) |rows| if (rows.mask != null) return false;
             }
             attention_geometry = switch (descriptor.operation) {
                 .dense_attention_rows => |rows| rows,
@@ -15214,7 +15209,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     out_tensor,
                     if (request.workspace) |workspace| toBuf(workspace).metal_tensor orelse return error.InvalidAssignedWorkspace else null,
                     attention_workspace.byte_size,
-                    attention_shared_decode,
                 );
                 break :blk true;
             },
@@ -58104,7 +58098,7 @@ test "Metal exact F16 linear scope stores a round-tripping weight in F16 and any
     }
 }
 
-test "Metal planned cross attention runs the shared decode schedule only for a caller that asks" {
+test "Metal planned cross attention takes the split kernels with or without a rows binding" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -58121,7 +58115,7 @@ test "Metal planned cross attention runs the shared decode schedule only for a c
     const width = heads * dim;
     var prng = std.Random.DefaultPrng.init(0x5eed_d3c0);
     const random = prng.random();
-    // 1500 keys is a ragged last chunk; 256 is the schedule's floor.
+    // 1500 keys is a ragged last split chunk.
     for ([_]u32{ 256, 1500 }) |keys| {
         const k_values = try a.alloc(f32, keys * width);
         defer a.free(k_values);
@@ -58197,17 +58191,16 @@ test "Metal planned cross attention runs the shared decode schedule only for a c
             defer cb.free(scratch);
             var invocation: ops.kernel_descriptor.Invocation = .{ .descriptor = &descriptor, .inputs = &.{ q, k, v }, .output = output, .workspace = scratch, .prepared_route = &selected };
             var attention: @import("../graph/backend_contracts.zig").AttentionContext = .{ .total_sequence_len = keys, .query_sequence_len = queries, .kv_sequence_len = keys };
-            // No binding and a binding that does not ask keep the split
-            // kernels; the asking caller takes one launch pair per query row.
-            for ([_]?bool{ null, false, true }) |asked| {
-                if (asked) |shared| {
-                    attention.dense_attention_rows = .{ .shared_decode_schedule = shared };
+            // Neither form launches the shared decode schedule's kernels.
+            for ([_]bool{ false, true }) |bound| {
+                if (bound) {
+                    attention.dense_attention_rows = .{};
                     invocation.attention = &attention;
                 }
                 const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
                 try std.testing.expect(try functions.runAssignedKernel.?(cb.ptr, invocation));
                 const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
-                try std.testing.expectEqual(before.shared_decode_attention_calls + @as(u64, if (asked orelse false) queries else 0), after.shared_decode_attention_calls);
+                try std.testing.expectEqual(before.shared_decode_attention_calls, after.shared_decode_attention_calls);
                 const actual = try cb.toFloat32(output, a);
                 defer a.free(actual);
                 for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
