@@ -2503,16 +2503,13 @@ test "leann managed reembed cache idle trim releases the reader lock before free
     {
         try testing.expect(owner.cache.mutex.tryLock());
         defer owner.cache.mutex.unlock();
-        manager.foreground_write_quiet_until_ns.store(1, .release);
-        try testing.expectEqual(0, manager.trimAfterIngest());
+        try testing.expectEqual(0, manager.trimAfterIdleForTest(1));
         try testing.expectEqual(bytes, owner.budget.reservation.bytes);
     }
 
-    manager.foreground_write_quiet_until_ns.store(2, .release);
-    manager.trim_resume_ns.store(0, .release);
     probe.mutex = &owner.cache.mutex;
     probe.charge = &owner.budget.reservation.bytes;
-    try testing.expectEqual(bytes, manager.trimAfterIngest());
+    try testing.expectEqual(bytes, manager.trimAfterIdleForTest(2));
     try probe.expectUnlocked();
     try testing.expectEqual(bytes, probe.charge_at_free);
     try testing.expectEqual(owner.metadata.bytes, manager.sliceStats(slice).used_bytes);

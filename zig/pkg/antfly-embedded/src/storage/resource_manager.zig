@@ -2181,11 +2181,15 @@ pub const ResourceManager = struct {
     // armed until the manager finishes this write epoch. Status polls never
     // take the trim lock or touch the owner registry.
     pub fn nextTrimDelayNs(self: *const ResourceManager) ?u64 {
+        return self.nextTrimDelayNsAt(null);
+    }
+
+    fn nextTrimDelayNsAt(self: *const ResourceManager, at_ns: ?u64) ?u64 {
         if (!self.post_ingest_reclaim or self.physical_maintenance_stopping.load(.acquire)) return null;
         const epoch = self.trimEpoch();
         if (epoch == 0 or self.trimmed_write_epoch.load(.acquire) >= epoch) return null;
         const due = @max(epoch +| trim_idle_ns, self.trim_resume_ns.load(.acquire));
-        const now = self.quietWindowNowNs();
+        const now = at_ns orelse self.quietWindowNowNs();
         if (now < due) return due - now;
         return if (self.trimBusy(epoch)) trim_retry_ns else 0;
     }
@@ -2196,6 +2200,14 @@ pub const ResourceManager = struct {
     pub fn trimAfterIngest(self: *ResourceManager) u64 {
         if (!self.post_ingest_reclaim) return 0;
         return self.trimAfterIngestAt(self.quietWindowNowNs());
+    }
+
+    // Owner fixtures use small synthetic write epochs. The host can have
+    // less than one idle interval of uptime on a freshly booted VM.
+    pub fn trimAfterIdleForTest(self: *ResourceManager, epoch: u64) u64 {
+        std.debug.assert(self.post_ingest_reclaim);
+        self.foreground_write_quiet_until_ns.store(epoch, .release);
+        return self.trimAfterIngestAt(@max(epoch + trim_idle_ns, self.trim_resume_ns.load(.acquire)));
     }
 
     fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
@@ -2361,6 +2373,11 @@ pub const ResourceManager = struct {
         const soft = lsm.budget.soft_limit_bytes;
         if (soft == 0) return 0;
         return lsm.used_bytes -| (soft - soft / 8);
+    }
+
+    pub fn trimDuringQueriesForTest(self: *ResourceManager, tick: u64) u64 {
+        std.debug.assert(self.post_ingest_reclaim and self.post_ingest_read_trim);
+        return self.trimDuringQueriesAt(self.trimEpoch() + trim_idle_ns + tick * trim_retry_ns);
     }
 
     fn trimDuringQueriesAt(self: *ResourceManager, now: u64) u64 {
@@ -7311,10 +7328,13 @@ test "post-ingest trim wakes without LSM debt and yields between owner lock acqu
     defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
     try std.testing.expectEqual(null, manager.nextTrimDelayNs());
     manager.foreground_write_quiet_until_ns.store(1, .release);
-    try std.testing.expectEqual(0, manager.nextTrimDelayNs().?);
-    try std.testing.expectEqual(chunk, manager.trimAfterIngest());
+    const due = 1 + ResourceManager.trim_idle_ns;
+    try std.testing.expectEqual(1, manager.nextTrimDelayNsAt(due - 1).?);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(due - 1));
+    try std.testing.expectEqual(0, manager.nextTrimDelayNsAt(due).?);
+    try std.testing.expectEqual(chunk, manager.trimAfterIngestAt(due));
     try std.testing.expectEqual(1, owner.calls);
-    try std.testing.expect(manager.nextTrimDelayNs().? > 0);
+    try std.testing.expect(manager.nextTrimDelayNsAt(due).? > 0);
     manager.post_ingest_reclaim = false;
     try std.testing.expectEqual(null, manager.nextTrimDelayNs());
 }
@@ -8663,13 +8683,12 @@ test "external lake native chunk reclamation lets readers run through idle page 
         try std.testing.expectEqual(0, ResourceManager.NativeChunks.trimIdle(owner, before));
     }
     const epoch = manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch;
-    manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &cache.mutex;
     // A miss can grow the map or free an uncached lease under the cache
     // lock. Waiting on the allocator there would block unrelated hits.
     allocator_probe.mutex = &owner.budget.allocator_mutex;
     probe.charge = &owner.budget.reservation.bytes;
-    const freed = manager.trimAfterIngest();
+    const freed = manager.trimAfterIdleForTest(1);
     try probe.expectUnlocked();
     try allocator_probe.expectUnlocked();
     try std.testing.expectEqual(before, probe.charge_at_free);

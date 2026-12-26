@@ -30232,10 +30232,9 @@ test "hbc idle trim skips borrowed entries while releasing cold neighbors" {
         try std.testing.expectEqual(7 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
     }
     try std.testing.expectEqual(6 * bytes, manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
-    manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &cache.mutex.writer_gate;
     local_probe.mutex = &idx.cache_mu.writer_gate;
-    try std.testing.expectEqual(4 * bytes, manager.trimAfterIngest());
+    try std.testing.expectEqual(4 * bytes, manager.trimAfterIdleForTest(1));
     try probe.expectUnlocked();
     try local_probe.expectUnlocked();
     try std.testing.expectEqual(bytes, cache.namespaceStats(ns).vector.used_bytes);
@@ -32110,11 +32109,10 @@ test "hbc retains a bounded pool of concurrent search scratch" {
     // wait for the allocator while holding the accounting lock.
     resource_manager.post_ingest_reclaim = true;
     resource_manager.memory.budget.soft_limit_bytes = resource_manager.snapshot().memory.used_bytes - 1;
-    resource_manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &idx.scratch_accounting_mu;
-    const idle_released = resource_manager.trimAfterIngest();
-    try probe.expectUnlocked();
+    const idle_released = resource_manager.trimAfterIdleForTest(1);
     try std.testing.expectEqual(primary_bytes, idle_released);
+    try probe.expectUnlocked();
     try std.testing.expectEqual(allocated, probe.charge_at_free);
     try std.testing.expectEqual(allocated - idle_released, idx.search_workspace_bytes_accounted);
     try std.testing.expectEqual(idx.search_workspace_bytes_accounted, resource_manager.sliceStats(.dense_search_working_set).used_bytes);
