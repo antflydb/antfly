@@ -475,6 +475,9 @@ pub const BatchVectorLookup = struct {
 
 pub const BatchInsertOptions = struct {
     append_replay_subtree: bool = false,
+    /// A replay that promises stable placement must not decide whether to
+    /// reconstruct split coordinates based on availability of a clean prefix.
+    exact_split_routing: bool = false,
     /// Share one authoritative transformed leaf matrix between centroid and
     /// payload refresh on eager batch deletes. Does not defer either refresh.
     reuse_delete_vectors: bool = false,
@@ -888,12 +891,14 @@ pub fn acquireSearchScratchForConfig(self: anytype, geometry: anytype) !ScratchH
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch) |scratch| {
         self.cached_scratch = null;
+        if (comptime @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
         self.scratch_mu.unlock();
         return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
     }
     const Index = @TypeOf(self.*);
     if (comptime @hasField(Index, "cached_search_scratches")) {
         if (self.cached_search_scratches.pop()) |scratch| {
+            if (comptime @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(false, scratch.bytes());
             self.scratch_mu.unlock();
             return .{ .scratch = scratch, .from_cache = true, .accounted_bytes = scratch.bytes() };
         }
@@ -952,9 +957,19 @@ pub fn endSearchEpoch(self: anytype) void {
 }
 
 pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
+    const capped = comptime @hasDecl(@TypeOf(self.*), "tryReserveIdleScratch");
+    const bytes = if (capped) handle.scratch.bytes() else 0;
+    if (capped and !self.tryReserveIdleScratch(bytes)) {
+        deinitReleasedSearchScratch(self, handle);
+        return;
+    }
+    var kept = false;
+    defer if (capped and !kept) self.noteIdleScratch(false, bytes);
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch == null) {
         self.cached_scratch = handle.scratch;
+        kept = true;
+        if (comptime !capped and @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
         self.scratch_mu.unlock();
         return;
     }
@@ -967,6 +982,8 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
                 deinitReleasedSearchScratch(self, handle);
                 return;
             };
+            kept = true;
+            if (comptime !capped and @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
             self.scratch_mu.unlock();
             return;
         }

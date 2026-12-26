@@ -537,6 +537,7 @@ fn platformAllocator() std.mem.Allocator {
 }
 
 pub const SliceStats = struct {
+    requested_bytes: u64 = 0,
     name: []const u8,
     used_bytes: u64 = 0,
     peak_bytes: u64 = 0,
@@ -550,9 +551,75 @@ pub const SliceStats = struct {
     hard_action: PressureAction = .report,
 };
 
+/// Physical ownership of the serving exact-vector WAL. The raw recovery
+/// arrays, shared transaction allocations and AVL versions have different
+/// lifetimes. These gauges overlap any charges made by a parent allocator.
+/// They never reserve memory or participate in admission while publishing.
+pub const ServingWalMemory = struct {
+    const Bytes = @import("antfly_platform").atomic.Value(u64);
+    chunks: Bytes = .init(0),
+    nodes: Bytes = .init(0),
+    replay: Bytes = .init(0),
+    pool: Bytes = .init(0),
+    pooled_nodes: Bytes = .init(0),
+    pool_enabled: bool = false,
+
+    pub const Snapshot = struct {
+        chunks: u64 = 0,
+        nodes: u64 = 0,
+        replay: u64 = 0,
+        pool: u64 = 0,
+        pooled_nodes: u64 = 0,
+
+        pub fn retained(self: Snapshot) u64 {
+            return self.chunks +| self.replay +| self.pool +| self.nodes;
+        }
+    };
+
+    pub fn snapshot(self: *const ServingWalMemory) Snapshot {
+        return .{
+            .chunks = self.chunks.load(.monotonic),
+            .nodes = self.nodes.load(.monotonic),
+            .replay = self.replay.load(.monotonic),
+            .pool = self.pool.load(.monotonic),
+            .pooled_nodes = self.pooled_nodes.load(.monotonic),
+        };
+    }
+};
+
+test {
+    _ = @import("owner_slabs.zig");
+    _ = @import("linked_allocation_probe.zig");
+}
+
+pub const Lifetime = @import("lifetime_memory.zig");
+pub const OwnerSlabs = @import("owner_slabs.zig");
+pub const LinkedAllocationProbe = @import("linked_allocation_probe.zig").Probe;
+
 pub const Stats = struct {
+    posting_blobs: u64 = 0,
+    posting_roots: u64 = 0,
+    posting_overlays: u64 = 0,
+    posting_superseded: u64 = 0,
+    probe_origins: [16]u64 = @splat(0),
+    origin_missed: u64 = 0,
+    probe_sizes: [3]u64 = @splat(0),
+    lifetime: Lifetime.Snapshot = .{},
+    ordinal_forward: u64 = 0,
+    ordinal_reverse: u64 = 0,
+    ordinal_limit: u64 = 0,
+    ordinal_bypasses: u64 = 0,
+    hot_posting: u64 = 0,
+    idle_workspace: u64 = 0,
+    probe_enabled: u64 = 0,
+    probe_live: u64 = 0,
+    probe_sampled: u64 = 0,
+    probe_idle_resident: u64 = 0,
+
+    serving_wal: ServingWalMemory.Snapshot = .{},
     memory: MemoryStats,
     slices: [slice_count]SliceStats,
+    read_trim_bytes: u64 = 0,
     reclaim_requests: u64 = 0,
     reclaimed_bytes: u64 = 0,
     dense_search_admission: DenseSearchAdmissionStats = .{},
@@ -1055,12 +1122,22 @@ const ObserverKey = struct {
 /// owner can destroy its callback context immediately after unregister returns.
 pub const ReclaimerFn = *const fn (context: *anyopaque, target_bytes: u64) u64;
 
+// A pressure episode can begin without a write, and can overlap the
+// post-ingest pass. Each pass needs a stable, independent access cutoff.
+pub const ReadTrimPass = struct {
+    id: u64,
+    kind: enum { post_ingest, pressure } = .post_ingest,
+};
+
+const ReadTrimFn = *const fn (context: *anyopaque, target_bytes: u64, pass: ReadTrimPass) u64;
+
 const ReclaimerSlot = struct {
     identity: u64 = 0,
     slice: Slice = .hbc_node_metadata_cache,
     context: ?*anyopaque = null,
     reclaim: ?ReclaimerFn = null,
     trim: ?ReclaimerFn = null,
+    trim_during_reads: ?ReadTrimFn = null,
     weight: u32 = 1,
     in_flight: u32 = 0,
     retiring: bool = false,
@@ -1072,6 +1149,7 @@ const ReclaimerInvocation = struct {
     context: *anyopaque,
     reclaim: ReclaimerFn,
     trim: ?ReclaimerFn,
+    trim_during_reads: ?ReadTrimFn,
     weight: u32,
 };
 
@@ -1080,6 +1158,7 @@ pub const ReclaimerOptions = struct {
     /// Use a bounded, lease-preserving policy for voluntary idle work.
     /// A short positive result permits another turn after checking demand.
     trim: ?ReclaimerFn = null,
+    trim_during_reads: ?ReadTrimFn = null,
 };
 
 test "dense aggregate resource manager bounds callers and helpers together" {
@@ -1280,8 +1359,13 @@ pub const StorageIo = struct {
     }
 
     pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
-        const m = manager orelse return .{};
-        if (!m.storage_io.enabled) return .{};
+        // Cold ordinal reads use this boundary once per batch. Keep the
+        // same request checks as cache hits even without a device queue.
+        if (manager == null or !manager.?.storage_io.enabled) {
+            if (class == .interactive and Request.expired(&control)) return error.Canceled;
+            return .{};
+        }
+        const m = manager.?;
         if (class == .interactive and (control.cancel != null or control.deadline_ns != null)) {
             var lease = try m.storage_io.acquire(class, io, .{ .ptr = &control, .is_cancelled = Request.expired });
             // The handoff and cancellation can race. Return a granted
@@ -1362,6 +1446,19 @@ test "storage io reservations pace backlogged ingestion for queued searches with
     try std.testing.expectEqual(2 * std.time.ns_per_ms, probe.sampled);
     try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
     try std.testing.expect(!budget.readPressure());
+}
+
+test "storage io reservations honor interactive deadlines without device queues" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = false;
+    const saved = StorageIo.request;
+    defer StorageIo.request = saved;
+    StorageIo.request = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.Canceled, StorageIo.acquireFor(&manager, .interactive, null));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireFor(null, .interactive, null));
+    var replay = try StorageIo.acquireFor(&manager, .replay, null);
+    replay.release();
 }
 
 test "storage io reservations cancel queued search and return racing permits" {
@@ -1453,6 +1550,11 @@ test "storage io reservations preserve replay and interactive progress under che
 }
 
 pub const ResourceManager = struct {
+    serving_wal: ServingWalMemory = .{},
+    trace_budgeted: bool = false,
+    requested: [slice_count]@import("antfly_platform").atomic.Value(u64) = @splat(.init(0)),
+    lifetimes: Lifetime.Ledger = .{},
+    ordinal_maps: @import("ordinal_map_budget.zig").Budget = .{},
     // Scheduling hint only. Includes finished builders until handoff or
     // cancellation. Never consulted for visibility or WAL coverage.
     dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1493,7 +1595,7 @@ pub const ResourceManager = struct {
     dense_search_waiters: DenseSearchWaiters = .{},
     // All writers hold dense_search_admission_mutex. Pinned scans can
     // sample contention without taking that mutex at every leaf.
-    dense_search_queued_queries: std.atomic.Value(u64) = .init(0),
+    dense_search_queued_queries: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_search_peak_queued_queries: u64 = 0,
     dense_search_admissions: u64 = 0,
     dense_search_waits: u64 = 0,
@@ -1505,6 +1607,22 @@ pub const ResourceManager = struct {
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
     post_ingest_reclaim: bool = true,
+    post_replay_reclaim: bool = false,
+    replay_trim_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    post_ingest_read_trim: bool = false,
+    read_trim_epoch: u64 = 0,
+    read_trim_left: u64 = 0,
+    read_trim_misses: u8 = 0,
+    read_trim_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    file_pressure: bool = false,
+    file_monitor: Lifetime.Monitor = .{},
+    file_lock: std.atomic.Mutex = .unlocked,
+    rss_trim: bool = false,
+    rss_next_ns: u64 = 0,
+    rss_episode_ns: u64 = 0,
+    rss_left: u64 = 0,
+    rss_armed: bool = true,
+    rss_misses: u8 = 0,
     trim_lock: std.atomic.Mutex = .unlocked,
     trimmed_write_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     trim_resume_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1570,6 +1688,13 @@ pub const ResourceManager = struct {
     hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
     dense_snapshot_ordinal_ranges: bool = true,
+    dense_snapshot_ordinal_windows: bool = builtin.os.tag == .linux,
+    ordinal_partial: bool = false,
+    ordinal_scope: bool = false,
+    ordinal_first_fill: bool = false,
+    ordinal_expand: bool = false,
+    ordinal_two_way: bool = false,
+    ordinal_mib: u64 = 32,
     dense_query_snapshot_native_only: bool = false,
     dense_replay_subtrees: bool = true,
     dense_configured_bulk_build: bool = false,
@@ -1660,6 +1785,13 @@ pub const ResourceManager = struct {
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
             .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
             .dense_snapshot_ordinal_ranges = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES", true),
+            .dense_snapshot_ordinal_windows = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS", builtin.os.tag == .linux),
+            .ordinal_partial = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_PARTIAL"),
+            .ordinal_scope = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_SCOPE"),
+            .ordinal_first_fill = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL"),
+            .ordinal_expand = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_EXPAND"),
+            .ordinal_two_way = dense_perf.enabled("ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY"),
+            .ordinal_mib = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") orelse 32,
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
             .dense_replay_subtrees = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES", true),
@@ -1668,7 +1800,15 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .trace_budgeted = dense_perf.enabled("ANTFLY_BENCH_OWNER_ALLOCATIONS"),
+            .lifetimes = .init(options.memory_budget.hard_limit_bytes),
+            .ordinal_maps = .init(options.memory_budget.hard_limit_bytes),
+            .serving_wal = .{ .pool_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_SERVING_WAL_POOL") },
+            .file_pressure = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_FILE_PRESSURE"),
+            .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
+            .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
+            .post_replay_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
@@ -1791,6 +1931,7 @@ pub const ResourceManager = struct {
             defer budget.allocator_mutex.unlock();
             // Reconcile with the current balance, preserving any new credit
             // acquired by a concurrent fill. Wake admissions once per batch.
+            budget.noteDemand(false, freed);
             budget.live_bytes -= freed;
             const release = @min(spare + freed, budget.unusedCredit());
             budget.reservation.shrink(release);
@@ -1940,6 +2081,7 @@ pub const ResourceManager = struct {
                 .context = context,
                 .reclaim = reclaim,
                 .trim = options.trim,
+                .trim_during_reads = options.trim_during_reads,
                 .weight = @max(@as(u32, 1), options.weight),
             };
             return identity;
@@ -1953,6 +2095,7 @@ pub const ResourceManager = struct {
             .context = context,
             .reclaim = reclaim,
             .trim = options.trim,
+            .trim_during_reads = options.trim_during_reads,
             .weight = @max(@as(u32, 1), options.weight),
         });
         return identity;
@@ -2034,15 +2177,33 @@ pub const ResourceManager = struct {
     const trim_retry_ns = 100 * std.time.ns_per_ms;
     const trim_chunk_bytes = 256 * 1024;
 
+    /// An idle pass can finish between replay windows. Once the dense
+    /// worker actually reaches its observed target, give retained buffers
+    /// one more opportunity to retire. This notification is lock-free and
+    /// never runs reclaimers or publishes a foreground write deadline.
+    pub fn noteDenseReplayAdvance(self: *ResourceManager, through: u64, target: u64) void {
+        if (!self.post_replay_reclaim or !self.post_ingest_reclaim or target == 0 or through < target) return;
+        _ = self.replay_trim_epoch.fetchMax(platform_time.monotonicNs(), .release);
+    }
+
+    fn trimEpoch(self: *const ResourceManager) u64 {
+        const write = self.foreground_write_quiet_until_ns.load(.acquire);
+        return if (self.post_replay_reclaim) @max(write, self.replay_trim_epoch.load(.acquire)) else write;
+    }
+
     // Cache pressure can outlive all physical LSM debt. Keep the scheduler
     // armed until the manager finishes this write epoch. Status polls never
     // take the trim lock or touch the owner registry.
     pub fn nextTrimDelayNs(self: *const ResourceManager) ?u64 {
+        return self.nextTrimDelayNsAt(null);
+    }
+
+    fn nextTrimDelayNsAt(self: *const ResourceManager, at_ns: ?u64) ?u64 {
         if (!self.post_ingest_reclaim or self.physical_maintenance_stopping.load(.acquire)) return null;
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         if (epoch == 0 or self.trimmed_write_epoch.load(.acquire) >= epoch) return null;
         const due = @max(epoch +| trim_idle_ns, self.trim_resume_ns.load(.acquire));
-        const now = platform_time.monotonicNs();
+        const now = at_ns orelse platform_time.monotonicNs();
         if (now < due) return due - now;
         return if (self.trimBusy(epoch)) trim_retry_ns else 0;
     }
@@ -2055,8 +2216,16 @@ pub const ResourceManager = struct {
         return self.trimAfterIngestAt(platform_time.monotonicNs());
     }
 
+    // Owner fixtures use small synthetic write epochs. The host can have
+    // less than one idle interval of uptime on a freshly booted VM.
+    pub fn trimAfterIdleForTest(self: *ResourceManager, epoch: u64) u64 {
+        std.debug.assert(self.post_ingest_reclaim);
+        self.foreground_write_quiet_until_ns.store(epoch, .release);
+        return self.trimAfterIngestAt(@max(epoch + trim_idle_ns, self.trim_resume_ns.load(.acquire)));
+    }
+
     fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         if (epoch == 0 or now -| epoch < trim_idle_ns or
             self.trimmed_write_epoch.load(.acquire) >= epoch or
             now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
@@ -2075,7 +2244,197 @@ pub const ResourceManager = struct {
             // Continue in a later turn only if this one made progress.
             if (freed >= trim_step_bytes) return freed;
         }
+        // Ordinary admission normally keeps the LSM below its soft limit.
+        // After a replay drain, use the existing read-safe cold-block
+        // budget even when queries leave a gap between maintenance ticks.
+        // Both paths consume the same finite allowance, including refills.
+        if (self.post_replay_reclaim and self.post_ingest_read_trim and
+            self.replay_trim_epoch.load(.acquire) == epoch and !self.trimBusy(epoch))
+        {
+            if (freed != 0) return freed;
+            const cold = self.trimColdBlocksLocked(epoch, now);
+            if (cold != 0 or self.read_trim_left != 0) return cold;
+        }
         if (!self.trimBusy(epoch)) self.trimmed_write_epoch.store(epoch, .release);
+        return freed;
+    }
+
+    // A busy query stream may never grant an ordinary idle interval. Only
+    // owners with a dedicated, nonblocking read-safe callback participate.
+    // Never chase refills or repeat this pass just because traffic continues.
+    const read_trim_step = 2 * 1024 * 1024;
+    const read_trim_attempts = 3;
+
+    fn trimBlocker(self: *const ResourceManager, epoch: u64) ?Lifetime.Event {
+        if (self.physical_maintenance_stopping.load(.acquire)) return .trim_busy;
+        if (self.storage_io.readPressure()) return .trim_io;
+        if (self.foreground_write_sessions.load(.acquire) != 0 or
+            self.trimEpoch() != epoch) return .trim_recent_write;
+        if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return .trim_replay;
+        return null;
+    }
+
+    fn readTrimBlocked(self: *const ResourceManager, epoch: u64) bool {
+        return self.trimBlocker(epoch) != null;
+    }
+
+    fn filePressureSample(self: *ResourceManager) ?@import("antfly_platform").process_memory.FileCachePressure {
+        const proc = @import("antfly_platform").process_memory;
+        const sample = proc.fileCachePressure(self.lifetimes.io_signal) orelse return null;
+        if (sample.limit != 0) return sample;
+        const memory = proc.snapshot();
+        if (!memory.available) return null;
+        lockAtomic(&self.mutex);
+        const soft = self.memory.budget.soft_limit_bytes;
+        self.mutex.unlock();
+        return Lifetime.withBudget(sample, memory.anonymous_bytes, soft);
+    }
+
+    pub fn monitorFilePressure(self: *const ResourceManager) bool {
+        return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows;
+    }
+
+    pub fn trimDuringQueries(self: *ResourceManager) u64 {
+        const now = platform_time.monotonicNs();
+        // File reads belong to maintenance, outside admission and ledger
+        // locks. A shared manager samples once across all indexes.
+        if (self.monitorFilePressure() and self.file_lock.tryLock()) {
+            defer self.file_lock.unlock();
+            if (now -| self.file_monitor.at >= std.time.ns_per_s)
+                self.file_monitor.observe(&self.lifetimes, now, self.filePressureSample());
+        }
+        if (!self.post_ingest_reclaim) return 0;
+        if (self.rss_trim or self.file_pressure) {
+            const released = self.trimForAnonymousAt(now, null);
+            if (released != 0) return released;
+        }
+        if (!self.post_ingest_read_trim) return 0;
+        return self.trimDuringQueriesAt(now);
+    }
+
+    // The existing maintenance worker invokes this outside admission. Do
+    // not count file-backed mappings as non-reclaimable heap, or add RSS to
+    // the resource ledger. Sample at most once a second. One pressure episode
+    // can evict at most one eighth of the LSM soft budget, in cold-block
+    // batches, until anonymous RSS falls below the low watermark.
+    fn trimForAnonymousAt(self: *ResourceManager, now: u64, injected_anon: ?u64) u64 {
+        const epoch = self.trimEpoch();
+        const ledger = &self.lifetimes;
+        if (now -| epoch < trim_idle_ns) return ledger.skip(.trim_recent_write);
+        if (self.trimBlocker(epoch)) |reason| return ledger.skip(reason);
+        if (now < self.trim_resume_ns.load(.acquire)) return ledger.skip(.trim_paced);
+        if (!self.trim_lock.tryLock()) return ledger.skip(.trim_busy);
+        defer self.trim_lock.unlock();
+        if (now < self.rss_next_ns) return ledger.skip(.trim_paced);
+        if (self.trimBlocker(epoch)) |reason| return ledger.skip(reason);
+        self.rss_next_ns = now +| std.time.ns_per_s;
+        const anonymous = injected_anon orelse blk: {
+            if (builtin.os.tag != .linux) return ledger.skip(.unavailable);
+            const proc = @import("antfly_platform").process_memory.snapshot();
+            if (!proc.available or proc.anonymous_bytes == 0) return ledger.skip(.unavailable);
+            break :blk proc.anonymous_bytes;
+        };
+        lockAtomic(&self.mutex);
+        const soft = self.memory.budget.soft_limit_bytes;
+        const cache_soft = self.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes;
+        const debt = self.readTrimDebtLocked();
+        self.mutex.unlock();
+        if (soft == 0 or cache_soft == 0) return ledger.skip(.trim_budget);
+        const pressure = self.file_pressure and self.lifetimes.underPressure();
+        // File pressure permits an earlier release of cold blocks only.
+        // A file-only experiment never silently enables RSS-only trimming.
+        const target = if (pressure) soft - soft / 8 else soft;
+        if (anonymous <= target or (self.file_pressure and !pressure and !self.rss_trim)) {
+            self.rss_left = 0;
+            if (anonymous <= soft - soft / 8 or (!self.rss_trim and !pressure)) self.rss_armed = true;
+            return ledger.skip(.trim_below);
+        }
+        if (debt == 0) return ledger.skip(.trim_below);
+        if (self.rss_armed) {
+            self.rss_armed = false;
+            self.rss_episode_ns = now;
+            self.rss_left = @min(debt, cache_soft / 8);
+            self.rss_misses = 0;
+        }
+        if (self.rss_left == 0) return ledger.skip(.trim_budget);
+        var calls: u8 = read_trim_step / trim_chunk_bytes;
+        const freed = self.reclaimToTarget(.lsm_block_table_cache, 0, .{
+            .epoch = epoch,
+            .pressure_episode = self.rss_episode_ns,
+            .limit = @min(self.rss_left, anonymous - target, read_trim_step),
+            .remaining_calls = &calls,
+        });
+        if (freed != 0) {
+            self.rss_left -|= freed;
+            self.rss_misses = 0;
+            _ = self.read_trim_bytes.fetchAdd(freed, .monotonic);
+        } else if (!self.readTrimBlocked(epoch)) {
+            self.rss_misses += 1;
+            if (self.rss_misses == read_trim_attempts) self.rss_left = 0;
+        }
+        ledger.observeEvent(if (freed == 0) .trim_miss else .trim_released);
+        return freed;
+    }
+
+    // Insertion already evicts down to the soft limit. A busy pass that
+    // waits for usage above it will normally never find a cold block. Try
+    // a single extra eighth of headroom after a write epoch, keeping the
+    // other seven eighths for the steady-state working set.
+    fn readTrimDebtLocked(self: *ResourceManager) u64 {
+        const lsm = &self.slices[sliceIndex(.lsm_block_table_cache)];
+        const soft = lsm.budget.soft_limit_bytes;
+        if (soft == 0) return 0;
+        return lsm.used_bytes -| (soft - soft / 8);
+    }
+
+    pub fn trimDuringQueriesForTest(self: *ResourceManager, tick: u64) u64 {
+        std.debug.assert(self.post_ingest_reclaim and self.post_ingest_read_trim);
+        return self.trimDuringQueriesAt(self.trimEpoch() + trim_idle_ns + tick * trim_retry_ns);
+    }
+
+    fn trimDuringQueriesAt(self: *ResourceManager, now: u64) u64 {
+        const epoch = self.trimEpoch();
+        if (epoch == 0 or now -| epoch < trim_idle_ns or
+            self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
+        defer self.trim_lock.unlock();
+        if (self.trimmed_write_epoch.load(.acquire) >= epoch or
+            now < self.trim_resume_ns.load(.acquire) or self.readTrimBlocked(epoch)) return 0;
+        switch (self.maintenancePressure()) {
+            .query, .query_quiet => {},
+            else => return 0,
+        }
+        return self.trimColdBlocksLocked(epoch, now);
+    }
+
+    fn trimColdBlocksLocked(self: *ResourceManager, epoch: u64, now: u64) u64 {
+        const slice = Slice.lsm_block_table_cache;
+        if (self.read_trim_epoch != epoch) {
+            lockAtomic(&self.mutex);
+            self.read_trim_left = self.readTrimDebtLocked();
+            self.mutex.unlock();
+            self.read_trim_epoch = epoch;
+            self.read_trim_misses = 0;
+        }
+        if (self.read_trim_left == 0) return 0;
+        self.trim_resume_ns.store(now +| trim_retry_ns, .release);
+        // Cap work even when owners release only a few bytes per call.
+        var remaining_calls: u8 = read_trim_step / trim_chunk_bytes;
+        const freed = self.reclaimToTarget(slice, 0, .{
+            .epoch = epoch,
+            .limit = @min(self.read_trim_left, read_trim_step),
+            .remaining_calls = &remaining_calls,
+        });
+        if (freed != 0) {
+            self.read_trim_left -|= freed;
+            self.read_trim_misses = 0;
+            _ = self.read_trim_bytes.fetchAdd(freed, .monotonic);
+        } else if (!self.readTrimBlocked(epoch)) {
+            self.read_trim_misses += 1;
+            if (self.read_trim_misses == read_trim_attempts) self.read_trim_left = 0;
+        }
+        // Idle maintenance has a different completion fence and can still
+        // release search scratch and metadata once foreground traffic ends.
         return freed;
     }
 
@@ -2083,10 +2442,20 @@ pub const ResourceManager = struct {
         return self.physical_maintenance_stopping.load(.acquire) or
             self.maintenancePressure() != .idle or
             self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0 or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch;
+            self.trimEpoch() != epoch;
     }
 
-    const Trim = struct { epoch: u64, limit: u64 };
+    const Trim = struct {
+        epoch: u64,
+        pressure_episode: ?u64 = null,
+        limit: u64,
+        remaining_calls: ?*u8 = null,
+
+        fn blocked(self: Trim, manager: *ResourceManager) bool {
+            if (self.remaining_calls) |left| return left.* == 0 or manager.readTrimBlocked(self.epoch);
+            return manager.trimBusy(self.epoch);
+        }
+    };
 
     // The host ledger is authoritative for aggregate pressure. In particular,
     // logical slice usage includes mappings which must not be counted twice.
@@ -2103,6 +2472,10 @@ pub const ResourceManager = struct {
         const guard = trim orelse return self.allocationReclaimDebt(requester, additional_bytes);
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        if (guard.remaining_calls != null) {
+            const extra = @min(self.readTrimDebtLocked(), guard.limit);
+            return .{ .total = extra, .slice = extra };
+        }
         const excess = @min(self.idleExcessLocked(requester), guard.limit);
         // A standalone cache may need one more observer for a detached
         // batch. Prepare space while sampling debt, before any reader
@@ -2120,11 +2493,19 @@ pub const ResourceManager = struct {
         var released: u64 = 0;
         var remaining = target;
         const reclaim = invocation.trim orelse invocation.reclaim;
-        while (remaining != 0 and !self.trimBusy(guard.epoch)) {
+        while (remaining != 0 and !guard.blocked(self)) {
             const chunk = @min(remaining, trim_chunk_bytes);
-            const bytes = reclaim(invocation.context, chunk);
+            const bytes = if (guard.remaining_calls) |left| blk: {
+                const callback = invocation.trim_during_reads orelse break;
+                left.* -= 1;
+                const pass: ReadTrimPass = if (guard.pressure_episode) |start|
+                    .{ .kind = .pressure, .id = start }
+                else
+                    .{ .id = guard.epoch };
+                break :blk callback(invocation.context, chunk, pass);
+            } else reclaim(invocation.context, chunk);
             released +|= bytes;
-            if (bytes == 0 or released >= target or (bytes < chunk and invocation.trim == null)) break;
+            if (bytes == 0 or released >= target or (bytes < chunk and invocation.trim == null and guard.remaining_calls == null)) break;
             remaining = @min(target - released, self.reclaimDebt(slice, 0, guard).total);
         }
         return released;
@@ -2185,7 +2566,8 @@ pub const ResourceManager = struct {
                     const index = (start_cursor + offset) % scan_len;
                     const slot = &self.reclaimers.items[index];
                     if (slot.identity == 0 or slot.identity > identity_cutoff or
-                        slot.retiring or slot.slice != candidate_slice) continue;
+                        slot.retiring or slot.slice != candidate_slice or
+                        (trim != null and trim.?.remaining_calls != null and slot.trim_during_reads == null)) continue;
                     remaining_weight +|= slot.weight;
                 }
                 self.reclaimer_mutex.unlock();
@@ -2195,7 +2577,8 @@ pub const ResourceManager = struct {
                     const index = (start_cursor + offset) % scan_len;
                     const slot = &self.reclaimers.items[index];
                     if (slot.identity == 0 or slot.identity > identity_cutoff or
-                        slot.retiring or slot.slice != candidate_slice)
+                        slot.retiring or slot.slice != candidate_slice or
+                        (trim != null and trim.?.remaining_calls != null and slot.trim_during_reads == null))
                     {
                         self.reclaimer_mutex.unlock();
                         continue;
@@ -2206,6 +2589,7 @@ pub const ResourceManager = struct {
                         .context = slot.context.?,
                         .reclaim = slot.reclaim.?,
                         .trim = slot.trim,
+                        .trim_during_reads = slot.trim_during_reads,
                         .weight = slot.weight,
                     };
                     slot.in_flight += 1;
@@ -2226,7 +2610,7 @@ pub const ResourceManager = struct {
                         invocation.reclaim(invocation.context, fair_target);
                     self.releaseReclaimerInvocation(invocation);
                     if (trim) |guard| {
-                        if (reclaimed >= targets.total or self.trimBusy(guard.epoch)) break;
+                        if (reclaimed >= targets.total or guard.blocked(self)) break;
                     }
                     debt = self.reclaimDebt(requester, additional_bytes, trim);
                     if (debt.total == 0) break;
@@ -4125,6 +4509,7 @@ pub const ResourceManager = struct {
         inline for (std.enums.values(Slice), 0..) |slice, i| {
             const state = self.slices[i];
             stats[i] = .{
+                .requested_bytes = self.requested[i].load(.monotonic),
                 .name = slice.name(),
                 .used_bytes = state.used_bytes,
                 .peak_bytes = state.peak_bytes,
@@ -4150,6 +4535,13 @@ pub const ResourceManager = struct {
                 .pressure = pressureFor(self.memory.budget, self.memory.used_bytes),
             },
             .slices = stats,
+            .lifetime = self.lifetimes.snapshot(),
+            .ordinal_forward = self.ordinal_maps.forward.load(.monotonic),
+            .ordinal_reverse = self.ordinal_maps.reverse.load(.monotonic),
+            .ordinal_limit = self.ordinal_maps.limit,
+            .ordinal_bypasses = self.ordinal_maps.bypasses.load(.monotonic),
+            .serving_wal = self.serving_wal.snapshot(),
+            .read_trim_bytes = self.read_trim_bytes.load(.monotonic),
             .reclaim_requests = self.reclaim_requests.load(.monotonic),
             .reclaimed_bytes = self.reclaimed_bytes.load(.monotonic),
             .dense_search_admission = self.denseSearchAdmissionStats(),
@@ -4162,7 +4554,9 @@ pub const ResourceManager = struct {
         defer self.mutex.unlock();
 
         const state = self.slices[sliceIndex(slice)];
-        return sliceStatsFromState(slice, state);
+        var result = sliceStatsFromState(slice, state);
+        result.requested_bytes = self.requested[sliceIndex(slice)].load(.monotonic);
+        return result;
     }
 
     /// Advisory headroom for sizing a bounded unit of work. Admission still
@@ -4709,6 +5103,7 @@ pub const BudgetedAllocator = struct {
                     const other = std.math.add(u64, self.owner.reservation.bytes, other_borrowed) catch return error.ResourceBudgetExceeded;
                     _ = self.reservation.manager.growReservationAmortized(&self.reservation, growth, growth, self.owner.max_hard_limit_multiple, other) catch |err| break :attempt err;
                     self.owner.borrowed_bytes += growth;
+                    self.owner.noteDemand(true, growth);
                     self.owner.live_bytes += growth;
                     self.bytes = bytes;
                     return;
@@ -4735,6 +5130,7 @@ pub const BudgetedAllocator = struct {
             const released = self.bytes - bytes;
             if (!self.reservation.manager.shrinkReservation(&self.reservation, released)) return;
             self.owner.borrowed_bytes -= released;
+            self.owner.noteDemand(false, released);
             self.owner.live_bytes -= released;
             self.bytes = bytes;
             self.owner.releaseBytes(0);
@@ -4786,6 +5182,7 @@ pub const BudgetedAllocator = struct {
             const previous_floor = self.reservation_floor;
             if (self.reserveGrowth(bytes, false)) {
                 self.reservation_floor = @max(previous_floor, self.live_bytes - self.borrowed_bytes);
+                self.noteDemand(false, bytes);
                 self.live_bytes -= bytes;
                 self.allocator_mutex.unlock();
                 return .{ .owner = self, .previous_floor = previous_floor };
@@ -4888,6 +5285,7 @@ pub const BudgetedAllocator = struct {
     pub fn deinit(self: *BudgetedAllocator) void {
         std.debug.assert(!self.residency.active());
         std.debug.assert(self.borrowed_bytes == 0);
+        self.noteDemand(false, self.live_bytes);
         self.reservation.release();
         self.* = undefined;
     }
@@ -5169,12 +5567,29 @@ pub const BudgetedAllocator = struct {
                 return self.reserveGrowth(bytes, false);
             };
         }
+        self.noteDemand(true, next_live - self.live_bytes);
         self.live_bytes = next_live;
         return true;
     }
 
+    // Observe live demand separately from amortized reservation credit.
+    // This is a subset of resource-managed bytes and can also overlap
+    // allocations made through an instrumented upstream owner.
+    fn noteDemand(self: *BudgetedAllocator, add: bool, amount: u64) void {
+        const m = self.reservation.manager;
+        if (!m.trace_budgeted or amount == 0) return;
+        const counter = &m.requested[sliceIndex(self.reservation.slice)];
+        if (add) {
+            _ = counter.fetchAdd(amount, .monotonic);
+        } else {
+            const prior = counter.fetchSub(amount, .monotonic);
+            std.debug.assert(prior >= amount);
+        }
+    }
+
     fn releaseBytes(self: *BudgetedAllocator, bytes: usize) void {
         const amount = std.math.cast(u64, bytes) orelse std.math.maxInt(u64);
+        self.noteDemand(false, @min(self.live_bytes, amount));
         self.live_bytes -|= amount;
         const physical_live = self.live_bytes - self.borrowed_bytes;
         if (physical_live == 0) {
@@ -6535,6 +6950,18 @@ test "adaptive HBC benefit retains miss cost through all-hit samples" {
     try std.testing.expect(after >= before);
 }
 
+test "ordinal map budget keeps snapshot windows within the existing cache and respects overrides" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const windows = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS") orelse (builtin.os.tag == .linux);
+    try std.testing.expectEqual(windows, manager.dense_snapshot_ordinal_windows);
+    if (@import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_ORDINAL_MIB") == null) {
+        try std.testing.expectEqual(32, manager.ordinal_mib);
+    }
+    manager.dense_snapshot_ordinal_ranges = false;
+    try std.testing.expect(manager.snapshotOrdinalCache() == null);
+}
+
 test "post-ingest trimming and snapshot ranges default on with independent overrides" {
     var manager = ResourceManager.init(.{});
     defer manager.deinit(std.testing.allocator);
@@ -6597,6 +7024,134 @@ test "post-ingest trim respects active leases and aggregate soft limits across o
     manager.observeUsage(.hbc_node_metadata_cache, &a.bytes, 0);
 }
 
+test "post-ingest trim makes bounded progress through a steady stream of readers" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        bytes: u64 = 0,
+        calls: usize = 0,
+        refill: bool = false,
+        fn unsafe(_: *anyopaque, _: u64) u64 {
+            @panic("ordinary pressure callback during foreground queries");
+        }
+        fn cold(raw: *anyopaque, target: u64, _: ReadTrimPass) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const amount = @min(target, self.bytes);
+            self.manager.observeUsage(.lsm_block_table_cache, &self.bytes, self.bytes - amount);
+            if (self.refill) self.manager.observeUsage(.lsm_block_table_cache, &self.bytes, self.bytes + amount);
+            return amount;
+        }
+    };
+    const step = ResourceManager.read_trim_step;
+    const floor = step - step / 8;
+    var budgets = Options.defaultBudgets();
+    budgets[sliceIndex(.lsm_block_table_cache)] = .{ .soft_limit_bytes = step, .hard_limit_bytes = 4 * step };
+    var manager = ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimerWithOptions(.lsm_block_table_cache, &owner, Owner.unsafe, .{ .trim_during_reads = Owner.cold });
+    defer manager.unregisterReclaimer(key);
+    const unrelated = try manager.registerReclaimer(.lsm_block_table_cache, &owner, Owner.unsafe);
+    defer manager.unregisterReclaimer(unrelated);
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, floor + step + 17);
+    defer manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 0);
+    manager.post_ingest_reclaim = true;
+    manager.post_ingest_read_trim = false;
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, manager.trimDuringQueries());
+    manager.post_ingest_read_trim = true;
+    try std.testing.expectEqual(0, manager.trimDuringQueriesAt(2));
+    var writer = manager.beginForegroundWrite();
+    try std.testing.expectEqual(0, manager.trimDuringQueriesAt(std.math.maxInt(u64)));
+    writer.release();
+    manager.foreground_write_quiet_until_ns.store(2, .release);
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(0, manager.trimDuringQueriesAt(std.math.maxInt(u64)));
+    manager.finishLatencySensitiveDerivedReplay();
+    const now = ResourceManager.trim_idle_ns + 3;
+    try std.testing.expectEqual(step, manager.trimDuringQueriesAt(now));
+    try std.testing.expectEqual(0, manager.trimDuringQueriesAt(now));
+    owner.refill = true;
+    try std.testing.expectEqual(17, manager.trimDuringQueriesAt(now + ResourceManager.trim_retry_ns));
+    try std.testing.expectEqual(0, manager.trimDuringQueriesAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, manager.trimmed_write_epoch.load(.acquire));
+    try std.testing.expectEqual(step + 17, manager.snapshot().read_trim_bytes);
+    manager.foreground_write_quiet_until_ns.store(3, .release);
+    owner.refill = false;
+    try std.testing.expectEqual(17, manager.trimDuringQueriesAt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(floor, owner.bytes);
+
+    // The process can be over its soft threshold while every cache and the
+    // aggregate resource ledger are within budget. No extra foreground work.
+    manager.memory.budget.soft_limit_bytes = 8 * step;
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    manager.trim_resume_ns.store(0, .release);
+    const second = std.time.ns_per_s;
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(10 * second, 7 * step));
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(11 * second, 9 * step));
+    manager.finishLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(12 * second, 9 * step));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(13 * second, 9 * step));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second, 7 * step));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second + 1, 9 * step));
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(15 * second, 9 * step));
+
+    // File-only mode is independently gated. Moderate RSS can trigger
+    // measured, incremental cache release only while the file cache stalls.
+    manager.rss_trim = false;
+    manager.file_pressure = true;
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(16 * second, 9 * step));
+    manager.lifetimes.pressured.store(true, .monotonic);
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(17 * second, 8 * step));
+    manager.finishLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(18 * second, 8 * step));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(19 * second, 8 * step));
+    manager.lifetimes.pressured.store(false, .monotonic);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(20 * second, 9 * step));
+}
+
+test "post-ingest trim makes bounded progress in successive pressure episodes without writes" {
+    const Cache = @import("lsm_backend/cache.zig").Cache;
+    const alloc = std.testing.allocator;
+    const second = std.time.ns_per_s;
+    const mib = 1024 * 1024;
+    var manager = ResourceManager.init(.{ .memory_budget = .{ .soft_limit_bytes = mib } });
+    defer manager.deinit(alloc);
+    manager.rss_trim = true;
+    var cache = Cache.init(alloc, mib);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    for (0..16) |i| {
+        var block = try cache.putRunTableBlock("reopen", 1, 1, i, 4, try alloc.dupe(u8, "data"));
+        block.release();
+    }
+    const initial = cache.currentBytes();
+    manager.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes = initial;
+    try std.testing.expectEqual(0, manager.trimEpoch());
+    try std.testing.expect(manager.trimForAnonymousAt(10 * second, 2 * mib) > 0);
+    try std.testing.expect(cache.currentBytes() < initial);
+    // Refill and re-touch every block. The same episode must not chase
+    // them, but a new one must be able to establish its own cold cutoff.
+    for (0..16) |i| {
+        var block = cache.retainRunTableBlock("reopen", 1, 1, i, 4) orelse
+            try cache.putRunTableBlock("reopen", 1, 1, i, 4, try alloc.dupe(u8, "data"));
+        block.release();
+    }
+    try std.testing.expectEqual(initial, cache.currentBytes());
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(11 * second, 2 * mib));
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(12 * second, mib / 2));
+    try std.testing.expect(manager.trimForAnonymousAt(13 * second, 2 * mib) > 0);
+    try std.testing.expect(cache.currentBytes() < initial);
+}
+
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
     const Owner = struct {
         manager: *ResourceManager,
@@ -6622,11 +7177,86 @@ test "post-ingest trim wakes without LSM debt and yields between owner lock acqu
     defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
     try std.testing.expectEqual(null, manager.nextTrimDelayNs());
     manager.foreground_write_quiet_until_ns.store(1, .release);
-    try std.testing.expectEqual(0, manager.nextTrimDelayNs().?);
-    try std.testing.expectEqual(chunk, manager.trimAfterIngest());
+    const due = 1 + ResourceManager.trim_idle_ns;
+    try std.testing.expectEqual(1, manager.nextTrimDelayNsAt(due - 1).?);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(due - 1));
+    try std.testing.expectEqual(0, manager.nextTrimDelayNsAt(due).?);
+    try std.testing.expectEqual(chunk, manager.trimAfterIngestAt(due));
     try std.testing.expectEqual(1, owner.calls);
-    try std.testing.expect(manager.nextTrimDelayNs().? > 0);
+    try std.testing.expect(manager.nextTrimDelayNsAt(due).? > 0);
     manager.post_ingest_reclaim = false;
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim shares one cold block budget across idle and active serving after replay" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        bytes: u64 = 0,
+        fn unsafe(_: *anyopaque, _: u64) u64 {
+            @panic("cold eviction must protect the active working set");
+        }
+        fn cold(raw: *anyopaque, target: u64, _: ReadTrimPass) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.manager.observeUsage(.lsm_block_table_cache, &self.bytes, self.bytes - target);
+            return target;
+        }
+    };
+    const step = ResourceManager.read_trim_step;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes = 16 * step;
+    manager.post_ingest_reclaim = true;
+    manager.post_replay_reclaim = true;
+    manager.post_ingest_read_trim = true;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimerWithOptions(.lsm_block_table_cache, &owner, Owner.unsafe, .{ .trim_during_reads = Owner.cold });
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
+    defer manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 0);
+    manager.noteDenseReplayAdvance(15, 15);
+    const due = manager.trimEpoch() + ResourceManager.trim_idle_ns;
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(due));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
+    manager.beginForegroundQuery();
+    try std.testing.expectEqual(step, manager.trimDuringQueriesAt(due + ResourceManager.trim_retry_ns));
+    manager.finishForegroundQuery();
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(due + 2 * ResourceManager.trim_retry_ns));
+    try std.testing.expectEqual(15 * step, owner.bytes);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim rearms on dense convergence without manufacturing a write" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    manager.post_replay_reclaim = false;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.trimmed_write_epoch.store(1, .release);
+    manager.noteDenseReplayAdvance(20, 20);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.post_replay_reclaim = true;
+    manager.noteDenseReplayAdvance(20, 21);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.noteDenseReplayAdvance(21, 21);
+    const epoch = manager.trimEpoch();
+    try std.testing.expect(epoch > 1);
+    try std.testing.expectEqual(1, manager.foreground_write_quiet_until_ns.load(.acquire));
+    try std.testing.expect(manager.nextTrimDelayNs() != null);
+    const due = epoch + ResourceManager.trim_idle_ns;
+    _ = manager.trimAfterIngestAt(due - 1);
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.beginForegroundQuery();
+    _ = manager.trimAfterIngestAt(due);
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.beginLatencySensitiveDerivedReplay();
+    _ = manager.trimAfterIngestAt(due);
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.finishLatencySensitiveDerivedReplay();
+    _ = manager.trimAfterIngestAt(due);
+    try std.testing.expectEqual(epoch, manager.trimmed_write_epoch.load(.acquire));
     try std.testing.expectEqual(null, manager.nextTrimDelayNs());
 }
 
@@ -7902,13 +8532,12 @@ test "external lake native chunk reclamation lets readers run through idle page 
         try std.testing.expectEqual(0, ResourceManager.NativeChunks.trimIdle(owner, before));
     }
     const epoch = manager.admissionDecision(.hbc_node_metadata_cache, 0).change_epoch;
-    manager.foreground_write_quiet_until_ns.store(1, .release);
     probe.mutex = &cache.mutex;
     // A miss can grow the map or free an uncached lease under the cache
     // lock. Waiting on the allocator there would block unrelated hits.
     allocator_probe.mutex = &owner.budget.allocator_mutex;
     probe.charge = &owner.budget.reservation.bytes;
-    const freed = manager.trimAfterIngest();
+    const freed = manager.trimAfterIdleForTest(1);
     try probe.expectUnlocked();
     try allocator_probe.expectUnlocked();
     try std.testing.expectEqual(before, probe.charge_at_free);
@@ -8086,4 +8715,26 @@ test "leann borrowed admission returns amortized credit and reclaims sources bef
             try std.testing.expect(owner.denied());
         }
     }
+}
+
+test {
+    _ = Lifetime;
+}
+
+test "lifetime scratch observes requested bytes independently of credit and failures" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.trace_budgeted = true;
+    const slice = Slice.dense_apply_working_set;
+    var budget = BudgetedAllocator.init(&manager, slice, std.testing.allocator, 1);
+    defer budget.deinit();
+    const al = budget.allocator();
+    var bytes = try al.alloc(u8, 4097);
+    try std.testing.expectEqual(4097, manager.sliceStats(slice).requested_bytes);
+    bytes = try al.realloc(bytes, 100);
+    try std.testing.expectEqual(100, manager.snapshot().slices[sliceIndex(slice)].requested_bytes);
+    al.free(bytes);
+    budget.backing = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, al.alloc(u8, 128));
+    try std.testing.expectEqual(0, manager.sliceStats(slice).requested_bytes);
 }

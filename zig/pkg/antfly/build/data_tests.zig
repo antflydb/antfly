@@ -132,6 +132,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime startup catch-up retains deferred inspection despite clean cached status",
         "data runtime provisioned root refresh spawn failure preserves retry bookkeeping",
         "data runtime background maintenance is due for dense posting cadence without lsm debt",
+        "data runtime lsm maintenance scheduler defers under resource pressure",
         "data runtime lsm maintenance shutdown",
         "remote metadata source pins one cluster incarnation across cache invalidation",
         "remote metadata source restore staging authority binds every owner read",
@@ -278,6 +279,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // honest reservation instead of forcing this root through -j1.
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 13 else 7) * 1024 * 1024 * 1024,
     });
+    // The linked Debug write path nests a publication-time status capture
+    // under mutation preparation. Its unoptimized frames exceed the macOS
+    // main thread's 8 MiB stack in the provisioned warmup regression.
+    // Use the same test stack as the other linked storage owner suites.
+    if (target.result.os.tag == .macos and data_runtime_test_mod.optimize == .debug)
+        lib_data_runtime_tests.executable.stack_size = 32 * 1024 * 1024;
     const implementation_tests = b.addTest(.{
         .name = "data-runtime-implementation-tests",
         .root_module = options.data_implementation_module,

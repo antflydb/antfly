@@ -671,6 +671,9 @@ pub const resource_manager_layout = blk: {
 };
 const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
 
+pub extern fn antfly_storage_engine_allocation_scope_v1() callconv(.c) u8;
+pub extern fn antfly_storage_engine_posting_memory_v1(out: *[6]u64) callconv(.c) void;
+
 extern fn antfly_storage_engine_pipeline_metrics_v1(out: *pipeline_metrics.Snapshot) callconv(.c) void;
 
 pub fn pipelineMetricsSnapshot() pipeline_metrics.Snapshot {

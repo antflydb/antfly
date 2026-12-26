@@ -1425,7 +1425,11 @@ const ScratchCheckpoint = struct {
         const encoded = try encodeCheckpoint(alloc, checkpoint);
         defer alloc.free(encoded);
         if (std.fs.path.dirname(path)) |parent| {
-            if (storage) |files| try files.createDirPath(parent) else try fs_paths.createDirPathPortable(io, parent);
+            if (storage) |files| {
+                try files.createDirPath(parent);
+            } else if (comptime builtin.os.tag != .freestanding) {
+                try fs_paths.createDirPathPortable(io, parent);
+            }
         }
         const name = if (preparing)
             try std.fmt.allocPrint(alloc, "{s}.tmp-prepare", .{path})
@@ -1438,6 +1442,8 @@ const ScratchCheckpoint = struct {
         if (storage) |files| {
             try files.writeFileAbsolute(name, encoded);
             try files.syncFileContentsAbsolute(name);
+        } else if (comptime builtin.os.tag == .freestanding) {
+            return error.UnsupportedPlatform;
         } else {
             var file = try fs_paths.createFilePortable(io, name, .{ .truncate = true });
             defer file.close(io);
@@ -1453,13 +1459,15 @@ const ScratchCheckpoint = struct {
     fn publish(self: *@This(), path: []const u8, handoff: anytype) !void {
         if (self.storage) |files|
             try files.renameAbsolute(self.name, path)
+        else if (comptime builtin.os.tag == .freestanding)
+            return error.UnsupportedPlatform
         else
             try std.Io.Dir.rename(std.Io.Dir.cwd(), self.name, std.Io.Dir.cwd(), path, self.io);
         self.renamed = true;
         if (@TypeOf(handoff) != void) try handoff.beforeSync();
         if (self.storage) |files|
             try files.syncParentAbsolute(path)
-        else
+        else if (comptime builtin.os.tag != .freestanding)
             try fs_paths.syncDirPortable(self.io, std.fs.path.dirname(path) orelse ".");
     }
 
@@ -1467,7 +1475,7 @@ const ScratchCheckpoint = struct {
         if (!self.renamed) {
             if (self.storage) |files| {
                 files.deleteFileAbsolute(self.name) catch {};
-            } else {
+            } else if (comptime builtin.os.tag != .freestanding) {
                 std.Io.Dir.cwd().deleteFile(self.io, self.name) catch {};
             }
         }

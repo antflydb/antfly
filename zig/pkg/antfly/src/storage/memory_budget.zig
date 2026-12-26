@@ -213,7 +213,11 @@ pub fn smartResourceBudgetsForTotal(total: u64) SmartResourceBudgets {
     var options = resource_manager_mod.Options{};
     options.memory_budget = resourceBudget(3, safeManagedHostMemory(total));
 
-    const lsm_hard = adaptiveSliceHardLimit(total, 4, MinSmartLsmCacheBytes, MaxSmartLsmCacheBytes);
+    const lsm_limit = adaptiveSliceHardLimit(total, 4, MinSmartLsmCacheBytes, MaxSmartLsmCacheBytes);
+    // Limit the experiment to the elastic cache. Leave explicit operator
+    // budgets and the aggregate host limit intact.
+    const shift = @import("antfly_platform").env.getenvU64("ANTFLY_EXPERIMENT_LSM_RELEASE_MIB") orelse 0;
+    const lsm_hard = lsm_limit - @min(lsm_limit -| MinSmartLsmCacheBytes, @min(shift, 128) * MiB);
     const lsm_compaction_hard = adaptiveSliceHardLimit(total, 16, MinSmartLsmCompactionBytes, MaxSmartLsmCompactionBytes);
     const lsm_table_builder_hard = adaptiveSliceHardLimit(total, 32, MinSmartLsmTableBuilderBytes, MaxSmartLsmTableBuilderBytes);
     const lsm_in_memory_state_hard = adaptiveSliceHardLimit(total, 8, MinSmartLsmInMemoryStateBytes, MaxSmartLsmInMemoryStateBytes);

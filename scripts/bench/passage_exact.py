@@ -191,13 +191,13 @@ def _requests(questions, table, post):
     for q in questions:
         vector, predicates = serving_inputs(q)
         payload = json.dumps(
-            dict(
-                table=table,
-                limit=100,
-                fields=["page", "tenant"],
-                filter_query=predicates,
-                embeddings={"vec": vector},
-            ),
+            {
+                "table": table,
+                "limit": 100,
+                "fields": ["page", "tenant"],
+                "filter_query": predicates,
+                "embeddings": {"vec": vector},
+            },
             allow_nan=False,
             separators=(",", ":"),
         ).encode()
@@ -242,12 +242,12 @@ def capture_control(corpus, workload, reference_path, control_path, table, post)
             for hit in response["hits"]["hits"]
         ]
         control.append(
-            dict(
-                id=q["id"],
-                reference_identity=ref["identity"].item(),
-                request_sha256=digest,
-                hits=hits,
-            )
+            {
+                "id": q["id"],
+                "reference_identity": ref["identity"].item(),
+                "request_sha256": digest,
+                "hits": hits,
+            }
         )
     scores = _score_control(ref, questions, control)
     with os.fdopen(
@@ -281,6 +281,115 @@ def bind_frozen(corpus, workload, reference_path, control_path, table, post):
         expected = [(h["_id"], h["_source"]["page"]) for h in row["hits"]]
         entries.append((call, q["tenant"], expected))
     return FrozenReads(entries), scores
+
+
+def audit_replacement(
+    rows, questions, judgments, arms, expected_rows, cutoffs=(10, 100), block=4096
+):
+    """Score multiple search efforts against one streamed, filtered B corpus.
+
+    A passage ID identifies a chunk. Multiple different chunks may point to
+    the same page. Never score a page-deduplicated ranking as an ANN result.
+    """
+    if not arms or not questions or not cutoffs or min(cutoffs) < 1:
+        raise ValueError("empty comparison")
+    depth = max(cutoffs)
+    dimension = len(questions[0]["b"])
+    queries = unit([q["b"] for q in questions], dimension)
+    ids = [q["id"] for q in questions]
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate query")
+    scopes = list(dict.fromkeys(map(scope, questions)))
+    slots = [[i for i, q in enumerate(questions) if scope(q) == s] for s in scopes]
+    documents = [set() for _ in scopes]
+    # The top k retain the strict count at the cutoff, even when a tie
+    # spans multiple source blocks. Keep distances for returned IDs only.
+    best = np.full((len(questions), depth), np.inf, dtype=np.float32)
+    wanted = {}
+    rankings = {}
+    for name, results in arms.items():
+        rankings[name] = []
+        for i, (q, result) in enumerate(zip(questions, results, strict=True)):
+            hits = result["hits"]
+            if result["id"] != q["id"] or len(hits) != depth:
+                raise ValueError("missing or mismatched hits")
+            ranking = [h["_id"] for h in hits]
+            if len(set(ranking)) != depth:
+                raise ValueError("duplicate chunk")
+            rankings[name].append(ranking)
+            for hit in hits:
+                page = hit["_source"]["page"]
+                # A chunk identifies one source page across all arms and queries.
+                expected, positions = wanted.setdefault(hit["_id"], (page, set()))
+                if page != expected:
+                    raise ValueError("mismatched page")
+                positions.add(i)
+    found = {}
+    count = 0
+    for batch in batched(rows, block):
+        source = unit([row["b"] for row in batch], dimension)
+        distances = (1.0 - queries @ source.T).astype(np.float32)
+        eligible = np.zeros((len(scopes), len(batch)), dtype=bool)
+        for pos, row in enumerate(batch):
+            page = row["page"]
+            views = dict(row["views"], public={})
+            count += len(views)
+            for j, (tenant, key, value) in enumerate(scopes):
+                if tenant in views and (key is None or views[tenant].get(key) == value):
+                    eligible[j, pos] = True
+                    documents[j].add(page.rsplit("#page=", 1)[0])
+            for tenant in views:
+                digest = hashlib.sha256(
+                    (tenant + "\0" + row["id"]).encode()
+                ).hexdigest()
+                match = wanted.get(digest)
+                if match is None:
+                    continue
+                if match[0] != page:
+                    raise ValueError("mismatched page")
+                for i in match[1]:
+                    j = scopes.index(scope(questions[i]))
+                    if tenant != questions[i]["tenant"] or not eligible[j, pos]:
+                        raise ValueError("ineligible passage")
+                    if (i, digest) in found:
+                        raise ValueError("duplicate source passage")
+                    found[i, digest] = distances[i, pos]
+        for accepted, group in zip(eligible, slots, strict=True):
+            if accepted.any():
+                merged = np.concatenate(
+                    (best[group], distances[np.ix_(group, accepted)]), axis=1
+                )
+                merged.partition(depth - 1, axis=1)
+                best[group] = merged[:, :depth]
+    if count != expected_rows or not np.isfinite(best).all():
+        raise ValueError("incomplete corpus or insufficient eligible neighbors")
+    for j, group in enumerate(slots):
+        for i in group:
+            if documents[j] != set(judgments[ids[i]]["eligible"]):
+                raise ValueError("source filters disagree with judgments")
+    best.sort(axis=1)
+    report = {}
+    for name, results in rankings.items():
+        scores = {k: [] for k in cutoffs}
+        inversions = 0
+        for i, ranking in enumerate(results):
+            try:
+                d = np.array([found[i, digest] for digest in ranking])
+            except KeyError:
+                raise ValueError("missing passage or mismatched page") from None
+            inversions += int(np.any(np.maximum.accumulate(d) - d > 1e-6))
+            for k in cutoffs:
+                cutoff = best[i, k - 1]
+                tied = k - np.count_nonzero(best[i] < cutoff)
+                matched = np.count_nonzero(d[:k] < cutoff)
+                matched += min(tied, np.count_nonzero(d[:k] == cutoff))
+                scores[k].append(matched / k)
+        report[name] = {
+            "queries": len(questions),
+            "inversions": inversions,
+            "recall": {str(k): float(np.mean(v)) for k, v in scores.items()},
+        }
+    return report
 
 
 def source_rows(root):

@@ -16,7 +16,7 @@
 import hashlib
 import unittest
 
-from passage_exact import audit, build
+from passage_exact import audit, audit_replacement, build
 
 
 class ExactTests(unittest.TestCase):
@@ -42,6 +42,62 @@ class ExactTests(unittest.TestCase):
         ]
         self.j = {"q": {"eligible": ["0", "1", "2", "3"]}}
         self.ref = build(self.rows, self.q, self.j, 5, dimension=2, block=2)
+
+    def test_replacement_streams_chunk_ties_and_validates_scopes(self):
+        rows = [dict(r, b=r["a"]) for r in self.rows]
+        rows[2]["page"] = rows[1]["page"]
+        queries = [dict(self.q[0], b=[1, 0])]
+        judgments = {"q": {"eligible": ["0", "1", "3"]}}
+
+        def hit(i, tenant="audit"):
+            return {
+                "_id": hashlib.sha256(
+                    (tenant + "\0" + rows[i]["id"]).encode()
+                ).hexdigest(),
+                "_source": {"page": rows[i]["page"]},
+            }
+
+        def run(hits, count=10):
+            return audit_replacement(
+                iter(rows),
+                queries,
+                judgments,
+                {"arm": [{"id": "q", "hits": hits}]},
+                count,
+                cutoffs=(1, 2),
+                block=2,
+            )["arm"]
+
+        self.assertEqual(run([hit(0), hit(2)])["recall"], {"1": 1.0, "2": 1.0})
+        self.assertEqual(run([hit(1), hit(2)])["recall"], {"1": 0.0, "2": 0.5})
+        self.assertEqual(run([hit(3), hit(0)])["inversions"], 1)
+        for other in (hit(0), hit(4), hit(1, "public"), hit(1, "missing")):
+            with self.assertRaises(ValueError):
+                run([hit(0), other])
+        with self.assertRaises(ValueError):
+            run([hit(0), hit(1)], 11)
+
+        # A valid control must not vouch for another arm's stale page.
+        wrong = hit(0)
+        wrong["_source"]["page"] = rows[3]["page"]
+        control = [{"id": "q", "hits": [hit(0), hit(1)]}]
+        stale = [{"id": "q", "hits": [wrong, hit(1)]}]
+        with self.assertRaisesRegex(ValueError, "mismatched page"):
+            audit_replacement(
+                iter(rows),
+                queries,
+                judgments,
+                {"control": control, "stale": stale},
+                10,
+                cutoffs=(1, 2),
+                block=2,
+            )
+        with self.assertRaisesRegex(ValueError, "mismatched page"):
+            run([wrong, hit(1)])
+        streamed = audit_replacement(
+            iter(rows), queries, judgments, {"control": iter(control)}, 10, (1, 2)
+        )
+        self.assertEqual(streamed["control"], run([hit(0), hit(1)]))
 
     def score(self, *ids):
         hits = []
@@ -94,7 +150,6 @@ class FrozenBindingTests(unittest.TestCase):
         from unittest.mock import Mock
 
         import numpy as np
-
         from passage_exact import bind_frozen, capture_control, frozen_queries
 
         with TemporaryDirectory() as tmp:
@@ -102,13 +157,13 @@ class FrozenBindingTests(unittest.TestCase):
             ref, control = root / "reference.npz", root / "control.jsonl"
             vector = [1.0] + [0.0] * 767
             queries = [
-                dict(
-                    id=str(i),
-                    phase="after-schema-change",
-                    tenant="audit" if i % 2 else "public",
-                    filter={"field": "retention_years", "equals": 5},
-                    a=vector,
-                )
+                {
+                    "id": str(i),
+                    "phase": "after-schema-change",
+                    "tenant": "audit" if i % 2 else "public",
+                    "filter": {"field": "retention_years", "equals": 5},
+                    "a": vector,
+                }
                 for i in range(408)
             ]
             (root / "queries.json").write_text(json.dumps(queries))
@@ -116,12 +171,12 @@ class FrozenBindingTests(unittest.TestCase):
             (root / "judgments.json").write_text("{}")
             questions, identity = frozen_queries(root, root / "judgments.json")
             rows = [
-                dict(
-                    id=f"{i}#page=1",
-                    page=f"{i}#page=1",
-                    a=[1.0, i / 100] + [0.0] * 766,
-                    views={"audit": {"retention_years": 5}},
-                )
+                {
+                    "id": f"{i}#page=1",
+                    "page": f"{i}#page=1",
+                    "a": [1.0, i / 100] + [0.0] * 766,
+                    "views": {"audit": {"retention_years": 5}},
+                }
                 for i in range(101)
             ]
             judgments = {
@@ -138,7 +193,7 @@ class FrozenBindingTests(unittest.TestCase):
                         "_id": hashlib.sha256(
                             (tenant + "\0" + row["page"]).encode()
                         ).hexdigest(),
-                        "_source": dict(tenant=tenant, page=row["page"]),
+                        "_source": {"tenant": tenant, "page": row["page"]},
                     }
                     for row in rows[1:]
                 ]
@@ -147,7 +202,7 @@ class FrozenBindingTests(unittest.TestCase):
 
             def serve(tenant, payload):
                 return 200, {
-                    "responses": [dict(status=200, hits=dict(hits=ordered[tenant]))]
+                    "responses": [{"status": 200, "hits": {"hits": ordered[tenant]}}]
                 }
 
             with self.assertRaisesRegex(ValueError, "failed control"):
