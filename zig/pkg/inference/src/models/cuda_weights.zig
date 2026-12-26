@@ -1259,6 +1259,7 @@ pub fn prepareWithOptions(
     });
     var nf4_count: usize = 0;
     var nf4_bytes: usize = 0;
+    const release_uploaded_pages = cuda_compute_mod.releaseUploadedPages();
     if (!packed_glide) for (resident_uploads.items) |upload| {
         if (load_control) |active| try active.check();
         const research_bf16 = model_manifest.memorilla_profile != null and memorilla_bf16_matrices and
@@ -1286,8 +1287,10 @@ pub fn prepareWithOptions(
         if (cuda_compute.glide.stream_mapped_upload) {
             if (upload.mmap_bytes) |bytes| try c_file.MmapRegion.releaseMappedPages(bytes);
         }
-        // Upload completion fences all host readers; expert caches retain their own policy.
-        if (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null) {
+        // Upload completion fences all host readers. Dropping the copied
+        // pages keeps the load from holding the whole checkpoint resident
+        // until the store closes; the page cache keeps them for reloads.
+        if (release_uploaded_pages or (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null)) {
             if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesDontNeed(bytes);
         }
     };

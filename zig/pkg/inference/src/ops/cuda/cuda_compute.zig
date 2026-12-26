@@ -19,6 +19,8 @@ const embedding_gemma2_family = @import("families/embedding_gemma2/compute.zig")
 const florence_family = @import("families/florence/compute.zig");
 const gated_delta_core = @import("gated_delta_core.zig");
 const gemma4_family = @import("families/gemma4/compute.zig");
+/// Whether weight uploads drop the copied file-mapped pages (default on).
+pub const releaseUploadedPages = gemma4_family.releaseUploadedPages;
 const glide_family = @import("families/qwen35/glide/compute.zig");
 const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
@@ -322,6 +324,10 @@ pub const CudaA4bSourceLoad = struct {
     mmap_offset: ?usize,
     load_order: usize,
     lane: u8 = 0,
+    /// The bytes are a read-only file mapping (the GGUF or a prepared pack
+    /// shard), so the loader may drop its page-table entries once they are
+    /// copied: a later reader faults the same bytes back from the file.
+    file_mapped: bool = false,
 };
 
 pub const CudaA4bSourceLoadPlan = struct {
@@ -8822,6 +8828,7 @@ pub const CudaCompute = struct {
             if (prepared.bytes.len != source.raw_bytes.len) return error.A4bPreparedPackSourceLengthMismatch;
             source.raw_bytes = prepared.bytes;
             source.mmap_offset = null;
+            source.file_mapped = true;
             source.load_order = prepared.load_order;
             source.lane = prepared.shard;
             max_lane = @max(max_lane, prepared.shard);

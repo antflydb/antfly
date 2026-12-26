@@ -296,6 +296,8 @@ const CudaA4bLoadPipelineState = struct {
     workers_done: usize = 0,
     stop: bool = false,
     worker_copy_ns: u64 = 0,
+    /// Drop each file-mapped chunk's pages once it is staged (`releaseUploadedPages`).
+    release_mapped_pages: bool = false,
 
     fn lock(self: *CudaA4bLoadPipelineState) void {
         self.mutex.lockUncancelable(self.io);
@@ -389,11 +391,10 @@ const CudaA4bLoadPipelineState = struct {
 
             const started_ns = platform.time.monotonicNs();
             const task = self.tasks[task_index];
-            const source = self.plan.sources.items[task.source_index].raw_bytes;
-            @memcpy(
-                slot.host.bytes()[0..task.len],
-                source[task.source_offset..][0..task.len],
-            );
+            const load = self.plan.sources.items[task.source_index];
+            const chunk = load.raw_bytes[task.source_offset..][0..task.len];
+            @memcpy(slot.host.bytes()[0..task.len], chunk);
+            if (self.release_mapped_pages and load.file_mapped) c_file.MmapRegion.adviseBytesDontNeed(chunk);
             const elapsed_ns = platform.time.monotonicNs() -| started_ns;
 
             self.lock();
@@ -498,6 +499,17 @@ fn a4bPackedProjectionLayout(
     if (last_offset > storage.raw_bytes.len or projection_bytes > storage.raw_bytes.len - last_offset)
         return error.InvalidPackedExpertTensor;
     return .{ .base_offset = base_offset, .expert_stride = expert_stride };
+}
+
+/// Weight uploads drop the page-table entries of the file-mapped bytes they
+/// have copied, so loading a checkpoint does not leave the whole file in the
+/// process's resident set until the store closes (14.5 GB for A4B on the
+/// GB10, where that is the same memory the device copy uses). The clean
+/// pages stay in the page cache; a later reader of the same bytes faults
+/// them back from it. `ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES=0` keeps
+/// them mapped.
+pub fn releaseUploadedPages() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RELEASE_UPLOADED_PAGES", true);
 }
 
 const MappedA4bExperts = struct {
@@ -983,6 +995,7 @@ pub fn a4bSourceLoadPlan(
                     .name = plan_name,
                     .raw_bytes = storage.raw_bytes,
                     .mmap_offset = mmap_offset,
+                    .file_mapped = mmap_offset != null,
                     // Heap-backed sources follow file-backed ranges in
                     // stable discovery order. Qualified GGUF sources are
                     // mmap-backed, but fallback ordering remains explicit.
@@ -1107,6 +1120,7 @@ pub fn loadA4bResidentSourcesLegacy(
             c_file.MmapRegion.adviseBytesSequential(source.raw_bytes);
         }
         try copyFromHostTracked(self, device, source.raw_bytes);
+        if (source.file_mapped and releaseUploadedPages()) c_file.MmapRegion.adviseBytesDontNeed(source.raw_bytes);
         const owned_name = try self.allocator.dupe(u8, source.name);
         errdefer self.allocator.free(owned_name);
         try runtime.sources.append(self.allocator, .{ .name = owned_name, .buffer = device });
@@ -1283,6 +1297,7 @@ pub fn loadA4bResidentSourcesPipeline(
         .plan = plan,
         .tasks = chunks.items,
         .slots = slots,
+        .release_mapped_pages = releaseUploadedPages(),
     };
     const futures = try self.allocator.alloc(std.Io.Future(void), worker_count);
     defer self.allocator.free(futures);
