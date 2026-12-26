@@ -402,9 +402,10 @@ write acknowledgement, full-index synchronization, explicit text compaction
 and the database idle drain, a timed idle interval and resumed search.
 The test checks the primary row count and current document revision, the
 projected revision on every hit and the updated vector's cosine score.
-The unfiltered search records the self-match rank (zero for a top-ten miss).
-If it misses first place, an additional ID-constrained query must retrieve
-the updated vector at cosine one outside the latency measurement.
+The self-match rank is zero for a top-ten miss. If the updated vector
+misses first place, a separate ID-constrained query forces exact scoring
+even when the measured search forces HBC. This untimed check must
+retrieve the updated vector at cosine one.
 The final samples separate closing the database from releasing the shared
 cache and resource manager.
 
@@ -469,10 +470,13 @@ ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1 \
 The diagnostic repeats the queries immediately after full indexing,
 after consolidation and idle, after intervention or placebo, on a reopened
 database with a fresh manager and cache, and once more on that database.
-Each pass checks projected fields, document order and scores against the
-first pass. The explicit order check also requires the same documents
-across separate builds. A database reopen preserves the process allocator
-and kernel page cache. Measure actual process restart separately.
+The new manager keeps the case's WAL allocation policy and any synthetic
+pressure settings. Before timing, the fixture checks the WAL policy and
+the scratch limit under synthetic pressure. It compares projected fields,
+document order and scores with the first pass. The explicit order check
+also requires the same documents across separate builds. A database reopen
+preserves the process allocator and kernel page cache. Measure actual
+process restart separately.
 
 The `purge` case asks glibc to release unused pages. For the storage-owner
 slab comparison use `--cases slabs slabs_release slabs_release slabs`.
@@ -517,14 +521,12 @@ counts at teardown. A rising series before a checkpoint is insufficient
 to establish a leak. Compare samples across multiple checkpoints, check
 retained version counts and inspect the effects of collection and purge.
 
-Use `--sites` on an unstripped Linux build for a separate live allocation
+Use `--sites` on the stripped Linux build for a separate live allocation
 census at the first, middle and last idle samples. It groups requested
 bytes and block counts by the original allocation return address, even
-if an allocation grows or moves. Resolve each return address minus one
-with `llvm-addr2line -f -C -e <matching non-PIE binary> <address>`.
-Addresses are specific to that binary. The census serializes bookkeeping
-and uses a separate page-backed map. Exclude those runs from timing and
-RSS comparisons.
+if an allocation grows or moves. Compare address groups within a single
+process. The census serializes bookkeeping and uses a separate page-backed
+map. Exclude those runs from timing and RSS comparisons.
 
 #### Fixed-index read phases
 
@@ -1084,10 +1086,10 @@ without faulting pages in. The summary groups counts by the last
 recorded small allocation's scope and inclusive size bound. Addresses
 can be reused and multiple requests can share one page. Treat the counts
 as leads for follow-up experiments, never as exclusive or additive RSS
-charges. The standalone fixture also emits local code locations for
-symbolization with the same unstripped test binary. The Python summary
-omits them. Use `--cases collect small_collect --exact-small 120` to
-isolate a particular request size. Different callers can use that size.
+charges. The standalone fixture also reports local return addresses for
+grouping samples within a process. The Python summary omits them.
+Use `--cases collect small_collect --exact-small 120` to isolate a
+particular request size. Different callers can use that size.
 
 Check admission separately from the geometry of an independently rebuilt
 tree. For each revision, issue eight filtered queries in alternating
