@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gzip
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ from verify_aws_storage_encryption import (
     VerificationError,
     archive_ciphers,
     backup_recovery_points,
+    cloudtrail_records,
     main,
     recovery_cli,
     verify_kms_tls,
@@ -987,6 +989,67 @@ class AwsEncryptionTest(unittest.TestCase):
                             (status, report), (2, {"status": "unverified"})
                         )
 
+    def test_cloudtrail_pins_the_whole_batch_before_reading_any_event(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first = Path(temp) / "write.json"
+            second = Path(temp) / "read.json.gz"
+            for changed in (first, second):
+                with self.subTest(changed=changed):
+                    first.write_text('{"Records":[{"eventID":"write"}]}')
+                    second.write_bytes(
+                        gzip.compress(b'{"Records":[{"eventID":"read"}]}')
+                    )
+                    with (
+                        self.assertRaisesRegex(VerificationError, "inventory changed"),
+                        cloudtrail_records([first, second]) as events,
+                    ):
+                        self.assertEqual(next(events), {"eventID": "write"})
+                        # Change an unread input or a consumed input during
+                        # verification. Both invalidate the same evidence.
+                        if changed == first:
+                            list(events)
+                        replacement = Path(temp) / "replacement"
+                        replacement.write_bytes(changed.read_bytes())
+                        replacement.replace(changed)
+                        list(events)
+                    with cloudtrail_records([first, second]) as events:
+                        self.assertEqual(
+                            list(events), [{"eventID": "write"}, {"eventID": "read"}]
+                        )
+
+    def test_cloudtrail_rejects_ambiguous_or_malformed_data_logs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for suffix in (".json", ".json.gz"):
+                log = Path(temp) / ("events" + suffix)
+                for body in (
+                    b'{"Records":[],"Records":[]}',
+                    b'{"Records":[{"tlsDetails":{"keyExchange":"x","keyExchange":"y"}}]}',
+                    b'{"Records":[{"requestParameters":["x"]}]}',
+                    b'{"Records":[{"tlsDetails":"invalid"}]}',
+                    b'{"Records":[{"eventID":[]}]}',
+                    b'{"Records":[{"eventName":{}}]}',
+                    b'{"Records":[{"eventSource":" "}]}',
+                    b'{"Records":[false]}',
+                    b'{"Records":{}}',
+                    b'{"Records":[]',
+                    b"null",
+                ):
+                    with self.subTest(suffix=suffix, body=body):
+                        log.write_bytes(
+                            gzip.compress(body) if suffix.endswith(".gz") else body
+                        )
+                        with (
+                            self.assertRaises(VerificationError),
+                            cloudtrail_records([log]) as events,
+                        ):
+                            list(events)
+            log.write_bytes(gzip.compress(b'{"Records":[]}')[:-4])
+            with (
+                self.assertRaises(VerificationError),
+                cloudtrail_records([log]) as events,
+            ):
+                list(events)
+
     def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
         recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
@@ -1030,6 +1093,40 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertEqual(
             check(write, pinned, version="v/1+")["read"]["version"], "v/1+"
         )
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "transfer.json.gz"
+            log.write_bytes(
+                gzip.compress(json.dumps({"Records": [write, pinned]}).encode())
+            )
+            argv = [
+                "--region",
+                "us-west-2",
+                "s3-tls",
+                "--bucket",
+                "backups",
+                "--object-key",
+                "drill.afe",
+                "--recovery-version-id",
+                "v/1+",
+                "--writer-event-id",
+                writer[0],
+                "--writer-principal",
+                writer[1],
+                "--recovery-event-id",
+                recovery[0],
+                "--recovery-principal",
+                recovery[1],
+                "--cloudtrail-log",
+                str(log),
+            ]
+            with patch("builtins.print") as output:
+                self.assertEqual(main(argv), 0)
+                self.assertEqual(
+                    json.loads(output.call_args.args[0]),
+                    check(write, pinned, version="v/1+"),
+                )
+                self.assertEqual(main(argv + ["--tls-policy", "require_mlkem1024"]), 1)
+                self.assertEqual(main(argv + ["--writer-principal", " "]), 1)
         # A successful single PUT can follow a failed multipart upload.
         abandoned = event("UploadPart", ("abandoned", writer[1]), "x25519")
         abandoned["requestParameters"].update(uploadId="old", partNumber=1)
@@ -1310,6 +1407,25 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertNotIn("a" * 64, json.dumps(result))
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
             check(page(wrap), page(unwrap), policy="require_mlkem1024")
+        for response in ({}, [], {"Events": None}):
+            with self.subTest(response=response), self.assertRaises(VerificationError):
+                check(page(wrap), response)
+        for encoded in (
+            json.dumps(unwrap).replace(
+                '"keyExchange":', '"keyExchange":"x","keyExchange":'
+            ),
+            json.dumps({**unwrap, "resources": ["invalid"]}),
+            json.dumps(
+                {**unwrap, "requestParameters": {"encryptionContext": "invalid"}}
+            ),
+            "null",
+        ):
+            with self.subTest(event=encoded), self.assertRaises(VerificationError):
+                malformed = page(unwrap)
+                malformed["Events"][0]["CloudTrailEvent"] = encoded
+                check(page(wrap), malformed)
+        with self.assertRaisesRegex(VerificationError, "separate"):
+            verify_kms_tls(Mock(), "us-west-2", key, writer, writer, "require_hybrid")
         stronger_unwrap = event("Decrypt", recovery, "SecP384r1MLKEM1024")
         check(page(wrap), page(stronger_unwrap), policy="require_mlkem1024")
 
@@ -1635,7 +1751,7 @@ class AwsEncryptionTest(unittest.TestCase):
             "UserId": f"{role_id}:restore-job",
         }
 
-        def check_role(*responses):
+        def check_role(*responses, expected=role_id):
             recovery = Mock(side_effect=responses)
             audit = Mock(return_value=default)
             return verify_s3_recovery(
@@ -1647,7 +1763,14 @@ class AwsEncryptionTest(unittest.TestCase):
                 "v2",
                 "current",
                 "historical",
-                role_id=role_id,
+                role_id=expected,
+            )
+
+        unpinned = check_role(identity, head, read, identity, expected=None)
+        self.assertNotIn("recovery_role_id", unpinned)
+        with self.assertRaisesRegex(VerificationError, "identity changed"):
+            check_role(
+                identity, head, read, {**identity, "UserId": "other"}, expected=None
             )
 
         report = check_role(identity, head, read, identity)
@@ -2497,7 +2620,36 @@ class AwsEncryptionTest(unittest.TestCase):
                 report["latest_versions"],
                 [dict(object_key=object_key, version_id="v2", delete_marker=False)],
             )
-            for invalid in ({"Versions": listing["Versions"]}, {**listing, **live}):
+            history = dict(
+                live,
+                DeleteMarkers=[
+                    dict(Key=object_key, VersionId=version, IsLatest=False)
+                    for version in ("delete-2", "delete-1")
+                ],
+            )
+            status, report, _ = retire(
+                "--retiring-key", "unused", initial=history, final=history
+            )
+            self.assertEqual(status, 0)
+            self.assertEqual(report["delete_marker_count"], 2)
+            self.assertEqual(
+                report["noncurrent_delete_markers"],
+                [
+                    dict(object_key=object_key, version_id=version)
+                    for version in ("delete-1", "delete-2")
+                ],
+            )
+            for invalid in (
+                {"Versions": listing["Versions"]},
+                {**listing, **live},
+                dict(live, Name="wrong"),
+                dict(live, Prefix="elsewhere/"),
+                dict(live, IsTruncated=0),
+                dict(live, CommonPrefixes=None),
+                dict(live, KeyMarker="resume"),
+                dict(live, VersionIdMarker="resume"),
+                dict(live, Delimiter="/"),
+            ):
                 status, report, _ = retire(
                     "--retiring-key", "unused", initial=invalid, final=invalid
                 )

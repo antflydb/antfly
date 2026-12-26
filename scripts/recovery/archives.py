@@ -37,6 +37,7 @@ from .key_dependency import (
     descriptor_fields,
     evidence_rows,
     managed_descriptors,
+    managed_envelope_bindings,
     managed_suites,
     require_descriptors,
     valid_cipher_count,
@@ -213,6 +214,7 @@ def archive_bindings(copy, fmt, *, local):
                 # Both members were validated against these values. The
                 # same retained bytes must reopen the same generation.
                 pair = table["key_dependencies"]
+                yield from managed_envelope_bindings(pair)
                 yield (
                     ("managed_generation", digest, table["table"]),
                     (

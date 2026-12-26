@@ -42,6 +42,7 @@ from recovery.key_dependency import (
     RAFT_CAPTURE_FILES,
     PHYSICAL_FORMAT,
     RAFT_STATE_LOCAL_ROLES,
+    RAFT_DIRECTORY_ROLES,
     ROOT_MEMBERS,
     apply_group_key_path,
     checkpoint_run_ids,
@@ -54,7 +55,13 @@ from recovery.quepaxa_journals import (
     resolve_generation,
     transfer_member,
 )
-from recovery.retained_inventory import match_history_pin
+from recovery.replica_directories import live_table_root
+from recovery.retained_inventory import (
+    RESTORE_SOURCE,
+    match_history_pin,
+    restore_source_envelopes,
+    restore_spool_inventory,
+)
 from recovery.evidence import (
     canonical_json_sha256,
     enrollment_envelopes,
@@ -179,6 +186,12 @@ def restored_contents(copies):
             if "quepaxa_generation" in copy
             else None,
             copy.get("quepaxa_package_sha256"),
+            tuple(
+                sorted(
+                    (scope, proof["sha256"])
+                    for scope, proof in copy.get("restore_spools", {}).items()
+                )
+            ),
         )
         for copy in copies
         if copy["status"] != "destruction_confirmed"
@@ -365,8 +378,20 @@ class MountedRaft:
         self.count = audit["files"]
         self.members = []
         group = item["descriptor"]["group"]
-        owners = {root / name for name in RAFT_STATE_LOCAL_ROLES.values()}
-        owners.add(root / apply_group_key_path(group))
+        locations = dict(
+            RAFT_STATE_LOCAL_ROLES, apply_group=apply_group_key_path(group)
+        )
+        owners = {root / name for name in locations.values()}
+        self.envelopes = {}
+        for row in audit.get("wrappers", []):
+            role = row["role"]
+            if role in RAFT_DIRECTORY_ROLES and "envelope_sha256" in row:
+                path = root / locations[role]
+                if row["path"] != locations[role] or path in self.envelopes:
+                    raise ValueError("invalid mounted Raft envelope location")
+                self.envelopes[path] = row["envelope_sha256"]
+        if self.envelopes and self.envelopes.keys() != owners:
+            raise ValueError("incomplete mounted Raft envelope evidence")
         self.locks = {
             key.with_name(name)
             for key in owners
@@ -388,12 +413,14 @@ class MountedRaft:
             )
 
     def observe(self, path, size, digest):
+        if path in self.envelopes and self.envelopes.pop(path) != digest.hex():
+            raise ValueError("mounted Raft envelope differs from audit")
         if len(self.members) >= self.count:
             raise ValueError("unexpected mounted Raft member")
         self.members.append((os.fsencode(path.relative_to(self.root)), size, digest))
 
     def verify(self):
-        if len(self.members) != self.count:
+        if self.envelopes or len(self.members) != self.count:
             raise ValueError("incomplete mounted Raft generation")
         tree = hashlib.sha256(self.domain)
         self.members.sort()
@@ -430,6 +457,7 @@ class SnapshotPaths:
         self.inherited_journals = {}
         self.history_packages = {}
         self.generation_selectors = {}
+        self.restore_spools = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -448,6 +476,7 @@ class SnapshotPaths:
             (self.inherited_journals, inventory.inherited_journals),
             (self.history_packages, inventory.history_packages),
             (self.generation_selectors, inventory.generation_selectors),
+            (self.restore_spools, inventory.restore_spools),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
@@ -555,6 +584,30 @@ class SnapshotPaths:
             # independent of the WAL. Do not clear retirement on WAL evidence.
             raise ValueError("unlisted mounted QuePaxa history or transfer image")
 
+    def register_restore_sources(self, path, audit):
+        # Include the empty set. A second scope for this live primary
+        # cannot supply a missing spool dependency to an earlier audit.
+        table = path.parent
+        if RESTORE_SOURCE.fullmatch(table.name):
+            # Pin the active/released marker beside each decoder key.
+            self.paths.add(table)
+        if path.name != "directory.key" or not live_table_root(table):
+            if "restore_spools" in audit:
+                raise ValueError("invalid mounted restore spool owner")
+            return
+        scopes = {}
+        for scope, proof in audit.get("restore_spools", {}).items():
+            if len(scope) != 64 or any(c not in "0123456789abcdef" for c in scope):
+                raise ValueError("invalid mounted restore spool scope")
+            work = table.with_name(f"table-db.restore-source-{scope}.materializing")
+            self.paths.add(work)
+            key = work / "source.spool.key"
+            if self.payloads.setdefault(key, proof["sha256"]) != proof["sha256"]:
+                raise ValueError("conflicting mounted restore spool digest")
+            scopes[scope] = key
+        if self.restore_spools.setdefault(table, scopes) != scopes:
+            raise ValueError("conflicting mounted restore spool inventory")
+
     def register_generation(self, path, item, audit):
         match_history_pin(item, audit)
         pin = item["quepaxa_generation"]
@@ -632,6 +685,7 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            self.register_restore_sources(path, audit)
             if "quepaxa_generation" in item or "quepaxa_generation" in audit:
                 self.register_generation(path, item, audit)
             elif path.parent.name == "wal" and path.parent.parent.name.startswith(
@@ -736,6 +790,44 @@ class MountedGenerations:
             raise ValueError("mounted snapshot changed during verification") from error
 
 
+def _discover_restore_sources(pending, max_entries):
+    # A narrow table walk starts below the group directory. An unfinished
+    # materialization lives beside it, potentially with the last copy of
+    # an older key. Pin the group listing so late arrivals invalidate the
+    # fleet cut, without walking independently inventoried voter WALs.
+    listings = {}
+    roots = {
+        path: owner
+        for path, owner, _ in pending
+        if live_table_root(path) or RESTORE_SOURCE.fullmatch(path.name)
+    }
+    for table, owner in roots.items():
+        if not live_table_root(table):
+            continue
+        group = table.parent
+        if len(listings) + len(pending) >= max_entries:
+            raise ValueError("mounted snapshot scan limit exceeded")
+        fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            listings[group] = file_generation(os.fstat(fd))
+            with os.scandir(fd) as entries:
+                for child in entries:
+                    match = RESTORE_SOURCE.fullmatch(child.name)
+                    if not match:
+                        continue
+                    path = group / child.name
+                    if path in roots:
+                        if match[2] and roots[path] != owner:
+                            raise ValueError("conflicting mounted restore spool owner")
+                        continue
+                    if len(listings) + len(pending) >= max_entries:
+                        raise ValueError("mounted snapshot scan limit exceeded")
+                    pending.append((path, owner, None))
+        finally:
+            os.close(fd)
+    return listings
+
+
 def verify_mounted_files(
     owners, restored, envelopes, *, inventory=None, max_entries=2**21, generations=None
 ):
@@ -759,6 +851,9 @@ def verify_mounted_files(
         raise ValueError("mounted snapshot generations already in use")
     scan.roots = tuple(path for path, _, _ in pending)
     observed = scan.observed
+    listings = _discover_restore_sources(pending, max_entries)
+    max_entries -= len(listings)
+    restore_sources = {}
     identities = {}
     links = Counter()
     # Retained snapshots and immutable index runs can have many names.
@@ -844,6 +939,13 @@ def verify_mounted_files(
         ):
             raise ValueError("incomplete mounted enrollment")
         observed[path] = generation
+        if (
+            path.name.startswith(("table-db.restore-source-", "source.spool.key"))
+            or parent.name.startswith("table-db.restore-source-")
+            and path.name
+            in ("directory.key", "restore-source.scope", "restore-source.released")
+        ):
+            restore_sources[path] = generation
         identity = generation[:2]
         previous = identities.get(identity)
         if not info.st_ino or not info.st_nlink:
@@ -927,6 +1029,14 @@ def verify_mounted_files(
                 aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
     inventory.verify_generations(observed)
+    if any(
+        key not in envelopes for key in restore_source_envelopes(None, restore_sources)
+    ):
+        raise ValueError("unlisted mounted restore decoder")
+    if restore_spool_inventory(restore_sources) != {
+        table: scopes for table, scopes in inventory.restore_spools.items() if scopes
+    }:
+        raise ValueError("mounted restore spool coverage differs from audit")
     for index_scope in (inventory.secondary, *inventory.secondary_scopes):
         index_scope.verify(observed)
     if not trees.keys() <= observed.keys():
@@ -945,6 +1055,9 @@ def verify_mounted_files(
         or not owners.keys() <= observed.keys()
     ):
         raise ValueError("incomplete mounted snapshot coverage")
+    # Parent listings guard against newly created siblings, but are
+    # outside the pinned restore and may be on a different filesystem.
+    observed.update(listings)
     # Standalone callers finish here. Fleet callers perform the same
     # metadata pass after assembling all receipts and key indices.
     if generations is None:

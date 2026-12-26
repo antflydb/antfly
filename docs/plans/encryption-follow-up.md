@@ -1,0 +1,377 @@
+# Encryption follow-up after [PR #2011](https://github.com/antflydb/antfly/pull/2011)
+
+The implementation baseline is `fed86b3eee`, merged at `2fd5922bae`. Use
+[the encryption design and qualification record](../../zig/ENCRYPTION.md)
+for supported configurations. Track open verification work here. Check an
+item only when its evidence identifies the revision, build, environment,
+test or drill, and result. Reuse existing evidence where it covers the same
+behavior.
+
+## Local correctness and architecture
+
+- [ ] Review the outstanding CI results for the merged head and resolve failures
+  on the follow-up branch.
+- [ ] Verify mixed generated and external LEANN indexes through voter loss,
+  source replacement, rejoin and rolling key changes on Raft and QuePaxa.
+  Check rankings, stopped files, retained copies and provider request counts.
+- [ ] Verify QuePaxa restore authority, merge outcomes and session deadlines
+  across membership changes. Include stale authority and interrupted recovery.
+- [ ] Audit inherited protection for secondary indexes, scratch, derived
+  artifacts and checkpoints. Require each retained generation to appear in
+  the key inventory and block retirement when evidence is incomplete.
+- [ ] Check row and field revocation across remote reads, joins, graph and
+  ranked search, embeddings, snippets, generated answers and standby promotion.
+- [ ] Reconcile durable proof families with mandatory ML-DSA-87 and historical
+  verification policy. Keep fixtures for released signed artifacts and
+  released plaintext upgrades. Remove compatibility with PR-only formats.
+- [ ] Exercise resumable migration, rewrap, rotation and restore through crash
+  and retry boundaries. Verify progress, cold reads and quorum before retirement.
+- [ ] Update the coverage record with tested boundaries and unresolved cases.
+
+## Deployment qualification
+
+- [ ] Run local and kind recovery scenarios against an isolated fixture.
+- [ ] Qualify GCP volumes, retained backups, KMS and recovery identities in an
+  approved environment. Reconcile Antfly dependencies with Colony inventory
+  and operator observations before retiring any key.
+- [ ] Verify required hybrid TLS on each deployed client, proxy, peer,
+  object storage and KMS connection. Record negotiation and rejection results.
+- [ ] Keep AWS recovery checks available for offline testing. Defer hosted
+  AWS runs and Colony rollout until separately authorized.
+
+## Feature and performance coverage
+
+- [ ] Extend protected SQL plans, mixed-storage joins and PostgreSQL
+  pgcrypto interoperability tests. Document the supported functions.
+- [ ] Consolidate shared Raft and QuePaxa persistence and inventory handling
+  where their durability and ordering guarantees agree.
+- [ ] Measure large restores, backup throughput, peak memory, encrypted index
+  builds and queries with `-Doptimize=ReleaseFast -Dstrip=true`. Record dataset
+  size and comparison baseline. Use focused correctness tests between milestones.
+
+## Follow-up evidence
+
+### Merged-head CI on macOS arm64
+
+- At `ea8c0866cc`, the locked `scripts/ci/check.sh format python` check
+  passed for 5,192 files. The five reformatted inference scripts have the
+  same parsed Python syntax trees as the merged versions.
+- At `8306ebd44a`, Zig 0.17.0 Debug with `-fstrip` passed all 107 tests
+  in `lib/runtime/src/runtime_boundary_test_root.zig` with the embedded
+  test runner. The four test expectations now pin ABI v3 values following
+  the three Azure details already allocated on main. The runtime IDs are
+  unchanged.
+- Hosted CI is still required. The merged-head Colony pin job stopped at
+  candidate validation. No Colony publication was attempted locally.
+
+### Mixed vector replacement on macOS arm64
+
+- At `f7010b7ca9`, the Zig 0.17.0 stripped Debug build passed all 91
+  steps of `antfly-data-runtime-test` with the heartbeat and system catalog
+  placement filters. All three tests passed, including voter fingerprint
+  changes and rejection of stale heartbeat baselines. Four focused mounted
+  table tests passed with the same engine changes, including owner admission
+  and encrypted catalog session restart.
+- At `024ad7f646`, the local recovery matrix includes 52 cases. The 562
+  local transport checks and 13 focused membership and identity tests passed.
+  Matrix collection does not establish live recovery.
+- The 300-row `test_encrypted_vector_lost_volume` runs used the engine at
+  `f7010b7ca9` and tests at `024ad7f646`, disposable encrypted APFS volumes,
+  and Zig 0.17.0 with `-Doptimize=Debug -Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+  The first run during a cold build failed during fixture setup on both
+  engines. In a separate run without that build, `raft-mixed` passed in
+  408 seconds. Both QuePaxa variants stopped at the 90-second admission
+  gate. All metadata endpoints agreed on the roster but a successor had
+  unknown or absent voter evidence. The logs included interrupted staging
+  and exhausted replay budgets.
+- A second arm64 host built the CLI successfully (84/84 steps). The
+  Raft drill passed there in 364 seconds. Both
+  `quepaxa-mixed` and `quepaxa-mixed-cold` passed initial admission but
+  failed local row verification after rejoin. The staged run recorded 503s
+  and read timeouts on the returning replica while apply retried writer
+  admission. Neither path established final ranking, retained inventory
+  and key rotation after rejoin. Keep the gate open until both pass.
+
+### QuePaxa replay and rolling restart verification
+
+- At `6f5784a0ee`, the second arm64 Mac passed five mounted-table tests
+  covering slot admission, linked owner restart and work transfer. Six
+  committed owner apply tests passed. The stripped Debug CLI built in
+  84/84 steps with Zig 0.17.0 and the flags above.
+- With that engine and write stall tracing on the local encrypted APFS
+  fixture, the 300-row staged replacement passed. Simultaneous restart
+  timed out checking local rows. On the second Mac, one untraced staged
+  run reached rotation but the returning voter had missed the outage cut.
+  Other runs timed out during fixture loading, before any volume loss.
+- At `bcfc0dd951`, the six writer tests passed again, including the
+  nonrenewable replay interval. The stripped Debug CLI built in 84/84
+  steps. Both hosts used the binary with SHA-256
+  `fa5c13ed1370881fba6386c3a0d6532fc7b7cd76d2c2c2829272121b81748846`.
+  The retirement evidence, retained voter rotation, rolling recovery
+  and compacted dependency suites passed 2,559 tests with the updated
+  checkpoint polling code and the preceding CLI.
+- At the same revision the second Mac passed the staged QuePaxa drill in
+  449 seconds without tracing. The simultaneous case timed out on the
+  profiles ranking probe during fixture setup. The local run ended without
+  a result. These runs do not establish simultaneous restart recovery.
+- With the same CLI and the verifier retaining the pre-stop audit through
+  outage and rejoin, the four Python suites passed all 2,559 tests on
+  macOS arm64. Coverage includes a conflict with a previously observed
+  prefix after the pre-stop sample advanced, and continuation across
+  approved placement handoffs.
+- At `07c786d2cd`, with the same binary and encrypted APFS volumes, the
+  local Raft mixed drill passed in 412 seconds. On the second host the
+  simultaneous QuePaxa restart passed initial loading and reached the
+  post-rejoin row checks. The stale read timed out after 120 seconds
+  with 12 HTTP 503 responses and 12 read timeouts. Apply advanced but
+  reported repeated writer admission failures. Simultaneous restart
+  remains unqualified.
+
+### Shared recovery checks for kind
+
+- At `fe1123e9b4`, all 2,942 tests passed on macOS arm64 with the same
+  CLI and the local embedded library. This adds the kind recovery,
+  receipt and volume suites to the four recovery suites above. It
+  includes interruption and resume with native controls, survivor
+  progress on every shard, returning voter catch-up and rejection of
+  regressing checkpoints during post-restore write verification.
+- The live three-shard volume drill and independent `recovery.kind`
+  replay passed at `fe1123e9b4` on Kubernetes v1.37.0 in a disposable
+  three-node kind cluster with the standard local-path StorageClass.
+  Zig 0.17.0 built all 79 Linux arm64 steps with the stripped Debug
+  settings above and baseline CPU. The drill ran from 07:11:56 to
+  07:49:42 UTC on 2026-12-26. It rotated 42 data and six catalog
+  envelopes, cold-reopened the voters, replaced all six PVCs, verified
+  48 restored envelopes and accepted one new write per shard after
+  restore (27 writes overall). This covers synthetic local recovery.
+  Hosted storage and provider identity qualification remain open.
+  - Binary SHA-256 `131079afbee7357e0b47e782363f52a1a85b73bbb0fa3560e85ed243ff35d5bd`
+  - Report SHA-256 `3db4342f5a3bcc6d7fe3b09e2ff13a966859462026203da3ee338ff4aac69d23`
+
+### Provider transport after merging main at `83f24bc1b5`
+
+- With the hybrid default restored on top of `7be2ead643`, the stripped
+  Debug macOS arm64 object store and AWS credentials suites passed 267
+  and 27 tests respectively. The local Go 1.27.4 fixture exercised strict
+  hybrid TLS for Azure Blob, GCS and AWS web identity. The three live
+  provider round trips were skipped. The local transport and transport
+  evidence suites passed 677 tests.
+- The saved kind report replayed consistently after the merge. Its binary
+  predates the provider changes. The drill did not contact cloud services.
+
+### Simultaneous restart and distributed reads
+
+- At `c8d3350967`, macOS arm64 with Zig 0.17.0 stripped Debug passed
+  seven owner admission tests, 44 QuePaxa HTTP tests and five mounted
+  table cases. The CLI built in 84/84 steps. The admission test retains
+  one read quorum across two writer deferrals and proves the original
+  one-entry budget still stops the read before snapshot capture.
+- With binary SHA-256
+  `1610d4362fb802e0867ad3e9636607c2ea3aec065a4f727ece19ee90814ab76f`,
+  the 300-row simultaneous QuePaxa mixed-index drill on encrypted APFS
+  passed in 376 seconds on spiderbeetle. The other Mac stalled during
+  fixture loading under memory pressure, before voter loss. This is one
+  complete simultaneous pass. Repeatability remains open.
+- The same build passed the encrypted restore after metadata quorum loss
+  and relational index recovery through three- and five-voter merges.
+  The six-node restore verified local rows but failed the public scan
+  twice with HTTP 503. The streaming coordinator attempted local read
+  barriers for shards hosted only on other nodes.
+- At `7d81254ce8`, the same stripped Debug configuration on spiderbeetle
+  built all 84 steps. Binary SHA-256
+  `39e03475d8e5f9238410a371a2ef666651b47adc74b6f7cdc5f722bcf0467217`
+  passed six focused cases in 261 seconds. The six-node restore now checks
+  IDs, title projections, global limits and exclusive continuation through
+  distributed reads. Each gateway in the encrypted six-voter QuePaxa
+  fixtures returned the exact authorized document or relational projection
+  before restart, after cold restart and after policy disablement. Unsupported
+  document projections under a relational policy returned HTTP 409 without
+  rows. The three-voter Raft and QuePaxa policy cases and encrypted tenant
+  grant withdrawal also passed.
+- Signed document scan pages now have a 16 MiB response budget at both
+  the internal owner and public gateway. Both defer HTTP success until
+  authorization and page collection finish. Ordinary document scans stream
+  directly. The limit covers encoded output. Process memory also includes
+  per-owner and transport buffers.
+- The same build passed four of five encrypted QuePaxa graph cases on
+  the first run. Both graph source qualifier cases and the single-shard
+  and prepopulated three-shard ranked graph cases passed. The other
+  three-shard case stopped during setup before grant assertions. Two
+  generator calls succeeded, but the origin artifact was unavailable
+  and one worker reported 59 `StorageKernelFailure` events. The isolated
+  rerun passed in 81 seconds. Publication repeatability remains open.
+
+### Key retirement, restart admission and signing inventory
+
+- At `344136d894`, the retirement verifier and managed lifecycle suites
+  passed 2,151 tests on macOS arm64 with Python 3.12.11, local CLI SHA-256
+  `6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`
+  and embedded library SHA-256
+  `09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`.
+  The binaries predate the worker changes below. The verifier now compares
+  managed file and field envelopes separately across active, retired and
+  cancelled generations and independently encrypted archives. A conflicting
+  owner, role or key reference blocks clearance and manifest issuance.
+  A file-only rewrap may preserve the unchanged field envelope.
+- At `c2a4ffa00e`, the architecture, GCP disk and GCS retirement suites
+  passed 327 tests and 829 subtests. The signer inventory covers one-,
+  two- and three-argument signing calls, known signer aliases and bound
+  callbacks across the Zig packages and libraries. This guard detects new
+  call sites. Historical proof verification still needs artifact evidence.
+  The key dependency, retained voter, rolling recovery, AWS, GCS recovery
+  and retained backup suites passed 1,679 tests and 116 subtests with the
+  local binaries. Provider tests used fixtures without hosted credentials.
+- At `d45f29ff88`, seven previously accepted inconsistent live restart
+  decisions now fail before the controller can stop a voter. The gate
+  reconstructs the approved stage for fixed and changing membership and
+  rechecks the decision, plan and audited dependency index after sampling.
+  The verifier, voter rotation and rolling recovery suites passed 2,492
+  tests. With two additional joint and stable handoff cases the standalone
+  rolling suite passed all 489 tests.
+
+### Encrypted graph publication and replay
+
+- Three additional isolated three-shard runs on the previous binary
+  (`39e03475…`) passed. The intermittent setup failure above did not
+  reproduce in those runs.
+- At `2694afaf77`, two stripped Debug storage owner tests passed on
+  spiderbeetle with Zig 0.17.0. They exercised bounded retry classification
+  and actual callbacks that decline to issue a stale work token or plan.
+  CLI SHA-256
+  `b12f931a79e7008df41059a4d095eebfe806e231ab84be14573a641d23707d7e`
+  passed four of five encrypted QuePaxa graph cases. In the populated
+  three-shard case a follower stopped with
+  `PersistentDescriptorAdmissionExhausted`, followed by
+  `ApplicationRecoveryRequired` and an HTTP 503 during a graph projection.
+  A quorum response alone cannot establish that every voter is healthy.
+- At `81f7419db2`, stripped Debug tests on spiderbeetle passed for
+  committed batch replay and durable projection admission. The committed
+  index stayed at 16 through all four descriptor refusals and advanced
+  on retry. The separate storage test also checked that invalid application
+  checkpoints cannot retry. The local log classification test passed.
+  CLI SHA-256
+  `4d209bbf680a626457b10c04b0bab0237ba82744652b39bef3ca1c71ca6201aa`
+  passed all five encrypted QuePaxa graph cases in 294 seconds, including
+  the populated three-shard case. The fixture now checks every stopped
+  voter's log for follower failure and recovery-required errors before
+  accepting the storage audit. This was one successful run after the fix.
+
+### Retained primary reconciliation
+
+- At `3c680825cc`, the stopped replica audit hashes both authenticated
+  envelopes with the same routine used by managed backup inspection.
+  Descriptor-bearing primary reports must include both fingerprints.
+  Reconciliation rejects conflicting descriptors for the same envelope
+  across containers and conflicting envelopes for the same pinned primary.
+  Key-ID-only inventories cannot satisfy a descriptor-required audit.
+- On spiderbeetle, the stripped Debug managed Raft report test and Lite
+  relational grant and replica audit test passed. Locally the dependency,
+  fleet retirement, managed lifecycle, rolling recovery, retained voter
+  and backup, AWS and GCS fixture suites passed 3,842 tests and 116
+  subtests using the existing local CLI and embedded library.
+- The local encrypted-volume test
+  `test_live_replica_rotation_waits_for_quorum` passed on spiderbeetle
+  in 191 seconds with the rebuilt stripped Debug CLI SHA-256
+  `91ea67a108a252bcaa2e4e8af4db17ebdbf9750abe660114376e61ed59d2c854`.
+  It checked four distinct authenticated fingerprints across the original
+  and rotated primary, then verified the retained reports with descriptors
+  required. This exercise covered a local Raft cluster, not hosted recovery.
+
+### Fleet receipts and historical copies
+
+- At `f95916588b`, signed fleet checkpoints commit the exact prior member
+  receipts through cancellation and interrupted retirement. An advanced
+  checkpoint without the receipt digest must be regenerated. Restoring an
+  older copy of the entire checkpoint directory still requires external
+  rollback detection. The managed lifecycle and rolling recovery suites
+  passed 736 tests locally using Python 3.12.11 and the existing CLI and
+  embedded library.
+- At `1d57462f45`, S3 evidence includes noncurrent delete marker IDs and
+  bucket scope. GCS evidence preserves generation state and timestamp
+  precision through restore. Refresh GCS receipts missing state and S3
+  histories missing marker IDs. The five offline AWS, GCS and retirement
+  evidence suites passed 2,179 tests and 116 subtests. No cloud drill ran.
+- At `69ca7776b7`, the ordinary Raft WAL, apply sentinel and per-group
+  directory reports bind the authenticated store ID and key fingerprint
+  across standalone, checkpoint and mounted copies. Descriptor-required
+  retirement rejects missing fingerprints. The local reconciliation suites
+  passed 2,151 tests. The stripped Debug managed Raft recovery build on
+  spiderbeetle passed the retained ordinary state audit for all three owners.
+
+### QuePaxa replay and physical root replacement
+
+- At `5149de781b`, a follower with an unconsumed learned range can retry
+  a transient writer handoff twice within one poll. The cancellable sleeps
+  total three milliseconds. The HTTP range tests check network request
+  counts, persistent refusal and uncertain application. No read deadline
+  or ranking requirement changed. Local replay diagnostics and credential
+  refresh tests passed.
+- The 300-profile encrypted APFS `quepaxa-mixed-cold` drill on spiderbeetle
+  timed out during row reads after restart with the previous CLI
+  (`91ea67a1…`, 411 seconds). The stripped Debug CLI built in 84/84 steps
+  with the range change, SHA-256
+  `d57011ac42e8d60262f42ba607a45d84232120287714f784f70e48d6ebd93285`.
+  That attempt failed during initial loading after 260 seconds. The public
+  query returned `EnrichmentRetryInProgress` while artifact publication
+  deferred. It never reached voter loss, so it cannot establish whether
+  the range change resolves the restart timeout. The diagnostic now records
+  counts and replay progress without copying node logs into query failures.
+- The catalog now checks the enrolled hybrid decoder floor for retirement
+  acknowledgments. The HTTP test confirms the verifier pin on the work
+  page, rejects an unissued ticket and a missing countersignature, and
+  checks boot claim idempotency after losing a catalog voter. Mixed-version
+  restore uses an independent quorum so enrollment cannot raise its floor.
+- The replacement drill rejected bare registration, enrolled a replacement
+  against the previous physical boot, then restored historical receipts
+  after two successive voter changes and proposer loss. Snapshot validation
+  now distinguishes authority records from identity records. It rejects
+  incomplete chains, skipped generations and mismatched verifier pins.
+  The Debug metadata test executable uses a 32 MiB stack. Production
+  handler stacks are unchanged. On spiderbeetle, the serial stripped Debug
+  `quepaxa-http-test` passed all 83 tests, including 39 metadata cases.
+- On the same encrypted APFS host, the `d57011ac…` CLI passed
+  `test_live_replica_rotation_waits_for_quorum` in 189 seconds. The
+  ordinary and physical Raft reports were reconciled with key descriptors
+  required. This CLI predates the catalog snapshot changes above.
+- The local architecture suite passed 174 tests and 829 subtests with
+  replacement signature calls and callbacks included in the inventory.
+  GitHub reported that PR CI keeps test runners idle for draft PRs.
+- At `4daec18c3d`, the stripped Debug `antfly-index-alias-receipt-test`
+  build passed 67/67 steps and both test runs (28 and 18 cases, no skips
+  or leaks). The new three-root test checks incomplete history, rollback
+  of an established successor, a valid chain and a substituted verifier
+  in the standby checkpoint and snapshot validators. It uses a local
+  metadata transaction, without deploying a standby.
+- A second `d57011ac…` cold attempt with the redacted diagnostics reached
+  simultaneous restart but timed out on the first local row check after
+  restart (410 seconds total). The voter returned 10 HTTP 503 responses
+  and 14 read timeouts. The observed deferred indexes advanced from 2,264
+  to 2,619 with 30 apply deferrals and 111 publication deferrals. No
+  follower-stop or recovery-required event was observed in that interval.
+  The range optimization does not establish bounded recovery. The final
+  rankings, remaining rotation and retained-copy assertions were unreached.
+
+### Mounted restore evidence and lifecycle approvals
+
+- At `8d22ef7618`, a mounted inventory rooted at a live table also checks
+  sibling restore decoders and materialization spools. The scan pins the
+  group listing, reconciles the release marker with decoder key presence
+  and checks every spool scope against its owner's audit and key digest.
+  The 33 new cases include independently mounted tables, conflicting
+  scopes and changes during the scan.
+- At `439bc6276e`, a managed lifecycle preview authorizes one checkpoint
+  generation, including an absent first checkpoint. The pin binds the
+  plan, store, operator secret, verification phase and requested action.
+  Advancing to the next rotation page requires a fresh approval. A
+  verification preview cannot authorize reclaim.
+- At `5e3144da8b`, offline S3 and KMS checks use the shared hybrid group
+  policy. Mounted CloudTrail logs remain pinned across the transfer check.
+  The verifier rejects ambiguous nested fields, malformed event identities
+  and incomplete KMS results. The S3 probe rechecks the recovery identity.
+- On macOS arm64 at `5e3144da8b`, 19 offline recovery suites passed
+  4,928 tests and 147 subtests with no skips. They used the prebuilt CLI
+  (SHA-256 `6d7a4a1181e957002e09c477524eb69141d74c9c44aaf0ed0d98a628148e8`)
+  and embedded library
+  (`09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`)
+  with the worktree SDK. This includes kind fixture tests and offline
+  cloud evidence checks. Live kind, GCP and AWS operations were excluded.

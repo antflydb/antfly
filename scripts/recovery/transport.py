@@ -40,10 +40,15 @@ from .authority import pin_file, read_bytes
 from .evidence import string_set, timestamp, unique_fields
 from .generations import current_generations
 
-_GROUPS = {
+# Provider telemetry may attest only the negotiated key exchange.
+# Certificate policy also requires the independent observations below.
+HYBRID_GROUPS = {
     "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
     "require_mlkem1024": {"SecP384r1MLKEM1024"},
-    "require_mlkem1024_mldsa87": {"SecP384r1MLKEM1024"},
+}
+_GROUPS = {
+    **HYBRID_GROUPS,
+    "require_mlkem1024_mldsa87": HYBRID_GROUPS["require_mlkem1024"],
 }
 _IDENTITY = {"id", "channel", "client", "server", "endpoint"}
 _BUILDS = ("client_build_sha256", "server_build_sha256")

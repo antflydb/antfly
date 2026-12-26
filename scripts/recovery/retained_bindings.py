@@ -39,6 +39,7 @@ from .key_dependency import (
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_DIRECTORY_ROLES,
     RAFT_SNAPSHOT_OWNER,
     RAFT_TRANSFER_FIELDS,
     quepaxa_package_digest,
@@ -225,7 +226,12 @@ def directory_bindings(item, row):
     store = row["object_id"]
     if not re.fullmatch("[0-9a-f]{32}", store):
         raise ValueError("invalid directory store identity")
-    yield digest, ("directory_key", owner, row["wrapping_key_id"])
+    yield from directory_identity(digest, owner, row["wrapping_key_id"], store)
+
+
+def directory_identity(digest, owner, key, store):
+    """Use one namespace for standalone, checkpoint and Raft directory keys."""
+    yield digest, ("directory_key", owner, key)
     yield ("store_id", digest), store
     # A rewrap preserves physical identity and owner. An owner may have
     # several retained generations with different store IDs.
@@ -474,6 +480,21 @@ def local_copy_bindings(copy):
         for wrapper in copy["wrappers"]:
             role = wrapper["role"]
             member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+            if "envelope_sha256" in wrapper:
+                # A retained generation pins the exact envelopes, which may
+                # also appear in another generation, live store or archive.
+                envelope = wrapper["envelope_sha256"]
+                yield ("envelope_sha256", digest, role, member), envelope
+                if role in RAFT_DIRECTORY_ROLES:
+                    yield from directory_identity(
+                        envelope,
+                        wrapper["key_dependency"]["member"],
+                        wrapper["wrapping_key_id"],
+                        wrapper["store_id"],
+                    )
+                    yield ("envelope_cipher", envelope), wrapper["cipher"]
+                else:
+                    yield envelope, ("managed_envelope", wrapper["key_dependency"])
             for field in raft_wrapper_cipher_fields(role):
                 if field in wrapper:
                     yield (field, digest, role, member), wrapper[field]

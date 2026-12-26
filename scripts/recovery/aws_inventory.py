@@ -191,7 +191,7 @@ def validate_s3_heads(report, identities):
         raise ValueError("missing or nonempty S3 multipart upload inventory")
     keys = {key for key, _ in identities}
     heads = set()
-    deleted = 0
+    deleted = set()
     for row in evidence_rows(report["latest_versions"]):
         ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
         key = ref[0]
@@ -199,14 +199,20 @@ def validate_s3_heads(report, identities):
         if type(marker) is not bool or key in heads or marker == (ref in identities):
             raise ValueError("inconsistent S3 latest version evidence")
         heads.add(key)
-        deleted += marker
+        if marker:
+            deleted.add(ref)
+    # The latest marker (if any) is already accounted for by the head.
+    # Require an explicit identity for every older marker so overlapping
+    # scopes can compare their full histories even when the counts agree.
+    for row in evidence_rows(report.get("noncurrent_delete_markers", [])):
+        if row.keys() != {"object_key", "version_id"}:
+            raise ValueError("invalid S3 noncurrent delete marker")
+        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
+        if ref[0] not in heads or ref in identities or ref in deleted:
+            raise ValueError("inconsistent S3 noncurrent delete marker")
+        deleted.add(ref)
     count = report["delete_marker_count"]
-    if (
-        type(count) is not int
-        or count < deleted
-        or (count and not heads)
-        or not keys.issubset(heads)
-    ):
+    if type(count) is not int or count != len(deleted) or not keys.issubset(heads):
         raise ValueError("incomplete S3 latest version evidence")
 
 

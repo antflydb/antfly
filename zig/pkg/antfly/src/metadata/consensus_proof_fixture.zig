@@ -40,14 +40,16 @@ pub fn signer(root: signing.State) !signing.PqIdentity {
 
 /// A fresh root enrolls the physical identity before the administrative PQ upgrade.
 pub fn enrollment(alloc: std.mem.Allocator, incarnation: [32]u8, node_id: u64, store_id: u64, root: signing.State, hybrid: bool) ![]u8 {
-    var identity: enroll.Identity = .{ .metadata_incarnation = incarnation, .node_id = node_id, .store_id = store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
-    if (!hybrid) return std.json.Stringify.valueAlloc(alloc, try enroll.Request.sign(identity, root.seed), .{});
+    if (hybrid) return hybridEnrollment(alloc, incarnation, node_id, store_id, root, null);
+    const identity: enroll.Identity = .{ .metadata_incarnation = incarnation, .node_id = node_id, .store_id = store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+    return std.json.Stringify.valueAlloc(alloc, try enroll.Request.sign(identity, root.seed), .{});
+}
+
+pub fn hybridEnrollment(alloc: std.mem.Allocator, incarnation: [32]u8, node_id: u64, store_id: u64, root: signing.State, prior: ?u128) ![]u8 {
+    const identity: enroll.Identity = .{ .metadata_incarnation = incarnation, .node_id = node_id, .store_id = store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
     const pq = try signer(root);
-    identity.pq_key_id = pq.key_id;
-    var request = try enroll.Request.sign(identity, root.seed);
-    const public = std.fmt.bytesToHex(try publicKey(root), .lower);
-    const signature = std.fmt.bytesToHex(try pq.sign(&try identity.digest(), enroll.pq_context), .lower);
-    request.mldsa87 = .{ .public_key = &public, .signature = &signature };
+    var proof: enroll.HybridProof = undefined;
+    const request = try proof.signWithReplacement(identity, root, &pq, prior);
     try request.validate();
     return std.json.Stringify.valueAlloc(alloc, request, .{});
 }

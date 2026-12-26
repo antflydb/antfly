@@ -1392,6 +1392,31 @@ def test_overlapping_prefixes_bind_provider_versions(
             version_id="deleted", delete_marker=True
         ),
         lambda r: r.update(delete_marker_count=-1),
+        lambda r: r.update(delete_marker_count=1),
+        lambda r: r.update(noncurrent_delete_markers=None),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/backup", version_id="pinned")
+            ],
+        ),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/unknown", version_id="m")
+            ],
+        ),
+        lambda r: r.update(
+            delete_marker_count=2,
+            noncurrent_delete_markers=[dict(object_key="vault/backup", version_id="m")]
+            * 2,
+        ),
+        lambda r: r.update(
+            delete_marker_count=1,
+            noncurrent_delete_markers=[
+                dict(object_key="vault/backup", version_id="m", delete_marker=False)
+            ],
+        ),
         lambda r: r.pop("pending_multipart_uploads"),
         lambda r: r.update(pending_multipart_uploads=False),
         lambda r: r.update(pending_multipart_uploads=1),
@@ -1512,6 +1537,50 @@ def test_overlapping_inventories_require_complete_history(
         ]
 
 
+@pytest.mark.parametrize("change", [None, "missing", "replacement", "same_as_head"])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_overlapping_s3_historical_markers(inventories, tmp_path, change, deleted):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == "s3")
+    scope = deepcopy(parent)
+    scope.update(id="nested", report="nested.json", inventory="nested.inventory")
+    plan["scopes"].append(scope)
+    report = reports["s3"]
+    if deleted:
+        report["latest_versions"][0].update(version_id="latest", delete_marker=True)
+    report.update(
+        delete_marker_count=2 + int(deleted),
+        noncurrent_delete_markers=[
+            dict(object_key="vault/backup", version_id=version)
+            for version in ("older", "recent")
+        ],
+    )
+    nested = reports["nested"] = deepcopy(report)
+    inventory = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    inventory["prefix"] = scope["scope"]["prefix"] = nested["prefix"] = "vault/b"
+    raw = json.dumps(inventory).encode()
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = nested["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    markers = nested["noncurrent_delete_markers"]
+    markers.reverse()
+    if change == "missing":
+        markers.pop()
+        nested["delete_marker_count"] -= 1
+    elif change == "replacement":
+        markers[0]["version_id"] = "different"
+    elif change == "same_as_head":
+        markers[0]["version_id"] = nested["latest_versions"][0]["version_id"]
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == (
+        evidence.CLEAR if change is None else evidence.UNVERIFIED
+    )
+    assert ("dependency_manifest" in result) == (change is None)
+    if change in ("missing", "replacement"):
+        assert result["fleet"]["unverified_scopes"] == ["s3", "nested"]
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
     plan, reports, write, now = inventories
@@ -1543,6 +1612,7 @@ def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
         ("soft_deleted", {"bucket_created_at": "2026-03-02T00:00:00Z"}, {}, True),
         ("soft_deleted", {"bucket_metageneration": "4"}, {}, True),
         ("soft_deleted", {}, {"state": "noncurrent"}, True),
+        ("soft_deleted", {}, {"deleted_at": "2026-05-03T09:00:00Z"}, True),
         ("soft_deleted", {}, {"metageneration": "6"}, True),
         ("soft_deleted", {}, {"size_bytes": 1025}, True),
         ("soft_deleted", {}, {"generation": "13", "size_bytes": 1025}, True),
@@ -3386,6 +3456,68 @@ def describe_managed_table(table, generation):
         )
 
 
+def test_managed_directory_reconciles_reused_retained_field_envelope(
+    inventories, tmp_path
+):
+    from recovery import managed
+
+    plan, reports, write, now = inventories
+    local = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    directory = tmp_path / "live"
+    files = directory / "embedded/tables"
+    files.mkdir(parents=True)
+    version = "11" * 16
+    (files / f"1-{version}.aflite").touch()
+    (files / "1.aflite").touch()
+    active = deepcopy(reports["s3"]["copies"][0]["managed_tables"][0])
+    describe_managed_table(active, 1)
+    prior = deepcopy(active)
+    prior.update(
+        role="retired",
+        version=None,
+        presence="file",
+        reclaim_plan_sha256=None,
+        envelope_sha256="dd" * 32,
+        file_wrapping_key_id="previous",
+    )
+    pair = prior["key_dependencies"]
+    pair["file"]["key_reference"] = "previous"
+    pair["file_envelope_sha256"] = prior["envelope_sha256"]
+    receipt = dict(
+        version=1,
+        directory=str(directory),
+        generation=managed._generation(directory).digest.hex(),
+        ordinary_tables=[],
+        tables=dict(
+            documents=dict(active=active, retired=[prior], table_id=1, version=version)
+        ),
+    )
+
+    def reconcile():
+        raw = json.dumps(receipt).encode()
+        (tmp_path / "managed.json").write_bytes(raw)
+        local["managed_directories"] = [
+            dict(
+                directory="live",
+                receipt="managed.json",
+                sha256=hashlib.sha256(raw).hexdigest(),
+                tables=dict(documents=active["policy_id"]),
+            )
+        ]
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    # Retiring the old file wrapper is blocked even though the field
+    # envelope was preserved unchanged across the cutover.
+    assert reconcile()["status"] == evidence.DEPENDENCY
+    prior["field_wrapping_key_id"] = pair["field"]["key_reference"] = "other"
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+    pair["field_envelope_sha256"] = "fe" * 32
+    assert reconcile()["status"] == evidence.DEPENDENCY
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -3393,6 +3525,10 @@ def describe_managed_table(table, generation):
         "file",
         "field",
         "missing-layer",
+        "shared-file",
+        "shared-field",
+        "shared-role",
+        "shared-owner",
         "managed-generation",
         "file_id",
         "policy_id",
@@ -3442,7 +3578,7 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         )
         return evidence.reconcile(write(), lambda: now)
 
-    if change == "managed-generation":
+    if change == "managed-generation" or change.startswith("shared-"):
         local["key_dependency"] = remote["key_dependency"] = dict(
             version=1,
             revision=1,
@@ -3463,6 +3599,46 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
             local["tables"][-i].update(table)
     # S3 storage encryption is independent of the archive's wrapping keys.
     assert reconcile()["status"] == evidence.CLEAR
+    if change.startswith("shared-"):
+        # Independent archive streams can contain the same authenticated
+        # inner envelopes even when the backup stream key has changed.
+        item["sha256"] = local["expected_sha256"] = "fa" * 32
+        local["object_id"] = "fb" * 16
+        local["wrapping_key_id"] = "other"
+        local["key_dependency"] = dict(
+            remote["key_dependency"], member=local["object_id"], key_reference="other"
+        )
+        assert reconcile()["status"] == evidence.CLEAR
+        table = local["tables"][0]
+        pair = table["key_dependencies"]
+        if change == "shared-role":
+            pair["file_envelope_sha256"] = pair["field_envelope_sha256"]
+        elif change == "shared-owner":
+            describe_managed_table(table, 3)
+            table["key_dependencies"]["field_envelope_sha256"] = pair[
+                "field_envelope_sha256"
+            ]
+        else:
+            role = change.removeprefix("shared-")
+            table[role + "_wrapping_key_id"] = pair[role]["key_reference"] = "previous"
+            digest = role + "_envelope_sha256"
+            original = pair[digest]
+            pair[digest] = "fc" * 32
+            # Rewrapping just this role can preserve the other envelope.
+            assert reconcile()["status"] == evidence.DEPENDENCY
+            pair[digest] = original
+        result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+        assert "dependency_manifest" not in result
+        if change in ("shared-file", "shared-field"):
+            previous = next(
+                k for k in result["fleet"]["keys"] if k["key"] == "previous"
+            )
+            assert previous["dependencies"] == [
+                dict(scope_id="local", ref="offline", format="managed_afe")
+            ]
+        return
     if change == "managed-generation":
         for copy, tables in ((local, "tables"), (remote, "managed_tables")):
             outer = copy.pop("key_dependency")
@@ -3822,10 +3998,17 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
                 )["envelope_cipher"] = "aes256-gcm"
             revision = 1
             if role in ("primary_file", "primary_field"):
+                wrapper["envelope_sha256"] = (
+                    "ac" * 32 if role == "primary_file" else "ad" * 32
+                )
                 native_scope, native_role, member = primary_identity(primary, role)
                 if role == "primary_file":
                     revision = 2
             elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+                wrapper["envelope_sha256"] = hashlib.sha256(role.encode()).hexdigest()
+                wrapper["store_id"] = hashlib.sha256(
+                    wrapper["path"].encode()
+                ).hexdigest()[:32]
                 native_scope, native_role = (
                     "antfly/directory-primary-key/v1",
                     "directory",
@@ -7434,6 +7617,7 @@ def pin_gcs_recovery(
         },
         object=source["name"],
         generation=source["generation"],
+        state=source["state"],
         metageneration=source["metageneration"],
         kms_key_name=source["kms_key_name"],
         archive=archive,
@@ -11528,7 +11712,18 @@ def test_snapshot_mount_rechecks_artifact(
 @pytest.mark.parametrize("ordinary", [True, False])
 @pytest.mark.parametrize(
     "fault",
-    [None, "changed", "moved", "missing", "unlisted_lock", "missing_tree", "domain"],
+    [
+        None,
+        "changed",
+        "moved",
+        "missing",
+        "unlisted_lock",
+        "missing_tree",
+        "domain",
+        "wrapper_digest",
+        "wrapper_location",
+        "partial_wrappers",
+    ],
 )
 @pytest.mark.parametrize("restored", [True, False])
 def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
@@ -11576,6 +11771,19 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
         (target.parent / "writer.lock").touch()
     elif fault == "missing_tree":
         (root / "snapshots").rmdir()
+    from recovery.key_dependency import RAFT_STATE_LOCAL_ROLES, apply_group_key_path
+
+    locations = dict(RAFT_STATE_LOCAL_ROLES, apply_group=apply_group_key_path(7))
+    wrappers = [
+        dict(role=role, path=path, envelope_sha256=envelopes[root / path])
+        for role, path in locations.items()
+    ]
+    if fault == "wrapper_digest":
+        wrappers[0]["envelope_sha256"] = "aa" * 32
+    elif fault == "wrapper_location":
+        wrappers[0]["path"] = wrappers[1]["path"]
+    elif fault == "partial_wrappers":
+        wrappers.pop()
     pins = evidence.SnapshotPaths()
     pins.register(
         root.parent,
@@ -11585,7 +11793,7 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
             sha256=tree.hexdigest(),
             descriptor=dict(group=7),
         ),
-        dict(files=len(contents)),
+        dict(files=len(contents), wrappers=wrappers),
     )
     args = ({root: "local"}, {"local"} if restored else set(), envelopes)
     # An empty directory contributes no member to a physical generation.
@@ -17100,7 +17308,7 @@ def test_rolling_quepaxa_catalog_binds_live_owners_to_cut(voter_plan, rolling_pl
 def test_rolling_gate_replays_approved_placement_floor(
     voter_plan, rolling_plan, backend, between, after_handoff
 ):
-    from recovery.rolling import require_restart_ready
+    from recovery.rolling import prepare_restart
     from types import SimpleNamespace
 
     _, _, document, reconcile = rolling_plan
@@ -17131,8 +17339,8 @@ def test_rolling_gate_replays_approved_placement_floor(
 
     mounted = deepcopy(live.get("data_checkpoints"))
 
-    def check(prior, data_receipt=voters[count - 1]):
-        return require_restart_ready(
+    def prepare(prior, data_receipt=voters[count - 1]):
+        return prepare_restart(
             step,
             pin,
             voter=next_voter,
@@ -17149,7 +17357,17 @@ def test_rolling_gate_replays_approved_placement_floor(
             else None,
         )
 
-    assert check(prior) == live
+    def check(*args, **kwargs):
+        return prepare(*args, **kwargs)[0]
+
+    sample, capture = prepare(prior)
+    assert sample == live
+    if backend == "quepaxa":
+        checkpoints = voters[count]["restart"]["data_checkpoints"]
+        assert capture.during(checkpoints["during"]) == checkpoints["during"]
+        assert capture.after(checkpoints["after"]) == checkpoints["after"]
+    else:
+        assert capture is None
     if backend == "quepaxa":
         original = mounted["2"]["17"]
         mounted["2"]["17"] = _checkpoint(10 * (count + 1), prefix=b"x")

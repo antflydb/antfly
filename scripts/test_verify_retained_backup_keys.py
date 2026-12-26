@@ -35,7 +35,7 @@ from recovery import (
 from recovery.key_dependency import require_descriptors
 from recovery import retained_dependencies as retained_model
 from recovery.index_controls import SOURCE_CONTROL_NAMES
-from recovery.key_dependency import cohort_identity, snapshot_identity
+from recovery.key_dependency import cohort_identity, primary_identity, snapshot_identity
 
 
 @pytest.fixture(autouse=True)
@@ -3749,6 +3749,7 @@ PRIMARY_SUITES = {
     ("scenario", "exit_code", "expected"),
     [
         ("uses_old_field_key", 1, "requires_key"),
+        ("authenticated_envelopes", 1, "requires_key"),
         *[
             case
             for name in PRIMARY_SUITES
@@ -3791,6 +3792,25 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
         primary_file=dict(wrapping_key_id="new", cipher="aes256-gcm"),
         primary_field=dict(wrapping_key_id="old", cipher="aes256-gcm"),
     )
+    if scenario == "authenticated_envelopes":
+        for role, field in PRIMARY_SUITES.values():
+            report[role][field] = "aes256-gcm"
+        for role in ("primary_file", "primary_field"):
+            scope, kind, member = primary_identity(identity, role)
+            report[role].update(
+                envelope_sha256=("a1" if kind == "file" else "b2") * 32,
+                key_dependency=dict(
+                    version=1,
+                    scope=scope,
+                    member=member,
+                    role=kind,
+                    revision=2 if kind == "file" else 1,
+                    key_reference=report[role]["wrapping_key_id"],
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
     if scenario == "changed_primary_identity":
         report["file_id"] = "ef" * 16
     if scenario == "missing_field_wrapper":
@@ -3852,6 +3872,12 @@ def test_managed_primary_retirement_checks_file_and_field_wrappers(
                 }
         return
     assert result.get("reason", result["status"]) == expected
+    if scenario == "authenticated_envelopes":
+        require_descriptors(result)
+        for wrapper in result["wrappers"]:
+            assert (
+                wrapper["envelope_sha256"] == report[wrapper["role"]]["envelope_sha256"]
+            )
     if exit_code == 1:
         assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
             "new",

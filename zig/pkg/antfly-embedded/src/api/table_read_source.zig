@@ -61,6 +61,48 @@ pub const RelationalReadView = @import("../storage/relational_read_view.zig").Vi
 /// Backpressure-aware byte sink for NDJSON scans. `start` is invoked exactly
 /// once after routing proves the table exists and before the first byte (also
 /// for an empty result). A write error aborts storage iteration immediately.
+/// One response budget across every owner and transport chunk. Keep ordinary
+/// document scans streaming. Typed rows and authorized pages are bounded.
+pub const ScanResponseCapture = struct {
+    alloc: std.mem.Allocator,
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    max_bytes: usize,
+
+    pub fn init(alloc: std.mem.Allocator, opts: db_types.ScanOptions) ScanResponseCapture {
+        return .{ .alloc = alloc, .max_bytes = if (opts.isRelational() or opts.row_policy_principal_proof.len != 0) 16 * 1024 * 1024 else std.math.maxInt(usize) };
+    }
+
+    pub fn deinit(self: *ScanResponseCapture) void {
+        self.bytes.deinit(self.alloc);
+    }
+
+    pub fn publish(self: *ScanResponseCapture, downstream: ScanStreamSink) !void {
+        try downstream.start();
+        if (self.bytes.items.len != 0) try downstream.write(self.bytes.items);
+    }
+
+    pub fn append(self: *ScanResponseCapture, bytes: []const u8) !void {
+        // Check before growing or copying, including for oversized first chunks.
+        if (bytes.len > self.max_bytes -| self.bytes.items.len) return error.RelationalRowsOutputBudgetExceeded;
+        try self.bytes.appendSlice(self.alloc, bytes);
+    }
+
+    pub fn finish(self: *ScanResponseCapture) !ScanResponse {
+        return .{ .ndjson = try self.bytes.toOwnedSlice(self.alloc) };
+    }
+
+    pub fn sink(self: *ScanResponseCapture) ScanStreamSink {
+        return .{ .context = self, .start_fn = start, .write_fn = write };
+    }
+
+    fn start(_: ?*anyopaque) anyerror!void {}
+
+    fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *ScanResponseCapture = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
+        try self.append(bytes);
+    }
+};
+
 pub const ScanStreamSink = @import("../runtime_scan_sink.zig").ScanStreamSink;
 
 pub const ContentHashEntry = struct {

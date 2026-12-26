@@ -115,7 +115,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_catalog_sample,
         stable_voter_reports,
     )
-    from recovery.rolling import require_restart_ready
+    from recovery.rolling import prepare_restart
     from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -3186,7 +3186,7 @@ class ThreeByThreeBackupCluster:
         )
 
     def metadata_snapshots(
-        self, *, request_timeout_s: float = 1.0
+        self, *, request_timeout_s: float = 1.0, annotate_names: bool = True
     ) -> list[dict | None]:
         observations: list[dict] = [
             {"node_id": index + 1, "elapsed_ms": 0, "error": None}
@@ -3196,19 +3196,34 @@ class ThreeByThreeBackupCluster:
         def fetch(index: int) -> dict | None:
             started = time.monotonic()
             try:
-                snapshot = self.metadata_snapshot(
-                    index, request_timeout_s=request_timeout_s
-                )
-                observations[index]["elapsed_ms"] = round(
-                    (time.monotonic() - started) * 1000, 1
-                )
+                # Physical membership checks need only the authoritative
+                # metadata endpoints. Avoid probing every gateway while a
+                # replica is offline or replaying a checkpoint.
+                if annotate_names:
+                    snapshot = self.metadata_snapshot(
+                        index, request_timeout_s=request_timeout_s
+                    )
+                else:
+                    response = self.metadata_snapshot_response(
+                        index, request_timeout_s=request_timeout_s
+                    )
+                    if response.status_code in (502, 503, 504):
+                        observations[index]["error"] = f"HTTP {response.status_code}"
+                        return None
+                    assert response.status_code == 200, response.status_code
+                    snapshot = _check_response(response)
                 return snapshot
             except (AssertionError, requests.RequestException, ValueError) as exc:
+                if not annotate_names and not isinstance(
+                    exc, (requests.ConnectionError, requests.Timeout)
+                ):
+                    raise
+                observations[index]["error"] = f"{type(exc).__name__}: {exc}"
+                return None
+            finally:
                 observations[index]["elapsed_ms"] = round(
                     (time.monotonic() - started) * 1000, 1
                 )
-                observations[index]["error"] = f"{type(exc).__name__}: {exc}"
-                return None
 
         snapshots = list(
             self._metadata_probe_executor.map(
@@ -7393,6 +7408,7 @@ def _check_vector_probes(
 
     if apis is None:
         apis = cluster.data_api_urls
+    logs = getattr(cluster, "data_log_paths", ())
     for api in apis:
         for name, vector, expected in probes:
             observations = []
@@ -7402,8 +7418,7 @@ def _check_vector_probes(
             ):
                 pytest.fail(
                     f"{api} {name} {fixture_seed=} rank, previous winner, scores "
-                    f"{observations[-8:]}\n"
-                    f"{cluster.debug_logs()}"
+                    f"{observations[-8:]}, replay={[_replay_observation(path) for path in logs]}"
                 )
 
 
@@ -7962,6 +7977,116 @@ def test_local_recovery_reads_refresh_service_identity(monkeypatch):
     assert attempts == [("a", "first"), ("a", "retry"), ("b", "next-row")]
 
 
+def _replay_observation(path, offset=0):
+    """Report replica progress without returning document keys or log payloads."""
+    counts = {}
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if b"QuePaxa follower stopped group=" in line:
+                event = "follower_stopped"
+            elif b"err=ApplicationRecoveryRequired" in line:
+                event = "recovery_required"
+            elif b"antfly_stall_owner_open " in line and b" phase=begin " in line:
+                event = (
+                    "historical_open"
+                    if b" historical_apply=true " in line
+                    else "serving_open"
+                )
+            elif b"antfly_stall_owner_close " in line and b" phase=begin " in line:
+                event = "owner_close"
+            elif b"antfly_stall_point " in line:
+                event = "point_error"
+                for phase in ("owner_admission", "read_barrier", "kernel_lookup"):
+                    if f" phase={phase} ".encode() in line:
+                        event = phase
+                        break
+            elif b"data raft owner retry " in line:
+                event = "owner_retry"
+                for flag in ("refresh", "contended", "same_group"):
+                    if f" {flag}=true ".encode() in line:
+                        counts[flag] = counts.get(flag, 0) + 1
+            elif b"data raft document apply deferred " in line:
+                event = "apply_deferred"
+                if match := re.search(rb" index=([0-9]{1,20}) ", line):
+                    index = int(match[1])
+                    counts.setdefault("first_deferred_index", index)
+                    counts["last_deferred_index"] = index
+            elif (
+                b"public table query read failed " in line
+                and b"EnrichmentRetryInProgress" in line
+            ):
+                event = "enrichment_pending"
+            elif b"dense replay target advance deferred " in line:
+                event = "dense_pending"
+                if match := re.search(
+                    rb" indexed=([0-9]{1,20}) expected_docs=([0-9]{1,20})\b", line
+                ):
+                    counts["last_indexed"], counts["last_expected"] = map(
+                        int, match.groups()
+                    )
+            elif b"artifact publication admission deferred " in line:
+                event = "publication_deferred"
+            elif b"artifact publication rejected " in line:
+                event = "publication_rejected"
+            else:
+                continue
+            counts[event] = counts.get(event, 0) + 1
+    return counts
+
+
+def test_replay_observation_excludes_old_attempts_and_private_data(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(b"warning: QuePaxa follower stopped group=old\n")
+    offset = path.stat().st_size
+    with path.open("ab") as log:
+        for index in (21, 34):
+            log.write(
+                f"data raft document apply deferred group_id=7 index={index} table=private\n".encode()
+            )
+        log.write(
+            b"dense replay target advance deferred index=private indexed=64 expected_docs=96\n"
+        )
+        log.write(
+            b"public table query read failed table=private err=error.EnrichmentRetryInProgress\n"
+        )
+        log.write(
+            b"antfly_stall_owner_open historical_apply=true phase=begin at_ns=1\n"
+        )
+        log.write(
+            b"antfly_stall_owner_open historical_apply=false phase=begin at_ns=2\n"
+        )
+        log.write(b"antfly_stall_owner_close phase=begin at_ns=3\n")
+        log.write(b"antfly_stall_point phase=owner_admission err=private\n")
+        log.write(b"antfly_stall_point phase=private err=private\n")
+        log.write(
+            b"data raft owner retry table=private refresh=true contended=false same_group=true owner=private\n"
+        )
+        log.write(b"artifact publication rejected mode=private\n")
+        log.write(b"warning: QuePaxa follower stopped group=4 err=private\xff\n")
+        log.write(b"warning: failed err=ApplicationRecoveryRequired\n")
+    assert _replay_observation(path, offset) == {
+        "apply_deferred": 2,
+        "first_deferred_index": 21,
+        "last_deferred_index": 34,
+        "historical_open": 1,
+        "serving_open": 1,
+        "owner_close": 1,
+        "owner_admission": 1,
+        "point_error": 1,
+        "owner_retry": 1,
+        "refresh": 1,
+        "same_group": 1,
+        "dense_pending": 1,
+        "enrichment_pending": 1,
+        "last_indexed": 64,
+        "last_expected": 96,
+        "publication_rejected": 1,
+        "follower_stopped": 1,
+        "recovery_required": 1,
+    }
+
+
 def _assert_local_rows_at(
     cluster,
     snapshot,
@@ -7973,6 +8098,7 @@ def _assert_local_rows_at(
     consistency="stale",
     rosters=None,
     timeout_s=30,
+    replay_logs=None,
 ):
     table_id, groups = topology
     assert snapshot is not None
@@ -7994,6 +8120,8 @@ def _assert_local_rows_at(
         for index, data_url in enumerate(urls):
             if voters is not None and index not in voters:
                 continue
+            log = replay_logs[data_url] if replay_logs else None
+            start = log.stat().st_size if log else 0
             for key, expected in documents.items():
                 group = group_by_key[key]
                 if (
@@ -8039,11 +8167,11 @@ def _assert_local_rows_at(
                     observations[reason] = observations.get(reason, 0) + 1
                     return False
 
-                assert wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25), (
-                    f"group {group} row {key!r} unavailable ({consistency}) at {data_url}, "
-                    f"observations={observations}\n"
-                    f"{cluster.debug_logs()}"
-                )
+                if not wait_until(row_matches, timeout_s=timeout_s, interval_s=0.25):
+                    pytest.fail(
+                        f"group {group} row unavailable ({consistency}) at {data_url}, "
+                        f"observations={observations}, replay={_replay_observation(log, start) if log else None}"
+                    )
 
 
 @pytest.mark.parametrize("three_by_three_backup_cluster", [True], indirect=True)
@@ -8808,19 +8936,26 @@ def test_encrypted_quepaxa_generated_replacement(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "kind", ["generated", "chunked", "leann", "mixed", "mixed-buffer"]
-)
-@pytest.mark.parametrize(
-    "backend",
+    "backend,kind",
     [
-        "raft",
         pytest.param(
-            "quepaxa",
+            backend,
+            kind,
             marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
                 reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
             ),
-        ),
+        )
+        for backend in ("raft", "quepaxa")
+        for kind in (
+            "generated",
+            "chunked",
+            "leann",
+            "mixed",
+            "mixed-buffer",
+            "mixed-cold",
+        )
+        if backend == "quepaxa" or kind != "mixed-cold"
     ],
 )
 def test_encrypted_vector_lost_volume(
@@ -8937,6 +9072,11 @@ def _run_vector_replacement(
                     disks,
                     chained=chained,
                 )
+            if backend == "quepaxa":
+                for path in cluster.data_log_paths:
+                    replay = _replay_observation(path)
+                    assert not replay.get("follower_stopped"), replay
+                    assert not replay.get("recovery_required"), replay
         finally:
             cluster.stop()
         assert provider.stats() == cut
@@ -9019,8 +9159,105 @@ def _restart_pending_handoff(
     return admitted
 
 
+def _membership_observation(snapshots, group, voters):
+    """Keep endpoint and voter gaps distinct without logging application data."""
+    fields = (
+        "local_voter",
+        "voter_set_known",
+        "voter_count",
+        "joint_consensus",
+        "transition_pending",
+        "relocation_generation",
+        "local_leader",
+        "raft_term",
+        "raft_membership_index",
+        "raft_applied_index",
+    )
+    observations = []
+    for snapshot in snapshots:
+        if not snapshot:
+            observations.append("unavailable")
+            continue
+        reports = {node: [] for node in sorted(voters)}
+        for store in snapshot.get("stores", []):
+            node = store.get("store_id")
+            if node not in reports:
+                continue
+            for row in store.get("group_statuses", []):
+                if row.get("group_id") == group:
+                    reports[node].append(
+                        {
+                            key: row[key]
+                            for key in fields
+                            if type(row.get(key)) in (int, bool)
+                        }
+                    )
+        observations.append(reports)
+    return observations
+
+
+def test_membership_observation_keeps_endpoint_and_voter_gaps_separate():
+    report = {
+        "group_id": 17,
+        "local_voter": True,
+        "raft_applied_index": 23,
+        "payload": "private",
+        "voter_count": "malformed",
+    }
+    snapshot = {
+        "stores": [
+            {"store_id": 4, "group_statuses": [report, {"group_id": 18}]},
+            {"store_id": 6, "group_statuses": [report]},
+        ]
+    }
+    assert _membership_observation([snapshot, None], 17, {4, 5}) == [
+        {4: [{"local_voter": True, "raft_applied_index": 23}], 5: []},
+        "unavailable",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [(503, None), ("timeout", None), (401, AssertionError), ("malformed", ValueError)],
+)
+def test_membership_snapshot_needs_no_public_gateway(failure, expected_error):
+    from types import SimpleNamespace
+
+    def read(index, *, request_timeout_s):
+        assert request_timeout_s == 5
+        if index and failure == "timeout":
+            raise requests.ReadTimeout()
+        response = requests.Response()
+        response.status_code = failure if index and isinstance(failure, int) else 200
+        response._content = (
+            b"{" if index and failure == "malformed" else b'{"stores":[]}'
+        )
+        return response
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        cluster = SimpleNamespace(
+            metadata_admin_urls=["first", "second"],
+            _metadata_probe_executor=executor,
+            metadata_snapshot_response=read,
+        )
+        sample = partial(
+            ThreeByThreeBackupCluster.metadata_snapshots,
+            cluster,
+            request_timeout_s=5,
+            annotate_names=False,
+        )
+        if expected_error:
+            with pytest.raises(expected_error):
+                sample()
+            return
+        observed = sample()
+        assert observed == [{"stores": []}, None]
+        assert cluster.last_metadata_snapshots == observed
+        assert cluster.last_metadata_snapshot_observations[1]["error"]
+
+
 def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, chained):
-    mixed = kind in ("mixed", "mixed-buffer")
+    mixed = kind in ("mixed", "mixed-buffer", "mixed-cold")
     assert mixed or kind in ("generated", "leann", "chunked")
     chunked = kind == "chunked"
     generated = kind != "leann"
@@ -9136,6 +9373,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             [cluster.data_urls[n - 4] for n in voters],
             topology,
             expected,
+            replay_logs=dict(
+                zip(cluster.data_urls, cluster.data_log_paths, strict=True)
+            ),
             # Cold replicas replay both projection streams before local reads.
             timeout_s=120 if mixed and cluster.backend == "quepaxa" else 30,
         )
@@ -9549,7 +9789,11 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
 
     def admitted():
         cluster.assert_processes_alive(offline_data=(outgoing - 4,) if outage else ())
-        snapshots = cluster.metadata_snapshots()
+        # Use the same allowance as the rolling placement audit for a
+        # linearizable catalog read during checkpoint replay.
+        snapshots = cluster.metadata_snapshots(
+            request_timeout_s=5, annotate_names=False
+        )
         if not all(s and roster(s) == successors for s in snapshots):
             return False
         if cluster.backend == "raft":
@@ -9578,9 +9822,11 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
 
     if not wait_until(admitted, timeout_s=90):
         status = requests.get(url, headers=internal_service_headers(), timeout=5)
-        observed = [roster(s) if s else None for s in cluster.metadata_snapshots()]
+        snapshots = cluster.last_metadata_snapshots
+        observed = [roster(s) if s else None for s in snapshots]
+        reports = _membership_observation(snapshots, group, successors)
         pytest.fail(
-            f"expected {successors}, observed {observed}, shutdown={status.text[:600]}\n"
+            f"expected {successors}, observed {observed}, reports={reports}, shutdown={status.text[:600]}\n"
             f"{cluster.debug_logs()}"
         )
     if cluster.backend == "quepaxa":
@@ -9692,7 +9938,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             proc.wait(timeout=10)
             audit(node)
         # Rejoin the survivor that missed the overwrite under the new roster.
-        if mixed and cluster.backend == "quepaxa":
+        if mixed and cluster.backend == "quepaxa" and kind != "mixed-cold":
             # Establish the updated cut on the cold majority before the
             # stale voter starts proposing work from its earlier checkpoint.
             cluster.restart_crashed_nodes(
@@ -9713,9 +9959,19 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         # placement when both index families have to recover together.
         rollout_timeout = 90 if mixed and cluster.backend == "quepaxa" else 30
         for node in [incoming, *sorted(successors - {incoming} - rotated.keys())]:
-            assert wait_until(admitted, timeout_s=rollout_timeout), cluster.debug_logs()
+            assert wait_until(admitted, timeout_s=rollout_timeout), (
+                _membership_observation(
+                    cluster.last_metadata_snapshots, group, successors
+                ),
+                cluster.debug_logs(),
+            )
             rotate(node, successors, docs | fresh)
-            assert wait_until(admitted, timeout_s=rollout_timeout), cluster.debug_logs()
+            assert wait_until(admitted, timeout_s=rollout_timeout), (
+                _membership_observation(
+                    cluster.last_metadata_snapshots, group, successors
+                ),
+                cluster.debug_logs(),
+            )
             assert check(successors, docs | fresh) == updated
             assert provider.stats() == cut
         assert rotated.keys() == successors
@@ -17613,6 +17869,43 @@ def _roll_audited_voters(
     assert reason in blocked["fleet"]["voter_recovery"]["reason"]
 
 
+def _sample_rolling_placement(cluster, name, groups, stopped=None):
+    snapshots = cluster.metadata_snapshots(request_timeout_s=5, annotate_names=False)
+    assert len(snapshots) == len(cluster.metadata_admin_urls)
+    # Discard the entire attempt on transport failure. The next observation
+    # must independently prove every placement and all voter reports.
+    if any(snapshot is None for snapshot in snapshots):
+        return None
+    try:
+        return stable_catalog_sample(
+            name, groups, snapshots, backend=cluster.backend, offline=stopped
+        )
+    except VoterReportsPending:
+        return None
+
+
+def test_rolling_placement_discards_partial_samples(monkeypatch):
+    from types import SimpleNamespace
+
+    attempts = iter((({"v": 1}, None), (None, {"v": 1}), ({"v": 2}, {"v": 2})))
+    cluster = SimpleNamespace(
+        metadata_admin_urls=["first", "second"],
+        backend="quepaxa",
+        metadata_snapshots=lambda **_: list(next(attempts)),
+    )
+
+    def verify(name, groups, snapshots, *, backend, offline):
+        assert snapshots == [{"v": 2}, {"v": 2}]
+        assert offline == 7 and backend == "quepaxa"
+        raise ValueError("conflicting voter reports")
+
+    monkeypatch.setitem(globals(), "stable_catalog_sample", verify)
+    for _ in range(2):
+        assert _sample_rolling_placement(cluster, "cluster", {}, 7) is None
+    with pytest.raises(ValueError, match="conflicting voter reports"):
+        _sample_rolling_placement(cluster, "cluster", {}, 7)
+
+
 def _roll_recovered_voters(
     cluster,
     table,
@@ -17648,16 +17941,7 @@ def _roll_recovered_voters(
     groups = {str(group): {"voters": order, "quorum": 2}}
 
     def observe_placement(stopped=None):
-        snapshots = cluster.metadata_snapshots(request_timeout_s=5)
-        assert len(snapshots) == len(cluster.metadata_admin_urls)
-        try:
-            return stable_catalog_sample(
-                name, groups, snapshots, backend=cluster.backend, offline=stopped
-            )
-        except VoterReportsPending:
-            # A heartbeat may omit a store's group reports. Discard the
-            # entire sample, never combine reports across observations.
-            return None
+        return _sample_rolling_placement(cluster, name, groups, stopped)
 
     def observe_membership(stopped=None, *, catch_up=None, floor=0):
         observed = observe_placement(stopped)
@@ -17756,7 +18040,8 @@ def _roll_recovered_voters(
         sample = wait_until(observe, timeout_s=timeout)
         assert sample is not None, (
             f"{cluster.backend} group {group} has no stable membership sample "
-            f"during {phase} after {timeout}s"
+            f"during {phase} after {timeout}s "
+            f"{_membership_observation(cluster.last_metadata_snapshots, group, nodes)}"
         )
         return sample
 
@@ -17872,7 +18157,7 @@ def _roll_recovered_voters(
                 processes=processes(),
             )
 
-        sample = require_restart_ready(
+        sample, capture = prepare_restart(
             step,
             voter_plan["rolling"][name],
             voter=str(node),
@@ -17917,8 +18202,13 @@ def _roll_recovered_voters(
         )
         checkpoint_fields = {}
         if not raft:
+            assert capture is not None
             checkpoint_fields["data_checkpoints"] = dict(
-                before=sample["data_checkpoints"], during=data_sample(str(node))
+                before=sample["data_checkpoints"],
+                during=require_sample(
+                    lambda: capture.during(data_sample(str(node))),
+                    f"durable survivor catch-up during outage of {node}",
+                ),
             )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
@@ -17929,7 +18219,9 @@ def _roll_recovered_voters(
         )
         assert after_digest == observed_membership
         if not raft:
-            checkpoint_fields["data_checkpoints"]["after"] = data_sample()
+            checkpoint_fields["data_checkpoints"]["after"] = require_sample(
+                lambda: capture.after(data_sample()), f"durable catch-up of {node}"
+            )
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)

@@ -426,6 +426,7 @@ FOCUSED = {
                 "quepaxa-leann",
                 "quepaxa-mixed",
                 "quepaxa-mixed-buffer",
+                "quepaxa-mixed-cold",
                 "quepaxa-chunked",
             ),
             "test_encrypted_raft_replacement_voter": (

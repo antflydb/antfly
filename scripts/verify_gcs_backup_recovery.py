@@ -29,6 +29,7 @@ from recovery.drills import (
     VerificationError,
 )
 from recovery.gcp import GoogleReader
+from recovery.gcs_inventory import generation_state
 from recovery.retirement_targets import KMS_KEY, NUMBER
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
@@ -91,6 +92,8 @@ def verify(args):
             "GCS object identity, size or KMS key differs from inventory"
         )
 
+    lifecycle = generation_state(obj)
+
     def check_provider(_report):
         if (
             meta(path, metadata_query) != obj
@@ -120,6 +123,7 @@ def verify(args):
             "bucket_metageneration": bucket["metageneration"],
             "object": args.object,
             "generation": args.generation,
+            **lifecycle,
             "metageneration": obj["metageneration"],
             "kms_key_name": key,
             "credential_source": "google_application_default",

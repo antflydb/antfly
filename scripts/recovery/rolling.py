@@ -29,7 +29,12 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
-from recovery.quepaxa import DataProgress, Shard, parse_consensus_owner
+from recovery.quepaxa import (
+    DataProgress,
+    RestartCheckpointCapture,
+    Shard,
+    parse_consensus_owner,
+)
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
@@ -614,23 +619,55 @@ class MountedCheckpoints:
             progress["clusters"][cluster]["mounted_data_checkpoints"] = sample
 
 
-def _restart_placement_floor(step, pin, voter, cluster, evidence):
-    """Recover progress from the last verified receipt or approved handoff."""
-    schedule = membership_schedule(pin, set(pin["order"]), cluster=cluster)
-    index = pin["order"].index(voter)
+def _restart_stage(step, pin, voter, cluster):
+    """Reconstruct the restart boundary for every consensus and placement mode."""
+    order = pin["order"]
+    voters = string_set(order)
+    schedule = membership_schedule(pin, voters, cluster=cluster)
+    index = order.index(voter)
     stage = schedule[max(n for n in schedule if n <= index)][-1][0]
+    initial = pin["initial_processes"]
+    processes = step["expected_processes"]
+    joint = {
+        name: group for name, group in stage["groups"].items() if "outgoing" in group
+    }
     if (
         stage["membership_sha256"] != step["membership_sha256"]
-        or step["completed"] != pin["order"][:index]
+        or step["completed"] != order[:index]
         or len(step["receipt_sha256"]) != index
+        or (
+            index > 0
+            and index in schedule
+            and not step.get("transition_sha256", {}).get(voter)
+        )
+        or step["required_ready"] != sorted(voters)
+        or step["voter_count"] != len(voters)
+        or step["group_quorums"]
+        != {name: group["quorum"] for name, group in stage["groups"].items()}
+        or step.get("joint_groups", {}) != joint
+        or step.get("nonvoting", []) != sorted(stage.get("nonvoting", []))
+        or initial.keys() != voters
+        or processes.keys() != voters
+        or step["expected_before_process"] != initial[voter]
+        or any(processes[node] != initial[node] for node in order[index:])
+        or not string_set(step["required_keys"]) <= string_set(pin["keyrings"][voter])
     ):
         raise ValueError("wrong restart placement stage")
+    original = string_set(list(initial.values()))
+    current = string_set(list(processes.values()))
+    if current & original != {initial[node] for node in order[index:]}:
+        raise ValueError("restart process identities do not match completed voters")
+    return stage, schedule, index
+
+
+def _restart_placement_floor(step, stage, schedule, index, voter, evidence):
+    """Recover progress from the last verified receipt or approved handoff."""
     if step.get("required_placement_survivors") != _survivors(stage, voter):
         raise ValueError("wrong restart placement survivors")
     if not index:
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
-        return stage, None, None
+        return None, None
     previous = schedule[max(n for n in schedule if n < index)][-1][0]
     if index in schedule:
         expected = step.get("transition_sha256", {}).get(voter)
@@ -639,17 +676,22 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
         last = evidence[-1] if isinstance(evidence, list) else evidence
         reports = last["committed_placements"]
         check_committed_placements(reports, stage)
-        return stage, committed_positions(reports), previous
+        return committed_positions(reports), previous
     if digest(evidence) != step["receipt_sha256"][-1]:
         raise ValueError("missing or changed prior placement receipt")
     return (
-        stage,
         check_placement_sample(evidence["restart"]["placement_after"], stage),
         previous,
     )
 
 
-def require_restart_ready(
+def require_restart_ready(step, pin, **kwargs):
+    """Validate the live boundary for callers that only need the sample."""
+    sample, _ = prepare_restart(step, pin, **kwargs)
+    return sample
+
+
+def prepare_restart(
     step,
     pin,
     *,
@@ -673,10 +715,12 @@ def require_restart_ready(
         or step["voter"] != voter
     ):
         raise ValueError("restart decision no longer matches the live roster")
+    decision = digest(step)
+    stage, schedule, index = _restart_stage(step, pin, voter, cluster)
     placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if placement:
-        stage, floor, previous = _restart_placement_floor(
-            step, pin, voter, cluster, prior_evidence
+        floor, previous = _restart_placement_floor(
+            step, stage, schedule, index, voter, prior_evidence
         )
     data = _data_progress(pin, cluster, key_index)
     if data and step["completed"]:
@@ -733,9 +777,22 @@ def require_restart_ready(
         or sorted(keyrings[voter]) != step["expected_available_keys"]
     ):
         raise ValueError("live voter keyrings differ from restart plan")
+    # File inspection and controller callbacks can span a plan refresh.
+    # Keep the exact decision and its operator inputs pinned through both.
+    if (
+        digest(step) != decision
+        or restart_inputs_digest(cluster, pin, digest(key_index))
+        != step["restart_inputs_sha256"]
+    ):
+        raise ValueError("restart inputs changed during live observation")
     if not current_generations(files):
         raise ValueError("restart files changed during live observation")
-    return sample
+    capture = None
+    if data:
+        capture = RestartCheckpointCapture(
+            data, voter, nonvoting=stage.get("nonvoting", ())
+        )
+    return sample, capture
 
 
 def restart_keys(planned, key_index):

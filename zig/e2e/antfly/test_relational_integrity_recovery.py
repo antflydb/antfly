@@ -82,18 +82,44 @@ def policy_credentials(monkeypatch):
 def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
     three_by_three_backup_cluster,
 ):
-    cluster = three_by_three_backup_cluster
+    _exercise_published_policy(three_by_three_backup_cluster)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            auth_enabled=True, data_voters=6, protect_quepaxa_replica=True
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("storage_mode", ["relational", "document"])
+def test_encrypted_row_policy_streams_across_shard_rosters(
+    three_by_three_backup_cluster,
+    storage_mode,
+):
+    _exercise_published_policy(
+        three_by_three_backup_cluster, spread=True, storage_mode=storage_mode
+    )
+
+
+def _exercise_published_policy(cluster, *, spread=False, storage_mode="relational"):
+    if spread:
+        cluster._enroll_store_roots()
     table = "published_policy"
+    tenant = {"type": "keyword"}
+    if storage_mode == "relational":
+        tenant["x-antfly-sql-type"] = "text"
     schema = {
-        "storage_mode": "relational",
+        "storage_mode": storage_mode,
         "default_type": "row",
         "document_schemas": {
             "row": {
                 "schema": {
                     "type": "object",
-                    "properties": {
-                        "tenant": {"type": "keyword", "x-antfly-sql-type": "text"}
-                    },
+                    "properties": {"tenant": tenant},
                     "required": ["tenant"],
                     "additionalProperties": False,
                 }
@@ -105,9 +131,13 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
         backups._create_cluster_table_when_admitted(
             cluster, user, table, {"num_shards": 3, "schema": schema}
         )
-        assert wait_until(
-            lambda: cluster.fully_replicated_topology(table), timeout_s=90
-        ), cluster.debug_logs()
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, replica_count=3),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if spread:
+            backups._restore_rosters(cluster, topology[1], 3)
         visible = {
             f"{prefix}:visible": {"tenant": "visible"} for prefix in ("0", "8", "z")
         }
@@ -149,6 +179,35 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
                             return False
                     elif response.status_code != 404:
                         return False
+                # Every gateway must forward the same principal to remote
+                # shards. Check the complete projection before accepting it.
+                relational = storage_mode == "relational"
+                route = "rows/query" if relational else "documents"
+                params = {"fields": ["tenant"], "limit": 10}
+                page = user.post(
+                    f"{endpoint}/tables/{table}/{route}", json=params, timeout=10
+                )
+                if page.status_code in (409, 503, 504):
+                    return False
+                assert page.status_code == 200, page.status_code
+                documents = [
+                    json.loads(line) for line in page.text.splitlines() if line
+                ]
+                if relational:
+                    documents = [
+                        {"_id": item["_id"], **item["row"]} for item in documents
+                    ]
+                assert documents == [
+                    {"_id": key, **readable[key]} for key in sorted(readable)
+                ]
+                if enabled and relational:
+                    # Document scans cannot evaluate a relational policy.
+                    # An unsupported projection must fail before HTTP success.
+                    denied_page = user.post(
+                        f"{endpoint}/tables/{table}/documents", json=params, timeout=10
+                    )
+                    assert denied_page.status_code == 409, denied_page.status_code
+                    assert "tenant" not in denied_page.text
             return True
 
         assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (

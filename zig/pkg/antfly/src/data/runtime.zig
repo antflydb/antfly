@@ -2778,6 +2778,30 @@ pub const RaftTableApplyStateMachine = struct {
         self.read_barriers.retireGroup(group_id);
     }
 
+    // Only committed, entry-identified batches can resume an atomic owner
+    // write this way. A transient descriptor refusal must not make the
+    // QuePaxa result uncertain or retire the Raft progress driver.
+    fn committedBatchDeferred(err: anyerror) bool {
+        return switch (err) {
+            error.RaftApplyWriterUnavailable,
+            error.WriterLocked,
+            error.StorageOwnerAdmissionPending,
+            error.ArtifactCatalogDrift,
+            error.RetainedEffectsFull,
+            error.HistoryFull,
+            error.RowPolicyReadersActive,
+            error.OnlineSourcePinPending,
+            error.StorageBusy,
+            error.StorageReadTemporarilyUnavailable,
+            error.ResourceBudgetExceeded,
+            error.NoSpaceLeft,
+            error.DiskQuota,
+            error.RestoreProjectionCatchUpPending,
+            => true,
+            else => @import("../api/storage_descriptor_errors.zig").isPressure(err),
+        };
+    }
+
     /// Per-mounted-group outcome observer. Keep it alive until the peer
     /// drains, then deinitialize it before closing the table delegate.
     pub const QuePaxaResults = struct {
@@ -2884,10 +2908,8 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         fn normalizeProjectionRetry(err: anyerror) anyerror {
-            return switch (err) {
-                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
-                else => err,
-            };
+            if (err == error.SplitSourceProjectionNotReady or committedBatchDeferred(err)) return error.RaftApplyWriterUnavailable;
+            return err;
         }
 
         pub fn rejection(name: []const u8) anyerror {
@@ -3151,21 +3173,7 @@ pub const RaftTableApplyStateMachine = struct {
                                 if (decoded.batch.req.transaction) |transaction| @tagName(transaction) else "none",
                                 @errorName(err),
                             });
-                        } else if (err == error.RaftApplyWriterUnavailable or
-                            err == error.WriterLocked or
-                            err == error.StorageOwnerAdmissionPending or
-                            err == error.ArtifactCatalogDrift or
-                            err == error.RetainedEffectsFull or
-                            err == error.HistoryFull or
-                            err == error.RowPolicyReadersActive or
-                            err == error.OnlineSourcePinPending or
-                            err == error.StorageBusy or
-                            err == error.StorageReadTemporarilyUnavailable or
-                            err == error.ResourceBudgetExceeded or
-                            err == error.NoSpaceLeft or
-                            err == error.DiskQuota or
-                            err == error.RestoreProjectionCatchUpPending)
-                        {
+                        } else if (committedBatchDeferred(err)) {
                             // Owner publication/lease and resource admission
                             // can fail before or during an
                             // atomic local DB batch. The Raft entry remains
@@ -4733,7 +4741,12 @@ const CachedSplitKey = union(enum) {
     missing,
 };
 
+// The wire report has no consensus tag. Remember which placement a
+// QuePaxa observation belongs to alongside the acknowledged heartbeat.
+const QuepaxaReportPlacements = std.AutoHashMapUnmanaged(u64, struct { version: u64, public: bool });
+
 const StoreStatusHeartbeatCache = struct {
+    quepaxa: QuepaxaReportPlacements = .empty,
     valid: bool = false,
     ownership_generation: u64 = 0,
     runtime_snapshot: ?store_report_update.Publisher.RuntimeSnapshot = null,
@@ -4759,6 +4772,7 @@ const StoreStatusHeartbeatCache = struct {
     runtime_statuses: []antfly.metadata.table_manager.RuntimeGroupStatusReport = &.{},
 
     fn clear(self: *StoreStatusHeartbeatCache, alloc: std.mem.Allocator) void {
+        self.quepaxa.deinit(alloc);
         if (self.group_statuses.len > 0) antfly.metadata.table_manager.freeGroupStatuses(alloc, self.group_statuses);
         if (self.runtime_snapshot) |*snapshot| snapshot.deinit(alloc) else if (self.runtime_statuses.len > 0) antfly.metadata.table_manager.freeRuntimeGroupStatusReports(alloc, self.runtime_statuses);
         if (self.owns_health_class) alloc.free(self.health_class);
@@ -16584,7 +16598,7 @@ pub const DataServer = struct {
                 quepaxa_work = work;
             },
         }
-        const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferWork(group_id) catch return error.NotLeader else null;
+        const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferArtifactControl(group_id) catch return error.NotLeader else null;
         const require_control = authored_work == null and (route == .mounted or raft_work != null);
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
@@ -39371,13 +39385,9 @@ pub const DataServer = struct {
             snapshot.status.runtime_status_protocol_ready_version,
         );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
-        try self.annotateLocalPlacementStatus(
-            group_statuses,
-            snapshot.placement_intents,
-            snapshot.ranges,
-            registration.node_id,
-            registration.store_id,
-        );
+        var placements: QuepaxaReportPlacements = .empty;
+        defer placements.deinit(self.alloc);
+        try self.annotateLocalPlacementStatus(&group_statuses, &snapshot, runtime_statuses, registration.node_id, registration.store_id, &placements);
         if (self.snapshot_key_registry.directory != null) {
             if (self.managed_raft_ranges) |ranges|
                 try ranges.refreshCheckpointRaftReports(self.alloc, &group_statuses, self.backgroundRealtimeMs());
@@ -39452,7 +39462,7 @@ pub const DataServer = struct {
         {
             self.store_report_publish_mutex.lockUncancelable(remote_metadata.io);
             defer self.store_report_publish_mutex.unlock(remote_metadata.io);
-            try self.storeStatusHeartbeatCacheReplaceAtGeneration(report, report_generation);
+            try self.storeStatusHeartbeatCacheReplaceAtGeneration(report, report_generation, placements);
         }
         self.last_store_status_report_at_ms.store(self.backgroundMonotonicMs(), .release);
         if (claimed_activity) self.last_embedding_activity_report_at_ms.store(self.last_store_status_report_at_ms.load(.acquire), .release);
@@ -41607,20 +41617,22 @@ pub const DataServer = struct {
 
     fn annotateLocalPlacementStatus(
         self: *DataServer,
-        statuses: []antfly.metadata.table_manager.GroupStatusReport,
-        intents: []const antfly.raft.PlacementIntent,
-        public_ranges: []const antfly.metadata.table_manager.RangeRecord,
+        statuses: *[]antfly.metadata.table_manager.GroupStatusReport,
+        view: *const antfly.metadata_api.AdminSnapshot,
+        runtime_statuses: []const antfly.metadata.table_manager.RuntimeGroupStatusReport,
         local_node_id: u64,
         local_store_id: u64,
+        placements: *QuepaxaReportPlacements,
     ) !void {
         const Evidence = struct {
             relocation_generation: u64 = 0,
             quepaxa_version: ?u64 = null,
             public: bool = false,
+            reported: bool = false,
         };
         var generations: std.AutoHashMapUnmanaged(u64, Evidence) = .empty;
         defer generations.deinit(self.alloc);
-        for (intents) |intent| {
+        for (view.placement_intents) |intent| {
             if (intent.record.local_node_id != local_node_id and intent.store_id != local_store_id) continue;
             const entry = try generations.getOrPut(self.alloc, intent.record.group_id);
             if (!entry.found_existing) entry.value_ptr.* = .{ .relocation_generation = intent.relocation_generation };
@@ -41630,15 +41642,39 @@ pub const DataServer = struct {
                 entry.value_ptr.* = .{ .relocation_generation = intent.relocation_generation, .quepaxa_version = intent.record.metadata_version };
             }
         }
-        if (self.quepaxa_shards != null) {
-            for (public_ranges) |range| {
-                if (generations.getPtr(range.group_id)) |entry| entry.public = true;
+        // The DB cache can miss while a writer holds the replica. Only an
+        // exact public mount can supply membership without DB statistics.
+        if (self.quepaxa_shards) |host| {
+            for (statuses.*) |status| {
+                if (generations.getPtr(status.group_id)) |entry| entry.reported = true;
+            }
+            var missing: std.ArrayList(antfly.metadata.GroupStatusReport) = .empty;
+            defer missing.deinit(self.alloc);
+            for (view.ranges) |range| {
+                const entry = generations.getPtr(range.group_id) orelse continue;
+                entry.public = true;
+                if (entry.reported) continue;
+                const version = entry.quepaxa_version orelse continue;
+                if (host.publicVoters(range.group_id, version) == null) continue;
+                var row = collectLocalGroupStatusWithoutDb(range.group_id, null, null, view.stores, view.merged_group_statuses, view.split_transitions, view.merge_transitions, view.split_observations, view.merge_observations);
+                // A missing DB observation cannot certify an empty replica.
+                row.empty = false;
+                try missing.append(self.alloc, row);
+                entry.reported = true;
+            }
+            if (missing.items.len != 0) {
+                self.normalizeGroupStatusClockDomain(missing.items);
+                overlayLiveRuntimeGroupFacts(missing.items, runtime_statuses);
+                const n = statuses.*.len;
+                statuses.* = try self.alloc.realloc(statuses.*, n + missing.items.len);
+                @memcpy(statuses.*[n..], missing.items);
             }
         }
-        for (statuses) |*status| {
+        for (statuses.*) |*status| {
             const placement = generations.get(status.group_id) orelse Evidence{};
             status.relocation_generation = placement.relocation_generation;
             if (placement.quepaxa_version) |version| {
+                try placements.put(self.alloc, status.group_id, .{ .version = version, .public = placement.public });
                 const voters = if (placement.public)
                     self.quepaxa_shards.?.publicVoters(status.group_id, version)
                 else
@@ -42041,9 +42077,17 @@ pub const DataServer = struct {
         };
         const ownership_generation = self.local_group_status_generation.load(.acquire);
         const reference = remote_metadata.supports_runtime_reference.load(.acquire);
-        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference)) orelse return error.StoreReportBaseMismatch;
+        var placements: QuepaxaReportPlacements = .empty;
+        defer placements.deinit(self.alloc);
+        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference, &placements)) orelse return error.StoreReportBaseMismatch;
         defer freeStoreStatusReportOwned(self.alloc, &report);
         for (report.group_statuses) |*group_status| {
+            if (placements.get(group_status.group_id)) |placement| {
+                const host = self.quepaxa_shards orelse return error.StoreReportBaseMismatch;
+                const voters = if (placement.public) host.publicVoters(group_status.group_id, placement.version) else null;
+                try validateQuepaxaHeartbeat(group_status.*, voters);
+                continue;
+            }
             overlayLiveRaftGroupStatus(group_status, self.group_leadership_source, self.group_membership_source);
             // Retirement and relocation wait for live apply progress even
             // when no index inventory changed.
@@ -42069,15 +42113,32 @@ pub const DataServer = struct {
         self.clearMetadataBootstrapRetry();
     }
 
+    fn validateQuepaxaHeartbeat(status: antfly.metadata.GroupStatusReport, voters: ?@import("quepaxa_shards.zig").Host.VoterSet) !void {
+        // A heartbeat may only retain the accepted observation. If the
+        // placement or its voters changed, require a complete collection.
+        if (status.raft_term != 0 or status.raft_membership_index != 0 or status.raft_applied_index != 0 or
+            status.local_leader or status.joint_consensus or status.local_voter != (voters != null) or
+            status.voter_set_known != (voters != null)) return error.StoreReportBaseMismatch;
+        const count = if (voters) |set| set.count else 0;
+        const fingerprint: antfly.metadata.table_manager.VoterSetFingerprint = if (voters) |set|
+            antfly.metadata.table_manager.voterSetFingerprint(set.nodes(), null)
+        else
+            @splat(0);
+        if (status.voter_count != count or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
+            return error.StoreReportBaseMismatch;
+    }
+
     fn cloneHeartbeatStoreStatusReport(
         self: *DataServer,
         store_id: u64,
         reference: bool,
+        placements: *QuepaxaReportPlacements,
     ) !?antfly.metadata.table_manager.StoreStatusReport {
         lockAtomic(&self.store_status_cache_mutex);
         defer self.store_status_cache_mutex.unlock();
         const cache = &self.store_status_heartbeat_cache;
         if (!cache.valid or cache.ownership_generation != self.local_group_status_generation.load(.acquire)) return null;
+        placements.* = try cache.quepaxa.clone(self.alloc);
         const runtime_statuses = if (reference) try self.alloc.alloc(antfly.metadata.table_manager.RuntimeGroupStatusReport, 0) else try antfly.metadata.table_manager.cloneRuntimeGroupStatusReports(self.alloc, cache.runtime_statuses);
         errdefer if (runtime_statuses.len > 0)
             antfly.metadata.table_manager.freeRuntimeGroupStatusReports(self.alloc, runtime_statuses);
@@ -42121,10 +42182,10 @@ pub const DataServer = struct {
         self: *DataServer,
         report: antfly.metadata.table_manager.StoreStatusReport,
     ) !void {
-        return self.storeStatusHeartbeatCacheReplaceAtGeneration(report, self.local_group_status_generation.load(.acquire));
+        return self.storeStatusHeartbeatCacheReplaceAtGeneration(report, self.local_group_status_generation.load(.acquire), .empty);
     }
 
-    fn storeStatusHeartbeatCacheReplaceAtGeneration(self: *DataServer, report: antfly.metadata.table_manager.StoreStatusReport, ownership_generation: u64) !void {
+    fn storeStatusHeartbeatCacheReplaceAtGeneration(self: *DataServer, report: antfly.metadata.table_manager.StoreStatusReport, ownership_generation: u64, placements: QuepaxaReportPlacements) !void {
         const health_class = try self.alloc.dupe(u8, report.health_class);
         errdefer self.alloc.free(health_class);
         const group_statuses = try antfly.metadata.table_manager.cloneGroupStatuses(self.alloc, report.group_statuses);
@@ -42139,6 +42200,7 @@ pub const DataServer = struct {
         errdefer if (runtime_snapshot == null and runtime_statuses.len > 0)
             antfly.metadata.table_manager.freeRuntimeGroupStatusReports(self.alloc, runtime_statuses);
         var next: StoreStatusHeartbeatCache = .{
+            .quepaxa = try placements.clone(self.alloc),
             .valid = true,
             .ownership_generation = ownership_generation,
             .runtime_snapshot = runtime_snapshot,
@@ -59842,7 +59904,20 @@ fn consumerTests() type {
                     status.raft_applied_index = 0;
                 }
                 const middle = platform_time.monotonicNs();
-                try server.annotateLocalPlacementStatus(statuses, intents, &.{}, 30, 20);
+                var placements: QuepaxaReportPlacements = .empty;
+                defer placements.deinit(a);
+                var rows = statuses;
+                const snapshot: antfly.metadata_api.AdminSnapshot = .{
+                    .status = undefined,
+                    .tables = &.{},
+                    .ranges = &.{},
+                    .stores = &.{},
+                    .placement_intents = intents,
+                    .split_transitions = &.{},
+                    .merge_transitions = &.{},
+                };
+                try server.annotateLocalPlacementStatus(&rows, &snapshot, &.{}, 30, 20, &placements);
+                try std.testing.expectEqual(0, placements.count());
                 const end = platform_time.monotonicNs();
                 try std.testing.expectEqualDeep(reference, statuses);
                 if (benchmark and sample > 0) {
@@ -61734,6 +61809,46 @@ fn consumerTests() type {
             try server.observeStoreReportRebase(report, basis);
             report.reporter_incarnation += 1;
             try std.testing.expectError(error.InvalidStoreReporterFence, server.observeStoreReportRebase(report, basis));
+        }
+
+        test "data runtime heartbeat binds QuePaxa voters to acknowledged placement" {
+            const a = std.testing.allocator;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.store_status_cache_mutex = .unlocked;
+            server.store_status_heartbeat_cache = .{};
+            defer server.store_status_heartbeat_cache.clear(a);
+            server.store_report_publisher = .{};
+            server.local_group_status_generation = .init(3);
+            const voters: @import("quepaxa_shards.zig").Host.VoterSet = .{ .members = .{ 4, 6, 7, 0, 0 }, .count = 3 };
+            var rows = [_]antfly.metadata.GroupStatusReport{.{
+                .group_id = 100,
+                .local_voter = true,
+                .voter_count = 3,
+                .voter_set_known = true,
+                .voter_set_fingerprint = antfly.metadata.table_manager.voterSetFingerprint(voters.nodes(), null),
+            }};
+            {
+                var placements: QuepaxaReportPlacements = .empty;
+                defer placements.deinit(a);
+                try placements.put(a, 100, .{ .version = 8, .public = true });
+                try server.storeStatusHeartbeatCacheReplaceAtGeneration(.{ .store_id = 4, .group_statuses = &rows }, 3, placements);
+            }
+            var cached: QuepaxaReportPlacements = .empty;
+            defer cached.deinit(a);
+            var report = (try server.cloneHeartbeatStoreStatusReport(4, true, &cached)).?;
+            defer freeStoreStatusReportOwned(a, &report);
+            try std.testing.expectEqual(8, cached.get(100).?.version);
+            try std.testing.expect(cached.get(100).?.public);
+            const row = report.group_statuses[0];
+            try DataServer.validateQuepaxaHeartbeat(row, voters);
+            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, null));
+            var changed = voters;
+            changed.members[1] = 5;
+            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, changed));
+            var mixed = row;
+            mixed.raft_applied_index = 12;
+            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(mixed, voters));
         }
 
         test "data runtime heartbeat cache cannot regress to an older full report" {
@@ -64260,13 +64375,21 @@ fn consumerTests() type {
                 .{ .online_source = .{ .reclaim = .{ .scope = source_scope, .frame_limit = 1, .byte_limit = 1 } } },
                 .{ .timestamp_ns = 303, .writes = &.{.{ .key = "doc:tail", .value = "{\"title\":\"continued\"}" }} },
             };
-            apply_sm.test_faults.semantic_rejection_once = .{ .index = 18, .reason = error.RetainedEffectsFull };
             for (source_commands, 0..) |request, offset| {
                 const index: u64 = 16 + @as(u64, @intCast(offset));
                 const encoded = try data_raft_batch.encodeWithStorageOwnerDescriptor(alloc, "docs", request, if (descriptor) |*value| value.view() else null);
                 defer alloc.free(encoded);
                 const entry = [_]raft_engine.core.Entry{.{ .term = 2, .index = index, .entry_type = .normal, .data = encoded }};
                 try apply_sm.registerApplyOutcomeWaiter(group_id, index, 2);
+                if (index == 17) {
+                    for (@import("../api/storage_descriptor_errors.zig").failures) |failure| {
+                        apply_sm.test_faults.semantic_rejection_once = .{ .index = index, .reason = failure };
+                        try std.testing.expectError(error.RaftApplyWriterUnavailable, RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entry, &.{}));
+                        try std.testing.expectEqual(@as(u64, 16), apply_sm.appliedIndex(group_id));
+                        try std.testing.expectEqual(error.RaftApplyWriterUnavailable, RaftTableApplyStateMachine.QuePaxaResults.normalizeProjectionRetry(failure));
+                    }
+                    apply_sm.test_faults.semantic_rejection_once = .{ .index = 18, .reason = error.RetainedEffectsFull };
+                }
                 try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entry, &.{});
                 const outcome = apply_sm.takeApplyOutcome(group_id, index).?;
                 if (index == 18) try std.testing.expectEqual(error.RetainedEffectsFull, outcome.failed.toError()) else try std.testing.expectEqual(.succeeded, outcome);

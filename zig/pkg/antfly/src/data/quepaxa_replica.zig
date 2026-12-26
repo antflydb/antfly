@@ -71,6 +71,88 @@ pub const PlacementAuthority = struct {
     }
 };
 
+// A temporarily busy writer has not consumed a slot. Charge the batch
+// against the durable cursor, including a commit whose acknowledgement was
+// lost. A caller without a deadline must reschedule any retry itself.
+fn replaySuccessor(
+    a: std.mem.Allocator,
+    io: std.Io,
+    log: anytype,
+    checkpoint: anytype,
+    group: u64,
+    cut: u64,
+    max_entries: usize,
+    context: operation.RequestContext,
+) !void {
+    var cursor = try checkpoint.appliedIndex(group);
+    const limit = cursor +| max_entries;
+    var delay_ms: u32 = 1;
+    while (cursor < cut) {
+        if (cursor >= limit) return error.ApplyBudgetExhausted;
+        try context.ensureActive();
+        const advanced = log.applyOne(a, checkpoint) catch |err| {
+            if (!checkpoint.isApplyRetryable(err)) return err;
+            const remaining = try context.remainingTimeoutMs() orelse return err;
+            const observed = try checkpoint.appliedIndex(group);
+            if (observed == cursor) {
+                try io.sleep(.fromMilliseconds(@min(delay_ms, remaining)), .awake);
+                delay_ms = @min(20, delay_ms * 2);
+            } else {
+                cursor = observed;
+                delay_ms = 1;
+            }
+            continue;
+        };
+        if (!advanced) return error.IncompleteHandoff;
+        cursor = try checkpoint.appliedIndex(group);
+        delay_ms = 1;
+    }
+}
+
+test "QuePaxa slot admission distinguishes successor progress from writer retries" {
+    const Replay = struct {
+        index: u64 = 7,
+        attempts: usize = 0,
+        lose_ack: bool = false,
+
+        fn appliedIndex(self: *const @This(), _: u64) !u64 {
+            return self.index;
+        }
+
+        fn isApplyRetryable(_: *const @This(), err: anyerror) bool {
+            return err == error.RaftApplyWriterUnavailable;
+        }
+
+        fn applyOne(self: *@This(), _: std.mem.Allocator, checkpoint: *@This()) !bool {
+            self.attempts += 1;
+            if (self.attempts <= 2) return error.RaftApplyWriterUnavailable;
+            checkpoint.index += 1;
+            if (self.lose_ack) return error.RaftApplyWriterUnavailable;
+            return true;
+        }
+
+        fn replay(self: *@This(), cut: u64, budget: usize, context: operation.RequestContext) !void {
+            try replaySuccessor(std.testing.allocator, std.testing.io, self, self, 83, cut, budget, context);
+        }
+    };
+    const bounded: operation.RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    var replay: Replay = .{};
+    try std.testing.expectError(error.ApplyBudgetExhausted, replay.replay(9, 0, bounded));
+    try std.testing.expectError(error.DeadlineExceeded, replay.replay(9, 1, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(0, replay.attempts);
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, replay.replay(9, 1, .{}));
+    try std.testing.expectEqual(1, replay.attempts);
+    try std.testing.expectError(error.ApplyBudgetExhausted, replay.replay(9, 1, bounded));
+    try std.testing.expectEqual(8, replay.index);
+    replay.lose_ack = true;
+    try std.testing.expectError(error.ApplyBudgetExhausted, replay.replay(10, 1, bounded));
+    try std.testing.expectEqual(9, replay.index);
+    replay.lose_ack = false;
+    try replay.replay(10, 1, bounded);
+    try replay.replay(10, 0, .{});
+    try std.testing.expectEqual(5, replay.attempts);
+}
+
 pub fn Replica(comptime voters: usize) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
     const Peer = quepaxa.Peer(Log);
@@ -1234,17 +1316,7 @@ pub fn Replica(comptime voters: usize) type {
                 try self.prepareRestoreOwner(options, value, mode);
             if (successor) |input| {
                 const cut = config.parent.?.index;
-                for (0..input.max_replay_entries) |_| {
-                    if (try self.checkpoint.appliedIndex(config.group) >= cut) break;
-                    try input.context.ensureActive();
-                    const advanced = self.log.applyOne(a, &self.checkpoint) catch |err| {
-                        if (!self.checkpoint.isApplyRetryable(err) or input.context.deadline_ns == null) return err;
-                        try io.sleep(.fromMilliseconds(20), .awake);
-                        continue;
-                    };
-                    if (!advanced) return error.IncompleteHandoff;
-                }
-                if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
+                try replaySuccessor(a, io, &self.log, &self.checkpoint, config.group, cut, input.max_replay_entries, input.context);
                 try self.validateProjection(options.projection);
                 // A crash can leave a partially replayed private bootstrap.
                 // Verify its publication receipt at the sealed cut even on

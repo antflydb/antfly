@@ -330,7 +330,11 @@ def _worker_error_counts(path):
     counts = {}
     with path.open("rb") as stream:
         for line in stream:
-            if b"ordered artifact plan mismatch " in line:
+            if b"QuePaxa follower stopped group=" in line:
+                category = "follower_stopped"
+            elif b"err=ApplicationRecoveryRequired" in line:
+                category = "recovery_required"
+            elif b"ordered artifact plan mismatch " in line:
                 category = (
                     "catalog_mismatch"
                     if b"catalog_matches=false" in line
@@ -360,6 +364,8 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
         b"warning: enrichment request failed index=private: ArtifactCatalogDrift\n"
         b"warning: enrichment request failed index=private: private-value\xff\n"
         b"warning: unrelated request failed: WriterLocked\n"
+        b"warning: QuePaxa follower stopped group=1 voter=5 source=4 err=private\n"
+        b"warning: background durable job failed owner=1 err=ApplicationRecoveryRequired\n"
         b"warning: enrichment request failed index=private: ArtifactDependencyFailed\n"
         b"info: ordered artifact plan mismatch mode=census catalog_matches=false plan_matches=true\n"
         b"info: ordered artifact plan mismatch mode=census catalog_matches=true plan_matches=false\n"
@@ -367,6 +373,8 @@ def test_projection_error_counts_exclude_unrecognized_log_data(tmp_path):
     assert _worker_error_counts(log) == {
         "ArtifactCatalogDrift": 1,
         "catalog_drift_retry": 1,
+        "follower_stopped": 1,
+        "recovery_required": 1,
         "catalog_drift_worker_stopped": 1,
         "ArtifactDependencyFailed": 1,
         "catalog_mismatch": 1,
@@ -478,6 +486,12 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             assert groups, "metadata voters did not agree on groups for storage audit"
             for index in range(len(cluster.data_procs)):
                 _stop(cluster, False, index)
+            # A serving majority can hide a failed follower. Check every
+            # stopped voter before accepting its storage coverage.
+            for path in cluster.data_log_paths:
+                counts = _worker_error_counts(path)
+                assert not counts.get("follower_stopped"), counts
+                assert not counts.get("recovery_required"), counts
             _assert_quepaxa_table_protection(
                 cluster, groups, _source_markers(api.markers)
             )

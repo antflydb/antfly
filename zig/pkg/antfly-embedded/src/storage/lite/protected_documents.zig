@@ -314,7 +314,15 @@ const FileProtection = struct {
     }
 };
 
+fn envelopeDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    Sha.hash(bytes, &digest, .{});
+    return digest;
+}
+
 pub const ReplicaKeyEvidence = struct {
+    file_envelope_sha256: [32]u8,
+    field_envelope_sha256: [32]u8,
     file: record.KeyDependency,
     field: record.KeyDependency,
     file_envelope_cipher: record.Cipher,
@@ -329,7 +337,7 @@ pub const ReplicaKeyEvidence = struct {
 
 /// Open the enrolled replica file read-only and authenticate both wrappers.
 /// The operator provides the owner binding and file ID from trusted metadata.
-/// The audit exposes only key identifiers and cipher requirements.
+/// Report authenticated envelope digests for reconciliation without disclosing key material.
 pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAudit) !ReplicaKeyEvidence {
     const native = @import("native.zig");
     var scoped: FileKeys = .{
@@ -358,6 +366,8 @@ pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAud
     const file_dependency = try protection.dependency.dupe(a);
     errdefer file_dependency.free(a);
     return .{
+        .file_envelope_sha256 = envelopeDigest(generation.envelope),
+        .field_envelope_sha256 = envelopeDigest(field),
         .file = file_dependency,
         .field = try view.dupe(a),
         .file_cipher = generation.cipher.suite,
@@ -2099,10 +2109,8 @@ pub const Table = opaque {
         const field_record = verified.describe(.field);
         // Rewrapping back to a previous key ID changes the envelope without
         // changing its owner or provider. Bind the exact authenticated bytes.
-        var file_digest: [32]u8 = undefined;
-        var field_digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(generation.envelope, &file_digest, .{});
-        std.crypto.hash.sha2.Sha256.hash(field, &field_digest, .{});
+        const file_digest = envelopeDigest(generation.envelope);
+        const field_digest = envelopeDigest(field);
         // Keep the flat projection for SDKs and report both authenticated
         // members against the same physical owner for recovery tooling.
         return std.json.Stringify.valueAlloc(a, .{

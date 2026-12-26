@@ -129,13 +129,13 @@ pub const DataStateMachine = struct {
 };
 
 /// The durable data projection can reject owner creation or an atomic batch
-/// while the process memory envelope is saturated. The Raft entry is already
+/// while memory or file descriptors are exhausted. The Raft entry is already
 /// committed, and both snapshot installation and batch publication are
 /// retry-safe, so keep the Ready pending and let the production progress loop
 /// retry after capacity returns. Other storage errors remain fatal with their
 /// original identity.
 fn normalizeDurableProjectionApplyError(err: anyerror) anyerror {
-    return if (err == error.ResourceBudgetExceeded)
+    return if (err == error.ResourceBudgetExceeded or @import("../../api/storage_descriptor_errors.zig").isPressure(err))
         error.RaftApplyWriterUnavailable
     else
         err;
@@ -190,6 +190,16 @@ test "data state machine defers unavailable durable projections" {
         .data = @constCast("entry"),
     }}, &.{}));
     try std.testing.expect(machine.isApplyRetryable(17, error.ApplyStoreGroupRetired));
+    for (@import("../../api/storage_descriptor_errors.zig").failures) |fault| {
+        builder.fault = fault;
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, machine.applyReady(17, null, &.{.{
+            .term = 3,
+            .index = 9,
+            .data = @constCast("entry"),
+        }}, &.{}));
+    }
+    try std.testing.expect(machine.isApplyRetryable(17, error.RaftApplyWriterUnavailable));
+    try std.testing.expect(!machine.isApplyRetryable(17, error.InvalidApplicationCheckpoint));
     try std.testing.expect(
         normalizeDurableProjectionApplyError(error.OutOfMemory) == error.OutOfMemory,
     );

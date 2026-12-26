@@ -5354,6 +5354,16 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         {"role": "primary_file", **file},
         {"role": "primary_field", **field},
     ]
+    # Both providers changed. Audit the original and installed envelopes
+    # independently of their container digests and the CLI's key labels.
+    rotated = {w["role"]: w for w in physical["wrappers"]}
+    fingerprints = [
+        row["envelope_sha256"]
+        for old in primary_wrappers
+        for row in (old, rotated[old["role"]])
+    ]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in fingerprints)
+    assert len(set(fingerprints)) == 4
     primary_copy = dict(
         ref="ordinary-primary",
         format=old_primary["format"],

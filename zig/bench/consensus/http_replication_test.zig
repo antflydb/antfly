@@ -1016,6 +1016,49 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP work discovery keeps one quorum and one apply budget while the writer opens" {
+    const Sink = struct {
+        index: u64 = 0,
+        attempts: usize = 0,
+        captured: ?u64 = null,
+
+        pub fn appliedIndex(self: *@This(), _: u64) !u64 {
+            return self.index;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: anytype) !void {
+            try std.testing.expectEqual(self.index + 1, entry.slot.index);
+            self.attempts += 1;
+            if (self.attempts == 1) return error.RaftApplyWriterUnavailable;
+            if (self.attempts == 2) return error.StorageOwnerAdmissionPending;
+            self.index = entry.slot.index;
+        }
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.captured = index;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(512);
+    const reader = &cluster.peers[0];
+    reader.config.batch_read_probes = true;
+    _ = try reader.submit(1, "first", rng.random(), 64);
+    _ = try reader.submit(2, "second", rng.random(), 64);
+    var sink: Sink = .{};
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, reader.readSnapshot(&sink, rng.random(), 2, 64, &sink));
+    sink.attempts = 0;
+    const rounds = reader.read_probes.rounds;
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(rounds + 1, reader.read_probes.rounds);
+    try std.testing.expectEqual(3, sink.attempts);
+    try std.testing.expectEqual(1, sink.index);
+    try std.testing.expectEqual(null, sink.captured);
+    try std.testing.expectEqual(2, try reader.readWorkSnapshot(&sink, rng.random(), 1, 64, &sink));
+    try std.testing.expectEqual(2, sink.captured.?);
+}
+
 test "QuePaxa HTTP follower resumes the same slot after apply admission is deferred" {
     const Sink = struct {
         index: u64 = 0,
@@ -1115,6 +1158,12 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     };
     const Sink = struct {
         index: u64 = 0,
+        refusals: usize = 0,
+        failure: anyerror = error.RaftApplyWriterUnavailable,
+
+        pub fn isApplyRetryable(_: *@This(), err: anyerror) bool {
+            return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        }
 
         pub fn appliedIndex(self: *@This(), group: u64) !u64 {
             try std.testing.expectEqual(group_id, group);
@@ -1125,6 +1174,10 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             try std.testing.expectEqual(self.index + 1, entry.slot.index);
             try std.testing.expectEqual(@as(u128, self.index + 1), entry.content.request);
             try std.testing.expectEqualStrings("payload", entry.content.bytes());
+            if (self.refusals > 0) {
+                self.refusals -= 1;
+                return self.failure;
+            }
             self.index = entry.slot.index;
         }
     };
@@ -1136,9 +1189,9 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, handoff, persistent, uncertain };
     const modes: []const Mode = if (operation == .follow)
-        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure, .handoff, .persistent, .uncertain }
     else
         &.{ .full, .limited, .oversized, .local_limit };
     for (modes) |mode| {
@@ -1173,6 +1226,22 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        if (mode == .handoff) sink.refusals = 2;
+        if (mode == .persistent or mode == .uncertain) {
+            sink.refusals = 4;
+            sink.failure = if (mode == .persistent) error.StorageOwnerAdmissionPending else error.ApplicationRecoveryRequired;
+            if (mode == .persistent) {
+                try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
+                try std.testing.expectEqual(1, sink.refusals);
+            } else {
+                try std.testing.expectError(error.ApplicationRecoveryRequired, follower.followOnce(0, &sink, 12));
+                try std.testing.expectEqual(3, sink.refusals);
+            }
+            try std.testing.expectEqual(0, sink.index);
+            try std.testing.expectEqual(1, log.committed);
+            try std.testing.expectEqual(1, trace.ranges);
+            continue;
+        }
         if (mode == .invalid or mode == .allocation_pressure) {
             try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
             try std.testing.expectEqual(1, trace.ranges);
@@ -1192,20 +1261,20 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         try std.testing.expectEqual(5, sink.index);
         try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
         const ranges: usize = switch (mode) {
-            .full => if (operation == .follow) 2 else 1,
+            .full, .handoff => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
             .oversized => if (operation == .follow) 3 else 2,
             .local_limit => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
-            .invalid => unreachable,
+            .invalid, .persistent, .uncertain => unreachable,
         };
         const singles: usize = switch (mode) {
-            .full => 0,
+            .full, .handoff => 0,
             .limited => if (operation == .follow) 0 else 1,
             .oversized => 1,
             .local_limit => 5,
             .allocation_pressure => 0,
-            .invalid => unreachable,
+            .invalid, .persistent, .uncertain => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);
         try std.testing.expectEqual(singles, trace.single);

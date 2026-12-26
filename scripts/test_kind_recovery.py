@@ -2118,3 +2118,62 @@ def test_kind_waits_for_complete_placements_before_first_write(monkeypatch):
     with pytest.raises(TimeoutError, match="placements"):
         drill.exercise()
     assert now[0] == 120 and set(deadlines) == {120}
+
+
+def test_kind_rotation_waits_for_writes_on_every_shard(monkeypatch):
+    import kind_encrypted_data as data
+
+    def reports(**positions):
+        return {
+            node: {"13": data_cursor(13, 17, a), "25": data_cursor(25, 29, b)}
+            for node, (a, b) in positions.items()
+        }
+
+    apps = {13: 17, 25: 29}
+    before = reports(**{"4": (5, 8), "5": (6, 9), "6": (5, 8)})
+    during = reports(**{"4": (7, 11), "6": (8, 10)})
+    after = reports(**{"4": (9, 14), "5": (8, 11), "6": (10, 12)})
+    pending = iter(
+        [
+            (5, reports(**{"4": (7, 9), "6": (7, 10)})),
+            (5, during),
+            (None, reports(**{"4": (9, 12), "5": (8, 10), "6": (9, 11)})),
+            (None, after),
+        ]
+    )
+
+    def observe(*, offline):
+        expected, sample = next(pending)
+        assert offline == expected
+        return sample
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    monkeypatch.setattr(drill, "capture_data_checkpoints", observe)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    capture = data.DataProgress(apps).prepare_restart(before, 5)
+    assert drill.wait_for_checkpoints(capture.during, offline=5) == during
+    assert drill.wait_for_checkpoints(capture.after) == after
+    data.DataProgress(apps).restart(dict(before=before, during=during, after=after), 5)
+
+    capture = data.DataProgress(apps).prepare_restart(before, 5)
+    pending = iter([(5, {"4": during["4"]})])
+    with pytest.raises(ValueError, match="voter roster"):
+        drill.wait_for_checkpoints(capture.during, offline=5)
+
+
+def test_kind_write_freezes_pre_write_positions_across_polls():
+    from recovery.kind_receipts import DataProgress
+
+    def reports(first, second):
+        return {
+            node: {"13": data_cursor(13, 17, first), "25": data_cursor(25, 29, second)}
+            for node in ("4", "5", "6")
+        }
+
+    progress = DataProgress({13: 17, 25: 29})
+    progress.sample(reports(4, 8), (4, 5, 6))
+    observe = progress.write_observer()
+    assert observe(reports(5, 8)) is None
+    with pytest.raises(ValueError, match="progress"):
+        observe(reports(4, 9))
+    assert observe(reports(5, 9)) == reports(5, 9)

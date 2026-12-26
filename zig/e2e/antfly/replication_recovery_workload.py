@@ -241,26 +241,38 @@ def assert_strong_scan(
     session: requests.Session, api_url: str, table: str, rows: dict
 ) -> None:
     url = f"{api_url}/tables/{table}/documents"
-    last = None
 
-    def visible():
-        nonlocal last
-        try:
-            scan = session.post(url, json={"limit": 10, "fields": ["title"]}, timeout=5)
-        except (requests.ConnectionError, requests.Timeout) as err:
-            last = str(err)
-            return False
-        last = (scan.status_code, scan.text)
-        if scan.status_code in (503, 504):
-            return False
-        assert scan.status_code == 200, last
-        documents = [json.loads(line) for line in scan.text.splitlines() if line]
-        assert sorted(doc["title"] for doc in documents) == sorted(
-            doc["title"] for doc in rows.values()
-        ), last
-        return True
+    def check_page(options, keys):
+        last = None
 
-    assert wait_until(visible, timeout_s=30), (url, last)
+        def visible():
+            nonlocal last
+            try:
+                scan = session.post(
+                    url, json={"fields": ["title"], **options}, timeout=5
+                )
+            except (requests.ConnectionError, requests.Timeout) as err:
+                last = type(err).__name__
+                return False
+            last = scan.status_code
+            if last in (503, 504):
+                return False
+            assert last == 200, last
+            documents = [json.loads(line) for line in scan.text.splitlines() if line]
+            assert documents == [
+                {"_id": key, "title": rows[key]["title"]} for key in keys
+            ]
+            return True
+
+        assert wait_until(visible, timeout_s=30), (url, options, last)
+
+    keys = sorted(rows)
+    check_page({"limit": 10}, keys)
+    if len(keys) >= 3:
+        # Force the router to carry one limit across the first two shards,
+        # then resume exclusively across the second shard boundary.
+        check_page({"limit": 2}, keys[:2])
+        check_page({"from": keys[1], "limit": 1}, keys[2:3])
 
 
 def assert_recovered_scan_pages(

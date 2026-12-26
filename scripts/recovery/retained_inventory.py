@@ -743,15 +743,18 @@ def restore_spool_commitment(base, members, receipts):
     return canonical_json_sha256(entries) if entries else None
 
 
+RESTORE_SOURCE = re.compile(
+    r"table-db\.restore-source-([0-9a-f]{64})(\.materializing)?"
+)
+
+
 def restore_spool_inventory(generations):
     """Require a committed key for each unfinished protected materialization."""
     pending = {path for path in generations if path.name.startswith("source.spool.key")}
     tables = {}
     for path in generations:
-        match = re.fullmatch(
-            r"table-db\.restore-source-([0-9a-f]{64})\.materializing", path.name
-        )
-        if not match:
+        match = RESTORE_SOURCE.fullmatch(path.name)
+        if not match or not match[2]:
             continue
         released = path / "restore-source.released"
         key = path / "source.spool.key"
@@ -773,10 +776,10 @@ def restore_spool_inventory(generations):
 def restore_source_envelopes(group, generations):
     """Bind decoder caches to their physical scopes, never to the live owner."""
     for path in generations:
-        if path.parent != group:
+        if group is not None and path.parent != group:
             continue
-        match = re.fullmatch(r"table-db\.restore-source-([0-9a-f]{64})", path.name)
-        if not match:
+        match = RESTORE_SOURCE.fullmatch(path.name)
+        if not match or match[2]:
             continue
         active = path / "restore-source.scope"
         released = path / "restore-source.released"
@@ -787,8 +790,11 @@ def restore_source_envelopes(group, generations):
             match[1]
         ):
             raise ValueError("invalid restore source scope")
+        key = path / "directory.key"
+        if (marker == active) != (key in generations):
+            raise ValueError("restore source key differs from release state")
         if marker == active:
-            yield path / "directory.key"
+            yield key
 
 
 def table_sibling_snapshot(table):

@@ -766,6 +766,39 @@ def test_handoff_preflight_rejects_bad_observations(handoff, count, voter, fault
         check(count, pending)
 
 
+@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
+def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, voter):
+    from types import SimpleNamespace
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    transition = observed["primary", voter]["restart"]["transition"]
+    step = check(count, {"primary": transition})
+    sample = dict(
+        processes=transition["processes"],
+        membership_sha256=transition["membership_sha256"],
+        ready=transition["ready"],
+        keyrings=pin["keyrings"],
+    )
+    gate = dict(
+        voter=voter,
+        cluster="primary",
+        key_index={},
+        restart_files=SimpleNamespace(check=lambda *_: []),
+        observe=lambda: sample,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    for change in (
+        dict(transition_sha256={}),
+        dict(joint_groups={} if count == 1 else {"data": pin["groups"]["data"]}),
+        dict(nonvoting=[voter]),
+        dict(required_keys=["old"]),
+        dict(expected_processes=pin["initial_processes"]),
+    ):
+        with pytest.raises(ValueError):
+            require_restart_ready(step | change, pin, **gate)
+
+
 def test_resume_across_both_membership_changes(handoff):
     recovery, observed, _, check, _ = handoff
 
@@ -1140,6 +1173,13 @@ def test_staging_change_preserves_previous_checkpoint(
         "changed_inventory",
         "changed_peer_key",
         "changed_peer_plan",
+        "partial_ready_decision",
+        "skipped_restart",
+        "stale_process",
+        "wrong_quorum",
+        "decision_changed_while_sampling",
+        "plan_changed_while_sampling",
+        "index_changed_while_sampling",
         "missing_commitment",
         "changed_during_observation",
         "changed_during_hash",
@@ -1221,6 +1261,28 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     elif fault == "changed_peer_key":
         # Keep every physical file and voter present, but change its key assignment.
         key_index["other"] = [uses.pop()]
+    elif fault == "partial_ready_decision":
+        step["required_ready"] = live["ready"] = ["a", "b"]
+    elif fault == "skipped_restart":
+        step["completed"] = []
+        step["receipt_sha256"] = []
+    elif fault == "stale_process":
+        step["expected_processes"]["b"] = live["processes"]["b"] = "replacement"
+    elif fault == "wrong_quorum":
+        step["group_quorums"]["data"] = 1
+    elif fault.endswith("_while_sampling"):
+
+        def change_inputs():
+            if fault == "decision_changed_while_sampling":
+                step["next_check"] = "membership_transition"
+            elif fault == "plan_changed_while_sampling":
+                pin["keyrings"]["c"].append("changed")
+                live["keyrings"]["c"].append("changed")
+            else:
+                key_index["unavailable"] = [uses.pop()]
+            return live
+
+        gate["observe"] = change_inputs
     elif fault == "changed_peer_plan":
         # Observations agree with a different plan, not the one that issued this step.
         pin["keyrings"]["a"].append("other")
@@ -2716,3 +2778,56 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         ValueError, match="QuePaxa|restart file|restart inputs|restart selector"
     ):
         check()
+
+
+def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_evidence():
+    import struct
+    from blake3 import blake3
+    from recovery.quepaxa import DataProgress, RestartCheckpointCapture, Shard
+
+    def sample(**positions):
+        rows = {}
+        for node, index in positions.items():
+            raw = b"QPC2" + struct.pack("<QQQ", 17, 10, index) + bytes([index]) * 32
+            rows[node] = {"17": (raw + blake3(raw).digest()).hex()}
+        return rows
+
+    members = {"17": {"1": 1, "2": 1, "3": 1}}
+    before = sample(**{"1": 8, "2": 8, "3": 6})
+    progress = DataProgress({"17": Shard(17, 10)})
+    # A pre-stop observation that has since advanced still binds the prefix
+    # when a slower survivor passes through the same position during outage.
+    progress.sample(sample(**{"1": 7, "2": 6, "3": 5}), members)
+    progress.sample(before, members)
+    with pytest.raises(ValueError, match="restart voter"):
+        RestartCheckpointCapture(progress, "4")
+    capture = RestartCheckpointCapture(progress, "1")
+    with pytest.raises(ValueError, match="missing outage"):
+        capture.after(before)
+    conflicting = sample(**{"2": 8, "3": 7})
+    raw = bytes.fromhex(conflicting["3"]["17"])[:28] + bytes([99]) * 32
+    conflicting["3"]["17"] = (raw + blake3(raw).digest()).hex()
+    with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+        capture.during(conflicting)
+    assert capture.during(sample(**{"2": 8, "3": 7})) is None
+    during = sample(**{"2": 9, "3": 10})
+    assert capture.during(during) == during
+    with pytest.raises(ValueError, match="already captured"):
+        capture.during(during)
+    pending = sample(**{"1": 9, "2": 11, "3": 12})
+    assert capture.after(pending) is None
+    with pytest.raises(ValueError, match="missed the outage cut"):
+        DataProgress({"17": Shard(17, 10)}).restart(
+            dict(before=before, during=during, after=pending), "1", members
+        )
+    with pytest.raises(ValueError, match="progress"):
+        capture.after(sample(**{"1": 8, "2": 11, "3": 12}))
+    invalid = deepcopy(pending)
+    invalid["1"]["17"] = "00" * 92
+    with pytest.raises(ValueError, match="settled"):
+        capture.after(invalid)
+    ready = sample(**{"1": 10, "2": 14, "3": 15})
+    assert capture.after(ready) == ready
+    DataProgress({"17": Shard(17, 10)}).restart(
+        dict(before=before, during=during, after=ready), "1", members
+    )

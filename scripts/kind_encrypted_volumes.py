@@ -396,7 +396,7 @@ class VolumeDrill(DataDrill):
             restored_envelopes=verified,
             post_restore_placement=self.observe_placement(),
             restored_checkpoints=restored,
-            post_restore_checkpoints=self.capture_data_checkpoints(),
+            post_restore_checkpoints=self.wait_for_write(restored),
             post_restore_writes=restored_writes,
             writes=len(self.docs),
         )

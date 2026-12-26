@@ -170,6 +170,15 @@ def _validate_member(state, initial):
         )
 
 
+def confirmed_members(progress, count):
+    """Return the acknowledged prefix independently of the reclaim cursor."""
+    if progress["phase"] in {"verified", "reclaiming", "confirming", "complete"}:
+        return count
+    return progress["cursor"] + int(
+        progress["phase"] == "cancelled" and progress["cancelled_member"]
+    )
+
+
 def _validate_fleet(progress, initial, kind, count):
     """Validate the authenticated cursor before any indexing or native work."""
     if progress == initial and type(progress.get("cursor")) is int:
@@ -213,6 +222,13 @@ def _validate_fleet(progress, initial, kind, count):
         valid = kind == "retire" and cursor == count
     else:
         valid = False
+    if valid and confirmed_members(progress, count):
+        fields.add("receipts_sha256")
+        _require(
+            isinstance(progress.get("receipts_sha256"), str)
+            and re.fullmatch("[0-9a-f]{64}", progress["receipts_sha256"]),
+            "invalid fleet checkpoint receipt digest",
+        )
     if not valid or set(progress) != fields:
         raise ValueError("invalid fleet checkpoint phase")
 
@@ -377,6 +393,32 @@ class CheckpointPin:
         self.path = path
         self.directory = self._parent_identity()
         self.generation = self._observe()
+        self._admission = None
+
+    def _step(self, initial, secret, phase, cancel, reclaim):
+        # A first intent has no authenticated file yet. Bind its plan, store,
+        # operator and requested action even when the generation is absent.
+        return _tag(
+            dict(
+                initial,
+                generation=self.generation,
+                verify_phase=phase,
+                cancel=cancel,
+                reclaim=reclaim,
+            ),
+            secret,
+        )
+
+    def check_admission(self, initial, secret, phase, cancel, reclaim):
+        # Fleet pins are admitted as a set by the coordinator. Individual
+        # admissions stay fixed even when save() advances the live close pin.
+        if self._admission is not None:
+            _require(
+                hmac.compare_digest(
+                    self._admission, self._step(initial, secret, phase, cancel, reclaim)
+                ),
+                "lifecycle admission changed",
+            )
 
     def _parent_identity(self, fd=None):
         # A first intent has no file to pin. Its parent is also the lock
@@ -535,6 +577,14 @@ class LockedCheckpoint:
         _validate_checkpoint(progress, self._initial)
         if self.fleet is not None:
             _validate_fleet(progress, self._initial, *self.fleet)
+            if confirmed_members(self._state, self.fleet[1]) == confirmed_members(
+                progress, self.fleet[1]
+            ):
+                _require(
+                    self._state.get("receipts_sha256")
+                    == progress.get("receipts_sha256"),
+                    "published fleet member receipts changed",
+                )
             if self._state["phase"] == "verifying" and self.fleet[0] == "retire":
                 _require(
                     progress["phase"] == "verified",
@@ -915,9 +965,8 @@ def pin_for_open(
         fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
         pin = CheckpointPin(path)
         pin.check_directory(directory)
-        cursor = LockedCheckpoint(
-            path, directory, operator_secret, _initial(plan, kind, store)
-        )
+        initial = _initial(plan, kind, store)
+        cursor = LockedCheckpoint(path, directory, operator_secret, initial)
         if expected_progress is not None:
             # Match the entire preview, including plan, store and row cursor.
             # A planned receipt may already exist after a lost first reply.
@@ -933,6 +982,7 @@ def pin_for_open(
         else:
             _require_resume_action(cursor.state["phase"], cancel, reclaim)
         pin.check()
+        pin._admission = pin._step(initial, operator_secret, phase, cancel, reclaim)
         return pin
     finally:
         os.close(directory)
@@ -1005,6 +1055,14 @@ def advance_offline(
         checkpoint_pin.path == Path(checkpoint), "unexpected lifecycle checkpoint path"
     )
 
+    checkpoint_pin.check_admission(
+        _initial(plan, _validate(plan), store),
+        operator_secret,
+        verify_phase,
+        cancel,
+        reclaim,
+    )
+
     def admit():
         checkpoint_pin.check(before_resume=True)
         check_current()
@@ -1072,6 +1130,9 @@ def advance(
         fcntl.flock(directory, lock | fcntl.LOCK_NB)
         if checkpoint_pin is not None:
             checkpoint_pin.check_directory(directory)
+            checkpoint_pin.check_admission(
+                initial, operator_secret, verify_phase, cancel, reclaim
+            )
         cursor = LockedCheckpoint(
             path, directory, operator_secret, initial, dry_run=dry_run
         )

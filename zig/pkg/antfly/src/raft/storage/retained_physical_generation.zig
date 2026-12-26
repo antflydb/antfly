@@ -483,14 +483,19 @@ const Scan = struct {
 
     fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, owner_key: *?lsm_wal.Protection) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
-        const encoded = try self.readMember(self.a, root, member, directory_key.max_envelope_bytes);
+        const envelope = try self.readHashedMember(self.a, root, member, directory_key.max_envelope_bytes);
         var dependency: record.KeyDependency = undefined;
-        var material = try directory_key.unlock(managed, encoded, &dependency);
+        var material = try directory_key.unlock(managed, envelope.bytes, &dependency);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
         if (self.wal_ciphers != null or self.manifest_ciphers != null or self.run_ciphers != null)
             owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
-        try self.wrappers.append(self.a, (Wrapper{ .kind = .directory, .dependency = dependency }).located(role, member));
+        const wrapper: Wrapper = .{
+            .kind = .directory,
+            .dependency = dependency,
+            .content = .{ .directory = .{ .store_id = material.store_id, .digest = envelope.digest } },
+        };
+        try self.wrappers.append(self.a, wrapper.located(role, member));
     }
 
     fn auditManifest(self: *Scan, root: std.Io.Dir, cut: checkpoint.CohortCut, transfer: checkpoint.Authority) !void {
@@ -508,6 +513,12 @@ const Scan = struct {
     }
 
     fn readMember(self: *Scan, allocator: A, dir: std.Io.Dir, path: []const u8, limit: u64) ![]u8 {
+        return (try self.readHashedMember(allocator, dir, path, limit)).bytes;
+    }
+
+    const HashedMember = struct { bytes: []u8, digest: [32]u8 };
+
+    fn readHashedMember(self: *Scan, allocator: A, dir: std.Io.Dir, path: []const u8, limit: u64) !HashedMember {
         const file = try dir.openFile(self.io, path, .{ .follow_symlinks = false, .allow_directory = false });
         defer file.close(self.io);
         const stat = try self.beginMember(file);
@@ -518,7 +529,7 @@ const Scan = struct {
         var sha: [32]u8 = undefined;
         Sha256.hash(bytes, &sha, .{});
         try self.members.append(self.a, .{ .path = path, .stat = stat, .sha256 = sha });
-        return bytes;
+        return .{ .bytes = bytes, .digest = sha };
     }
 
     fn walk(self: *Scan, dir: std.Io.Dir, prefix: []const u8) anyerror!void {
@@ -841,13 +852,15 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         .{ .dir = "node-4/managed-apply/data-apply-store", .key = "sentinel-key", .managed = sentinel },
         .{ .dir = "node-4/managed-apply/data-apply-groups/group-31", .key = "apply-key", .managed = projection_key },
     };
-    for (owners) |owner| {
+    var digests: [owners.len][32]u8 = undefined;
+    for (owners, &digests) |owner, *digest| {
         try tmp.dir.createDirPath(io, owner.dir);
         var dir = try tmp.dir.openDir(io, owner.dir, .{});
         defer dir.close(io);
         ring.wrapping_key_id = owner.key;
         const envelope = try material.wrap(a, io, owner.managed);
         defer a.free(envelope);
+        Sha256.hash(envelope, digest, .{});
         try dir.writeFile(io, .{ .sub_path = directory_key.basename, .data = envelope });
         try dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = "retained bytes" });
     }
@@ -857,14 +870,16 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
 
     const report = try verifyOrdinary(a, io, input);
     defer a.free(report);
-    const Reported = struct { wrapping_key_id: []const u8, key_dependency: record.KeyDependency.Descriptor, cipher: []const u8 };
+    const Reported = struct { store_id: []const u8, envelope_sha256: []const u8, wrapping_key_id: []const u8, key_dependency: record.KeyDependency.Descriptor, cipher: []const u8 };
     const Result = struct { format: []const u8, wrappers: []const Reported, files: usize };
     const parsed = try std.json.parseFromSlice(Result, a, report, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqualStrings("raft_ordinary_state", parsed.value.format);
     try std.testing.expectEqual(@as(usize, 6), parsed.value.files);
     try std.testing.expectEqual(@as(usize, 3), parsed.value.wrappers.len);
-    for (parsed.value.wrappers, owners) |wrapper, owner| {
+    for (parsed.value.wrappers, owners, digests) |wrapper, owner, digest| {
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(material.store_id, .lower), wrapper.store_id);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), wrapper.envelope_sha256);
         try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
         try std.testing.expectEqualStrings(owner.key, wrapper.key_dependency.key_reference);
         try std.testing.expectEqualStrings(owner.managed.owner, wrapper.key_dependency.member);

@@ -2155,9 +2155,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         projection_failure: ?anyerror = null, // Completed result, protected by the registry mutex.
         prepare_graph_indexes: bool = false,
         refresh_serving_catalog: bool = false,
-        // Control worker only. Keep refresh_serving_catalog set until the
-        // historical owner opens so apply cannot borrow a stale warm lease.
-        serving_catalog_refreshed: bool = false,
+        // The control worker publishes completion to the owner close path.
+        // Keep refresh_serving_catalog set until the historical owner opens
+        // so apply cannot borrow a stale warm lease.
+        serving_catalog_refreshed: std.atomic.Value(bool) = .init(false),
         // Registry mutex. A close can outlast the entire control retry
         // interval. Start the cold handoff only once the tombstone is gone.
         cold_handoff_until_ns: u64 = 0,
@@ -2298,6 +2299,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A prepared apply must remain resumable after cache replacement.
         apply_projection: ?@import("owner_catalog_projection.zig").Cache.Lease = null,
         apply_handoff_until_ns: std.atomic.Value(u64) = .init(0),
+        // One short turn per historical owner. Repeated publications
+        // cannot extend it and starve a waiting current-catalog reader.
+        artifact_replay_until_ns: std.atomic.Value(u64) = .init(0),
+        artifact_inspection_after_ns: std.atomic.Value(u64) = .init(0),
         restore_bootstrap_json: []u8,
         initial_child_bootstrap_json: []u8,
         initial_range: ?db_types.ByteRange = null,
@@ -2716,7 +2721,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireApplyControlOwner(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, projection_failure: *?anyerror) !Lease {
-        if (request.refresh_serving_catalog and !request.serving_catalog_refreshed) {
+        if (request.refresh_serving_catalog and !request.serving_catalog_refreshed.load(.acquire)) {
             const result = try self.reconcileServingCatalogAtRoot(request.group_id, request.table_name, .{
                 .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             });
@@ -2726,7 +2731,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // retire the serving owner and yield for a retry. Repeating the
             // refresh on every retry would recreate that same owner forever.
             if (result.state == .complete or result.state == .repair_pending)
-                request.serving_catalog_refreshed = true;
+                request.serving_catalog_refreshed.store(true, .release);
         }
         var physical = self.acquireOwnerCatalog(request.group_id, request.descriptor) catch |err| switch (err) {
             error.CatalogProjectionBusy => return error.StorageKernelOwnerTransitionRequired,
@@ -4598,6 +4603,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             return err;
         };
+        if (db_types.appliesArtifactPublication(req))
+            reserveArtifactReplay(lease.entry);
         lease.entry.apply_handoff_until_ns.store(0, .release);
         defer response.deinit();
     }
@@ -6744,7 +6751,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // between every retirement and the committed writer's next turn.
         // Bound the preference even if the control worker stops progressing.
         if (self.apply_control_requests.get(.{ .group_id = entry.group_id, .table_name = entry.table_name })) |pending| {
-            if (pending.entry != null and pending.projection_failure == null and !pending.refresh_serving_catalog)
+            // A refresh needs its own serving open. Once it completes, the
+            // next cold turn belongs to the exact committed descriptor.
+            if (pending.entry != null and pending.projection_failure == null and
+                (!pending.refresh_serving_catalog or pending.serving_catalog_refreshed.load(.acquire)))
                 pending.cold_handoff_until_ns = platform_time.monotonicNs() +| 100 * std.time.ns_per_ms;
         }
         self.physical_catalogs.forget(entry.group_id);
@@ -8017,7 +8027,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const host = self.context_host orelse return .invalid_argument;
         const out = host.callWithCancellation(self.alloc, op, group_id, table_name.slice(), request.slice(), .fromAtomic(&callback.proposals_paused)) catch |err| {
             std.log.debug("context host call deferred op={d} group_id={d} error={s}", .{ op, group_id, @errorName(err) });
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(op, err);
         };
         defer self.alloc.free(out);
         return consume(consume_ctx, .fromSlice(out));
@@ -8041,7 +8051,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         port.enqueue(group_id, namespace.*, command.slice()) catch |err| {
             std.log.debug("artifact publication admission deferred group_id={d} error={s}", .{ group_id, @errorName(err) });
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         };
         return .ok;
     }
@@ -8052,7 +8062,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const enqueue = port.enqueue_tracked_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         enqueue(port.ptr, group_id, namespace.*, command.slice(), receipt) catch |err|
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         return .ok;
     }
 
@@ -8060,7 +8070,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
         const port = self.artifact_publications orelse return .invalid_argument;
         const capture = port.acquire_work_fn orelse return .invalid_argument;
-        const token = capture(port.ptr, group_id) catch |err| return kernel_error_identity.statusFromError(err);
+        const token = capture(port.ptr, group_id) catch |err| return workerCallbackStatus(null, err);
         out.* = token orelse @splat(0);
         return .ok;
     }
@@ -8071,7 +8081,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         enqueue(port.ptr, group_id, namespace.*, command.slice(), token.*, receipt) catch |err|
-            return kernel_error_identity.statusFromError(err);
+            return workerCallbackStatus(null, err);
         return .ok;
     }
 
@@ -11948,6 +11958,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.acquireProjectedDescriptorOnce(group_id, table_name, path, raw_descriptor, &physical, admission, residency, controls);
     }
 
+    fn reserveArtifactReplay(entry: *Entry) void {
+        if (!entry.opened_for_historical_apply) return;
+        reserveArtifactReplayAt(entry, platform_time.monotonicNs());
+    }
+
+    fn reserveArtifactReplayAt(entry: *Entry, now: u64) void {
+        // Readers wait at most one turn. Idle-only catalog inspection can
+        // otherwise close the writer between publications. Yield inspection
+        // only while progress continues, capped at one second per open.
+        const turn = 100 * std.time.ns_per_ms;
+        const until = now +| turn;
+        const first = entry.artifact_replay_until_ns.cmpxchgStrong(0, until, .acq_rel, .acquire) orelse until;
+        const limit = first +| (std.time.ns_per_s - turn);
+        _ = entry.artifact_inspection_after_ns.fetchMax(@min(until, limit), .release);
+    }
+
     fn applyHandoffProtectedLocked(self: *const ProvisionedKernelOwnerSource, entry: *const Entry, controls: ReadControls) bool {
         if (controls.historical_raft_apply or self.apply_control_stopping) return false;
         const handoff_until = entry.apply_handoff_until_ns.load(.acquire);
@@ -12176,7 +12202,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             {
                 // Compatible acquisitions take the shared path below.
                 // Protect only the replacement of the prepared owner.
+                if (admission == .exclusive_if_idle and !controls.historical_raft_apply and
+                    !self.apply_control_stopping and !control_binding_changed and entry.opened_for_historical_apply and
+                    entry.artifact_inspection_after_ns.load(.acquire) > platform_time.monotonicNs())
+                    return error.StorageKernelOwnerTransitionRequired;
                 if (self.applyHandoffProtectedLocked(entry, controls))
+                    return error.StorageReadTemporarilyUnavailable;
+                if (!controls.historical_raft_apply and !self.apply_control_stopping and
+                    !control_binding_changed and entry.opened_for_historical_apply and
+                    entry.artifact_replay_until_ns.load(.acquire) > platform_time.monotonicNs())
                     return error.StorageReadTemporarilyUnavailable;
                 // Catalog definition changes do not necessarily publish a new
                 // physical root generation. An API lease is not the only DB
@@ -16575,6 +16609,100 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
     }
 }
 
+const ContextOperation = @import("antfly_local_sources").storage_db_context_host_wire.Op;
+
+// Translate only after host routing, so an inbox can still be redirected
+// before dispatch. A stale work token must restart the bounded pipeline
+// without parking the document or acknowledging its replay cursor.
+fn workerCallbackStatus(context_op: ?u32, err: anyerror) abi.Status {
+    const status = kernel_error_identity.statusFromError(err);
+    if (status != .internal) return status;
+    if (context_op) |raw| {
+        const op = std.enums.fromInt(ContextOperation, raw) orelse return status;
+        switch (op) {
+            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .request, .topology => {
+                const operational = @import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
+                if (operational == error.DistributedQueryUnavailable or err == error.CatalogRoutingUnavailable)
+                    return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
+                return status;
+            },
+            .begin_work, .propose_work, .propose, .deliver => {},
+            else => return status,
+        }
+    }
+    return switch (err) {
+        error.ShardWorkChanged,
+        error.TableNotMounted,
+        error.PrefixChanged,
+        error.GroupLeaderUnavailable,
+        error.PreDispatchDecisionAdmissionUnavailable,
+        error.QuorumUnavailable,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted,
+        error.ConfigurationSealed,
+        => if (context_op != null) .context_dependency_not_owner else .not_leader,
+        else => status,
+    };
+}
+
+test "enrichment callback handoff issues neither a context plan nor an artifact work token" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Host = @import("context_host.zig").Host;
+    const Harness = struct {
+        fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64) ![]u8 {
+            return error.ShardWorkChanged;
+        }
+
+        fn acquire(_: *anyopaque, _: u64) !?abi.ArtifactWorkToken {
+            return error.PreDispatchDecisionAdmissionUnavailable;
+        }
+
+        fn unexpected(_: ?*anyopaque, _: abi.BorrowedBytes) callconv(.c) abi.Status {
+            unreachable;
+        }
+    };
+
+    var source = Source.init(std.testing.allocator, "", undefined, undefined);
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &source;
+    host.primitives.begin_work_fn = Harness.begin;
+    source.context_host = &host;
+    var callback = Source.ContextCallback{ .source = &source, .proposals_paused = .init(false) };
+    const status = Source.contextCall(&callback, @backingInt(ContextOperation.begin_work), 7, .fromSlice("docs"), .fromSlice(""), null, Harness.unexpected);
+    try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(status));
+
+    source.artifact_publications = .{ .ptr = &source, .enqueue_fn = undefined, .acquire_work_fn = Harness.acquire };
+    const sentinel: abi.ArtifactWorkToken = @splat(17);
+    var out = sentinel;
+    try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(Source.acquireArtifactWork(&source, 7, &out)));
+    try std.testing.expectEqualSlices(u8, &sentinel, &out);
+}
+
+test "enrichment callback preserves work handoff across the storage owner ABI" {
+    const begin = @backingInt(ContextOperation.begin_work);
+    const lookup = @backingInt(ContextOperation.lookup);
+    for ([_]anyerror{
+        error.ShardWorkChanged,         error.TableNotMounted,                         error.PrefixChanged,
+        error.GroupLeaderUnavailable,   error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable,
+        error.ReadSlotUnavailable,      error.PayloadUnavailable,                      error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted, error.ConfigurationSealed,
+    }) |err| {
+        try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(workerCallbackStatus(begin, err)));
+        try std.testing.expectError(error.NotLeader, kernel_error_identity.statusToError(workerCallbackStatus(null, err)));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.TopologyChanged, error.ConcurrencyUnavailable, error.CatalogRoutingUnavailable }) |err|
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, kernel_error_identity.statusToError(workerCallbackStatus(lookup, err)));
+    try std.testing.expectEqual(kernel_error_identity.statusFromError(error.ConnectionReset), workerCallbackStatus(@backingInt(ContextOperation.propose_work), error.ConnectionReset));
+    for ([_]anyerror{ error.Canceled, error.OutOfMemory, error.RowPolicyDenied, error.ArtifactCatalogDrift, error.UnknownVoter, error.UnsupportedRaftBatchProtocolVersion }) |err| {
+        const expected = kernel_error_identity.statusFromError(err);
+        try std.testing.expectEqual(expected, workerCallbackStatus(begin, err));
+        try std.testing.expectEqual(expected, workerCallbackStatus(lookup, err));
+        try std.testing.expectEqual(expected, workerCallbackStatus(null, err));
+    }
+}
+
 test "committed owner apply gets a bounded cold turn after retirement" {
     const a = std.testing.allocator;
     const Source = ProvisionedKernelOwnerSource;
@@ -16616,6 +16744,17 @@ test "committed owner apply gets a bounded cold turn after retirement" {
     try std.testing.expect(opened.entry.opened_for_historical_apply);
 }
 
+test "committed owner apply bounds periodic inspection deferral during artifact replay" {
+    const Source = ProvisionedKernelOwnerSource;
+    var entry: Source.Entry = undefined;
+    entry.artifact_replay_until_ns = .init(0);
+    entry.artifact_inspection_after_ns = .init(0);
+    const ms = std.time.ns_per_ms;
+    for (1..25) |n| Source.reserveArtifactReplayAt(&entry, n * 50 * ms);
+    try std.testing.expectEqual(150 * ms, entry.artifact_replay_until_ns.load(.acquire));
+    try std.testing.expectEqual(1050 * ms, entry.artifact_inspection_after_ns.load(.acquire));
+}
+
 test "committed owner apply resumes the historical open after serving refresh" {
     const a = std.testing.allocator;
     const Source = ProvisionedKernelOwnerSource;
@@ -16637,20 +16776,59 @@ test "committed owner apply resumes the historical open after serving refresh" {
     request.entry = .{ .term = 1, .index = 2 };
     request.refresh_serving_catalog = true;
     request.prepare_graph_indexes = true;
-    try std.testing.expect(!request.serving_catalog_refreshed);
+    try std.testing.expect(!request.serving_catalog_refreshed.load(.acquire));
+    try source.apply_control_requests.put(a, request.key(), request);
+    defer {
+        source.forgetApplyOpenLocked(request);
+        source.apply_control_requests.deinit(a);
+        source.apply_control_requests = .empty;
+    }
     var serving = historical;
     serving.schema_json = "{\"version\":2}";
     var lease = try source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{});
     lease.deinit();
-    request.serving_catalog_refreshed = true;
+    // A close before refresh must still allow the serving open it needs.
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, historical, .shared, .resident, .{ .historical_raft_apply = true }));
+    try std.testing.expectEqual(@as(u64, 0), request.cold_handoff_until_ns);
+    var refreshed = try source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{});
+    refreshed.deinit();
+    request.serving_catalog_refreshed.store(true, .release);
+    // Completing the refresh must not release the entry fence early even
+    // if another caller presents the warm serving descriptor.
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, source.acquireApplyOnlyWithCatalog(1, "docs", serving, false, request.entry));
     var failure: ?anyerror = null;
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireApplyControlOwner(request, &failure));
     try std.testing.expect(failure == null and request.refresh_serving_catalog);
+    try std.testing.expect(request.cold_handoff_until_ns != 0);
+    request.cold_handoff_until_ns = std.math.maxInt(u64);
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    {
+        var idle = try source.acquireApplyControlOwner(request, &failure);
+        idle.entry.apply_handoff_until_ns.store(0, .release);
+        idle.entry.artifact_inspection_after_ns.store(std.math.maxInt(u64), .release);
+        idle.deinit();
+        try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .exclusive_if_idle, .resident, .{}));
+        try std.testing.expectEqual(1, source.entries.items.len);
+        try std.testing.expect(!source.entries.items[0].retired);
+    }
     var opened = try source.acquireApplyControlOwner(request, &failure);
     defer opened.deinit();
     try std.testing.expect(opened.entry.opened_for_historical_apply);
     try std.testing.expect(opened.entry.graph_replay_indexes_prepared);
     try std.testing.expectEqualStrings(historical.schema_json, opened.entry.schema_json);
+    // The first ordered artifact grants a bounded replay turn. A later
+    // artifact cannot renew it even if the historical owner is still warm.
+    Source.reserveArtifactReplay(opened.entry);
+    try std.testing.expect(opened.entry.artifact_replay_until_ns.load(.acquire) != 0);
+    opened.entry.apply_handoff_until_ns.store(0, .release);
+    opened.entry.artifact_replay_until_ns.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    try std.testing.expect(!opened.entry.catalog_drain_pending);
+    opened.entry.artifact_replay_until_ns.store(1, .release);
+    Source.reserveArtifactReplay(opened.entry);
+    try std.testing.expectEqual(1, opened.entry.artifact_replay_until_ns.load(.acquire));
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
+    try std.testing.expect(opened.entry.catalog_drain_pending);
 }
 
 test "committed owner apply yields admission conflicts and retries the exact entry once" {
