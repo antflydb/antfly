@@ -161,6 +161,17 @@ def validate_wrapper_layers(row, role):
 def raft_wrapper_suites(row, check_ciphers):
     role = row["role"]
     validate_wrapper_layers(row, role)
+    if "envelope_sha256" in row or (
+        role in PRIMARY_CIPHERS and "key_dependency" in row
+    ):
+        digest = row.get("envelope_sha256")
+        if (
+            role not in PRIMARY_CIPHERS
+            or "key_dependency" not in row
+            or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid managed primary envelope binding")
     if role in PRIMARY_CIPHERS:
         return managed_suites(row, role, check_ciphers)
     suites = set()

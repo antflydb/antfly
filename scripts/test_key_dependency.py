@@ -973,6 +973,7 @@ def physical_fixture(ordinary=False, relational=False):
         [
             dict(
                 role="primary_file",
+                envelope_sha256="a1" * 32,
                 path="primary.aflite",
                 wrapping_key_id="disk",
                 cipher="aes256-gcm",
@@ -989,6 +990,7 @@ def physical_fixture(ordinary=False, relational=False):
             ),
             dict(
                 role="primary_field",
+                envelope_sha256="b2" * 32,
                 path="primary.aflite",
                 wrapping_key_id="field",
                 cipher="aes256-gcm",
@@ -1024,6 +1026,7 @@ def test_retained_generation_requires_complete_authenticated_members(ordinary):
         wrapper["key_dependency"] = dep
     for row in copy["wrappers"]:
         del row["key_dependency"]
+        row.pop("envelope_sha256", None)
     retained_model.retained_dependencies(copy, False)
     with pytest.raises(ValueError):
         require_descriptors(copy)
@@ -1195,6 +1198,7 @@ def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, su
         retained_model.retained_dependencies(row, False)
     for wrapper in row["wrappers"]:
         del wrapper["key_dependency"]
+        wrapper.pop("envelope_sha256", None)
     with pytest.raises(ValueError, match="WAL owner"):
         retained_model.retained_dependencies(row, False)
 
@@ -1219,6 +1223,7 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
         require_descriptors(copy)
     for item in copy["wrappers"]:
         del item["key_dependency"]
+        item.pop("envelope_sha256", None)
     with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
         retained_model.retained_dependencies(copy, False)
 
@@ -1246,3 +1251,43 @@ def test_archive_vault_references_preserve_unknown_versions():
     assert keys.application([family, old]) == ({family, old}, {new})
     with pytest.raises(ValueError, match="unresolved"):
         keys.required_keys([KeyDependency("afe", None, family)])
+
+
+@pytest.mark.parametrize("index", [-2, -1])
+def test_primary_envelope_reconciliation(index):
+    from recovery.key_dependency import managed_envelope_bindings
+    from recovery.retained_bindings import local_copy_bindings, retention_conflict
+
+    generation = dict(
+        physical_fixture(), expected_sha256="76" * 32, status="verified_other_key"
+    )
+    file, field = generation["wrappers"][-2:]
+    details = dict(
+        file=file["key_dependency"],
+        field=field["key_dependency"],
+        file_envelope_sha256=file["envelope_sha256"],
+        field_envelope_sha256=field["envelope_sha256"],
+    )
+    bindings = dict(local_copy_bindings(generation))
+    for digest, claim in managed_envelope_bindings(details):
+        assert bindings[digest] == claim
+
+    other = dict(generation, wrappers=physical_fixture()["wrappers"])
+    rows = [generation, other]
+    assert retention_conflict(rows, rows) is None
+    wrapper = other["wrappers"][index]
+    wrapper["envelope_sha256"] = "cd" * 32
+    assert retention_conflict(rows, rows) == "conflicting_retained_evidence"
+    other["expected_sha256"] = "77" * 32
+    assert retention_conflict(rows, rows) is None
+    wrapper["envelope_sha256"] = generation["wrappers"][index]["envelope_sha256"]
+    wrapper["key_dependency"]["key_reference"] = wrapper["wrapping_key_id"] = "other"
+    require_descriptors(other)
+    assert retention_conflict(rows, rows) == "conflicting_retained_evidence"
+    for invalid in (None, "A" * 64, "abc", 1):
+        wrapper["envelope_sha256"] = invalid
+        with pytest.raises(ValueError):
+            require_descriptors(other)
+    del wrapper["envelope_sha256"]
+    with pytest.raises(ValueError):
+        require_descriptors(other)

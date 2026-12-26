@@ -3928,6 +3928,9 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
                 )["envelope_cipher"] = "aes256-gcm"
             revision = 1
             if role in ("primary_file", "primary_field"):
+                wrapper["envelope_sha256"] = (
+                    "ac" * 32 if role == "primary_file" else "ad" * 32
+                )
                 native_scope, native_role, member = primary_identity(primary, role)
                 if role == "primary_file":
                     revision = 2

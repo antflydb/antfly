@@ -653,6 +653,8 @@ def verify_raft_retention_artifact(
                 "wrapping_key_id": key,
                 **descriptor_fields(report[role]),
             }
+            if "envelope_sha256" in report[role]:
+                wrapper["envelope_sha256"] = report[role]["envelope_sha256"]
             for field in raft_wrapper_cipher_fields(role):
                 if field in report[role]:
                     wrapper[field] = report[role][field]

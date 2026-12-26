@@ -474,6 +474,12 @@ def local_copy_bindings(copy):
         for wrapper in copy["wrappers"]:
             role = wrapper["role"]
             member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+            if "envelope_sha256" in wrapper:
+                # A retained generation pins the exact envelopes, which may
+                # also appear in another generation, live store or archive.
+                envelope = wrapper["envelope_sha256"]
+                yield ("envelope_sha256", digest, role, member), envelope
+                yield envelope, ("managed_envelope", wrapper["key_dependency"])
             for field in raft_wrapper_cipher_fields(role):
                 if field in wrapper:
                     yield (field, digest, role, member), wrapper[field]
