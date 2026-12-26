@@ -33,6 +33,8 @@ from verify_aws_storage_encryption import (
     archive_ciphers,
     backup_recovery_points,
     cloudtrail_records,
+    complete_aws_listing,
+    list_s3_retirement_versions,
     main,
     recovery_cli,
     verify_kms_tls,
@@ -62,6 +64,50 @@ class AwsEncryptionTest(unittest.TestCase):
             with self.subTest(version=version):
                 with self.assertRaises(VerificationError):
                     validate_s3_heads(report, {(key, version)})
+
+    def test_retirement_requires_complete_kms_and_ec2_pages(self):
+        for field, page in (
+            ("Aliases", dict(Truncated=True)),
+            ("Aliases", dict(NextMarker="more")),
+            ("Aliases", dict(Truncated=0)),
+            ("Snapshots", dict(NextToken=False)),
+            ("RecoveryPoints", dict(Error={"Code": "Incomplete"})),
+            ("BackupVaultList", dict(IsTruncated=0)),
+        ):
+            with (
+                self.subTest(field=field, page=page),
+                self.assertRaises(VerificationError),
+            ):
+                complete_aws_listing({field: [], **page}, field)
+        self.assertEqual(
+            complete_aws_listing(dict(Aliases=[], Truncated=False), "Aliases"), []
+        )
+
+    def test_s3_retirement_requires_unfiltered_first_pages(self):
+        pending = dict(Bucket="bucket", Prefix="tenant/", IsTruncated=False)
+        for operation, fault in (
+            ("uploads", dict(KeyMarker="tenant/m")),
+            ("uploads", dict(UploadIdMarker="prior")),
+            ("uploads", dict(Delimiter="/")),
+            ("uploads", dict(NextUploadIdMarker=False)),
+            ("uploads", dict(Error={"Code": "Incomplete"})),
+            ("versions", dict(NextVersionIdMarker=0)),
+            ("versions", dict(Error={"Code": "Incomplete"})),
+            ("versions", dict(NextToken=[])),
+        ):
+            pages = [dict(pending), {}]
+            pages[0 if operation == "uploads" else 1].update(fault)
+            request = Mock(side_effect=pages)
+            with (
+                self.subTest(operation=operation, fault=fault),
+                self.assertRaises(VerificationError),
+            ):
+                list_s3_retirement_versions(request, (), "bucket", "tenant/")
+        # S3 can echo the absent starting markers as empty strings.
+        request = Mock(side_effect=[dict(pending, KeyMarker="", UploadIdMarker=""), {}])
+        self.assertEqual(
+            list_s3_retirement_versions(request, (), "bucket", "tenant/"), ({}, {})
+        )
 
     def test_unusable_s3_prefix_cannot_clear_an_empty_inventory(self):
         for prefix in ("tenant/\0", "tenant/\ud800"):
@@ -1643,7 +1689,14 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertNotIn("a" * 64, json.dumps(result))
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
             check(page(wrap), page(unwrap), policy="require_mlkem1024")
-        for response in ({}, [], {"Events": None}):
+        for response in (
+            {},
+            [],
+            {"Events": None},
+            dict(page(unwrap), NextToken=[]),
+            dict(page(unwrap), IsTruncated=True),
+            dict(page(unwrap), Error={"Code": "Partial"}),
+        ):
             with self.subTest(response=response), self.assertRaises(VerificationError):
                 check(page(wrap), response)
         for encoded in (

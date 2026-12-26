@@ -23,6 +23,7 @@ import zlib
 from contextlib import closing, contextmanager
 
 from .authority import inventory_call, open_pinned, pin_file
+from .aws import complete_listing
 from .evidence import VerificationError, canonical_json_sha256, unique_fields
 from .transport import HYBRID_GROUPS
 
@@ -437,7 +438,7 @@ def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
             not isinstance(events, list)
             or len(events) != 1
             or not isinstance(events[0], dict)
-            or result.get("NextToken")
+            or not complete_listing(result)
         ):
             raise VerificationError(f"expected one CloudTrail record for {label}")
         event = _event(_decode(events[0].get("CloudTrailEvent")))

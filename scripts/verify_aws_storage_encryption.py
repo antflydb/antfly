@@ -49,7 +49,7 @@ from recovery.authority import (
     inventory_call,
     load_recovery_profiles,
 )
-from recovery.aws import aws, bounded_request
+from recovery.aws import aws, bounded_request, complete_listing
 from recovery.cloudtrail import cloudtrail_records, verify_kms_tls, verify_s3_tls
 from recovery.transport import HYBRID_GROUPS
 from recovery.drills import (
@@ -229,9 +229,7 @@ def verify_restored_volume(
 
 
 def complete_aws_listing(report, *fields):
-    if not isinstance(report, dict) or any(
-        report.get(name) for name in ("NextToken", "nextToken", "IsTruncated")
-    ):
+    if not complete_listing(report):
         raise VerificationError("incomplete AWS inventory listing")
     present = [field for field in fields if field in report]
     if len(present) != 1 or not isinstance(report[present[0]], list):
@@ -888,15 +886,12 @@ def list_s3_retirement_versions(audit, scope, bucket, prefix):
         "s3api", "list-multipart-uploads", *scope, "--prefix", prefix, "--no-paginate"
     )
     if (
-        not isinstance(pending, dict)
+        not complete_listing(pending)
         or pending.get("Bucket") != bucket
         or pending.get("Prefix") != prefix
         or pending.get("IsTruncated") is not False
         or pending.get("Uploads", []) != []
         or pending.get("CommonPrefixes", []) != []
-        or any(
-            pending.get(k) for k in ("NextToken", "NextKeyMarker", "NextUploadIdMarker")
-        )
     ):
         raise VerificationError("cannot confirm S3 prefix is free of multipart uploads")
 
@@ -906,22 +901,10 @@ def list_s3_retirement_versions(audit, scope, bucket, prefix):
     # The CLI can omit page metadata in its aggregate response. When
     # present, require a complete listing of exactly the approved prefix.
     if (
-        not isinstance(listing, dict)
+        not complete_listing(listing)
         or listing.get("Name", bucket) != bucket
         or listing.get("Prefix", prefix) != prefix
-        or listing.get("IsTruncated", False) is not False
         or listing.get("CommonPrefixes", []) != []
-        or any(
-            listing.get(field)
-            for field in (
-                "NextToken",
-                "NextKeyMarker",
-                "NextVersionIdMarker",
-                "KeyMarker",
-                "VersionIdMarker",
-                "Delimiter",
-            )
-        )
     ):
         raise VerificationError("incomplete S3 version listing")
     versions = {}
