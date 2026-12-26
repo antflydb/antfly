@@ -662,3 +662,32 @@ including a changed journal index, a missing primary marker and omitted
 approval. Separate tests check that changed, extra or missing controls in
 the plan prevent the first rewrap. These are local fixture checks with
 a simulated native rewrap command.
+
+### Restart verification for frozen tables
+
+At `aa11c0e771`, the rolling restart reader rechecks frozen import and
+journal WAL control digests with the same envelope binding used during
+rotation. A new control after the audit invalidates the observation.
+Logged live WAL indexes can still advance. The stopped inventory and
+restart reader share the marker requirements for imports, generation
+images and installed archives. Native readers can leave empty lease
+files next to frozen cuts. The restart walk checks those files and pins
+their generations through the observation.
+
+On macOS arm64 with Python 3.12.11, 4,391 tests passed in 99.94 seconds
+across local retirement, inventory, rolling recovery and stopped rotation
+suites. The synthetic UNLOGGED cases substitute native marker verification.
+The local APFS drills use the existing CLI with SHA-256
+`6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`.
+They replay the table portion of the restart inventory against the stopped
+voter before rotation. The initial QuePaxa assertion included two stores
+from a retired group. Those stores remain in the retirement audit and are
+excluded from this voter's restart dependencies.
+
+Both encrypted APFS drills in `zig/e2e/antfly/test_backup_restore.py`
+passed on the corrected fixture in 104.09 seconds total.
+`test_raft_encrypted_frozen_generation` exercised the on-disk import,
+its journal and sealed images. The checkpoint variant of
+`test_quepaxa_encrypted_frozen_replacement` exercised an installed
+archive and cold majority recovery with the incoming voter.
+These checks cover local table dependencies, with no cloud or operator rollout.

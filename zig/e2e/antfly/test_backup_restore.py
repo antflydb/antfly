@@ -95,7 +95,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
     from recovery.envelope_rotation import standalone_control_inventory
-    from recovery.evidence import canonical_json_sha256, data_root_id
+    from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.key_dependency import restore_decoder_owner
     from recovery.retained_inventory import (
         restore_primary_envelopes,
@@ -499,6 +499,44 @@ def _check_frozen_roster(
         and not (path.name == "change_journal" and path.parent.name == "table-db")
     }
     assert held
+
+    # Replay the table portion of the rolling restart decision against
+    # the stopped disk before rotating or restarting any voter. The two
+    # logical rosters above share one physical inventory and audit.
+    identity_key = member["cluster"], member["voter"]
+    # Retired groups stay in the fleet audit, outside this voter's restart.
+    frozen_refs = {
+        ref
+        for ref, row in history.items()
+        if str(Path(row["path"]).parent.relative_to(replica)) in held
+    }
+    assert roster.history_refs[identity_key] == {
+        ("history", ref) for ref in frozen_refs
+    }
+    receipts = {row["ref"]: row for row in report["copies"]}
+    key_index = voter_key_index(
+        {"frozen": {"order": [str(node)]}},
+        {identity_key: dict(member, scope_id="disk")},
+        {"disk": receipts},
+        history={identity_key: {("disk", ref): receipts[ref] for ref in frozen_refs}},
+    )
+    restart_scope = dict(
+        id="disk",
+        audit="retained-backup-keys",
+        inventory=base.name,
+        inventory_sha256=file_sha256(base).hex(),
+    )
+    observed = RestartFiles(base.parent, [restart_scope]).check(
+        "frozen", [str(node)], key_index
+    )
+    pinned = {path for path, _ in observed}
+    for name in held:
+        directory = replica / name
+        assert directory / "directory.key" in pinned
+        if (directory / "wal.protection").exists():
+            assert directory / "wal.protection" in pinned
+            assert directory / "wal/index" in pinned
+
     groups = sorted(set(epochs or [group]) | set(historical_groups))
     ring = Path(cluster.process_env[f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING"])
     _audit_frozen_rotation_copy(cluster, replica, groups, ring, retained, held.copy())
