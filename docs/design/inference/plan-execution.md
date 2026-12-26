@@ -9653,8 +9653,193 @@ Results go to `<dir>/results.jsonl` and `<dir>/table.md`, profiles to
 - Gemma 4 rows were taken at one image, one 2.5 s clip and one video; not
   at maximum context.
 
+## Gemma 4 on Metal: image attention on A4B, multimodal requests and the short-prompt gaps, 2026-12-26
+
+One M4 Max (36 GB, shared with other tenants; load average 1 to 15 while
+timing, as noted), ReleaseFast with `-Dstrip=true`, warm servers, greedy,
+llama.cpp at 0da2b84 with `-ngl 99 -c 8192 -np 1 --jinja` and its mmproj,
+`cache_prompt` off. Each case is three warm-ups and ten timed requests
+(medians), every request with a counter so no cache serves it; `-ttft` is
+the same request with `max_tokens` 1, time to first token by the wall.
+Inputs are equal-token: the image is `invoice1440.png` (1440 x 432, 290
+prompt tokens on E2B and E4B and 294 on A4B, the same on both runtimes),
+the audio a 2.6 s clip (82 prompt tokens on both). "Base" is 5d7a12d0be.
+
+### A4B image tokens attend to each other on sliding layers
+
+**Which is right.** A4B's image answers differed from llama.cpp's because
+the two attended over the image differently, and llama.cpp follows the
+reference. The checkpoint's `config.json` (google/gemma-4-26B-A4B-it, and
+31B) sets `text_config.use_bidirectional_attention: "vision"`; E2B and E4B
+set it to null. In transformers (`models/gemma4/modeling_gemma4.py` on main,
+`create_masks_for_vision_model`; 5.5.0's `create_causal_mask_mapping` is the
+same) that value lets a soft token of an image see every soft token of the
+same image on the sliding-window layers, `AND(sliding_window, OR(causal,
+blockwise))`, and keeps the global layers causal ("Unlike Gemma 3 (which
+applies bidirectional attention on all layers), Gemma 4 explicitly disables
+bidirectional attention on global attention layers"). A block is a run of
+image or video soft tokens (`mm_token_type_ids` 1 or 2); the delimiters,
+timestamps and audio stay causal, and the window still bounds the keys
+before a query (`kv_idx > q_idx - sliding_window`, nothing after it).
+llama.cpp at 0da2b84 does the same: `mtmd_decode_use_non_causal` turns
+causal attention off for a Gemma 4 vision projector unless its width is
+E2B's or E4B's (1536, 2560), and `src/models/gemma4.cpp` sets
+`LLAMA_NON_CAUSAL_TYPE_SWA_ONLY` ("SWA layers non-causal, dense layers stay
+causal (gemma 4)"). We were causal everywhere. HF itself was not run: the
+26B checkpoint in BF16 is 52 GB, more than either Mac holds and more than
+the GB10 had free; llama.cpp is the independent implementation of the
+reference mask that was run.
+
+**The fix.** GGUF files do not carry the setting, so the rule is the
+layout: a Gemma 4 checkpoint without per-layer input embeddings (26B-A4B,
+31B) gets it (`gemma4_mm.imageVisibilityOnSlidingLayers`). Its image and
+video prompts carry the soft-token runs as spans `[first, end)`
+(`frameVisibleSpans`) rather than a square mask, which at 130,000 tokens
+would be 17 GB. The Metal prefill-attention description (`lib/tile`
+`prefill_attention.zig`, the row-owned and the split-head-dim schedules)
+takes them through a function constant: a pipeline specialized with
+`antfly_prefill_visible_spans` reads them from buffer 7 and lets a query
+inside a span see keys up to the span's end, the window bounding only the
+keys before it; without the constant nothing is read and the causal kernel
+is unchanged. The spans are runtime state for one prefill
+(`decoderRuntimeSetPrefillVisibleSpans`, set and cleared around it, at most
+255 passed inline with `setBytes`); a sliding-window prefill attention
+with spans set takes the span-reading pipeline or fails, never a causal
+kernel. A4B's media prefill runs in the compiled whole-model runtime, which
+has its own Metal runtime (spans set on the pipeline's backend changed
+nothing, the first attempt), so the spans travel with each chunk
+(`PrefillRequest.visible_spans`), chunks end before a span instead of
+splitting it, and a runtime or backend that cannot apply them refuses the
+request. Other backends keep the causal mask: CUDA's frame-visibility mask
+exists for DiffusionGemma's video but was not qualified on A4B images.
+`ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY=0` restores causal image
+attention.
+
+**Against llama.cpp.** 36 image requests (three 1440 x 432 images: the
+invoice, a photograph and a receipt; twelve prompts each), 48 greedy
+tokens, prompt token counts equal on all 36:
+
+| A4B, 36 requests | Same 48 tokens as llama.cpp | Common prefix, characters |
+|---|---|---|
+| causal (before) | 5 | 2,117 of 5,917 (36%) |
+| image spans (after) | 19 | 4,263 of 5,917 (72%) |
+
+Where the two still part it is mostly late in the answer; one invoice
+prompt parts at the first token ("The total amount is" against "Based on
+the image provided"), where the causal build had matched 81 characters.
+Text prompts are unchanged (no spans are set); E2B and E4B never take the
+rule.
+
+The spans cost nothing measurable. HTTP round trips (ms, medians of ten,
+one server at a time in the order after, llama.cpp, base, after; load
+average 0.5 to 1.1):
+
+| A4B request | After | Base | llama.cpp |
+|---|---|---|---|
+| image (294 tokens, 32 out) | 988.3, 987.5 | 988.3 | 1,068.2 |
+| image, first token | 670.5, 670.9 | 669.8 | 761.7 |
+| 25 tokens, 64 out | 697.3, 698.0 | 698.9 | 695.9 |
+| 187 tokens, first token | 206.8, 206.8 | 206.7 | 197.4 |
+
+The 25- and 187-token responses are the base's (same hash).
+
+### Multimodal and short requests against llama.cpp
+
+E4B's audio and image requests had not been measured against llama.cpp's
+first token, nor E2B's audio. The audio goes to both servers as an OpenAI
+`input_audio` part ("Transcribe this audio."), the image as an
+`image_url` part ("Describe this image in detail."). The base build, one
+server at a time in the order ours, llama.cpp, ours (load average 1.6 to
+15 on the first E4B pass, under 4 after), ms:
+
+| Request | Ours | llama.cpp | Ours against llama.cpp |
+|---|---|---|---|
+| E4B, 21 tokens, 64 out | 755.6, 762.6 | 779.0 | 2 to 3% ahead |
+| E4B, 21 tokens, first token | 39.0, 39.1 | 34.8 | 12% behind |
+| E4B, image, 32 out | 680.4, 677.6 | 687.4 | 1% ahead |
+| E4B, image, first token | 320.8, 322.4 | 320.2 | level (0.2 to 0.7% behind) |
+| E4B, audio (82 tokens), to the end | 198.3, 195.6 | 216.6 | 9% ahead |
+| E4B, audio, first token | 80.4, 81.0 | 96.6 | 16% ahead |
+| E2B, 21 tokens, 64 out | 413.1, 398.0 | 473.8 | 13% ahead |
+| E2B, image, 32 out | 419.0, 413.0 | 424.9 | 1 to 3% ahead |
+| E2B, image, first token | 205.4, 205.9 | 199.2 | 3% behind |
+| E2B, audio, to the end | 108.9, 107.4 | 125.5 | 13% ahead |
+| E2B, audio, first token | 43.1, 43.2 | 51.7 | 17% ahead |
+| A4B, 25 tokens, 64 out | 689.9, 694.0 | 695.2 | level |
+| A4B, 187 tokens, first token | 205.7, 205.6 | 197.2 | 4% behind |
+| A4B, 187 tokens, 64 out | 854.2, 858.2 | 820.4 | 4% behind |
+| A4B, image, 32 out | 990.5, 993.0 | 1,069.6 | 7% ahead |
+| A4B, image, first token | 670.0, 669.9 | 761.8 | 12% ahead |
+
+Every E2B and E4B response hash equals llama.cpp's except E2B's 21-token
+story (both runtimes' texts begin the same; the base differs there as
+before). The audio transcripts are the same sentence; ours ends at 10
+output tokens and llama.cpp's at 11 (its count includes the end of turn).
+llama.cpp's E4B short request was 779 ms here against 750 in its fast
+state on 2026-12-23, so the E4B whole-request row is ahead of this run and
+level with that one; its first token (34.8 ms, its own timer 34.3) is the
+row that is behind. Ours spends 37 ms in prefill for 21 rows (server
+timer) and llama.cpp 34.3. E2B's and E4B's image first token is the vision
+tower and the prefill: 152 to 155 ms of preparation and 51 (E2B) or 165
+(E4B) of prefill on ours, against llama.cpp's 196.6 and 317.0 ms of prompt
+evaluation with the tower. A4B's 187-token request: prefill 203 to 205 ms
+against llama.cpp's 194.5; its 63 decode steps took 623 ms on two of
+thirteen requests and 644 to 654 on the rest (llama.cpp 623), a bimodal
+step at that depth that was not explained.
+
+The E2B and E4B rows are the same on the branch with the image spans
+(they never take them): same hashes, image requests within 1 ms, and
+E4B's short request 763.1 and 762.8 ms in an alternating pair.
+
+### What is left
+
+- **E4B's first token on a short prompt** is 12% behind llama.cpp (39.0
+  against 34.8 ms for 21 tokens). A warm server's command-buffer trace
+  (`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`, four requests) puts it on the
+  device: the prefill frame is encoded in 0.6 to 1.0 ms and runs for 36.2
+  to 36.4 ms of GPU time, against 34.3 ms for llama.cpp's whole prompt
+  evaluation by its own timer; ahead of it, the token lookup and the
+  embedding scale run as two command buffers of their own, each waited for
+  (about 1 ms from the lookup's commit to the frame's begin). Nothing was
+  changed: the host was shared with two other measurement campaigns that
+  held it for most of the session, and the per-kernel split of the 21-row
+  frame was not taken (the encoder trace coalesces it into one entry).
+- **E2B's image first token** is 3% behind (205.4 to 205.9 against
+  199.2); E4B's is level. Both are the tower and the prefill frame, as in
+  the sections above; not changed.
+- **A4B at 187 tokens** is 4% behind on the first token (206.7 against
+  197.4; prefill 203 to 205 against llama.cpp's 194.5) and on the whole
+  request, where its decode steps run in two modes (623 or 644 to 654 ms
+  for 63) that were not explained. Not changed.
+- **E4B's decode** is ahead of this session's llama.cpp (whole short
+  request 743 to 765 against 779) but llama.cpp's fast state from
+  2026-12-23 (750) would put it level; it is not clearly ahead.
+- **Image spans elsewhere**: CUDA and the CPU backend keep A4B's image
+  attention causal (CUDA's frame mask was not qualified on A4B images), a
+  prompt with more than 255 runs of soft tokens is refused on Metal's
+  compiled runtime, and the 31B checkpoint takes the rule by its layout but
+  was not run. HF was not run numerically (above).
+
+Tests (Debug, M4 Max, filtered): "Metal sliding-window prefill attention
+lets a visible span see its later keys and keeps causal rows" (both
+schedules, head widths 256 and 128, against an F64 oracle of the
+reference mask with a window that cuts into the history, and the causal
+rows with no spans), "visible spans are the runs the frame visibility mask
+joins", "image visibility on sliding layers follows the layout without
+per-layer embeddings", "span prefill windows end before a span they would
+split", "frame prefill windows retain future peers at the query boundary"
+and "Gemma 4 frame visibility is omitted only on global layers": 6 selected,
+6 passed, on the final tree (the run exits 1 for the finetune binary, which
+matches none of the filters).
+`zig build check` passed with and without `-Dcuda=true`.
+
 ## Not done
 
+- **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
+  Metal: image attention on A4B, multimodal requests and the short-prompt
+  gaps): E4B's first token on a 21-token prompt is 12% behind llama.cpp,
+  E2B's image first token 3%, A4B's 187-token prefill 4%; A4B's image
+  spans are Metal-only.
 
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
