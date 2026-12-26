@@ -187,9 +187,14 @@ pub const Selection = struct {
     index_fences: []const db.IndexAliasFence = &.{},
 };
 
+const SpecialFields = local.storage_db_query_projection.SpecialFieldSelection;
+
+fn generatedSelection(fields: []const []const u8) SpecialFields {
+    return local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
+}
+
 pub fn projectsGenerated(fields: []const []const u8) bool {
-    const projection = local.storage_db_query_projection.buildFieldSelectionPlan(fields, false).special;
-    return projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
+    return generatedSelection(fields).any();
 }
 
 /// MATCH evaluation precedes the public projection. Keep its input fields
@@ -234,18 +239,28 @@ pub fn deferredMatchFields(a: Allocator, request: db.SearchRequest, entry: db.Na
 
 // Empty denotes a wildcard. Use the same selector when binding the
 // audience and when checking a worker's final projection before fanout.
-fn projectedProducer(field: []const u8) ?[]const u8 {
-    if (!projectsGenerated(&.{field})) return null;
-    const dot = std.mem.indexOfScalar(u8, field, '.') orelse return "";
-    const name = std.mem.sliceTo(field[dot + 1 ..], '.');
+fn projectedProducer(loaded: SpecialFields, field: []const u8) ?[]const u8 {
+    // Storage loads the entire synthetic collection before projecting the
+    // combined document. A sibling "*" can therefore widen a named read.
+    // Match document_query's tokenization, including empty path segments.
+    var parts = std.mem.tokenizeScalar(u8, field, '.');
+    const root = parts.next() orelse return null;
+    const generated = same(root, "*") or
+        (loaded.all_artifacts and same(root, "_artifacts")) or
+        (loaded.all_chunks and same(root, "_chunks")) or
+        (loaded.all_embeddings and same(root, "_embeddings"));
+    if (!generated) return null;
+    const name = parts.next() orelse return "";
     return if (std.mem.indexOfScalar(u8, name, '*') != null) "" else name;
 }
 
 pub fn requireProjectionAudience(fields: []const []const u8, audience: db.RecordedContextAudience) !void {
     try audience.validate();
     if (audience.all_artifacts) return;
+    const loaded = generatedSelection(fields);
+    if (!loaded.any()) return;
     for (fields) |field| {
-        const name = projectedProducer(field) orelse continue;
+        const name = projectedProducer(loaded, field) orelse continue;
         if (name.len == 0) return error.Forbidden;
         for (audience.artifacts) |granted| {
             if (same(granted, name)) break;
@@ -261,8 +276,10 @@ const GeneratedProjections = struct {
     fn collect(self: *@This(), a: Allocator, fields: []const []const u8) !void {
         // Retain explicit names for historical audience checks even when
         // declarations have disappeared. Wildcards require all declarations.
+        const loaded = generatedSelection(fields);
+        if (!loaded.any()) return;
         for (fields) |field| {
-            const name = projectedProducer(field) orelse continue;
+            const name = projectedProducer(loaded, field) orelse continue;
             self.requested = true;
             if (name.len == 0) self.wildcard = true else try self.roots.put(a, name, {});
         }
@@ -1019,6 +1036,32 @@ test "auth row filter wildcard reads cover historical producers without declarat
     const named = try selectAlloc(a, "", .{ .fields = &.{ "-_chunks", "_artifacts.summary.*" } });
     try std.testing.expect(!named.all_artifacts);
     try std.testing.expectEqualStrings("summary", named.roots[0]);
+}
+
+test "auth row filter search scopes include sibling wildcards over loaded generated documents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const named: db.RecordedContextAudience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{} };
+    const all: db.RecordedContextAudience = .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{} };
+    for ([_][]const u8{ "_artifacts.summary", "_chunks.summary.text", "_embeddings.summary" }) |field| {
+        for ([_][]const []const u8{ &.{ "*", field }, &.{ field, "*.*" }, &.{ field, ".*." } }) |fields| {
+            const selected = try selectAlloc(a, "{}", .{ .fields = fields });
+            try std.testing.expect(selected.all_artifacts);
+            try std.testing.expectError(error.Forbidden, requireProjectionAudience(fields, named));
+            try requireProjectionAudience(fields, all);
+        }
+        const siblings: []const []const u8 = &.{ field, "*.historical.text" };
+        const selected = try selectAlloc(a, "", .{ .fields = siblings });
+        try std.testing.expect(!selected.all_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "summary", "historical" }), selected.roots);
+        try std.testing.expectError(error.Forbidden, requireProjectionAudience(siblings, named));
+        try requireProjectionAudience(&.{ field, "-*", "body.*" }, named);
+    }
+    try std.testing.expectError(error.Forbidden, requireProjectionAudience(&.{ "_artifacts.summary", "._artifacts..historical" }, named));
+    const plain = try selectAlloc(a, "{}", .{ .fields = &.{"*"}, .hierarchy_source_fields = &.{"_chunks.summary"} });
+    try std.testing.expect(!plain.all_artifacts);
+    try std.testing.expectEqualDeep(named.artifacts, plain.roots);
 }
 
 test "auth row filter search scopes pin ranked lists and manual graph generations together" {
