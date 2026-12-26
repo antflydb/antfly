@@ -379,14 +379,17 @@ attention runtime, pin the existing
 record the actual dispatch witnesses. SDK availability alone does not establish
 attention numerical equivalence.
 
-`ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=1` is an experimental opt-in for
-source vision's generic BF16 BSHD prefix-key attention program (HD64,
-16-query/128-key tiles, K8 accumulation). It retains all physical query rows,
-uses an explicit post-dot F32 scale, and keeps unnormalized BF16 probabilities
-with an F32 denominator. The default attention schedule is unchanged. This
-candidate needs the regenerated CUDA bundle and independent full-model quality
-and hardware performance qualification before deployment; selecting it with a
-missing kernel or unsupported device fails instead of changing schedules.
+Source vision (EmbeddingGemma 2 images) attends through the generic BF16 BSHD
+prefix-key attention program (HD64, 64-query/64-key tiles with register
+outputs, the efficient BF16 schedule of the shared online attention block)
+wherever the native BF16 code exists. It retains all physical query rows, uses
+an explicit post-dot F32 scale, and keeps unnormalized BF16 probabilities with
+an F32 denominator; no score workspace is allocated. On a GB10 it took the 896
+and 5,600 pixel images from 124 to 72 ms and 324 to 272 ms, with cosine 0.99980
+and 0.99953 to PyTorch F32 (PyTorch BF16's own: 0.99978 and 0.99949).
+`ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled BF16 schedule
+(vendor score GEMM, separate softmax, vendor value GEMM); `=1` requires the
+program and fails on a device without it instead of changing schedules.
 
 `ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB=1` is an experimental
 source BF16 biased-projection policy. It limits the cuBLASLt preference to at
