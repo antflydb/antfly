@@ -162,6 +162,91 @@ pub const WorkspacePlan = struct {
 
 pub const max_image_side = 4096;
 
+/// Test fixture for the 64-wide-head bidirectional attention stage: BF16
+/// query, key and value rows of `width` columns from a fixed generator, and
+/// the F64 reference softmax(q k^T / 8) v per head.
+pub const AttentionFixture = struct {
+    rows: u32,
+    q: []u16,
+    k: []u16,
+    v: []u16,
+    expected: []f64,
+
+    fn bf16(x: f32) u16 {
+        const bits: u32 = @bitCast(x);
+        return @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+    }
+
+    fn value(bits: u16) f64 {
+        return @as(f32, @bitCast(@as(u32, bits) << 16));
+    }
+
+    pub fn init(a: std.mem.Allocator, rows: u32, seed: u64) !AttentionFixture {
+        const count = @as(usize, rows) * width;
+        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined };
+        errdefer a.free(result.q);
+        result.k = try a.alloc(u16, count);
+        errdefer a.free(result.k);
+        result.v = try a.alloc(u16, count);
+        errdefer a.free(result.v);
+        result.expected = try a.alloc(f64, count);
+        errdefer a.free(result.expected);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        // Scores spread over several units so the softmax is neither flat nor one-hot.
+        for (result.q, result.k, result.v) |*q, *k, *v| {
+            q.* = bf16((random.float(f32) - 0.5) * 3);
+            k.* = bf16((random.float(f32) - 0.5) * 3);
+            v.* = bf16((random.float(f32) - 0.5) * 4);
+        }
+        const scores = try a.alloc(f64, rows);
+        defer a.free(scores);
+        for (0..width / 64) |head| for (0..rows) |i| {
+            var peak = -std.math.inf(f64);
+            for (0..rows) |j| {
+                var dot: f64 = 0;
+                for (0..64) |d| dot += value(result.q[i * width + head * 64 + d]) * value(result.k[j * width + head * 64 + d]);
+                scores[j] = dot / 8;
+                peak = @max(peak, scores[j]);
+            }
+            var total: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - peak);
+                total += score.*;
+            }
+            for (0..64) |d| {
+                var sum: f64 = 0;
+                for (0..rows) |j| sum += scores[j] * value(result.v[j * width + head * 64 + d]);
+                result.expected[i * width + head * 64 + d] = sum / total;
+            }
+        };
+        return result;
+    }
+
+    pub fn deinit(self: AttentionFixture, a: std.mem.Allocator) void {
+        a.free(self.q);
+        a.free(self.k);
+        a.free(self.v);
+        a.free(self.expected);
+    }
+
+    /// The largest error over the BF16 output in units of its own rounding
+    /// step at the reference value (half a step is a correctly rounded result).
+    pub fn maxError(self: AttentionFixture, actual: []const u16) f64 {
+        var worst: f64 = 0;
+        for (actual, self.expected) |bits, expected| {
+            const magnitude = @max(@abs(expected), 1e-3);
+            const step = std.math.pow(f64, 2, @floor(std.math.log2(magnitude)) - 7);
+            worst = @max(worst, @abs(value(bits) - expected) / step);
+        }
+        return worst;
+    }
+
+    /// Rows that exercise one query, a partial query block, a partial key
+    /// tile and several of each.
+    pub const row_counts = [_]u32{ 1, 33, 65, 130 };
+};
+
 test "Inkling image grid pads each dimension to complete merge blocks" {
     const rgb: [41 * 79 * 3]u8 = undefined;
     const geometry = try Geometry.fromRgb(&rgb, 41, 79);

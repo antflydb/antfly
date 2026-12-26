@@ -17289,25 +17289,44 @@ static NSString *antfly_metal_shader_source(void) {
            "    device bfloat *out [[buffer(0)]], device const bfloat *q [[buffer(1)]],\n"
            "    device const bfloat *k [[buffer(2)]], device const bfloat *v [[buffer(3)]],\n"
            "    constant PatchTransformerParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],\n"
-           "    uint warp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n"
-           "    const uint head = tg.y * 4u + warp;\n"
-           "    if (head >= p.width / 64u) return;\n"
-           "    const uint offset = head * 64u + lane;\n"
-           "    const ulong at = ulong(tg.x) * p.width + offset;\n"
-           "    const float q0 = float(q[at]), q1 = float(q[at + 32u]);\n"
-           "    float maximum = -INFINITY, mass = 0.0f, acc0 = 0.0f, acc1 = 0.0f;\n"
-           "    for (uint j = 0; j < p.rows; ++j) {\n"
-           "        const ulong i = ulong(j) * p.width + offset;\n"
-           "        const float score = simd_sum(fma(q0, float(k[i]), q1 * float(k[i + 32u]))) * 0.125f;\n"
-           "        const float next = max(score, maximum);\n"
-           "        const float old = exp(maximum - next), add = exp(score - next);\n"
-           "        acc0 = fma(add, float(v[i]), acc0 * old);\n"
-           "        acc1 = fma(add, float(v[i + 32u]), acc1 * old);\n"
-           "        mass = fma(mass, old, add);\n"
-           "        maximum = next;\n"
+           "    uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    // 32 keys of K and V as F32, dimension d of a key at slot 2 * (d % 32) + d / 32 so the two\n"
+           "    // halves of a query read neighbouring words.\n"
+           "    threadgroup float keys[32 * 64], values[32 * 64];\n"
+           "    const uint head = tg.y, half_dim = tid & 1u, query = tg.x * 64u + (tid >> 1u);\n"
+           "    const ulong at = ulong(min(query, p.rows - 1u)) * p.width + head * 64u + half_dim * 32u;\n"
+           "    float qs[32], acc[32];\n"
+           "    for (uint d = 0; d < 32u; ++d) { qs[d] = float(q[at + d]); acc[d] = 0.0f; }\n"
+           "    float maximum = -INFINITY, mass = 0.0f;\n"
+           "    for (uint start = 0; start < p.rows; start += 32u) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint i = tid; i < 32u * 64u; i += 128u) {\n"
+           "            const uint key = start + i / 64u, d = i % 64u, slot = (i / 64u) * 64u + 2u * (d % 32u) + d / 32u;\n"
+           "            const ulong from = ulong(key) * p.width + head * 64u + d;\n"
+           "            keys[slot] = key < p.rows ? float(k[from]) : 0.0f;\n"
+           "            values[slot] = key < p.rows ? float(v[from]) : 0.0f;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const uint count = min(32u, p.rows - start);\n"
+           "        for (uint j = 0; j < count; ++j) {\n"
+           "            threadgroup const float *kr = keys + j * 64u + half_dim, *vr = values + j * 64u + half_dim;\n"
+           "            float partial = 0.0f;\n"
+           "            for (uint d = 0; d < 32u; ++d) partial = fma(qs[d], kr[2u * d], partial);\n"
+           "            const float score = (partial + simd_shuffle_xor(partial, 1u)) * 0.125f;\n"
+           "            // The online softmax rescales only when a key raises the running peak.\n"
+           "            const float next = max(score, maximum), add = exp(score - next);\n"
+           "            if (score > maximum) {\n"
+           "                const float old = exp(maximum - next);\n"
+           "                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d] * old);\n"
+           "                mass = fma(mass, old, add);\n"
+           "            } else {\n"
+           "                for (uint d = 0; d < 32u; ++d) acc[d] = fma(add, vr[2u * d], acc[d]);\n"
+           "                mass += add;\n"
+           "            }\n"
+           "            maximum = next;\n"
+           "        }\n"
            "    }\n"
-           "    out[at] = bfloat(acc0 / mass);\n"
-           "    out[at + 32u] = bfloat(acc1 / mass);\n"
+           "    if (query < p.rows) for (uint d = 0; d < 32u; ++d) out[at + d] = bfloat(acc[d] / mass);\n"
            "}\n"
            "\n"
            // tile-codegen:end vision.patch_transformer_bf16.3 family
@@ -48277,9 +48296,11 @@ int antfly_metal_dispatch_patch_transformer(
             write_mask = 3;
             break;
         case 3:
+            // 64 queries of one 64-wide head per threadgroup.
             if (p->width % 64u) return -1;
             required[0] = required[1] = required[2] = required[3] = matrix_bytes;
-            y = (p->width / 64u + 3u) / 4u;
+            x = (p->rows + 63u) / 64u;
+            y = p->width / 64u;
             break;
         case 4:
             required[0] = required[1] = matrix_bytes; required[2] = row_bytes;

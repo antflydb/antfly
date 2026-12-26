@@ -78,27 +78,59 @@ extern "C" __global__ void antfly_apply_patch_rotary_bf16(__nv_bfloat16* q, __nv
     }
 }
 
+// 64 queries of one head per 128-thread block, two threads per query (one
+// half of the 64 dimensions each). Blocks stage 32 keys of K and V as F32,
+// dimension d of a key at slot 2 * (d % 32) + d / 32, so a query's two
+// halves read neighbouring words. Online softmax as in the per-key form:
+// the running sums rescale only when a key raises the peak.
 extern "C" __global__ void antfly_bidirectional_attention_d64_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned rows
 ) {
-    const unsigned lane = threadIdx.x % 32, head = blockIdx.y * 4 + threadIdx.x / 32;
-    const size_t offset = head * dim + lane;
-    const size_t q_index = (size_t)blockIdx.x * width + offset;
-    const float q0 = f(q[q_index]), q1 = f(q[q_index + 32]);
-    float max_score = -INFINITY, sum = 0, value0 = 0, value1 = 0;
-    for (unsigned j = 0; j < rows; ++j) {
-        const size_t k_index = (size_t)j * width + offset;
-        const float dot = __fmaf_rn(q0, f(k[k_index]), q1 * f(k[k_index + 32]));
-        const float score = __shfl_sync(0xffffffffu, antfly_row_warp_sum(dot), 0) * 0.125f;
-        const float next_max = fmaxf(score, max_score);
-        const float before = __expf(max_score - next_max), after = __expf(score - next_max);
-        value0 = __fmaf_rn(after, f(v[k_index]), value0 * before);
-        value1 = __fmaf_rn(after, f(v[k_index + 32]), value1 * before);
-        sum = __fmaf_rn(sum, before, after);
-        max_score = next_max;
+    __shared__ float keys[32 * dim], values[32 * dim];
+    const unsigned head = blockIdx.y, half_dim = threadIdx.x & 1u, query = blockIdx.x * 64 + (threadIdx.x >> 1);
+    const size_t at = (size_t)min(query, rows - 1) * width + head * dim + half_dim * 32;
+    float qs[32], acc[32];
+#pragma unroll
+    for (unsigned d = 0; d < 32; ++d) {
+        qs[d] = f(q[at + d]);
+        acc[d] = 0;
     }
-    out[q_index] = b(value0 / sum);
-    out[q_index + 32] = b(value1 / sum);
+    float max_score = -INFINITY, sum = 0;
+    for (unsigned start = 0; start < rows; start += 32) {
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < 32 * dim; i += blockDim.x) {
+            const unsigned key = start + i / dim, d = i % dim, slot = (i / dim) * dim + 2 * (d % 32) + d / 32;
+            const size_t from = (size_t)key * width + head * dim + d;
+            keys[slot] = key < rows ? f(k[from]) : 0.0f;
+            values[slot] = key < rows ? f(v[from]) : 0.0f;
+        }
+        __syncthreads();
+        const unsigned count = min(32u, rows - start);
+        for (unsigned j = 0; j < count; ++j) {
+            const float* key_row = keys + j * dim + half_dim;
+            const float* value_row = values + j * dim + half_dim;
+            float partial = 0;
+#pragma unroll
+            for (unsigned d = 0; d < 32; ++d) partial = __fmaf_rn(qs[d], key_row[2 * d], partial);
+            const float score = (partial + __shfl_xor_sync(0xffffffffu, partial, 1)) * 0.125f;
+            const float next_max = fmaxf(score, max_score), after = __expf(score - next_max);
+            if (score > max_score) {
+                const float before = __expf(max_score - next_max);
+#pragma unroll
+                for (unsigned d = 0; d < 32; ++d) acc[d] = __fmaf_rn(after, value_row[2 * d], acc[d] * before);
+                sum = __fmaf_rn(sum, before, after);
+            } else {
+#pragma unroll
+                for (unsigned d = 0; d < 32; ++d) acc[d] = __fmaf_rn(after, value_row[2 * d], acc[d]);
+                sum += after;
+            }
+            max_score = next_max;
+        }
+    }
+    if (query < rows) {
+#pragma unroll
+        for (unsigned d = 0; d < 32; ++d) out[at + d] = b(acc[d] / sum);
+    }
 }
 
 extern "C" __global__ void antfly_layer_scale_residual_bf16(

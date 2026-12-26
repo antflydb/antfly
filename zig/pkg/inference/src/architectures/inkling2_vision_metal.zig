@@ -394,6 +394,38 @@ test "Inkling Metal vision publishes projected rows from its admitted arena" {
     try std.testing.expectEqual(@as([schema.text_width - 1]u16, @splat(0)), values[1..].*);
 }
 
+test "Inkling Metal bidirectional attention follows the F64 reference across query blocks and key tiles" {
+    if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    for (schema.AttentionFixture.row_counts, 0..) |rows, seed| {
+        const fixture = try schema.AttentionFixture.init(a, rows, seed);
+        defer fixture.deinit(a);
+        const count = @as(usize, rows) * width;
+        var planes: [4]Tensor = undefined;
+        var live: usize = 0;
+        defer for (planes[0..live]) |*plane| plane.deinit();
+        for (&planes, [_]?[]const u16{ null, fixture.q, fixture.k, fixture.v }) |*plane, data| {
+            plane.* = try allocate(a, runtime, count, .shared);
+            live += 1;
+            if (data) |values| try plane.uploadBytes(std.mem.sliceAsBytes(values));
+        }
+        try metal.beginFrame(runtime);
+        errdefer metal.cancelFrame(runtime) catch {};
+        try Program.encode(.attention, runtime, .{ .rows = rows, .width = width }, .{ &planes[0], &planes[1], &planes[2], &planes[3] });
+        try metal.submitFrame(runtime);
+        try metal.waitFrame(runtime);
+        const actual = try a.alloc(u16, count);
+        defer a.free(actual);
+        try planes[0].downloadBytesInto(std.mem.sliceAsBytes(actual));
+        const worst = fixture.maxError(actual);
+        std.debug.print("Inkling Metal attention rows={d}: max error {d:.3} BF16 steps\n", .{ rows, worst });
+        try std.testing.expect(worst <= 1.0);
+    }
+}
+
 test "Inkling Metal grouped vision matches separate projections on the released checkpoint" {
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
