@@ -195,20 +195,22 @@ def stop_under_load(search, stop, timeout, *, write=None):
     def worker(group):
         try:
             search(group)
-            ready.wait()
-            completed = 1
-            while not stopped.is_set():
-                try:
-                    search(group)
-                except (OSError, http.client.HTTPException):
-                    if not draining.is_set():
-                        raise
-                    break
-                completed += 1
-            return completed
         except Exception:
+            # Only a failed first request prevents reaching readiness.
+            # Once released, another reader can still be leaving wait().
             ready.abort()
             raise
+        ready.wait()
+        completed = 1
+        while not stopped.is_set():
+            try:
+                search(group)
+            except (OSError, http.client.HTTPException):
+                if not draining.is_set():
+                    raise
+                break
+            completed += 1
+        return completed
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(worker, group) for group in (0, 1)]
