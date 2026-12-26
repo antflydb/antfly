@@ -5717,6 +5717,7 @@ test "store root PQ migration pins authority for a released FK receipt across co
     try std.testing.expectEqual(@as(u64, 2), decoded[0].index);
     const command = (try decodeTransitionCommand(a, decoded[0].data)).?;
     const request = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.AckRequest, a, command.ack_initial_fk_retirement, .{});
+    try std.testing.expectEqual(topology_protocol.store_root_enrollment_version, try fk_initial_retirement_wire.AckRequest.decoderVersion(a, command.ack_initial_fk_retirement));
     try request.validate(group);
     try std.testing.expectEqualDeep(fixture.ack, request.signed);
     {
@@ -5749,6 +5750,8 @@ test "store root PQ migration pins authority for a released FK receipt across co
     try std.testing.expectEqual(@as(u64, 2), try ApplyStore.unboundAppliedIndexTxn(&read, group));
     try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, identity, false) == null);
     try request.signed.verifyRetainedClassical(identity.public_key);
+    // The released enrollment can authenticate the archived signature only.
+    try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, identity, true));
     const successor_key = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(21))).public_key.toBytes();
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, request.signed.verifyEnrolled(identity.public_key, &successor_key));
     const replica = request.signed.receipt.ticket.replica;
@@ -6084,6 +6087,15 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         try std.testing.expectError(error.InvalidGenerationPublication, promoted.verifyPq(&next_key, archived.digest));
         try std.testing.expectError(error.InvalidGenerationPublication, fresh.verifyPq(&prior_key, archived.digest));
         var substituted = old.identity;
+        // A claim naming the original verifier still works after rotation.
+        // Naming the successor on the same root must fail even on a classical read.
+        substituted.pq_key_id = pq.key_id;
+        const named_key = (try proofs.retainedRootVerifier(a, &read, group, substituted, true)).?.*;
+        try std.testing.expectEqual(prior_key, named_key);
+        substituted.pq_key_id = rotated_pq.key_id;
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, false));
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, true));
+        substituted = old.identity;
         substituted.public_key = rotated.public_key;
         try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, false));
     }
