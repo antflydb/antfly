@@ -298,7 +298,7 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         const images = try collectImagesInPromptOrder(allocator, messages);
         defer allocator.free(images);
         if (images.len == 0) return .{};
-        const prepared = try qwen3vl_projector.PromptImages.inspect(images, try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, config));
+        const prepared = try qwen3vl_projector.PromptImages.inspect(images, try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, config, backend));
         const projector = try prepared.estimate(config, backend);
         return .{
             .prompt_images = prepared,
@@ -3503,7 +3503,7 @@ pub const NativeGenerationPipeline = struct {
                     if ((self.gpt_config.family != .qwen3_vl and !self.gpt_config.hasQwen35VisionArchitectureContract()) or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
                     const vision_limits = if (self.gpt_config.isQwen35()) limits: {
-                        const base = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, self.model_dir orelse return error.MissingModelDirForMultimodal, self.gpt_config);
+                        const base = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, self.model_dir orelse return error.MissingModelDirForMultimodal, self.gpt_config, .forCompute(&self.cb));
                         break :limits try base.forPrompt(expanded_prompt_token_limit, images.len);
                     } else limits: {
                         const per_image_budget = expanded_prompt_token_limit / images.len;
@@ -3550,7 +3550,7 @@ pub const NativeGenerationPipeline = struct {
                 const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
                 if (self.gpt_config.family == .qwen3_vl or self.gpt_config.hasQwen35VisionArchitectureContract()) {
                     if (!decode_state.isPaged() and !self.usesPjrtSession()) return error.InvalidModelForGeneration;
-                    const base_limits = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, self.gpt_config);
+                    const base_limits = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, self.gpt_config, .forCompute(&self.cb));
                     const vision_limits = try base_limits.forPrompt(expanded_prompt_token_limit, images.len);
                     // The shared vision owner collects compatible requests
                     // before taking the GPU lock. Prompt assembly stays under
@@ -16444,9 +16444,9 @@ test "model processor resampling rejects native projector mismatch" {
         defer a.free(json);
         try tmp.dir.writeFile(io, .{ .sub_path = "processor_config.json", .data = json });
         if (resample == 3) {
-            const limits = try qwen3vl_projector.loadPreprocessorLimits(a, path, config);
+            const limits = try qwen3vl_projector.loadPreprocessorLimits(a, path, config, .metal);
             try std.testing.expect(limits.max_merged_tokens > 0);
-        } else try std.testing.expectError(error.UnsupportedQwen2VlPreprocessorConfig, qwen3vl_projector.loadPreprocessorLimits(a, path, config));
+        } else try std.testing.expectError(error.UnsupportedQwen2VlPreprocessorConfig, qwen3vl_projector.loadPreprocessorLimits(a, path, config, .metal));
     }
 }
 

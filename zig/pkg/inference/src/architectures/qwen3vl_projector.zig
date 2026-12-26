@@ -192,7 +192,21 @@ fn profileLap(enabled: bool, started_at: *u64) u64 {
 /// One source of truth for multimodal scheduler and process-wide admission.
 /// Qwen3-VL probes encoded image headers and applies the exact smart-resize
 /// geometry used by its projector; no image is decoded or projected here.
-pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config) !Limits {
+/// Merged vision tokens one page may encode. Metal runs the checkpoint's own
+/// maximum (16,384 merged tokens, 65,536 patches) through the streaming
+/// packed attention and the row-chunked MLP; other backends keep the 4,096
+/// cap their vision attention is qualified for.
+pub const max_page_merged_tokens: usize = 16_384;
+pub const backend_page_merged_tokens_default: usize = 4096;
+
+pub fn pageMergedTokenCap(backend: AdmissionBackend) usize {
+    return switch (backend) {
+        .metal => max_page_merged_tokens,
+        .cuda, .generic => backend_page_merged_tokens_default,
+    };
+}
+
+pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config, backend: AdmissionBackend) !Limits {
     if (config.family != .qwen3_5) return .{};
     const prep = try qwen2vl_types.loadPreprocessorConfig(allocator, model_dir);
     if (prep.patch_size != config.vision_patch_size or prep.merge_size != config.vision_spatial_merge_size or
@@ -202,8 +216,7 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
         !std.math.approxEqAbs(f32, prep.rescale_factor, 1.0 / 255.0, 1e-9) or
         !std.mem.eql(f32, &prep.image_mean, &.{ 0.5, 0.5, 0.5 }) or
         !std.mem.eql(f32, &prep.image_std, &.{ 0.5, 0.5, 0.5 })) return error.UnsupportedQwen2VlPreprocessorConfig;
-    // Preserve the shared projector safety cap for high-resolution pages.
-    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), 4096);
+    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), pageMergedTokenCap(backend));
     const factor = @as(usize, prep.patch_size) * prep.merge_size;
     const min_tokens = @max(@as(usize, 4), @as(usize, prep.min_pixels) / (factor * factor));
     return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
@@ -247,7 +260,7 @@ pub const Limits = struct {
             self.min_merged_tokens < 4 or self.max_merged_tokens < self.min_merged_tokens or
             self.hard_max_merged_tokens < self.min_merged_tokens or
             self.max_merged_tokens > self.hard_max_merged_tokens or
-            self.max_images > 64 or self.hard_max_merged_tokens > 4096 or
+            self.max_images > 64 or self.hard_max_merged_tokens > max_page_merged_tokens or
             self.metal_frame_blocks == 0 or self.metal_frame_blocks > 4 or
             (self.metal_frame_pipeline and self.metal_frame_blocks > 2))
         {
@@ -310,6 +323,14 @@ pub const AdmissionBackend = enum {
 
     pub fn forBackend(backend: @import("../backends/backends.zig").BackendType) AdmissionBackend {
         return switch (backend) {
+            .cuda => .cuda,
+            .metal => .metal,
+            else => .generic,
+        };
+    }
+
+    pub fn forCompute(cb: *const ComputeBackend) AdmissionBackend {
+        return switch (cb.kind()) {
             .cuda => .cuda,
             .metal => .metal,
             else => .generic,
@@ -465,7 +486,8 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     const hidden_rows = try admissionF32Bytes(max_patch_tokens, vision_hidden);
     const qkv_rows = try admissionMul(hidden_rows, 3);
     const rope_and_outputs = try admissionMul(hidden_rows, 4);
-    const ffn_intermediates = try admissionMul(try admissionF32Bytes(max_patch_tokens, intermediate), 2);
+    const ffn_rows = if (resident_metal and max_patch_tokens > vision_mlp_chunk_rows) vision_mlp_chunk_rows else max_patch_tokens;
+    const ffn_intermediates = try admissionMul(try admissionF32Bytes(ffn_rows, intermediate), 2);
     const merged_hidden = try admissionMul(vision_hidden, try admissionMul(config.vision_spatial_merge_size, config.vision_spatial_merge_size));
     const merge_intermediates = try admissionAdd(
         try admissionMul(try admissionF32Bytes(max_visual_tokens, merged_hidden), 3),
@@ -488,6 +510,13 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     // the complete intermediate and output allowance.
     const attention_working = if (backend == .cuda and vision_hidden / head_count == 64 and vision_hidden % head_count == 0 and intermediate <= vision_hidden * 4)
         try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(max_patch_tokens, vision_hidden)
+    else if (resident_metal and max_patch_tokens > vision_mlp_chunk_rows)
+        // Row-chunked MLP: beside the 7H above, the block holds its input,
+        // attention output, projected residual and the block output (4H),
+        // one half-precision projection pack (H/2, rounded up to H), and one
+        // chunk's norm, up-projection, activation, down-projection, sum and
+        // half pack.
+        try admissionAdd(try admissionMul(hidden_rows, 5), try visionMlpChunkBytes(vision_hidden, intermediate))
     else if (resident_metal)
         try admissionMul(hidden_rows, 20)
     else
@@ -2933,6 +2962,58 @@ fn tryLightOnVisionMlp(
     return @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionMlp(cb, input, .{ norm_w, norm_b, up_w, up_b, down_w, down_b }, rows, cfg.vision_hidden, cfg.intermediate, cfg.layer_norm_eps);
 }
 
+/// Pages above this many patches run each block's MLP in row chunks of this
+/// size, so the up-projection and its activation hold one chunk's rows rather
+/// than the page's (a 65,536-patch page would otherwise hold two 768 MiB
+/// intermediates on the 0.8B tower). Each row's arithmetic is unchanged.
+pub const vision_mlp_chunk_rows: usize = 16_384;
+
+fn visionMlpChunkBytes(hidden: usize, intermediate: usize) !usize {
+    // Per row: F32 norm, down-projection and sum (3 x hidden), F32
+    // up-projection and activation (2 x intermediate), and a half pack of
+    // the wider input.
+    const per_row = try admissionAdd(try admissionMul(hidden, 3 * @sizeOf(f32)), try admissionMul(intermediate, 2 * @sizeOf(f32) + @sizeOf(u16)));
+    return admissionMul(vision_mlp_chunk_rows, per_row);
+}
+
+fn visionMlpRowChunked(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    weights: *WeightCache,
+    cfg: Config,
+    residual: CT,
+    rows: usize,
+    layer: usize,
+) !?CT {
+    if (rows <= vision_mlp_chunk_rows or cb.kind() != .metal or !cb.supportsCopyRows2D()) return null;
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(cfg.vision_hidden) })) orelse return null;
+    errdefer cb.free(output);
+    var ln2_buf: [96]u8 = undefined;
+    var up_buf: [96]u8 = undefined;
+    var down_buf: [96]u8 = undefined;
+    const ln2_prefix = try std.fmt.bufPrint(&ln2_buf, "v.blk.{d}.ln2", .{layer});
+    const up_prefix = try std.fmt.bufPrint(&up_buf, "v.blk.{d}.ffn_up", .{layer});
+    const down_prefix = try std.fmt.bufPrint(&down_buf, "v.blk.{d}.ffn_down", .{layer});
+    var start: usize = 0;
+    while (start < rows) : (start += vision_mlp_chunk_rows) {
+        const count = @min(vision_mlp_chunk_rows, rows - start);
+        const part = try cb.sliceRows2D(allocator, residual, start, count, cfg.vision_hidden);
+        defer cb.free(part);
+        const normed = try layerNormNamed(cb, allocator, weights, part, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps);
+        defer cb.free(normed);
+        const up = try linearNamed(cb, allocator, weights, cfg.is_qwen35, normed, up_prefix, count, cfg.vision_hidden, cfg.intermediate);
+        defer cb.free(up);
+        const activated = try visionBlockActivation(cb, cfg, up);
+        defer cb.free(activated);
+        const down = try linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, down_prefix, count, cfg.intermediate, cfg.vision_hidden);
+        defer cb.free(down);
+        const sum = try cb.add(part, down);
+        defer cb.free(sum);
+        if (!try cb.copyRows2D(allocator, output, start, sum, 0, count, cfg.vision_hidden)) return error.UnsupportedResidentQwenVision;
+    }
+    return output;
+}
+
 fn visionBlockActivation(cb: *const ComputeBackend, cfg: Config, input: CT) !CT {
     if (cfg.block_gelu_tanh) return cb.gelu(input);
     return (try cb.geluExact(input)) orelse try cb.gelu(input);
@@ -3050,6 +3131,10 @@ fn encoderBlock(
     if (try tryLightOnVisionMlp(cb, weights, cfg, residual1, token_count, layer)) |fused| {
         cb.free(residual1);
         return fused;
+    }
+    if (try visionMlpRowChunked(cb, allocator, weights, cfg, residual1, token_count, layer)) |chunked| {
+        cb.free(residual1);
+        return chunked;
     }
     failed_stage = "ln2";
     const normed2 = (layerNormNamed(cb, allocator, weights, residual1, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
@@ -3366,6 +3451,22 @@ fn layerNormNamed(
 }
 
 fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
+    // Metal's resident vision projections serve up to the qualified page's
+    // 16,384 rows; a larger page projects in chunks of that many rows.
+    if (cb.kind() == .metal and rows > vision_mlp_chunk_rows and cb.supportsCopyRows2D()) {
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return error.UnsupportedResidentQwenVision;
+        errdefer cb.free(output);
+        var start: usize = 0;
+        while (start < rows) : (start += vision_mlp_chunk_rows) {
+            const count = @min(vision_mlp_chunk_rows, rows - start);
+            const part = try cb.sliceRows2D(std.heap.page_allocator, input, start, count, depth);
+            defer cb.free(part);
+            const projected = try cb.linear(part, weight, bias, count, depth, columns);
+            defer cb.free(projected);
+            if (!try cb.copyRows2D(std.heap.page_allocator, output, start, projected, 0, count, columns)) return error.UnsupportedResidentQwenVision;
+        }
+        return output;
+    }
     if (allow_reduced and cb.kind() == .native) {
         if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
     }
@@ -4443,7 +4544,7 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
             if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 6_241_880_064), grouped.backend_scratch_bytes);
         }
     }
-    try std.testing.expect(PackedVisionQkv.bankBytes(1, 16_385, 16, 64) == null);
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_537, 16, 64) == null);
     try std.testing.expect(PackedVisionQkv.bankBytes(5, 16_384, 16, 64) == null);
 }
 
@@ -4472,6 +4573,52 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
         cfg.family = .qwen3_vl;
         try std.testing.expectError(error.UnsupportedResidentVisionBudget, estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal));
     }
+}
+
+test "LightOnOCR3 Metal pages encode up to the checkpoint's 16,384 merged tokens with a row-chunked MLP budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "preprocessor_config.json", .data = @embedFile("../models/testdata/lightonocr3/preprocessor_config.json") });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var cfg = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    // The checkpoint's longest_edge (16,777,216 pixels) is 16,384 merged
+    // tokens. Metal encodes all of them; other backends keep 4,096.
+    const metal = try loadPreprocessorLimits(a, path, cfg, .metal);
+    try std.testing.expectEqual(@as(usize, 16_384), metal.max_merged_tokens);
+    try std.testing.expectEqual(@as(usize, 16_384), metal.hard_max_merged_tokens);
+    try metal.validate();
+    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .cuda)).max_merged_tokens);
+    try std.testing.expectEqual(@as(usize, 4096), (try loadPreprocessorLimits(a, path, cfg, .generic)).max_merged_tokens);
+    var over = metal;
+    over.hard_max_merged_tokens = 16_385;
+    over.max_merged_tokens = 16_385;
+    try std.testing.expectError(error.InvalidVisionLimits, over.validate());
+
+    // A 4,096 x 4,096 page is 256 x 256 patches, encoded at full size.
+    const dims = image.EncodedImageInfo{ .width = 4096, .height = 4096 };
+    const geometry = try targetGeometryForLayout(16, 2, dims.width, dims.height, metal);
+    try std.testing.expectEqual(@as(usize, 65_536), geometry.patchCount());
+    try std.testing.expectEqual(@as(usize, 16_384), geometry.tokenCount());
+    // The packed attention bank covers the whole page.
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_536, 12, 64) != null);
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_537, 12, 64) == null);
+
+    cfg.qwen35_metal_resident_vision = true;
+    const plan = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, metal, .metal);
+    try std.testing.expectEqual(@as(usize, 16_384), plan.visual_tokens);
+    const h: usize = cfg.vision_hidden_size;
+    const hidden = 65_536 * h * @sizeOf(f32);
+    const merge = 16_384 * (12 * h + cfg.hidden_size) * @sizeOf(f32);
+    const chunk = vision_mlp_chunk_rows * (3 * h * @sizeOf(f32) + @as(usize, cfg.vision_intermediate_size) * (2 * @sizeOf(f32) + @sizeOf(u16)));
+    const banks = 2 * 65_536 * h * 3 * @sizeOf(u16);
+    try std.testing.expectEqual(12 * hidden + chunk + merge + banks, plan.backend_scratch_bytes);
+    // The 0.8B page's vision scratch stays under 4.5 GiB, below the 27H a
+    // whole-page MLP would charge (5.3 GiB before banks and merge).
+    try std.testing.expect(plan.backend_scratch_bytes < 4608 * 1024 * 1024);
+    try std.testing.expect(plan.backend_scratch_bytes < 27 * hidden);
 }
 
 test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellation and failures" {
