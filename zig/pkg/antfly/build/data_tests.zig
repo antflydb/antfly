@@ -345,13 +345,25 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Debug read-admission fixtures open the linked storage engine on
     // the main thread. Match the Debug server and storage owner tests.
     if (data_runtime_test_mod.optimize == .debug) lib_data_runtime_tests.executable.stack_size = 32 * 1024 * 1024;
-    const implementation_tests = b.addTest(.{
+    const implementation_options: std.Build.TestOptions = .{
         .name = "data-runtime-implementation-tests",
         .root_module = options.data_implementation_module,
         .filters = lib_data_runtime_tests.object.filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("data-runtime-implementation-tests", b.graph.host.result, target.result, options.data_implementation_module.optimize, lib_data_runtime_tests.object.step.max_rss),
-    });
+    };
+    const implementation_tests = b.addTest(implementation_options);
+    // Check both sides of the runtime boundary without linking the storage,
+    // query and inference archives. Reuse the execution suite's filters.
+    const addCheck = @import("../../../build_support/antfly/test_support.zig").addTestCheckStep;
+    addCheck(b, lib_data_runtime_tests.object, "antfly-data-runtime-source-check", "Type-check data runtime integration tests");
+    // The regular implementation test links archives directly into its root
+    // module. Use the same source split as the consumer for type checking.
+    const implementation_check = @import("linked_tests.zig").add(b, implementation_options);
+    addCheck(b, implementation_check.object, "antfly-data-runtime-implementation-check", "Type-check data runtime implementation tests");
+    const runtime_check = b.step("antfly-data-runtime-check", "Type-check both data runtime test roots without linking");
+    runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-source-check").?.step);
+    runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-implementation-check").?.step);
     const run_lib_data_runtime_tests = @import("linked_tests.zig").runPair(b, lib_data_runtime_tests, implementation_tests);
     const lib_data_runtime_test_step = b.step("antfly-data-runtime-test", "Run focused data runtime tests");
     lib_data_runtime_test_step.dependOn(&run_lib_data_runtime_tests.step);
