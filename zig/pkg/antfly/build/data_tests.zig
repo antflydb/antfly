@@ -421,6 +421,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data apply store replay is idempotent when applied watermark lags WAL state",
         "split state codecs preserve multi-kibibyte boundaries",
         "shard state store persists ranges and document state",
+        "ordinary projection coalesces repeated rows but preserves prior overlays",
         "shard state store records and replays split deltas",
         "shard state store captures right-hand split handoff and filters delta catch-up",
 

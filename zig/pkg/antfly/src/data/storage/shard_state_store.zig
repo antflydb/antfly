@@ -4030,11 +4030,33 @@ pub fn appendOperationEffects(
         delta_deletes.deinit(alloc);
     }
 
+    // Ordinary row batches have no intermediate observers. Index the last
+    // operation by borrowed logical key instead of searching the growing
+    // staging lists twice per row. Never coalesce across split deltas,
+    // topology controls or an existing document overlay.
+    var last_row: std.StringHashMapUnmanaged(usize) = .empty;
+    defer last_row.deinit(alloc);
+    const coalesce = eligible: {
+        if (operations.len < 32 or split_state != null or merge_source_state != null or merge_receiver_state != null) break :eligible false;
+        for (writes.items) |pair| if (internal_keys.isInternalUserKey(pair.key)) break :eligible false;
+        for (deletes.items) |key| if (internal_keys.isInternalUserKey(key)) break :eligible false;
+        for (operations) |op| switch (op) {
+            .put, .delete, .flush_split_delta => {},
+            else => break :eligible false,
+        };
+        for (operations, 0..) |op, pos| switch (op) {
+            .put => |put| try last_row.put(alloc, put.key, pos),
+            .delete => |key| try last_row.put(alloc, key, pos),
+            else => {},
+        };
+        break :eligible true;
+    };
+
     var merge_copy_allowed = true;
     var topology_index: ?u64 = null;
     var scoped_merge_copy = false;
     var topology_rejected = false;
-    for (operations) |op| {
+    for (operations, 0..) |op, pos| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
         switch (op) {
             .topology_end => {
@@ -4153,10 +4175,13 @@ pub fn appendOperationEffects(
                 if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
                     try merge_rows.requireKey(base, put.key);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, put.key);
+                if (coalesce and last_row.get(put.key).? != pos) continue;
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, put.key);
                 errdefer alloc.free(state_key);
-                removeOwnedWriteByKey(alloc, writes, state_key);
-                removeDeleteByKey(alloc, deletes, state_key);
+                if (!coalesce) {
+                    removeOwnedWriteByKey(alloc, writes, state_key);
+                    removeDeleteByKey(alloc, deletes, state_key);
+                }
                 const state_value = try alloc.dupe(u8, put.value);
                 errdefer alloc.free(state_value);
                 try writes.append(alloc, .{ .key = state_key, .value = state_value });
@@ -4183,10 +4208,13 @@ pub fn appendOperationEffects(
                 if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
                     try merge_rows.requireKey(base, key_to_delete);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, key_to_delete);
+                if (coalesce and last_row.get(key_to_delete).? != pos) continue;
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, key_to_delete);
                 errdefer alloc.free(state_key);
-                removeOwnedWriteByKey(alloc, writes, state_key);
-                removeDeleteByKey(alloc, deletes, state_key);
+                if (!coalesce) {
+                    removeOwnedWriteByKey(alloc, writes, state_key);
+                    removeDeleteByKey(alloc, deletes, state_key);
+                }
                 try deletes.append(alloc, state_key);
                 if (split_state != null and split_state.?.phase == .splitting) {
                     removeOwnedWriteByKey(alloc, &delta_writes, state_key);
@@ -7073,5 +7101,38 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
         const value = try cold.get(a, key);
         defer a.free(value);
         try std.testing.expectEqualStrings("{}", value);
+    }
+}
+
+test "ordinary projection coalesces repeated rows but preserves prior overlays" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/projection-rows", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore.DocStore.open(a, path.ptr, .{});
+    defer store.close();
+    var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+    defer freeOwnedWrites(a, &writes);
+    var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (deletes.items) |key| a.free(key);
+        deletes.deinit(a);
+    }
+    const put = DataOperation{ .put = .{ .key = @constCast("a"), .value = @constCast("old") } };
+    var ops: [36]DataOperation = @splat(put);
+    ops[31] = .{ .delete = @constCast("a") };
+    ops[32] = .{ .put = .{ .key = @constCast("b"), .value = @constCast("ignored") } };
+    ops[33] = .{ .put = .{ .key = @constCast("a"), .value = @constCast("last") } };
+    ops[34] = .{ .delete = @constCast("b") };
+    ops[35] = .{ .flush_split_delta = 7 };
+    for (0..2) |_| {
+        try appendOperationEffects(&store, a, 601, &ops, &writes, &deletes);
+        try std.testing.expectEqual(@as(usize, 1), writes.items.len);
+        try std.testing.expectEqualStrings("last", writes.items[0].value);
+        try std.testing.expectEqual(@as(usize, 1), deletes.items.len);
+        const expected = try groupDocumentStoreKeyAlloc(a, 601, "b");
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, deletes.items[0]);
     }
 }

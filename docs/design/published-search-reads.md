@@ -44,6 +44,55 @@ results apply only to the tested revision. **Activation is disabled.**
   no competing compilers. Use `slow_commits.paired_delivery` to isolate
   acknowledgment time from remaining delivery time on matched writes.
 
+### Projection and write-tail evidence after 948a7b4230
+
+- [x] Isolate the Debug projection cost. In run 1877 each put or delete
+  scanned growing staging lists. An unsplit batch with no prior document
+  overlay now indexes the final operation by key and checks ownership of
+  every input. Split and merge state or control operations retain ordered
+  execution. Run 1878 passed 157 storage tests including duplicate rows and
+  prior overlays. Median effects time in logged seed batches fell from
+  1,290 ms (five samples) to 6 ms (six) in 1879.
+- [ ] Eliminate remaining single-owner apply timeouts. The 32k fixture
+  passed alone in 1879 and optimized in 1882. In 1880 both 120k cases
+  passed, but 32k returned 409 at index 13. The effects phase took 13 ms.
+  Replay took 5.04 s wall and 4.80 s CPU. Investigate replay and native
+  apply separately. Never retry a write with unknown outcome.
+- [ ] Meet latency gates repeatedly. Run 1881 built ReleaseFast with
+  `-Dstatement-timeline=fresh -Dstatement-close-experiment=true`,
+  terminal tracing off, `-Dstrip=true -j1`. Each comparison uses a fresh
+  local Raft fixture, 120k documents, 16 shards and 1,200 replacements.
+  Use `test_hourly_comparison`, arm fresh, size release, maintenance
+  sampling on, 100 ms reader cadence, full_index unless indicated.
+  Pauses last 5 s every 200 writes. Excluded compiler overlap in runs
+  1885, 1886, 1887, 1890, 1896, 1897, 1898.
+
+All latency columns show p99 milliseconds. WAL seconds are cumulative
+worker sync counter deltas over the timed window, not critical-path time.
+
+| Run | Readers | Close cadence | Correct reads | Write | Normal | Exact | Writes >250 ms | WAL s |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1883 | mixed | immediate | 5282 | 184.1 | 108.7 | 401.9 | 0 | 8.11 |
+| 1884 | mixed | spaced | 5108 | 173.9 | 120.5 | 384.9 | 0 | 7.58 |
+| 1888 | normal | immediate | 6236 | 198.6 | 108.7 | — | 3 | 7.9 |
+| 1889 | mixed + pauses | immediate | 6073 | 175.6 | 109.3 | 394.3 | 0 | 8.01 |
+| 1891 | mixed + write sync | immediate | 5178 | 254.0 | 127.8 | 395.9 | 13 | 9.1 |
+| 1892 | none | immediate | 0 | 379.5 | — | — | 30 | 17.38 |
+| 1893 | none + pauses | immediate | 0 | 231.4 | — | — | 8 | 9.47 |
+| 1894 | none | spaced | 0 | 163.3 | — | — | 0 | 6.98 |
+| 1895 | none | immediate | 0 | 423.9 | — | — | 56 | 17.82 |
+
+The write tail reproduced without readers. In 1892 and 1895, 19/30 and
+34/56 slow writes occurred in the final 400 batches. Of 13.42 s spent
+delivering those 86 commits, 4.38 s was acknowledgment. Sampled replay
+debt peaked at three sequences or fewer. The paused control 1893 had
+zero slow writes in both adjacent 20-write windows around every pause.
+No recovery effect is established. Correlate worker sync and native apply
+with individual proposals before changing the default close cadence.
+Run 1883 admission p99 was 101.2 ms with alignment backoff p99 74.27 ms.
+The exact scan traces in 1891 repeatedly show one shard scanning 60k
+rows, half the fixture. Preserve this skew when comparing changes.
+
 ### Index changes on an activated route
 
 The installed route is immutable split and recovery evidence. Admission

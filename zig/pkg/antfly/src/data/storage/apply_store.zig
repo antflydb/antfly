@@ -3162,6 +3162,20 @@ pub const ApplyStore = struct {
         // shared applied watermark. Raft then legitimately presents an
         // overlapping committed prefix. Apply effects only for entries newer
         // than this store's own durable watermark.
+        const trace = trace_projection;
+        const describe_start: u64 = if (trace) platform.time.monotonicNs() else 0;
+        var describe_end = describe_start;
+        var effects_start = describe_start;
+        var effects_end = describe_start;
+        var persist_end = describe_start;
+        defer if (trace and persist_end > describe_start) {
+            const end = platform.time.monotonicNs();
+            if (end -| describe_start >= 100 * std.time.ns_per_ms)
+                std.log.warn("ordered_projection_phases group={d} index={d} bytes={d} describe_ns={d} stage_ns={d} effects_ns={d} persist_ns={d} release_ns={d}", .{
+                    group_id,                     commit_index,               entries_bytes.len,  describe_end -| describe_start, effects_start -| describe_end,
+                    effects_end -| effects_start, persist_end -| effects_end, end -| persist_end,
+                });
+        };
         const metadata = try describeDecodedEntries(
             .{ .store = &group_store.store, .group = group_id },
             self.alloc,
@@ -3171,6 +3185,7 @@ pub const ApplyStore = struct {
             row_outcome,
         );
         defer freeEntryMetadata(self.alloc, metadata);
+        if (trace) describe_end = platform.time.monotonicNs();
         var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
         defer shard_state_store.freeOwnedWrites(self.alloc, &writes);
         var deletes = std.ArrayListUnmanaged([]u8).empty;
@@ -3242,7 +3257,9 @@ pub const ApplyStore = struct {
             try deletes.ensureUnusedCapacity(self.alloc, 1);
             deletes.appendAssumeCapacity(try projectionRootIncarnationKeyAlloc(self.alloc, group_id));
         }
+        if (trace) effects_start = platform.time.monotonicNs();
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
+        if (trace) effects_end = platform.time.monotonicNs();
         // Pin the store, not its cache stripe, during durable I/O. Other
         // groups can rehash both maps, so only retain the heap-owned store.
         {
@@ -3268,6 +3285,7 @@ pub const ApplyStore = struct {
                 std.log.warn("ordered projection resumed group={d} index={d}", .{ group_id, commit_index });
             }
             try shard_state_store.putOrderedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
+            if (trace) persist_end = platform.time.monotonicNs();
         }
 
         const summary = AppliedDataBatch{
