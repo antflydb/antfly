@@ -17,7 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const rm = @import("resource_manager.zig");
 const perf = @import("dense_perf_experiments.zig");
-const Atomic = std.atomic.Value(u64);
+const Atomic = @import("antfly_platform").atomic.Value(u64);
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const KiB = 1024;
@@ -190,7 +190,7 @@ pub const Ledger = struct {
             return true;
         }
         const tag: u32 = @truncate((hash >> 10) | 1);
-        const slot = &recent.tags[(hash >> 4) % recent.tags.len];
+        const slot = &recent.tags[@intCast((hash >> 4) % recent.tags.len)];
         if (slot.swap(tag, .monotonic) == tag) {
             self.observeEvent(.reuse);
             return false;

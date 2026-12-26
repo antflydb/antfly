@@ -5818,7 +5818,7 @@ const ExperimentalPostingReadGeneration = struct {
         const rows = self.row_views.get(posting_id) orelse return null;
         // Only a repeat search hit is a hint. Maintenance scans cannot
         // populate it, and collisions merely replace a stale preference.
-        if (record) self.row_hints[posting_id % self.row_hints.len] = posting_id;
+        if (record) self.row_hints[@intCast(posting_id % self.row_hints.len)] = posting_id;
         return rows;
     }
 
