@@ -21325,6 +21325,7 @@ pub const IndexManager = struct {
         ordinal_cache_hits: u64 = 0,
         ordinal_window_lookups: u64 = 0,
         ordinal_partial_hits: u64 = 0,
+        ordinal_range_lookups: u64 = 0,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
 
@@ -21380,6 +21381,7 @@ pub const IndexManager = struct {
             self.ordinal_cache_hits += reader.cache_hits;
             self.ordinal_window_lookups += reader.window_lookups;
             self.ordinal_partial_hits += reader.partial_hits;
+            self.ordinal_range_lookups += reader.range_lookups;
             return ids;
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
@@ -28823,6 +28825,8 @@ pub const IndexManager = struct {
     }
 
     pub fn executeTextMergeTask(alloc: Allocator, task: *const TextMergeTask) !TextMergeResult {
+        const maintenance_io = @import("../../benchmark_device_io.zig").Maintenance.begin(.text_merge);
+        defer if (maintenance_io) |trace| trace.finish();
         const started_ns = platform_time.monotonicNs();
         defer task.discardSourceCleanPages();
         logTextMergeTaskMemory("before", task, 0);
@@ -38880,15 +38884,16 @@ pub const IndexManager = struct {
 
     const snapshot_ordinal_batch = 256;
 
-    // Keep the existing per-permit batch bound. At most one additional
-    // ordinal per requested mapping allows interleaved tenant copies.
-    // Repeated ordinals need positional point lookups even in a tight span.
-    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal) bool {
-        return ordinals.len == snapshot_ordinal_batch and snapshotOrdinalSpan(ordinals);
+    fn snapshotOrdinalRun(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
+        return ordinals.len == snapshot_ordinal_batch and snapshotOrdinalSpan(ordinals, interleaved);
     }
 
-    fn snapshotOrdinalSpan(ordinals: []const doc_identity.DocOrdinal) bool {
-        if (ordinals.len < 2 or ordinals[ordinals.len - 1] -| ordinals[0] >= 2 * ordinals.len) return false;
+    // A selection can be sparse across the index but locally interleaved
+    // with other views. Charge the span of each batch, including gaps.
+    // At most 256 requested IDs and 768 ordinal positions per permit.
+    fn snapshotOrdinalSpan(ordinals: []const doc_identity.DocOrdinal, interleaved: bool) bool {
+        const stride: usize = if (interleaved) 3 else 2;
+        if (ordinals.len < 2 or ordinals.len > snapshot_ordinal_batch or ordinals[ordinals.len - 1] -| ordinals[0] >= stride * ordinals.len) return false;
         for (ordinals[1..], ordinals[0 .. ordinals.len - 1]) |next, prev| {
             if (next <= prev) return false;
         }
@@ -38907,6 +38912,7 @@ pub const IndexManager = struct {
         cache_hits: u64 = 0,
         window_lookups: u64 = 0,
         partial_hits: u64 = 0,
+        range_lookups: u64 = 0,
 
         const Pages = resource_manager_mod.ProjectionPageCache.Cache;
         const page_ordinals = 5 * snapshot_ordinal_batch;
@@ -38939,14 +38945,14 @@ pub const IndexManager = struct {
             const StorageIo = resource_manager_mod.StorageIo;
             var source: [512]u8 = undefined;
             const share = allow_ranges and rm != null and rm.?.dense_snapshot_ordinal_windows;
+            const interleaved = allow_ranges and rm != null and rm.?.ordinal_interleaved;
             var cached = if (allow_ranges and rm != null and ordinals.len >= snapshot_ordinal_batch and
-                (share or snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch])))
+                (share or snapshotOrdinalRun(ordinals[0..snapshot_ordinal_batch], interleaved)))
                 self.cacheContext(rm.?, ordinals, &source)
             else
                 null;
             defer if (cached) |*scan| scan.finish();
-            const windows = if (cached) |scan| scan.windows else false;
-            if (windows) self.window_lookups += ordinals.len;
+            const aligned = if (cached) |scan| scan.windows else false;
             var page: usize = 0;
             var start: usize = 0;
             while (start < ids.len) : (page += 1) {
@@ -38954,17 +38960,21 @@ pub const IndexManager = struct {
                 // several filters but cannot cross an aligned ordinal boundary.
                 const requested = @min(ids.len - start, page_ordinals);
                 const full = requested - requested % snapshot_ordinal_batch;
+                // Overflow uses ordinary bounded reads on this same pinned
+                // transaction. Never hash the suffix into the first windows.
+                const windows = aligned and ordinals[start] / Pages.Mapping.width < cached.?.window_end;
                 const end = if (windows) blk: {
                     const width = Pages.Mapping.width;
                     const window = ordinals[start] / width;
                     var stop = start + 1;
                     const limit = start + @min(ids.len - start, width);
                     while (stop < limit and ordinals[stop] / width == window) stop += 1;
+                    self.window_lookups += stop - start;
                     break :blk stop;
                 } else start + if (full != 0) full else requested;
                 const pos = start;
                 var admit: ?Pages.Mapping = null;
-                if (cached) |*scan| if (windows or full != 0) {
+                if (cached) |*scan| if (windows or (!aligned and full != 0)) {
                     switch (scan.copy(page, ordinals[start..end], ids[start..end])) {
                         .hit => {
                             try StorageIo.checkCurrent();
@@ -38999,7 +39009,7 @@ pub const IndexManager = struct {
                     const batch = ordinals[start..stop];
                     // A sparse batch uses point probes. It still proves
                     // the same pinned mappings and can share the page.
-                    const stream = allow_ranges and (if (windows) snapshotOrdinalSpan(batch) else snapshotOrdinalRun(batch));
+                    const stream = allow_ranges and (if (windows) snapshotOrdinalSpan(batch, interleaved) else snapshotOrdinalRun(batch, interleaved));
                     if (!stream and !share) admit = null;
                     try self.read(batch, ids[start..stop], stream);
                     start = stop;
@@ -39026,7 +39036,7 @@ pub const IndexManager = struct {
                 var permit = try StorageIo.acquireFor(rm, StorageIo.current, io);
                 defer permit.release();
                 defer if (permit.owner != null) self.close();
-                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len]));
+                try self.read(keys[0..batch_len], values[0..batch_len], snapshotOrdinalSpan(keys[0..batch_len], rm != null and rm.?.ordinal_interleaved));
                 for (rows[0..batch_len], values[0..batch_len]) |row, value| ids[row] = value;
             }
         }
@@ -39055,7 +39065,9 @@ pub const IndexManager = struct {
                     };
                 }
                 const s = &self.stream.?;
-                return scanDenseOrdinalRange(&s.cursor, s.first, ordinals, ids);
+                try scanDenseOrdinalRange(&s.cursor, s.first, ordinals, ids);
+                self.range_lookups += ordinals.len;
+                return;
             }
 
             self.close();
@@ -50924,8 +50936,8 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         write.* = .{ .key = try denseOrdinalMappingKey(a, "snapshot", @intCast(i + 1)), .value = bytes };
     }
     try store.putBatchWithReplay(null, &writes, &.{}, null);
-    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals));
-    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1]));
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0 .. n - 1], false));
     var points: [n]u64 = undefined;
     var ranges: [n]u64 = undefined;
     {
@@ -50953,17 +50965,17 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
         try store.put(writes[n + 20].key, writes[n + 20].value);
         var repeated = ordinals;
         repeated[21] = repeated[20];
-        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated));
-        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated));
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&repeated, false));
+        try reader.read(&repeated, &ranges, IndexManager.snapshotOrdinalRun(&repeated, false));
         try std.testing.expect(reader.stream == null);
         try std.testing.expectEqual(points[20], ranges[21]);
         var sparse = ordinals;
         sparse[n - 1] = sparse[0] + 2 * n - 1;
-        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse));
+        try std.testing.expect(IndexManager.snapshotOrdinalRun(&sparse, false));
         try reader.read(&sparse, &ranges, true);
         try std.testing.expectEqual(3 * (2 * n - 1) + 7, ranges[n - 1]);
         sparse[n - 1] = sparse[0] + 2 * n;
-        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse));
+        try std.testing.expect(!IndexManager.snapshotOrdinalRun(&sparse, false));
     }
     // An earlier missing mapping takes precedence over a later malformed
     // value, just as it does in the positional point-read decoder.
@@ -50984,7 +50996,7 @@ test "dense bulk-ingest populates primary ordinal mappings for bounded snapshot 
     // Even ordinals are outside this predicate. The malformed value at
     // ordinal 56 must neither be decoded nor occupy a result position.
     for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(2 * i + 1);
-    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals));
+    try std.testing.expect(IndexManager.snapshotOrdinalRun(&ordinals, false));
     try reader.read(&ordinals, &points, false);
     try reader.read(&ordinals, &ranges, true);
     try std.testing.expectEqualSlices(u64, &points, &ranges);
@@ -51185,6 +51197,128 @@ test "dense bulk-ingest populates primary ordinal pages for scattered filters wi
     try std.testing.expectEqualSlices(u64, &reference, &ids);
 }
 
+test "dense bulk-ingest populates primary ordinal interleaved batches under a pinned transaction" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    const alloc = std.testing.allocator;
+    const n = IndexManager.snapshot_ordinal_batch;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writes: [3 * n]docstore_mod.KVPair = undefined;
+    var ordinals: [n]u32 = undefined;
+    for (&ordinals, 0..) |*ordinal, i| ordinal.* = @intCast(3 * i);
+    for (&writes, 0..) |*write, i| {
+        const bytes = try arena.allocator().create([8]u8);
+        std.mem.writeInt(u64, bytes, @intCast(7 * i + 1), .little);
+        // Poison every excluded row. A span can traverse, but must never
+        // decode or return, another scope's mappings.
+        write.* = .{ .key = try denseOrdinalMappingKey(arena.allocator(), "vec", @intCast(i)), .value = if (i % 3 == 0) bytes else "x" };
+    }
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&ordinals, false));
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&ordinals, true));
+    var other = ordinals;
+    other[n - 1] = 3 * n;
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    other[n - 1] -= 1;
+    try std.testing.expect(IndexManager.snapshotOrdinalSpan(&other, true));
+    other[4] = other[3];
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    other[4] -= 1;
+    try std.testing.expect(!IndexManager.snapshotOrdinalSpan(&other, true));
+    try store.putBatchWithReplay(null, &writes, &.{}, null);
+    try store.sync(true);
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_windows = false;
+    resources.ordinal_interleaved = true;
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try store.delete(writes[21].key);
+    var fresh = try store.beginReadTxn();
+    defer fresh.abort();
+    var ids: [n]u64 = undefined;
+    for ([_]bool{ false, true }) |allow| {
+        var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
+        defer reader.close();
+        try reader.readAll(&ordinals, &ids, allow, &resources, std.testing.io);
+        try std.testing.expectEqual(@as(u64, if (allow) n else 0), reader.range_lookups);
+        for (ordinals, ids) |ordinal, id| try std.testing.expectEqual(7 * ordinal + 1, id);
+        var updated = Reader{ .alloc = alloc, .txn = &fresh, .index_name = "vec" };
+        defer updated.close();
+        try std.testing.expectError(error.DenseSnapshotNeedsPrimary, updated.readAll(&ordinals, &ids, allow, &resources, std.testing.io));
+    }
+}
+
+test "dense bulk-ingest populates primary ordinal mixed density benchmark" {
+    const groups = @import("antfly_platform").env.getenvU64("ANTFLY_BENCH_ORDINAL_GROUPS") orelse return error.SkipZigTest;
+    if (groups < 1 or groups > 512) return error.InvalidGroupCount;
+    const alloc = std.heap.smp_allocator;
+    var storage = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var cache = lsm_backend_mod.Cache.init(alloc, 128 * 1024 * 1024);
+    defer cache.deinit();
+    var backend = try lsm_backend_mod.Backend.open(alloc, "/mixed-density", .{
+        .storage = storage.storage(),
+        .cache = &cache,
+        .local_block_cache_enabled = false,
+    });
+    defer backend.close();
+    var runtime = try backend.runtimeStore(alloc, .{});
+    defer runtime.deinit();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, &runtime);
+    defer store.close();
+
+    // Each predicate selects 10% globally. In each source block, either
+    // two predicates share interleaved triples or one selects every pair.
+    const block = 1024;
+    const total: usize = @as(usize, @intCast(groups)) * block;
+    const ids = try alloc.alloc(u64, total);
+    defer alloc.free(ids);
+    const ordinals = try alloc.alloc(u32, total);
+    defer alloc.free(ordinals);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (0..groups) |g| {
+        _ = arena.reset(.retain_capacity);
+        const writes = try arena.allocator().alloc(docstore_mod.KVPair, 10 * block);
+        for (writes, 0..) |*write, i| {
+            const ordinal: u32 = @intCast(g * writes.len + i);
+            const value = try arena.allocator().create([8]u8);
+            std.mem.writeInt(u64, value, 7 * ordinal + 1, .little);
+            write.* = .{ .key = try denseOrdinalMappingKey(arena.allocator(), "vec", ordinal), .value = value };
+        }
+        try store.putBatchWithReplay(null, writes, &.{}, null);
+    }
+    try store.sync(true);
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(alloc);
+    resources.dense_snapshot_ordinal_ranges = true;
+    resources.dense_snapshot_ordinal_windows = true;
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    for (0..6) |wave| {
+        for ([_]usize{ 0, 1, 3 * block, 3 * block + 1, 6 * block, 8 * block }, 0..) |base, group| {
+            const stride: usize = if (group < 4) 3 else 2;
+            for (ordinals, 0..) |*ordinal, i| ordinal.* = @intCast((i / block) * 10 * block + base + i % block * stride);
+            @memset(ids, 0);
+            var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer reader.close();
+            const start = platform_time.monotonicNs();
+            try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+            const elapsed = platform_time.monotonicNs() -| start;
+            for (ordinals, ids) |ordinal, id| try std.testing.expectEqual(7 * ordinal + 1, id);
+            try std.testing.expect(reader.range_lookups + reader.cache_hits <= total);
+            std.debug.print("ordinal_mix wave={} group={} stride={} rows={} windows={} hits={} ranges={} ns={}\n", .{ wave, group, stride, total, reader.window_lookups, reader.cache_hits, reader.range_lookups, elapsed });
+        }
+    }
+}
+
 test "dense bulk-ingest populates primary ordinal windows through unrelated writes only with scoped proof" {
     const Reader = IndexManager.SnapshotOrdinalReader;
     if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
@@ -51266,7 +51400,7 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     defer pinned.abort();
     var reader = Reader{ .alloc = alloc, .txn = &pinned, .index_name = "vec" };
     defer reader.close();
-    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0..256]));
+    try std.testing.expect(!IndexManager.snapshotOrdinalRun(ordinals[0..256], false));
     // The first sparse selection spans two windows. A second selection
     // proves other positions, with no negative lookup filled in the gaps.
     for (0..2) |_| try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
@@ -51310,6 +51444,89 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     try std.testing.expectEqual(0, ids[0]);
     reader.index_name = "other";
     try std.testing.expectError(error.DenseSnapshotNeedsPrimary, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
+}
+
+test "dense bulk-ingest populates primary ordinal windows keep pinned mappings across delete and reinsert" {
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The disjoint predicates span the same physical windows. Change an
+    // interior mapping, keeping the predicate and the sampled endpoints fixed.
+    const n = 2048;
+    const selections = [2][]u32{ try a.alloc(u32, n), try a.alloc(u32, n) };
+    const writes = try a.alloc(docstore_mod.KVPair, n * 2);
+    for (writes, 0..) |*write, i| {
+        const ordinal: u32 = @intCast(i + 1);
+        selections[i % 2][i / 2] = ordinal;
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, ordinal, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal), .value = value };
+    }
+    const changed = 2048;
+    const ids = try a.alloc(u64, n);
+    const truth = try a.alloc(u64, n);
+    for ([_]bool{ false, true }) |scoped| {
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_snapshot_ordinal_ranges = true;
+        resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_scope = scoped;
+        try store.putBatchWithReplay(null, writes, &.{}, null);
+        try store.sync(true);
+
+        var original = try store.beginReadTxn();
+        defer original.abort();
+        var pinned = Reader{ .alloc = alloc, .txn = &original, .index_name = "vec" };
+        defer pinned.close();
+        for (0..3) |_| {
+            for (selections) |selection| {
+                try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+            }
+        }
+        try std.testing.expect(pinned.window_lookups >= 2 * n);
+        try std.testing.expect(pinned.cache_hits >= 2 * n);
+
+        // Keep the old transaction live while taking a new read at each
+        // boundary. Missing keys must force fallback even on a warm window.
+        for ([_]?u64{ 9001, null, 9003 }) |replacement| {
+            if (replacement) |id| {
+                var value: [8]u8 = undefined;
+                std.mem.writeInt(u64, &value, id, .little);
+                try store.put(writes[changed].key, &value);
+            } else try store.delete(writes[changed].key);
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var fresh = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer fresh.close();
+            for (0..3) |_| {
+                for (selections, 0..) |selection, group| {
+                    if (group == 0 and replacement == null) {
+                        for ([_]bool{ false, true }) |ranges| {
+                            try std.testing.expectError(error.DenseSnapshotNeedsPrimary, fresh.readAll(selection, ids, ranges, &resources, std.testing.io));
+                        }
+                    } else {
+                        try fresh.readAll(selection, truth, false, &resources, std.testing.io);
+                        try fresh.readAll(selection, ids, true, &resources, std.testing.io);
+                        try std.testing.expectEqualSlices(u64, truth, ids);
+                        if (group == 0) try std.testing.expectEqual(replacement.?, ids[changed / 2]);
+                    }
+                    try pinned.readAll(selection, ids, true, &resources, std.testing.io);
+                    for (selection, ids) |ordinal, id| try std.testing.expectEqual(@as(u64, ordinal), id);
+                }
+            }
+        }
+    }
 }
 
 test "dense bulk-ingest populates primary ordinal vector cache before first lookup" {
