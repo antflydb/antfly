@@ -281,9 +281,14 @@ class MountedCheckpoints:
             # Keep byte order and domain separators synchronized with
             # managed_primary_transfer.verifyCheckpointWithAnchor.
             digest = hashlib.sha256()
+            manifest = self.members[root / "manifest.bin"]
+            pin = manifest.hex()
+            if (
+                audit.get("manifest_sha256") != pin
+                or item.get("manifest_sha256", pin) != pin
+            ):
+                raise ValueError("mounted checkpoint manifest differs from audit")
             if item["format"] == "directory_index_checkpoint":
-                if self.members[root / "manifest.bin"].hex() != item["manifest_sha256"]:
-                    raise ValueError("mounted index manifest differs from audit")
                 digest.update(b"antfly/directory-index-checkpoint/digest/v1\0")
                 digest.update(item["lsm_scope"].encode() + b"\0")
                 digest.update(hashlib.sha256(item["index_name"].encode()).digest())
@@ -293,7 +298,7 @@ class MountedCheckpoints:
             if wrapped.hex() != audit["envelope_sha256"]:
                 raise ValueError("mounted checkpoint envelope differs from audit")
             digest.update(wrapped)
-            digest.update(self.members[root / "manifest.bin"])
+            digest.update(manifest)
             for run in audit["run_ids"]:
                 digest.update(run.to_bytes(8, "little"))
                 digest.update(self.members[root / "runs" / f"{run}.tbl"])

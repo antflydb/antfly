@@ -1288,12 +1288,18 @@ Refresh receipts missing this field before
 a cipher audit. Fleet verification compares the wrapping cipher across
 copies with the same envelope digest.
 
-The retention auditor also records the SHA-256 digest of the primary
-checkpoint's embedded `directory.key`. Refresh older version 3 through 7
-reports that include primary checkpoints before evaluating retirement.
-The fleet verifier compares matching envelopes across live stores,
-checkpoints and retained archives. Conflicting owners, store IDs or
-wrapping keys block retirement. Keep each reported dependency until
+The retention auditor also records SHA-256 digests for the primary
+checkpoint's embedded `directory.key` and encrypted `manifest.bin`.
+Before evaluating retirement, refresh checkpoint audit reports that
+lack `manifest_sha256` or the ordered `run_ids` from the sealed manifest.
+A primary inventory can pin `manifest_sha256` alongside the aggregate
+checkpoint digest. The auditor checks both when present.
+
+Rewrapping changes the aggregate checkpoint digest. For copies with
+identical encrypted manifests, the fleet verifier still requires the same
+store ID, index scope and name, and ordered run IDs. It also compares
+matching envelopes across live stores, checkpoints and retained archives.
+Conflicting owners, store IDs or wrapping keys block retirement. Keep each reported dependency until
 the conflicting copies have been reconciled and audited again.
 
 For a sealed index LSM checkpoint, run

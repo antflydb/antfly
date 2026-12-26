@@ -602,6 +602,8 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
         wrapping_key_id="current",
         envelope_cipher="aes256-gcm",
         manifest_cipher="aes256-gcm",
+        manifest_sha256="ac" * 32,
+        run_ids=[7, 3, 9],
         run_cipher_counts={"aes256-gcm": 3},
         matched_archive_ciphers=[],
         status="verified_other_key",
@@ -628,6 +630,8 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
             "directory_primary_checkpoint",
             dict(
                 manifest_cipher="aes256-gcm",
+                manifest_sha256="ac" * 32,
+                run_ids=[3],
                 run_cipher_counts={"aes256-gcm": 1},
             ),
         ),
@@ -4493,6 +4497,8 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
             envelope_sha256=live["expected_sha256"],
             envelope_cipher=live["envelope_cipher"],
             manifest_cipher="aes256-gcm",
+            manifest_sha256="ac" * 32,
+            run_ids=[3],
             run_cipher_counts={"aes256-gcm": 1},
             wrapping_key_id=live["wrapping_key_id"],
             status="verified_other_key",
@@ -4516,6 +4522,13 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         return evidence.reconcile(write(), lambda: now)
 
     assert reconcile()["status"] == evidence.CLEAR
+    if change == "manifest":
+        del row["manifest_sha256"]
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        row["manifest_sha256"] = "ac" * 32
+        del row["run_ids"]
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        row["run_ids"] = [3]
     if index and change == "manifest":
         row["manifest_sha256"] = "bc" * 32
         assert reconcile()["status"] == evidence.UNVERIFIED
@@ -4575,6 +4588,74 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "replacement"
         row["envelope_cipher"] = "aes256-gcm"
         assert reconcile()["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize("index", [True, False])
+@pytest.mark.parametrize(
+    "change", [None, "store", "scope", "name", "order", "count", "new-manifest"]
+)
+def test_fleet_reconciles_checkpoint_manifest_after_rewrap(change, index):
+    original = dict(
+        ref="cut",
+        format="directory_primary_checkpoint",
+        status="verified_other_key",
+        object_id="ab" * 16,
+        expected_sha256="11" * 32,
+        envelope_sha256="22" * 32,
+        wrapping_key_id="current",
+        manifest_sha256="33" * 32,
+        manifest_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        run_cipher_counts={"aes256-gcm": 2},
+        run_ids=[7, 3],
+    )
+    identity = dict(
+        format="directory_index_checkpoint",
+        lsm_scope="graph_forward",
+        index_name="profiles",
+    )
+    if index:
+        original.update(identity)
+    mirror = dict(
+        original,
+        expected_sha256="44" * 32,
+        envelope_sha256="55" * 32,
+        wrapping_key_id="replacement",
+    )
+    if change == "store":
+        mirror["object_id"] = "cd" * 16
+    elif change in ("scope", "name"):
+        mirror.update(identity)
+        if change == "scope":
+            mirror["lsm_scope"] = "graph_reverse"
+        else:
+            mirror["index_name"] = "other"
+    elif change == "order":
+        mirror["run_ids"] = [3, 7]
+    elif change == "count":
+        mirror.update(run_ids=[7], run_cipher_counts={"aes256-gcm": 1})
+    elif change == "new-manifest":
+        mirror.update(manifest_sha256="66" * 32, run_ids=[17, 13])
+
+    targets = {"previous"}
+    reports = {}
+    results = {}
+    for name, copy in (("live", original), ("retained", mirror)):
+        retained_model.local_dependencies(copy, True)
+        reports[name] = (
+            {"audit": evidence.LOCAL, "inventory": name},
+            {"copies": [copy]},
+            evidence.FleetEvidence(targets),
+        )
+        results[name] = {"status": evidence.CLEAR}
+    fleet = evidence.fleet_status(targets, reports, results)
+    expected = (
+        evidence.CLEAR if change in (None, "new-manifest") else evidence.UNVERIFIED
+    )
+    assert fleet["keys"][0]["status"] == expected
+    assert set(fleet["unverified_scopes"]) == (
+        set() if expected == evidence.CLEAR else {"live", "retained"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -11503,6 +11584,10 @@ def test_progress_binds_cross_scope_retirement_blockers(rolling_plan, tmp_path):
     [
         None,
         "empty",
+        "zero_pin",
+        "empty_pin",
+        "manifest_pin",
+        "manifest_receipt",
         "manifest",
         "replaced_after_hash",
         "wrong_domain",
@@ -11551,11 +11636,12 @@ def test_mounted_checkpoint_replays_native_commitment(
         manifest_cipher="aes256-gcm",
         status="verified_other_key",
     )
+    proof["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
     if index:
         identity = dict(
             lsm_scope="graph_reverse",
             index_name="profiles",
-            manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            manifest_sha256=proof["manifest_sha256"],
         )
         item.update(
             envelope=scope + "/directory.key",
@@ -11608,6 +11694,20 @@ def test_mounted_checkpoint_replays_native_commitment(
         del proof["run_ids"]
     elif fault == "duplicate":
         proof["run_ids"][1] = 31
+    elif fault in ("zero_pin", "empty_pin"):
+        proof["manifest_sha256"] = (
+            "00" * 32 if fault == "zero_pin" else hashlib.sha256(b"").hexdigest()
+        )
+        with pytest.raises(ValueError, match="invalid checkpoint manifest digest"):
+            retained_model.local_dependencies(proof, False)
+        item["manifest_sha256"] = proof["manifest_sha256"]
+    elif fault == "manifest_pin":
+        # Two agreeing pins still have to describe the mounted bytes.
+        item["manifest_sha256"] = proof["manifest_sha256"] = "cf" * 32
+    elif fault == "manifest_receipt":
+        # An optional primary pin becomes mandatory once approved.
+        item["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        proof.pop("manifest_sha256", None)
     elif fault == "manifest":
         if index:
             # Leave the original aggregate and mounted bytes intact.

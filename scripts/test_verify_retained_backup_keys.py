@@ -1431,6 +1431,8 @@ def _directory_envelope_fields(mode):
         ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
         ("aes256-gcm", "changed_run", 2, "unverified"),
         ("aes256-gcm", "wrong_order_member", 2, "unverified"),
+        ("aes256-gcm", "missing_run_ids", 2, "unverified"),
+        ("aes256-gcm", "wrong_manifest_digest", 2, "unverified"),
         ("aes256-gcm", "boolean_run_id", 2, "unverified"),
         ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
         ("aes256-gcm", "different_digest", 2, "unverified"),
@@ -1522,6 +1524,10 @@ def test_directory_checkpoint_audits_manifest_and_runs(
             **identity,
             **_directory_envelope_fields(mode),
         )
+        if mode == "missing_run_ids":
+            del report["run_ids"]
+        if mode == "wrong_manifest_digest":
+            report["manifest_sha256"] = "ff" * 32
         if mode == "wrong_envelope_digest":
             report["envelope_sha256"] = "ff" * 32
         elif mode != "missing_envelope_cipher":
@@ -1550,16 +1556,15 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert result["matched_archive_ciphers"] == (
             [retiring] if exit_code == 1 else []
         )
-        if scope:
-            assert result["manifest_sha256"] == hashlib.sha256(b"manifest").hexdigest()
-            # Keep the aggregate receipt unchanged. A different manifest
-            # component must independently fail the pinned-file check.
-            document = json.loads(inventory.read_bytes())
-            document["copies"][0]["manifest_sha256"] = "ff" * 32
-            inventory.write_text(json.dumps(document))
-            assert retention.main([*args, "--retiring-key", "key"]) == 2
-            mismatch = json.loads(capsys.readouterr().out)["copies"][0]
-            assert mismatch["reason"] == "digest_mismatch"
+        assert result["manifest_sha256"] == hashlib.sha256(b"manifest").hexdigest()
+        # Keep the aggregate receipt unchanged. A different manifest
+        # component must independently fail the pinned-file check.
+        document = json.loads(inventory.read_bytes())
+        document["copies"][0]["manifest_sha256"] = "ff" * 32
+        inventory.write_text(json.dumps(document))
+        assert retention.main([*args, "--retiring-key", "key"]) == 2
+        mismatch = json.loads(capsys.readouterr().out)["copies"][0]
+        assert mismatch["reason"] == "digest_mismatch"
     else:
         assert "run_cipher_counts" not in result
         if mode == "missing_envelope_cipher":

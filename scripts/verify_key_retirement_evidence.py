@@ -1553,6 +1553,8 @@ def match_local_artifact(item, row):
         fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:
         fields = ("namespace", "envelope_sha256")
+    elif fmt == "directory_primary_checkpoint" and "manifest_sha256" in item:
+        fields = ("manifest_sha256",)
     elif fmt == "directory_index_checkpoint":
         fields = ("envelope_sha256", "manifest_sha256", "lsm_scope", "index_name")
     elif fmt.startswith("directory_") and fmt not in (

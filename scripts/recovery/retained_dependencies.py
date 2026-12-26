@@ -40,7 +40,6 @@ from .key_dependency import (
     RetainedDependencies,
     archive_ciphers,
     check_nested_dependencies,
-    checkpoint_run_ids,
     cohort_descriptors,
     descriptor_fields,
     evidence_rows,
@@ -53,6 +52,7 @@ from .key_dependency import (
     raft_transfer_roles,
     raft_wrapper_suites,
     repository_descriptors,
+    require_checkpoint_manifest,
     require_descriptors,
     restore_spool_descriptors,
     source_artifact_cipher,
@@ -457,8 +457,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             )
     else:
         if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
-            if "run_ids" in copy:
-                checkpoint_run_ids(copy["run_ids"], copy.get("run_cipher_counts"))
+            require_checkpoint_manifest(copy)
             suites = suite(copy.get("manifest_cipher")) | counts(
                 "run_cipher_counts", RUN_CIPHERS
             )

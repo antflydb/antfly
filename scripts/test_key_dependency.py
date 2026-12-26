@@ -452,6 +452,13 @@ def test_descriptor_owner_and_scope_are_bound_even_without_cipher_retirement():
                 recovery="cold_reopen_and_read",
             ),
         )
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            with pytest.raises(ValueError, match="manifest"):
+                require_descriptors(row)
+            row.update(manifest_sha256="01" * 32, run_cipher_counts={"aes256-gcm": 0})
+            with pytest.raises(ValueError, match="run inventory"):
+                require_descriptors(row)
+            row["run_ids"] = []
         require_descriptors(row)
         assert EnvelopeDependency.read(row, fmt, owner="node").member == "node"
         with pytest.raises(ValueError):

@@ -227,6 +227,13 @@ def valid_snapshot_pin(pin):
     return valid_source_pin(pin) and pin != hashlib.sha256(b"").hexdigest()
 
 
+def require_checkpoint_manifest(row):
+    """A wrapper alone cannot reconcile primary or index cuts after rewrap."""
+    if not valid_snapshot_pin(row.get("manifest_sha256")):
+        raise ValueError("invalid checkpoint manifest digest")
+    checkpoint_run_ids(row.get("run_ids"), row.get("run_cipher_counts"))
+
+
 def source_artifact_cipher(row):
     """Validate the complete page-framed file even in key-only fleet audits."""
     logical, size = row.get("logical_bytes"), row.get("size_bytes")
@@ -1397,7 +1404,9 @@ def require_descriptors(copy):
                     raise ValueError("managed table descriptors differ from inventory")
                 tables = rows
             managed_descriptors(tables, required=True)
-        if fmt == "raft_snapshot":
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            require_checkpoint_manifest(copy)
+        elif fmt == "raft_snapshot":
             transfer_descriptors(copy, required=True)
         elif fmt == "directory_key":
             quepaxa_transfer(copy)

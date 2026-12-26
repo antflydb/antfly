@@ -344,6 +344,21 @@ def local_copy_bindings(copy):
                 copy.get("index_name"),
             ),
         )
+        # Rewrapping changes the aggregate digest. Identical sealed manifests
+        # still authenticate the same store, derivation and ordered run IDs.
+        manifest = ("checkpoint_manifest", copy["manifest_sha256"])
+        yield (
+            manifest,
+            (
+                fmt,
+                copy["object_id"],
+                copy.get("lsm_scope"),
+                copy.get("index_name"),
+                copy["run_ids"],
+            ),
+        )
+        if "manifest_cipher" in copy:
+            yield (*manifest, "cipher"), copy["manifest_cipher"]
         # Compare manifest and run evidence even on key-only audits.
         for field in (
             "manifest_sha256",
