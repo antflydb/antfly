@@ -549,13 +549,18 @@ pub const TranscriptionPipeline = struct {
             if (timestamped_forced != null) break;
         }
         // A window whose greedy attempt without timestamps fails the guards
-        // is decoded again with them, greedy first and then the sampled
-        // retries, as the reference long-form transcribers decode every
-        // window (PyTorch's `generate` requires them past 30 s, OpenAI's
-        // `transcribe` defaults to them): on dense speech the greedy attempt
-        // without them stops after a few tokens and every sampled retry
-        // without them fails the guards as well. The text is returned without
-        // the timestamps; the cut they mark still moves the next window.
+        // is decoded again greedily with them, as the reference long-form
+        // transcribers decode every window (PyTorch's `generate` requires them
+        // past 30 s, OpenAI's `transcribe` defaults to them): on dense speech
+        // the greedy attempt without them stops after a few tokens and every
+        // sampled retry without them fails the guards as well. The text is
+        // returned without the timestamps; the cut they mark still moves the
+        // next window. When the timestamped greedy attempt fails too, the
+        // window takes the sampled retries without timestamps: with them, a
+        // dense window's draws repeat to the context limit and fail in turn
+        // (large-v3-turbo's last window of 600 words a minute ran all six,
+        // 630 tokens, and kept the last draw anyway).
+        var resume_sampled = false;
         if (last_failed and self.output_token_budget.remaining != 0) if (timestamped_forced) |forced| {
             const saved_forced = self.config.forced_decoder_ids;
             self.config.timestamps = true;
@@ -564,20 +569,31 @@ pub const TranscriptionPipeline = struct {
                 self.config.timestamps = false;
                 self.config.forced_decoder_ids = saved_forced;
             }
-            for (temperatures, 0..) |temperature, attempt_index| {
-                if (attempt_index > 0 and self.output_token_budget.remaining == 0) break;
-                observation.beginAttempt();
-                var attempt = try self.decodeAttempt(&window_decoder, &owned_input, attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, temperatures.len + attempt_index, &timing, &device_waiter);
-                observation.completeAttempt();
-                errdefer attempt.deinit(allocator);
-                const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
-                    attempt.avg_logprob < self.config.logprob_threshold;
-                if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
-                    std.debug.print("whisper_attempt: timestamped temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={}\n", .{ temperature, attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
-                }
-                replaceChosenAttempt(allocator, &chosen, attempt);
-                if (!needs_fallback) break;
+            observation.beginAttempt();
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, false, enc_seq_len, enc_mask, prompt_prefix, temperatures[0], temperatures.len, &timing, &device_waiter);
+            observation.completeAttempt();
+            errdefer attempt.deinit(allocator);
+            const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
+                attempt.avg_logprob < self.config.logprob_threshold;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                std.debug.print("whisper_attempt: timestamped temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={}\n", .{ temperatures[0], attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
             }
+            replaceChosenAttempt(allocator, &chosen, attempt);
+            resume_sampled = needs_fallback;
+        };
+        if (resume_sampled) for (temperatures[1..], 1..) |temperature, attempt_index| {
+            if (self.output_token_budget.remaining == 0) break;
+            observation.beginAttempt();
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
+            observation.completeAttempt();
+            errdefer attempt.deinit(allocator);
+            const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
+                attempt.avg_logprob < self.config.logprob_threshold;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                std.debug.print("whisper_attempt: temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={} after a timestamped attempt\n", .{ temperature, attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
+            }
+            replaceChosenAttempt(allocator, &chosen, attempt);
+            if (!needs_fallback) break;
         };
         window_decoder.deinit(allocator, &timing);
         if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
@@ -1161,7 +1177,12 @@ pub const TranscriptionPipeline = struct {
         if (!try stage.encodePrefix(dec_ids[0..dec_len.*], params, suppress_scratch.items)) return .declined;
         try stage.submit();
         var steps: usize = 0;
-        defer if (trace) std.debug.print("whisper_pipeline: {d} steps in flight mode\n", .{steps});
+        // With the trace on: host time encoding the lookahead against time
+        // waiting for the step in flight. Encoding longer than the wait means
+        // the host paces the steps.
+        var encode_ns: u64 = 0;
+        var wait_ns: u64 = 0;
+        defer if (trace) std.debug.print("whisper_pipeline: {d} steps in flight mode encode_us={d} wait_us={d}\n", .{ steps, encode_ns / std.time.ns_per_us, wait_ns / std.time.ns_per_us });
 
         while (true) {
             const position = dec_len.*;
@@ -1169,11 +1190,17 @@ pub const TranscriptionPipeline = struct {
             // Encode the next step while this one runs; it reads the token
             // this step's choice kernel writes to `slot`.
             if (sampled) |sampling| params.reserved = whisper_timestamps.sampleSeed(sampling.attempt, position + 1);
+            const encode_started = if (trace) platform.time.monotonicNs() else 0;
             const lookahead = if (position + 1 < max_len)
                 try stage.encodeLookahead(params, suppress_scratch.items)
             else
                 false;
+            const wait_started = if (trace) platform.time.monotonicNs() else 0;
             const stats = try stage.awaitStats();
+            if (trace) {
+                encode_ns += wait_started -| encode_started;
+                wait_ns += platform.time.monotonicNs() -| wait_started;
+            }
             steps += 1;
             if (trace and !lookahead and position + 1 < max_len) std.debug.print("whisper_pipeline: lookahead unsupported at position {d}\n", .{position});
             const now = platform.time.monotonicNs();
