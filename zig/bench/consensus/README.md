@@ -2552,6 +2552,15 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a QuePaxa data voter
 
+The [December 26 stripped Debug runs](results/hosted-quepaxa-disk-full-2026-12-26-debug-macos-arm64.jsonl)
+repeated all seven cases on macOS arm64 after the voter recovery changes.
+Each data majority recovered a count of three and advanced it to four.
+Each catalog majority recovered three acknowledged receipts. During WAL
+pressure the catalog reported the initial mutation as unknown and rejected
+the subsequent attempt on the fenced voter before proposal. During
+projection-only pressure it reported a commit. All seven cases recovered
+in the running process before the cold restart checks.
+
 The [December 23 stripped Debug runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-quepaxa-disk-full-2026-12-23-debug-macos-arm64.jsonl)
 on macOS arm64 passed all three data and four metadata cases using a
 separate 256 MiB APFS image for each case. Each data pair recovered a
