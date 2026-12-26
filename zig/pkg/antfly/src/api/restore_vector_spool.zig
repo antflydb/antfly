@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Authenticated physical source-vector files for the read-only restore decoder.
+//! Authenticated physical primary and source-vector files for the read-only restore decoder.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const native = local.storage_db_native_backup;
@@ -32,6 +32,43 @@ pub const inventory_name = "inventory.enc";
 const inventory_domain = "antfly/restore/verified-vector-inventory/v1";
 const inventory_record_bytes = 12;
 
+pub const primary_basename = ".restore-primary-spool";
+
+/// The authenticated manifest determines whether the physical primary needs
+/// an encrypted decoder. Never infer this policy from missing local files.
+pub fn plaintextPrimary(manifest: *const native.Manifest) bool {
+    if (native.isLogical(manifest)) return false;
+    for (manifest.artifacts) |artifact| {
+        if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "primary-lsm/" ++ local.common_directory_key.basename)) return false;
+    }
+    return true;
+}
+
+/// A materialized primary is a retained decoder. Give it its own auditable
+/// directory envelope, independent of the resumable transfer's progress key.
+fn primaryCipher(alloc: std.mem.Allocator, io: std.Io, tree: []const u8, key: local.common_directory_key.Managed, create: bool) !spool.Cipher {
+    const directory = local.common_directory_key;
+    const path = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(tree).?, directory.basename });
+    defer alloc.free(path);
+    var material = blk: {
+        const bytes = native.readFileAlloc(alloc, io, path, directory.max_envelope_bytes) catch |err| {
+            if (err != error.FileNotFound or !create) return err;
+            var fresh = try directory.Material.create(io);
+            defer fresh.deinit();
+            const wrapped = try fresh.wrap(alloc, io, key);
+            defer alloc.free(wrapped);
+            try materialization.writeAtomic(alloc, io, path, wrapped);
+            break :blk fresh;
+        };
+        defer alloc.free(bytes);
+        break :blk try directory.open(alloc, key, bytes);
+    };
+    defer material.deinit();
+    var cipher: spool.Cipher = .{ .key = undefined, .file_id = material.store_id, .suite = .aes256_gcm };
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&cipher.key, "antfly/restore/physical-primary/v1", &material.key);
+    return cipher;
+}
+
 pub fn openTree(alloc: std.mem.Allocator, io: std.Io, path: []const u8, scope: staging.Scope, key: local.common_directory_key.Managed, create: bool) !spool.Cipher {
     const marker = try std.fs.path.join(alloc, &.{ path, marker_name });
     defer alloc.free(marker);
@@ -42,7 +79,10 @@ pub fn openTree(alloc: std.mem.Allocator, io: std.Io, path: []const u8, scope: s
     };
     defer if (record) |bytes| alloc.free(bytes);
     if (create) try fs.createDirPathPortable(io, path);
-    var cipher = try spool.openCipher(alloc, io, path, marker, key);
+    var cipher = if (std.mem.eql(u8, std.fs.path.basename(path), primary_basename))
+        try primaryCipher(alloc, io, path, key, create and record == null)
+    else
+        try spool.openCipher(alloc, io, path, marker, key);
     errdefer cipher.deinit();
     if (record) |bytes| {
         if (bytes.len != spool.overhead) return error.InvalidRestoreSourceCheckpoint;
@@ -227,7 +267,8 @@ pub const View = struct {
     active: ?spool.Spool = null,
 
     pub fn open(alloc: std.mem.Allocator, io: std.Io, decoder: []const u8, staged_tree: ?[]const u8, loaded: *?native.LoadedManifest, scope: staging.Scope, key: local.common_directory_key.Managed) !*View {
-        const root = if (staged_tree) |path| try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ decoder, basename });
+        const physical = if (loaded.*) |*manifest| plaintextPrimary(manifest.value()) else false;
+        const root = if (staged_tree) |path| try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ decoder, if (physical) primary_basename else basename });
         errdefer alloc.free(root);
         const db_prefix = try std.fmt.allocPrint(alloc, "{s}/", .{decoder});
         errdefer alloc.free(db_prefix);
@@ -237,7 +278,7 @@ pub const View = struct {
         errdefer files.deinit(alloc);
         const legacy_inventory = if (loaded.*) |*manifest| witnessed: {
             for (manifest.value().artifacts) |artifact| {
-                if (native.isSourceVectorPath(artifact.install_path))
+                if (native.isSourceVectorPath(artifact.install_path) or (physical and artifact.role != .projection and artifact.role != .shared_acceleration))
                     try files.put(alloc, artifact.install_path, artifact.size_bytes);
             }
             break :witnessed null;

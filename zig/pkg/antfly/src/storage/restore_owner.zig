@@ -115,7 +115,9 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
     opts.identity_namespace = input.scope.source_namespace;
     opts.prefer_existing_identity_namespace = false;
     const archived_primary = directory_owner.* != null;
-    const logical_key = artifact.format == .native and !archived_primary and
+    const vector_spool = @import("../api/restore_vector_spool.zig");
+    const physical = if (manifest) |*loaded| protection != null and vector_spool.plaintextPrimary(loaded.value()) else false;
+    const logical_key = artifact.format == .native and !archived_primary and !physical and
         try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename);
     if (artifact.format == .portable or logical_key) {
         if (protection) |key| {
@@ -130,13 +132,17 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
         // owner. The target's owner identity and its write policy stay local.
         opts.primary_backend.lsm.directory_key = .{ .io = mounted.io, .provider = mounted.provider, .owner = owner };
     }
-    const vector_spool = @import("../api/restore_vector_spool.zig");
-    const vectors = if (try restoreFilePresent(alloc, env.io, path, vector_spool.basename ++ "/" ++ vector_spool.marker_name))
+    const vectors = if (physical or try restoreFilePresent(alloc, env.io, path, vector_spool.basename ++ "/" ++ vector_spool.marker_name))
         try vector_spool.View.open(alloc, env.io, path, null, &manifest, input.scope, protection orelse return error.LsmDirectoryKeyRequired)
     else
         null;
     defer if (vectors) |view| view.release();
-    if (vectors) |view| opts.restore_source_vector_storage = view.storage();
+    if (vectors) |view| {
+        opts.restore_source_vector_storage = view.storage();
+        // Keep the filesystem generation lease across all imported pages.
+        // Only reads of the immutable primary are routed through the spool.
+        if (physical) opts.storage = view.storage();
+    }
     return db.DB.open(alloc, path, opts) catch |err| {
         if (archived_primary and err == error.Unavailable) return error.NativeBackupRestoreKeyringUnavailable;
         return err;
@@ -1637,7 +1643,11 @@ test "restore owner verified decoder seals external vectors from an unmanifested
     try testVerifiedDecoderOrigin(false, false, true, .sealed_unmanifested_vectors);
 }
 
-const DecoderOriginTestMode = enum { bounded, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors, sealed_unmanifested_vectors };
+test "restore owner verified decoder encrypts physical plaintext checkpoints across staging and reopen" {
+    try testVerifiedDecoderOrigin(false, false, true, .plain_primary);
+}
+
+const DecoderOriginTestMode = enum { bounded, plain_primary, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors, sealed_unmanifested_vectors };
 
 /// Old logical archives can retain source-vector references in their raw KV records.
 fn writeLegacyLogicalReferenceFixture(source: *db.DB, alloc: std.mem.Allocator, root: []const u8) !u64 {
@@ -1667,7 +1677,7 @@ fn writeLegacyLogicalReferenceFixture(source: *db.DB, alloc: std.mem.Allocator, 
 
 fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool, comptime encrypted: bool, comptime mode: DecoderOriginTestMode) !void {
     const legacy_native_vectors = mode == .legacy_native_vectors or mode == .legacy_plain_vectors;
-    const single_pass = mode != .bounded and !legacy_native_vectors;
+    const single_pass = mode != .bounded and mode != .plain_primary and !legacy_native_vectors;
     const logical_vectors = mode == .pinned_logical_vectors or mode == .legacy_logical_vectors;
     const pinned_logical = mode == .pinned_logical or logical_vectors;
     const unmanifested_vectors = mode == .sealed_unmanifested_vectors;
@@ -1705,7 +1715,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     var source_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
     // Exercise released plaintext vector archives against an encrypted
     // destination without constructing a partially protected source table.
-    const protected_source = encrypted and (!external_vectors or mode == .legacy_native_vectors);
+    const protected_source = encrypted and mode != .plain_primary and (!external_vectors or mode == .legacy_native_vectors);
     if (protected_source) source_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = source_keys.provider(), .owner = "archive-primary", .index_format = .graph };
     if (external_vectors) {
         source_options.table_storage = .{ .dense_embeddings = .vector_store };
@@ -2014,7 +2024,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
             _ = try native_backup.writeFileDurable(env.io, proof_path, proof);
         }
         const materialization = @import("../api/restore_materialization.zig");
-        const progress_name = if (legacy_native_vectors) materialization.native_vector_progress_name else if (encrypted and !portable) materialization.native_protected_progress_name else "progress";
+        const progress_name = if (mode == .legacy_plain_vectors or mode == .plain_primary) "progress-primary.enc" else if (legacy_native_vectors) materialization.native_vector_progress_name else if (encrypted and !portable) materialization.native_protected_progress_name else "progress";
         const checkpoint_path = try std.fs.path.join(alloc, &.{ work_root, progress_name });
         defer alloc.free(checkpoint_path);
         const checkpoint = try native_backup.readFileAlloc(alloc, std.testing.io, checkpoint_path, 4096);
@@ -2095,7 +2105,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try std.testing.expectEqualSlices(f32, &vector, values);
         try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "source-vectors/CURRENT"));
         const vector_spool = @import("../api/restore_vector_spool.zig");
-        const staged_vectors = try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename });
+        const staged_vectors = try std.fs.path.join(alloc, &.{ cache_path, if (mode == .legacy_plain_vectors) vector_spool.primary_basename else vector_spool.basename });
         defer alloc.free(staged_vectors);
         var dir = try std.Io.Dir.cwd().openDir(env.io, staged_vectors, .{ .iterate = true });
         defer dir.close(env.io);
@@ -2129,7 +2139,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     target = try db.DB.open(alloc, target_path, target_options);
     target_open = true;
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
-    if (encrypted and (portable or single_pass)) {
+    if (encrypted and (portable or single_pass or !protected_source)) {
         const key = @import("antfly_local_sources").common_directory_key;
         const envelope_path = try std.fs.path.join(alloc, &.{ cache_path, key.basename });
         defer alloc.free(envelope_path);
@@ -2172,7 +2182,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         const path = if (unmanifested_vectors)
             try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, vector_spool.inventory_name })
         else
-            try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, &std.fmt.bytesToHex(digest, .lower), "body.enc" });
+            try std.fs.path.join(alloc, &.{ cache_path, if (mode == .legacy_plain_vectors) vector_spool.primary_basename else vector_spool.basename, &std.fmt.bytesToHex(digest, .lower), "body.enc" });
         defer alloc.free(path);
         const bytes = try native_backup.readFileAlloc(alloc, env.io, path, 1024 * 1024);
         defer alloc.free(bytes);
@@ -2187,7 +2197,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "change_journal"));
         const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
         const files = [_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename };
-        if (!protected_source) try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, files[1]));
+        if (!protected_source) try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "manifest.bin"));
         for (files[0..if (protected_source) 2 else 1]) |name| {
             const path = try std.fs.path.join(alloc, &.{ cache_path, name });
             defer alloc.free(path);

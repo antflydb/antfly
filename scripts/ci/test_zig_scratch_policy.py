@@ -5449,6 +5449,29 @@ class StorageKeyPolicy(unittest.TestCase):
         production = path.read_text().split('\ntest "', 1)[0]
         self.assertEqual(list(record_operations(production)), ["KeyEnvelopeSet"])
 
+    def test_native_plaintext_restore_inherits_protected_primary_storage(self):
+        server = ROOT / "antfly/src"
+        transfer = function_flow(
+            (server / "api/restore_materialization.zig").read_text(), "stepWithBudget"
+        )
+        policy = transfer.index(
+            "protect_primary=protection!=nullandvector_spool.plaintextPrimary("
+        )
+        protected = transfer.index("if(protect_primaryor(protect_vectorsand", policy)
+        download = transfer.index("vector_spool.stepPart(", protected)
+        direct = transfer.index("plan.add(", download)
+        self.assertIn("continue;", transfer[download:direct])
+        self.assertNotIn("plan.add(", transfer[:protected])
+        decoder = function_flow(
+            (server / "storage/restore_owner.zig").read_text(), "openSourceDecoder"
+        )
+        self.assertIn("protection!=nullandvector_spool.plaintextPrimary(", decoder)
+        self.assertIn("if(physical)opts.storage=view.storage()", decoder)
+        self.assertNotIn(".external_backend", decoder)
+        tree = (server / "api/restore_vector_spool.zig").read_text()
+        self.assertIn("directory.open(", function_flow(tree, "primaryCipher"))
+        self.assertIn("spool.Spool.openTreeFile(", function_flow(tree, "readPart"))
+
     def test_restore_spools_share_the_authenticated_envelope_and_descriptor(self):
         path = ROOT / "antfly/src/api/restore_spool.zig"
         production = path.read_text().split('\ntest "', 1)[0]
