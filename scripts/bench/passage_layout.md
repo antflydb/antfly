@@ -122,11 +122,13 @@ python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
 
 Each of eight probes runs once without a filter and once per disjoint
 group. The projected group field allows the detached snapshot path. The
-fixture requires a nonzero mapping hit count before shutdown. After a
-clean restart with range reads disabled, it requires mapping lookups
-and zero cache hits. It checks all 24 ordered top tens and rejects any
-out-of-group ID. This is a synthetic predicate check. Tenant API keys
-and ingestion latency require the separate full qualification.
+fixture requires a nonzero mapping hit count before shutdown. Every query
+with cache hits must resolve all its mappings through ordinal windows.
+After a clean restart with range reads disabled, it requires mapping
+lookups with zero window lookups and zero cache hits. It checks all 24
+ordered top tens and rejects any out-of-group ID. This is a synthetic
+predicate check. Tenant API keys and ingestion latency require the
+separate full qualification.
 
 The experimental `ANTFLY_EXPERIMENT_LSM_RELEASE_MIB` reduces the automatically
 sized LSM cache limit by up to 128 MiB while retaining the minimum. It leaves
@@ -487,7 +489,9 @@ physical read operations separately on the benchmark device.
 ### Allocation controls
 
 - `primary`, `text`, `dense` and `both` isolate the incremental effects of
-  the two indexes over the same primary keys.
+  the two indexes over the same primary keys. In a mixed run, `--check-order`
+  compares the cases with a dense index. It checks each cycle and any
+  held-out queries in the effort or transition sweep.
 - `sync` also checkpoints the source-vector WAL through database sync.
   `collect` requests full sync and advances deferred collection. Check
   `source_wal`, `payloads`, `obsolete` and `collections` for actual progress.
@@ -1165,7 +1169,8 @@ python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
 
 Compare text alone and text plus four-bit dense replay. Both arms wait for every
 index to reach the inserted row count, repeat status calls without writing, then
-sample idle memory. The check fails if the dense arm never reports any named
+sample idle memory. Both arms require a clean process exit, including runs
+without restart. The check fails if the dense arm never reports any named
 scope. This catches split builds that read the wrong thread-local context.
 
 The allocation probe classifies requested bytes above 32 KiB by their scope at

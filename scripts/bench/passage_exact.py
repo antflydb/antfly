@@ -191,13 +191,13 @@ def _requests(questions, table, post):
     for q in questions:
         vector, predicates = serving_inputs(q)
         payload = json.dumps(
-            dict(
-                table=table,
-                limit=100,
-                fields=["page", "tenant"],
-                filter_query=predicates,
-                embeddings={"vec": vector},
-            ),
+            {
+                "table": table,
+                "limit": 100,
+                "fields": ["page", "tenant"],
+                "filter_query": predicates,
+                "embeddings": {"vec": vector},
+            },
             allow_nan=False,
             separators=(",", ":"),
         ).encode()
@@ -242,12 +242,12 @@ def capture_control(corpus, workload, reference_path, control_path, table, post)
             for hit in response["hits"]["hits"]
         ]
         control.append(
-            dict(
-                id=q["id"],
-                reference_identity=ref["identity"].item(),
-                request_sha256=digest,
-                hits=hits,
-            )
+            {
+                "id": q["id"],
+                "reference_identity": ref["identity"].item(),
+                "request_sha256": digest,
+                "hits": hits,
+            }
         )
     scores = _score_control(ref, questions, control)
     with os.fdopen(
@@ -306,16 +306,24 @@ def audit_replacement(
     # spans multiple source blocks. Keep distances for returned IDs only.
     best = np.full((len(questions), depth), np.inf, dtype=np.float32)
     wanted = {}
-    for results in arms.values():
+    rankings = {}
+    for name, results in arms.items():
+        rankings[name] = []
         for i, (q, result) in enumerate(zip(questions, results, strict=True)):
             hits = result["hits"]
             if result["id"] != q["id"] or len(hits) != depth:
                 raise ValueError("missing or mismatched hits")
-            if len({h["_id"] for h in hits}) != depth:
+            ranking = [h["_id"] for h in hits]
+            if len(set(ranking)) != depth:
                 raise ValueError("duplicate chunk")
+            rankings[name].append(ranking)
             for hit in hits:
                 page = hit["_source"]["page"]
-                wanted.setdefault((hit["_id"], page), set()).add(i)
+                # A chunk identifies one source page across all arms and queries.
+                expected, positions = wanted.setdefault(hit["_id"], (page, set()))
+                if page != expected:
+                    raise ValueError("mismatched page")
+                positions.add(i)
     found = {}
     count = 0
     for batch in batched(rows, block):
@@ -334,7 +342,12 @@ def audit_replacement(
                 digest = hashlib.sha256(
                     (tenant + "\0" + row["id"]).encode()
                 ).hexdigest()
-                for i in wanted.get((digest, page), ()):
+                match = wanted.get(digest)
+                if match is None:
+                    continue
+                if match[0] != page:
+                    raise ValueError("mismatched page")
+                for i in match[1]:
                     j = scopes.index(scope(questions[i]))
                     if tenant != questions[i]["tenant"] or not eligible[j, pos]:
                         raise ValueError("ineligible passage")
@@ -356,12 +369,12 @@ def audit_replacement(
                 raise ValueError("source filters disagree with judgments")
     best.sort(axis=1)
     report = {}
-    for name, results in arms.items():
+    for name, results in rankings.items():
         scores = {k: [] for k in cutoffs}
         inversions = 0
-        for i, result in enumerate(results):
+        for i, ranking in enumerate(results):
             try:
-                d = np.array([found[i, h["_id"]] for h in result["hits"]])
+                d = np.array([found[i, digest] for digest in ranking])
             except KeyError:
                 raise ValueError("missing passage or mismatched page") from None
             inversions += int(np.any(np.maximum.accumulate(d) - d > 1e-6))
@@ -371,11 +384,11 @@ def audit_replacement(
                 matched = np.count_nonzero(d[:k] < cutoff)
                 matched += min(tied, np.count_nonzero(d[:k] == cutoff))
                 scores[k].append(matched / k)
-        report[name] = dict(
-            queries=len(questions),
-            inversions=inversions,
-            recall={str(k): float(np.mean(v)) for k, v in scores.items()},
-        )
+        report[name] = {
+            "queries": len(questions),
+            "inversions": inversions,
+            "recall": {str(k): float(np.mean(v)) for k, v in scores.items()},
+        }
     return report
 
 

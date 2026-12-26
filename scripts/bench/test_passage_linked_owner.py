@@ -137,23 +137,39 @@ class LinkedOwnerTest(unittest.TestCase):
         self.assertEqual(
             ordered_ids({"responses": [hits(order)]}, 10), list(map(str, order))
         )
-        for ids in (order[:9], [0] * 10, range(1, 11), range(-1, 9)):
+        for ids in (order[:9], [0] * 10, range(1, 11), range(-1, 9), [*range(9), "00"]):
             with self.assertRaises(ValueError):
                 ordered_ids(hits(ids), 10)
 
     def test_filtered_ids_and_mapping_proof(self):
         ids = [str(i * 2) for i in range(10)]
-        profile = {"ordinal_lookups": 10, "ordinal_cache_hits": 7}
+        profile = {
+            "ordinal_lookups": 10,
+            "ordinal_cache_hits": 7,
+            "ordinal_window_lookups": 10,
+        }
         reply = {
             "hits": {"hits": [{"_id": i} for i in ids]},
             "profile": {"dense_search": profile},
         }
-        self.assertEqual(scoped_reply(reply, 0, 20), (ids, 10, 7))
+        self.assertEqual(scoped_reply(reply, 0, 20, cached=True), (ids, 10, 7))
         with self.assertRaises(ValueError):
-            scoped_reply(reply, 1, 20)
+            scoped_reply(reply, 1, 20, cached=True)
+        # Compact pages also count as cache hits. They cannot demonstrate
+        # that a filtered search went through the window path.
+        for windows in (0, 11, True):
+            profile["ordinal_window_lookups"] = windows
+            with self.assertRaises(ValueError):
+                scoped_reply(reply, 0, 20, cached=True)
+        profile["ordinal_window_lookups"] = 10
         profile["ordinal_cache_hits"] = 11
         with self.assertRaises(ValueError):
-            scoped_reply(reply, 0, 20)
+            scoped_reply(reply, 0, 20, cached=True)
+        profile["ordinal_cache_hits"] = 0
+        with self.assertRaises(ValueError):
+            scoped_reply(reply, 0, 20, cached=False)
+        profile["ordinal_window_lookups"] = 0
+        self.assertEqual(scoped_reply(reply, 0, 20, cached=False), (ids, 10, 0))
 
     def test_scope_and_unknowns(self):
         r = sample(metrics())

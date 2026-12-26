@@ -297,11 +297,13 @@ def transition_summary(lines, count, release):
         if any(type(t) is not int or t < 0 for t in times) or times != sorted(times):
             raise ValueError("invalid transition latency")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
-    return dict(
-        passes=passes,
-        intervention=event,
-        anon_release_bytes=None if before is None or after is None else before - after,
-    )
+    return {
+        "passes": passes,
+        "intervention": event,
+        "anon_release_bytes": None
+        if before is None or after is None
+        else before - after,
+    }
 
 
 def check_order(samples, baseline):
@@ -546,14 +548,14 @@ def effort_sweep(lines, count):
         us = sorted(row["us"][i] for row in rows)
         ordered = json.dumps([row["ordered"][i] for row in rows], separators=(",", ":"))
         result.append(
-            dict(
-                effort=level / 100,
-                queries=count,
-                ordered_sha256=hashlib.sha256(ordered.encode()).hexdigest(),
-                recall_at_10=sum(row["matches"][i] for row in rows) / (10 * count),
-                median_us=statistics.median(us),
-                p95_us=us[(95 * count - 1) // 100],
-            )
+            {
+                "effort": level / 100,
+                "queries": count,
+                "ordered_sha256": hashlib.sha256(ordered.encode()).hexdigest(),
+                "recall_at_10": sum(row["matches"][i] for row in rows) / (10 * count),
+                "median_us": statistics.median(us),
+                "p95_us": us[(95 * count - 1) // 100],
+            }
         )
     return result
 
@@ -662,6 +664,10 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 10 <= args.rows <= 1_000_000:
+        parser.error("expected 10-1000000 rows")
+    if args.check_order and all("NO_VECTOR" in CASES[c] for c in args.cases):
+        parser.error("--check-order requires at least one dense case")
     if not 0 <= args.idle_ms <= 300000:
         parser.error("expected 0 to 300000 idle milliseconds")
     if "slabs_release" in args.cases and not args.transition_queries:
@@ -719,7 +725,7 @@ def main():
             "--compare-geometry needs only pressure arms and cannot relax --check-order"
         )
     orders = {}
-    transition_order = None
+    sweep_orders = {}
     cases = (
         (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
     )
@@ -801,10 +807,6 @@ def main():
             event = transition["intervention"]
             if name == "purge" and not event["libc_supported"]:
                 raise ValueError("process allocator purge requires GNU/Linux")
-            order = transition["passes"][0]["ordered"]
-            if args.check_order and transition_order not in (None, order):
-                raise ValueError("transition order changed between builds")
-            transition_order = order
             summary["transition"] = transition
         if (
             args.seed_offset
@@ -818,11 +820,21 @@ def main():
             summary["effort_sweep"] = effort_sweep(
                 result.stdout.splitlines(), args.effort_queries
             )
-        if args.check_order or arm is not None:
+        if (args.check_order or arm is not None) and "NO_VECTOR" not in config:
             geometry = args.compare_geometry and bool(
                 pressure_counts(samples)["smaller_windows"]
             )
             orders[geometry] = check_order(samples, orders.get(geometry))
+            # Include every held-out query in the same comparison as the
+            # per-cycle self match, even for implicit scratch-arm checks.
+            if args.transition_queries or args.effort_queries:
+                digests = (
+                    [summary["transition"]["passes"][0]["ordered"]]
+                    if args.transition_queries
+                    else [s["ordered_sha256"] for s in summary["effort_sweep"]]
+                )
+                if sweep_orders.setdefault(geometry, digests) != digests:
+                    raise ValueError("held-out query order changed between cases")
         if args.compare_geometry or args.cycle_truth:
             summary["truth_top_ten_matches"] = exact_matches(
                 result.stdout.splitlines(), check_order(samples, None), args.rows
