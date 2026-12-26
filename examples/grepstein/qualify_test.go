@@ -458,7 +458,11 @@ func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
 	if reference.compare(1, "Label 3312\nABCD00000012") != nil || reference.compare(1, "ABCD00000012") == nil {
 		t.Fatal("surrounding labels remain mandatory")
 	}
-	for _, s := range []string{"label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
+	const row = "![image](image_1.png)\t ![image](image_22.png)"
+	if got := legacyLiteral("header\n " + row + "\r\nIMG_3312.JPG"); got != "header\n\nIMG_3312.JPG" {
+		t.Fatalf("grouped placeholders changed surrounding labels: %q", got)
+	}
+	for _, s := range []string{row + " 9", "ref " + row, "<td>" + row + "</td>", row + " ![image](image_.png)", row + "![image](image_3.png)", "label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
 		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
 			t.Fatal("ambiguous image markup", s)
 		}

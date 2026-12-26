@@ -558,10 +558,11 @@ var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{
 var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
 var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
 
-// Match only the standalone synthetic attachment path emitted by legacy
-// plain OCR. Never normalize native text or the candidate. Descriptions,
-// inline references and arbitrary file names remain protected by comparison.
-var legacyAttachmentLine = regexp.MustCompile(`(?m)^[ \t\r]*!\[image\]\(image_[0-9]+\.png\)[ \t\r]*$`)
+// Mirror pdf_evidence.attachmentLine. Legacy plain OCR can emit several
+// adjacent pictures on one line. Preserve inline links, prose and cells.
+const legacyAttachment = `!\[image\]\(image_[0-9]+\.png\)`
+
+var legacyAttachmentLine = regexp.MustCompile(`(?m)^[ \t\r]*` + legacyAttachment + `([ \t\r]+` + legacyAttachment + `)*[ \t\r]*$`)
 
 func legacyLiteral(text string) string {
 	if !strings.Contains(text, "![image](image_") {

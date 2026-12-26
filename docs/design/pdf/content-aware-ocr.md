@@ -359,8 +359,9 @@ candidate geometry and recovery receipt. The `ocr_retained` method records
 the baseline name, generation, fingerprint and displaced reading under
 `ocr_output_quality.retained_literal`. No review decision is synthesized.
 
-For completed plain OCR only, a standalone legacy attachment placeholder
-such as `![image](image_1.png)` is excluded from the baseline. Preserve all
+For completed plain OCR only, exclude lines containing only legacy
+attachment placeholders such as `![image](image_1.png)` separated by spaces
+or tabs. Keep image references inside table cells and mixed lines. Preserve all
 other bytes, including line breaks and adjacent identifiers. Never rewrite
 native text or candidate markup. Decline retention if offsets would be
 invalid or any other image markup remains. A projected reading always
@@ -399,6 +400,14 @@ pixels per side. Preserve the PDF rotation and reject incompatible aspect
 ratios. Round detector boxes outwards on the second raster, then store the
 review box in the primary frame. The detail records the reader input size,
 effective DPI, counterclockwise rotation and optional Code 128 evidence.
+
+A single high-resolution review crop can include a previously transcribed
+stamp when a large visual block overlaps the page margin. Separate the stamp
+only if an empty seam isolates a narrow band of ink that maps to the sole
+retained identifier span in page coordinates. Preserve the primary reading
+and original omission. Record the actual crop in the primary frame.
+Leave multi-region retry slots unchanged. Never accept a conflicting stamp
+from the new reading.
 
 A footer alone can trigger a search for localized strokes above the footer.
 Uncertain geometry keeps the full alternate view. Barcode orientation
