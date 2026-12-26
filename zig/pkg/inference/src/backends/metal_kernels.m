@@ -2169,6 +2169,9 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_mpp_f32_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_f32_two_groups_pipeline;
     id<MTLComputePipelineState> f16_encoder_mpp_pipeline;
+    id<MTLComputePipelineState> f16_affine_gelu_tanh_pipeline;
+    id<MTLComputePipelineState> f16_affine_gelu_tanh_f16_output_pipeline;
+    id<MTLComputePipelineState> f16_affine_f16_input_pipeline;
     id<MTLComputePipelineState> f32_encoder_mpp_pipeline;
     id<MTLComputePipelineState> f32_affine_gelu_exact_pipeline;
     id<MTLComputePipelineState> f32_affine_residual_pipeline;
@@ -2688,7 +2691,7 @@ typedef struct antfly_metal_decode_runtime {
     size_t moe_routes_saved_capacities[2];
     bool moe_routes_bound;
     bool dense_gemv_initialization_attempted;
-    id<MTLComputePipelineState> dense_gemv_pipelines[6];
+    id<MTLComputePipelineState> dense_gemv_pipelines[9];
     bool decode_wide_initialization_attempted;
     id<MTLComputePipelineState> decode_wide_pipelines[4];
     bool shared_decode_initialization_attempted;
@@ -9105,11 +9108,23 @@ static NSString *antfly_metal_tensor_program_source(void) {
         "    float y = 0.5f * x * (1.0f + antfly_mpp_erf(x * 0.7071067811865476f));\n"
         "    return isfinite(y) ? y : 0.0f;\n"
         "}\n"
-        "template<uint Rows, uint Columns, uint Groups, uint Mode>\n"
-        "__attribute__((always_inline)) inline void antfly_mpp_affine_epilogue(device float*x,device float*w,device float*bias,device float*residual,device float*y,constant Params&p,uint2 group) {\n"
-        " tensor<device float,dextents<int,2>,tensor_inline> a(x,dextents<int,2>(p.in_dim,p.rows),array<int,2>{1,int(p.in_dim)});\n"
-        " tensor<device float,dextents<int,2>,tensor_inline> b(w,dextents<int,2>(p.in_dim,p.out_dim),array<int,2>{1,int(p.in_dim)});\n"
-        " tensor<device float,dextents<int,2>,tensor_inline> c(y,dextents<int,2>(p.out_dim,p.rows),array<int,2>{1,int(p.out_dim)});\n"
+        "// The tanh GELU of the activation kernel (activation kinds 0 and 1).\n"
+        "inline float antfly_mpp_gelu_tanh(float x) {\n"
+        "    if (!isfinite(x)) return 0.0f;\n"
+        "    float inner = 0.7978845608f * (x + 0.044715f * x * x * x);\n"
+        "    if (inner > 10.0f) return x;\n"
+        "    if (inner < -10.0f) return 0.0f;\n"
+        "    float y = 0.5f * x * (1.0f + tanh(inner));\n"
+        "    return isfinite(y) ? y : 0.0f;\n"
+        "}\n"
+        "// Modes: 0 bare product, 1 bias then exact GELU, 2 bias then residual,\n"
+        "// 3 bias then tanh GELU, 4 bias. Input, weight and output storage are\n"
+        "// static; accumulation is F32 and a half output rounds once, at the store.\n"
+        "template<uint Rows, uint Columns, uint Groups, uint Mode, typename Input = float, typename Weight = float, typename Output = float>\n"
+        "__attribute__((always_inline)) inline void antfly_mpp_affine_epilogue(device Input*x,device Weight*w,device float*bias,device float*residual,device Output*y,constant Params&p,uint2 group) {\n"
+        " tensor<device Input,dextents<int,2>,tensor_inline> a(x,dextents<int,2>(p.in_dim,p.rows),array<int,2>{1,int(p.in_dim)});\n"
+        " tensor<device Weight,dextents<int,2>,tensor_inline> b(w,dextents<int,2>(p.in_dim,p.out_dim),array<int,2>{1,int(p.in_dim)});\n"
+        " tensor<device Output,dextents<int,2>,tensor_inline> c(y,dextents<int,2>(p.out_dim,p.rows),array<int,2>{1,int(p.out_dim)});\n"
         " auto left=a.slice(0,int(group.y)*Rows); auto right=b.slice(0,int(group.x)*Columns); auto dest=c.slice(int(group.x)*Columns,int(group.y)*Rows);\n"
         " constexpr auto desc=matmul2d_descriptor(Rows,Columns,dynamic_length_v<int>,false,true,false);\n"
         " matmul2d<desc,execution_simdgroups<Groups>> op;\n"
@@ -9117,9 +9132,13 @@ static NSString *antfly_metal_tensor_program_source(void) {
         " op.run(left,right,result);\n"
         " if(Mode!=0u){\n"
         " #pragma unroll\n"
-        " for(ushort i=0;i<result.get_capacity();i++){auto coord=result.get_multidimensional_index(i);int col=int(group.x)*Columns+coord[0],row=int(group.y)*Rows+coord[1];if(coord[0]>=0 && coord[0]<Columns && coord[1]>=0 && coord[1]<Rows && col<int(p.out_dim) && row<int(p.rows)){float value=result[i]+bias[col];result[i]=Mode==1u?antfly_mpp_gelu_exact(value):value+residual[uint(row)*p.out_dim+uint(col)];}}\n"
+        " for(ushort i=0;i<result.get_capacity();i++){auto coord=result.get_multidimensional_index(i);int col=int(group.x)*Columns+coord[0],row=int(group.y)*Rows+coord[1];if(coord[0]>=0 && coord[0]<Columns && coord[1]>=0 && coord[1]<Rows && col<int(p.out_dim) && row<int(p.rows)){float value=result[i]+bias[col];result[i]=Mode==1u?antfly_mpp_gelu_exact(value):Mode==3u?antfly_mpp_gelu_tanh(value):Mode==4u?value:value+residual[uint(row)*p.out_dim+uint(col)];}}\n"
         " }\n"
-        " result.store(dest);\n"
+        " if constexpr (is_same_v<Output,float>) { result.store(dest); } else {\n"
+        "  auto rounded=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),Output>();\n"
+        "  for(ushort i=0;i<result.get_capacity();i++) rounded[i]=Output(result[i]);\n"
+        "  rounded.store(dest);\n"
+        " }\n"
         "}\n"
            // tile-codegen:begin projection.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void antfly_f32_affine_gelu_exact_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,1>(x,w,bias,bias,y,p,group); }\n"
@@ -9130,6 +9149,15 @@ static NSString *antfly_metal_tensor_program_source(void) {
            // tile-codegen:begin projection.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         "kernel void antfly_f32_product_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*y[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,0>(x,w,y,y,y,p,group); }\n"
            // tile-codegen:end projection.direct.31 family
+           // tile-codegen:begin projection.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_f16_affine_gelu_tanh_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,3,float,half,float>(x,w,bias,bias,y,p,group); }\n"
+           // tile-codegen:end projection.direct.32 family
+           // tile-codegen:begin projection.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_f16_affine_gelu_tanh_f16_output_tile32x64(device float*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device half*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,3,float,half,half>(x,w,bias,bias,y,p,group); }\n"
+           // tile-codegen:end projection.direct.33 family
+           // tile-codegen:begin projection.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+        "kernel void antfly_f16_affine_f16_input_tile32x64(device half*x[[buffer(0)]],device half*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<32,64,4,4,half,half,float>(x,w,bias,bias,y,p,group); }\n"
+           // tile-codegen:end projection.direct.34 family
     ;
 }
 
@@ -14699,6 +14727,44 @@ static NSString *antfly_metal_shader_source(void) {
            "        y[first + lane] = total + bias[first + lane];\n"
            "    }\n"
            "}\n"
+           "// Batched form for a few input rows (a decoder prompt): each SIMD group\n"
+           "// still owns four outputs, and every weight chunk it loads serves up to\n"
+           "// Batch input rows, so the weights are read once per Batch rows instead\n"
+           "// of once per row. Each row keeps the single-row schedule above (the\n"
+           "// same lane chunks, tail and `simd_sum`), so a row's result is the bits\n"
+           "// the one-row kernel gives it. Grid: (ceil(out / Rows), ceil(rows / Batch)).\n"
+           "template<typename W, uint Rows, uint Batch> __attribute__((always_inline)) inline void antfly_dense_gemv_batch(device const float *x, device const W *w, device const float *bias, device float *y, uint rows, uint in_dim, uint out_dim, uint group, uint batch, uint lane) {\n"
+           "    float4 acc[Batch][Rows];\n"
+           "    for (uint b = 0u; b < Batch; ++b) for (uint r = 0u; r < Rows; ++r) acc[b][r] = float4(0.0f);\n"
+           "    const uint first = group * Rows;\n"
+           "    const uint row0 = batch * Batch;\n"
+           "    const uint live = min(Batch, rows - row0);\n"
+           "    const uint whole = in_dim & ~3u;\n"
+           "    for (uint i = lane * 4u; i < whole; i += 128u) {\n"
+           "        float4 wv[Rows];\n"
+           "        for (uint r = 0u; r < Rows; ++r) wv[r] = antfly_dense_weight4(w + min(first + r, out_dim - 1u) * in_dim + i);\n"
+           "        for (uint b = 0u; b < Batch; ++b) {\n"
+           "            if (b >= live) break;\n"
+           "            const float4 v = float4(*reinterpret_cast<device const packed_float4 *>(x + (row0 + b) * in_dim + i));\n"
+           "            for (uint r = 0u; r < Rows; ++r) acc[b][r] += v * wv[r];\n"
+           "        }\n"
+           "    }\n"
+           "    if (whole + lane < in_dim) {\n"
+           "        for (uint b = 0u; b < Batch; ++b) {\n"
+           "            if (b >= live) break;\n"
+           "            const float v = x[(row0 + b) * in_dim + whole + lane];\n"
+           "            for (uint r = 0u; r < Rows; ++r) acc[b][r].x += v * antfly_dense_weight(w[min(first + r, out_dim - 1u) * in_dim + whole + lane]);\n"
+           "        }\n"
+           "    }\n"
+           "    for (uint b = 0u; b < Batch; ++b) {\n"
+           "        if (b >= live) break;\n"
+           "        for (uint r = 0u; r < Rows; ++r) {\n"
+           "            const uint col = first + r;\n"
+           "            const float total = simd_sum(dot(acc[b][r], float4(1.0f)));\n"
+           "            if (lane == 0u && col < out_dim) y[(row0 + b) * out_dim + col] = total + bias[col];\n"
+           "        }\n"
+           "    }\n"
+           "}\n"
            "kernel void antfly_apply_linear_gemv_rows4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    antfly_dense_gemv<float, 4u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane));\n"
            "}\n"
@@ -14719,6 +14785,15 @@ static NSString *antfly_metal_shader_source(void) {
            "kernel void antfly_apply_linear_bf16_gemv_rows4_split8(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort split [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup float partials[32];\n"
            "    antfly_dense_gemv_split<ushort, 4u, 8u>(input, weight, bias, output, p.in_dim, p.out_dim, group, uint(lane), uint(split), partials);\n"
+           "}\n"
+           "kernel void antfly_apply_linear_gemv_rows4_batch4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_dense_gemv_batch<float, 4u, 4u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_apply_linear_f16_gemv_rows4_batch4(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_dense_gemv_batch<half, 4u, 4u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));\n"
+           "}\n"
+           "kernel void antfly_apply_linear_bf16_gemv_rows4_batch4(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], uint2 group [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_dense_gemv_batch<ushort, 4u, 4u>(input, weight, bias, output, p.rows, p.in_dim, p.out_dim, group.x, group.y, uint(lane));\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_gemv family
            "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
@@ -41977,6 +42052,12 @@ static void antfly_metal_initialize_lightonocr3_mpp(antfly_metal_decode_runtime 
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_encoder_mpp_float_32_64");
             runtime->f32_encoder_mpp_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f32_encoder_mpp_float_16_64");
+            runtime->f16_affine_gelu_tanh_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_gelu_tanh_tile32x64");
+            runtime->f16_affine_gelu_tanh_f16_output_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_gelu_tanh_f16_output_tile32x64");
+            runtime->f16_affine_f16_input_pipeline =
+                antfly_metal_make_pipeline(device, tensor_library, @"antfly_f16_affine_f16_input_tile32x64");
             runtime->f32_affine_gelu_exact_pipeline =
                 antfly_metal_make_pipeline(device, tensor_library, @"antfly_f32_affine_gelu_exact_tile16x64");
             runtime->f32_affine_residual_pipeline =
@@ -43791,6 +43872,9 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->lightonocr3_mpp_f32_pipeline = nil;
     runtime->lightonocr3_mpp_f32_two_groups_pipeline = nil;
     runtime->f16_encoder_mpp_pipeline = nil;
+    runtime->f16_affine_gelu_tanh_pipeline = nil;
+    runtime->f16_affine_gelu_tanh_f16_output_pipeline = nil;
+    runtime->f16_affine_f16_input_pipeline = nil;
     runtime->f32_encoder_mpp_pipeline = nil;
     runtime->f32_affine_gelu_exact_pipeline = nil;
     runtime->f32_affine_residual_pipeline = nil;
@@ -43864,7 +43948,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->prefill_attention_sg8_stride_count = 0;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
-    for (size_t index = 0; index < 6u; ++index) runtime->dense_gemv_pipelines[index] = nil;
+    for (size_t index = 0; index < 9u; ++index) runtime->dense_gemv_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->decode_wide_pipelines[index] = nil;
     for (size_t index = 0; index < 4u; ++index) runtime->quant_row_gemv_pipelines[index] = nil;
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
@@ -53187,14 +53271,26 @@ static bool antfly_metal_f16_encoder_mpp_shape(size_t rows, size_t in_dim, size_
     // the feed-forward pair at four times the width.
     const bool speech = ((in_dim == 384 || in_dim == 1280) && (out_dim == in_dim || out_dim == 4 * in_dim)) ||
         (in_dim == 1536 && out_dim == 384) || (in_dim == 5120 && out_dim == 1280);
-    return vision || down || text || speech;
+    // A speech encoder's convolution stem as unfolded rows: three taps over
+    // 80 or 128 mel bins, then three taps over the model width.
+    const bool stem_width = out_dim == 384 || out_dim == 512 || out_dim == 768 || out_dim == 1024 || out_dim == 1280;
+    const bool stem = stem_width && (in_dim == 240 || in_dim == 384 || in_dim == 3 * out_dim);
+    return vision || down || text || speech || stem;
 }
 
 static int antfly_metal_try_f16_encoder_mpp(antfly_metal_decode_runtime *runtime, size_t slot,
     id<MTLBuffer> input, size_t input_offset, size_t rows, size_t in_dim, size_t out_dim,
     id<MTLBuffer> output, size_t output_offset) {
+    // A decoder frame's prompt of 17 to 127 rows (a window conditioned on the
+    // previous window's text) takes the tile too: the vendor product it
+    // replaces is encoded with its own command encoder and host objects for
+    // every projection of every layer.
+    static int decoder_rows_disabled = -1;
+    if (decoder_rows_disabled < 0)
+        decoder_rows_disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_F16_TILE_DECODER_ROWS")) ? 1 : 0;
+    const bool decoder_rows = !decoder_rows_disabled && rows > 16 && rows < 128 && antfly_metal_parallel_row_kernels(runtime);
     if (runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
-        !antfly_metal_f16_encoder_mpp_shape(rows,in_dim,out_dim) || input_offset % 16 != 0 ||
+        !antfly_metal_f16_encoder_mpp_shape(decoder_rows ? 128 : rows,in_dim,out_dim) || input_offset % 16 != 0 ||
         output_offset % 4 != 0 || input == output ||
         antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_F16_ENCODER_MPP)) return 0;
     // Shares the existing optional Metal 4 library; unsupported OS/pipelines
@@ -53227,6 +53323,54 @@ static int antfly_metal_try_f16_encoder_mpp(antfly_metal_decode_runtime *runtime
                                                     "f16_encoder_mpp", !owned, false, false, false, false);
     const int rc = antfly_metal_decode_runtime_finish_command_buffer(cb, owned, -12);
     return rc == 0 ? 1 : rc;
+}
+
+static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runtime);
+
+// A few input rows through a float16 slot (a decoder prompt): four outputs a
+// SIMD group, every weight chunk serving four rows (antfly_dense_gemv_batch),
+// so the weights are read once for each four rows and the rows stay inside
+// the frame's compute encoder. Frames that opted into parallel row kernels
+// only, as for the one-row kernel; each row's result is that kernel's bits.
+// Returns 1 when encoded and 0 when the shape keeps its route (a vendor
+// product for float16 slots, encoded with its own command encoder and its
+// own host objects for every projection).
+// ANTFLY_METAL_DISABLE_DENSE_GEMV_ROWS=1 restores that route.
+static int antfly_metal_try_dense_gemv_rows(antfly_metal_decode_runtime *runtime, size_t slot,
+    id<MTLBuffer> input, size_t input_offset, size_t rows, size_t in_dim, size_t out_dim,
+    id<MTLBuffer> output, size_t output_offset, id<MTLCommandBuffer> command_buffer, bool frame_owned) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_DENSE_GEMV_ROWS")) ? 1 : 0;
+    if (disabled || !antfly_metal_parallel_row_kernels(runtime) || rows < 2u || rows > 16u || out_dim < 4u ||
+        in_dim == 0u || in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
+        runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
+        runtime->linear_glide_tensor_ops[slot] || runtime->lighton_vision_mpp_required ||
+        input_offset % 16 != 0 || output_offset % 4 != 0 || input == output ||
+        output == runtime->linear_weight_buffers[slot] || output == runtime->linear_bias_buffers[slot]) return 0;
+    if (runtime->linear_weight_buffers[slot] == nil || runtime->linear_bias_buffers[slot] == nil ||
+        out_dim * in_dim * sizeof(uint16_t) > runtime->linear_weight_buffers[slot].length - runtime->linear_weight_offsets[slot] ||
+        out_dim * sizeof(float) > runtime->linear_bias_buffers[slot].length) return 0;
+    antfly_metal_initialize_dense_gemv(runtime);
+    id<MTLComputePipelineState> pipeline = runtime->dense_gemv_pipelines[7];
+    if (pipeline == nil) return 0;
+    if (!frame_owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, input) != 0 ||
+        antfly_metal_decode_runtime_retain_frame_resource(runtime, output) != 0)) return -10;
+    id<MTLComputeCommandEncoder> enc = runtime->active_planned_compute_encoder;
+    const BOOL planned_encoder = (enc != nil);
+    if (!planned_encoder) enc = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);
+    if (enc == nil) return -11;
+    if (antfly_metal_decode_runtime_prepare_planned_dense_linear_accesses(runtime, input, input_offset,
+            rows * in_dim * sizeof(float), runtime->linear_weight_buffers[slot], runtime->linear_bias_buffers[slot],
+            output, output_offset, rows * out_dim * sizeof(float), -11) != 0) return -11;
+    const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
+    antfly_metal_set_compute_pipeline(enc, pipeline);
+    antfly_metal_bind_four_buffers(enc, input, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot],
+        runtime->linear_bias_buffers[slot], 0, output, output_offset, &params, sizeof(params));
+    antfly_metal_dispatch_threadgroups(enc, MTLSizeMake((out_dim + 3u) / 4u, (rows + 3u) / 4u, 1), MTLSizeMake(32u, 1, 1));
+    if (!planned_encoder) [enc endEncoding];
+    antfly_metal_maybe_trace_dense_linear_dispatch("linear_multi_row_device", slot, rows, in_dim, out_dim,
+                                                    "f16_gemv_rows4_batch4", !frame_owned, planned_encoder, false, false, false);
+    return 1;
 }
 
 // Vendor-batched F32 slots (speech encoders) otherwise run one MPS matrix
@@ -55152,6 +55296,9 @@ static int antfly_metal_decode_runtime_encode_linear_multi_row_device(
         if(lighton_rc!=0)return lighton_rc==1?0:lighton_rc;
         const int f16_mpp_rc = antfly_metal_try_f16_encoder_mpp(runtime,slot,input_buffer,input_offset,rows,in_dim,out_dim,output_buffer,output_offset);
         if (f16_mpp_rc != 0) return f16_mpp_rc == 1 ? 0 : f16_mpp_rc;
+        const int gemv_rows_rc = antfly_metal_try_dense_gemv_rows(runtime, slot, input_buffer, input_offset, rows, in_dim, out_dim,
+            output_buffer, output_offset, command_buffer, frame_owned);
+        if (gemv_rows_rc != 0) return gemv_rows_rc == 1 ? 0 : gemv_rows_rc;
         antfly_metal_linear_params params = {
             .rows = (uint32_t)rows,
             .in_dim = (uint32_t)in_dim,
@@ -55436,6 +55583,89 @@ int antfly_metal_dense_linear_rows_epilogue(
         const int finish_rc = antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
         if (finish_rc != 0) return finish_rc;
         return rc == 1 ? 0 : 1;
+    }
+}
+
+// A float16 feed-forward pair on the TensorOps tiles, in one compute
+// encoder: the first projection stores the tanh GELU of its affine result
+// (the activation kernel's arithmetic, kinds 0 and 1) into `hidden`, F32 or,
+// with `half_hidden`, half storage that the second projection reads as its
+// input; the second stores its affine result in F32. Accumulation is F32 in
+// both. Without the half hidden the result is the separate projection,
+// activation and projection kernels' arithmetic, with the activation pass and
+// its F32 round trip gone. Returns 0 when encoded and 1 when declined with
+// nothing encoded.
+int antfly_metal_dense_mlp2_f16_tiles(
+    antfly_metal_decode_runtime *runtime,
+    size_t first_slot,
+    size_t second_slot,
+    void *input_handle,
+    size_t input_offset,
+    size_t rows,
+    size_t in_dim,
+    size_t hidden_dim,
+    size_t out_dim,
+    uint32_t activation_kind,
+    uint32_t half_hidden,
+    void *hidden_handle,
+    size_t hidden_offset,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || input_handle == NULL || hidden_handle == NULL || output_handle == NULL) return -1;
+    if (first_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || second_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
+    if (activation_kind > 1u || half_hidden > 1u || rows > UINT32_MAX || in_dim > UINT32_MAX || hidden_dim > UINT32_MAX || out_dim > UINT32_MAX) return 1;
+    if (antfly_metal_linear_slot_prepared(runtime, first_slot) == 0 || antfly_metal_linear_slot_prepared(runtime, second_slot) == 0) return 1;
+    if (runtime->linear_weight_dtypes[first_slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
+        runtime->linear_weight_dtypes[second_slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) return 1;
+    if (runtime->linear_in_dims[first_slot] != in_dim || runtime->linear_out_dims[first_slot] != hidden_dim ||
+        runtime->linear_in_dims[second_slot] != hidden_dim || runtime->linear_out_dims[second_slot] != out_dim) return 1;
+    if (!antfly_metal_f16_encoder_mpp_shape(rows, in_dim, hidden_dim) || !antfly_metal_f16_encoder_mpp_shape(rows, hidden_dim, out_dim) ||
+        hidden_dim % 64u != 0u || out_dim % 64u != 0u ||
+        input_offset % 16 != 0 || hidden_offset % 16 != 0 || output_offset % 16 != 0 ||
+        antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_F16_ENCODER_MPP)) return 1;
+    for (size_t i = 0; i < 2u; ++i) {
+        const size_t slot = i == 0u ? first_slot : second_slot;
+        if (runtime->linear_weight_buffers[slot] == nil || runtime->linear_bias_buffers[slot] == nil) return 1;
+    }
+    antfly_metal_initialize_lightonocr3_mpp(runtime);
+    id<MTLComputePipelineState> first = half_hidden ? runtime->f16_affine_gelu_tanh_f16_output_pipeline : runtime->f16_affine_gelu_tanh_pipeline;
+    id<MTLComputePipelineState> second = half_hidden ? runtime->f16_affine_f16_input_pipeline : runtime->f16_encoder_mpp_pipeline;
+    if (first == nil || second == nil || first.threadExecutionWidth != 32 || second.threadExecutionWidth != 32 ||
+        first.maxTotalThreadsPerThreadgroup < 128 || second.maxTotalThreadsPerThreadgroup < 128) return 1;
+    @autoreleasepool {
+        id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> hidden = (__bridge id<MTLBuffer>)hidden_handle;
+        id<MTLBuffer> output = (__bridge id<MTLBuffer>)output_handle;
+        const size_t hidden_element = half_hidden ? sizeof(uint16_t) : sizeof(float);
+        if (input == hidden || input == output || hidden == output ||
+            input_offset > input.length || rows * in_dim * sizeof(float) > input.length - input_offset ||
+            hidden_offset > hidden.length || rows * hidden_dim * hidden_element > hidden.length - hidden_offset ||
+            output_offset > output.length || rows * out_dim * sizeof(float) > output.length - output_offset) return -7;
+        bool owned = true;
+        id<MTLCommandBuffer> cb = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &owned);
+        if (cb == nil) return -10;
+        if (!owned && (antfly_metal_decode_runtime_retain_frame_resource(runtime, input) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, hidden) != 0 ||
+            antfly_metal_decode_runtime_retain_frame_resource(runtime, output) != 0)) return -10;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+        id<MTLComputeCommandEncoder> enc = antfly_metal_tracked_compute_command_encoder_for(cb, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);
+        if (enc == nil) return -11;
+        const antfly_metal_linear_params first_params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)hidden_dim, 0};
+        antfly_metal_set_compute_pipeline(enc, first);
+        antfly_metal_bind_four_buffers(enc, input, input_offset, runtime->linear_weight_buffers[first_slot], runtime->linear_weight_offsets[first_slot],
+            runtime->linear_bias_buffers[first_slot], 0, hidden, hidden_offset, &first_params, sizeof(first_params));
+        antfly_metal_dispatch_threadgroups(enc, MTLSizeMake(hidden_dim / 64, (rows + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        const antfly_metal_linear_params second_params = {(uint32_t)rows, (uint32_t)hidden_dim, (uint32_t)out_dim, 0};
+        antfly_metal_set_compute_pipeline(enc, second);
+        antfly_metal_bind_four_buffers(enc, hidden, hidden_offset, runtime->linear_weight_buffers[second_slot], runtime->linear_weight_offsets[second_slot],
+            runtime->linear_bias_buffers[second_slot], 0, output, output_offset, &second_params, sizeof(second_params));
+        antfly_metal_dispatch_threadgroups(enc, MTLSizeMake(out_dim / 64, (rows + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+        [enc endEncoding];
+        antfly_metal_maybe_trace_dense_linear_dispatch("dense_mlp2_f16_tiles", first_slot, rows, in_dim, hidden_dim,
+            half_hidden ? "f16_affine_gelu_tanh_f16_output" : "f16_affine_gelu_tanh", !owned, false, false, true, false);
+        return antfly_metal_decode_runtime_finish_command_buffer(cb, owned, -12);
     }
 }
 
@@ -60707,6 +60937,33 @@ static int antfly_metal_encode_packed_qkv(
             (__bridge id<MTLBuffer>)entry->weight == k_output_buffer || (__bridge id<MTLBuffer>)entry->bias == k_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == v_output_buffer || (__bridge id<MTLBuffer>)entry->bias == v_output_buffer ||
             (__bridge id<MTLBuffer>)entry->weight == packed_output_buffer || (__bridge id<MTLBuffer>)entry->bias == packed_output_buffer)) return -19;
+        // Float16 slots: each projection writes its own plane with its bias
+        // in the store, so neither the vendor product over the packed weight
+        // nor the split pass runs. A few rows (a decoder prompt) take the
+        // batched row kernel, encoder rows the TensorOps tile. Both decide
+        // from the slot and shape alone, so the second and third projections
+        // decline only if the first did.
+        if (weight_dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 && !direct_packed_dense &&
+            !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_F16_QKV_PLANES"))) {
+            const size_t slots[3] = {q_slot, k_slot, v_slot};
+            const size_t widths[3] = {q_out_dim, kv_out_dim, kv_out_dim};
+            id<MTLBuffer> outputs[3] = {q_output_buffer, k_output_buffer, v_output_buffer};
+            const size_t offsets[3] = {q_output_offset, k_output_offset, v_output_offset};
+            for (size_t i = 0; i < 3u; ++i) {
+                const int rc = rows <= 16u
+                    ? antfly_metal_try_dense_gemv_rows(runtime, slots[i], input_buffer, input_offset, rows, in_dim, widths[i], outputs[i], offsets[i], command_buffer, false)
+                    : antfly_metal_try_f16_encoder_mpp(runtime, slots[i], input_buffer, input_offset, rows, in_dim, widths[i], outputs[i], offsets[i]);
+                if (rc < 0) return rc;
+                if (rc == 0) {
+                    if (i != 0u) return -21;
+                    break;
+                }
+                if (i == 2u) {
+                    runtime->dense_qkv_packed_calls += 1;
+                    return 0;
+                }
+            }
+        }
         if (direct_packed_dense) {
             if (runtime->linear_multi_row_pipeline == nil ||
                 runtime->linear_multi_row_reduce_pipeline == nil ||
@@ -61579,24 +61836,30 @@ static bool antfly_metal_dense_gemv_split(size_t in_dim, size_t out_dim) {
     return !disabled && in_dim >= 4096u && in_dim % 4u == 0u && out_dim <= 1024u;
 }
 
+static void antfly_metal_initialize_dense_gemv(antfly_metal_decode_runtime *runtime) {
+    if (runtime->dense_gemv_initialization_attempted) return;
+    runtime->dense_gemv_initialization_attempted = true;
+    NSString *const names[9] = {
+        @"antfly_apply_linear_gemv_rows4",
+        @"antfly_apply_linear_f16_gemv_rows4",
+        @"antfly_apply_linear_bf16_gemv_rows4",
+        @"antfly_apply_linear_gemv_rows4_split8",
+        @"antfly_apply_linear_f16_gemv_rows4_split8",
+        @"antfly_apply_linear_bf16_gemv_rows4_split8",
+        @"antfly_apply_linear_gemv_rows4_batch4",
+        @"antfly_apply_linear_f16_gemv_rows4_batch4",
+        @"antfly_apply_linear_bf16_gemv_rows4_batch4",
+    };
+    for (size_t index = 0; index < 9u; ++index) {
+        id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, names[index]);
+        if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= (index >= 3u && index < 6u ? 256u : 32u))
+            runtime->dense_gemv_pipelines[index] = pipeline;
+    }
+}
+
 static id<MTLComputePipelineState> antfly_metal_dense_gemv_pipeline(antfly_metal_decode_runtime *runtime, uint32_t dtype, size_t in_dim, size_t out_dim) {
     if (!antfly_metal_parallel_row_kernels(runtime) || out_dim < 4u) return nil;
-    if (!runtime->dense_gemv_initialization_attempted) {
-        runtime->dense_gemv_initialization_attempted = true;
-        NSString *const names[6] = {
-            @"antfly_apply_linear_gemv_rows4",
-            @"antfly_apply_linear_f16_gemv_rows4",
-            @"antfly_apply_linear_bf16_gemv_rows4",
-            @"antfly_apply_linear_gemv_rows4_split8",
-            @"antfly_apply_linear_f16_gemv_rows4_split8",
-            @"antfly_apply_linear_bf16_gemv_rows4_split8",
-        };
-        for (size_t index = 0; index < 6u; ++index) {
-            id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->library, names[index]);
-            if (pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= (index < 3u ? 32u : 256u))
-                runtime->dense_gemv_pipelines[index] = pipeline;
-        }
-    }
+    antfly_metal_initialize_dense_gemv(runtime);
     const size_t base = antfly_metal_dense_gemv_split(in_dim, out_dim) ? 3u : 0u;
     if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32) return runtime->dense_gemv_pipelines[base + 0u];
     if (dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) return runtime->dense_gemv_pipelines[base + 1u];

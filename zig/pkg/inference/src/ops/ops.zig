@@ -1071,6 +1071,12 @@ pub const DenseMlp2Request = struct {
     hidden_dim: usize,
     out_dim: usize,
     activation: DecoderRuntimeActivationKind = .relu,
+    /// Float16 slots over many rows may run both projections as tiles with
+    /// the activation in the first one's store. `f16_hidden` also stores the
+    /// activation in half precision for the second to read, which rounds the
+    /// hidden values; `f32_hidden` keeps them F32. `off` leaves the choice to
+    /// the backend's other routes.
+    f16_tiles: enum { off, f32_hidden, f16_hidden } = .off,
 };
 
 pub const DenseFfnLayerNormRequest = struct {

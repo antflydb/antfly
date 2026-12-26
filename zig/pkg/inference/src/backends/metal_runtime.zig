@@ -22700,6 +22700,23 @@ pub extern fn antfly_metal_decode_runtime_apply_dense_mlp2_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_dense_mlp2_f16_tiles(
+    runtime: ?*RawMetalDecodeRuntime,
+    first_slot: usize,
+    second_slot: usize,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    rows: usize,
+    in_dim: usize,
+    hidden_dim: usize,
+    out_dim: usize,
+    activation_kind: u32,
+    half_hidden: u32,
+    hidden_handle: ?*anyopaque,
+    hidden_offset: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_linear_slot: usize,
@@ -29386,6 +29403,63 @@ pub fn tryApplyDenseRuntimeMlp2(
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
+    return finishDeviceOutput(&output_device, rc);
+}
+
+/// A float16 feed-forward pair on the TensorOps tiles: the first
+/// projection's tanh GELU stored in F32 or, with `half_hidden`, in half
+/// storage the second reads directly. Null when declined with nothing
+/// encoded (a slot not float16, an unadmitted shape, another activation).
+pub fn tryApplyDenseRuntimeMlp2F16Tiles(
+    self: anytype,
+    first_slot: usize,
+    second_slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    hidden_dim: usize,
+    out_dim: usize,
+    activation: ops.DecoderRuntimeActivationKind,
+    half_hidden: bool,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
+    if (activation != .gelu and activation != .gelu_new) return null;
+    if (first_slot >= decoder_runtime_linear_slot_capacity or second_slot >= decoder_runtime_linear_slot_capacity) return null;
+    if (self.raw_linear_slot_kinds[first_slot] != .dense or self.raw_linear_slot_kinds[second_slot] != .dense) return null;
+    if (input.ndim() != 2 or @as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
+    if (rows > std.math.maxInt(i32) or hidden_dim > std.math.maxInt(i32) or out_dim > std.math.maxInt(i32)) return null;
+    // The hidden plane lives only inside this pair, as the bridge's byte
+    // range; a half plane is accounted as F32 words of the same bytes.
+    if (half_hidden and hidden_dim % 2 != 0) return null;
+    const hidden_shape = [_]i32{ @intCast(rows), @intCast(if (half_hidden) hidden_dim / 2 else hidden_dim) };
+    var hidden = try MetalTensor.deviceAllocate(runtime, rows * hidden_dim * @as(usize, if (half_hidden) 2 else 4), .private, &hidden_shape);
+    defer hidden.deinit();
+    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
+    var output_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
+    errdefer output_device.deinit();
+    const rc = antfly_metal_dense_mlp2_f16_tiles(
+        runtime,
+        first_slot,
+        second_slot,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        rows,
+        in_dim,
+        hidden_dim,
+        out_dim,
+        @backingInt(activation),
+        @intFromBool(half_hidden),
+        hidden.deviceHandle(),
+        hidden.deviceByteOffset(),
+        output_device.deviceHandle(),
+        output_device.deviceByteOffset(),
+    );
+    if (rc == 1) {
+        output_device.deinit();
+        return null;
+    }
     return finishDeviceOutput(&output_device, rc);
 }
 
@@ -51166,6 +51240,151 @@ test "metal float16 projection over speech encoder widths matches the host produ
             }
         }
     }
+}
+
+test "metal float16 rows of a decoder prompt take the batched row kernel with the one-row kernel's bits" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    // The batched kernel serves frames that opted into parallel row kernels,
+    // as the one-row kernel does.
+    antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, 1);
+    defer antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, 0);
+
+    const allocator = std.testing.allocator;
+    const Shape = struct { rows: usize, in_dim: usize, out_dim: usize };
+    // Four prompt rows; a partial group of four (seven rows); an input width
+    // that leaves a scalar tail and an output width that is not a multiple of
+    // four; a decoder's square projection.
+    for ([_]Shape{ .{ .rows = 4, .in_dim = 1280, .out_dim = 5120 }, .{ .rows = 7, .in_dim = 2560, .out_dim = 2560 }, .{ .rows = 3, .in_dim = 70, .out_dim = 22 }, .{ .rows = 4, .in_dim = 1280, .out_dim = 1280 } }, 0..) |shape, slot| {
+        const weights = try allocator.alloc(f16, shape.out_dim * shape.in_dim);
+        defer allocator.free(weights);
+        for (weights, 0..) |*value, i| value.* = @as(f16, @floatFromInt(@as(i32, @intCast((i * 7 + i / shape.in_dim) % 13)) - 6)) / 64.0;
+        const bias = try allocator.alloc(f32, shape.out_dim);
+        defer allocator.free(bias);
+        for (bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5;
+        const bytes = std.mem.sliceAsBytes(weights);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, bias.ptr, shape.in_dim, shape.out_dim));
+
+        const input_data = try allocator.alloc(f32, shape.rows * shape.in_dim);
+        defer allocator.free(input_data);
+        for (input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + i / shape.in_dim) % 11)) - 5)) * 0.1;
+        const input_shape = [_]i32{ @intCast(shape.rows), @intCast(shape.in_dim) };
+        const output_shape = [_]i32{ @intCast(shape.rows), @intCast(shape.out_dim) };
+        var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+        defer input.deinit();
+        var output = try MetalTensor.deviceAllocate(runtime, shape.rows * shape.out_dim * @sizeOf(f32), .private, &output_shape);
+        defer output.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), shape.rows, shape.in_dim, shape.out_dim, output.deviceHandle(), output.deviceByteOffset()));
+        const actual = try output.toHostSlice();
+        const row_shape = [_]i32{ 1, @intCast(shape.out_dim) };
+        for (0..shape.rows) |row| {
+            var one = try MetalTensor.deviceAllocate(runtime, shape.out_dim * @sizeOf(f32), .private, &row_shape);
+            defer one.deinit();
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset() + row * shape.in_dim * @sizeOf(f32), shape.in_dim, shape.out_dim, one.deviceHandle(), one.deviceByteOffset()));
+            const single = try one.toHostSlice();
+            for (0..shape.out_dim) |column| {
+                const got = actual[row * shape.out_dim + column];
+                // Rows of a width that is not a multiple of four start off
+                // the one-row kernel's 16-byte alignment; those compare with
+                // the host product only.
+                if (shape.in_dim % 4 == 0) try std.testing.expectEqual(@as(u32, @bitCast(single[column])), @as(u32, @bitCast(got)));
+                var expected: f64 = bias[column];
+                for (0..shape.in_dim) |k| expected += @as(f64, input_data[row * shape.in_dim + k]) * @as(f64, weights[column * shape.in_dim + k]);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), got, 2e-3);
+            }
+        }
+    }
+}
+
+fn testGeluTanh(x: f64) f64 {
+    const inner = 0.7978845608 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + std.math.tanh(inner));
+}
+
+test "metal float16 feed-forward tiles match the projections and tanh GELU, with a half hidden within its rounding" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    // 130 rows: four full row tiles and a tail; a speech encoder's widths.
+    const rows: usize = 130;
+    const width: usize = 384;
+    const hidden: usize = 1536;
+    var weights: [2][]f16 = undefined;
+    var biases: [2][]f32 = undefined;
+    const dims = [2][2]usize{ .{ width, hidden }, .{ hidden, width } };
+    for (0..2) |slot| {
+        const in_dim = dims[slot][0];
+        const out_dim = dims[slot][1];
+        weights[slot] = try allocator.alloc(f16, out_dim * in_dim);
+        for (weights[slot], 0..) |*value, i| value.* = @as(f16, @floatFromInt(@as(i32, @intCast((i * 7 + i / in_dim + slot) % 13)) - 6)) / 128.0;
+        biases[slot] = try allocator.alloc(f32, out_dim);
+        for (biases[slot], 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.25;
+        const bytes = std.mem.sliceAsBytes(weights[slot]);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, biases[slot].ptr, in_dim, out_dim));
+    }
+    defer for (0..2) |slot| {
+        allocator.free(weights[slot]);
+        allocator.free(biases[slot]);
+    };
+    const input_data = try allocator.alloc(f32, rows * width);
+    defer allocator.free(input_data);
+    for (input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + i / width) % 11)) - 5)) * 0.2;
+    // The host reference: projection, tanh GELU, projection, in F64.
+    const reference = try allocator.alloc(f64, rows * width);
+    defer allocator.free(reference);
+    const activated = try allocator.alloc(f64, hidden);
+    defer allocator.free(activated);
+    for (0..rows) |row| {
+        for (0..hidden) |j| {
+            var sum: f64 = biases[0][j];
+            for (0..width) |k| sum += @as(f64, input_data[row * width + k]) * @as(f64, weights[0][j * width + k]);
+            activated[j] = testGeluTanh(sum);
+        }
+        for (0..width) |col| {
+            var sum: f64 = biases[1][col];
+            for (0..hidden) |j| sum += activated[j] * @as(f64, weights[1][col * hidden + j]);
+            reference[row * width + col] = sum;
+        }
+    }
+    const input_shape = [_]i32{ @intCast(rows), @intCast(width) };
+    const output_shape = [_]i32{ @intCast(rows), @intCast(width) };
+    const hidden_shape = [_]i32{ @intCast(rows), @intCast(hidden) };
+    var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+    defer input.deinit();
+    for ([_]u32{ 0, 1 }) |half_hidden| {
+        var scratch = try MetalTensor.deviceAllocate(runtime, rows * hidden * @sizeOf(f32), .private, &hidden_shape);
+        defer scratch.deinit();
+        var output = try MetalTensor.deviceAllocate(runtime, rows * width * @sizeOf(f32), .private, &output_shape);
+        defer output.deinit();
+        const rc = antfly_metal_dense_mlp2_f16_tiles(runtime, 0, 1, input.deviceHandle(), input.deviceByteOffset(), rows, width, hidden, width, 0, half_hidden, scratch.deviceHandle(), scratch.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset());
+        // Declined (1) only without the Metal 4 TensorOps library.
+        if (rc == 1) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        const actual = try output.toHostSlice();
+        var worst: f64 = 0;
+        for (reference, actual) |want, got| worst = @max(worst, @abs(want - @as(f64, got)));
+        // F32 hidden: accumulation order only. Half hidden: one rounding of
+        // each activation (about 2^-11 of it) carried through 1536 products.
+        const bound: f64 = if (half_hidden == 0) 2e-3 else 3e-2;
+        try std.testing.expect(worst < bound);
+    }
+    // Another activation is declined with nothing encoded.
+    var output = try MetalTensor.deviceAllocate(runtime, rows * width * @sizeOf(f32), .private, &output_shape);
+    defer output.deinit();
+    var scratch = try MetalTensor.deviceAllocate(runtime, rows * hidden * @sizeOf(f32), .private, &hidden_shape);
+    defer scratch.deinit();
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_dense_mlp2_f16_tiles(runtime, 0, 1, input.deviceHandle(), input.deviceByteOffset(), rows, width, hidden, width, 3, 0, scratch.deviceHandle(), scratch.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset()));
 }
 
 test "metal in-frame buffer reuse never hands a host-writable buffer to a private request" {

@@ -26598,6 +26598,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn denseMlp2Op(ctx: *anyopaque, request: *const ops.DenseMlp2Request) anyerror!?CT {
+        if (request.f16_tiles != .off) {
+            const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+            if (try self.denseMlp2F16Tiles(request)) |tensor| return tensor;
+        }
         if (!enableGlinerResidentHead()) return null;
         if (enableDenseMpsLinear() and !enableGlinerHeadCustomMlp2()) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -26651,6 +26655,34 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return self.takeTensor(tensor);
         }
         return null;
+    }
+
+    /// The caller's explicit float16 tile route (`DenseMlp2Request.f16_tiles`):
+    /// both slots float16, the activation in the first projection's store.
+    fn denseMlp2F16Tiles(self: *MetalCompute, request: *const ops.DenseMlp2Request) !?CT {
+        if (request.rows < 128 or request.in_dim == 0 or request.hidden_dim == 0 or request.out_dim == 0) return null;
+        const input_buf = toBuf(request.input);
+        if (input_buf.quantized_storage != null or input_buf.runtime_quantized_storage != null) return null;
+        const input_metal = input_buf.metal_tensor orelse return null;
+        if (!deviceTensorMatchesLinearRows(&input_metal, request.rows, request.in_dim)) return null;
+        if (bufHasAnyQuantizedStorage(toBuf(request.first_weight)) or bufHasAnyQuantizedStorage(toBuf(request.second_weight))) return null;
+        const first_slot = (try self.ensureDynamicLinearSlot(request.first_weight, request.first_bias, request.in_dim, request.hidden_dim)) orelse return null;
+        const second_slot = (try self.ensureDynamicLinearSlot(request.second_weight, request.second_bias, request.hidden_dim, request.out_dim)) orelse return null;
+        var input_view = try input_metal.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&input_view);
+        const tensor = (try metal_runtime.tryApplyDenseRuntimeMlp2F16Tiles(
+            self.provider_impl,
+            first_slot,
+            second_slot,
+            input_view,
+            request.rows,
+            request.in_dim,
+            request.hidden_dim,
+            request.out_dim,
+            request.activation,
+            request.f16_tiles == .f16_hidden,
+        )) orelse return null;
+        return try self.takeTensor(tensor);
     }
 
     fn denseFfnLayerNormOp(ctx: *anyopaque, request: *const ops.DenseFfnLayerNormRequest) anyerror!?CT {
