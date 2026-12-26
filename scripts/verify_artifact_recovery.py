@@ -26,13 +26,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from recovery.authority import pin_executable, pin_file, read_bytes, read_pinned
-from recovery.generations import current_generations, root_generation
+from recovery.generations import current_generations
 from recovery.evidence import audit_timestamp, unique_fields
 from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     inventory,
 )
-from recovery.artifact_roots import DEFAULT_ROOT_BYTES, authenticate_artifact_root
+from recovery.artifact_roots import (
+    DEFAULT_ROOT_BYTES,
+    artifact_generation,
+    authenticate_artifact_root,
+)
 from recovery.evidence import file_generation
 
 
@@ -159,7 +163,9 @@ def verify(args):
     # A write to a nested member need not change the root directory. Pin
     # every tree before the first scan and revisit only its own tree at
     # dispatch. Check the complete set again before releasing any receipt.
-    trees = [root_generation(mount.root, limit, independent=True) for mount in mounts]
+    trees = [
+        artifact_generation(mount.root, limit, independent=True) for mount in mounts
+    ]
     if not current_generations(observed):
         raise ValueError("inputs changed during preflight")
     for mount, tree in zip(mounts, trees, strict=True):

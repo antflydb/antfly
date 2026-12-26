@@ -368,3 +368,30 @@ def test_source_alias_after_scan_withholds_receipts(
     assert run() == 2
     assert len(calls) == 2
     assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("member", ["artifact.key", "objects", "objects/data"])
+def test_restore_rejects_nested_filesystem(
+    drill, tmp_path, monkeypatch, capsys, member
+):
+    _, _, calls, run = drill
+    root = tmp_path / "cdc"
+    (root / "objects").mkdir()
+    (root / "data").rename(root / "objects/data")
+    graft = root / member
+    generation = generations.file_generation
+    identities = {generation(path.stat())[:2] for path in (graft, *graft.rglob("*"))}
+
+    def other_device(info):
+        token = generation(info)
+        if token[:2] in identities:
+            return (token[0] + 1, *token[1:])
+        return token
+
+    monkeypatch.setattr(generations, "file_generation", other_device)
+    # Multi-volume retained copies still contribute all their dependencies.
+    retained = generations.root_generation(root, 16)
+    assert retained.files == 4 and retained.matches(root)
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)

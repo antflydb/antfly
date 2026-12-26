@@ -958,3 +958,22 @@ v0.3.10 writer SHA-256
 The checks include independent recovery of retained copies, unchanged
 sealed objects after rewrap, data-key replacement and cold search with
 the predecessor offline. These runs used local filesystems.
+
+### Standby mutation refusal and restored artifact filesystems
+
+The ranked graph promotion test at `9ebc044178` passed in 35.75 seconds
+on two encrypted APFS images with the lineage CLI above. Both the active
+primary after seed capture and the promoted server refused API key
+deletion with HTTP 503 and `ha_mutation_not_replicated`. The key remained
+usable with its original graph filter. A caller must treat this response
+as a failed revocation. Active HA still lacks replicated key deletion.
+
+Artifact recovery checks every restored tree against its root device
+during preflight, authentication and final receipt validation. Retained
+inventories can still span devices. Three regressions cover a grafted
+envelope, object directory and nested payload. The selected recovery,
+retirement, retained backup and managed lifecycle tests passed 615 cases
+in 78.01 seconds. A disposable encrypted APFS image also passed a local
+check of nested device rejection, multi-device retention and invalidation
+on detach. A device check cannot establish separate failure domains or
+detect every bind mount within a filesystem.

@@ -33,6 +33,14 @@ class RootVerificationError(ValueError):
     pass
 
 
+def artifact_generation(root, limit, *, independent):
+    # Each restored tree stays on its root device. Retained live trees
+    # may span devices and must still count toward key retirement.
+    return root_generation(
+        root.absolute(), limit, independent=independent, single_filesystem=independent
+    )
+
+
 def authenticate_artifact_root(
     copy,
     args,
@@ -49,7 +57,7 @@ def authenticate_artifact_root(
     if profile_generation is not None:
         observed.append(profile_generation)
     limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
-    generation = root_generation(root.absolute(), limit, independent=independent)
+    generation = artifact_generation(root, limit, independent=independent)
     if expected_tree is not None and generation != expected_tree:
         raise RootVerificationError("source_changed")
     if not current_generations(authorities) or not current_generations(observed):
