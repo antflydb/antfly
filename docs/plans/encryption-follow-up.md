@@ -276,3 +276,77 @@ behavior.
   It checked four distinct authenticated fingerprints across the original
   and rotated primary, then verified the retained reports with descriptors
   required. This exercise covered a local Raft cluster, not hosted recovery.
+
+### Fleet receipts and historical copies
+
+- At `f95916588b`, signed fleet checkpoints commit the exact prior member
+  receipts through cancellation and interrupted retirement. An advanced
+  checkpoint without the receipt digest must be regenerated. Restoring an
+  older copy of the entire checkpoint directory still requires external
+  rollback detection. The managed lifecycle and rolling recovery suites
+  passed 736 tests locally using Python 3.12.11 and the existing CLI and
+  embedded library.
+- At `1d57462f45`, S3 evidence includes noncurrent delete marker IDs and
+  bucket scope. GCS evidence preserves generation state and timestamp
+  precision through restore. Refresh GCS receipts missing state and S3
+  histories missing marker IDs. The five offline AWS, GCS and retirement
+  evidence suites passed 2,179 tests and 116 subtests. No cloud drill ran.
+- At `69ca7776b7`, the ordinary Raft WAL, apply sentinel and per-group
+  directory reports bind the authenticated store ID and key fingerprint
+  across standalone, checkpoint and mounted copies. Descriptor-required
+  retirement rejects missing fingerprints. The local reconciliation suites
+  passed 2,151 tests. The stripped Debug managed Raft recovery build on
+  spiderbeetle passed the retained ordinary state audit for all three owners.
+
+### QuePaxa replay and physical root replacement
+
+- At `5149de781b`, a follower with an unconsumed learned range can retry
+  a transient writer handoff twice within one poll. The cancellable sleeps
+  total three milliseconds. The HTTP range tests check network request
+  counts, persistent refusal and uncertain application. No read deadline
+  or ranking requirement changed. Local replay diagnostics and credential
+  refresh tests passed.
+- The 300-profile encrypted APFS `quepaxa-mixed-cold` drill on spiderbeetle
+  timed out during row reads after restart with the previous CLI
+  (`91ea67a1…`, 411 seconds). The stripped Debug CLI built in 84/84 steps
+  with the range change, SHA-256
+  `d57011ac42e8d60262f42ba607a45d84232120287714f784f70e48d6ebd93285`.
+  That attempt failed during initial loading after 260 seconds. The public
+  query returned `EnrichmentRetryInProgress` while artifact publication
+  deferred. It never reached voter loss, so it cannot establish whether
+  the range change resolves the restart timeout. The diagnostic now records
+  counts and replay progress without copying node logs into query failures.
+- The catalog now checks the enrolled hybrid decoder floor for retirement
+  acknowledgments. The HTTP test confirms the verifier pin on the work
+  page, rejects an unissued ticket and a missing countersignature, and
+  checks boot claim idempotency after losing a catalog voter. Mixed-version
+  restore uses an independent quorum so enrollment cannot raise its floor.
+- The replacement drill rejected bare registration, enrolled a replacement
+  against the previous physical boot, then restored historical receipts
+  after two successive voter changes and proposer loss. Snapshot validation
+  now distinguishes authority records from identity records. It rejects
+  incomplete chains, skipped generations and mismatched verifier pins.
+  The Debug metadata test executable uses a 32 MiB stack. Production
+  handler stacks are unchanged. On spiderbeetle, the serial stripped Debug
+  `quepaxa-http-test` passed all 83 tests, including 39 metadata cases.
+- On the same encrypted APFS host, the `d57011ac…` CLI passed
+  `test_live_replica_rotation_waits_for_quorum` in 189 seconds. The
+  ordinary and physical Raft reports were reconciled with key descriptors
+  required. This CLI predates the catalog snapshot changes above.
+- The local architecture suite passed 174 tests and 829 subtests with
+  replacement signature calls and callbacks included in the inventory.
+  GitHub reported that PR CI keeps test runners idle for draft PRs.
+- At `4daec18c3d`, the stripped Debug `antfly-index-alias-receipt-test`
+  build passed 67/67 steps and both test runs (28 and 18 cases, no skips
+  or leaks). The new three-root test checks incomplete history, rollback
+  of an established successor, a valid chain and a substituted verifier
+  in the standby checkpoint and snapshot validators. It uses a local
+  metadata transaction, without deploying a standby.
+- A second `d57011ac…` cold attempt with the redacted diagnostics reached
+  simultaneous restart but timed out on the first local row check after
+  restart (410 seconds total). The voter returned 10 HTTP 503 responses
+  and 14 read timeouts. The observed deferred indexes advanced from 2,264
+  to 2,619 with 30 apply deferrals and 111 publication deferrals. No
+  follower-stop or recovery-required event was observed in that interval.
+  The range optimization does not establish bounded recovery. The final
+  rankings, remaining rotation and retained-copy assertions were unreached.
