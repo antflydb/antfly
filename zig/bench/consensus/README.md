@@ -49,6 +49,115 @@ commits recovered by receipt and unconfirmed operations. One operation
 may need more than one retry. Inspect these counts alongside the median
 of trial p99s, which can hide an isolated interruption.
 
+### Rolling restart with coordinated split admission
+
+On December 26, both Raft and QuePaxa passed the two
+[rolling restart scenarios](../../e2e/antfly/test_replication_recovery.py)
+on macOS arm64 in 131.59 seconds overall. The stripped ReleaseFast
+executables had these SHA-256 digests.
+
+| Build | SHA-256 |
+| --- | --- |
+| Earlier development build | `bba98aef957592a2236f1fe238c5775d64336f88e46c16a387f07b4a17eab7ad` |
+| Candidate with production changes through `39951a0cd8` | `b21e62c8e59b81c82d61aa0e867c46e285225b95837ed04aff5539ae0252c799` |
+
+Each scenario replaced three metadata and three data voters in sequence,
+then reopened cold majorities and verified the catalog receipts, rows,
+deletion and full-text postings. Each cell below gives the **maximum**
+time in milliseconds from stopping one voter to the next acknowledged
+batch across three stops for that role. These are observations on one
+shared host during development of the first QuePaxa release.
+
+| Workload | Raft metadata | Raft data | QuePaxa metadata | QuePaxa data |
+| --- | ---: | ---: | ---: | ---: |
+| Live writes | 3866.5 | 5576.2 | 68.3 | 63.2 |
+| Index backlog | 4250.5 | 3229.4 | 64.7 | 47.5 |
+
+Run from `zig/` with distinct combined executables named `antfly`.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/release-1459/antfly" \
+ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/zig-out/bin/release-1506/antfly" \
+ANTFLY_E2E_QUEPAXA=1 e2e/antfly/.venv/bin/python -m pytest \
+  -o junit_family=xunit1 --junitxml=.zig-cache/rolling1516.xml \
+  e2e/antfly/test_replication_recovery.py -k rolling_restarts
+```
+
+### Matched release trials on December 26
+
+The [rolling restart candidate](#rolling-restart-with-coordinated-split-admission)
+passed all 24 trials on the shared macOS arm64 host using the harness at
+`fea045e340`. Each trial used the same engine for metadata and data, three
+voters per role, default durability, default full-text indexing and strong
+ReadIndex reads. The [driver](hosted_failover_comparison.py) used 16 clients,
+75 pairs per client and write admission limited to 32. The contended case
+verified one counter shared by all writers. Round one ran Raft first and
+round two ran QuePaxa first.
+
+QuePaxa led the contended workload by 34% and 32% and resumed writes sooner
+in each fault profile. Its median peak RSS was higher in every profile.
+Steady throughput and concurrent catalog creation changed leaders across
+rounds. Host utilization ranged from 65.3% to 99.7%. These samples do
+not establish an isolated throughput advantage. A separate Raft trial
+overlapped cache cleanup and logged WAL append delays over one second.
+That run stopped before the first pair completed. Both rounds below
+started after cleanup finished.
+
+```sh
+cd zig
+uv run --offline --no-project --with psutil --with pytest python -u \
+  bench/consensus/hosted_failover_comparison.py zig-out/bin/release-1506/antfly \
+  bench/consensus/results/paired-1519 --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Rates show round one / round two in mixed operations per second, except
+`public_voter_crash`, which counts acknowledged inserts per second. Other
+cells give the median of two trial statistics, including the per-trial
+p99s. Gap measures the longest interval between write acknowledgements.
+Resume measures the first acknowledgement of a new write after the fault.
+CPU time, peak RSS and sampled disk writes cover the six voters. Host
+utilization includes unrelated activity.
+
+| Profile | Engine | Rate 1 / 2 | Write p99 ms | GET p99 ms | Gap ms | Resume ms | CPU s | RSS MiB | Disk MiB | Host busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 314.2 / 695.7 | 73.3 | 158.5 | 42.1 | — | 29.1 | 1178.9 | 299.3 | 89.7 |
+| steady | QuePaxa | 200.9 / 854.5 | 117.4 | 123.2 | 91.9 | — | 28.2 | 1708.6 | 145.6 | 86.6 |
+| contended | Raft | 521.3 / 717.0 | 57.4 | 141.2 | 47.8 | — | 22.1 | 1552.8 | 315.9 | 90.3 |
+| contended | QuePaxa | 696.8 / 947.7 | 47.8 | 60.0 | 50.4 | — | 15.4 | 1656.3 | 117.3 | 91.2 |
+| catalog_concurrent | Raft | 527.8 / 500.9 | 127.9 | 167.0 | 63.6 | — | 22.0 | 1217.2 | 301.2 | 95.8 |
+| catalog_concurrent | QuePaxa | 631.1 / 539.3 | 184.4 | 70.2 | 82.1 | — | 18.8 | 2173.9 | 138.1 | 94.6 |
+| metadata_crash | Raft | 300.1 / 329.6 | 95.4 | 1340.4 | 3071.6 | 3455.0 | 21.1 | 1438.6 | 296.1 | 71.9 |
+| metadata_crash | QuePaxa | 1130.7 / 714.5 | 47.9 | 45.8 | 39.1 | 58.9 | 13.3 | 2018.8 | 108.8 | 85.4 |
+| catalog_concurrent_crash | Raft | 307.2 / 298.7 | 1857.1 | 151.5 | 3842.8 | 3875.6 | 21.5 | 1361.5 | 294.2 | 71.2 |
+| catalog_concurrent_crash | QuePaxa | 796.5 / 617.5 | 164.2 | 60.2 | 62.0 | 97.9 | 15.7 | 2212.3 | 124.1 | 90.6 |
+| public_voter_crash | Raft | 162.9 / 138.7 | 132.2 | 3445.5 | 3547.0 | 3546.8 | 20.5 | 1171.4 | 254.4 | 76.6 |
+| public_voter_crash | QuePaxa | 358.1 / 351.8 | 46.6 | 69.4 | 151.2 | 21.0 | 13.6 | 1695.5 | 111.8 | 81.8 |
+
+After public voter loss, cold survivors recovered all 2,382 acknowledged
+Raft inserts and all 2,396 acknowledged QuePaxa inserts. Four unconfirmed
+Raft inserts were present. Fourteen unconfirmed Raft inserts and four
+unconfirmed QuePaxa inserts were absent. An absent key alone does not
+authorize resubmission.
+
+Each engine confirmed 352 SQL sequence creates alongside the data
+workload. Raft retried admission twice and QuePaxa needed no retries.
+The concurrent profiles used four catalog workers for 64 creates and
+the others used one worker for 16. Gap measures time between confirmed
+receipts and resume measures the first new catalog commit after the fault.
+
+| Profile | Engine | Creates/s 1 / 2 | Create p99 ms | Gap ms | Resume ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| steady | Raft | 36.5 / 63.8 | 51.5 | 45.4 | — |
+| steady | QuePaxa | 23.8 / 98.3 | 54.8 | 54.8 | — |
+| contended | Raft | 74.2 / 92.4 | 21.3 | 20.5 | — |
+| contended | QuePaxa | 42.2 / 113.5 | 30.9 | 30.9 | — |
+| catalog_concurrent | Raft | 228.1 / 73.3 | 282.4 | 127.6 | — |
+| catalog_concurrent | QuePaxa | 68.6 / 90.5 | 98.8 | 40.0 | — |
+| metadata_crash | Raft | 4.2 / 4.5 | 3392.5 | 3403.4 | 3398.9 |
+| metadata_crash | QuePaxa | 82.5 / 55.5 | 28.0 | 37.3 | 37.1 |
+| catalog_concurrent_crash | Raft | 14.6 / 14.7 | 3852.9 | 3829.2 | 3830.5 |
+| catalog_concurrent_crash | QuePaxa | 123.2 / 97.4 | 81.2 | 23.1 | 41.5 |
+
 ### Repeated 256 KiB voter loss after checkpoint changes
 
 The December 25 stripped ReleaseFast server used production changes through
