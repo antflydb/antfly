@@ -162,6 +162,8 @@ pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_f
 
 pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
+pub const transducer_step_entries = .{ .joint = "antfly_transducer_joint_input_f32", .advance = "antfly_transducer_greedy_advance_f32", .cell = "antfly_lstm_cell_masked_f32" };
+pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
     .mean = "antfly_indexed_block_mean_f32",
     .score = "antfly_pooled_relu_dot_f32_warp32",
@@ -486,4 +488,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };

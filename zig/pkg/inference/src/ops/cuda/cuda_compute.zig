@@ -5210,6 +5210,8 @@ pub const CudaCompute = struct {
     ctx: context_mod.CudaContext,
     scalar_clamp_kernel: @import("scalar_clamp.zig").Kernel = .{},
     relative_score_softmax: RelativeScoreSoftmax = .{},
+    /// Greedy transducer decoding (`transducer_core.zig`), loaded on first use.
+    transducer_step: @import("transducer_core.zig").Program = .{},
     relative_score_softmax_launches: u64 = 0,
     row_selection_stats: @import("row_selection_stats.zig").Module = .{},
     // Immutable publication fact: resolved once at actual construction, never
@@ -7685,6 +7687,7 @@ pub const CudaCompute = struct {
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
         self.relative_score_softmax.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        self.transducer_step.deinitChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("FLORENCE2 cuda_fused_attention_input_calls={d}\nFLORENCE2 cuda_fused_qkv_split_calls={d}\n", .{ self.florence.fused.attention_input_calls, self.florence.fused.split_calls });
         if (self.capability_profile == .florence2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -39608,6 +39611,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .embeddingLookup = &embeddingLookup,
     .embeddingLookupScaled = &embeddingLookupScaled,
     .embeddingLookupTensor = &embeddingLookupTensor,
+    .transducerJointInput = &@import("transducer_core.zig").jointInputOp,
+    .transducerGreedyAdvance = &@import("transducer_core.zig").greedyAdvanceOp,
+    .lstmCellMasked = &@import("transducer_core.zig").lstmCellMaskedOp,
     .embeddingLookupTensorScaled = &embeddingLookupTensorScaled,
     .addWeightedEmbeddingTensor = &addWeightedEmbeddingTensor,
     .rmsNormAddWeightedEmbeddingTensor = &rmsNormAddWeightedEmbeddingTensor,

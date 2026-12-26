@@ -36,6 +36,7 @@ pub const images = struct {
     pub const @"florence_fused.ptx" = @embedFile("../florence_fused.ptx") ++ "\x00";
     pub const @"row_selection_stats_f32.ptx" = @embedFile("../row_selection_stats_f32.ptx") ++ "\x00";
     pub const @"gated_residual_streams_f32.ptx" = @embedFile("../gated_residual_streams_f32.ptx") ++ "\x00";
+    pub const @"transducer_step.ptx" = @embedFile("../transducer_step.ptx") ++ "\x00";
     pub const @"pooled_key_selection.ptx" = @embedFile("../pooled_key_selection.ptx") ++ "\x00";
     pub const @"routed_block_scaled_projection.ptx" = @embedFile("../routed_block_scaled_projection.ptx") ++ "\x00";
     pub const @"paged_relative_attention_bf16.ptx" = @embedFile("../paged_relative_attention_bf16.ptx") ++ "\x00";
