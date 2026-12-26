@@ -3136,6 +3136,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const active = if (predecessor == 0) restore_protocol else try projection.raftBatchProtocolVersionForRequest(self.peer.log.config.group);
             if (!validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
             if (predecessor == 0) {
+                // The local decoder is fixed for this mount. Retrying a
+                // local mismatch can only turn it into a deadline error.
+                if (self.peer.config.decoder_version < restore_protocol)
+                    return error.ApplicationDecoderUnavailable;
                 // Each peer route opens only after the local journal and owner
                 // are durable. Published restores require recovery from those
                 // roots, so every voter must be admitted before activation.

@@ -471,7 +471,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .root_module = wal_bench_mod,
     });
 
-    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark partial-start cleanup under Io capacity exhaustion");
+    const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark I/O accounting and partial-start cleanup");
     const wal_bench_io_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = wal_bench_mod,
@@ -858,6 +858,12 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     segments_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
     const segments = b.addExecutable(.{ .name = "bench_hbc_segments", .root_module = segments_mod });
     b.step("bench-hbc-segments", "Compare disk-backed HBC replay and streamed cosine segments").dependOn(&b.addInstallArtifact(segments, .{}).step);
+    const segments_io_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = segments_mod,
+        .filters = &.{"HBC geometry accepts a fresh cgroup"},
+    });
+    benchmark_io_test_step.dependOn(&b.addRunArtifact(segments_io_tests).step);
 
     const publication_mod = b.createModule(.{ .root_source_file = b.path("tools/bench_hbc_publication.zig"), .target = target, .optimize = optimize });
     publication_mod.addImport("antfly_hbc_isolate_root", hbc_isolate_root_mod);
@@ -1197,6 +1203,7 @@ fn makeStorageBenchModule(
 ) *std.Build.Module {
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
+    module.addImport("antfly_credentials", imports.credentials);
     module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
     module.addImport("bloom", imports.bloom);
     return module;

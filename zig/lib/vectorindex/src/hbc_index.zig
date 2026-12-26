@@ -4074,6 +4074,14 @@ const SubgroupScoreSink = struct {
 // query on its worker thread. No vector data or document keys are logged.
 pub threadlocal var refinement_trace_ordinal: ?usize = null;
 
+// Test-only sidecar for a frozen HBC fixture. The callback must validate
+// membership order and both generations before returning a selected row.
+pub const TestOrdinalPlane = if (builtin.is_test) struct {
+    ctx: *anyopaque,
+    select: *const fn (*anyopaque, u64, []const u64, []usize) anyerror!usize,
+    pub threadlocal var active: ?@This() = null;
+} else void;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4773,7 +4781,23 @@ fn scoreLeafMemberIds(
     // order directly. Do not write two scratch arrays for every routed vector
     // only to read them back in the following scoring pass.
     var filtered_count: usize = if (direct_native_scoring) member_ids.len else 0;
-    if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
+    const ordinal_plane = if (builtin.is_test) TestOrdinalPlane.active else null;
+    if (builtin.is_test and ordinal_plane != null) {
+        if (direct_native_scoring) return error.IncompletePublishedSnapshot;
+        const selected = try ordinal_plane.?.select(ordinal_plane.?.ctx, leaf_id, member_ids, scratch.positions[0..member_ids.len]);
+        profile.filter_candidates += member_ids.len;
+        profile.filter_rejected += member_ids.len - selected;
+        for (scratch.positions[0..selected]) |row| {
+            const id = member_ids[row];
+            if (filter_state.rejects(id)) {
+                profile.filter_rejected += 1;
+                continue;
+            }
+            scratch.member_ids[filtered_count] = id;
+            scratch.positions[filtered_count] = row;
+            filtered_count += 1;
+        }
+    } else if (!direct_native_scoring) for (member_ids, 0..) |member_id, original_index| {
         if (filters_active) profile.filter_candidates += 1;
         if (filter_state.rejects(member_id)) {
             profile.filter_rejected += 1;
@@ -9003,6 +9027,7 @@ fn insertWithMetadataTxnOptionsRouted(
         .centroid_only_routing = centroid_only_routing,
         .allow_quantized_routing = allow_quantized_routing,
         .assume_absent_ids = assume_absent_ids,
+        .exact_split_routing = if (@hasField(Options, "exact_split_routing")) options.exact_split_routing else false,
         .recompute_coalesced_centroids = if (@hasField(Options, "recompute_coalesced_centroids")) options.recompute_coalesced_centroids else false,
         .coalesce_leaf_writes = coalesce_leaf_writes,
         .skip_vector_store = skip_vector_store,
@@ -9869,7 +9894,7 @@ fn splitReuseEligible(self: anytype, leaf: *const types.Node, options: hbc_runti
     // A delete/reinsert transaction can promote assume_absent_ids after
     // applying deletes. It is never an append-only source batch.
     return leaf.is_leaf and leaf.parent != 0 and self.config.dims >= 2 and
-        options.assume_absent_ids and !options.recompute_coalesced_centroids and
+        options.assume_absent_ids and !options.recompute_coalesced_centroids and !options.exact_split_routing and
         options.skip_vector_store and !options.suppress_quantized_payload_persist and
         self.config.use_quantization and self.config.quantization_bits == 4 and
         self.config.metric == .cosine and self.config.split_algo == .kmeans and
@@ -10889,7 +10914,15 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     const max_rows = @min(16 * 1024, 32 * 1024 * 1024 / @sizeOf(f32) / dims);
     const leaf: usize = self.config.leaf_size;
     if (max_rows < 2 * leaf) return false;
-    const capacity = @min(items.len, max_rows - max_rows % leaf);
+    // The full permutation and the transaction span all windows. Only
+    // reduce the three window-local arrays when the manager requests it.
+    const maximum = @min(items.len, max_rows - max_rows % leaf);
+    const fixed = items.len * @sizeOf(usize);
+    const row_bytes = dims * @sizeOf(f32) + @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert);
+    const capacity = if (@hasDecl(@TypeOf(self.*), "replayCapacity"))
+        self.replayCapacity(maximum, leaf, fixed + 64, row_bytes)
+    else
+        maximum;
     try self.bindTxnLike(txn);
     {
         var root = try loadNode(self, txn, self.metadata.root_node);
@@ -10901,10 +10934,19 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     const workspace: u64 = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
         @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) +
         3 * @sizeOf(usize) + @sizeOf(f32));
-    addApplyWorkspaceBytes(self, workspace);
-    defer releaseApplyWorkspaceBytes(self, workspace);
+    // Only these four arrays are local to the replay window. Never pass
+    // their allocator to nodes, transactions or newly published readers.
+    const scoped = @hasDecl(@TypeOf(self.*), "replayRegion");
+    const local_bytes = fixed + capacity * row_bytes;
+    var region = if (scoped) self.replayRegion(local_bytes + 64) else {};
+    defer if (scoped) region.deinit();
+    // The region has already reserved its pages. Continue accounting for
+    // the routing pass and for all bytes when admission falls back.
+    const observed = if (scoped and region.usage != null) workspace - local_bytes else workspace;
+    addApplyWorkspaceBytes(self, observed);
+    defer releaseApplyWorkspaceBytes(self, observed);
     const start = now_fn();
-    const a = self.alloc;
+    const a = if (scoped) region.allocator() else self.alloc;
     const order = try a.alloc(usize, items.len);
     defer a.free(order);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -15335,6 +15377,10 @@ test "four bit split reuse preserves scoring origin and rejects non-append membe
     try std.testing.expectEqualDeep(exact, reused.rabit);
     try std.testing.expectEqualSlices(f32, data[8..], matrix[8..]);
     try vec.validateUnitVectorSet(&.{ .dims = 4, .count = 3, .data = &matrix });
+    // A valid reusable prefix must not influence stable replay placement.
+    opts.exact_split_routing = true;
+    try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
+    opts.exact_split_routing = false;
     opts.assume_absent_ids = false;
     try std.testing.expect(try prepareSplitReuse(&idx, &node, opts, &matrix) == null);
     opts.assume_absent_ids = true;
