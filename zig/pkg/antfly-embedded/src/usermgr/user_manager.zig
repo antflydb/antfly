@@ -1996,16 +1996,9 @@ pub const UserManager = struct {
     fn setSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8, filter_json: []const u8, changed: ?*bool) !void {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{});
         parsed.deinit();
-        if (changed) |dirty| {
-            for (self.enforcer.policies.items) |rule| {
-                if (rule.fields.len >= 3 and std.mem.eql(u8, rule.ptype, "p2") and
-                    std.mem.eql(u8, rule.fields[0], subject) and std.mem.eql(u8, rule.fields[1], table) and
-                    std.mem.eql(u8, rule.fields[2], filter_json)) return;
-            }
-            dirty.* = true;
-        }
-        _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{ subject, table });
-        _ = try self.enforcer.addNamedPolicy("p2", &.{ subject, table, filter_json });
+        if (subject.len == 0 or table.len == 0) return error.InvalidPolicyKey;
+        if (!try self.enforcer.setNamedPolicy("p2", &.{ subject, table, filter_json }, 2)) return;
+        if (changed) |dirty| dirty.* = true;
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
     }
 
@@ -2825,7 +2818,9 @@ fn validatedBootstrapPassword(password: ?[]const u8) ![]const u8 {
 }
 
 pub fn initDefaultEnforcer(alloc: Allocator, adapter: casbin.Adapter) !casbin.Enforcer {
-    return try casbin.Enforcer.init(alloc, try casbin.Model.fromString(alloc, default_rbac_model_text), adapter);
+    var model = try casbin.Model.fromString(alloc, default_rbac_model_text);
+    errdefer model.deinit();
+    return try casbin.Enforcer.init(alloc, model, adapter);
 }
 
 fn normalizeMetadataJson(alloc: Allocator, metadata_json: []const u8) ![]u8 {

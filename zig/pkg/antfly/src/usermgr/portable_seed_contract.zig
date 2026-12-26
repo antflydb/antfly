@@ -48,6 +48,19 @@ fn decodeBase64Alloc(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out;
 }
 
+/// Released p2 keys end in a JSON value. Only the first two separators
+/// after the policy type delimit fields, even for IPv6 and qualified names.
+pub fn rowFilterFields(alloc: std.mem.Allocator, key: []const u8) ![3][]const u8 {
+    if (!std.mem.startsWith(u8, key, "p2::")) return error.InvalidCasbinKey;
+    var fields = std.mem.splitSequence(u8, key["p2::".len..], "::");
+    const subject = fields.next() orelse return error.InvalidCasbinKey;
+    const table = fields.next() orelse return error.InvalidCasbinKey;
+    const filter = fields.rest();
+    if (subject.len == 0 or table.len == 0 or filter.len == 0 or !try std.json.validate(alloc, filter))
+        return error.InvalidCasbinKey;
+    return .{ subject, table, filter };
+}
+
 pub const PersistedPermission = struct {
     resource: []const u8,
     resource_type: []const u8,
@@ -136,7 +149,11 @@ pub const Identities = struct {
 
     pub fn observe(self: *Identities, namespace: []const u8, key: []const u8, value: []const u8) !void {
         if (!validKey(namespace, key)) return error.InvalidPortableAuthSeed;
-        if (!std.mem.eql(u8, namespace, users_namespace)) return;
+        if (std.mem.eql(u8, namespace, casbin_namespace)) {
+            if (std.mem.startsWith(u8, key, "p2::"))
+                _ = rowFilterFields(self.alloc, key) catch return error.InvalidPortableAuthSeed;
+            return;
+        }
         if (std.mem.eql(u8, key, "bootstrap:admin-instance")) {
             // This guard outlives the original account.
             _ = try instanceId(value);

@@ -382,6 +382,7 @@ pub const StorageCasbinAdapter = struct {
     const iface_vtable: casbin.Adapter.VTable = .{
         .load_policies = loadPolicies,
         .add_policies = addPolicies,
+        .replace_policy = replacePolicy,
         .remove_policies = removePolicies,
         .remove_filtered_policy = removeFilteredPolicy,
     };
@@ -413,7 +414,8 @@ pub const StorageCasbinAdapter = struct {
 
         var entry_opt = try cur.first();
         while (entry_opt) |entry| : (entry_opt = try cur.next()) {
-            try out.append(alloc, try ruleFromKey(alloc, entry.key));
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(try ruleFromKey(alloc, entry.key));
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -428,6 +430,31 @@ pub const StorageCasbinAdapter = struct {
             defer self.alloc.free(key);
             try txn.put(casbin_namespace, key, "1");
         }
+        try txn.commit();
+    }
+
+    fn replacePolicy(ptr: *anyopaque, previous: casbin.Rule, replacement: casbin.Rule) !void {
+        const self: *StorageCasbinAdapter = @ptrCast(@alignCast(ptr));
+        const old = try keyFromRule(self.alloc, previous);
+        defer self.alloc.free(old);
+        const new = try keyFromRule(self.alloc, replacement);
+        defer self.alloc.free(new);
+        var txn = try self.store.beginWrite();
+        errdefer txn.abort();
+        _ = txn.get(casbin_namespace, old) catch |err| switch (err) {
+            error.NotFound => {
+                // An earlier commit may have lost its acknowledgement.
+                _ = txn.get(casbin_namespace, new) catch |lookup| switch (lookup) {
+                    error.NotFound => return error.PolicyConflict,
+                    else => return lookup,
+                };
+                txn.abort();
+                return;
+            },
+            else => return err,
+        };
+        try txn.delete(casbin_namespace, old);
+        try txn.put(casbin_namespace, new, "1");
         try txn.commit();
     }
 
@@ -488,10 +515,21 @@ fn keyFromRule(alloc: Allocator, rule: casbin.Rule) ![]u8 {
         try out.appendSlice(alloc, "::");
         try out.appendSlice(alloc, field);
     }
+    if (std.mem.eql(u8, rule.ptype, "p2")) {
+        const parsed = try portable_seed_contract.rowFilterFields(alloc, out.items);
+        if (rule.fields.len != parsed.len) return error.InvalidCasbinKey;
+        for (parsed, rule.fields) |actual, expected| {
+            if (!std.mem.eql(u8, actual, expected)) return error.InvalidCasbinKey;
+        }
+    }
     return try out.toOwnedSlice(alloc);
 }
 
 fn ruleFromKey(alloc: Allocator, key: []const u8) !casbin.Rule {
+    if (std.mem.startsWith(u8, key, "p2::")) {
+        const fields = try portable_seed_contract.rowFilterFields(alloc, key);
+        return casbin.Rule.initOwned(alloc, "p2", &fields);
+    }
     var parts = std.ArrayList([]const u8).empty;
     defer parts.deinit(alloc);
     var iter = std.mem.splitSequence(u8, key, "::");
@@ -1446,4 +1484,99 @@ test "usermgr.request exclusions cannot become durable grants and unknown seed g
         defer a.free(malformed);
         try std.testing.expectError(error.InvalidPortableAuthSeed, ids.observe(portable_seed_contract.users_namespace, row, malformed));
     }
+}
+
+test "usermgr.row filter replacement survives failed commit lost reply and seed reopen" {
+    const a = std.testing.allocator;
+    const Fault = struct {
+        fn lostInitial(ptr: *anyopaque, alloc: Allocator, rules: []const casbin.Rule) !void {
+            try StorageCasbinAdapter.addPolicies(ptr, alloc, rules);
+            return error.ReplyLost;
+        }
+        fn fail(_: *anyopaque, _: casbin.Rule, _: casbin.Rule) !void {
+            return error.PolicyUnavailable;
+        }
+        fn lost(ptr: *anyopaque, prior: casbin.Rule, replacement: casbin.Rule) !void {
+            try StorageCasbinAdapter.replacePolicy(ptr, prior, replacement);
+            return error.ReplyLost;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const live = try std.fs.path.join(a, &.{ root, "live" });
+    defer a.free(live);
+    const restored = try std.fs.path.join(a, &.{ root, "restored" });
+    defer a.free(restored);
+    const old = "{\"term\":{\"tenant\":\"a::b\"}}";
+    const next = "{\"term\":{\"tenant\":\"c::d\"}}";
+    for (0..4) |boot| {
+        var backend = try lsm_backend.BackendHandle.open(a, if (boot == 3) restored else live, .{ .flush_threshold = 1 });
+        defer backend.close();
+        var runtime = try backend.backend.runtimeNamespaceStore(a);
+        defer runtime.deinit();
+        var users = StorageUserStore.init(a, runtime);
+        var policies = StorageCasbinAdapter.init(a, runtime);
+        var adapter = policies.iface();
+        var injected = adapter.vtable.*;
+        adapter.vtable = &injected;
+        var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, adapter));
+        defer manager.deinit();
+        if (boot == 0) {
+            var account = try manager.createUser("reader", "local", &.{});
+            defer account.deinit(a);
+            injected.add_policies = Fault.lostInitial;
+            try manager.setRowFilter("reader", "docs", old);
+            injected.add_policies = StorageCasbinAdapter.addPolicies;
+            injected.replace_policy = Fault.fail;
+            try std.testing.expectError(error.PolicyUnavailable, manager.setRowFilter("reader", "docs", next));
+        }
+        const filter = try manager.getRowFilter("reader", "docs");
+        defer a.free(filter);
+        try std.testing.expectEqualStrings(if (boot < 2) old else next, filter);
+        if (boot == 1) {
+            injected.replace_policy = Fault.lost;
+            try manager.setRowFilter("reader", "docs", next);
+            const confirmed = try manager.getRowFilter("reader", "docs");
+            defer a.free(confirmed);
+            try std.testing.expectEqualStrings(next, confirmed);
+            // A stale adapter can confirm the same change but cannot overwrite it.
+            var prior = try casbin.Rule.initOwned(a, "p2", &.{ "reader", "docs", old });
+            defer prior.deinit(a);
+            var different = try casbin.Rule.initOwned(a, "p2", &.{ "reader", "docs", "null" });
+            defer different.deinit(a);
+            try std.testing.expectError(error.PolicyConflict, StorageCasbinAdapter.replacePolicy(&policies, prior, different));
+            try StorageCasbinAdapter.replacePolicy(&policies, prior, manager.enforcer.policies.items[0]);
+        }
+        if (boot == 2) {
+            const seed = try users.iface().exportPortableSeed(a, "filters");
+            defer a.free(seed);
+            try materializePortableSeedToPath(a, restored, "filters", seed);
+        }
+        if (boot == 3) {
+            try manager.removeRowFilter("reader", "docs");
+            try std.testing.expectError(error.RowFilterNotFound, manager.getRowFilter("reader", "docs"));
+        }
+    }
+}
+
+test "usermgr.malformed row policy blocks local open and portable restore" {
+    const a = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var policies = StorageCasbinAdapter.init(a, runtime);
+    const malformed = "p2::reader::docs::{";
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try txn.put(casbin_namespace, malformed, "1");
+        try txn.commit();
+    }
+    try std.testing.expectError(error.InvalidCasbinKey, user_manager.initDefaultEnforcer(a, policies.iface()));
+    var ids = portable_seed_contract.Identities.init(a);
+    defer ids.deinit();
+    try std.testing.expectError(error.InvalidPortableAuthSeed, ids.observe(portable_seed_contract.casbin_namespace, malformed, "1"));
 }

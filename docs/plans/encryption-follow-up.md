@@ -1459,3 +1459,28 @@ authorization. Another 40 overlapping-scope and retained restore checks
 passed. These runs used CLI `6d7a4a1181e9` and library `09083e75f644`.
 The broader retained inventory and rotation run passed 1,971 tests.
 No hosted restores, physical erasure checks or cloud key retirements ran.
+
+### Atomic row-filter replacement
+
+Starting from `1bd76bda97`, singleton Casbin row filters replace the
+previous exact subject and table rule in one storage transaction. The
+enforcer prepares the next rule before publishing it. After a lost reply,
+a fresh adapter read must confirm the exact singleton before reporting
+success. If neither commit nor readback succeeds, the caller receives
+an error and must retry or reopen to resolve the outcome.
+
+The released policy key encoding is unchanged. The shared decoder keeps
+the JSON tail intact when a filter value contains `::`. It rejects malformed
+filter JSON during local open and standby seed validation. Writes reject
+ambiguous subject or table names that cannot round-trip in that encoding.
+
+The stripped Debug suites on spiderbeetle passed 81 user-manager and
+storage tests plus seven Casbin tests with no skips or leaks. Faults
+covered allocation failure, refusal before replacement, lost replies
+during insert and replacement, stale writers and malformed policy data.
+A disk-backed store was reopened and restored through a portable seed.
+The architecture suite for query authorization passed 62 tests and 31
+subtests. The expanded v0.3.10 HTTP upgrade drill passed in 7.67 seconds
+with candidate `6d7a4a1181e9`, including row visibility before and after
+a grant change, cold restart and API-key withdrawal. This HTTP result
+predates the atomic writer. The fault tests exercised the changed writer.

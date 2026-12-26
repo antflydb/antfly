@@ -131,6 +131,7 @@ pub const Adapter = struct {
     pub const VTable = struct {
         load_policies: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror![]Rule,
         add_policies: *const fn (ptr: *anyopaque, alloc: Allocator, rules: []const Rule) anyerror!void,
+        replace_policy: ?*const fn (ptr: *anyopaque, previous: Rule, replacement: Rule) anyerror!void = null,
         remove_policies: *const fn (ptr: *anyopaque, rules: []const Rule) anyerror!void,
         remove_filtered_policy: *const fn (ptr: *anyopaque, ptype: []const u8, field_index: usize, field_values: []const []const u8) anyerror!usize,
     };
@@ -159,6 +160,7 @@ pub const MemoryAdapter = struct {
     const iface_vtable: Adapter.VTable = .{
         .load_policies = loadPolicies,
         .add_policies = addPolicies,
+        .replace_policy = replacePolicy,
         .remove_policies = removePolicies,
         .remove_filtered_policy = removeFilteredPolicy,
     };
@@ -218,6 +220,18 @@ pub const MemoryAdapter = struct {
         prepared.clearRetainingCapacity();
     }
 
+    fn replacePolicy(ptr: *anyopaque, previous: Rule, replacement: Rule) !void {
+        const self: *MemoryAdapter = @ptrCast(@alignCast(ptr));
+        for (self.rules.items) |*rule| {
+            if (!rulesEqual(rule.*, previous)) continue;
+            const prepared = try replacement.clone(self.alloc);
+            rule.deinit(self.alloc);
+            rule.* = prepared;
+            return;
+        }
+        return error.PolicyConflict;
+    }
+
     fn removePolicies(ptr: *anyopaque, rules: []const Rule) !void {
         const self: *MemoryAdapter = @ptrCast(@alignCast(ptr));
         var i: usize = 0;
@@ -271,18 +285,11 @@ pub const Enforcer = struct {
 
     pub fn init(alloc: Allocator, model: Model, adapter: Adapter) !Enforcer {
         const loaded = try adapter.loadPolicies(alloc);
-        var policies = std.ArrayList(Rule).empty;
-        errdefer {
-            for (loaded) |*rule| rule.deinit(alloc);
-            alloc.free(loaded);
-        }
-        for (loaded) |rule| try policies.append(alloc, rule);
-        alloc.free(loaded);
         return .{
             .alloc = alloc,
             .model = model,
             .adapter = adapter,
-            .policies = policies,
+            .policies = .fromOwnedSlice(loaded),
         };
     }
 
@@ -336,6 +343,62 @@ pub const Enforcer = struct {
         if (self.auto_save) try self.adapter.addPolicies(self.alloc, new_rules.items);
         self.policies.appendSliceAssumeCapacity(new_rules.items);
         new_rules.clearRetainingCapacity();
+        return true;
+    }
+
+    fn singleton(rules: []Rule, ptype: []const u8, prefix: []const []const u8) !?*Rule {
+        var existing: ?*Rule = null;
+        outer: for (rules) |*rule| {
+            if (!std.mem.eql(u8, rule.ptype, ptype) or rule.fields.len < prefix.len) continue;
+            for (prefix, 0..) |field, i| {
+                if (!std.mem.eql(u8, field, rule.fields[i])) continue :outer;
+            }
+            if (existing != null) return error.PolicyConflict;
+            existing = rule;
+        }
+        return existing;
+    }
+
+    fn replacementCommitted(self: *Enforcer, prepared: Rule, key_fields: usize) !bool {
+        // A durable adapter can lose its reply after commit. Only the exact
+        // singleton in a fresh adapter snapshot proves the new restriction.
+        const loaded = try self.adapter.loadPolicies(self.alloc);
+        defer {
+            for (loaded) |*rule| rule.deinit(self.alloc);
+            self.alloc.free(loaded);
+        }
+        const persisted = try singleton(loaded, prepared.ptype, prepared.fieldSlice()[0..key_fields]) orelse return false;
+        return rulesEqual(persisted.*, prepared);
+    }
+
+    /// A singleton policy is identified by an exact, non-wildcard field
+    /// prefix. Never publish a gap between removing and adding a restriction.
+    pub fn setNamedPolicy(self: *Enforcer, ptype: []const u8, fields: []const []const u8, key_fields: usize) !bool {
+        if (key_fields == 0 or key_fields >= fields.len) return error.InvalidPolicyKey;
+        const existing = try singleton(self.policies.items, ptype, fields[0..key_fields]);
+        if (existing) |prior| {
+            if (prior.fields.len == fields.len) {
+                for (fields[key_fields..], prior.fields[key_fields..]) |value, saved| {
+                    if (!std.mem.eql(u8, value, saved)) break;
+                } else return false;
+            }
+        } else try self.policies.ensureUnusedCapacity(self.alloc, 1);
+
+        var prepared = try Rule.initOwned(self.alloc, ptype, fields);
+        errdefer prepared.deinit(self.alloc);
+        if (self.auto_save) {
+            const result = if (existing) |prior| blk: {
+                const replace = self.adapter.vtable.replace_policy orelse return error.AtomicPolicyReplacementUnsupported;
+                break :blk replace(self.adapter.ptr, prior.*, prepared);
+            } else self.adapter.addPolicies(self.alloc, &.{prepared});
+            result catch |err| {
+                if (!(self.replacementCommitted(prepared, key_fields) catch false)) return err;
+            };
+        }
+        if (existing) |prior| {
+            prior.deinit(self.alloc);
+            prior.* = prepared;
+        } else self.policies.appendAssumeCapacity(prepared);
         return true;
     }
 
@@ -736,4 +799,31 @@ test "enforcer returns Go-shaped permission tuples" {
     try std.testing.expectEqualStrings("table", permissions[0].fields[1]);
     try std.testing.expectEqualStrings("docs", permissions[0].fields[2]);
     try std.testing.expectEqualStrings("read", permissions[0].fields[3]);
+}
+
+test "singleton replacement preserves the original restriction on every allocation failure" {
+    const Trial = struct {
+        fn run(a: Allocator) !void {
+            var store = MemoryAdapter.init(a);
+            defer store.deinit();
+            var enforcer = try Enforcer.init(a, .{ .alloc = a }, store.iface());
+            defer enforcer.deinit();
+            enforcer.enableAutoSave(true);
+            const first = [_][]const u8{ "reader", "docs", "old" };
+            const next = [_][]const u8{ "reader", "docs", "new" };
+            try std.testing.expect(try enforcer.setNamedPolicy("p2", &first, 2));
+            try std.testing.expect(!try enforcer.setNamedPolicy("p2", &first, 2));
+            const changed = enforcer.setNamedPolicy("p2", &next, 2) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), enforcer.policies.items.len);
+                try std.testing.expectEqual(@as(usize, 1), store.rules.items.len);
+                try std.testing.expectEqualStrings("old", store.rules.items[0].fields[2]);
+                try std.testing.expect(rulesEqual(store.rules.items[0], enforcer.policies.items[0]));
+                return err;
+            };
+            try std.testing.expect(changed);
+            try std.testing.expectEqualStrings("new", store.rules.items[0].fields[2]);
+            try std.testing.expect(rulesEqual(store.rules.items[0], enforcer.policies.items[0]));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Trial.run, .{});
 }

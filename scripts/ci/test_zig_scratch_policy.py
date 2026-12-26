@@ -3361,6 +3361,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         ):
             position = publish.index(operation, position) + len(operation)
 
+    def test_row_filter_replacement_has_one_durable_commit(self):
+        manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
+        setter = function_flow(manager, "setSubjectRowFilterUnlocked")
+        self.assertIn("self.enforcer.setNamedPolicy(", setter)
+        self.assertNotIn("removeFilteredNamedPolicy(", setter)
+        adapter = (ROOT / "antfly/src/usermgr/storage_adapter.zig").read_text()
+        replace = function_flow(adapter, "replacePolicy")
+        self.assertEqual(replace.count("txn.commit()"), 1)
+        position = 0
+        for operation in (
+            "txn=tryself.store.beginWrite()",
+            "txn.get(casbin_namespace,old)",
+            "txn.delete(casbin_namespace,old)",
+            "txn.put(casbin_namespace,new,",
+            "txn.commit()",
+        ):
+            position = replace.index(operation, position) + len(operation)
+        self.assertIn("rowFilterFields(", function_flow(adapter, "ruleFromKey"))
+        contract = (ROOT / "antfly/src/usermgr/portable_seed_contract.zig").read_text()
+        self.assertIn("rowFilterFields(", function_flow(contract, "observe"))
+
     def test_ha_absent_key_retries_require_standby_confirmation(self):
         manager = (ROOT / "antfly-embedded/src/usermgr/user_manager.zig").read_text()
         delete = function_flow(

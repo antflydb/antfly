@@ -2689,8 +2689,10 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
     api.create_table(
         "docs", {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
     )
-    row = {"body": os.urandom(24).hex()}
-    api.batch_write("docs", {"inserts": {"old": row}})
+    rows = {
+        name: {"body": os.urandom(24).hex(), "tenant": name} for name in ("old", "new")
+    }
+    api.batch_write("docs", {"inserts": rows, "sync_level": "full_index"})
     user = "/auth/v1/users/fixture-reader"
     api.post(
         user,
@@ -2701,26 +2703,36 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
             ],
         },
     )
+    policy = f"{user}/row-filters/docs"
+    api.put(policy, {"term": {"tenant": "old"}})
     key = api.post(f"{user}/api-keys", {"name": "released"})
     bearer = f"Bearer {key['encoded']}"
 
-    def check_read():
+    def check_read(visible, hidden):
         api.s.headers["Authorization"] = bearer
         assert api.get("/auth/v1/me")["username"] == "fixture-reader"
-        assert api.lookup_key("docs", "old") == row
+        assert api.lookup_key("docs", visible) == rows[visible]
+        rejected = api.request_raw("GET", lookup_key_path("docs", hidden))
+        assert rejected.status_code == 404
+        assert rows[hidden]["body"] not in rejected.text
         denied = api.request_raw(
-            "POST", "/tables/docs/batch", json={"inserts": {"new": row}}
+            "POST", "/tables/docs/batch", json={"inserts": {"forbidden": rows[visible]}}
         )
         assert denied.status_code == 403
 
-    check_read()
+    check_read("old", "new")
     node.stop()
     monkeypatch.delenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")
     node.binary = current
-    for _ in range(2):
-        node.start(standalone_setup=True)
-        check_read()
-        node.stop()
+    node.start(standalone_setup=True)
+    check_read("old", "new")
+    _as(api, "admin", password)
+    api.put(policy, {"term": {"tenant": "new"}})
+    check_read("new", "old")
+    node.stop()
+    node.start(standalone_setup=True)
+    check_read("new", "old")
+    node.stop()
 
     node.start(standalone_setup=True)
     _as(api, "admin", password)
@@ -2731,7 +2743,7 @@ def test_released_auth_store_upgrade(pinned_plaintext_writer, ha_cluster, monkey
     node.start(standalone_setup=True)
     assert api.request_raw("GET", "/auth/v1/me").status_code == 401
     _as(api, "admin", password)
-    assert api.lookup_key("docs", "old") == row
+    assert api.lookup_key("docs", "old") == rows["old"]
 
 
 def test_released_plaintext_standby_verifier_upgrade(
