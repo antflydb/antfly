@@ -1612,7 +1612,12 @@ grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
 
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
-candidate generation. One page can have multiple reasons. Investigate
+candidate generation. One page can have multiple reasons. A preserved v3
+window with a complete list of terminal OCR failures reports `failed_ocr`
+on each affected page alongside any literal differences. Repair those
+failures before reviewing the window. The queue still checks the other
+pages against both baselines. Inconsistent manifests, retryable failures
+or changed sources invalidate the entire window. Investigate
 `unverified_record` against the source and both manifests. Only an ending
 summary with the publication hash means traversal finished. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification

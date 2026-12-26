@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
 )
@@ -42,7 +43,22 @@ type literalBaseline struct {
 	failures     int
 }
 
-func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (*literalBaseline, error) {
+// Only diagnostic scans supply this sink. Newly failed pages stay fatal
+// for qualification, partial publication and review decisions.
+type failureReport struct {
+	pages []int
+	add   func(page int, reason string)
+}
+
+func (r *failureReport) includes(page int) bool {
+	if r == nil || r.add == nil {
+		return false
+	}
+	_, found := slices.BinarySearch(r.pages, page)
+	return found
+}
+
+func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
 	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", ref.endpoint, nil)
 	if err != nil {
@@ -62,8 +78,10 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	if err != nil {
 		return nil, fmt.Errorf("%s: compare %s: %w", record.ID, name, err)
 	}
-	if len(diff.NewlyFailed) > 0 {
-		return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, diff.NewlyFailed[0])
+	for _, page := range diff.NewlyFailed {
+		if !report.includes(page) {
+			return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, page)
+		}
 	}
 	old, err := ref.snapshot.baseline()
 	if err != nil {
@@ -134,23 +152,26 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // The staged migration compares against both generations, even when the
 // alias points at only one. A proof includes BOTH manifest and page hashes.
 // No text or model output from a sibling is ever copied into the candidate.
-type comparisonSet struct{ primary, secondary *literalBaseline }
+type comparisonSet struct {
+	report             *failureReport
+	primary, secondary *literalBaseline
+}
 
-func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (comparisonSet, error) {
-	var set comparisonSet
+func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (comparisonSet, error) {
+	set := comparisonSet{report: report}
 	var err error
 	if record.unitsArtifact == correctedUnits {
 		if name != "" && name != corpusUnits && name != secondaryUnits {
 			return set, fmt.Errorf("expected v1 or v2 before v3_preserved")
 		}
 		name = corpusUnits
-		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate)
+		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report)
 		if err != nil {
 			return set, err
 		}
 	}
 	if name != "" {
-		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate)
+		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report)
 	}
 	return set, err
 }
