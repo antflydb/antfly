@@ -2067,13 +2067,14 @@ pub fn residentA4bHd72VisionDefaults(self: *const CudaCompute) bool {
 }
 
 /// Whether the projector's weights stay on the device between media
-/// requests (one copy, model constants keyed by projector and layout). The
-/// resident A4B runtime keeps them by default: without them every image
-/// request uploaded the 1.1 GB tower again (GB10: about 700 ms of a 1.27 s
-/// first token). `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY` decides either
-/// way; models with a native plan keep them regardless.
+/// requests: one copy, held as backend model constants keyed by projector
+/// and layout, so a planned forward and the eager ops reach the same copy.
+/// On by default for every Gemma 4 model: without it each A4B image request
+/// uploaded the 1.1 GB tower again (GB10: about 700 ms of a 1.27 s first
+/// token). `ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY=0` turns it off for
+/// models without a native plan; models with one keep it regardless.
 pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY", residentA4bHd72VisionDefaults(self));
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY", self.capability_profile == .gemma4);
 }
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
