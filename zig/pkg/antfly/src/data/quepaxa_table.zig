@@ -4492,6 +4492,40 @@ test "QuePaxa resumes committed restore pages after writer contention" {
     try std.testing.expectError(error.RestoreStagingProgressChanged, finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
 }
 
+test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {
+    const Probe = struct {
+        stopped: std.atomic.Value(bool) = .init(true),
+        calls: usize = 0,
+
+        fn finish(self: *@This()) !u64 {
+            self.calls += 1;
+            self.stopped.store(true, .release);
+            return 17;
+        }
+    };
+    var probe: Probe = .{};
+    var budget = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io);
+    var wait: ConsensusWait = .{ .io = std.testing.io, .clock = budget, .cancellation = .fromAtomic(&probe.stopped) };
+    var dispatched = false;
+    try std.testing.expectError(error.Canceled, wait.runTracked(.admission, Probe.finish, .{&probe}, &dispatched));
+    try std.testing.expect(!dispatched);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+
+    probe.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, wait.runTracked(.admission, Probe.finish, .{&probe}, &dispatched));
+    try std.testing.expect(dispatched);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+
+    wait.cancellation = .none;
+    budget.cancellation = .fromAtomic(&probe.stopped);
+    wait.clock = budget;
+    probe.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, wait.run(.admission, Probe.finish, .{&probe}));
+    probe.stopped.store(false, .release);
+    try std.testing.expectEqual(@as(u64, 17), try wait.run(.row, Probe.finish, .{&probe}));
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
+}
+
 test "QuePaxa slot admission distinguishes canceled lock waits from uncertain votes and completed decisions" {
     const Fixture = struct {
         released: std.Io.Event = .unset,
@@ -4588,6 +4622,9 @@ const ConsensusWait = struct {
             }
         };
         const io = self.io;
+        // An already completed task skips the wait loop. Check admission
+        // on both sides of discovery, including a peer that never blocks.
+        if (phase == .admission) _ = try self.nextWait();
         var done: std.Io.Event = .unset;
         var task = io.concurrent(Task.run, .{ io, args, &done }) catch return error.PreDispatchDecisionAdmissionUnavailable;
         if (dispatched) |flag| flag.* = true;
@@ -4613,7 +4650,9 @@ const ConsensusWait = struct {
             if (self.write_position) |position| return unknownWriteOutcome(position.group, position.slot, .wait, err);
             return error.RaftBatchWriteOutcomeUnknown;
         }
-        return joined;
+        const result = try joined;
+        if (phase == .admission) _ = try self.nextWait();
+        return result;
     }
 
     fn wait(self: ConsensusWait, done: *std.Io.Event) !void {

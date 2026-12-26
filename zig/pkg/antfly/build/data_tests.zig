@@ -364,6 +364,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const runtime_check = b.step("antfly-data-runtime-check", "Type-check both data runtime test roots without linking");
     runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-source-check").?.step);
     runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-implementation-check").?.step);
+    const admission_tests = b.addTest(.{
+        .root_module = lib_data_runtime_tests.object.root_module,
+        .filters = &.{"QuePaxa slot admission distinguishes"},
+        .test_runner = lib_data_runtime_tests.object.test_runner,
+    });
+    b.step("quepaxa-admission-test", "Verify cancellation and decision boundaries without a mounted storage engine")
+        .dependOn(&b.addRunArtifact(admission_tests).step);
     const run_lib_data_runtime_tests = @import("linked_tests.zig").runPair(b, lib_data_runtime_tests, implementation_tests);
     const lib_data_runtime_test_step = b.step("antfly-data-runtime-test", "Run focused data runtime tests");
     lib_data_runtime_test_step.dependOn(&run_lib_data_runtime_tests.step);
