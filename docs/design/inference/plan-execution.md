@@ -7979,6 +7979,291 @@ of the reference PyTorch environment) and the vLLM server at
   models.
 - Decider past 40,000 tokens (`InvalidTensorShape` at 65,536 and 131,072).
 
+## Attention at depth on the GB10 without cuDNN, 2026-12-25
+
+Three models were behind their fastest reference at depth for one reason:
+attention read its keys and values more often than it had to, or held
+every score. Same GB10 (glowworm), shared with other tenants; ReleaseFast
+`-Dstrip=true` CUDA builds (one binary built from 79658756aa; each fix
+has a switch, so "before" is the same binary with the switch off) and
+standalone `nvcc -arch=sm_121` harnesses for the kernels. Medians;
+"measured" rows ran in this session, "earlier" rows are copied from the
+sections above and say so. None of the three needs cuDNN.
+
+### Gemma 4 decode: a CTA per KV head
+
+What failed: past 31,771 tokens a decode step was 1.09 to 1.45 times
+llama.cpp's, the global layers' split attention reaching 128 GB/s on A4B
+and E2B (eight query heads a KV head) and 190 on E4B (four).
+
+Verified cause (the section above): the split stage-one kernel runs a CTA
+per query head, so each key and value row leaves device memory once for
+every query head of its KV head. The grouped tensor-core prototype
+(`wip-group-mma-decode`) read each row once but stalled at 145 GB/s on
+three barriers a 64-key tile and two-byte value gathers, and rounded the
+query and probabilities to F16.
+
+Fix: `antfly_gqa_attention_decode_f16_staged_group_stage1_f32`, a CTA per
+KV head and chunk. It copies each tile of keys and values (8 KiB of each:
+8 rows at width 512, 16 at 256) into shared memory with 16-byte
+`cp.async`, two tiles in flight and one barrier a tile, and every query
+head of the KV head reads the tile there: a warp per query head (or
+8 / group warps, splitting the tile's keys, merged in warp order). A lane
+keeps eight contiguous dimensions of the F32 query and of the F32
+accumulator per 256; scores are F32 products reduced by a fixed butterfly,
+the online softmax runs a tile at a time in F32 and the probabilities stay
+F32. It writes the split partials of the per-head kernel, so stage two,
+the chunk geometry and the workspace are unchanged: no extra memory. It is
+selected for two, four or eight query heads a KV head of width 256 or 512
+when the grid has at least 16 CTAs (E2B's windowed layer and an E2B
+request under 1,024 tokens keep the per-head grid of 64), on SM 8.0 and
+up. `ANTFLY_INFERENCE_CUDA_F16_STAGED_GROUP_DECODE=0` restores the
+per-head kernel.
+
+Stage one alone, standalone harness (the per-head kernel's copy, this
+kernel, a host F64 reference over shuffled pages; 30 launches under the
+GPU lock, device otherwise idle, measured). GB/s counts each key and value
+byte once:
+
+| Shape | Keys | Per head ms (GB/s) | Staged ms (GB/s) | Speedup | Max error vs F64, per head / staged |
+|---|---:|---:|---:|---:|---|
+| A4B global (16 on 2, 512) | 262,005 | 8.38 (128) | 4.49 (239) | 1.87 | 3.3e-7 / 4.6e-7 |
+| A4B global | 130,905 | 4.21 (127) | 2.27 (236) | 1.85 | 6.2e-7 / 9.2e-7 |
+| A4B global | 63,515 | 2.08 (125) | 1.09 (240) | 1.92 | 5.1e-7 / 7.8e-7 |
+| A4B global | 31,775 | 1.02 (128) | 0.52 (249) | 1.94 | 5.1e-7 / 5.3e-7 |
+| A4B global | 3,485 | 0.075 (189) | 0.043 (331) | 1.75 | 8.0e-7 / 9.1e-7 |
+| E2B global (8 on 1, 512) | 130,901 | 2.24 (120) | 1.12 (239) | 1.99 | 1.2e-7 / 1.2e-7 |
+| E2B global | 63,511 | 1.09 (119) | 0.51 (254) | 2.13 | 1.1e-7 / 2.0e-7 |
+| E2B global | 801 (8 CTAs) | 0.021 (80) | 0.031 (53) | 0.67 | 4.8e-7 / 5.0e-7 |
+| E4B global (8 on 2, 512) | 130,901 | 2.85 (188) | 2.25 (238) | 1.27 | 8.9e-8 / 1.0e-7 |
+| E4B global | 63,511 | 1.40 (186) | 1.07 (242) | 1.30 | 5.3e-7 / 5.8e-7 |
+| A4B sliding (16 on 8, 256) | 262,005 | 0.014 | 0.010 | 1.40 | 6.2e-7 / 6.0e-7 |
+| E2B sliding (8 on 1, 256, 8 CTAs) | 130,901 | 0.010 | 0.012 | 0.86 | 5.1e-7 / 6.6e-7 |
+| E4B sliding (8 on 2, 256) | 130,901 | 0.010 | 0.008 | 1.26 | 5.4e-7 / 3.5e-7 |
+
+The two rows under 1.0 are the grids the selection leaves on the per-head
+kernel. A4B's five global layers at 262,005 keys go from 42 to about
+22 ms of the step (inferred from the 8.4 ms a layer measured above);
+llama.cpp's whole depth cost there is 26 ms. Variants tried in the same
+harness: three stages of 8 KiB, four of 4 KiB and six of 4 KiB measured
+within 2% of two stages of 8 KiB (kept: 32 KiB of shared memory, three CTAs
+an SM).
+
+Served, `depth_bench.py` as in the section above (65 greedy tokens a
+request, warm servers, llama.cpp v1.2.0 at `-c` the window). Each row ran
+this build, llama.cpp, this build with the switch off and this build again
+in one session (two of ours and one of each other arm past 3,485 tokens,
+six, three and six at 81 to 3,485); decode ms a token, measured. The other
+tenant held 0 to 76% of the GPU (the last column, ours / llama.cpp), so
+compare within a row:
+
+| Model | Prompt tokens | Staged | Per head (switch off) | llama.cpp | Others' share |
+|---|---:|---:|---:|---:|---|
+| A4B | 81 | **12.10** | 12.21 | 12.99 | 16-51 / 24-62 |
+| A4B | 817 | 12.93 | **12.83** | 13.90 | 49-58 / 70-73 |
+| A4B | 3,485 | **13.19** | 13.46 | 14.49 | 52-65 / 70-76 |
+| A4B | 31,775 | **16.10** | 18.09 | 16.97 | 4-54 / 53 |
+| A4B | 63,515 | **18.70** | 23.04 | 20.23 | 1-26 / 25 |
+| A4B | 130,905 | **25.02** | 34.28 | 26.08 | 0-9 / 9 |
+| A4B | 262,005 | **37.26** | 56.40 | 38.16 | 0-3 / 3 |
+| E2B | 3,481 | **8.00** | 8.29 | 8.77 | 1-27 / 5-22 |
+| E2B | 31,771 | **10.03** | 11.57 | 10.78 | 0-40 / 21 |
+| E2B | 63,511 | **12.02** | 15.21 | 12.68 | 36-76 / 73 |
+| E2B | 130,901 | **16.54** | 23.43 | 16.92 | 10-34 / 37 |
+| E4B | 3,481 | **14.47** | 14.55 | 15.52 | 2-53 / 13-43 |
+| E4B | 31,771 | **18.75** | 19.39 | 19.93 | 2-72 / 46 |
+| E4B | 63,511 | **22.91** | 23.86 | 25.96 | 20-55 / 41 |
+| E4B | 130,901 | **30.74** | 35.47 | 34.73 | 0-13 / 12 |
+
+Decode is ahead of llama.cpp at every depth on all three models (the
+817-token A4B row is level with the switch off, within the host's order
+effect). Before, it was 1.04 to 1.45 times llama.cpp's past 31,771 tokens.
+Device memory is the same with the switch on and off (A4B 21,699 against
+21,547 MiB at 262,005 tokens, E2B 3,053 and E4B 6,363 at 130,901; llama.cpp
+19,881, 2,623 and 5,345): the kernel writes the same partials into the same
+workspace. Prefill is unchanged (A4B's whole request at 262,005 tokens is
+266.9 s against llama.cpp's 239.6, its prefill 264.5 against 237.2): that
+is the open prefill item below. A first A4B run at 3,485 tokens read 17.57
+against 15.87 ms with the other tenant at 34 to 49% during ours; the
+six-request rerun above is level.
+
+Outputs (`validate_llama.py`, 64 greedy tokens from our prompt ids,
+llama.cpp fed the same ids; "per head" is the same server with the switch
+off):
+
+| Model | Prompt tokens | Staged against llama.cpp | Staged against per head |
+|---|---:|---|---|
+| A4B | 395 | same to 54, end-of-turn | 64 of 64 |
+| A4B | 31,767 | same to 61, end-of-turn | 64 of 64 |
+| A4B | 130,897 | differs at 50, margin 0.22 | differs at 50 (per head: same as llama.cpp to 58, end-of-turn) |
+| A4B | 261,997 | same to 58, end-of-turn | 64 of 64 |
+| E2B | 391 | 64 of 64 | 64 of 64 |
+| E2B | 31,763 | 64 of 64 | 64 of 64 |
+| E2B | 130,893 | same to 63, end-of-turn | 64 of 64 |
+| E4B | 391 | 64 of 64 (per head differs at 10, margin 0.076) | differs at 10 |
+| E4B | 31,763 | same to 62, end-of-turn | 64 of 64 |
+| E4B | 130,893 | differs at 53, margin 0.174 (as before) | 64 of 64 |
+
+First-token top 1 and top 5 agree with llama.cpp on every row (the first
+token comes from prefill). The two moved tokens are near-ties (logit
+margins 0.22 and 0.076) moved by the order of F32 sums: one now matches
+llama.cpp where the per-head kernel did not, the other the reverse. The
+kernel's error against F64 is under 1e-6 in the table above.
+
+### DiffusionGemma prefill: the Gemma 4 flash kernels
+
+What failed: DiffusionGemma's prompt attention materialized every score
+(`attendRows`: BF16 products, an F32 score plane, softmax, BF16
+probabilities), 3.5 to 19 times vLLM's request from 3,480 tokens.
+
+Cause: DiffusionGemma is A4B's attention geometry (sixteen query heads;
+width 256 on eight KV heads with a 1,024-key window, width 512 on two with
+none; QK scale one) and the backend's dense GQA attention, tried before,
+did not reach the 16-head flash kernels: those are selected only under
+`q16_flash_prefill`, which the Gemma 4 family sets and DiffusionGemma's
+session never did, so the dense route took a slower paged kernel (the
+121 s request above).
+
+Fix, no new kernel: `cuda_compute.headMajorCausalFlashAttention` copies
+the joined keys and values once to token-major F16 rows (16-row pages,
+identity table, the last page's tail zeroed), the query rows to
+token-major F32 scaled by the model's scale times sqrt(width) (the kernels
+divide by sqrt(width)), and launches the 16-head flash kernels on packets
+of at most 2,048 query rows (their largest), checking before any launch
+that every packet takes a flash kernel. DiffusionGemma's text prompts
+attend through it from 512 rows (`flashTextAttention`; the result is
+published at the BF16 boundary the materialized product published);
+shorter prompts, image prompts (bidirectional image spans) and the
+refinement passes keep the materialized path.
+`ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_TEXT_ATTENTION=0` restores it. The
+transient memory is the F16 copies (at 119,630 tokens 0.49 GB on a global
+layer) where the materialized blocks held up to 4 GiB.
+
+The kernels are the ones validated against F64 past 4,096 keys above
+(1.1e-4 to 1.5e-3 on the global geometry, under 7.3e-6 on the windowed
+one). A device test compares the adapter with an F64 oracle on both
+geometries, two packets after a prefix (a windowed prefix of 1,023 keys, as
+a trimmed cache leaves it) and a single 600-row packet: within the
+kernels' bound (4e-3).
+
+Served requests (`diffusion_depth.sh ours`, 512 tokens with end-of-turn
+ignored, warm servers: a 122-token request first; one binary, the flash
+path on and off; the other tenant at 0%; ms; vLLM is the earlier
+session's):
+
+| Prompt tokens | Flash text attention | Materialized (switch off) | Resident path (earlier) | vLLM (earlier) |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,480 | 8,408 (median of 3) | 17,675 | 17,729 | **3,265** |
+| 31,770 | 57,396 | 164,180 | 177,034 | **24,103** |
+| 63,510 | 163,606 | not run | not run | not run |
+| 119,630 | 319,937, empty output | 1,728,292, empty output | 1,735,206 | **92,926** |
+
+Device MiB peaks (measured): 53,185 against 53,859 at 3,480 tokens,
+60,837 against 59,091 at 31,770, 67,142 against 65,991 at 119,630 (flash
+against materialized): within 3% either way, so the F16 copies cost about
+what the score blocks did; vLLM's derived use is the earlier 52,757 to
+56,661.
+
+- Prefill attention is no longer the quadratic term: 2.1 times faster at
+  3,480 tokens, 2.9 at 31,770 and 5.4 at 119,630. DiffusionGemma is still
+  2.6 times vLLM at 3,480 tokens and 2.4 at 31,770: the request is now the
+  rest of prefill (63,510 tokens took 154 s to its first block against
+  54 s at 31,770) and the refinement passes, whose canvas attention over
+  the whole prefix stays materialized (the decode column grows from 2.8 ms
+  a token at 3,480 to 18.2 at 63,510).
+- **119,630 tokens produce no text on this build with either path**: the
+  server reports 512 completion tokens and streams none. The earlier
+  section's run of the same prompt wrote the expected summary, so this is a
+  regression between that build and 920974eb32 or in the run's
+  conditions, and it is not the flash path. Not investigated.
+
+### Decider: an unmasked flash kernel for width 256
+
+What failed: Decider past 8,192 tokens was 2.0 times PyTorch's graph at
+16,384 tokens without cuDNN and 4.5 times at 38,912, because a square
+segment without cuDNN took the dense tiles (an N^2 score plane by KV head),
+and cuDNN's SM80 kernel (37 TFLOPS) declined at 32,768 tokens.
+
+Fix: `unmasked_gqa_flash.cu`, an unmasked grouped-query flash kernel for
+width 256 (token-major F32 queries, F16 keys and values, F32 output). A
+CTA takes 64 query rows of one head on four warps, stages 32-key tiles of
+keys and values with `cp.async` (two in flight, rows padded to 264 halves
+so a warp's eight key rows hit distinct banks) and runs both products on
+`m16n8k16` steps with F16 operands and F32 accumulation; the probabilities
+go from the score accumulators to the value product in registers (F16 once
+a tile), and the values through `ldmatrix.trans`. The softmax keeps F32
+row maxima and sums and divides at the end. It ships as PTX for compute
+8.0 built with CUDA 13.0 (`unmasked_gqa_flash.ptx`, source hash checked by
+a test), so it does not touch the kernel images. GLiDE's square segments
+take it before the cuDNN graph and the dense tiles (the segment's keys and
+values rounded once to F16); `ANTFLY_GLIDE_CUDA_FLASH_ATTENTION=0` restores
+the old order.
+
+Standalone (Decider's sixteen query heads on four KV heads, random
+inputs, F64 reference on sampled rows, device idle, measured):
+
+| Tokens | ms a call | TFLOPS | Max error vs F64 |
+|---:|---:|---:|---|
+| 2,048 | 1.30 | 52.9 | 3.8e-5 |
+| 16,384 | 67.3 | 65.4 | 1.4e-5 |
+| 38,912 | 375.1 | 66.1 | 8.3e-6 |
+
+cuDNN's `sm80_flash_fprop_wmma_f16` took 121 ms a call at 16,384 tokens
+(earlier, about 37 TFLOPS).
+
+The Decider benchmark (`decider_reference.sh`, ReleaseFast
+`test-decider-cuda`, three samples a case, the parity check before
+timing; ours with the kernel, without it, PyTorch's graph, ours again, in
+one session; the release build of the server compiled on the host's CPUs
+during the first ours run at 8,192 and 16,384 tokens, other tenants' GPU
+share 0%; measured):
+
+| Tokens | Ours, flash | Ours, without (dense tiles) | PyTorch graph | Flips (ours / PyTorch) | Device MiB, ours / PyTorch |
+|---:|---:|---:|---:|---|---|
+| 8,192 | **1,140** (1,153 again) | 1,440 | 1,228 | 0 / 0 | 10,721 / 10,652 |
+| 16,384 | 3,615 (3,443 again) | 5,345 | **2,644** | 0 / 0 | 11,567 / 12,118 |
+| 38,912 | 19,266 (17,786 again) | 38,969 | **7,391** | 0 / 0 | 14,314 / 16,244 |
+
+Largest probability difference against the eager oracle with the kernel:
+0.0062, 0.0116 and 0.0050 (without: 0.0055, 0.0111; PyTorch's graph
+0.0097, 0.0052 and 0.0159). Ahead of PyTorch at 8,192 tokens and under its
+memory at every depth; still behind past it, and not for attention: an
+nsys profile of one 38,912-token request (the whole test binary, seven
+forwards) gives 3.2 s a forward to the flash kernel, 3.7 s to cuBLASLt's
+`nvjet` GEMMs over about 24,000 launches a forward, 0.5 s to the F16
+conversions and about 8 s outside kernels. The superlinear growth from
+16,384 to 38,912 tokens (3.1 to about 16 s outside attention) was not
+attributed further.
+
+### Not done (this section)
+
+- **Gemma 4 prefill at depth** (1.03 to 1.14 times llama.cpp past 31,771
+  tokens) was not worked on: the flash prefill block still serves one query
+  head.
+- **Decider past 16,384 tokens**: 1.30 to 1.37 times PyTorch at 16,384 and
+  2.4 to 2.6 at 38,912, now in the GEMM launches and host gaps above, not
+  attention. Past 40,000 tokens is still refused (`InvalidTensorShape`
+  after admission at 65,536); that check is not in the attention path (the
+  GLiDE attention entry checks return `InvalidShape`) and was not found.
+- **Gemma 4 decode at short depth on E2B**: an 801-key global layer and the
+  windowed layers stay on the per-head kernel (fewer than 16 CTAs).
+- **DiffusionGemma** is 2.4 to 2.6 times vLLM at 3,480 and 31,770 tokens
+  (now the rest of prefill and the materialized canvas attention of the
+  refinement passes), and produces no text at 119,630 tokens with either
+  attention path (above).
+
+Tests (Debug, GB10): the filtered run of the new tests (staged decode
+against F64 at seven geometries and depths, the head-major flash adapter
+against F64 on both geometries, the GLiDE square-segment flash against F64,
+the selection, PTX source hash and Q4 evidence tests) passed 51 of 52, the
+skip the cuDNN-only Decider test (no cuDNN on the host). The unfiltered
+`zig build test-embeddinggemma2` on 9df4db00f0: 10,834 selected, 9,405
+passed, 1,427 skipped, 2 failed, both the known host failures ("Native tiled
+paged prefill selects strict F32 or a smaller workspace when required",
+"Native aligned source F32 linear borrows weights with unchanged blocked
+output"). The kernel images changed (the staged stage one), and the four Q4
+receipts were re-bound with the strict SASS comparison exiting 0.
+
 ## Not done
 
 
