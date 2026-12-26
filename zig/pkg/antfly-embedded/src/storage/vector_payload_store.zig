@@ -655,13 +655,27 @@ pub const Store = struct {
     };
 
     fn sourceAuthorityDigest(self: *Store) !payload.Digest {
-        const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "CURRENT" });
-        defer self.alloc.free(path);
-        const current = try self.opened.store.storage.readFileAlloc(self.alloc, path, 4 * 1024 * 1024);
-        defer self.alloc.free(current);
+        const store = &self.opened.store;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(current);
-        for ([_]u64{ self.opened.store.wal_generation, self.opened.store.wal_committed_bytes, self.opened.store.last_committed_batch orelse 0, self.opened.store.covered_source_sequence }) |value| {
+        if (store.directoryScope() != null) {
+            // A cold writer republishes CURRENT after syncing a recovered WAL
+            // suffix. Bind the receipt to the authenticated view at the actual
+            // committed boundary so resealing the same cut preserves it.
+            var manifest = store.manifest orelse return error.MissingVectorPayloadStore;
+            manifest.wal_committed_bytes = store.wal_committed_bytes;
+            const current = try manifest.encodeAlloc(self.alloc);
+            defer self.alloc.free(current);
+            defer std.crypto.secureZero(u8, current);
+            hash.update(current);
+        } else {
+            // Preserve the existing receipt identity for ordinary stores.
+            const path = try std.fs.path.join(self.alloc, &.{ store.root_dir, "CURRENT" });
+            defer self.alloc.free(path);
+            const current = try store.storage.readFileAlloc(self.alloc, path, 4 * 1024 * 1024);
+            defer self.alloc.free(current);
+            hash.update(current);
+        }
+        for ([_]u64{ store.wal_generation, store.wal_committed_bytes, store.last_committed_batch orelse 0, store.covered_source_sequence }) |value| {
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, value, .little);
             hash.update(&bytes);
@@ -3035,9 +3049,11 @@ pub const Store = struct {
         if (self.marking != null) return self.advanceMarkingLocked(@max(1, budget_bytes));
         return self.startMarkingWithPolicyLocked(primary, background) catch |err| switch (err) {
             // Setup has released every temporary snapshot before we defer.
-            // A budget rejection is scheduling pressure; backing allocation
-            // failures and durable I/O errors still propagate to the caller.
-            error.CollectionWorkspaceUnavailable => {
+            // A fenced ANN manifest cannot prove which payloads are live.
+            // Defer the whole mark until primary replay rebuilds the index,
+            // just as we do when the mark cannot obtain its workspace.
+            // Backing allocation failures and durable I/O errors propagate.
+            error.VectorBlockPrimaryRebuildRequired, error.CollectionWorkspaceUnavailable => {
                 self.stats.collection_deferrals += 1;
                 return false;
             },
@@ -4702,6 +4718,46 @@ fn testAnnReferenceLeases(published: bool) !void {
         try std.testing.expectEqual(@as(u64, 71), bound_old.revision);
         try std.testing.expectEqualSlices(f32, &vector, try bound_old.decodeExactInto(&scratch));
     }
+}
+
+test "source vector payloads defer collection until a fenced ANN generation is rebuilt" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var backend = @import("mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var raw = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer raw.deinit();
+    var primary = try @import("docstore.zig").DocStore.openRuntime(alloc, &raw);
+    defer primary.close();
+    var source = try Store.open(alloc, memory.storage(), "/source-rebuild", false);
+    defer source.deinit();
+    const root = "/ann-rebuild";
+    source.ann_reference_root = try alloc.dupe(u8, root);
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const ref = try payload.Reference.forArtifact("orphan", artifact);
+    try Store.prepare(&source, &.{.{ .reference = ref, .artifact = artifact }});
+    {
+        var ann = try native.Store.open(alloc, memory.storage(), root);
+        defer ann.deinit();
+        try ann.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .artifact_reference });
+    }
+    try native.Store.requirePrimaryRebuild(alloc, memory.storage(), root, null);
+    // During crash recovery the maintenance drain can run ahead of ANN repair.
+    // Neither caller may treat an unreadable projection as an empty live set.
+    try std.testing.expect(!try source.collectBackgroundStepDeferredMark(&raw, 4096));
+    try std.testing.expect(!try source.collect(&raw));
+    try std.testing.expectEqual(2, source.stats.collection_deferrals);
+    try std.testing.expect(!source.collectionPending());
+    try std.testing.expectEqual(1, source.stats.retained_payloads);
+    {
+        var repair = try native.Store.openRepairWriter(alloc, memory.storage(), root, null);
+        defer repair.deinit();
+        _ = try repair.buildBaseFromArtifacts(&primary, 2, 0, .{ .shard_count = 2, .encoding = .artifact_reference });
+    }
+    try std.testing.expect(try source.collectStep(&raw, std.math.maxInt(u64)));
+    try std.testing.expectEqual(0, source.stats.retained_payloads);
 }
 
 test "source vector payloads collection retains lagging durable ANN versions and old query leases" {
@@ -8516,7 +8572,9 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
         try std.testing.expect(budget < 1024 * 1024);
         budget = 0;
         _ = try live.sealQuerySnapshot(io, sealed, &budget, .none);
+        try live.saveCheckpointReceipt(null, null);
         refs[2] = try Put.commit(a, &live, key, third);
+        try std.testing.expect(!try live.loadCheckpointReceipt());
         try live.saveCheckpointReceipt(null, null);
         try std.testing.expect(try live.loadCheckpointReceipt());
         try live.establishGarbageDeadline();
@@ -8566,6 +8624,7 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     }
     var cold = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
     defer cold.deinit();
+    try std.testing.expectEqual(1, cold.stats.checkpoint_inventory_restores);
     try Put.check(a, &cold, key, refs[2], third);
     try std.testing.expect(try cold.loadCheckpointReceipt());
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
