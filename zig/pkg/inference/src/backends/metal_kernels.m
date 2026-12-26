@@ -1868,9 +1868,21 @@ typedef struct {
     uint64_t hits;
 } antfly_metal_retained_pool;
 
+// How a greedy step scores a Q6_K vocabulary head. Both are exact.
+typedef enum {
+    ANTFLY_METAL_Q6_SCREEN_UNRESOLVED = 0,
+    // Every row scored from the checkpoint's blocks.
+    ANTFLY_METAL_Q6_SCREEN_OFF,
+    // Rows screened by a Q4_0 copy of the head (0.69 of its size, 216 MB for
+    // E2B and 360 for E4B), built at the first greedy step, then the rows
+    // that can still win rescored. Opt-in: ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4.
+    ANTFLY_METAL_Q6_SCREEN_Q4_PROXY,
+} antfly_metal_q6_screen_mode;
+
 typedef struct {
     id<MTLComputePipelineState> pack, seed, refine, survivors;
     id<MTLBuffer> source, proxy, bounds, limits, survivor_counts;
+    antfly_metal_q6_screen_mode mode;
     uint64_t traced_tokens;
     bool trace, trace_print;
     id<MTLCommandBuffer> preparation;
@@ -50600,6 +50612,19 @@ static int antfly_metal_encode_argmax_logits_suppress_on_encoder(
     return antfly_metal_encode_argmax_logits_suppress_on_encoder_at(runtime, encoder, logits_buffer, logits_offset, out_dim, suppress_buffer, suppress_count, 0, 0, failure_code);
 }
 
+static antfly_metal_q6_screen_mode antfly_metal_q6_screen_mode_from_env(void) {
+    const char *setting = getenv("ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN");
+    return setting != NULL && strcmp(setting, "q4") == 0 ? ANTFLY_METAL_Q6_SCREEN_Q4_PROXY : ANTFLY_METAL_Q6_SCREEN_OFF;
+}
+
+// 0 follows the environment; 1 off, 2 the Q4_0 proxy. Takes effect at the
+// next greedy step.
+int antfly_metal_configure_q6_head_screen(antfly_metal_decode_runtime *runtime, int mode) {
+    if (runtime == NULL || mode < 0 || mode > 2) return -1;
+    runtime->q6_screen.mode = (antfly_metal_q6_screen_mode)mode;
+    return 0;
+}
+
 static int antfly_metal_encode_greedy_q6_projection(
     antfly_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer,
     id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *descriptor,
@@ -50607,10 +50632,12 @@ static int antfly_metal_encode_greedy_q6_projection(
 ) {
     const size_t width = descriptor->in_dim, vocab = descriptor->out_dim;
     antfly_metal_q6_screen *screen = &runtime->q6_screen;
+    if (screen->mode == ANTFLY_METAL_Q6_SCREEN_UNRESOLVED) screen->mode = antfly_metal_q6_screen_mode_from_env();
     id<MTLBuffer> proxy = screen->proxy;
     id<MTLBuffer> bounds = screen->bounds;
     id<MTLBuffer> limits = screen->limits;
-    if (descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
+    if (screen->mode != ANTFLY_METAL_Q6_SCREEN_Q4_PROXY ||
+        descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
         (width != 1536 && width != 2560) || vocab != 262144 || suppress_count > UINT32_MAX ||
         runtime->q6_k_reduce_pipeline == nil || runtime->q4_0_reduce_nr4_nsg4_pipeline == nil ||
         screen->pack == nil || screen->seed == nil ||
