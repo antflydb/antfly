@@ -5409,6 +5409,213 @@ past it", "metal executor only enables split KV policy for mixed local
 and global Gemma", "split decode attention reading a key head's rows
 once for its query heads keeps the wide stage's bits".
 
+### Gemma 4's Metal gaps against llama.cpp: memory at the limit, the K/V pair by KL divergence, A4B prefill, 2026-12-26
+
+stinkbug (M4 Max, 36 GB), llama.cpp 0da2b84 beside our builds in the
+same session, one server at a time. Rows of 13 requests, median of the
+last ten; context-limit rows one request. "Before" is the tree at
+5d7a12d0be, reproduced in the same build by its switches
+(`ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4`, the prompt's earlier chunk
+rows through `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS`). Footprint and
+peak are `footprint`'s phys_footprint after the phase and its peak; the
+same build's peak moved by up to 160 MB between two runs of the
+130,901-token request (E2B 1,609 and 1,766 MB, E4B 3,345 and 3,469), the
+released Metal memory macOS keeps counted for a while.
+
+**Peak memory at the context limit.** The greedy head's Q4_0 proxy (216
+MB for E2B, 360 for E4B) is a second copy of the Q6_K head, kept for the
+life of the runtime, and so is memory spent for speed. It is now opt-in
+(`ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4`); by default a greedy step
+scores the Q6_K head exhaustively, as llama.cpp does. The proxy's
+screen is exact either way, and every response hash below is the same
+with and without it. A screen that holds no copy was built and dropped:
+it scored each Q6_K value from its high two bits (82 of a block's 210
+bytes, in place) under the same Cauchy-Schwarz bound, but a midpoint
+four steps wide leaves a residual four times the proxy's, and the bound
+then keeps 220,000 of 262,144 rows for exact rescoring (the proxy keeps
+23 to 25, `ANTFLY_METAL_TRACE_Q6_SCREEN=1`): E2B's short request took 473
+ms against 411 and E4B's 858 against 763.
+
+Without the proxy E2B's peak at 130,901 tokens was 1,609 and 1,766 MB in
+two runs (1,819 before, llama.cpp 1,401) and E4B's 3,345 and 3,469
+(3,670, llama.cpp 2,751). What is left above llama.cpp is the prefill
+chunk's plan slots, sized by its rows. E2B and E4B now prefill prompts
+of 65,536 tokens and more in 512-row chunks
+(`idleChunkCeilingForPrompt`; below that E2B keeps 1,024 and E4B 1,536,
+and `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS` still overrides both).
+At 130,901 tokens, by chunk rows, without the proxy (ms; MB):
+
+| model, chunk rows | request | prefill | decode, 60-64 tokens | footprint / peak |
+| --- | ---: | ---: | ---: | --- |
+| E2B, 1,024 (before's rows) | 58,580 and 58,750 | 57,403 and 57,565 | 898 and 903 | 1,358 / 1,609 and 1,357 / 1,766 |
+| E2B, 512 | 63,427 | 62,231 | 906 | 1,237 / 1,519 |
+| E2B before (1,024, proxy) | 58,601 | | | 1,575 / 1,819 |
+| E2B llama.cpp (`-c 131072`, no projector) | 77,849 | | | 1,260 / 1,401 |
+| E4B, 1,536 (before's rows) | 124,264 and 124,314 | 122,658 and 122,710 | 1,313 | 3,122 / 3,469 and 3,266 / 3,345 |
+| E4B, 1,024 | 125,936 | 124,312 | 1,329 | 2,945 / 3,198 |
+| E4B, 512 | 132,138 | 130,520 | 1,312 | 2,893 / 2,933 |
+| E4B before (1,536, proxy) | 124,663 | | | 3,605 / 3,670 |
+| E4B llama.cpp | 142,318 | | | 2,615 / 2,751 |
+
+So at the limit the peak goes from 30% (E2B) and 33% (E4B) above
+llama.cpp's to 8% and 7% above it, and the request stays ahead of
+llama.cpp's by 19% and 7%; the 512-row chunks cost 8% and 6% of the
+prefill. The responses are the same at every chunk size and with and
+without the proxy. The 512-row rows were taken with the environment
+setting the rule now applies; llama.cpp was run as in the earlier limit
+rows, without `--mmproj` (with it llama.cpp's E2B peak is 2,426 MB).
+
+The final tree, with no setting (the rule chooses the 512-row chunks:
+255 chunks of 512 rows logged): E2B's 130,901-token request 63,291 ms
+(prefill 62,118, 64 tokens in 906), footprint 1,236 and peak 1,469 MB,
+4.9% above llama.cpp's; E4B's 133,220 ms (prefill 131,622, 60 tokens in
+1,314), 2,752 and 2,936 MB, 6.7% above. Both responses are the same as
+before and as llama.cpp's.
+
+The standing rows, the same build (milliseconds; peak MB):
+
+| request | default (exhaustive head) | Q4_0 proxy (opt-in) | llama.cpp | default against llama.cpp | peak: default, proxy, llama.cpp |
+| --- | --- | --- | --- | --- | --- |
+| E2B short (21 tokens, 64 out) | 424.0, 424.5 | 410.0, 411.5 | 473.0, 473.0 | 10% ahead | 621, 840, 1,384 |
+| E2B long (3,483, 64 out) | 953.0, 955.0 | 939.0, 941.0 | 975.5, 975.5 | 2.2% ahead | 968-1,029, 1,242-1,247, 1,917 |
+| E2B image (287, 32 out) | 420.5, 422.0 | 413.0, 415.0 | 423.5, 424.0 | 0.5% ahead | 1,191-1,407, 1,497, 1,998 |
+| E4B short | 786.0, 786.0 | 761.0, 764.0 | 780.0, 780.5 | **0.8% behind** | 693, 1,056, 1,546 |
+| E4B long | 2,415.5, 2,420.5 | 2,397.5, 2,401.0 | 2,455.5, 2,460.0 | 1.7% ahead | 1,599, 1,961, 3,041 |
+| E4B image | 681.0, 681.0 | 669.5, 670.0 | 686.0, 686.0 | 0.7% ahead | 1,683-1,699, 2,117, 3,185 |
+| A4B short (25, 64 out) | 693.0, 693.0 | 692.5, 691.5 | 695.0, 694.5 | level | 785, 785, 2,267 |
+| A4B long (3,487, 60 out) | 3,589.0, 3,590.0 | 3,589.0, 3,589.5 | 3,404.5, 3,400.5 | **5.5% behind** | 1,884, 1,884, 10 GB |
+| A4B image (291, 32 out) | 992.5, 992.0 | 989.5, 989.5 | 1,065.0, 1,065.0 | 7% ahead | 1,884, 1,884, 10 GB |
+
+A4B's head is 2,816 wide and never took the screen. Response hashes:
+the default's equal the proxy's on all nine rows, and llama.cpp's on
+E4B's three, E2B's image and A4B's long rows (the others differ the
+same way they did before). The exhaustive head costs 0.2 ms a token on
+E2B and 0.4 on E4B, which puts E4B's short request 0.8% behind
+llama.cpp's. The Q6_K vocabulary kernel is llama.cpp's schedule (two
+rows a SIMD group); its four- and eight-group variants
+(`ANTFLY_METAL_Q6_K_MMV_VARIANT=nsg4|nsg8`) give 787.5 and 788.5 ms.
+Whether that row should take the 360 MB proxy is the user's call; by
+the memory rule it stays opt-in.
+
+**The A4B K/V pair's arithmetic by KL divergence.** The pair's default
+was judged by exact greedy-token matches against llama.cpp, which a
+0.068-logit near-tie decided. Here each arm is scored by its distance
+from a higher-precision reference instead, the way Inkling 2's Q8
+attention was (Q8 attention against BF16: KL divergence on wikitext-2).
+
+- Reference: `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized`, the BF16
+  checkpoint the Q4_0 GGUF was quantized from (safetensors sha256
+  `d57e8bde…453e` and `e5e6e258…2f99`), converted to a BF16 GGUF by
+  llama.cpp's `convert_hf_to_gguf.py` (50.5 GB). No Metal host had the
+  disk or memory for it, so llama.cpp v1.2.0 (7b923e6) ran it on the
+  GB10: `llama-perplexity -f wiki.test.raw -c 512 -b 512 --chunks 40
+  -ngl 99 --kl-divergence-base`. The
+  text is the same `wiki.test.raw` (sha256 `173c87a5…dd08`).
+- Arms: `antfly-inference-gemma4-logits` (new, `zig build
+  gemma4-logits`) loads the GGUF on Metal as the CLI does (resident A4B
+  request, live executor, the long-prefill lane's grouped flash
+  configuration, which the F16 tile needs), takes llama.cpp's token ids
+  from its base file (`kl_divergence.py tokens`), puts BOS at each
+  chunk's start as `llama-perplexity` does (`--bos 2`), prefills each
+  512-token chunk on a reset runtime and writes the softcapped logits of
+  every row of the second half (`PrefillRequest.all_row_logits`: the
+  chunk's layers run as a prefill does, and the head covers every row).
+  A chunk's rows do not depend on the chunks before it: chunk 2 alone
+  equals chunk 2 after chunks 0 and 1, bit for bit. 512 rows select the
+  pair kernels (128 rows and more); the arms are the environment:
+  ordered pair (`ANTFLY_INFERENCE_METAL_Q4_PAIR_SIMDGROUP=0`), F32 tile
+  (`..._Q4_PAIR_F32_TILE=1`), F16 tile (`..._Q4_PAIR_SIMDGROUP=1`). Debug
+  build on stinkbug (M4 Max).
+- Scoring: `kl_divergence.py llama-base` (float64, full vocabulary) over
+  llama.cpp's positions (256..510 of each chunk, 10,200). "KLD" is
+  llama.cpp's own statistic, which skips base log-probabilities at or
+  below -16; the base file stores log-probabilities as uint16 clamped 16
+  below the maximum, so every tail token reads as about -16 and the sum
+  over all 262,144 entries ("full") carries that clamp. Both are given;
+  the clamp moves every arm alike.
+- Yardstick: llama.cpp's own Q4_0 GGUF against the same base file
+  (`--kl-divergence`, CUDA on the GB10; no Metal host has
+  `llama-perplexity` built).
+
+| Arm (test) against the BF16 base | KLD (llama.cpp's) | KL, full vocabulary ± s.e. | Median | p99 | Same top | PPL base → test |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| ordered pair (default) | 0.34529 | 0.45095 ± 0.00418 | 0.32963 | 2.1533 | 70.69% | 550.80 → 670.11 |
+| F32 tile | 0.34245 | 0.44811 ± 0.00413 | 0.32932 | 2.1352 | 70.97% | 550.80 → 671.66 |
+| F16 tile | 0.34268 | 0.44835 ± 0.00413 | 0.32953 | 2.1426 | 70.90% | 550.80 → 670.25 |
+| llama.cpp Q4_0 (CUDA) | 0.35543 ± 0.00456 | | 0.22324 | 2.1664 | 70.93% | 550.80 → 679.70 |
+
+Between the arms, on the first ten chunks (2,550 positions, our own
+logits on both sides, so no clamp): ordered against F32 tile KL 0.0231
+(median 0.0015, p99 0.294, 94.8% same top), ordered against F16 tile
+0.0286 (median 0.0021, p99 0.393, 93.8%); a repeat of the ordered arm is
+bit-identical.
+
+So the F32 tile is the arm closest to the reference on every statistic
+but perplexity, then the F16 tile, then the ordered pair, and all three
+are closer than llama.cpp's own Q4_0 run. The differences are small: the
+three arms sit within 0.003 of each other in KLD, less than one standard
+error of any of them (0.004), while they differ from each other by 0.023
+to 0.029. The arithmetic choice moves individual distributions about a
+fifteenth as much as Q4_0 quantization does, and moves them about as
+often toward the reference as away from it, so the near-ties the token
+rule turned on are noise of that size. On these data the ordered pair
+is not the most accurate arm; the F32 tile is, by a margin the data
+cannot separate from zero (paired per-position differences were not
+computed, so the ranking itself is not established). The default was not
+changed.
+
+**A4B prefill at depth: a threadgroup over two query heads, dropped.**
+The fit above put A4B's gap in the global layers' prefill attention, and
+the same split-head-dim kernel is 31% faster than llama.cpp's on E2B
+(one key head) and slower on A4B (two key heads, sixteen query heads).
+If the cost were the K and V rows each query head reads again, a
+threadgroup that serves two query heads of one key head and loads each
+K and V tile once for both would halve it. That kernel
+(`antfly_prefill_attention_dsplit_heads2_hd512`, the one-head schedule's
+arithmetic a head, its output bit for bit the one-head kernel's) was
+built and timed; it doubles each simdgroup's query and accumulator
+tiles, and it was much slower everywhere a head_dim-512 layer runs
+(ReleaseFast, same build with the one-head kernel by setting):
+
+| request | two heads a threadgroup | one head a threadgroup | llama.cpp |
+| --- | ---: | ---: | ---: |
+| A4B long (3,487 tokens) | 3,928 | 3,585 | 3,402 |
+| A4B 31,938 tokens | 64,961 | 37,436 | 35,566 |
+| A4B 63,853 tokens | 207,168 | 98,847 | 93,520 |
+| E4B 130,901 tokens (no proxy) | 304,772 | 124,314 | 142,318 |
+
+The responses were the same. It is not in the tree. A4B's prefill gap
+is where the fit put it: 5.5% on the long row, 5.3% at 31,938 tokens and
+5.7% at 63,853 (second requests), and its cause is still not found.
+
+Tools and tests: `antfly-inference-gemma4-logits` and
+`kl_divergence.py` (`tokens`, `llama-base`, G4LOGIT1 dumps);
+`scripts/metal_memory/driver.py` now finds our server by its own port.
+Tests (Debug, stinkbug): "metal greedy Q6_K head is exhaustive unless
+the Q4_0 proxy screen is asked for", "metal greedy Q6_K head picks the
+exact row where its Q4_0 proxy cannot", "metal greedy Q6_K head derives
+one Q4_0 proxy and its row bounds", "idle prefill ceiling applies only
+to qualified Gemma4 geometries", "Gemma 4 logits file header round-trips
+and counts the scored rows", plus "metal_compute: Q4_0 F32-tile pair sums
+unrounded activations" and the split decode attention tests.
+
+**Not done.**
+- E4B's short request is 0.8% behind llama.cpp's with the exhaustive
+  head (ahead by 2.4% with the opt-in proxy). Closing it without the
+  proxy needs a Q6_K vocabulary GEMV faster than llama.cpp's schedule,
+  or 0.1 ms a token found elsewhere in E4B's step.
+- A4B's prefill is 5.3 to 5.7% behind llama.cpp at depth and its long
+  request 5.5% behind; the cause in the global layers' attention is not
+  found. The K/V pair's F32 tile would take about 170 ms off the long
+  request (see The F32 tile against llama.cpp); its default is the
+  user's decision, and the KL table above says it is the arm nearest
+  the BF16 reference.
+- llama.cpp's Q4_0 yardstick ran on CUDA, not Metal (no Metal host has
+  `llama-perplexity` built); paired per-position differences between the
+  arms were not computed.
+- The prefill chunk's plan slots are still held while decode runs; at
+  the limit they are 512-row slots now.
+
 ## Whisper sizes against whisper.cpp and PyTorch on Metal, 2026-12-24
 
 One M4 Max (36 GB, shared; load average 1.0 to 4.1 while timing),
@@ -9443,12 +9650,15 @@ artifacts regenerated (779 pipelines in each shader library).
   - E2B's 63,849-token response leaves llama.cpp's at the ninth token,
     where the two candidates' logits are level to 0.0001. Matching it
     needs the single-group stage; the default stays the wide one.
-  - Peak memory at 130,901 tokens is 30% (E2B) and 33% (E4B) above
-    llama.cpp's: the greedy screen's Q4_0 proxy of the head (216 and
-    360 MB) and the prefill chunk's hot slots (194 and 419 MB), traced
-    and not changed.
+  - Peak memory at 130,901 tokens was 30% (E2B) and 33% (E4B) above
+    llama.cpp's and is 4.9% and 6.7% above it: the head's Q4_0 proxy is
+    opt-in and deep prompts prefill in 512-row chunks (see Gemma 4's
+    Metal gaps against llama.cpp). Without the proxy E4B's short request
+    is 0.8% behind llama.cpp's.
   - A4B's long request is 5.3% behind llama.cpp: the K and V pair (its
-    float32 tile is the open default), the dense matrices at 10.5
+    float32 tile is the open default; by KL divergence against the BF16
+    checkpoint it is the arm nearest the reference, see Gemma 4's Metal
+    gaps against llama.cpp), the dense matrices at 10.5
     against 12.8 TFLOPS, and a decode step that issues the shared FFN
     before the router, so it cannot overlap the experts as llama.cpp's
     does. The reorder was not tried (the interleave in
