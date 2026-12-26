@@ -2500,9 +2500,9 @@ pub const MetadataHttpServer = struct {
         // failure must not preserve a stale not-proposed response header.
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-        // A QuePaxa restore worker has its own fenced ownership generation.
-        // Use the same authenticated ingress and outcome tracking as Raft.
-        const response = (if (raw_population and self.native_recovery != null)
+        // Native recovery shares the wire format with ordinary SQL jobs.
+        // Only native operations use the separately fenced recovery worker.
+        const response = (if (raw_population and input.query_population_job.isNativeRecovery() and self.native_recovery != null)
             self.native_recovery.?.execute(self.native_recovery.?.ptr, ctx.allocator, context, input.query_population_job)
         else
             callback(self.source.ptr, ctx.allocator, context, input)) catch |err| {
@@ -6314,6 +6314,9 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
         calls: usize = 0,
         identity_reads: usize = 0,
         expected: std.meta.Tag(Call) = .snapshot,
+        fn unexpectedRecovery(_: *anyopaque, _: std.mem.Allocator, _: operation.RequestContext, _: @import("query_population_job.zig").Request) ![]u8 {
+            return error.TestUnexpectedResult;
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return error.TestUnexpectedResult;
         }
@@ -6337,6 +6340,9 @@ fn expectCatalogAdministrativeGrants(calls: []const @import("../system_catalog/s
     };
     var fixture: Fixture = .{};
     var server = MetadataHttpServer.init(a, .{ .setting_authority_secret = "sequence-grant-fixture", .setting_authority_issuer = "cluster-fixture" }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .system_catalog = Fixture.catalog, .catalog_identity = Fixture.identity } });
+    // Ordinary admission and cancellation must reach the catalog even
+    // when the server also hosts a native recovery worker.
+    server.native_recovery = .{ .ptr = &fixture, .execute = Fixture.unexpectedRecovery };
     // Authorization/framing only; this callback never admits synthetic DDL.
     for (calls) |call| {
         fixture.expected = std.meta.activeTag(call);

@@ -103,6 +103,12 @@ pub const Request = union(enum) {
     pub fn isMutation(self: Request) bool {
         return self != .observe;
     }
+    pub fn isNativeRecovery(self: Request) bool {
+        return switch (self) {
+            .recover_native_entry, .cancel_lost_native => true,
+            .admit, .observe, .cancel => false,
+        };
+    }
     pub fn validate(self: Request, a: A) !void {
         switch (self) {
             .admit => |req| {

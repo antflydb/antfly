@@ -193,10 +193,7 @@ pub fn Runtime(comptime Group: type) type {
 
         fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
             if (!context.setting_admin) return error.Forbidden;
-            switch (request) {
-                .recover_native_entry, .cancel_lost_native => {},
-                else => return error.UnsupportedOperation,
-            }
+            if (!request.isNativeRecovery()) return error.UnsupportedOperation;
             try context.ensureActive();
             const self: *Self = @ptrCast(@alignCast(ptr));
             // A cached scheduler assignment may outlive a quorum change.
