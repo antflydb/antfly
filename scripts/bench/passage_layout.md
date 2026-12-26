@@ -244,8 +244,8 @@ an aligned scan that fits when it covers more than half the positions.
 The suffix uses the pinned store and cannot wrap into an earlier slot.
 Only the aligned part contributes to `ordinal_window_lookups`. The
 density requirement and admission policy still apply. Compare against
-`ANTFLY_EXPERIMENT_ORDINAL_MIB=64` separately. All new settings are off
-by default.
+`ANTFLY_EXPERIMENT_ORDINAL_MIB=64` separately. The three-position cursor
+and overflow prefix are off by default.
 
 ### Filtered searches across the database lifecycle
 
@@ -662,8 +662,11 @@ physical read operations separately on the benchmark device.
 The opt-in `ANTFLY_EXPERIMENT_LSM_MERGE_READS=1` experiment groups
 consecutive physical blocks of each immutable merge input. It borrows
 up to 128 KiB per stream and 1 MiB per merge from the LSM builder budget.
-Admission cannot evict serving pages. A declined allocation, a gap or a
-single oversized block falls back to the existing scalar reader. The
+The planner skips single-block inputs without successors and sizes scratch
+from the physical block lengths. If a fair share cannot hold a pair, fewer
+streams receive buffers. Admission stays within soft limits without evicting
+serving pages. A declined allocation, a gap or a single oversized block
+falls back to the existing scalar reader. The
 cursor still verifies each block before decoding it. Point reads and
 resumable GC keep their existing admission boundaries.
 
