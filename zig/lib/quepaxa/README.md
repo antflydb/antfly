@@ -108,6 +108,18 @@ a step-twelve reply, reopens the affected recorders and recovers the
 original winner at step eighteen. Run
 `make tla-check-quepaxa-delayed-overlap` from `zig/`.
 
+The [later overlap configuration](../../specs/tla/QuePaxaDelayedReplyLater.cfg)
+pairs deliveries until step thirteen, then allows either backup to hold
+a reply at steps thirteen and sixteen. A reachability check found both
+steps outstanding together at depth 33. TLC checked agreement through
+step eighteen over 10,991,640 distinct states to depth 47. Disabling
+the phase-three carry produced conflicting decisions at depth 14.
+The [WAL replay](src/contracts.zig) reopens the recorders and races the
+step-thirteen reply against its retry
+in both delivery orders while the other backup holds a step-sixteen reply.
+Both backups recover the original winner at step eighteen. Run
+`make tla-check-quepaxa-delayed-later` from `zig/`.
+
 The [lost reply model](../../specs/tla/QuePaxaRetryDraw.tla) adds a
 phase-zero request whose recorder saves the vote before its reply is lost.
 One such request can be outstanding at a time. The proposer can advance

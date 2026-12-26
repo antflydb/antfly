@@ -801,9 +801,15 @@ test "two cold backups hold overlapping step nine and step twelve replies across
     try replaySlowRecovery(.overlapping_replies);
 }
 
-fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, overlapping_replies, draws, retry_draw, concurrent_draws, later_retries, repeated_retries, long_retries, all_phases }) !void {
+test "two cold backups hold overlapping step thirteen and step sixteen replies across WAL reopen" {
+    try replaySlowRecovery(.later_overlap);
+}
+
+fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, overlapping_replies, later_overlap, draws, retry_draw, concurrent_draws, later_retries, repeated_retries, long_retries, all_phases }) !void {
     const delayed_reply = trace == .delayed_reply or trace == .overlapping_replies;
-    const later_retries = trace == .overlapping_replies or trace == .later_retries or trace == .repeated_retries or trace == .long_retries or trace == .all_phases;
+    const retry_twelve = trace == .overlapping_replies or trace == .later_retries or trace == .repeated_retries or trace == .long_retries or trace == .all_phases;
+    // LaterOverlapSpec pairs every delivery before step thirteen.
+    const later_retries = retry_twelve or trace == .later_overlap;
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -839,6 +845,28 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
                 return action;
             }
         };
+
+        // Recorder one has advanced three steps since its durable reply.
+        // Race both delivery orders against a retry after reopening the WAL.
+        fn raceHeld(held: Lost, backup: usize, step: u64, stores: *[3]Replica, logs: *[3]TestWal, random: std.Random) !void {
+            const p = held.proposer;
+            const reopened = try Replica.open(std.testing.allocator, &logs[1], 2);
+            stores[1].deinit();
+            stores[1] = reopened;
+            const req = try p.request(1, random);
+            try std.testing.expectEqualDeep(held.request, req);
+            const current = try Core.Recorder.record(id, req, &stores[1]);
+            try std.testing.expectEqual(step, held.reply.step);
+            try std.testing.expectEqual(step + 3, current.step);
+            var retry_first = p.*;
+            try std.testing.expectEqual(.broadcast, try retry_first.receive(1, current));
+            try std.testing.expectEqual(.wait, try retry_first.receive(1, held.reply));
+            try std.testing.expectEqual(.broadcast, try p.receive(1, held.reply));
+            try std.testing.expectEqual(step + 1, p.step);
+            try std.testing.expectEqual(.wait, try p.receive(1, current));
+            try std.testing.expectEqual(.broadcast, try pair(p, backup, 0, 1, stores, random));
+            try std.testing.expectEqualDeep(retry_first, p.*);
+        }
 
         fn send(p: *Core.Proposer, backup: usize, voter: usize, store: *Replica, random: std.Random) !Core.Action {
             if (p.step % 4 == 0) {
@@ -973,35 +1001,18 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
             }
             try std.testing.expectEqual(12, second.step);
             var pending: Schedule.Lost = undefined;
-            if (later_retries) {
+            if (retry_twelve) {
                 // Persist voter zero's draw but withhold its reply. The
                 // first proposer can still learn step twelve from voter one.
                 pending = try Schedule.Lost.record(&second, 0, 1, &replicas, random);
                 try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 1, &replicas[1], random));
             } else try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
             if (delayed_reply) {
-                // Voter one durably answered at nine. Its WAL has since
-                // advanced to twelve, but both replies match the same request.
-                const reopened = try Replica.open(a, &wals[1], 2);
-                replicas[1].deinit();
-                replicas[1] = reopened;
-                const req = try first.request(1, random);
-                try std.testing.expectEqualDeep(held.request, req);
-                const current = try Core.Recorder.record(id, req, &replicas[1]);
-                try std.testing.expectEqual(9, held.reply.step);
-                try std.testing.expectEqual(12, current.step);
-                var retry_first = first;
-                try std.testing.expectEqual(.broadcast, try retry_first.receive(1, current));
-                try std.testing.expectEqual(.wait, try retry_first.receive(1, held.reply));
-                try std.testing.expectEqual(.broadcast, try first.receive(1, held.reply));
-                try std.testing.expectEqual(10, first.step);
-                try std.testing.expectEqual(.wait, try first.receive(1, current));
-                try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
-                try std.testing.expectEqualDeep(retry_first, first);
+                try Schedule.raceHeld(held, 0, 9, &replicas, &wals, random);
             } else try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
             try std.testing.expectEqual(12, first.step);
             var other: Schedule.Lost = undefined;
-            if (later_retries) {
+            if (retry_twelve) {
                 other = try Schedule.Lost.record(&first, 2, 1, &replicas, random);
                 try pending.retry(&replicas, &wals, random);
             }
@@ -1009,9 +1020,28 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
             // its phase-zero draw on a different majority.
             try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
             try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
-            if (later_retries) {
+            if (retry_twelve) {
                 try other.retry(&replicas, &wals, random);
             } else try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
+            if (trace == .later_overlap) {
+                try std.testing.expectEqual(13, second.step);
+                const thirteen = try Schedule.Lost.record(&second, 1, null, &replicas, random);
+                for (13..16) |step| {
+                    try std.testing.expectEqual(step, first.step);
+                    try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+                }
+                const sixteen = try Schedule.Lost.record(&first, 0, 2, &replicas, random);
+                try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 1, &replicas[1], random));
+                try Schedule.raceHeld(thirteen, 1, 13, &replicas, &wals, random);
+                try sixteen.retry(&replicas, &wals, random);
+                try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+                try std.testing.expectEqual(18, first.step);
+                try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
+                try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
+                try std.testing.expectEqual(18, second.step);
+                try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
+                continue;
+            }
             const decision_step = switch (trace) {
                 .long_retries => 12 + 4 * 64 + 2,
                 .repeated_retries => 22,

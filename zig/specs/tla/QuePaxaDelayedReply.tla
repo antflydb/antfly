@@ -34,17 +34,21 @@ Deliver(i,j,tie) ==
        /\ held' = IF retry \/ prop'[i].s # prop[i].s
                   THEN [held EXCEPT ![i] = Empty] ELSE held
 
-DelayedNext(concurrent) ==
+DelayedNext(holdSteps) ==
     (\E j \in Voters, v \in {Winner,Loser} : PostBeforeCrash(j,v) /\ UNCHANGED held)
     \/ (\E i \in Proposers :
-          /\ IF concurrent THEN prop[i].s \in {9,12} ELSE i = 1
+          /\ prop[i].s \in holdSteps[i]
           /\ \E j \in Voters, d \in Draws(i) : Hold(i,j,d))
     \/ (\E i \in Proposers, tie \in BOOLEAN : Receive(i,tie))
     \/ (\E i \in Proposers, j \in Voters, tie \in BOOLEAN : Deliver(i,j,tie))
 
-DelayedSpec == (Init /\ held = NoneHeld) /\ [][DelayedNext(FALSE)]_DelayedVars
+DelayedSpec == (Init /\ held = NoneHeld) /\ [][DelayedNext([i \in Proposers |-> IF i = 1 THEN Steps ELSE {}])]_DelayedVars
 
 \* Both backups can hold replies during the step-nine stall and the
 \* next priority draw, including replies from the same recorder.
-OverlapSpec == (Init /\ held = NoneHeld) /\ [][DelayedNext(TRUE)]_DelayedVars
+OverlapSpec == (Init /\ held = NoneHeld) /\ [][DelayedNext([i \in Proposers |-> {9,12}])]_DelayedVars
+
+\* Complete another draw round before admitting simultaneous delays.
+\* Either proposer can retry a held request or catch up on the other voters.
+LaterOverlapSpec == (Init /\ held = NoneHeld) /\ [][DelayedNext([i \in Proposers |-> {13,16}])]_DelayedVars
 =========================================================================
