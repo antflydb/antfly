@@ -22,16 +22,18 @@ from test_file_encryption import write_ring
 import antfly_embedded as af
 
 
+@pytest.mark.parametrize("profile", [af.Profile.NATIVE, af.Profile.HOSTED])
 @pytest.mark.parametrize("encrypted_source", [True, False], ids=["independent-keyrings", "plaintext-migration"])
-def test_directory_graph_encryption_and_portable_restore(require_native, tmp_path, encrypted_source):
+def test_directory_graph_encryption_and_portable_restore(require_native, tmp_path, encrypted_source, profile, capfd):
     source = tmp_path / "source"
     destination = tmp_path / "restored"
     archive = tmp_path / "backup.afe"
     archive_ring = write_ring(tmp_path / "archive.json")
-    source_opts = {"storage": af.Storage.DIRECTORY}
+    source_opts = {"storage": af.Storage.DIRECTORY, "profile": profile}
     if encrypted_source:
         source_opts.update(directory_owner="source", directory_keyring=write_ring(tmp_path / "source.json"))
     target_opts = {
+        "profile": profile,
         "storage": af.Storage.DIRECTORY,
         "directory_owner": "restored",
         "directory_keyring": write_ring(tmp_path / "restored.json"),
@@ -89,3 +91,7 @@ def test_directory_graph_encryption_and_portable_restore(require_native, tmp_pat
         table.run_until_idle()
         verify_edges(table)
     verify_disk(destination, True)
+    if profile == af.Profile.HOSTED:
+        # Manual replay must work without trying to start resident workers
+        # on the filesystem-only runtime, even after generation adoption.
+        assert "MissingBackendRuntimeIo" not in capfd.readouterr().err

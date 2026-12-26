@@ -3874,32 +3874,13 @@ fn openLiteHandleOnOpenStack(
     backend.native_docstore.?.artifact_reader_fence = resolved.artifact_reader_fence;
     backend.native_docstore.?.file.reader_coordinator = resolved.reader_coordinator;
 
-    var opts = db_mod.OpenOptions{
-        .open_mode = resolved.open_mode,
-        .backend_runtime = if (owned_runtime) |runtime| runtime.runtime else backend_runtime,
-        .online_source_authority = .native,
-    };
-    if (resolved.map_size) |map_size| opts.map_size = map_size;
-    opts.no_sync = resolved.no_sync;
-    if (resolved.ttl_cleanup) |ttl_cleanup| opts.ttl_cleanup = ttl_cleanup;
-    if (resolved.generated_enrichment_replay) {
-        opts.enrichment = .{ .enable_without_producers = true };
-    }
-    if (resolved.profile == .hosted) {
-        opts.executor = .{ .backend = .manual };
-        opts.ttl_cleanup = .{ .enabled = false };
-        opts.transaction_recovery = .{ .enabled = false };
-        opts.text_merge = .{ .enabled = false };
-        opts.sparse_compaction = .{ .enabled = false };
-        opts.graph_metric_maintenance = .{ .start_background_loop = false };
-    }
-    opts.start_resolver_workers = false;
+    var opts = dbOpenOptionsFromResolved(resolved, true);
+    opts.backend_runtime = if (owned_runtime) |runtime| runtime.runtime else backend_runtime;
     if (resolved.externally_locked) {
         // The connection worker captures inputs and publishes under short path leases.
         opts.start_independent_maintenance = false;
         opts.executor = .{ .backend = .manual };
         opts.start_optional_runtime_workers = false;
-        opts.start_resolver_workers = false;
         opts.defer_index_backfill_on_open = true;
         opts.defer_derived_replay_on_open = true;
     }
@@ -3981,9 +3962,9 @@ fn openLiteHandleOnOpenStack(
 }
 
 pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) db_mod.OpenOptions {
-    _ = lite;
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
+        .start_resolver_workers = !lite and resolved.profile == .native,
         .online_source_authority = .native,
     };
     if (resolved.map_size) |map_size| opts.map_size = map_size;
@@ -3993,6 +3974,11 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
         opts.enrichment = .{ .enable_without_producers = true };
     }
     if (resolved.profile == .hosted) {
+        // Hosted owners drive maintenance through runUntilIdle. In particular,
+        // a directory's filesystem I/O cannot schedule resident workers.
+        // Keep index replay and the optional runtimes available to the caller.
+        opts.start_independent_maintenance = false;
+        opts.start_optional_runtime_workers = false;
         opts.executor = .{ .backend = .manual };
         opts.ttl_cleanup = .{ .enabled = false };
         opts.transaction_recovery = .{ .enabled = false };
@@ -4001,6 +3987,22 @@ pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) 
         opts.graph_metric_maintenance = .{ .start_background_loop = false };
     }
     return opts;
+}
+
+test "capi hosted opens retain manual replay without scheduling resident maintenance" {
+    inline for (.{ false, true }) |lite| {
+        const hosted = dbOpenOptionsFromResolved(.{ .profile = .hosted }, lite);
+        try std.testing.expect(hosted.executor.backend == .manual);
+        try std.testing.expect(hosted.start_index_workers and hosted.start_optional_runtimes);
+        try std.testing.expect(!hosted.start_optional_runtime_workers);
+        try std.testing.expect(!hosted.start_independent_maintenance);
+        try std.testing.expect(!hosted.start_resolver_workers);
+
+        const native = dbOpenOptionsFromResolved(.{ .profile = .native }, lite);
+        try std.testing.expect(native.start_optional_runtime_workers);
+        try std.testing.expect(native.start_independent_maintenance);
+        try std.testing.expectEqual(!lite, native.start_resolver_workers);
+    }
 }
 
 pub fn openDirectoryHandle(
@@ -5063,6 +5065,7 @@ fn restoreDatabaseArchiveToDirectory(
         if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
         if (@TypeOf(archive) == *@import("database_backup.zig").StreamArchive)
             try @import("database_backup.zig").stageStream(archive, alloc, null, staged.path(), options, directory_keys);
+        @import("../storage/lite/portable_restore.zig").configureUnpublishedIndexes(&options, @TypeOf(archive) == *@import("database_backup.zig").StreamArchive);
         var db = try db_mod.DB.open(alloc, staged.path(), options);
         defer db.close();
         try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);

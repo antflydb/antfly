@@ -5431,7 +5431,18 @@ class ScratchPolicy(unittest.TestCase):
             lite.index("stageStream("), lite.index("activateUnpublishedLite(")
         )
         directory = function_flow(db, "restoreDatabaseArchiveToDirectory")
-        self.assertLess(directory.index(".stageStream("), directory.index(".populate("))
+        # A staged directory has the same replay boundary as Lite. No
+        # worker may capture the old catalog before the private rebuild.
+        configure = directory.index(".configureUnpublishedIndexes(&options,")
+        opened = directory.index(".DB.open(alloc,staged.path(),options)")
+        self.assertLess(directory.index(".stageStream("), configure)
+        self.assertLess(configure, opened)
+        self.assertLess(opened, directory.index(".populate("))
+        child = function_flow(archive, "populateImage")
+        configure_child = child.index(
+            "if(action!=.stage)lite_restore.configureUnpublishedIndexes(&opts,action==.activate)"
+        )
+        self.assertLess(configure_child, child.index(".DB.open(alloc,child_path,opts)"))
 
     def test_filesystem_backup_publication_uses_private_staging(self):
         common = ROOT / "antfly-embedded/src/common/backup_files.zig"
