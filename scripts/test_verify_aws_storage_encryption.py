@@ -1026,6 +1026,9 @@ class AwsEncryptionTest(unittest.TestCase):
                     b'{"Records":[{"tlsDetails":{"keyExchange":"x","keyExchange":"y"}}]}',
                     b'{"Records":[{"requestParameters":["x"]}]}',
                     b'{"Records":[{"tlsDetails":"invalid"}]}',
+                    b'{"Records":[{"eventID":[]}]}',
+                    b'{"Records":[{"eventName":{}}]}',
+                    b'{"Records":[{"eventSource":" "}]}',
                     b'{"Records":[false]}',
                     b'{"Records":{}}',
                     b'{"Records":[]',
@@ -1404,6 +1407,9 @@ class AwsEncryptionTest(unittest.TestCase):
         self.assertNotIn("a" * 64, json.dumps(result))
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
             check(page(wrap), page(unwrap), policy="require_mlkem1024")
+        for response in ({}, [], {"Events": None}):
+            with self.subTest(response=response), self.assertRaises(VerificationError):
+                check(page(wrap), response)
         for encoded in (
             json.dumps(unwrap).replace(
                 '"keyExchange":', '"keyExchange":"x","keyExchange":'

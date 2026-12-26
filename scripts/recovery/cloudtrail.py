@@ -32,6 +32,11 @@ def _event(event):
         for field in ("userIdentity", "requestParameters", "tlsDetails")
     ):
         raise VerificationError("invalid CloudTrail event")
+    for field in ("eventID", "eventName", "eventSource"):
+        if field in event and (
+            not isinstance(event[field], str) or not event[field].strip()
+        ):
+            raise VerificationError("invalid CloudTrail event identity")
     return event
 
 
@@ -292,7 +297,7 @@ def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
             json.dumps([{"AttributeKey": "EventId", "AttributeValue": event_id}]),
             "--no-paginate",
         )
-        events = result["Events"]
+        events = result.get("Events") if isinstance(result, dict) else None
         if (
             not isinstance(events, list)
             or len(events) != 1
