@@ -51,6 +51,7 @@ pub const RequestIdentity = struct {
 
 pub const outcome_header = "X-Antfly-Raft-Batch-Outcome";
 pub const outcome_not_proposed_v1 = "not-proposed-v1";
+pub const backup_decoder_unavailable_body = "backup decoder unavailable";
 /// Exact internal rejection: the destination was reachable, but validation,
 /// catalog, topology, or storage could not admit this write before proposal.
 /// This is not evidence that its Raft leader route is unreachable.

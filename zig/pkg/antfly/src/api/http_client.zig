@@ -4692,6 +4692,10 @@ pub const ApiHttpClient = struct {
                 if (forwarding == null or (outcome != null and
                     std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)))
                 {
+                    // A decoder refusal must unwind the backup cohort instead
+                    // of retrying leadership until its deadline expires.
+                    if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.backup_decoder_unavailable_body))
+                        return error.ApplicationDecoderUnavailable;
                     if (forwarding != null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), internal_batch_forwarding.admission_unavailable_body))
                         return error.StorageReadTemporarilyUnavailable;
                     return error.LeaderUnavailable;
@@ -8131,6 +8135,8 @@ fn consumerTests() type {
                 const Mode = enum {
                     unmarked_unavailable,
                     marked_not_proposed,
+                    marked_decoder_unavailable,
+                    unmarked_decoder_unavailable,
                     marked_owner_unavailable,
                     unmarked_owner_unavailable,
                     unmarked_timeout,
@@ -8167,10 +8173,11 @@ fn consumerTests() type {
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
                             }},
                         ),
-                        .marked_owner_unavailable => try http_route_helpers.textResponseWithHeaders(
+                        .unmarked_decoder_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.backup_decoder_unavailable_body),
+                        .marked_owner_unavailable, .marked_decoder_unavailable => try http_route_helpers.textResponseWithHeaders(
                             alloc,
                             503,
-                            internal_batch_forwarding.admission_unavailable_body,
+                            if (self.mode == .marked_owner_unavailable) internal_batch_forwarding.admission_unavailable_body else internal_batch_forwarding.backup_decoder_unavailable_body,
                             &.{.{
                                 .name = internal_batch_forwarding.outcome_header,
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
@@ -8231,6 +8238,12 @@ fn consumerTests() type {
 
             executor.mode = .marked_not_proposed;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .marked_decoder_unavailable;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .unmarked_decoder_unavailable;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .marked_owner_unavailable;
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, OutcomeExecutor.fetch(&client));

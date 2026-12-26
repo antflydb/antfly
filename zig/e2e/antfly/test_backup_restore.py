@@ -19965,7 +19965,7 @@ def test_encrypted_lost_volume_recovery(
     [_quepaxa_backend(protect_quepaxa_replica=True)],
     indirect=True,
 )
-@pytest.mark.parametrize("scope", ["table", "cluster"])
+@pytest.mark.parametrize("scope", ["table", "cluster", "forwarded-table"])
 def test_quepaxa_first_backup_requires_decoder_activation(
     three_by_three_backup_cluster,
     scope,
@@ -19978,7 +19978,7 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         "connection": BACKUP_CONNECTION,
         "location": _file_location(repository),
     }
-    with requests.Session() as session:
+    with requests.Session() as session, ExitStack() as stack:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -19988,16 +19988,26 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         docs = {"row": {"body": "first backup"}}
         _seed_cluster_docs_when_writable(cluster, session, table, docs)
         _assert_group_local_rows(cluster, topology, docs)
+        # A gateway outside the placement must preserve the owner's
+        # explicit pre-proposal refusal, even after a forwarding hop.
+        base = cluster.data_api_urls[0]
+        if scope == "forwarded-table":
+            base, _, _ = stack.enter_context(cluster.additional_data_frontend())
         lost = cluster.data_procs[2]
         lost.kill()
         lost.wait(timeout=10)
-        base = cluster.data_api_urls[0]
-        url = f"{base}/tables/{table}/backup" if scope == "table" else f"{base}/backup"
+        url = (
+            f"{base}/backup" if scope == "cluster" else f"{base}/tables/{table}/backup"
+        )
         payload = {**connection, "backup_id": "unactivated", "format": "portable"}
         if scope == "cluster":
             payload["table_names"] = [table]
         response = session.post(url, json=payload, timeout=30)
-        assert response.status_code == 503, (response.status_code, response.text[:180])
+        assert response.status_code == 503, (
+            response.status_code,
+            response.text[:180],
+            cluster.debug_logs(),
+        )
         assert response.json()["code"] == "backup_decoder_unavailable"
         listed = _check_response(
             session.get(f"{base}/backups", params=connection, timeout=10)
@@ -20011,7 +20021,7 @@ def test_quepaxa_first_backup_requires_decoder_activation(
             cluster, session, table, inserts={"another": {"body": "recovered"}}
         )
         completed = session.post(url, json=payload, timeout=45)
-        assert completed.status_code == (201 if scope == "table" else 200), (
+        assert completed.status_code == (200 if scope == "cluster" else 201), (
             completed.text[:180]
         )
         if scope == "cluster":
