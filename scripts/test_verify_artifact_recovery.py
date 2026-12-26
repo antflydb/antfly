@@ -84,10 +84,16 @@ def drill(tmp_path, monkeypatch):
         )
     plan = tmp_path / "mounts.json"
 
-    def run():
+    def run(limit=16):
         plan.write_text(json.dumps(dict(version=1, scopes=scopes)))
         return recovery.main(
-            [str(plan), "--recovery-identity", "reader", "--max-input-bytes", "16"]
+            [
+                str(plan),
+                "--recovery-identity",
+                "reader",
+                "--max-input-bytes",
+                str(limit),
+            ]
         )
 
     calls = []
@@ -320,4 +326,45 @@ def test_later_oversized_tree_rejected_before_any_scan(drill, tmp_path, capsys):
     (tmp_path / "cdc/data").write_bytes(b"extra")
     assert run() == 2
     assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "parent,child", [("source-lake", "cdc"), ("lake", "cdc"), ("cdc", "source-lake")]
+)
+def test_nested_restore_is_not_independent(drill, tmp_path, capsys, parent, child):
+    scopes, _, calls, run = drill
+    if child == "source-lake":
+        (tmp_path / child).symlink_to(tmp_path / parent / "nested")
+        (tmp_path / parent / "nested").mkdir()
+    else:
+        (tmp_path / parent).mkdir(exist_ok=True)
+        (tmp_path / child).rename(tmp_path / parent / child)
+        scopes[child]["roots"]["today"]["path"] = f"{parent}/{child}"
+    assert run(limit=32) == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_source_alias_after_scan_withholds_receipts(
+    drill, tmp_path, monkeypatch, capsys, present
+):
+    _, _, calls, run = drill
+    source = tmp_path / "source-cdc"
+    if present:
+        source.mkdir()
+    native = retention.native_report
+
+    def remount(command, timeout):
+        result = native(command, timeout)
+        if len(calls) == 2:
+            if present:
+                source.rmdir()
+            source.symlink_to(tmp_path / "lake")
+        return result
+
+    monkeypatch.setattr(retention, "native_report", remount)
+    assert run() == 2
+    assert len(calls) == 2
     assert "copies" not in json.loads(capsys.readouterr().out)

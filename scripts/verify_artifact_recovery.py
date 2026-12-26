@@ -97,20 +97,10 @@ def required_roots(plan, observed):
                 raise ValueError("invalid restored root")
             root = base / require_text(item["path"])
             ring = base / require_text(item["keyring"])
-            originals.add((path.parent / copy["path"]).resolve())
+            originals.add(path.parent / copy["path"])
             mounts.append((scope_id, digest, copy, root, ring, pins))
     if not mounts:
         raise ValueError("no roots to verify")
-    # A mirror requires its own restored directory, even with identical bytes.
-    seen = set()
-    # A bind mount can have a distinct canonical path but the same inode.
-    # An isolated recovery host need not have access to the originals.
-    for source in originals:
-        try:
-            info = source.stat()
-        except (FileNotFoundError, PermissionError):
-            continue
-        seen.add((info.st_dev, info.st_ino))
     prepared = []
     for scope_id, digest, copy, root, ring, pins in mounts:
         info = root.stat()
@@ -118,14 +108,43 @@ def required_roots(plan, observed):
         # mounts must still be the distinct directories checked here.
         local = ((root, file_generation(info)), *pin_file(ring))
         observed.extend(local)
-        identity = info.st_dev, info.st_ino
-        if root.resolve() in originals or identity in seen:
-            raise ValueError("reused recovery mount")
-        seen.add(identity)
         prepared.append(
             RestoredRoot(scope_id, digest, copy, root, ring, (*common, *pins, *local))
         )
-    return prepared
+    check_isolation(prepared, originals)
+    return prepared, originals
+
+
+def check_isolation(mounts, originals):
+    # Resolve source names each time. A previously absent source on a
+    # recovery host can become visible while the native readers run.
+    sources = set()
+    seen = set()
+    for source in originals:
+        sources.add(source.resolve())
+        try:
+            info = source.stat()
+        except (FileNotFoundError, PermissionError):
+            continue
+        seen.add((info.st_dev, info.st_ino))
+
+    restores = set()
+    for mount in mounts:
+        root = mount.root.resolve(strict=True)
+        info = root.stat()
+        identity = info.st_dev, info.st_ino
+        if root in sources or identity in seen:
+            raise ValueError("reused recovery mount")
+        restores.add(root)
+        seen.add(identity)
+
+    # Check both directions without comparing every pair of mirrors.
+    for root in restores:
+        if any(parent in restores or parent in sources for parent in root.parents):
+            raise ValueError("nested recovery mount")
+    for source in sources:
+        if any(parent in restores for parent in source.parents):
+            raise ValueError("source inside recovery mount")
 
 
 def verify(args):
@@ -135,7 +154,7 @@ def verify(args):
     observed = list(cli_pins)
     args.antfly = str(cli_pins[-1][0])
     rows = []
-    mounts = required_roots(args.plan.absolute(), observed)
+    mounts, originals = required_roots(args.plan.absolute(), observed)
     limit = args.max_input_bytes or DEFAULT_ROOT_BYTES
     # A write to a nested member need not change the root directory. Pin
     # every tree before the first scan and revisit only its own tree at
@@ -165,6 +184,7 @@ def verify(args):
         )
     if not current_generations(observed):
         raise ValueError("inputs changed during recovery")
+    check_isolation(mounts, originals)
     return {"version": 1, "recovery_identity": identity, "copies": rows}
 
 
