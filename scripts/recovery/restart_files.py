@@ -27,6 +27,7 @@ from .evidence import (
     enrollment_envelopes,
     file_generation,
     mutable_table_primary,
+    nested_voter_use,
     pin_inventory_file,
     unique_fields,
 )
@@ -583,7 +584,7 @@ class RestartFiles:
                             self._frozen_wal(
                                 use["scope_id"], directory, item, expect, observed
                             )
-                if not use.get("retained") and "transfer_role" not in use:
+                if not use.get("retained") and not nested_voter_use(use):
                     covered.add((use["cluster"], use["voter"]))
                 if path.parts[-3:] == (
                     "raft-log",

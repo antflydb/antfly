@@ -632,6 +632,11 @@ def _quepaxa_snapshot_uses(copy):
     )
 
 
+def nested_voter_use(use):
+    """A transfer or restore spool depends on its parent voter envelope."""
+    return "transfer_role" in use or "restore_scope" in use
+
+
 def voter_key_index(
     pins,
     planned,

@@ -1432,7 +1432,14 @@ reconstructs this field on resume. A missing or changed binding requires
 fresh verification before stopping a voter. The digest checks consistency.
 Keep the checkpoint in trusted operator storage.
 
-The check rejects a missing keyring, an extra key or a changed voter.
+Before scanning mounted files or sampling the cluster, the gate rebuilds
+the next voter's exact required key list from the index. This includes
+retained directories, snapshot packages and restore spools. Each package
+or spool must link to its parent envelope and cannot stand in for a live
+store. Every voter in the cluster, including those already restarted, needs
+a live store and an approved ring covering all its dependencies. The step's
+scope and available keys must match the selected voter. The live sample
+must then match every approved ring exactly.
 A `membership_transition` decision requires its own handoff checks before
 a restart.
 

@@ -23,6 +23,7 @@ import stat
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.evidence import (
     file_generation,
+    nested_voter_use,
     publish_checkpoint_bytes,
     string_set,
     timestamp,
@@ -650,7 +651,6 @@ def _restart_stage(step, pin, voter, cluster):
         or processes.keys() != voters
         or step["expected_before_process"] != initial[voter]
         or any(processes[node] != initial[node] for node in order[index:])
-        or not string_set(step["required_keys"]) <= string_set(pin["keyrings"][voter])
     ):
         raise ValueError("wrong restart placement stage")
     original = string_set(list(initial.values()))
@@ -658,6 +658,58 @@ def _restart_stage(step, pin, voter, cluster):
     if current & original != {initial[node] for node in order[index:]}:
         raise ValueError("restart process identities do not match completed voters")
     return stage, schedule, index
+
+
+def _restart_dependencies(step, pin, cluster, key_index):
+    """Rebuild the next voter's exact key set and recheck every peer's ring."""
+    order = {node: index for index, node in enumerate(pin["order"])}
+    rings = {node: string_set(ring) for node, ring in pin["keyrings"].items()}
+    if rings.keys() != order.keys():
+        raise ValueError("incomplete voter keyring coverage")
+    live = {}
+    envelopes = {}
+    live_stores = set()
+    nested = set()
+    required = set()
+    for key, uses in key_index.items():
+        for use in uses:
+            if use["cluster"] != cluster:
+                continue
+            node = use["voter"]
+            if (
+                node not in order
+                or type(use.get("restart_index")) is not int
+                or use["restart_index"] != order[node]
+                or key not in rings[node]
+            ):
+                raise ValueError("restart key use differs from approved voter or ring")
+            if node == step["voter"]:
+                required.add(key)
+            scope = use["scope_id"]
+            ref = scope, use["ref"]
+            store = use["store_id"]
+            retained = use.get("retained", False)
+            if type(retained) is not bool:
+                raise ValueError("invalid restart envelope role")
+            owner = node, store, use["envelope_sha256"], retained
+            if nested_voter_use(use):
+                nested.add((ref, owner))
+                continue
+            if ref in envelopes:
+                raise ValueError("duplicate restart envelope")
+            envelopes[ref] = owner
+            if not retained:
+                if store in live_stores or live.setdefault(node, scope) != scope:
+                    raise ValueError("inconsistent live voter scope or store")
+                live_stores.add(store)
+    if (
+        live.keys() != order.keys()
+        or live[step["voter"]] != step["scope_id"]
+        or not nested <= envelopes.items()
+        or step["required_keys"] != sorted(required)
+        or step["expected_available_keys"] != sorted(rings[step["voter"]])
+    ):
+        raise ValueError("restart decision differs from audited voter dependencies")
 
 
 def _restart_placement_floor(step, stage, schedule, index, voter, evidence):
@@ -717,6 +769,7 @@ def prepare_restart(
         raise ValueError("restart decision no longer matches the live roster")
     decision = digest(step)
     stage, schedule, index = _restart_stage(step, pin, voter, cluster)
+    _restart_dependencies(step, pin, cluster, key_index)
     placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if placement:
         floor, previous = _restart_placement_floor(
@@ -774,7 +827,6 @@ def prepare_restart(
             string_set(keys) != string_set(pin["keyrings"][node])
             for node, keys in keyrings.items()
         )
-        or sorted(keyrings[voter]) != step["expected_available_keys"]
     ):
         raise ValueError("live voter keyrings differ from restart plan")
     # File inspection and controller callbacks can span a plan refresh.

@@ -21,6 +21,7 @@ from copy import deepcopy
 
 import pytest
 
+from recovery.evidence import voter_key_index
 from recovery.restart_files import RestartFiles
 from recovery.rolling import (
     digest,
@@ -847,7 +848,21 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
     recovery, observed, _, check, _ = handoff
     pin = recovery["rolling"]["primary"]
     transition = observed["primary", voter]["restart"]["transition"]
-    step = check(count, {"primary": transition})
+    key_index = {
+        "new": [
+            dict(
+                cluster="primary",
+                voter=node,
+                restart_index=i,
+                scope_id=node,
+                ref=node,
+                store_id=node,
+                envelope_sha256=digest(node),
+            )
+            for i, node in enumerate(pin["order"])
+        ]
+    }
+    step = check(count, {"primary": transition}, key_index=key_index)
     sample = dict(
         processes=transition["processes"],
         membership_sha256=transition["membership_sha256"],
@@ -857,7 +872,7 @@ def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, 
     gate = dict(
         voter=voter,
         cluster="primary",
-        key_index={},
+        key_index=key_index,
         restart_files=SimpleNamespace(check=lambda *_: []),
         observe=lambda: sample,
     )
@@ -1231,6 +1246,168 @@ def test_staging_change_preserves_previous_checkpoint(
         assert len(list(original.glob(".*-*"))) == 1
 
 
+def test_mounted_restore_spool_cannot_supply_live_voter_coverage(tmp_path):
+    primary = tmp_path / "table-db" / "directory.key"
+    scope = digest("restore")
+    spool = (
+        tmp_path / f"table-db.restore-source-{scope}.materializing" / "source.spool.key"
+    )
+    for path in (primary, spool):
+        path.parent.mkdir()
+        path.write_bytes(path.name.encode())
+    envelope = hashlib.sha256(primary.read_bytes()).hexdigest()
+    item = dict(
+        ref="table",
+        format="directory_key",
+        owner="a",
+        path=str(primary.relative_to(tmp_path)),
+        sha256=envelope,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    mount = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [mount])
+    use = dict(
+        cluster="primary",
+        voter="a",
+        scope_id="local",
+        ref="table",
+        envelope_sha256=envelope,
+    )
+    key_index = {
+        "spool": [
+            dict(
+                use,
+                restore_scope=scope,
+                spool_sha256=hashlib.sha256(spool.read_bytes()).hexdigest(),
+            )
+        ]
+    }
+    with pytest.raises(ValueError, match="incomplete live restart inventory"):
+        files.check("primary", ["a"], key_index)
+    key_index["primary"] = [use]
+    assert files.check("primary", ["a"], key_index)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omitted_retained",
+        "omitted_snapshot",
+        "omitted_spool",
+        "extra_available",
+        "incomplete_available",
+        "scope",
+        "orphan_spool",
+        "orphan_snapshot",
+        "misordered_peer",
+        "missing_live",
+        "duplicate_live",
+        "reused_scope_ref",
+        "reused_store",
+        "wrong_retained_role",
+        "missing_peer_ring",
+        "missing_peer_key",
+    ],
+)
+def test_live_gate_rebuilds_dependencies_before_observing_any_voter(fault):
+    from unittest.mock import Mock
+
+    plan = deepcopy(RECOVERY)
+    pin = plan["rolling"]["primary"]
+    pin["keyrings"]["b"].extend(["retained", "snapshot", "spool", "extra"])
+    planned = voter_rows(plan["roster"], observed=False, rolling=True)
+
+    def envelope(name, key):
+        return dict(object_id=name, expected_sha256=digest(name), wrapping_key_id=key)
+
+    audited = {v: {v: envelope(v, "successor")} for v in ORDER}
+    audited["b"]["b"]["restore_spools"] = {
+        digest("source"): dict(wrapping_key_id="spool", sha256=digest("spool"))
+    }
+    key_index = voter_key_index(
+        plan["rolling"],
+        planned,
+        audited,
+        history={("primary", "b"): {("backup", "old"): envelope("old", "retained")}},
+        raft_packages={("b", "b"): [("snapshot", dict(transfer_role="primary"))]},
+    )
+    # Only the current cluster participates in this stop decision.
+    key_index["remote"] = [dict(cluster="other", voter="b")]
+    step = rotation_step(
+        "primary",
+        pin,
+        planned,
+        [digest("a")],
+        None,
+        processes={"a": "new-a", "b": "old-b", "c": "old-c"},
+        required_keys={
+            ("primary", "b"): {"successor", "retained", "snapshot", "spool"}
+        },
+        key_index_sha256=digest(key_index),
+    )
+    sample = dict(
+        membership_sha256=pin["membership_sha256"],
+        processes=step["expected_processes"],
+        ready=ORDER,
+        keyrings=pin["keyrings"],
+    )
+    files = Mock()
+    files.check.return_value = []
+    observe = Mock(return_value=sample)
+    gate = dict(
+        cluster="primary",
+        voter="b",
+        key_index=key_index,
+        restart_files=files,
+        observe=observe,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    files.reset_mock()
+    observe.reset_mock()
+    if fault.startswith("omitted_"):
+        step["required_keys"].remove(fault.removeprefix("omitted_"))
+    elif fault == "incomplete_available":
+        step["expected_available_keys"].remove("extra")
+    elif fault == "extra_available":
+        step["required_keys"].append("extra")
+        step["required_keys"].sort()
+    elif fault == "scope":
+        step["scope_id"] = "a"
+    elif fault.startswith("orphan_"):
+        key_index[fault.removeprefix("orphan_")][0]["store_id"] = "unrelated"
+    elif fault == "misordered_peer":
+        key_index["successor"][-1]["restart_index"] = 0
+    elif fault == "missing_live":
+        key_index["successor"].pop(1)
+    elif fault == "duplicate_live":
+        key_index["successor"].append(key_index["successor"][0])
+    elif fault == "reused_scope_ref":
+        key_index["successor"][2].update(scope_id="a", ref="a")
+    elif fault == "reused_store":
+        key_index["successor"][2]["store_id"] = "a"
+    elif fault == "wrong_retained_role":
+        key_index["retained"][0]["retained"] = 1
+    elif fault == "missing_peer_ring":
+        del pin["keyrings"]["c"]
+    elif fault == "missing_peer_key":
+        pin["keyrings"]["c"] = ["another"]
+    # Recompute the commitment so this exercises reconciliation independently
+    # of the existing digest check.
+    step["restart_inputs_sha256"] = restart_inputs_digest(
+        "primary", pin, digest(key_index)
+    )
+    with pytest.raises(ValueError):
+        require_restart_ready(step, pin, **gate)
+    files.check.assert_not_called()
+    observe.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1281,6 +1458,8 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
                 cluster="primary",
                 voter=voter,
                 scope_id="local",
+                restart_index=ORDER.index(voter),
+                store_id=voter,
                 ref=voter,
                 envelope_sha256=sha,
             )
@@ -1295,6 +1474,7 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     )
     key_index = {"successor": uses}
     step = checkpoint(1, key_index=key_index)["clusters"]["primary"]
+    step["scope_id"] = "local"
     pin = deepcopy(RECOVERY["rolling"]["primary"])
     live = dict(
         membership_sha256=pin["membership_sha256"],

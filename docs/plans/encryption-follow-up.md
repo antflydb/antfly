@@ -1135,3 +1135,21 @@ The architecture suite passed 183 tests and 863 subtests. The primitive
 verifier inventory allows no direct Ed25519 verification in server
 production functions under `zig/pkg/antfly/src`. The shared embedded
 identity implementation still verifies the classical half of hybrid proofs.
+
+### Live voter key reconciliation
+
+On the branch based at `481d66ed6d`, the pre-stop gate now reconstructs
+the selected voter's required keys from the pinned index before opening
+mounted files. It checks all peers against their approved rings, including
+completed voters. Snapshot and spool dependencies must match their parent
+directory's voter, store, envelope digest and retention status. A mounted
+spool alone cannot satisfy live voter coverage. The operator still supplies
+the trusted checkpoint and the live cluster observation.
+
+The local retirement suite passed 1,946 tests with the packaged CLI
+(`6d7a4a1181e9`) and embedded library (`09083e75f644`) before moving the
+available-key comparison ahead of mounted reads.
+The final focused run passed 1,151 tests across rolling recovery,
+compacted dependencies, frozen inventory and the retirement suite's
+gate, rolling, restart and handoff cases. These checks exercise local
+fixtures and do not qualify a hosted fleet.
