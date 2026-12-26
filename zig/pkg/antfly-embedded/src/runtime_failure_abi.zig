@@ -16,8 +16,8 @@
 //! Canonical failure contract shared by every internal compiled runtime ABI.
 //! Keep this module free of storage, inference, and control-runtime imports.
 
-// Combined SQL and current main owner layouts require matching decoders.
-pub const abi_version: u32 = 94;
+// Snapshot rejection identities require matching provider and consumer decoders.
+pub const abi_version: u32 = 96;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1124,6 +1124,46 @@ pub const Status = enum(u32) {
     schema_in_use = 1170,
     sql_array_subscript_error = 1171,
     sql_invalid_text_representation = 1172,
+    invalid_azure_url = 1173,
+    azure_connection_not_found_or_out_of_scope = 1174,
+    ambiguous_azure_connection = 1175,
+    invalid_checkpoint_activation = 1176,
+    invalid_checkpoint_verifier = 1177,
+    checkpoint_activation_changed = 1178,
+    checkpoint_policy_already_activated = 1179,
+    incomplete_checkpoint_activation = 1180,
+    invalid_checkpoint_proof_policy = 1181,
+    checkpoint_proof_downgrade = 1182,
+    native_primary_retired = 1183,
+    restore_job_fenced = 1184,
+    lsm_directory_key_required = 1185,
+    corrupt_input = 1186,
+    unavailable = 1187,
+    invalid_managed_apply_identity = 1188,
+    native_backup_restore_keyring_unavailable = 1189,
+    invalid_artifact_key = 1190,
+    artifact_key_required = 1191,
+    artifact_store_read_only = 1192,
+    lsm_directory_key_missing = 1193,
+    managed_apply_snapshot_protection_required = 1194,
+    invalid_standalone_native_owner = 1195,
+    invalid_snapshot = 1196,
+    snapshot_range_mismatch = 1197,
+    // Context host callbacks cross the compiled storage owner boundary.
+    stored_destination_authorization_missing = 1198,
+    stored_destination_authorization_invalid = 1199,
+    stored_destination_authorization_revoked = 1200,
+    stored_destination_credential_unsupported = 1201,
+    context_budget_exceeded = 1202,
+    context_dependency_not_owner = 1203,
+    context_dependent_unavailable = 1204,
+    context_search_unavailable = 1205,
+    context_source_feedback_cycle = 1206,
+    context_source_table_unavailable = 1207,
+    invalid_context_sources_config = 1208,
+    invalid_dependency_state = 1209,
+    unknown_context_source_table = 1210,
+    unsupported_context_predicate = 1211,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1162,6 +1202,12 @@ pub const FailureIdentity = extern struct {
         return self.error_name[0..@min(self.error_name_len, failure_error_name_capacity)];
     }
 };
+
+test "offline manifest diagnostics preserve the upstream status across protected snapshot errors" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1157), @backingInt(Status.invalid_manifest));
+    try testing.expect(@backingInt(Status.managed_apply_snapshot_protection_required) > @backingInt(Status.lsm_directory_key_missing));
+}
 
 test "concurrent main and SQL statuses retain distinct wire identities" {
     const std_test = @import("std");

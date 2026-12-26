@@ -48,7 +48,7 @@ pub const Config = struct {
         try self.limits().validate();
         try @import("../../api/internal_service_auth.zig").validateRuntimeConfig(self.authentication.secret, null, self.authentication.issuer);
         for ([_][]const u8{ self.state_uri, self.exchange_uri }) |uri| {
-            if (!(std.mem.startsWith(u8, uri, "s3://") or std.mem.startsWith(u8, uri, "gs://") or std.mem.startsWith(u8, uri, "file://"))) return error.InvalidSqlDeployment;
+            if (!(std.mem.startsWith(u8, uri, "s3://") or std.mem.startsWith(u8, uri, "gs://") or local.serverless_remote_uri.azureLocation(uri) != null or std.mem.startsWith(u8, uri, "file://"))) return error.InvalidSqlDeployment;
         }
         if (self.discovery_name) |name| _ = std.Io.net.HostName.init(name) catch return error.InvalidSqlDeployment;
         for (self.workers) |url| {
@@ -91,15 +91,15 @@ fn openExecution(a: A, node: ?*const local.common_config.Config, secrets: ?*loca
         var parsed = try local.serverless_remote_uri.parseAlloc(a, uri);
         defer switch (parsed) {
             .file => |value| a.free(value),
-            inline .s3, .gcs => |*value| value.deinit(a),
+            inline .s3, .gcs, .azure => |*value| value.deinit(a),
         };
         const location = switch (parsed) {
             .file => return error.InvalidSqlDeployment,
-            inline .s3, .gcs => |value| value,
+            inline .s3, .gcs, .azure => |value| value,
         };
         const configured = scoped.connections.get(name) orelse return error.InvalidSqlDeployment;
         const external = configured.external_io orelse return error.InvalidSqlDeployment;
-        if ((parsed == .s3 and external.protocol != .s3) or (parsed == .gcs and external.protocol != .gcs)) return error.InvalidSqlDeployment;
+        if ((parsed == .s3 and external.protocol != .s3) or (parsed == .gcs and external.protocol != .gcs) or (parsed == .azure and external.protocol != .azure_blob)) return error.InvalidSqlDeployment;
         scoped.storage.artifacts = .{ .connection = @constCast(name), .bucket = location.bucket, .prefix = location.prefix };
         return @import("../configured_object_store_support.zig").openNativeArtifactObjectStoreAlloc(a, &scoped, secrets, false);
     }

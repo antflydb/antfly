@@ -35,6 +35,8 @@ pub const Transport = struct {
             try self.value.validate(request);
             if (self.owned != .source or self.value != .source) return error.InvalidPrivateIndexClaimReceipt;
             const proof = self.owned.source.signed_source orelse return error.InvalidPrivateIndexClaimReceipt;
+            if ((self.value.source.source_mldsa87 == null) != (self.owned.source.source_mldsa87 == null) or
+                !std.mem.eql(u8, self.value.source.source_mldsa87 orelse "", self.owned.source.source_mldsa87 orelse "")) return error.InvalidPrivateIndexClaimReceipt;
             if (!std.meta.eql(self.value.source.signed_source, self.owned.source.signed_source) or self.value.source.root_generation != self.owned.source.root_generation) return error.InvalidPrivateIndexClaimReceipt;
             const digest = try self.owned.source.outcome.digest();
             if (!std.mem.eql(u8, &digest, &try self.value.source.observation.headerCommitment())) return error.InvalidPrivateIndexClaimReceipt;
@@ -55,9 +57,10 @@ pub const Transport = struct {
             if (self.owned != .closed or self.value != .closed) return error.InvalidPrivateIndexClaimReceipt;
             const proof = self.owned.closed.proof orelse return error.InvalidPrivateIndexClaimReceipt;
             if (!std.meta.eql(self.value.closed.proof, self.owned.closed.proof) or self.value.closed.root_generation != self.owned.closed.root_generation) return error.InvalidPrivateIndexClaimReceipt;
-            try proof.verify(try self.owned.closed.owned.data.digest());
+            try self.owned.closed.owned.signed(proof).verify();
             const result: producer.SignedClosure = .{ .owned = self.owned.closed.owned, .proof = proof };
             self.owned.closed.owned.data.parts.items = &.{};
+            self.owned.closed.owned.closure_mldsa87 = null;
             return result;
         }
     };

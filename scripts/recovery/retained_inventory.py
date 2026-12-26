@@ -1,0 +1,1023 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate retained copy identities and discover directory and consensus artifacts."""
+
+import json
+import os
+import re
+import stat
+from pathlib import Path
+
+from recovery.manifest_trust import policy_binding, trust_pin
+from recovery.replica_directories import (
+    live_table_root,
+    replica_wal_path,
+    table_owners,
+    raft_catalog_location,
+)
+from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
+from recovery.quepaxa import (
+    metadata_role,
+    parse_consensus_owner,
+    require_ready_cut,
+    quepaxa_position,
+)
+from recovery.archives import managed_table_inventory
+from recovery.evidence import (
+    canonical_json_sha256,
+    enrollment_envelopes,
+    pin_inventory_file,
+    inherited_journal_marker,
+    table_primary,
+    mutable_table_primary,
+    frozen_checkpoint,
+    file_generation,
+    unique_fields,
+)
+from recovery.index_controls import (
+    repair_candidate,
+    SECONDARY_INDEX_VERSION,
+    WAL_CONTROLS,
+    WAL_RECEIPTS,
+    wal_store,
+    CONTROL_SEGMENT_KINDS,
+    INDEX_DIRECTORIES,
+    VECTOR_SUFFIXES,
+    secondary_envelopes,
+    validate_authority_pin,
+    SOURCE_CONTROL_NAMES,
+)
+from recovery.key_dependency import (
+    valid_source_pin,
+    quepaxa_generation,
+    quepaxa_package_digest,
+    quepaxa_transfer,
+    RAFT_SNAPSHOT_OWNER,
+    valid_transfer_scope,
+    validate_wal_owner,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    physical_wrapper_locations,
+    RAFT_RETENTION_ARTIFACTS,
+    PHYSICAL_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_DIRECTORY_FORMATS,
+    MANAGED_PRIMARY_FORMAT,
+    RETAINED_FORMATS,
+)
+
+
+MANIFEST_KINDS = (
+    "journal",
+    "checkpoint",
+    "descriptor",
+    "next",
+    "sealed",
+    "wal_protection",
+    "unlogged_protection",
+    "wal_current",
+    "wal_checkpoint",
+    "wal_replay",
+)
+INDEX_ARTIFACT_KINDS = (
+    "text_segment",
+    "leann_graph",
+    "active_index_root",
+    "index_generation",
+    "index_repair",
+    "exact_vector_block",
+    "source_vector_block",
+    "hbc_posting_segment",
+    "lsm_run",
+    "directory_run",
+)
+INDEX_LSM_SCOPES = (
+    "text_catalog",
+    "text_wal",
+    "sparse",
+    "hbc_compatibility",
+    "graph_forward",
+    "graph_reverse",
+    "change_journal",
+)
+RAFT_COHORT_IDS = ("group", "term", "index", "donor")
+LAKE_CACHE_FORMAT = "lake_cache_key"
+ARTIFACT_ROOTS = {
+    "artifact_root": ("verify-artifacts", "artifact_keyring"),
+    "pgwire_spool": ("verify-pgwire-spool", "spool_keyring"),
+}
+
+
+def native_primary_owner_groups(shards):
+    if not isinstance(shards, list) or not shards:
+        raise ValueError("native primary archive requires owner bindings")
+    groups = set()
+    for shard in shards:
+        if (
+            not isinstance(shard, dict)
+            or shard.keys() != {"group_id", "owner"}
+            or type(shard["group_id"]) is not int
+            or not 0 < shard["group_id"] < 2**64
+            or shard["group_id"] in groups
+            or not isinstance(shard["owner"], str)
+            or not shard["owner"]
+            or "\x00" in shard["owner"]
+        ):
+            raise ValueError("invalid native primary owner binding")
+        groups.add(shard["group_id"])
+    return groups
+
+
+def require_generation_pin(copy):
+    """Match the selector and snapshot to the WAL owner, never a staging directory."""
+    pin = quepaxa_generation(copy)
+    if pin is None or not isinstance(copy.get("owner"), str):
+        raise ValueError("missing QuePaxa generation pin or owner")
+    quepaxa_package_digest(copy)
+    _, application, group, epoch, node, role = parse_consensus_owner(copy["owner"])
+    path = Path(copy["path"])
+    voter = f"node-{node}" + (f"-quepaxa-epoch-{epoch}" if epoch != 1 else "")
+    parent = (voter,) if pin["id"] is None else (voter, "quepaxa-wal-" + pin["id"])
+    suffix = (*parent, "wal", "directory.key")
+    if (
+        role != "wal"
+        or (pin["id"] is None and epoch <= 1)
+        or not application
+        or metadata_role(copy["owner"]) is not None
+        or group != pin["group"]
+        or ".." in path.parts
+        or path.parts[-len(suffix) :] != suffix
+        or (
+            len(path.parts) > len(suffix)
+            and path.parts[-len(suffix) - 1].startswith("group-")
+            and path.parts[-len(suffix) - 1] != f"group-{group}"
+        )
+    ):
+        raise ValueError("QuePaxa generation path or owner differs from pin")
+
+
+def require_history_pin(copy):
+    """A retained QuePaxa WAL must be replayed at its independently approved cut."""
+    pin = copy.get("quepaxa_history")
+    path = Path(copy["path"])
+    if (
+        not isinstance(pin, dict)
+        or pin.keys()
+        != {"manifest_sha256", "ready", "node", "voters", "compacted"}
+        | (
+            {"transfer_scope", "snapshot_index"}
+            if pin.get("compacted") or "snapshot_index" in pin
+            else set()
+        )
+        or not isinstance(pin["manifest_sha256"], str)
+        or not re.fullmatch("[0-9a-f]{64}", pin["manifest_sha256"])
+        or path.parts[-2:] != ("wal", "directory.key")
+        or ".." in path.parts
+        or type(pin["voters"]) is not int
+        or pin["voters"] not in (3, 5)
+        or type(pin["compacted"]) is not bool
+    ):
+        raise ValueError("invalid QuePaxa history pin")
+    ready = pin["ready"]
+    require_ready_cut(ready)
+    if type(pin["node"]) is not int or not 0 < pin["node"] < 2**64:
+        raise ValueError("invalid QuePaxa history identity")
+    if "snapshot_index" in pin and (
+        not valid_transfer_scope(pin["transfer_scope"])
+        or type(pin["snapshot_index"]) is not int
+        or not 0 < pin["snapshot_index"] <= ready["cut"]["index"]
+    ):
+        raise ValueError("invalid QuePaxa transfer pin")
+    # Match replica_wal.directoryOwner exactly. Fleet reconciliation uses
+    # the catalog incarnation and application even for separately rewrapped WALs.
+    owner = copy["owner"].split("/")
+    if (
+        len(owner) != 6
+        or owner[0] != "quepaxa-history-archive"
+        or not re.fullmatch("[0-9a-f]{64}", owner[1])
+        or not re.fullmatch("[1-9][0-9]{0,19}", owner[2])
+        or int(owner[2]) >= 2**64
+        or owner[3:]
+        != [
+            str(ready["group"]),
+            str(ready["predecessor_epoch"]),
+            str(pin["node"]),
+        ]
+    ):
+        raise ValueError("QuePaxa history pin differs from directory owner")
+
+
+def quepaxa_cut_bindings(item):
+    """Bind validated journal and archive observations independently of paths or keys."""
+    if "quepaxa_history" in item:
+        _, catalog, application, group, epoch, _ = item["owner"].split("/")
+        history = item["quepaxa_history"]
+        yield (
+            ("quepaxa_predecessor", catalog, group, epoch),
+            (application, history["voters"], history["ready"]),
+        )
+    elif "quepaxa_generation" in item:
+        _, catalog, application, group, epoch, _ = item["owner"].split("/")
+        pin = item["quepaxa_generation"]
+        for name in ("snapshot", "cut"):
+            index = pin[name + "_index"]
+            if index is not None:
+                yield (
+                    ("quepaxa_position", catalog, group, epoch, index),
+                    (application, pin[name + "_hash"]),
+                )
+
+
+def predecessor_conflicts(bindings):
+    """Compare committed prefixes and seal bounds across independent inventories."""
+    groups = {}
+    for key, value in bindings.items():
+        position = quepaxa_position(key, value)
+        if position is None:
+            continue
+        _, catalog, group, epoch = key[:4]
+        groups.setdefault((catalog, group), []).append(
+            (int(epoch), key[0] == "quepaxa_predecessor", position, value[0], key)
+        )
+    for cuts in groups.values():
+        if len(cuts) < 2:
+            continue
+        # ReplicaLog.prefixHash retains original entry epochs on handoff.
+        # An inherited snapshot can predate the receiving epoch, but its
+        # prefix must agree with every observation of the same index.
+        prefixes = {}
+        minimum = None
+        for epoch, sealed, (index, prefix), application, _ in sorted(cuts):
+            # Process snapshots before the seal at the same epoch. Every
+            # intervening epoch requires at least one additional seal slot.
+            if (
+                application != cuts[0][3]
+                or prefixes.setdefault(index, prefix) != prefix
+                or (sealed and minimum is not None and index - epoch < minimum)
+            ):
+                yield from (item[4] for item in cuts)
+                break
+            if minimum is None or index - epoch > minimum:
+                minimum = index - epoch
+
+
+def match_history_pin(copy, row):
+    if "quepaxa_generation" in copy or "quepaxa_generation" in row:
+        require_generation_pin(copy)
+        for field in ("quepaxa_generation", "quepaxa_package_sha256"):
+            if copy[field] != row.get(field):
+                raise ValueError("QuePaxa generation replay differs from inventory")
+        # Type-check the observed fields too. True must never stand in for 1.
+        quepaxa_transfer(row)
+        return
+    # JSON comparisons preserve the difference between booleans and integer IDs.
+    if "quepaxa_history" in copy or "quepaxa_history" in row:
+        if "quepaxa_history" not in copy or json.dumps(
+            copy["quepaxa_history"], sort_keys=True
+        ) != json.dumps(row.get("quepaxa_history"), sort_keys=True):
+            raise ValueError("QuePaxa history replay differs from inventory")
+
+
+def valid_lsm_scope(copy):
+    scope = copy["lsm_scope"]
+    name = copy.get("index_name")
+    return (
+        copy["format"]
+        in (
+            "directory_wal_segment",
+            "directory_manifest_artifact",
+            "directory_index_artifact",
+            "directory_index_checkpoint",
+        )
+        and (
+            copy["format"] != "directory_index_artifact"
+            or copy.get("kind") == "lsm_run"
+        )
+        and scope in INDEX_LSM_SCOPES
+        and isinstance(name, str)
+        and bool(name)
+        and (scope != "change_journal" or name == "change_journal")
+    )
+
+
+def valid_cache_owner(owner):
+    return (
+        isinstance(owner, str)
+        and re.fullmatch("[0-9a-f]{64}", owner) is not None
+        and owner != "0" * 64
+    )
+
+
+def inventory(raw):
+    manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("version")) is not int
+        or manifest["version"] != 1
+    ):
+        raise ValueError("expected inventory version 1")
+    copies = manifest.get("copies")
+    if not isinstance(copies, list) or not copies:
+        raise ValueError("expected a nonempty copies array")
+    seen = set()
+    signers = {}
+    for i, copy in enumerate(copies):
+        if not isinstance(copy, dict) or any(
+            not isinstance(copy.get(k), str) or not copy[k].strip()
+            for k in ("ref", "format", "path", "sha256")
+        ):
+            raise ValueError(f"invalid copy at index {i}")
+        fmt = copy["format"]
+        if fmt not in RETAINED_FORMATS or not re.fullmatch(
+            "[0-9a-f]{64}", copy["sha256"]
+        ):
+            raise ValueError(f"invalid format or SHA-256 at index {i}")
+        validate_authority_pin(copy)
+        if "quepaxa_generation" in copy:
+            if (
+                fmt != "directory_key"
+                or "disposition" in copy
+                or "inherited_journal_marker_sha256" in copy
+            ):
+                raise ValueError("unexpected QuePaxa generation pin")
+            require_generation_pin(copy)
+        elif "quepaxa_package_sha256" in copy or (
+            fmt == "directory_key"
+            and Path(copy["path"]).parent.parent.name.startswith("quepaxa-wal-")
+        ):
+            raise ValueError("missing QuePaxa generation pin")
+        if fmt == "native_repository" and "disposition" not in copy:
+            generation, pair = policy_binding(trust_pin(copy))
+            if signers.setdefault(generation, pair) != pair:
+                raise ValueError("conflicting native repository verifier keys")
+        elif "manifest_trust" in copy:
+            raise ValueError("unexpected native manifest trust pin")
+        if "secondary_index_version" in copy and (
+            type(copy["secondary_index_version"]) is not int
+            or copy["secondary_index_version"] != SECONDARY_INDEX_VERSION
+            or fmt != "directory_key"
+            or "disposition" in copy
+            or Path(copy["path"]).name != "directory.key"
+        ):
+            raise ValueError("invalid secondary index inventory version")
+        if "inherited_journal_marker_sha256" in copy:
+            marker_digest = copy["inherited_journal_marker_sha256"]
+            if (
+                fmt != "directory_key"
+                or "disposition" in copy
+                or "quepaxa_history" in copy
+                or not isinstance(marker_digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", marker_digest)
+            ):
+                raise ValueError("invalid inherited journal pin")
+            inherited_journal_marker(Path(copy["path"]))
+        if "quepaxa_history" in copy and (
+            fmt != "directory_key" or "disposition" in copy
+        ):
+            raise ValueError("unexpected QuePaxa history pin")
+        if copy["ref"] in seen:
+            raise ValueError(f"duplicate retention reference at index {i}")
+        seen.add(copy["ref"])
+        if "control_ref" in copy and (
+            (
+                fmt != "directory_index_wal"
+                and (
+                    fmt != "directory_index_artifact"
+                    or copy.get("kind") not in CONTROL_SEGMENT_KINDS.values()
+                )
+            )
+            or "disposition" in copy
+            or not isinstance(copy["control_ref"], str)
+            or not copy["control_ref"].strip()
+        ):
+            raise ValueError(f"invalid index WAL control reference at index {i}")
+        if "transfer_scope" in copy and (
+            fmt != "raft_snapshot"
+            or "disposition" in copy
+            or not valid_transfer_scope(copy["transfer_scope"])
+        ):
+            raise ValueError(f"invalid Raft snapshot transfer scope at index {i}")
+        if (
+            fmt == "raft_snapshot"
+            and "transfer_recovery_profile" in copy
+            and "transfer_scope" not in copy
+        ):
+            raise ValueError(f"missing Raft snapshot transfer scope at index {i}")
+        for key, formats in {
+            "transfer_recovery_profile": (
+                "raft_snapshot",
+                "raft_cohort_snapshot",
+                *RAFT_DIRECTORY_FORMATS,
+            ),
+            "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
+            "primary_recovery_profile": (NATIVE_PRIMARY_AFE_FORMAT,),
+        }.items():
+            if key in copy and (
+                fmt not in formats
+                or "disposition" in copy
+                or not isinstance(copy[key], str)
+                or not copy[key].strip()
+            ):
+                raise ValueError(f"invalid {key} at index {i}")
+        if "disposition" in copy:
+            if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
+                raise ValueError(f"invalid destruction disposition at index {i}")
+            continue
+        if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            native_primary_owner_groups(copy.get("native_primary_owners"))
+        elif "native_primary_owners" in copy:
+            raise ValueError(f"unexpected native primary owner bindings at index {i}")
+        profile = copy.get("recovery_profile")
+        if "recovery_profile" in copy and (
+            not isinstance(profile, str) or not profile.strip()
+        ):
+            raise ValueError(f"invalid recovery profile at index {i}")
+        required = {
+            "directory_key": ("owner",),
+            "raft_snapshot": ("owner",),
+            "directory_primary_checkpoint": ("owner",),
+            "directory_index_checkpoint": (
+                "owner",
+                "envelope",
+                "envelope_sha256",
+                "lsm_scope",
+                "index_name",
+            ),
+            "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_wal": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_source_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_source_artifact": ("owner", "envelope", "envelope_sha256"),
+            "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
+            "raft_cohort_snapshot": ("owner", "cohort", "scope"),
+            "raft_cohort_selection": ("enrollment", "cohort", "file_id"),
+            "raft_rotation_capture": ("cohort", "scope"),
+            MANAGED_PRIMARY_FORMAT: ("kind", "primary_binding", "file_id"),
+            "native_repository": ("policy", "signature_set")
+            if profile is None
+            else ("signature_set",),
+        }
+        for field in required.get(fmt, ()):
+            if not isinstance(copy.get(field), str) or not copy[field].strip():
+                raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt == LAKE_CACHE_FORMAT and not valid_cache_owner(copy.get("owner")):
+            raise ValueError(f"invalid lake cache owner at index {i}")
+        if fmt in ARTIFACT_ROOTS and any(
+            not isinstance(copy.get(field), str)
+            or not re.fullmatch("[0-9a-f]{64}", copy[field])
+            or not int(copy[field], 16)
+            for field in ("namespace", "envelope_sha256")
+        ):
+            raise ValueError(f"invalid retained root identity at index {i}")
+        if fmt == "raft_snapshot":
+            owner = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])
+            if (
+                not owner
+                or int(owner[1], 16) == 0
+                or any(int(owner[i]) >= 2**64 for i in (2, 3))
+                or any(
+                    type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                    for field in ("index", "term")
+                )
+            ):
+                raise ValueError(f"invalid Raft snapshot identity at index {i}")
+        if fmt == "directory_key":
+            if copy["owner"].startswith("quepaxa-history-archive/"):
+                require_history_pin(copy)
+            elif "quepaxa_history" in copy:
+                raise ValueError("unexpected QuePaxa history owner")
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            physical_wrapper_locations(
+                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+        if fmt == MANAGED_PRIMARY_FORMAT and (
+            copy["kind"] not in ("document", "relational")
+            or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
+            or not re.fullmatch("[0-9a-f]{32}", copy["file_id"])
+            or not int(copy["primary_binding"], 16)
+            or not int(copy["file_id"], 16)
+        ):
+            raise ValueError(f"invalid managed primary identity at index {i}")
+
+        if fmt in RAFT_RETENTION_ARTIFACTS:
+            selection = fmt == "raft_cohort_selection"
+            numbers = ("group",) if selection else RAFT_COHORT_IDS
+            if fmt == "raft_rotation_capture":
+                numbers += ("sequence",)
+            hex_fields = (
+                (("enrollment", 64), ("cohort", 64), ("file_id", 32))
+                if selection
+                else (("cohort", 64), ("scope", 32))
+            )
+            if any(
+                type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                for field in numbers
+            ) or any(
+                not re.fullmatch(f"[0-9a-f]{{{width}}}", copy[field])
+                or int(copy[field], 16) == 0
+                for field, width in hex_fields
+            ):
+                label = fmt.removeprefix("raft_").replace("_", " ")
+                raise ValueError(f"invalid Raft {label} identity at index {i}")
+        if fmt == "directory_wal_segment" and (
+            copy.get("lane") not in ("main", "changefeed")
+            or type(copy.get("segment")) is not int
+            or not 0 < copy["segment"] < 2**64
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid WAL segment identity or envelope digest at index {i}"
+            )
+        if fmt in ("directory_index_wal", "directory_index_control"):
+            if (
+                copy.get("kind") not in CONTROL_SEGMENT_KINDS
+                or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+                or fmt == "directory_index_wal"
+                and any(
+                    type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                    for field in ("generation", "committed_bytes")
+                )
+                or (
+                    copy["kind"] == "hbc_posting"
+                    and (
+                        not isinstance(copy.get("index_name"), str)
+                        or not copy["index_name"]
+                    )
+                )
+                or (
+                    copy["kind"] in ("exact_vector", "source_vector")
+                    and "index_name" in copy
+                )
+            ):
+                raise ValueError(
+                    f"invalid index WAL identity or envelope digest at index {i}"
+                )
+        if fmt == "directory_source_artifact" and (
+            not valid_source_pin(copy.get("source_pin"))
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(f"invalid source pin or envelope digest at index {i}")
+        if fmt == "directory_source_control" and (
+            copy.get("control_name") not in SOURCE_CONTROL_NAMES
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid source control identity or envelope digest at index {i}"
+            )
+        if fmt == "directory_manifest_artifact" and (
+            copy.get("kind") not in MANIFEST_KINDS
+            or type(copy.get("manifest_id")) is not int
+            or not 0 <= copy["manifest_id"] < 2**64
+            or (copy["manifest_id"] == 0)
+            != (copy["kind"] == "sealed" or copy["kind"] in WAL_RECEIPTS)
+            or (copy["manifest_id"] == 0 and copy.get("sequence") != 0)
+            or type(copy.get("sequence")) is not int
+            or not 0 <= copy["sequence"] < 2**64
+            or (copy["kind"] == "next" and copy["sequence"] <= copy["manifest_id"])
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid manifest identity or envelope digest at index {i}"
+            )
+        if fmt == "directory_manifest_artifact" and copy["kind"] in WAL_RECEIPTS:
+            wal_store(Path(copy["path"]), copy["kind"])
+        if fmt == "directory_index_artifact":
+            if (
+                copy.get("kind") not in INDEX_ARTIFACT_KINDS
+                or type(copy.get("artifact_id")) is not int
+                or not 0 <= copy["artifact_id"] < 2**64
+                or (
+                    copy["kind"]
+                    in ("active_index_root", "index_generation", "index_repair")
+                    and copy["artifact_id"] != 0
+                )
+                or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+            ):
+                raise ValueError(
+                    f"invalid index artifact identity or envelope digest at index {i}"
+                )
+            if copy["kind"] in ("directory_run", "index_repair"):
+                if "index_name" in copy or "shard" in copy:
+                    raise ValueError(f"unexpected directory run selector at index {i}")
+            elif copy["kind"] in ("exact_vector_block", "source_vector_block"):
+                if (
+                    "index_name" in copy
+                    or type(copy.get("shard")) is not int
+                    or not 0 <= copy["shard"] < 2**32
+                ):
+                    raise ValueError(f"invalid vector shard at index {i}")
+            elif (
+                "shard" in copy
+                or not isinstance(copy.get("index_name"), str)
+                or not copy["index_name"]
+            ):
+                raise ValueError(f"invalid index name at index {i}")
+            if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        if fmt == "directory_index_checkpoint" and not re.fullmatch(
+            "[0-9a-f]{64}", copy["envelope_sha256"]
+        ):
+            raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
+        if "lsm_scope" in copy:
+            if not valid_lsm_scope(copy):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        elif (
+            fmt in ("directory_wal_segment", "directory_manifest_artifact")
+            and "index_name" in copy
+        ):
+            raise ValueError(f"index name requires an index LSM scope at index {i}")
+        if "ordinary_tables" in copy and fmt != "managed_afe":
+            raise ValueError(f"ordinary_tables requires managed_afe at index {i}")
+        if fmt == "managed_afe":
+            managed_table_inventory(copy)
+        if fmt == "native_repository" and profile is not None and "policy" in copy:
+            raise ValueError(
+                f"native recovery profile supplies the policy at index {i}"
+            )
+    # Do not let retained links silently fall back to outer-only evidence.
+    transfer_modes = {
+        "transfer_scope" in copy
+        for copy in copies
+        if copy["format"] == "raft_snapshot" and "disposition" not in copy
+    }
+    if len(transfer_modes) > 1:
+        raise ValueError("incomplete Raft snapshot transfer coverage")
+    controls = {
+        copy["ref"]
+        for copy in copies
+        if copy["format"] == "directory_index_control" and "disposition" not in copy
+    }
+    for copy in copies:
+        if "control_ref" in copy and copy["control_ref"] not in controls:
+            raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
+    return copies
+
+
+def _retained_table_roles(groups, generations):
+    for path in generations:
+        frozen = True
+        if (
+            path.parent in groups
+            and path.name != "table-db"
+            and mutable_table_primary(path)
+        ):
+            group = path.parent
+            if ".restore-stage-" in path.name:
+                # Generation exchange keeps the source owner, but each
+                # physical pair needs its own keys and journal inventory.
+                frozen = path.name.startswith("table-db.frozen-import-")
+                required = (
+                    path / "directory.key",
+                    path / "change_journal/directory.key",
+                )
+            else:
+                marker = path.with_name(path.name + ".enrolled")
+                if marker not in generations:
+                    raise ValueError(f"missing frozen table enrollment: {path}")
+                required = enrollment_envelopes(marker)
+        elif path.parent.parent in groups and frozen_checkpoint(path):
+            group = path.parent.parent
+            marker = path / "manifest.bin"
+            required = enrollment_envelopes(marker)
+            if (
+                not required
+                or marker not in generations
+                or (
+                    path.parent.name.endswith(".generation-images")
+                    and path / "generation-image.json" not in generations
+                )
+            ):
+                raise ValueError(
+                    f"invalid or incomplete frozen table checkpoint: {path}"
+                )
+        else:
+            continue
+        for index, envelope in enumerate(required):
+            if envelope not in generations:
+                raise ValueError("missing retained table envelope")
+            yield group, frozen, index, envelope
+
+
+def retained_table_envelopes(backend, root_id, groups, generations):
+    """Derive history from a pinned walk, restricted to declared table groups."""
+    result = {}
+    owners = {}
+    for group, frozen, index, envelope in _retained_table_roles(groups, generations):
+        key = group, frozen
+        if key not in owners:
+            owners[key] = table_owners(
+                backend, root_id, int(group.name.removeprefix("group-")), frozen=frozen
+            )
+        result[envelope] = owners[key][index]
+    return dict(sorted(result.items()))
+
+
+def restore_spool_commitment(base, members, receipts):
+    """Bind scoped spool evidence to the same directory coverage at fleet replay."""
+    entries = {}
+    for item in members:
+        receipt = receipts[item["ref"]]
+        if "restore_spools" not in receipt:
+            continue
+        key = Path(os.path.abspath(base / item["path"]))
+        if (
+            item["format"] != "directory_key"
+            or key.name != "directory.key"
+            or not live_table_root(key.parent)
+        ):
+            raise ValueError("invalid restore spool primary")
+        entries[item["ref"]] = receipt["restore_spools"]
+    return canonical_json_sha256(entries) if entries else None
+
+
+def restore_spool_inventory(generations):
+    """Require a committed key for each unfinished protected materialization."""
+    pending = {path for path in generations if path.name.startswith("source.spool.key")}
+    tables = {}
+    for path in generations:
+        match = re.fullmatch(
+            r"table-db\.restore-source-([0-9a-f]{64})\.materializing", path.name
+        )
+        if not match:
+            continue
+        released = path / "restore-source.released"
+        key = path / "source.spool.key"
+        if released in generations:
+            if key in generations or pin_inventory_file(
+                released, generations[released], {}
+            )[0] != bytes.fromhex(match[1]):
+                raise ValueError("invalid released restore spool")
+        elif key in generations:
+            pending.remove(key)
+            tables.setdefault(path.parent / "table-db", {})[match[1]] = key
+        else:
+            raise ValueError("missing restore spool key")
+    if pending:
+        raise ValueError("unaccounted restore spool key")
+    return tables
+
+
+def restore_source_envelopes(group, generations):
+    """Bind decoder caches to their physical scopes, never to the live owner."""
+    for path in generations:
+        if path.parent != group:
+            continue
+        match = re.fullmatch(r"table-db\.restore-source-([0-9a-f]{64})", path.name)
+        if not match:
+            continue
+        active = path / "restore-source.scope"
+        released = path / "restore-source.released"
+        if (active in generations) == (released in generations):
+            raise ValueError("ambiguous restore source state")
+        marker = active if active in generations else released
+        if pin_inventory_file(marker, generations[marker], {})[0] != bytes.fromhex(
+            match[1]
+        ):
+            raise ValueError("invalid restore source scope")
+        if marker == active:
+            yield path / "directory.key"
+
+
+def table_sibling_snapshot(table):
+    """Bind a narrow live primary audit to separate imports and staged cuts."""
+    group = table.parent
+    envelopes, required, generations, _ = directory_envelope_members(
+        group, table_group=True, siblings_only=True
+    )
+    expected = {path for _, _, _, path in _retained_table_roles({group}, generations)}
+    expected.update(restore_source_envelopes(group, generations))
+    if restore_spool_inventory(generations).keys() - {table}:
+        raise ValueError("unexpected nested restore spool")
+    if envelopes != expected or not required <= envelopes:
+        raise ValueError("incomplete table sibling coverage")
+    cache = {}
+    commitment = canonical_json_sha256(
+        {
+            str(path.relative_to(group)): pin_inventory_file(
+                path, generations[path], cache
+            )[1]
+            for path in envelopes
+        }
+    )
+    return commitment, generations
+
+
+def verify_reopened_envelopes(root, authenticated, rotated):
+    """Reconcile stopped live stores with the exact successor receipts.
+
+    Both maps pin physical envelope paths to (store ID, SHA-256). The
+    caller authenticates each live receipt with its expected owner and
+    ring and supplies the approved subset from the rewrap completions.
+    """
+    if not rotated.items() <= authenticated.items():
+        raise ValueError("reopened store differs from rotation completion")
+    physical, required, generations, _ = directory_envelope_members(root)
+    if not required <= physical or physical != authenticated.keys():
+        raise ValueError("incomplete reopened envelope inventory")
+    cache = {}
+    for path, (_, digest) in authenticated.items():
+        if pin_inventory_file(path, generations[path], cache)[1] != digest:
+            raise ValueError("reopened envelope differs from authenticated receipt")
+    if directory_envelope_members(root)[2] != generations:
+        raise ValueError("reopened envelope inventory changed during verification")
+    return len(rotated)
+
+
+def directory_envelope_members(
+    root, *, track_payloads=False, table_group=False, siblings_only=False
+):
+    """Snapshot physical directories, envelopes and enrollment markers."""
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical directory envelope root")
+    directories = [root]
+    generations = {}
+    snapshot_files = set()
+    envelopes = set()
+    required = set()
+    while directories:
+        directory = directories.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected a physical directory")
+        generations[directory] = file_generation(info)
+        with os.scandir(directory) as members:
+            for item in members:
+                # A Raft group also contains independently inventoried voter
+                # WALs and snapshots. Pin the group and walk only its tables.
+                if (
+                    table_group
+                    and directory == root
+                    and not (
+                        item.name.startswith("table-db")
+                        or item.name == "table-directory-key.enrolled"
+                    )
+                ):
+                    continue
+                if (
+                    siblings_only
+                    and directory == root
+                    and not item.name.startswith("table-db.")
+                ):
+                    continue
+                member = directory / item.name
+                # Account for every name under a voter snapshot root. Only
+                # retained/ can contain children. An unexpected subdirectory
+                # cannot be satisfied by a regular-file verification receipt.
+                snapshot_entry = directory.name == "snapshots" or (
+                    directory.name == "retained"
+                    and directory.parent.name == "snapshots"
+                )
+                if snapshot_entry and not (
+                    directory.name == "snapshots"
+                    and item.name == "retained"
+                    and item.is_dir(follow_symlinks=False)
+                ):
+                    snapshot_files.add(member)
+                dependencies = enrollment_envelopes(member)
+                if dependencies or item.name == "directory.key":
+                    info = item.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError(
+                            "expected a physical envelope or enrollment marker"
+                        )
+                    generations[member] = file_generation(info)
+                    if item.name == "directory.key":
+                        envelopes.add(member)
+                    required.update(dependencies)
+                elif item.is_dir(follow_symlinks=False):
+                    directories.append(member)
+                elif not item.is_file(follow_symlinks=False):
+                    raise ValueError("unexpected directory envelope root member")
+                elif (
+                    snapshot_entry
+                    or track_payloads
+                    or item.name.startswith("source.spool.key")
+                    or item.name in ("restore-source.scope", "restore-source.released")
+                    or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+                    or transfer_member(item.name)
+                    or (
+                        directory.name == "wal"
+                        and (
+                            item.name in WAL_CONTROLS or table_primary(directory.parent)
+                        )
+                    )
+                    or (item.name == "wal.log" and table_primary(directory))
+                    or directory.name in INDEX_DIRECTORIES
+                    or repair_candidate(item.name)
+                    or item.name.endswith(VECTOR_SUFFIXES)
+                    or "indexes" in directory.parts
+                    or "change_journal" in directory.parts
+                ):
+                    required.update(secondary_envelopes(member))
+                    generations[member] = file_generation(
+                        item.stat(follow_symlinks=False)
+                    )
+    return envelopes, required, generations, snapshot_files
+
+
+class RaftSnapshotIndex:
+    """Join declared snapshot locations to WAL coverage across local audits."""
+
+    def __init__(self):
+        self.by_wal = {}
+        self.locations = {}
+
+    def register(self, base, item):
+        if item["format"] != "raft_snapshot":
+            return
+        path = Path(os.path.abspath(base / item["path"]))
+        directory = (
+            path.parent.parent if path.parent.name == "retained" else path.parent
+        )
+        if directory.name == "snapshots":
+            self.locations.setdefault(directory, set()).add(item["ref"])
+
+    def validate(self, scope, paths, base, locations):
+        for ref, path in paths.items():
+            envelope = base / path
+            if envelope.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
+                continue
+            directory = envelope.parents[2] / "snapshots"
+            expected = {(scope, row["ref"]) for row in self.by_wal.get(ref, ())}
+            if locations.get(directory, set()) != expected:
+                raise ValueError("Raft snapshot outside its voter WAL audit")
+
+
+def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
+    """Bind physical snapshot paths to the ordinary voter WAL owner."""
+    root = Path(os.path.abspath(root))
+    voters = {}
+    wal_refs = {}
+    declared = {}
+    for item in copies:
+        if (
+            item["format"] not in ("raft_snapshot", "directory_key")
+            or "disposition" in item
+        ):
+            continue
+        path = Path(os.path.abspath(inventory_dir / item["path"]))
+        if not path.is_relative_to(root):
+            continue
+        if item["format"] == "directory_key":
+            if path.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
+                continue
+            # A retained disk may have no live roster check. Its canonical
+            # voter path still mandates snapshot coverage, even when the
+            # supplied owner is opaque or names another group or voter.
+            owner = validate_wal_owner(item["owner"])
+            voter = path.parents[2]
+            catalog = raft_catalog_location(path.parent, item["owner"])
+            if (
+                catalog is None
+                and replica_wal_path(path.parent)
+                and (
+                    owner is None
+                    or voter.parts[-2:] != (f"group-{owner[2]}", f"node-{owner[3]}")
+                )
+            ):
+                raise ValueError("Raft WAL owner differs from voter directory")
+            if owner is None and catalog is None:
+                continue
+            # The catalog snapshots inside the WAL inherit its envelope.
+            # Still require coverage of any separate sibling snapshot files.
+            snapshots = voter / "snapshots"
+            if not snapshots.is_relative_to(root):
+                raise ValueError("Raft WAL audit root excludes sibling snapshots")
+            voters[snapshots] = item["owner"]
+            wal_refs[snapshots] = item["ref"]
+        else:
+            if path in declared or ".." in Path(item["path"]).parts:
+                raise ValueError("duplicate or ambiguous Raft snapshot path")
+            declared[path] = item
+    for path, item in declared.items():
+        retained = path.parent.name == "retained"
+        directory = path.parent.parent if retained else path.parent
+        if directory not in voters:
+            continue
+        if voters[directory].startswith("antfly/metadata-raft/"):
+            raise ValueError("unexpected external Raft catalog snapshot")
+        valid_name = (
+            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
+            if retained
+            else path.name == f"state-{item['index']}-{item['term']}.snap"
+        )
+        if not valid_name or voters[directory] != item["owner"]:
+            raise ValueError("Raft snapshot differs from voter directory")
+        if by_wal is not None:
+            # Each retained name can be rewrapped independently. Nested
+            # coverage roots can also encounter the same name more than once.
+            by_wal.setdefault(wal_refs[directory], set()).add(item["ref"])
+    return voters, declared

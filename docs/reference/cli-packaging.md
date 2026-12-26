@@ -78,6 +78,67 @@ cc example.c -o example $(pkg-config --cflags --libs libantfly)
 The installed pkg-config file describes this layout; archive metadata retains
 the archive's own prefix-relative `lib` and `include` paths.
 
+## Connecting to the Antfly API
+
+Set `ANTFLY_TLS_KEY_EXCHANGE` for native CLI requests to your Antfly server.
+The setting applies to remote client commands such as `sql` and `internal
+store-root enroll`, as well as `lite promote`, online `storage migrate`, and
+remote `standby` administration.
+
+| Value | Connection policy |
+| --- | --- |
+| `hybrid_on_tls` (default) | Allows explicit HTTP. HTTPS requires TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
+| `compatible` | Permits HTTP, classical TLS key exchange, and TLS 1.2. |
+| `require_hybrid` | Requires HTTPS and TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
+| `require_mlkem1024` | Requires HTTPS and TLS 1.3 with SecP384r1MLKEM1024. |
+| `require_mlkem1024_mldsa87` | Also requires ML-DSA-87 server authentication. Install the directly issuing ML-DSA-87 CA in the local trust bundle. |
+
+This command requires SecP384r1MLKEM1024 for a SQL request.
+
+```sh
+ANTFLY_TLS_KEY_EXCHANGE=require_mlkem1024 ANTFLY_URL=https://db.example.org antfly sql --statement 'SELECT 1'
+```
+
+Set `ANTFLY_TLS_CA_FILE` to the absolute path to a PEM bundle to replace
+the client's system trust roots for these commands. Use it for a private
+issuing CA or an isolated recovery environment.
+
+The client rejects redirects from HTTPS to HTTP.
+A strict client fails if the endpoint cannot negotiate the required group.
+An empty or unrecognized setting fails client initialization.
+
+### Mutual TLS between a relay and the database sidecar
+
+For a deployment using the repository's HAProxy configurations, set
+`ANTFLY_PQ_CLIENT_CA` on the sidecar (`devops/haproxy/antfly-pq.cfg`) to a
+dedicated ML-DSA-87 client CA bundle. Both HTTP and direct TLS pgwire then
+require a trusted client certificate and an ML-DSA-87 client signature.
+Use `ANTFLY_PQ_TLS_GROUP=SecP384r1MLKEM1024` with the strict relay.
+
+On the relay (`devops/haproxy/antfly-pq-relay.cfg`), set
+`ANTFLY_PQ_UPSTREAM_CLIENT_PEM` to the protected PEM file containing the
+relay's ML-DSA-87 client certificate and private key. Keep the upstream
+server CA and hostname checks enabled. Without the sidecar CA setting,
+the sidecar does not request a client certificate. The relay authenticates
+as a service on this leg. Database users still need their own credentials.
+
+To qualify this leg with `python3 -m scripts.recovery.transport`, add
+`mutual_tls` to each applicable plan hop with a single field,
+`client_spki_sha256`, containing the lowercase SHA-256 hex digest of the
+client leaf's DER SubjectPublicKeyInfo. Supply the following fields in
+the corresponding observation's `mutual_tls` object.
+
+| Field | Required evidence |
+| --- | --- |
+| `client_spki_sha256` | The matching key fingerprint observed by the server |
+| `client_signature` | `ML-DSA-87` on the accepted handshake |
+| `client_verified`, `client_chain_mldsa87` | Both true after independent chain verification |
+| `missing_certificate_rejected`, `classical_client_signature_rejected` | Both true after rejection tests on the same listener |
+
+Use the oldest observation time across all controls. The offline verifier
+compares operator-supplied evidence. A hop with no client pin or observations
+makes no mutual TLS claim.
+
 ## Release Flow
 
 1. Push a stable or RC Antfly tag, or manually dispatch the `Nightly request`

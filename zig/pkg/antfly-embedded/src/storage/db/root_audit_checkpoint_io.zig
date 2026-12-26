@@ -47,11 +47,57 @@ fn hash(bytes: []const u8) Digest {
     return result;
 }
 
+/// Resumable progress is local to the provisioned physical root. The
+/// verifier carried by the checkpoint is never an enrollment source.
+pub const Progress = enum {
+    index,
+    schema,
+
+    pub const trailer = @sizeOf(signing.PqPublicKey) + @sizeOf(signing.PqSignature);
+    pub const overhead = 16 + trailer;
+
+    fn context(self: Progress) []const u8 {
+        return switch (self) {
+            .index => "antfly/private-index-root-local-checkpoint/v3",
+            .schema => "antfly/schema-validation-root-row-checkpoint/v2",
+        };
+    }
+
+    fn loadKey(guard: anytype) !signing.PqIdentity {
+        return try signing.loadPqIdentity(guard.alloc, guard.io, guard.root_dir, guard.root.root_incarnation) orelse error.FileNotFound;
+    }
+
+    pub fn pin(guard: anytype) !Digest {
+        var key = try loadKey(guard);
+        defer std.crypto.secureZero(u8, &key.seed);
+        return key.key_id;
+    }
+
+    pub fn seal(self: Progress, guard: anytype, bytes: []u8) !void {
+        var key = try loadKey(guard);
+        defer std.crypto.secureZero(u8, &key.seed);
+        if (!std.mem.eql(u8, &key.key_id, &guard.pq_key_id)) return error.InvalidRootSigningIdentity;
+        const body = bytes.len - trailer;
+        const public = bytes[body..][0..@sizeOf(signing.PqPublicKey)];
+        const signature = try key.signWithPublic(&hash(bytes[0..body]), self.context(), public);
+        @memcpy(bytes[body + public.len ..], &signature);
+    }
+
+    pub fn authenticate(self: Progress, pin_id: Digest, bytes: []const u8) !void {
+        if (bytes.len < overhead) return error.InvalidRootSigningIdentity;
+        const body = bytes.len - trailer;
+        const public = bytes[body..][0..@sizeOf(signing.PqPublicKey)];
+        const signature = bytes[body + public.len ..][0..@sizeOf(signing.PqSignature)];
+        try signing.verifyPinnedPq(pin_id, public, &hash(bytes[0..body]), self.context(), signature);
+    }
+};
+
 pub fn close(guard: anytype) void {
     guard.lock.unlock(guard.io);
     guard.lock.close(guard.io);
     guard.directory.close(guard.io);
     guard.alloc.free(guard.path);
+    std.crypto.secureZero(u8, &guard.root.seed);
     guard.* = undefined;
 }
 
@@ -59,7 +105,11 @@ pub fn requireRoot(guard: anytype, comptime errors: Errors) !void {
     try guard.context.ensureActive();
     const current = try root_identity.load(guard.alloc, guard.io, guard.root_dir);
     if (current.incarnation != guard.root.root_incarnation) return errors.scope_changed;
-    const key = try signing.load(guard.alloc, guard.io, guard.root_dir);
+    var key = try signing.load(guard.alloc, guard.io, guard.root_dir);
+    defer std.crypto.secureZero(u8, &key.seed);
+    if (comptime @hasField(@TypeOf(guard.*), "pq_key_id")) {
+        if (!std.mem.eql(u8, &guard.pq_key_id, &try Progress.pin(guard))) return errors.scope_changed;
+    }
     if (!std.mem.eql(u8, &key.public_key, &guard.root.public_key)) return errors.scope_changed;
 }
 

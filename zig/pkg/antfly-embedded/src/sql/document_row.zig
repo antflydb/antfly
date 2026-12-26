@@ -360,6 +360,7 @@ fn readCell(a: std.mem.Allocator, column: catalog.Column, raw: catalog.Row.Cell)
         try raw.validateCarrier();
         return raw;
     }
+    if (column.type == .bytea) return storageBytes(a, raw);
     const normalized: catalog.Row.Cell = blk: {
         const value: Json = if (raw.sql_null) .null else if (column.type == .array) try typed_json.clone(a, raw.value) else if (column.element_type == .numeric and column.type == .number) raw.value else coerce(a, raw.value, column.type) catch |err| {
             if (column.read_type_guard) if (@import("scalar.zig").ReadFailure.fromError(err)) |cause| return .deferredReadFailure(cause);
@@ -373,7 +374,21 @@ fn readCell(a: std.mem.Allocator, column: catalog.Column, raw: catalog.Row.Cell)
     };
 }
 
+/// Relational blob cells use the document API's base64 representation. SQL
+/// bytea values already decoded by the page owner can be borrowed directly.
+pub fn storageBytes(a: std.mem.Allocator, raw: catalog.Row.Cell) !catalog.Row.Cell {
+    try raw.validateCarrier();
+    if (raw.sql_null or raw.bytes() != null) return raw;
+    if (raw.value != .string or raw.extension != null) return error.SqlTypeMismatch;
+    const bytes = try @import("bytea_value.zig").fromStorageAlloc(a, raw.value.string, (@import("array/value.zig").Limits{}).bytes);
+    errdefer a.free(bytes);
+    const owned = try a.create(@import("bytea_value.zig").Value);
+    owned.* = .{ .bytes = bytes };
+    return .typedBytes(owned);
+}
+
 pub fn declaredCell(alloc: std.mem.Allocator, column: catalog.Column, raw: catalog.Row.Cell) !catalog.Row.Cell {
+    if (column.type == .bytea) return storageBytes(alloc, raw);
     if (column.enum_view != null) return @import("describe.zig").coerceDatumTyped(alloc, raw, @import("scalar.zig").columnType(column));
     if (column.type == .datetime and !raw.sql_null and raw.temporal() == null) {
         // Prepared native rows carry exact epoch nanos, while public/native
@@ -455,7 +470,7 @@ pub const Projection = struct {
             errdefer if (out.path.ptr != out.name.ptr) alloc.free(out.path);
             out.document_path = try @import("document_path.zig").clone(alloc, column.document_path);
             initialized += 1;
-            has_typed_cells = has_typed_cells or column.document_path.len != 0 or column.type == .array or column.type == .datetime or column.element_type == .numeric or @import("range/value.zig").kindFromType(column.type) != null;
+            has_typed_cells = has_typed_cells or column.type == .bytea or column.document_path.len != 0 or column.type == .array or column.type == .datetime or column.element_type == .numeric or @import("range/value.zig").kindFromType(column.type) != null;
         }
         return .{ .columns = columns, .has_typed_cells = has_typed_cells, .document_root = table.storage_mode == .document };
     }
@@ -521,7 +536,8 @@ pub const Projection = struct {
                 if (column.type == .json and (try row.frozenJson(name) != null or try row.encodedJson(name) != null)) continue;
                 const cell = try row.cell(name);
                 if (cell.sql_null and !column.nullable) return error.InvalidSqlBackendResponse;
-                if (!cell.sql_null and ((column.type == .array and cell.array == null) or
+                if (!cell.sql_null and ((column.type == .bytea and cell.bytes() == null) or
+                    (column.type == .array and cell.array == null) or
                     (column.element_type == .numeric and column.type != .array and cell.numeric == null) or
                     (column.type == .datetime and cell.temporal() == null) or
                     (@import("range/value.zig").kindFromType(column.type) != null and cell.range() == null)))

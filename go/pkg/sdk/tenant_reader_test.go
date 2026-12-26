@@ -17,6 +17,8 @@ package sdk
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -149,6 +151,55 @@ func TestTenantReaderFailover(t *testing.T) {
 	}
 }
 
+func TestTenantReaderHybridOrigins(t *testing.T) {
+	roots := x509.NewCertPool()
+	var calls [3]atomic.Int32
+	var hosts []string
+	for i, group := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.X25519} {
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls[i].Add(1)
+			if r.TLS.Version != tls.VersionTLS13 || r.TLS.CurveID != group || r.Header.Get("Authorization") != "Bearer probe" {
+				t.Error("unexpected TLS session or tenant principal")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "retrieval", "type": "string"}}, "rows": [][]string{{`{"eligible":1,"candidates":1,"hits":[{"entity_id":"john"}],"exact":true}`}}})
+		}))
+		server.TLS = &tls.Config{CurvePreferences: []tls.CurveID{group}}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		roots.AddCert(server.Certificate())
+		hosts = append(hosts, server.URL)
+	}
+	fixture := tenantProbe{
+		Table: "members", Search: TenantSearch{Vector: []float32{1, 0}, K: 1, Exact: true},
+		Expected: TenantResults{Eligible: 1, Candidates: 1, Exact: true, Hits: []TenantHit{{EntityID: "john"}}},
+	}
+	// Use the same outage simulation as the deployed probe with two distinct
+	// negotiated groups. Both hops must return the same isolated result.
+	client := NewHybridTLSHTTPClient(roots)
+	defer client.CloseIdleConnections()
+	checkTenantFailover(t, hosts[:2], client.Transport, "probe", fixture)
+	if calls[0].Load() != 2 || calls[1].Load() != 1 {
+		t.Fatal("expected both hybrid origins")
+	}
+	for _, i := range []int{0, 1, 2} {
+		reader, err := NewTenantReader([]string{hosts[i]}, nil, "probe", 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Install the test CA before the first connection. Keep all other defaults.
+		reader.owned.Transport.(*hybridTLSTransport).TLSClientConfig.RootCAs = roots
+		_, err = reader.SearchTenantIndex(t.Context(), fixture.Table, fixture.Search)
+		_ = reader.Close()
+		if (err == nil) != (i != 2) {
+			t.Fatalf("unexpected result for origin %d: %v", i, err)
+		}
+	}
+	if calls[2].Load() != 0 {
+		t.Fatal("classical-only endpoint received a request")
+	}
+}
+
 type tenantProbe struct {
 	Table    string        `json:"table"`
 	Search   TenantSearch  `json:"search"`
@@ -221,5 +272,7 @@ func TestTenantDeployedFailover(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal("invalid tenant failover fixture")
 	}
-	checkTenantFailover(t, args[1:3], http.DefaultTransport, os.Getenv("ANTFLY_TENANT_PROBE_TOKEN"), fixture)
+	client := NewHybridTLSHTTPClient(nil)
+	defer client.CloseIdleConnections()
+	checkTenantFailover(t, args[1:3], client.Transport, os.Getenv("ANTFLY_TENANT_PROBE_TOKEN"), fixture)
 }

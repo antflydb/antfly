@@ -1,0 +1,832 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+
+import pytest
+
+import collect_raft_snapshot_inventory as raft
+import collect_quepaxa_data_inventory as quepaxa
+from test_collect_raft_snapshot_inventory import enrolled_voter
+from test_collect_quepaxa_data_inventory import replica, SCOPE, SHARDS
+
+
+@pytest.fixture(params=["raft", "quepaxa"])
+def voter(request, tmp_path):
+    backend = request.param
+    if backend == "raft":
+        live = enrolled_voter(tmp_path)
+        group = live[0].parent
+
+        def collect():
+            return raft.collect([live], tables=[(live[0], "table")])
+    else:
+        live = replica(tmp_path, 4)
+        group = live[1] / "group-12"
+
+        def collect():
+            return quepaxa.collect(SCOPE, [4], SHARDS, [live])
+
+    return backend, group, collect
+
+
+def history(group):
+    frozen = group / ("table-db.frozen-import-" + "ac" * 32)
+    imported = shutil.copytree(group / "table-db", frozen)
+    imported.with_name(imported.name + ".enrolled").touch()
+    image = group / (frozen.name + ".generation-images") / ("bd" * 32)
+    archive = group / "table-db" / ("frozen-archive-" + "ab" * 32)
+    for path in (image, archive):
+        path.mkdir(parents=True)
+        (path / "manifest.bin").write_bytes(b"sealed")
+        (path / "directory.key").write_bytes(path.name.encode())
+    (image / "generation-image.json").touch()
+    for path in (image, archive, frozen):
+        path.with_name(path.name + ".lease").touch()
+    return imported, image, archive
+
+
+def test_history_inherits_physical_owner_and_profile(voter):
+    backend, group, collect = voter
+    primary = next(
+        row["owner"]
+        for row in collect()["copies"]
+        if Path(row["path"]).parent == group / "table-db"
+    )
+    frozen, image, archive = history(group)
+    prefix = f"antfly/{backend}/".encode()
+    expected = hashlib.sha256(
+        prefix + b"frozen-primary/v1\0" + primary.encode()
+    ).hexdigest()
+    journal = hashlib.sha256(
+        prefix + b"change-journal/v1\0" + expected.encode()
+    ).hexdigest()
+    rows = collect()["copies"]
+    assert len({row["ref"] for row in rows}) == len(rows)
+    by_path = {Path(row["path"]): row for row in rows}
+    for path in (image, archive, frozen, frozen / "change_journal"):
+        envelope = path / "directory.key"
+        row = by_path[envelope]
+        assert row["owner"] == (journal if path.name == "change_journal" else expected)
+        assert row["recovery_profile"] == "table"
+        assert row["sha256"] == hashlib.sha256(envelope.read_bytes()).hexdigest()
+        assert ("secondary_index_version" in row) == (path.name != "change_journal")
+    assert by_path[frozen / "change_journal" / "wal/index"]["owner"] == journal
+    for path in ("wal.protection", "wal/index"):
+        assert by_path[frozen / path]["owner"] == expected
+        assert by_path[frozen / path]["envelope"] == str(frozen / "directory.key")
+        assert image / path not in by_path and archive / path not in by_path
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "marker",
+        "journal",
+        "image",
+        "seal",
+        "archive",
+        "manifest",
+        "wal",
+        "row_wal",
+        "row_marker",
+    ],
+)
+def test_incomplete_frozen_cut_blocks_collection(voter, missing):
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    path = {
+        "marker": frozen.with_name(frozen.name + ".enrolled"),
+        "journal": frozen / "change_journal/directory.key",
+        "image": image / "directory.key",
+        "seal": image / "generation-image.json",
+        "archive": archive / "directory.key",
+        "manifest": archive / "manifest.bin",
+        "wal": frozen / "change_journal/wal.protection",
+        "row_wal": frozen / "wal/index",
+        "row_marker": frozen / "wal.protection",
+    }[missing]
+    path.unlink()
+    with pytest.raises(ValueError):
+        collect()
+
+
+@pytest.mark.parametrize("change", ["late_import", "replaced_image"])
+def test_recheck_retained_generation_after_index_scan(voter, monkeypatch, change):
+    from collect_vector_inventory import ReplicaIndexes
+
+    _, group, collect = voter
+    if change == "replaced_image":
+        _, image, _ = history(group)
+    original = ReplicaIndexes.extend
+
+    def mutate(*args, **kwargs):
+        original(*args, **kwargs)
+        if change == "late_import":
+            history(group)
+        else:
+            seal = image / "generation-image.json"
+            replacement = group / "replacement"
+            replacement.write_bytes(seal.read_bytes())
+            replacement.replace(seal)
+
+    monkeypatch.setattr(ReplicaIndexes, "extend", mutate)
+    with pytest.raises(ValueError, match="changed during collection"):
+        collect()
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_staged_pair_keeps_its_physical_journal(voter, frozen):
+    _, group, collect = voter
+    source = history(group)[0] if frozen else group / "table-db"
+    staged = shutil.copytree(
+        source, source.with_name(source.name + ".restore-stage-1-a")
+    )
+    rows = {Path(row["path"]): row for row in collect()["copies"]}
+    for relative in (
+        "directory.key",
+        "wal.protection",
+        "wal/index",
+        "change_journal/directory.key",
+        "change_journal/wal/index",
+    ):
+        assert rows[staged / relative]["owner"] == rows[source / relative]["owner"]
+        assert rows[staged / relative]["ref"] != rows[source / relative]["ref"]
+    assert rows[staged / "wal/index"]["envelope"] == str(staged / "directory.key")
+    assert rows[staged / "change_journal/wal/index"]["envelope"] == str(
+        staged / "change_journal/directory.key"
+    )
+    (staged / "change_journal/directory.key").unlink()
+    with pytest.raises(ValueError):
+        collect()
+
+
+@pytest.mark.parametrize("stage", [False, True])
+def test_retirement_requires_mutable_history_wal_under_its_own_envelope(voter, stage):
+    from recovery.envelope_rotation import check_voter_controls
+    from recovery.retained_inventory import directory_envelope_members
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    primary = (
+        shutil.copytree(frozen, frozen.with_name(frozen.name + ".restore-stage-1-a"))
+        if stage
+        else frozen
+    )
+    (primary / "wal/checkpoint.index").write_bytes(b"c" * 68)
+    copies = collect()["copies"]
+    receipts = {
+        row["ref"]: dict(object_id="ab" * 16, wrapping_key_id="held") for row in copies
+    }
+    generations = directory_envelope_members(group.parent)[2]
+
+    def audit(mounted):
+        return check_voter_controls(
+            group, copies, receipts, family="primary", generations=mounted
+        )
+
+    refs = audit(None)
+    assert refs == audit(generations)
+    rows = {Path(row["path"]): row for row in copies if row["ref"] in refs}
+    assert not any(
+        path.is_relative_to(root) for root in (archive, image) for path in rows
+    )
+    checkpoint = rows[primary / "wal/checkpoint.index"]
+    copies.remove(checkpoint)
+    with pytest.raises(ValueError, match="controls differ from disk"):
+        audit(generations)
+    copies.append(checkpoint)
+    head = rows[primary / "wal/index"]
+    head["envelope"] = str(group / "table-db/directory.key")
+    with pytest.raises(ValueError, match="differs from approved store"):
+        audit(None)
+    copies.remove(head)
+    with pytest.raises(ValueError, match="missing voter WAL control"):
+        audit(None)
+
+
+def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):
+    from recovery.evidence import enrollment_envelopes
+    from recovery.index_controls import index_primary, secondary_envelopes
+
+    _, group, collect = voter
+    frozen, image, archive = history(group)
+    for primary in (frozen, image, archive):
+        (primary / "index_repair.checkpoint").write_bytes(b"repair")
+    rows = {Path(row["path"]): row for row in collect()["copies"]}
+    for primary in (frozen, image, archive):
+        key = primary / "directory.key"
+        repair = primary / "index_repair.checkpoint"
+        lane = primary / "indexes/graph/forward"
+        assert rows[repair]["envelope"] == str(key)
+        assert rows[repair]["owner"] == rows[key]["owner"]
+        assert enrollment_envelopes(lane / "wal.protection") == (key,)
+        assert secondary_envelopes(lane / "manifest.bin") == (key,)
+        assert secondary_envelopes(repair) == (key,)
+        # Omitting the coverage declaration cannot hide a physical root.
+        assert index_primary({"format": "directory_key"}, key) == primary
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "omit",
+        "missing_audit",
+        "wrong_digest",
+        "old_report",
+        "other_disk",
+        "repeated_path",
+        "detached",
+    ],
+)
+def test_primary_audit_reconciles_all_sibling_cuts_across_scopes(voter, change):
+    import verify_key_retirement_evidence as fleet
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    _, group, _ = voter
+    table = group / "table-db"
+    frozen, image, _ = history(group)
+    staged = shutil.copytree(table, group / "table-db.restore-stage-1-a")
+    digest, _ = table_sibling_snapshot(table)
+    targets = ["earlier"]
+    reports = {}
+    results = {}
+
+    def scope(name, roots):
+        scan = fleet.FleetEvidence(targets)
+        entry = dict(audit=fleet.LOCAL, inventory=group / f"{name}.json")
+        report = dict(
+            copies=[],
+            status=fleet.CLEAR,
+            directory_envelope_coverage=[
+                dict(path=str(root), status="verified") for root in roots
+            ],
+        )
+        results[name] = dict(status=fleet.CLEAR)
+        reports[name] = entry, report, scan
+        return report, scan
+
+    primary, _ = scope("primary", [table])
+    if change != "old_report":
+        primary["directory_envelope_coverage"][0]["table_siblings_sha256"] = digest
+    roots = [frozen, image, staged]
+    report, scan = scope(
+        "history", roots if change != "missing_audit" else [frozen, staged]
+    )
+    for root in roots:
+        for path in root.rglob("directory.key"):
+            if root == image and change == "omit":
+                continue
+            ref = str(path.relative_to(group))
+            scan.directory_paths[ref] = ref
+            if root == image and change == "other_disk":
+                scan.directory_paths[ref] = "elsewhere/" + ref
+            value = hashlib.sha256(path.read_bytes()).hexdigest()
+            if root == image and change == "wrong_digest":
+                value = "a" * 64
+            report["copies"].append(
+                dict(
+                    ref=ref,
+                    format="directory_key",
+                    status="verified_other_key",
+                    expected_sha256=value,
+                )
+            )
+    if change in ("repeated_path", "detached"):
+        other = image if change == "repeated_path" else group / "elsewhere" / image.name
+        extra, peer = scope("peer", [other])
+        peer.directory_paths["same"] = str(other / "directory.key")
+        extra["copies"].append(
+            dict(
+                ref="same",
+                format="directory_key",
+                status="verified_other_key",
+                expected_sha256="e" * 64,
+            )
+        )
+    scan.matches.append(("earlier", dict(ref="still-required")))
+    verdict = fleet.fleet_status(targets, reports, results)
+    valid = change in ("complete", "detached")
+    assert ("primary" in verdict["unverified_scopes"]) == (not valid)
+    assert verdict["keys"][0]["status"] == (
+        fleet.DEPENDENCY if valid else fleet.UNVERIFIED
+    )
+    assert verdict["keys"][0]["dependencies"] == [
+        dict(scope_id="history", ref="still-required")
+    ]
+
+
+@pytest.mark.parametrize(
+    "change", ["add", "replace", "delete", "orphan", "link", "no_pin"]
+)
+def test_sibling_observations_survive_until_local_audit_finishes(voter, change):
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        table_sibling_snapshot,
+    )
+    from verify_retained_backup_keys import reconcile_directory_envelopes
+
+    _, group, _ = voter
+    table = group / "table-db"
+    frozen, image, _ = history(group)
+    snapshot = directory_envelope_members(table)
+    siblings = table_sibling_snapshot(table)
+    if change == "add":
+        shutil.copytree(frozen, group / "table-db.restore-stage-a-b")
+    elif change == "replace":
+        (image / "directory.key").write_bytes(b"replacement")
+    elif change == "delete":
+        (frozen / "change_journal/directory.key").unlink()
+    elif change == "orphan":
+        shutil.rmtree(frozen)
+    elif change == "link":
+        (group / "table-db.restore-stage-a-b").symlink_to(frozen)
+    (coverage,) = reconcile_directory_envelopes(
+        {table: snapshot},
+        [],
+        [],
+        group,
+        siblings={} if change == "no_pin" else {table: siblings},
+    )
+    assert coverage["reason"] == "directory_envelope_contents_changed"
+    if change in ("orphan", "delete", "link"):
+        with pytest.raises(ValueError):
+            table_sibling_snapshot(table)
+
+
+def test_decoder_envelope_needs_its_own_audit(voter):
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    _, group, collect = voter
+    table = group / "table-db"
+    empty, _ = table_sibling_snapshot(table)
+    scope = bytes(range(32))
+    decoder = group / f"table-db.restore-source-{scope.hex()}"
+    decoder.mkdir()
+    active = decoder / "restore-source.scope"
+    released = decoder / "restore-source.released"
+    key = decoder / "directory.key"
+    key.write_bytes(b"archived key")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.write_bytes(scope[::-1])
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.write_bytes(scope)
+    digest, generations = table_sibling_snapshot(table)
+    assert digest != empty and active in generations
+    with pytest.raises(ValueError):
+        collect()
+    key.write_bytes(b"another key")
+    assert table_sibling_snapshot(table)[0] != digest
+    key.unlink()
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    released.write_bytes(scope)
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    active.unlink()
+    assert table_sibling_snapshot(table)[0] == empty
+    key.write_bytes(b"orphan")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+
+
+def test_spool_materialization_requires_one_committed_key(voter):
+    from recovery.retained_inventory import (
+        table_sibling_snapshot,
+        restore_spool_inventory,
+    )
+
+    _, group, _ = voter
+    table = group / "table-db"
+    scope = bytes(range(32))
+    spool = group / f"table-db.restore-source-{scope.hex()}.materializing"
+    spool.mkdir()
+    key = spool / "source.spool.key"
+    pending = spool / "source.spool.key.next"
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    key.write_bytes(b"committed")
+    _, pins = table_sibling_snapshot(table)
+    assert restore_spool_inventory(pins) == {table: {scope.hex(): key}}
+    pending.write_bytes(b"pending")
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    pending.unlink()
+    released = spool / "restore-source.released"
+    released.write_bytes(scope)
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+    key.unlink()
+    assert not restore_spool_inventory(table_sibling_snapshot(table)[1])
+    released.write_bytes(scope[::-1])
+    with pytest.raises(ValueError):
+        table_sibling_snapshot(table)
+
+
+@pytest.fixture
+def spool_row():
+    scope = "a" * 64
+    member = hashlib.sha256(
+        b"antfly/restore-portable-decoder/v1\0" + bytes.fromhex(scope) + b"primary"
+    ).hexdigest()
+
+    def receipt(fmt, key, role, domain, owner):
+        return dict(
+            format=fmt,
+            wrapping_key_id=key,
+            envelope_cipher="aes256-gcm",
+            key_dependency=dict(
+                version=1,
+                revision=1,
+                key_version=None,
+                cipher="aes256-gcm",
+                member=owner,
+                role=role,
+                key_reference=key,
+                scope=domain,
+                recovery="cold_reopen_and_read",
+            ),
+        )
+
+    primary = receipt(
+        "directory_key",
+        "current",
+        "directory",
+        "antfly/directory-primary-key/v1",
+        "primary",
+    )
+    spool = receipt(
+        "restore_spool_key",
+        "earlier",
+        "restore_spool",
+        "antfly/restore/spool/key/v1",
+        member,
+    )
+    primary["restore_spools"] = {scope: dict(spool, sha256="b" * 64)}
+    return primary
+
+
+def test_spool_retirement_is_independent_of_the_live_directory(spool_row):
+    from recovery.retained_dependencies import local_dependencies, retained_dependencies
+
+    assert local_dependencies(spool_row, False)[0] == {"current", "earlier"}
+    uses = retained_dependencies(spool_row, False, owner="primary").components
+    (spool,) = [use.manifest_record() for use in uses if use.role == "restore_spool"]
+    assert spool["member"] == "a" * 64
+    assert spool["envelope"] == spool_row["restore_spools"]["a" * 64]["key_dependency"]
+    assert spool["recovery"] == "cold_reopen_and_read"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scope",
+        "owner",
+        "sha256",
+        "role",
+        "member",
+        "key_version",
+        "key_reference",
+        "cipher",
+        "recovery",
+        "omitted",
+        "parent",
+    ],
+)
+def test_spool_descriptor_requires_authenticated_primary_and_scope(spool_row, change):
+    from recovery.key_dependency import require_descriptors
+    from recovery.retained_dependencies import local_dependencies
+    from verify_key_retirement_evidence import match_local_artifact
+
+    spools = spool_row["restore_spools"]
+    proof = spools["a" * 64]
+    if change == "scope":
+        spools["c" * 64] = spools.pop("a" * 64)
+    elif change == "owner":
+        spool_row["key_dependency"]["member"] = "another"
+    elif change == "sha256":
+        proof["sha256"] = "invalid"
+    elif change == "omitted":
+        del proof["key_dependency"]
+    elif change == "parent":
+        del spool_row["key_dependency"]
+    else:
+        proof["key_dependency"][change] = "other"
+    with pytest.raises(ValueError):
+        local_dependencies(spool_row, False)
+    with pytest.raises(ValueError):
+        require_descriptors(spool_row)
+    with pytest.raises(ValueError):
+        match_local_artifact(dict(format="directory_key", owner="primary"), spool_row)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+def test_spool_evidence_must_match_the_physical_key(voter, narrow):
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        table_sibling_snapshot,
+    )
+    from verify_retained_backup_keys import reconcile_directory_envelopes
+
+    _, group, _ = voter
+    table = group / "table-db"
+    scope = "a" * 64
+    spool = group / f"table-db.restore-source-{scope}.materializing"
+    spool.mkdir()
+    (spool / "source.spool.key").write_bytes(b"committed")
+    root = table if narrow else group
+    copy = dict(
+        ref="primary", format="directory_key", path=str(table / "directory.key")
+    )
+    snapshot = directory_envelope_members(root)
+    siblings = {table: table_sibling_snapshot(table)} if narrow else {}
+    for spools in ({}, {scope: {"sha256": "0" * 64}}):
+        (coverage,) = reconcile_directory_envelopes(
+            {root: snapshot},
+            [copy],
+            [dict(status="verified_other_key", restore_spools=spools)],
+            group,
+            siblings=siblings,
+        )
+        assert coverage["reason"] == "incomplete_restore_spool_inventory"
+
+
+@pytest.mark.parametrize("missing", ["directory.key", "source.spool.key"])
+def test_restart_pins_restore_sources_until_observation(voter, missing):
+    from recovery.generations import current_generations
+    from recovery.restart_files import _check_table_group
+
+    _, group, _ = voter
+    scope = bytes(range(32))
+    cache = group / f"table-db.restore-source-{scope.hex()}"
+    cache.mkdir()
+    (cache / "restore-source.scope").write_bytes(scope)
+    work = cache.with_name(cache.name + ".materializing")
+    work.mkdir()
+    decoder = cache / "directory.key"
+    spool = work / "source.spool.key"
+    decoder.write_bytes(b"archived")
+    spool.write_bytes(b"active")
+    files = {*group.rglob("directory.key"), spool}
+    observed = set()
+    _check_table_group(group, files, observed)
+    assert current_generations(observed)
+    changed = decoder if missing == decoder.name else spool
+    with pytest.raises(ValueError, match="unlisted restart decoder or spool"):
+        _check_table_group(group, files - {changed}, set())
+    changed.write_bytes(b"different")
+    assert not current_generations(observed)
+
+
+@pytest.mark.parametrize("change", ["omit", "substitute", "stale", "different_owner"])
+def test_fleet_replays_the_restore_spool_cut(tmp_path, spool_row, change):
+    from recovery.index_controls import secondary_commitment
+    from recovery.retained_inventory import restore_spool_commitment
+    from verify_key_retirement_evidence import match_local_inventory
+
+    root = tmp_path / "group-5/table-db"
+    item = dict(
+        ref="primary",
+        path=str(root / "directory.key"),
+        owner="primary",
+        format="directory_key",
+        sha256="e" * 64,
+    )
+    spool_row.update(
+        ref="primary",
+        expected_sha256=item["sha256"],
+        object_id="d" * 32,
+        status="requires_key",
+    )
+    copies = {"primary": spool_row}
+    coverage = dict(
+        path=str(root),
+        envelope_count=1,
+        status="verified",
+        secondary_index_sha256=secondary_commitment(root, tmp_path, [item], copies),
+        restore_spools_sha256=restore_spool_commitment(tmp_path, [item], copies),
+    )
+    report = dict(copies=[spool_row], directory_envelope_coverage=[coverage])
+
+    def replay():
+        return match_local_inventory(
+            json.dumps(dict(version=1, copies=[item])).encode(),
+            report,
+            inventory_dir=tmp_path,
+        )
+
+    bindings = replay()
+    assert ("b" * 64, ("restore_spool_key", "primary", "a" * 64, "earlier")) in bindings
+    if change == "omit":
+        del spool_row["restore_spools"]
+    elif change == "substitute":
+        spool_row["restore_spools"]["a" * 64]["sha256"] = "f" * 64
+    elif change == "stale":
+        del coverage["restore_spools_sha256"]
+    else:
+        item["owner"] = "different"
+    with pytest.raises(ValueError):
+        replay()
+
+
+@pytest.mark.parametrize("node", [True, 0, -1, 1 << 64, "1"])
+def test_raft_catalog_rejects_invalid_voter(node):
+    from recovery.replica_directories import raft_catalog_targets
+
+    with pytest.raises(ValueError, match="catalog voter"):
+        raft_catalog_targets(node)
+
+
+def test_raft_catalog_binds_both_owners_to_each_voter():
+    from recovery.replica_directories import raft_catalog_targets
+
+    owners = set()
+    for node in (1, 2, 3):
+        journal, projection = raft_catalog_targets(node)
+        assert journal.role == projection.role == "metadata"
+        assert (
+            journal.path == f"group-9223372036854775809/node-{node}/raft-log/state-wal"
+        )
+        assert projection.path == "metadata-apply-store"
+        for target, role in ((journal, "wal"), (projection, "apply")):
+            assert (
+                target.owner
+                == f"antfly/metadata-raft/{role}/v1/9223372036854775809/{node}"
+            )
+            owners.add(target.owner)
+    assert len(owners) == 6
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "duplicate", "missing", "voter", "path", "other_disk", "swapped"]
+)
+def test_raft_catalog_pair_requires_same_voter_and_physical_disk(tmp_path, fault):
+    from recovery.envelope_rotation import _check_metadata_pairs, voter_control_family
+    from recovery.replica_directories import raft_catalog_targets
+
+    def pair(node, disk):
+        return [
+            dict(
+                format="directory_key",
+                path=str(disk / target.path / "directory.key"),
+                owner=target.owner,
+            )
+            for target in raft_catalog_targets(node)
+        ]
+
+    root = tmp_path / "metadata"
+    keys = pair(1, root)
+    assert all(voter_control_family(tmp_path, key) == "metadata" for key in keys)
+    if fault == "duplicate":
+        keys.extend(pair(2, root))
+    elif fault == "missing":
+        keys.pop()
+    elif fault == "voter":
+        keys[1] = pair(2, root)[1]
+    elif fault == "path":
+        keys[0]["path"] = pair(2, root)[0]["path"]
+    elif fault == "other_disk":
+        keys[1] = pair(1, tmp_path / "retained")[1]
+    elif fault == "swapped":
+        keys[0]["owner"], keys[1]["owner"] = keys[1]["owner"], keys[0]["owner"]
+    else:
+        _check_metadata_pairs(tmp_path, keys + pair(1, tmp_path / "retained"))
+        return
+    with pytest.raises(ValueError, match="Raft catalog"):
+        _check_metadata_pairs(tmp_path, keys)
+
+
+def test_raft_catalog_inventory_binds_live_and_retained_controls(tmp_path):
+    import collect_raft_catalog_inventory as catalog
+    from recovery.replica_directories import raft_catalog_targets
+
+    root = tmp_path.resolve() / "live"
+    for target in raft_catalog_targets(1):
+        store = root / target.path
+        store.mkdir(parents=True)
+        (store / "directory.key").write_bytes(target.owner.encode())
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "wal").mkdir()
+        (store / "wal/index").write_bytes(bytes(68))
+    retained = shutil.copytree(root, tmp_path.resolve() / "old")
+    voters = [("1", root, "current")]
+    history = [("1", retained, "previous")]
+    partial = catalog.collect([1], voters, [("1", retained, "current", "previous")])
+    assert [
+        e["recovery_profile"]
+        for e in partial["copies"]
+        if e["format"] == "directory_key"
+    ] == ["current"] * 3 + ["previous"]
+    with pytest.raises(ValueError, match="profile"):
+        catalog.collect([1], [("1", root, "current", "previous")])
+    rows = catalog.collect([1], voters, history)["copies"]
+    envelopes = [row for row in rows if row["format"] == "directory_key"]
+    assert len(rows) == 12
+    assert len(envelopes) == 4
+    assert [e["recovery_profile"] for e in envelopes] == ["current"] * 2 + [
+        "previous"
+    ] * 2
+    assert {e["owner"] for e in envelopes} == {t.owner for t in raft_catalog_targets(1)}
+    with pytest.raises(ValueError, match="missing retained"):
+        catalog.collect([1], voters, retired_members=[2])
+    with pytest.raises(ValueError, match="overlapping"):
+        catalog.collect([1], voters, voters)
+    (retained / "directory.key").write_bytes(b"unexpected")
+    with pytest.raises(ValueError, match="exactly the declared"):
+        catalog.collect([1], voters, history)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "voter", "detached", "split", "missing", "mixed"]
+)
+def test_live_raft_catalog_reconciles_membership(tmp_path, fault):
+    from recovery.replica_directories import raft_catalog_targets, RAFT_CATALOG_GROUP
+    from recovery.replica_roster import LiveReplicaOwners
+    from recovery.quepaxa import catalog_targets
+
+    live = LiveReplicaOwners()
+    group = str(RAFT_CATALOG_GROUP)
+    for node in (1, 2, 3):
+        targets = raft_catalog_targets(node)
+        if fault == "mixed" and node == 3:
+            targets = catalog_targets(node, "61" * 32)
+        paths = {
+            t.owner: tmp_path / str(node) / t.path / "directory.key" for t in targets
+        }
+        if node == 3:
+            projection = targets[1].owner
+            if fault == "detached":
+                paths[projection] = tmp_path / "archive/directory.key"
+            if fault == "split":
+                paths[projection] = (
+                    tmp_path / "other/metadata-apply-store/directory.key"
+                )
+            if fault == "missing":
+                del paths[projection]
+        member = dict(
+            cluster="cluster",
+            voter="4" if fault == "voter" and node == 3 else str(node),
+            scope_id=str(node),
+            stores=dict.fromkeys(paths, "current"),
+        )
+        owners = {ref: ref for ref in paths}
+        live.index_scope(str(node), paths, tmp_path, owners)
+        if fault and node == 3:
+            with pytest.raises(ValueError):
+                live.bind_member(member, paths, owners)
+            return
+        assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
+    pin = {
+        "membership_format": "catalog-groups-v1",
+        "groups": {group: {"voters": ["1", "2", "3"]}},
+    }
+    live.check_catalog_membership({"cluster": pin})
+    pin["groups"][group]["voters"].pop()
+    with pytest.raises(ValueError, match="catalog membership"):
+        live.check_catalog_membership({"cluster": pin})
+
+
+def test_catalog_wal_requires_empty_external_snapshot_inventory(tmp_path):
+    from recovery.replica_directories import raft_catalog_targets
+    from recovery.retained_inventory import raft_snapshot_members
+
+    journal, _ = raft_catalog_targets(2)
+    path = tmp_path / journal.path / "directory.key"
+    key = dict(format="directory_key", ref="wal", path=str(path), owner=journal.owner)
+    snapshots = path.parents[2] / "snapshots"
+    assert raft_snapshot_members(tmp_path, [key], tmp_path) == (
+        {snapshots: journal.owner},
+        {},
+    )
+    extra = dict(
+        format="raft_snapshot",
+        ref="extra",
+        path=str(snapshots / "state-1-1.snap"),
+        owner=journal.owner,
+    )
+    with pytest.raises(ValueError, match="external Raft catalog snapshot"):
+        raft_snapshot_members(tmp_path, [key, extra], tmp_path)
+    with pytest.raises(ValueError, match="excludes sibling"):
+        raft_snapshot_members(path.parent, [key], tmp_path)
+    with pytest.raises(ValueError, match="physical role"):
+        raft_snapshot_members(
+            tmp_path, [dict(key, owner=raft_catalog_targets(1)[0].owner)], tmp_path
+        )

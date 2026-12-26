@@ -130,6 +130,7 @@ pub const BinaryCodec = struct {
     fn decodePeerBatch(alloc: std.mem.Allocator, data: []const u8, cursor: *usize) !transport_iface.PeerBatch {
         const peer_id = try readInt(u64, data, cursor);
         const group_count: usize = @intCast(try readInt(u32, data, cursor));
+        if (group_count > (data.len - cursor.*) / (@sizeOf(u64) + @sizeOf(u32))) return error.InvalidCodecFrame;
         const groups = try alloc.alloc(transport_iface.GroupMessageBatch, group_count);
         errdefer alloc.free(groups);
         // The in-progress group owns its partial messages until the entire
@@ -140,6 +141,8 @@ pub const BinaryCodec = struct {
         for (groups) |*group| {
             group.group_id = try readInt(u64, data, cursor);
             const message_count: usize = @intCast(try readInt(u32, data, cursor));
+            const min_bytes = encodedMessageLen(.{ .msg_type = .heartbeat, .from = 0, .to = 0 });
+            if (message_count > (data.len - cursor.*) / min_bytes) return error.InvalidCodecFrame;
             const messages = try alloc.alloc(core.Message, message_count);
             var initialized: usize = 0;
             errdefer {
@@ -223,6 +226,8 @@ pub const BinaryCodec = struct {
         errdefer if (context.len > 0) alloc.free(context);
 
         const entry_count: usize = @intCast(try readInt(u32, data, cursor));
+        const min_bytes = encodedEntryLen(.{ .term = 0, .index = 0, .entry_type = .normal, .data = &.{} });
+        if (entry_count > (data.len - cursor.*) / min_bytes) return error.InvalidCodecFrame;
         const entries = try alloc.alloc(core.Entry, entry_count);
         var initialized_entries: usize = 0;
         errdefer {
@@ -373,6 +378,7 @@ pub const BinaryCodec = struct {
 
     fn decodeNodeList(alloc: std.mem.Allocator, data: []const u8, cursor: *usize) ![]core.types.NodeId {
         const len: usize = @intCast(try readInt(u32, data, cursor));
+        if (len > (data.len - cursor.*) / @sizeOf(u64)) return error.InvalidCodecFrame;
         const out = try alloc.alloc(core.types.NodeId, len);
         errdefer alloc.free(out);
         for (out) |*node| node.* = try readInt(u64, data, cursor);
@@ -386,7 +392,7 @@ pub const BinaryCodec = struct {
 
     fn readBytes(alloc: std.mem.Allocator, data: []const u8, cursor: *usize) ![]u8 {
         const len: usize = @intCast(try readInt(u32, data, cursor));
-        if (cursor.* + len > data.len) return error.InvalidCodecFrame;
+        if (len > data.len - cursor.*) return error.InvalidCodecFrame;
         const out = try alloc.dupe(u8, data[cursor.* .. cursor.* + len]);
         cursor.* += len;
         return out;
@@ -532,5 +538,23 @@ test "binary codec round-trips peer batch with entries and snapshot" {
             try std.testing.expectEqualStrings("snap", peer_batch.groups[0].messages[1].snapshot.?.data);
         },
         else => return error.UnexpectedDecodedFrame,
+    }
+}
+
+test "binary codec rejects every truncated prefix of a multi-group batch" {
+    const a = std.testing.allocator;
+    const codec = BinaryCodec.codec();
+    const heartbeat: core.Message = .{ .msg_type = .heartbeat, .from = 1, .to = 2 };
+    const batch: transport_iface.PeerBatch = .{
+        .peer_id = 2,
+        .groups = &.{
+            .{ .group_id = 31, .messages = &.{heartbeat} },
+            .{ .group_id = 32, .messages = &.{heartbeat} },
+        },
+    };
+    const frame = try codec.encodePeerBatch(a, batch);
+    defer codec.freeFrame(a, frame);
+    for (0..frame.bytes.len) |length| {
+        try std.testing.expectError(error.InvalidCodecFrame, codec.decodeFrame(a, .{ .bytes = frame.bytes[0..length], .media_type = frame.media_type }));
     }
 }

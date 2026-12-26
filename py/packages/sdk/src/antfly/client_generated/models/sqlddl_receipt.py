@@ -36,8 +36,9 @@ class SQLDDLReceipt:
             restore_job_id (str | Unset): Native staging job for an atomic schema rewrite or TRUNCATE generation barrier.
                 table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and
                 must not be replayed.
-            idempotency_key (str | Unset): Durable retry identity for an admitted or uncertain schema rewrite. Retain it
-                with restore_job_id when reconciling admission; do not replay the DDL.
+            idempotency_key (str | Unset): Durable retry identity for a schema rewrite or managed enrollment. For a schema
+                rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact
+                CREATE TABLE statement to resume the reservation.
             fk_generation_publication_id (str | Unset): Immutable FK-generation publication identity. Retain it when
                 admission is unknown or activation remains pending; do not replay DDL.
             index_publication_token (str | Unset): Opaque versioned recovery handle binding a metadata incarnation,
@@ -46,6 +47,10 @@ class SQLDDLReceipt:
                 observing the publication.
             schema_validation_token (str | Unset): Opaque immutable validation-only schema job identity. Retain it across
                 timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization.
+            enrolled_file_id (str | Unset): Authenticated physical Lite file ID recorded when a managed table becomes ready.
+                Stable snapshots and wrapping-key rotation preserve this ID.
+            managed_installation_digest (str | Unset): Authenticated digest of the published distributed managed table
+                installation across all enrolled shards and replicas.
     """
 
     database: str
@@ -60,6 +65,8 @@ class SQLDDLReceipt:
     fk_generation_publication_id: str | Unset = UNSET
     index_publication_token: str | Unset = UNSET
     schema_validation_token: str | Unset = UNSET
+    enrolled_file_id: str | Unset = UNSET
+    managed_installation_digest: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         database = self.database
@@ -86,6 +93,10 @@ class SQLDDLReceipt:
 
         schema_validation_token = self.schema_validation_token
 
+        enrolled_file_id = self.enrolled_file_id
+
+        managed_installation_digest = self.managed_installation_digest
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -110,6 +121,10 @@ class SQLDDLReceipt:
             field_dict["index_publication_token"] = index_publication_token
         if schema_validation_token is not UNSET:
             field_dict["schema_validation_token"] = schema_validation_token
+        if enrolled_file_id is not UNSET:
+            field_dict["enrolled_file_id"] = enrolled_file_id
+        if managed_installation_digest is not UNSET:
+            field_dict["managed_installation_digest"] = managed_installation_digest
 
         return field_dict
 
@@ -140,6 +155,10 @@ class SQLDDLReceipt:
 
         schema_validation_token = d.pop("schema_validation_token", UNSET)
 
+        enrolled_file_id = d.pop("enrolled_file_id", UNSET)
+
+        managed_installation_digest = d.pop("managed_installation_digest", UNSET)
+
         sqlddl_receipt = cls(
             database=database,
             namespace=namespace,
@@ -153,6 +172,8 @@ class SQLDDLReceipt:
             fk_generation_publication_id=fk_generation_publication_id,
             index_publication_token=index_publication_token,
             schema_validation_token=schema_validation_token,
+            enrolled_file_id=enrolled_file_id,
+            managed_installation_digest=managed_installation_digest,
         )
 
         return sqlddl_receipt

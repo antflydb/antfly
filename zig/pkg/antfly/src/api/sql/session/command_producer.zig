@@ -738,7 +738,7 @@ pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
     if (prior.phase != .idle or prior.pending != null or prior.recovery) return false;
     var normalized = current;
     if (current.pending) |request| {
-        if (request.operation != .renew or current.revision -| prior.revision != 1 or
+        if (request.operation != .renew or request.operation.renew.expected_expiry != prior.registration.lease.expires_at_ms or current.revision -| prior.revision != 1 or
             current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
         normalized.pending = null;
     } else {
@@ -1674,7 +1674,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
                 try requestRecovery(store, prior.principal, prior);
                 return;
             }
-            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAlive(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms);
+            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAlive(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms, server.cfg.session_ttl_ns);
         };
     }
     const live: ?Liveness = if (!due or !std.mem.eql(u8, &prior.instance, &instance) or prior.recovery or (prior.pending != null and prior.pending.?.operation == .renew)) null else switch (prior.phase) {

@@ -61,6 +61,8 @@ import type {
   ChatGPTOutcome,
   ChatMessage,
   ChatStreamCallbacks,
+  ClusterBackupRequest,
+  ClusterBackupResponse,
   ClusterRestoreRequest,
   ClusterStatus,
   CommittedMutationOutcome,
@@ -965,6 +967,11 @@ export class AntflyClient {
     // including catalog mutations, without changing unrelated read requests.
     client.use({
       onRequest({ schemaPath, request }) {
+        // A redirect can replay a backup or restore under a different authority.
+        // Apply this to typed namespace operations and convenience methods alike.
+        if (schemaPath.startsWith("/db/v1/") && /\/(?:backups?|restore)(?:\/|$)/.test(schemaPath)) {
+          return new Request(request, { redirect: "error", credentials: "omit" });
+        }
         if (
           schemaPath === "/db/v1/graphs/{graphName}/query" ||
           (schemaPath === "/db/v1/graphs/{graphName}" &&
@@ -3448,11 +3455,13 @@ export class AntflyClient {
      * Backup a table
      */
     backup: async (tableName: string, request: BackupRequest) => {
-      const { data, error } = await this.client.POST("/db/v1/tables/{tableName}/backup", {
+      const { data, error, response } = await this.client.POST("/db/v1/tables/{tableName}/backup", {
         params: { path: { tableName } },
         body: request,
       });
-      if (error) throw new Error(`Backup failed: ${error.error}`);
+      const refused = refusal("Backup failed", error, response);
+      if (refused) throw refused;
+      if (!data) throw new AntflyResponseError("Backup failed: unexpected empty response");
       return data;
     },
 
@@ -3464,6 +3473,13 @@ export class AntflyClient {
       request: RestoreRequest,
       options?: RestoreOptions
     ): Promise<RestoreJob> => {
+      const policy = request.destination_primary_key_policy_id;
+      if (
+        policy !== undefined &&
+        (typeof policy !== "string" || !/^[0-9a-f]{32}$/.test(policy) || policy === "0".repeat(32))
+      ) {
+        throw new TypeError("Invalid destination primary key policy ID");
+      }
       const { data, error, response } = await this.client.POST(
         "/db/v1/tables/{tableName}/restore",
         {
@@ -3474,8 +3490,14 @@ export class AntflyClient {
           body: request,
         }
       );
-      if (error) throw indexMutationError("Restore failed", error, response);
+      const refused = refusal("Restore failed", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Restore failed: unexpected empty response");
+      if (policy !== undefined && data.destination_primary_key_policy_id !== policy) {
+        throw new AntflyResponseError(
+          "Restore job destination key policy mismatch. Reconcile the original restore before retrying."
+        );
+      }
       return data;
     },
 
@@ -3485,14 +3507,31 @@ export class AntflyClient {
      * @param key - Key of the record to lookup
      * @param options - Optional parameters
      * @param options.fields - Comma-separated list of fields to include (e.g., "title,author,metadata.tags")
+     * @param options.decrypt - Request authorized protected fields on a managed document table.
+     * Omit fields to request all protected fields allowed by the caller's roles.
      */
-    lookup: async (tableName: string, key: string, options?: { fields?: string }) => {
+    lookup: async (
+      tableName: string,
+      key: string,
+      options?: { fields?: string; decrypt?: boolean }
+    ) => {
+      const fields = options?.fields;
+      const decrypt = options?.decrypt === true;
+      if (
+        decrypt &&
+        fields !== undefined &&
+        (typeof fields !== "string" || fields.split(",").some((path) => !path.trim()))
+      ) {
+        throw new TypeError("Decrypted lookups require nonempty field paths");
+      }
+      const query =
+        fields || decrypt ? { ...(fields && { fields }), ...(decrypt && { decrypt }) } : undefined;
       const { data, error, response } = await this.client.GET(
         "/db/v1/tables/{tableName}/documents/{key}",
         {
           params: {
             path: { tableName, key },
-            query: options?.fields ? { fields: options.fields } : undefined,
+            query,
           },
         }
       );
@@ -3849,19 +3888,41 @@ export class AntflyClient {
     },
   };
 
+  /**
+   * Submit one cluster backup. Inspect status and the individual table results
+   * before using the backup. A processed request can have an ambiguous outcome.
+   */
+  async clusterBackup(request: ClusterBackupRequest): Promise<ClusterBackupResponse> {
+    const { data, error, response } = await this.client.POST("/db/v1/backup", { body: request });
+    const refused = refusal("Cluster backup failed", error, response);
+    if (refused) throw refused;
+    if (
+      !data ||
+      data.backup_id !== request.backup_id ||
+      !Array.isArray(data.tables) ||
+      !["completed", "successful", "partial", "failed", "ambiguous"].includes(data.status)
+    ) {
+      throw new AntflyResponseError(
+        "Invalid cluster backup response. Reconcile the backup ID before retrying."
+      );
+    }
+    return data;
+  }
+
   /** Durable cluster restore job operations. */
   restoreJobs = {
     startCluster: async (
       request: ClusterRestoreRequest,
       options?: RestoreOptions
     ): Promise<RestoreJob> => {
-      const { data, error } = await this.client.POST("/db/v1/restore", {
+      const { data, error, response } = await this.client.POST("/db/v1/restore", {
         ...(options?.idempotencyKey
           ? { headers: { "Idempotency-Key": options.idempotencyKey } }
           : {}),
         body: request,
       });
-      if (error) throw new Error(`Cluster restore failed: ${error.error}`);
+      const refused = refusal("Cluster restore failed", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Cluster restore failed: unexpected empty response");
       return data;
     },
@@ -3872,6 +3933,7 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Get restore job failed: ${error.error}`);
       if (!data) throw new Error("Get restore job failed: unexpected empty response");
+      if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
       return data;
     },
 
@@ -3907,6 +3969,7 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Cancel restore job failed: ${error.error}`);
       if (!data) throw new Error("Cancel restore job failed: unexpected empty response");
+      if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
       return data;
     },
   };

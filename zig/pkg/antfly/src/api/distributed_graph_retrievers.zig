@@ -31,6 +31,7 @@
 //! shard-local fast path (`requiresCoordinatorFusion`).
 
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
 const member_identity = @import("antfly_local_sources").storage_db_query_member_identity;
@@ -63,7 +64,13 @@ pub const AcrossGroupsFanout = struct {
         table_name: []const u8,
         consistency: raft_mod.ReadConsistency,
     ) !db_mod.types.SearchResult {
-        return self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+        // These callbacks run on the coordinator. A ranked union, membership
+        // lookup or hydration pass may outlive its grant while shards reply.
+        if (req.derived_release) |release| try release.revalidate();
+        var result = try self.func(self.ctx, alloc, group_ids, req, table_name, consistency);
+        errdefer result.deinit();
+        if (req.derived_release) |release| try release.revalidate();
+        return result;
     }
 };
 
@@ -155,34 +162,14 @@ fn unionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
 /// these internal fanouts; this coordinator path does not support them (see
 /// the guards in `executeDistributedGraphRetrievers`).
 fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.types.SearchRequest {
-    return .{
+    return query_authorization.derive(req, .retrieval, .{
         .query = req.query,
         .index_name = req.index_name,
-        .index_alias_fences = req.index_alias_fences,
-        .privacy_policy_version = req.privacy_policy_version,
-        .prepared_read_table_id = req.prepared_read_table_id,
-        .remote_snapshot = req.remote_snapshot,
-        .native_query_cut = req.native_query_cut,
-        .identity_read_generation = req.identity_read_generation,
-        .lake_read = req.lake_read,
-        .doc_filter_bindings = req.doc_filter_bindings,
-        .parsed_filters = req.parsed_filters,
-        .parsed_filter = req.parsed_filter,
-        .parsed_exclusion = req.parsed_exclusion,
-        .filter_query_json = req.filter_query_json,
-        .exclusion_query_json = req.exclusion_query_json,
-        .filter_prefix = req.filter_prefix,
-        .filter_doc_ids = req.filter_doc_ids,
-        .filter_doc_ids_positive = req.filter_doc_ids_positive,
-        .exclude_doc_ids = req.exclude_doc_ids,
-        .authorization_filter_query_json = req.authorization_filter_query_json,
         .return_mode = req.return_mode,
-        .cancellation = req.cancellation,
-        .execution_deadline_ns = req.execution_deadline_ns,
         .offset = 0,
         .limit = window,
         .include_stored = false,
-    };
+    });
 }
 
 fn requestHasMembershipFilter(req: db_mod.types.SearchRequest) bool {
@@ -621,11 +608,11 @@ pub const ConsumerTests = struct {
             .evaluation_limit = 40,
             .graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" },
         };
+        // The leading graph stage oversamples ten hits by four and keeps
+        // the five skipped hits. Evaluation cannot shrink that window.
         const union_req = unionRequest(req);
         try std.testing.expect(union_req.fusion_union);
         try std.testing.expectEqual(@as(u32, 0), union_req.offset);
-        // Graph reranking needs offset + four pages, even when the
-        // subsequent evaluator only needs 40 candidates.
         try std.testing.expectEqual(@as(u32, 45), union_req.limit);
         try std.testing.expect(!union_req.hasHitEvaluation());
         try std.testing.expect(union_req.graph_metric_rerank == null);
@@ -695,3 +682,48 @@ pub const ConsumerTests = struct {
         try std.testing.expect(widened.pruner == null);
     }
 };
+
+test "artifact graph expansion shares authorization with ranked lists and final hydration" {
+    const fixture = @import("query_authorization_test.zig");
+    var revoked = false;
+    const parent = fixture.request(&revoked);
+    for ([_]db_mod.types.SearchRequest{
+        unionRequest(parent),
+        graphRetrieverFusionRequest(parent),
+        postFusionRequest(parent),
+        baseComponentRequest(parent, 10),
+    }) |child| {
+        try fixture.expectInherited(parent, child, &revoked, parent.filter_query_json);
+    }
+}
+
+test "artifact graph expansion checks live access around ranked and hydration fanout" {
+    const Probe = struct {
+        calls: usize = 0,
+        revoked: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.Forbidden;
+        }
+
+        fn dispatch(ctx: ?*anyopaque, alloc: std.mem.Allocator, _: []const u64, _: db_mod.types.SearchRequest, _: []const u8, _: raft_mod.ReadConsistency) !db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.revoked = true;
+            const hits = try alloc.alloc(db_mod.types.SearchHit, 1);
+            errdefer alloc.free(hits);
+            hits[0] = .{ .id = try alloc.dupe(u8, "visible") };
+            return .{ .alloc = alloc, .hits = hits, .total_hits = 1 };
+        }
+    };
+    var probe = Probe{};
+    const parent = db_mod.types.SearchRequest{ .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&probe, Probe.check) };
+    const fanout = AcrossGroupsFanout{ .ctx = &probe, .func = Probe.dispatch };
+    for ([_]db_mod.types.SearchRequest{ unionRequest(parent), baseComponentRequest(parent, 1) }) |req| {
+        probe = .{};
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
+        try std.testing.expectError(error.Forbidden, fanout.call(std.testing.allocator, &.{ 1, 2 }, req, "docs", .read_index));
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    }
+}

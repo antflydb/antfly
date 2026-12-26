@@ -28,6 +28,7 @@ pub const durable_directory = @import("durable_directory.zig");
 pub const memory = @import("memory.zig");
 pub const s3 = @import("s3.zig");
 pub const gcs = @import("gcs.zig");
+pub const azure = @import("azure.zig");
 pub const s3_compat = @import("s3_compat.zig");
 pub const scripted_fault = @import("scripted_fault.zig");
 
@@ -38,6 +39,8 @@ pub const ObjectChecksumAlgorithm = types.ObjectChecksumAlgorithm;
 pub const ObjectChecksumScope = types.ObjectChecksumScope;
 pub const ObjectChecksumType = types.ObjectChecksumType;
 pub const VersionRetention = types.VersionRetention;
+pub const UploadSource = types.UploadSource;
+pub const FileUploadSource = types.FileUploadSource;
 pub const PutOptions = types.PutOptions;
 pub const PutObjectRequest = types.PutObjectRequest;
 pub const BucketOptions = types.BucketOptions;
@@ -64,6 +67,7 @@ pub const MemoryClient = memory.MemoryClient;
 pub const ScriptedFaultClient = scripted_fault.Client;
 pub const S3 = s3;
 pub const Gcs = gcs;
+pub const Azure = azure;
 
 pub const S3Scheme = s3_compat.Scheme;
 pub const S3AddressingStyle = s3_compat.AddressingStyle;
@@ -92,6 +96,11 @@ test "objectstore module compiles" {
     _ = memory;
     _ = s3;
     _ = gcs;
+    _ = azure;
+    _ = azure.auth;
+    _ = ordered_reads;
+    _ = parallel;
+    _ = transfer;
     _ = s3_compat;
     _ = scripted_fault;
     _ = wasm_host;
@@ -118,6 +127,7 @@ test "objectstore module compiles" {
     _ = ScriptedFaultClient;
     _ = S3;
     _ = Gcs;
+    _ = Azure;
     _ = S3Scheme;
     _ = S3AddressingStyle;
     _ = S3Credentials;
@@ -133,5 +143,14 @@ test "objectstore module compiles" {
     _ = s3PutObjectShapeAlloc;
 }
 
+/// Bounded fan-out for independent requests to one provider.
+pub const ordered_reads = @import("ordered_reads.zig");
+pub const parallel = @import("parallel.zig");
+pub const transfer = @import("transfer.zig");
+
 /// Shared strict HTTP/provider timestamp parsing.
 pub const retention_time = @import("retention_time.zig");
+
+test {
+    _ = @import("storage_tls_test.zig");
+}

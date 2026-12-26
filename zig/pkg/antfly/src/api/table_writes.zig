@@ -6202,6 +6202,8 @@ pub const ReplicatedBatcher = struct {
             req: db_mod.types.BatchRequest,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
+        /// Check cohort support before the first multi-shard BEGIN.
+        transaction_protocol_ready: ?*const fn (*anyopaque, std.mem.Allocator, u64, db_mod.types.CancellationToken) anyerror!bool = null,
         /// First-party public mutations must carry the immutable catalog
         /// capability used to select this group. The receiving adapter
         /// validates the route before ordering the mutation.
@@ -6630,6 +6632,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         ptr: *anyopaque,
         classify: *const fn (ptr: *anyopaque, group_id: u64) anyerror!State,
+        validate_native_initial: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof, cleanup: bool) anyerror!void = null,
         classify_initial_fk: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof) anyerror!State = null,
         placement_guard: ?struct {
             acquire: *const fn (ptr: *anyopaque) anyerror!void,
@@ -8457,8 +8460,20 @@ pub const ProvisionedTableWriteSource = struct {
         self: *ProvisionedTableWriteSource,
         ownership: ?ReplicaRetirementOwnership,
     ) *ProvisionedTableWriteSource {
+        self.attachReplicaRetirementOwnership(ownership, true);
+        return self;
+    }
+
+    /// Startup and standby cleanup supply a fallback only. In standalone
+    /// mode the catalog already owns restore and initial FK classification
+    /// and delegates HA-only owners to the server's terminal ledger.
+    pub fn ensureReplicaRetirementOwnership(self: *ProvisionedTableWriteSource, fallback: ReplicaRetirementOwnership) void {
+        self.attachReplicaRetirementOwnership(fallback, false);
+    }
+
+    fn attachReplicaRetirementOwnership(self: *ProvisionedTableWriteSource, ownership: ?ReplicaRetirementOwnership, replace: bool) void {
         lockAtomic(&self.replica_retirement_ownership_mutex);
-        self.replica_retirement_ownership = ownership;
+        if (replace or self.replica_retirement_ownership == null) self.replica_retirement_ownership = ownership;
         self.replica_retirement_ownership_mutex.unlock();
         // The general cleanup worker can race source construction and scan
         // before the live Raft host is attached. Scan synchronously when the
@@ -8474,7 +8489,6 @@ pub const ProvisionedTableWriteSource = struct {
             };
             if (retry_required) self.scheduleDroppedTableRecoveryRetry();
         }
-        return self;
     }
 
     fn replicaRetirementOwnershipSnapshot(self: *ProvisionedTableWriteSource) ?ReplicaRetirementOwnership {
@@ -8950,6 +8964,12 @@ pub const ProvisionedTableWriteSource = struct {
         proof: ?InitialFkRetirementProof,
         purpose: InitialChildRetirementPurpose,
     ) !void {
+        // A lost native image has no Raft owner. Validate its exact cold
+        // stamp and canceled metadata plan without a serving DB open.
+        if (proof) |identity| if (self.replicaRetirementOwnershipSnapshot()) |ownership| {
+            if (ownership.validate_native_initial) |validate|
+                return validate(ownership.ptr, group_id, identity, purpose == .physical_cleanup);
+        };
         const group_path = try std.fmt.allocPrint(alloc, "{s}/group-{d}", .{ self.replica_root_dir, group_id });
         defer alloc.free(group_path);
         const io = self.tableActivityIo();
@@ -9682,7 +9702,7 @@ pub const ProvisionedTableWriteSource = struct {
         // Construction-time sources (including standalone/manual runtimes)
         // may not yet have installed their durable ownership provider.
         if (self.replicaRetirementOwnershipSnapshot() == null)
-            _ = self.withReplicaRetirementOwnership(ownership);
+            self.ensureReplicaRetirementOwnership(ownership);
         var prepared = try self.prepareReplicaRetirements(alloc, &.{.{
             .group_id = group_id,
             .table_name = descriptor.value.table_name,
@@ -23475,6 +23495,13 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: db_mod.types.CancellationToken) !bool {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const batcher = self.replicated_batcher orelse return false;
+        const probe = batcher.vtable.transaction_protocol_ready orelse return false;
+        return ReplicatedBatcher.BoundaryAbi.call("transaction_protocol_ready", batcher.boundary_dispatch, probe, .{ batcher.ptr, a, group, cancellation });
+    }
+
     pub fn commitWithOwnedPrepare(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, scope: *const distributed_txn.OwnedPrepare) !?distributed_txn.CommitOutcome {
         const io = if (self.backend_runtime) |runtime| runtime.io() else null;
         return self.commitTransactionInCatalog(self.catalog, alloc, nextTxnId(io), nextTxnTimestamp(io), tables, sync_level, .ephemeral, scope.context, scope);
@@ -23516,6 +23543,12 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
+                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
+                    tables[0].source_producer == .ordinary)
+                    .{ .ptr = self, .probe = transactionProtocolReady }
+                else
+                    null,
                 .completion = completion,
                 .completion_context = context,
                 .retain_terminal = attempt != .ephemeral,
@@ -24248,7 +24281,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -24263,7 +24296,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false, null);
     }
 
     pub fn installNativeQuePaxaSnapshotGroupLocal(
@@ -24276,7 +24309,26 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true, null);
+    }
+
+    pub const QuePaxaSnapshotWitness = struct {
+        encoded: []const u8,
+        committed_term: u64,
+    };
+
+    pub fn installQuePaxaEnrollmentSnapshotGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        applied_index: u64,
+        encoded: []const u8,
+        witness: QuePaxaSnapshotWitness,
+    ) !void {
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        if (applied_index == 0 or witness.encoded.len == 0 or witness.committed_term == 0) return error.InvalidGroupStateSnapshot;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, false, witness);
     }
 
     pub fn installNativeRaftImportGroupLocal(
@@ -24290,7 +24342,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false, null);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -24448,11 +24500,17 @@ pub const ProvisionedTableWriteSource = struct {
         expected_applied_index: u64,
         import_origin: ?[32]u8,
         allow_missing_bounds: bool,
+        quepaxa_witness: ?QuePaxaSnapshotWitness,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
-        const state = try shard_state_store.GroupStateSnapshotStream.init(encoded);
-        if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
-        try shard_state_store.validateGroupStateSnapshotStream(alloc, group_id, state);
+        // Only the recipient kernel can authenticate and inspect protected
+        // snapshots. Pass the independently captured catalog range with it.
+        const raft_transfer = quepaxa_witness == null and try @import("../replication/native_snapshot_delegate.zig").Image.classify(encoded) == .protected_native;
+        const plaintext = if (quepaxa_witness == null and !raft_transfer) try shard_state_store.GroupStateSnapshotStream.init(encoded) else null;
+        if (plaintext) |state| {
+            if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
+            try shard_state_store.validateGroupStateSnapshotStream(alloc, group_id, state);
+        } else if (projection_store == null or import_origin != null) return error.NativeSnapshotRequired;
 
         var discovery_snapshot = try self.catalog.adminSnapshot();
         var discovery_snapshot_owned = true;
@@ -24481,7 +24539,8 @@ pub const ProvisionedTableWriteSource = struct {
         );
         defer catalog_contract.deinit(alloc);
         const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
-        const repaired = if (!std.mem.eql(u8, state.byte_range.start, expected_range.start) or !std.mem.eql(u8, state.byte_range.end, expected_range.end)) repaired: {
+        const repaired = if (plaintext) |state| repaired: {
+            if (std.mem.eql(u8, state.byte_range.start, expected_range.start) and std.mem.eql(u8, state.byte_range.end, expected_range.end)) break :repaired null;
             if (!allow_missing_bounds) return error.SnapshotRangeMismatch;
             // Preserve the staged package and its durable claim. The compiled
             // installer independently checks these bounds against the native
@@ -24505,6 +24564,13 @@ pub const ProvisionedTableWriteSource = struct {
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
             .import_origin = import_origin,
+            .raft_bounds = if (raft_transfer) .{ .start = expected_range.start, .end = expected_range.end } else null,
+            .quepaxa_enrollment = if (quepaxa_witness) |witness| .{
+                .range_start = expected_range.start,
+                .range_end = expected_range.end,
+                .witness = witness.encoded,
+                .committed_term = witness.committed_term,
+            } else null,
             .path = path,
             .table_name = table_name,
             .group_id = group_id,
@@ -35163,6 +35229,13 @@ test "cold serving document batch acknowledges during startup preparation" {
             f.acknowledged = true;
             return {};
         }
+        fn applyForeground(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
+            try std.testing.expect(cancellation.ptr != null);
+            try std.testing.expectEqualStrings("tenant-db", request.row_policy_database);
+            try std.testing.expectEqualStrings("signed-principal", request.row_policy_principal_proof);
+            try std.testing.expectEqual(@as(i64, 1234), request.row_policy_admitted_at_seconds);
+            return local(ptr, alloc, group, table, request);
+        }
         fn detectBlocked(ptr: *const anyopaque) !void {
             const calls: *usize = @ptrCast(@alignCast(@constCast(ptr)));
             calls.* += 1;
@@ -35175,6 +35248,14 @@ test "cold serving document batch acknowledges during startup preparation" {
             var foreground: GroupBatch = .{ .group_id = group };
             defer foreground.deinit(a);
             try foreground.writes.append(a, .{ .key = "last-ack", .value = "{}" });
+            var admitted: db_mod.types.BatchRequest = .{
+                .writes = foreground.writes.items,
+                .sync_level = .write,
+                .reject_graph_transform_projections = true,
+                .row_policy_database = "tenant-db",
+                .row_policy_principal_proof = "signed-principal",
+                .row_policy_admitted_at_seconds = 1234,
+            };
             const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
             const cold_open = publication.cold_open orelse return error.MissingColdOpenFence;
             {
@@ -35182,12 +35263,13 @@ test "cold serving document batch acknowledges during startup preparation" {
                 defer cold_open.end(publication.ptr);
                 try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
                 var open_checks: usize = 0;
-                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write, .reject_graph_transform_projections = true }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, admitted, .{ .ptr = &open_checks, .check_fn = detectBlocked });
                 try std.testing.expect(f.acknowledged);
             }
             f.acknowledged = false;
+            admitted.reject_graph_transform_projections = false;
             var checks: usize = 0;
-            try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
+            try f.source.applyProvisionedGroupBatch(a, table, foreground, admitted, .{ .ptr = &checks, .check_fn = detectBlocked });
             try std.testing.expect(f.acknowledged);
             try std.testing.expect(publication.try_begin(publication.ptr));
             try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
@@ -35199,7 +35281,7 @@ test "cold serving document batch acknowledges during startup preparation" {
     var f = Fixture{ .source = &source };
     source.local_write_source = .{ .ptr = &f, .shares_group_owner_with_reads = true, .stages_startup_reconciliation = true, .vtable = &.{
         .batch = Fixture.batch,
-        .batch_group_local = Fixture.local,
+        .foreground_document_batch = Fixture.applyForeground,
         .concurrent_document_batches = Fixture.supports,
         .reconcile_table_group_local_observed = Fixture.observe,
     } };
@@ -38469,11 +38551,23 @@ fn consumerTests() type {
             source.endGroupOperation("docs", 7001);
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
 
+            // Already committed entries must drain behind a queued table
+            // reservation even while it fences fresh client proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            source.endGroupOperation("docs", 7001);
             source.beginReservedStructuralReconcileActivity("docs");
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
             // The reconcile owner uses the explicitly read-compatible path to advance
             // one bounded shard quantum while its table reservation remains active.
             try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
+            try std.testing.expect(!source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7002, null));
+            source.endGroupOperation("docs", 7002);
+            source.endGroupOperation("docs", 7001);
+            // The same shard resumes before the table opens for new proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
             source.endGroupOperation("docs", 7001);
             source.endStructuralReconcileActivity("docs");
 

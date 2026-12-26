@@ -36,6 +36,7 @@ pub const Progress = struct {
     /// Derived from the durable retained-language admission, never a new
     /// interpretation of the legacy progress record's fixed-size encoding.
     ttl_sources: bool = false,
+    context_audiences: bool = false,
     namespace: [24]u8,
     consumer_epoch: u64,
     pin: [32]u8,
@@ -62,7 +63,7 @@ pub const Progress = struct {
         try stream.beginObject();
         inline for (@typeInfo(Progress).@"struct".field_names) |name| {
             const optional_proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_handoff_seal");
-            if (!optional_proof or @field(self, name) != null) {
+            if ((!optional_proof or @field(self, name) != null) and (!(comptime std.mem.eql(u8, name, "context_audiences")) or self.context_audiences)) {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -359,6 +360,7 @@ pub fn status(txn: anytype, scope: Scope) !Progress {
     if (!std.mem.eql(u8, &journal.namespace, &progress.namespace) or
         (progress.phase == .fenced and journal.latest != progress.through_sequence)) return error.OnlineSourceCorrupt;
     progress.ttl_sources = journal.ttl_sources;
+    progress.context_audiences = journal.context_audiences;
     for (journal.consumers) |consumer| if (consumer.epoch == progress.consumer_epoch) {
         if (!std.mem.eql(u8, &consumer.pin, &progress.pin) or consumer.start != progress.start or
             consumer.acknowledged != progress.acknowledged) return error.OnlineSourceCorrupt;
@@ -435,16 +437,17 @@ pub fn stagePinned(txn: anytype, scope: Scope, seal_digest: [32]u8) !void {
 /// The caller owns the native apply fence and commits this with its Raft/standby
 /// marker and outbox. For final_fence it must additionally check transaction
 /// drainage under that same apply fence before calling stage.
-fn admitRetention(txn: anytype, scope: Scope, limit: u64, binding: ?@import("artifact_inventory.zig").Binding, ttl_sources: bool) !u64 {
-    if (binding) |expected| if (expected.supportsProducerWitnesses()) {
+fn admitRetention(txn: anytype, admission: Command.Admission) !u64 {
+    const scope = admission.scope;
+    if (admission.artifact_catalog) |expected| if (expected.supportsProducerWitnesses()) {
         var ordered = (try @import("artifact_inventory.zig").load(std.heap.page_allocator, txn)) orelse return error.ArtifactCatalogDrift;
         defer ordered.deinit();
         if (!std.meta.eql(ordered.value.command.binding, expected)) return error.ArtifactCatalogDrift;
         if (expected.effect_protocol == 15 and !try ordered.value.command.catalogs.hasGraph()) return error.OnlineMergeArtifactTailsUnsupported;
-        return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, true, true, true, ttl_sources);
+        return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, true, true, true, admission.ttl_sources, admission.context_audiences);
     };
-    if (ttl_sources) return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, try directVectorMode(txn, binding), true, false, true);
-    return retained.admitWithDirectVectors(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, try directVectorMode(txn, binding));
+    if (admission.ttl_sources or admission.context_audiences) return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, try directVectorMode(txn, admission.artifact_catalog), true, false, admission.ttl_sources, admission.context_audiences);
+    return retained.admitWithDirectVectors(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, try directVectorMode(txn, admission.artifact_catalog));
 }
 fn directVectorMode(txn: anytype, binding: ?@import("artifact_inventory.zig").Binding) !bool {
     const expected = binding orelse return false;
@@ -672,7 +675,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
             if (!std.meta.eql(found.progress.dag_enrollment, command.admit.dag_enrollment)) return error.OnlineSourceScopeChanged;
-            _ = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
+            _ = try admitRetention(txn, command.admit);
             return;
         }
         try @import("../source_pin_state.zig").requireNoPrepared(txn, scope.namespace());
@@ -689,7 +692,7 @@ pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64,
                 cleanup_pending = cleanup_pending or old.phase == .released;
                 continue;
             };
-            const start = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
+            const start = try admitRetention(txn, command.admit);
             if (command.admit.dag_enrollment) |enrollment| {
                 try txn.put(&dagKey(slot), &encodeDagEnrollment(scope.pin(), enrollment));
             } else if (prior) |old| {

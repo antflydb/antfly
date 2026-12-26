@@ -27,6 +27,8 @@ pub const ObjectChecksum = objectstore.ObjectChecksum;
 pub const ObjectChecksumAlgorithm = objectstore.ObjectChecksumAlgorithm;
 pub const ObjectChecksumType = objectstore.ObjectChecksumType;
 pub const ObjectChecksumScope = objectstore.ObjectChecksumScope;
+pub const UploadSource = objectstore.UploadSource;
+pub const FileUploadSource = objectstore.FileUploadSource;
 pub const PutOptions = objectstore.PutOptions;
 pub const BucketOptions = objectstore.BucketOptions;
 pub const GetOptions = objectstore.GetOptions;
@@ -48,6 +50,10 @@ pub const FilesystemObjectStorage = objectstore.FilesystemClient;
 pub const MemoryObjectStorage = objectstore.MemoryClient;
 pub const S3 = objectstore.S3;
 pub const Gcs = objectstore.Gcs;
+pub const Azure = objectstore.Azure;
+pub const ordered_reads = objectstore.ordered_reads;
+pub const parallel = objectstore.parallel;
+pub const transfer = objectstore.transfer;
 
 /// Thin wrapper for host-provided object storage callbacks.
 /// Hosts can provide an object-oriented blob implementation without exposing

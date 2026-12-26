@@ -444,3 +444,112 @@ func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
 		})
 	}
 }
+
+func TestInterruptedRecoveryRequiresConsistentEvidence(t *testing.T) {
+	failed := recoveryReceipt{Calls: 2, Outcome: "failed", Route: "detected", ModelHash: strings.Repeat("a", 64)}
+	terminal := failed
+	terminal.Outcome = "rejected"
+	for _, tc := range []struct {
+		warning string
+		receipt recoveryReceipt
+		want    string
+	}{
+		{"evidence; region_recovery=Timeout; region_calls=2", failed, "Timeout"},
+		{"; region_recovery=ReadModelLoadTimeout; region_preflight=true; region_calls=2", failed, "ReadModelLoadTimeout"},
+		{"; region_recovery=InferenceCapacityUnavailable; region_calls=0", recoveryReceipt{}, "InferenceCapacityUnavailable"},
+		{"; region_recovery=Timeout; region_calls=0", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", recoveryReceipt{}, ""},
+		{"; region_recovery=Timeout; region_calls=1", failed, ""},
+		{"; region_recovery=Timeout; region_calls=2", terminal, ""},
+		{"; region_recovery=Timeout; region_calls=2; region_recovery=output_limit; region_calls=2", failed, ""},
+		{"; region_recovery=arbitrary; region_calls=2", failed, ""},
+	} {
+		if got := recoveryInterruption(tc.warning, tc.receipt); got != tc.want {
+			t.Errorf("%q got %q, want %q", tc.warning, got, tc.want)
+		}
+	}
+}
+
+func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	state := t.TempDir()
+	// Invalid windows must remain visible even when both workers fail.
+	writeAppendState(t, state, []corpusRecord{
+		{ID: "left", Document: map[string]any{"url": "private"}},
+		{ID: "right", Document: map[string]any{"url": "private"}},
+	}, corpusConfig{Profile: "pdf"})
+	queue := filepath.Join(state, "review.jsonl")
+	args := []string{"--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--review-queue", queue}
+	if err := qualifyCmd(append(args, "--output", filepath.Join(state, "receipt.json"))); err == nil || !strings.Contains(err.Error(), "--output") {
+		t.Fatalf("receipt permitted %v", err)
+	}
+	if err := qualifyCmd(args); err == nil || !strings.Contains(err.Error(), "2 unresolved issues") {
+		t.Fatalf("missing unresolved result %v", err)
+	}
+	info, err := os.Stat(queue)
+	if err != nil || info.Mode().Perm()&0077 != 0 {
+		t.Fatal("queue is not private", err)
+	}
+	data, err := os.ReadFile(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 || strings.Contains(string(data), "private") {
+		t.Fatal("unexpected diagnostic output", lines)
+	}
+	seen := map[string]bool{}
+	for _, line := range lines[:2] {
+		var issue literalIssue
+		if json.Unmarshal([]byte(line), &issue) != nil || issue.Reason != "unverified_record" || issue.Page != 0 {
+			t.Fatal(line)
+		}
+		seen[issue.ID] = true
+	}
+	var end struct {
+		End                 bool
+		Issues              int
+		Baseline, Candidate string
+	}
+	if !seen["left"] || !seen["right"] || json.Unmarshal([]byte(lines[2]), &end) != nil || !end.End || end.Issues != 2 || end.Baseline != corpusUnits || end.Candidate != "document_units_v3_preserved" {
+		t.Fatal(lines)
+	}
+	if err := qualifyCmd(args); !os.IsExist(err) {
+		t.Fatalf("overwrote existing work list %v", err)
+	}
+}
+
+func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
+	original := "Label 3312\n ![image](image_1.png)\r\nABCD00000012"
+	projected := legacyLiteral(original)
+	if projected != "Label 3312\n\nABCD00000012" || candidateEvidence("id", 1, original) == nil {
+		t.Fatal("placeholder must be removed only for the baseline")
+	}
+	reference := literalBaseline{pages: []string{projected}}
+	if reference.compare(1, "Label 3312\nABCD00000012") != nil || reference.compare(1, "ABCD00000012") == nil {
+		t.Fatal("surrounding labels remain mandatory")
+	}
+	for _, s := range []string{"label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
+		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
+			t.Fatal("ambiguous image markup", s)
+		}
+	}
+}
+
+func TestPublicationReadabilityDoesNotAttestToAlternate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "grounded_page_json") {
+			t.Error("readability probe fetched private evidence")
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{
+			"text":"Open weekdays AB12345678","provenance":{"source_url":"source","page_number":1,
+			"method":"ocr_retained","ocr_attempted":true,"ocr_used":true,"extraction_status":"completed",
+			"tasks":{"ocr":"partial"},"quality":{"version":1,"status":"needs_review","reasons":["literal_disagreement"]},
+			"ocr_recovery":{"route":"quality_retry","calls":1,"outcome":"review"}}}}]}}]}`)
+	}))
+	defer srv.Close()
+	if _, err := qualifyProducerUnits(t.Context(), srv.Client(), srv.URL, "pdf", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits); err != nil {
+		t.Fatal(err)
+	}
+}

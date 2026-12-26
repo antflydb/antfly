@@ -849,6 +849,8 @@ export interface paths {
          *     **Storage Locations:**
          *     - Local filesystem: `file:///path/to/backup`
          *     - Amazon S3: `s3://bucket-name/path/to/backup`
+         *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+         *     - Azure Blob Storage: `az://container-name/path/to/backup`
          *
          *     **Backup Structure:**
          *     ```
@@ -1105,7 +1107,7 @@ export interface paths {
         put?: never;
         /**
          * Execute a durable prepared SQL resource
-         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes with a managed write ticket can be observed or retried using the same ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another submission.
          */
         post: operations["executePreparedSQL"];
         delete?: never;
@@ -8153,6 +8155,7 @@ export interface components {
         };
         SQLPreparedExecutionRequest: {
             read_requirements?: components["schemas"]["ReadRequirements"];
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
             parameters?: unknown[];
             /** @default 128 */
             limit?: number;
@@ -8245,11 +8248,19 @@ export interface components {
             root_incarnation: string;
             /** @description Ed25519 public key in lowercase hex. */
             public_key: string;
+            /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
+            pq_key_id?: string;
+        };
+        StoreRootMldsa87Binding: {
+            public_key: string;
+            signature: string;
         };
         StoreRootEnrollmentRequest: {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
+            /** @description ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint. */
+            mldsa87: components["schemas"]["StoreRootMldsa87Binding"];
             /** @description Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root. */
             replaces_root?: string;
         };
@@ -8282,6 +8293,40 @@ export interface components {
             session_id?: string;
             /** @description Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain. */
             connection_id?: string;
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
+        };
+        /**
+         * @description Optional receipt protocol for a single exact-key autocommit write
+         *     to an enrolled protected relational table. Use the same statement
+         *     text, positional scalar values and namespace on every request.
+         *     Omit session_id, connection_id and read_requirements.
+         */
+        SQLManagedWriteRequest: {
+            /**
+             * @description Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+             * @enum {string}
+             */
+            action: "prepare" | "execute" | "observe";
+            /** @description Ticket returned by prepare. Required for execute and observe. Omit for prepare. */
+            ticket?: string;
+        };
+        SQLManagedWriteResult: {
+            /**
+             * @description An unknown receipt leaves open whether a submission may still commit.
+             * @enum {string}
+             */
+            state: "prepared" | "unknown" | "expired" | "intent_conflict" | "committed";
+            /** @description Ticket to retain before submitting the write. Present on preparation. */
+            ticket?: string;
+            /** @description Original committed Raft term as a decimal string. */
+            term?: string;
+            /** @description Original committed Raft index as a decimal string. */
+            index?: string;
+            /**
+             * @description Original terminal result when the state is committed.
+             * @enum {string}
+             */
+            outcome?: "applied" | "no_match" | "version_conflict" | "duplicate_key" | "value_too_large";
         };
         SQLNotification: {
             channel: string;
@@ -8356,6 +8401,7 @@ export interface components {
             /** @description SQL command completion tag. */
             command_tag: string;
             mutation_outcome?: components["schemas"]["SQLMutationOutcome"];
+            managed_write?: components["schemas"]["SQLManagedWriteResult"];
             ddl_receipt?: components["schemas"]["SQLDDLReceipt"];
             catalog_receipt?: components["schemas"]["SQLCatalogOperationReceipt"];
             /** @description Native transaction receipt for visibility or repair reconciliation; never replay a committed statement. */
@@ -8390,12 +8436,16 @@ export interface components {
             diagnostic?: string;
             /** @description Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed. */
             restore_job_id?: string;
-            /** @description Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL. */
+            /** @description Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation. */
             idempotency_key?: string;
             /** @description Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL. */
             fk_generation_publication_id?: string;
             index_publication_token?: components["schemas"]["IndexPublicationToken"];
             schema_validation_token?: components["schemas"]["SchemaValidationToken"];
+            /** @description Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID. */
+            enrolled_file_id?: string;
+            /** @description Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas. */
+            managed_installation_digest?: string;
         };
         /** @description Opaque immutable validation-only schema job identity. Retain it across timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization. */
         SchemaValidationToken: string;
@@ -8685,8 +8735,19 @@ export interface components {
             /** Format: int32 */
             retry_after_ms: number;
         };
-        /** @description A retryable metadata-availability failure reported before backup side effects begin. */
-        BackupMetadataUnavailableError: components["schemas"]["MetadataCapabilityUnavailableError"] | components["schemas"]["MetadataLeaderUnavailableError"];
+        /** @description Backup activation needs a compatible decoder on every voter. Check voter health and versions before submitting another request. */
+        BackupDecoderUnavailableError: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            code: "backup_decoder_unavailable";
+            /** @enum {string} */
+            error: "backup decoder unavailable";
+            message: string;
+        };
+        /** @description Backup admission or preparation could not establish metadata authority or activate the required decoder. */
+        BackupMetadataUnavailableError: components["schemas"]["MetadataCapabilityUnavailableError"] | components["schemas"]["MetadataLeaderUnavailableError"] | components["schemas"]["BackupDecoderUnavailableError"];
         /** @description A non-retryable table-backup conflict. Ambiguous outcomes include the logical backup ID and, when available, the opaque artifact generation retained for reconciliation. */
         TableBackupConflictError: components["schemas"]["BackupAlreadyExistsConflict"] | components["schemas"]["TableCatalogChangedConflict"] | components["schemas"]["BackupOutcomeAmbiguousConflict"];
         BackupAlreadyExistsConflict: {
@@ -9551,7 +9612,7 @@ export interface components {
          * @description External IO transport protocol.
          * @enum {string}
          */
-        ExternalIoProtocol: "s3" | "gcs" | "filesystem" | "http";
+        ExternalIoProtocol: "s3" | "gcs" | "azure_blob" | "filesystem" | "http";
         WebSearchConnection: {
             /** @description Provider-specific service flavor, such as agent_search for provider vertex. */
             service?: string;
@@ -10922,6 +10983,8 @@ export interface components {
              * @enum {string}
              */
             dense_embeddings?: "primary_lsm" | "vector_store";
+            /** @description Operator-configured key policy for an encrypted local document primary in default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be empty or omitted. Retry an unconfirmed creation using the same table name and definition. */
+            primary_key_policy_id?: string;
         };
         CreateTableRequest: {
             /** @description Explicit tablespace policy for the new table, overriding namespace and database defaults. */
@@ -13080,6 +13143,7 @@ export interface components {
              *     - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
              *     - Amazon S3: `s3://bucket-name/path/to/backup`
              *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+             *     - Azure Blob Storage: `az://container-name/path/to/backup`
              *
              *     The backup includes all table data, indexes, and metadata for the specified table.
              * @example s3://mybucket/antfly-backups/users-table/2025-01-15
@@ -13112,6 +13176,8 @@ export interface components {
             destination_routine_id: string;
         };
         RestoreRequest: {
+            /** @description Restore an encrypted native document backup into a new table in default.public using this operator-configured destination key policy. The job pins the published backup generation and rejects a destination already reserved for a different restore. */
+            destination_primary_key_policy_id?: string;
             /**
              * @description Explicit immutable routine identity handoff for trigger attachments.
              *     Cross-catalog restores require a mapping for every referenced trigger
@@ -13159,6 +13225,7 @@ export interface components {
              *     - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
              *     - Amazon S3: `s3://bucket-name/path/to/backup`
              *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+             *     - Azure Blob Storage: `az://container-name/path/to/backup`
              *
              *     The backup includes all table data, indexes, and metadata.
              * @example s3://mybucket/antfly-backups/cluster/2025-01-15
@@ -13340,10 +13407,10 @@ export interface components {
                  */
                 restore?: "triggered" | "committed";
                 /**
-                 * @description Present when table publication is visible but filesystem durability could not be confirmed.
+                 * @description Table publication durability reported by the restore worker.
                  * @enum {string}
                  */
-                durability?: "pending";
+                durability?: "pending" | "durable";
                 /**
                  * @description Aggregate terminal status for a cluster restore.
                  * @enum {string}
@@ -13378,6 +13445,21 @@ export interface components {
              * @description Unix epoch milliseconds after which this terminal job record and its idempotency key may be removed. Omitted while the job is nonterminal.
              */
             expires_at_ms?: number;
+            /** @description SHA-256 of the native manifest pinned at restore admission. */
+            native_manifest_sha256?: string;
+            /** @description Destination primary key policy pinned at native restore admission. */
+            destination_primary_key_policy_id?: string;
+            /**
+             * Format: uint64
+             * @description Verifier policy generation pinned at signed native restore admission.
+             */
+            manifest_policy_generation?: number;
+            /** @description Repository ID pinned at signed native restore admission. */
+            manifest_repository_id?: string;
+            /** @description SHA-256 of the pinned ML-DSA-87 public key. */
+            manifest_mldsa_key_sha256?: string;
+            /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
+            manifest_slhdsa_key_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];
@@ -19591,6 +19673,11 @@ export interface components {
             detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
+            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
+            preserve_from?: string;
+            /** @description Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
+            compare_with?: string[];
+            recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {
@@ -21260,7 +21347,7 @@ export interface components {
             /** @description Required for object_version_digest; pins a Parquet object inventory. */
             digest?: string;
         };
-        /** @description Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery. */
+        /** @description Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery. */
         LakeCatalogConfig: {
             /** @enum {string} */
             type: "managed" | "rest";
@@ -34846,11 +34933,11 @@ export interface components {
                 "application/json": components["schemas"]["IndexMutationServiceUnavailableError"] | components["schemas"]["Error"];
             };
         };
-        /** @description Backup could not establish the required metadata authority before starting side effects. */
+        /** @description Backup could not establish metadata authority or activate its decoder. Only metadata leader failures permit immediate rerouting to another endpoint. */
         BackupMetadataUnavailable: {
             headers: {
-                /** @description Minimum number of seconds clients should wait before retrying. */
-                "Retry-After": number;
+                /** @description Minimum delay in seconds for retryable metadata errors. Decoder activation failures require a voter health and version check. */
+                "Retry-After"?: number;
                 /** @description Present with value `true` only when retrying against the current metadata leader may succeed. */
                 "X-Antfly-Metadata-Not-Leader"?: "true";
                 [name: string]: unknown;
@@ -37379,6 +37466,8 @@ export interface operations {
                  * @description Storage location to search for backups.
                  *     - Local filesystem: `file:///path/to/backup`
                  *     - Amazon S3: `s3://bucket-name/path/to/backup`
+                 *     - Google Cloud Storage: `gs://bucket-name/path/to/backup`
+                 *     - Azure Blob Storage: `az://container-name/path/to/backup`
                  * @example s3://mybucket/antfly-backups/
                  */
                 location: string;
@@ -38912,6 +39001,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             /** @description The backup contains durable destinations that cannot be bound to this credential type */
             422: {
@@ -39165,6 +39262,13 @@ export interface operations {
                  *     wait for publication before a stale lookup.
                  */
                 consistency?: "read_index" | "leader_lease" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -39180,6 +39284,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /**
                      * @description Version token for this document. Use this value in OCC transaction
                      *     read sets to detect concurrent modifications.
@@ -39195,6 +39301,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
@@ -41879,7 +41992,9 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["TableBackupConflict"];
             500: components["responses"]["InternalServerError"];
+            503: components["responses"]["BackupMetadataUnavailable"];
         };
     };
     restoreNamespaceTable: {
@@ -41915,7 +42030,17 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            503: components["responses"]["RestoreAdmissionUnavailable"];
         };
     };
     lookupNamespaceTableDocument: {
@@ -41934,6 +42059,13 @@ export interface operations {
                 artifact_view?: components["schemas"]["ArtifactView"];
                 /** @description Read consistency; defaults to read_index. */
                 consistency?: "read_index" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -41953,6 +42085,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /** @description Version token for this document. */
                     "X-Antfly-Version"?: string;
                     [name: string]: unknown;
@@ -41964,6 +42098,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
             /** @description Catalog target cannot be delegated to legacy table storage unambiguously. */

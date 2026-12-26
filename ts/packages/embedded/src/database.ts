@@ -41,8 +41,16 @@ import {
   toRawBytes,
   txnIdBytes,
   type Uint64Like,
+  withArchive,
 } from "./marshal.js";
 import { loadNative, type NativeLibrary, storageKind } from "./native.js";
+import {
+  type PendingProtectedMigration,
+  type ProtectedOperationRunner,
+  ProtectedSession,
+  ProtectedTable,
+  protectedUint64,
+} from "./protected.js";
 import { SqlError } from "./sql-types.js";
 import {
   type Capabilities,
@@ -56,6 +64,7 @@ import {
   type ReplayGeneratedEnrichmentsResult,
   type StableSnapshotReport,
   type Status,
+  Storage,
   type TxnStatus,
   type VacuumReport,
   type WriteIntent,
@@ -264,6 +273,35 @@ export class Database implements AsyncDisposable {
   graphWriteStatus(transactionId: string): Promise<unknown> {
     return this.#invokeGraph(this.#native.dbGraphWriteStatusJson, stringSlice(transactionId));
   }
+  #protected<T>(operation: ProtectedOperationRunner<T>): Promise<T> {
+    return this.#run(async (handle) => {
+      const session = new ProtectedSession(this.#native, handle);
+      try {
+        return await operation(session);
+      } finally {
+        session.clear();
+      }
+    });
+  }
+  configureProtectedTables(options: JsonInput, signingSecret: Uint8Array): Promise<void> {
+    return this.#protected((s) =>
+      s.invoke("set_protected_table_authority", [s.json(options), s.secret(signingSecret)])
+    );
+  }
+  setProtectedTableRevisions(authRevision: Uint64Like, catalogEpoch: Uint64Like): Promise<void> {
+    return this.#protected((s) =>
+      s.invoke("set_protected_table_revisions", [
+        protectedUint64(authRevision),
+        protectedUint64(catalogEpoch),
+      ])
+    );
+  }
+  protectedTable(name: string): ProtectedTable {
+    return new ProtectedTable(name, (op) => this.#protected(op));
+  }
+  pendingProtectedMigrations(secret: Uint8Array): Promise<PendingProtectedMigration[]> {
+    return this.#protected((s) => s.read("protected_pending_migrations", [s.secret(secret)]));
+  }
   createTable(name: string, schema: JsonInput): Promise<void> {
     return this.#invokeCode(this.#native.dbCreateTableJson, stringSlice(name), jsonSlice(schema));
   }
@@ -426,8 +464,29 @@ export class Database implements AsyncDisposable {
   // --- Backup / import ---
 
   /** Returns a portable Antfly backup archive (.afb) of this database, which restores or imports into either storage kind. */
-  backup(): Promise<Buffer> {
-    return this.#invokeBuffer(this.#native.dbBackup);
+  backup(options: { tables?: string[] } = {}): Promise<Buffer> {
+    return this.#withBackup(options, (bytes) => Buffer.from(bytes));
+  }
+
+  async #withBackup<T>(
+    options: { tables?: string[] },
+    consume: (bytes: Uint8Array) => T | Promise<T>
+  ): Promise<T> {
+    const { tables } = options;
+    if (tables !== undefined && !Array.isArray(tables))
+      throw new InvalidArgumentError("Expected a table list");
+    const scope = tables === undefined ? undefined : jsonSlice({ tables });
+    return this.#run(async (handle) => {
+      const out = newBufferOut();
+      if (scope) {
+        const fn = this.#native.dbBackupJson;
+        if (!fn) throw new UnsupportedError("Loaded libantfly lacks scoped database backups");
+        checkCode(await callAsync(fn, handle, scope, out));
+      } else {
+        checkCode(await callAsync(this.#native.dbBackup, handle, out));
+      }
+      return withArchive(this.#native, out, consume);
+    });
   }
 
   /** Imports a portable Antfly backup archive into this empty database. OutcomeUnknown means the live handle adopted the imported generation, but crash durability could not be confirmed; inspect the handle and do not retry automatically. */
@@ -435,9 +494,51 @@ export class Database implements AsyncDisposable {
     return this.#invokeCode(this.#native.dbImportBackup, sliceOf(toRawBytes(backup)));
   }
 
-  async backupToFile(path: string): Promise<void> {
-    if (!path.endsWith(".afb")) throw new InvalidArgumentError("path must end with .afb");
-    await writeFileAtomically(path, await this.backup());
+  /** Stream a database backup to a new .afe file using an independent keyring. */
+  async backupEncryptedFile(
+    path: string,
+    keyring: string,
+    options: { tables?: string[] } = {}
+  ): Promise<void> {
+    const fn = this.#native.dbBackupEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    if ([path, keyring].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive or keyring path");
+    await this.#invokeCode(fn, path, keyring, jsonSlice(options));
+  }
+
+  /** Stream a .afe archive into an unpublished generation. Pin the entire ciphertext with sourceSha256. */
+  async importEncryptedFile(
+    path: string,
+    keyring: string,
+    options: string | { sourceSha256: string; stagingDir?: string } = ""
+  ): Promise<void> {
+    // Older callers pass a staging directory as the third argument.
+    const stagingDir = typeof options === "string" ? options : (options?.stagingDir ?? "");
+    if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive, keyring or staging path");
+    if (typeof options !== "string") {
+      const digest = options?.sourceSha256;
+      if (typeof digest !== "string" || !/^[0-9a-fA-F]{64}$/.test(digest))
+        throw new InvalidArgumentError("Expected a 64-character hexadecimal sourceSha256");
+      const pinned = this.#native.dbImportEncryptedFilePinned;
+      if (!pinned) throw new UnsupportedError("Loaded libantfly lacks pinned archive import");
+      return this.#invokeCode(pinned, path, keyring, stagingDir, stringSlice(digest));
+    }
+    const fn = this.#native.dbImportEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    await this.#invokeCode(fn, path, keyring, stagingDir);
+  }
+
+  async backupToFile(path: string, options: { tables?: string[] } = {}): Promise<void> {
+    if (path.includes("\0") || !path.endsWith(".afb"))
+      throw new InvalidArgumentError("Invalid .afb path");
+    const fn = this.#native.dbBackupFile;
+    if (!fn) return this.#withBackup(options, (bytes) => writeFileAtomically(path, bytes));
+    const { tables } = options;
+    if (tables !== undefined && !Array.isArray(tables))
+      throw new InvalidArgumentError("Expected a table list");
+    await this.#invokeCode(fn, path, jsonSlice({ tables }));
   }
 
   // --- Documents ---
@@ -917,20 +1018,25 @@ const finalizationRegistry = new FinalizationRegistry<{ native: NativeLibrary; h
   }
 );
 
-async function writeFileAtomically(path: string, data: Buffer, mode = 0o600): Promise<void> {
+async function writeFileAtomically(path: string, data: Uint8Array, mode = 0o600): Promise<void> {
   const dir = dirname(path);
   const tmpPath = join(
     dir,
     `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
   );
-  const handle = await fsp.open(tmpPath, "w", mode);
+  const handle = await fsp.open(tmpPath, "wx", mode);
   try {
-    await handle.writeFile(data);
-    await handle.sync();
-  } finally {
-    await handle.close();
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fsp.rename(tmpPath, path);
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true });
+    throw error;
   }
-  await fsp.rename(tmpPath, path);
 }
 
 async function openOrCreate(path: string, opts: OpenOptions, create: boolean): Promise<Database> {
@@ -938,8 +1044,43 @@ async function openOrCreate(path: string, opts: OpenOptions, create: boolean): P
   const native = loadNative();
   const options = buildOpenOptionsStruct(native, opts);
   const outHandle: unknown[] = [null];
-  const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
-  const code = await callAsync(fn, path, options, outHandle);
+  let code: number;
+  if (opts.directoryKeyring !== undefined || opts.directoryOwner !== undefined) {
+    if (create || opts.storage !== Storage.Directory || opts.fileKeyring !== undefined) {
+      throw new InvalidArgumentError("Directory keys require a directory open");
+    }
+    const { directoryKeyring, directoryOwner } = opts;
+    if (
+      !directoryOwner ||
+      !directoryKeyring ||
+      !path ||
+      [path, directoryOwner, directoryKeyring].some((value) => value.includes("\0"))
+    ) {
+      throw new InvalidArgumentError(
+        "A valid database path, directoryOwner and directoryKeyring are required"
+      );
+    }
+    if (!native.dbOpenWithKeyring)
+      throw new UnsupportedError("Loaded libantfly lacks managed directory key support");
+    code = await callAsync(
+      native.dbOpenWithKeyring,
+      path,
+      directoryOwner,
+      directoryKeyring,
+      options,
+      outHandle
+    );
+  } else if (opts.fileKeyring === undefined) {
+    const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
+    code = await callAsync(fn, path, options, outHandle);
+  } else {
+    const fn = create ? native.liteCreateWithKeyring : native.liteOpenWithKeyring;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted Lite support");
+    if (!opts.fileKeyring || opts.fileKeyring.includes("\0") || path.includes("\0")) {
+      throw new Error("Invalid encrypted Lite database or keyring path");
+    }
+    code = await callAsync(fn, path, opts.fileKeyring, options, outHandle);
+  }
   checkCode(code);
   return new Database(native, outHandle[0]);
 }

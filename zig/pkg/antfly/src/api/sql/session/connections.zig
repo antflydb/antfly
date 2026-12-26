@@ -252,7 +252,7 @@ fn loadCommandTxn(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, principal:
 }
 
 pub const Action = union(enum) {
-    wire_keepalive: struct { id: [32]u8, epoch: [16]u8 },
+    wire_keepalive: struct { id: [32]u8, epoch: [16]u8, ttl_ms: u64 },
     notification_identity: struct { id: [32]u8, generation: u64, sender_pid: i32 },
     create: record.Record,
     discard: [32]u8,
@@ -270,14 +270,22 @@ pub const Action = union(enum) {
     sequence_state: struct { id: [32]u8, generation: u64, sequence_epoch: u64, active_txn: ?[16]u8, value: @import("antfly_local_sources").sql_sequence_session.Snapshot },
 };
 
+/// A shorter configured session lifetime must also bound the pgwire
+/// connection that pins its transaction. Preserve the native upper bound.
+pub fn wireTtlMs(session_ttl_ns: ?u64) u64 {
+    const ns = session_ttl_ns orelse return record.ttl_ms;
+    return std.math.clamp(ns / std.time.ns_per_ms, 1, record.ttl_ms);
+}
+
 /// Only the current authenticated socket can renew this process-bound record.
 /// The native source still owns its independent lease and retirement protocol.
-pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64) !void {
+pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64) !void {
     var connection = try load(store, a, id, principal, node, 0);
     defer connection.deinit();
     if (connection.value.wire_epoch == null or !std.mem.eql(u8, &connection.value.wire_epoch.?, &epoch)) return error.SqlConnectionChanged;
-    if (connection.value.expires_at_ms -| now > record.ttl_ms / 2) return;
-    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch } }, principal, node, now);
+    const ttl_ms = wireTtlMs(session_ttl_ns);
+    if (connection.value.expires_at_ms -| now > ttl_ms / 2) return;
+    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now);
 }
 
 pub fn create(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64) !void {
@@ -433,8 +441,10 @@ fn mutateTxn(store: *transactions.DurableSessionStore, txn: anytype, alloc: std.
         var source = try @import("command_producer.zig").readTxn(alloc, txn, id);
         defer if (source) |*value| value.deinit();
         if (source) |value| if (!std.mem.eql(u8, value.value.principal, principal) or value.value.registration.lease.node != owner_node_id or !std.mem.eql(u8, &value.value.registration.connection, &id) or !std.mem.eql(u8, &value.value.instance, &epoch) or value.value.recovery or value.value.phase == .fencing or value.value.phase == .closing or value.value.phase == .retired or value.value.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionNotFound;
-        if (next.expires_at_ms -| now_ms > record.ttl_ms / 2) return 0;
-        next.expires_at_ms = now_ms +| record.ttl_ms;
+        const ttl_ms = action.wire_keepalive.ttl_ms;
+        if (ttl_ms == 0 or ttl_ms > record.ttl_ms) return error.InvalidSqlConnection;
+        if (next.expires_at_ms -| now_ms > ttl_ms / 2) return 0;
+        next.expires_at_ms = now_ms +| ttl_ms;
         const raw = try txn.get(directory_key);
         var directory = try std.json.parseFromSlice(Directory, alloc, raw, .{ .allocate = .alloc_always });
         defer directory.deinit();
@@ -1071,15 +1081,19 @@ test "pgwire notifications renew only the live socket epoch without changing SQL
     const id: [32]u8 = @splat('a');
     const epoch: [16]u8 = @splat(7);
     _ = try mutate(&store, .{ .create = .{ .id = id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = record.ttl_ms, .wire_epoch = epoch, .database = "main", .namespace = "public" } }, "alice", 7, 0);
-    try std.testing.expectError(error.SqlConnectionChanged, keepWireAlive(&store, a, id, "alice", 7, @splat(8), record.ttl_ms / 2));
-    try keepWireAlive(&store, a, id, "alice", 7, epoch, record.ttl_ms / 2);
+    try std.testing.expectError(error.SqlConnectionChanged, keepWireAlive(&store, a, id, "alice", 7, @splat(8), record.ttl_ms / 2, null));
+    try keepWireAlive(&store, a, id, "alice", 7, epoch, record.ttl_ms / 2, null);
     var current = try load(&store, a, id, "alice", 7, record.ttl_ms + 1);
     defer current.deinit();
     try std.testing.expectEqual(record.ttl_ms + record.ttl_ms / 2, current.value.expires_at_ms);
     try std.testing.expectEqual(@as(u64, 1), current.value.revision);
     try std.testing.expectEqual(@as(u64, 1), current.value.generation);
-    try keepWireAlive(&store, a, id, "alice", 7, epoch, current.value.expires_at_ms + 1);
-    try std.testing.expectError(error.SqlConnectionNotFound, keepWireAlive(&store, a, id, "bob", 7, epoch, record.ttl_ms));
+    try keepWireAlive(&store, a, id, "alice", 7, epoch, current.value.expires_at_ms + 1, std.time.ns_per_min);
+    var renewed = try load(&store, a, id, "alice", 7, current.value.expires_at_ms + 2);
+    defer renewed.deinit();
+    try std.testing.expectEqual(current.value.expires_at_ms + 1 + std.time.ms_per_min, renewed.value.expires_at_ms);
+    try std.testing.expectEqual(record.ttl_ms, wireTtlMs(2 * std.time.ns_per_hour));
+    try std.testing.expectError(error.SqlConnectionNotFound, keepWireAlive(&store, a, id, "bob", 7, epoch, record.ttl_ms, null));
 }
 
 test "HTTP connection publishes terminal detachment once across lost replies and cold replay without releasing a successor" {

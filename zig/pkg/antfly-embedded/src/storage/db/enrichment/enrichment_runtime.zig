@@ -206,6 +206,8 @@ pub const Config = struct {
     /// runtimes replace this with their backend executor during `init` so
     /// remote fetches share lifecycle, cancellation, and scheduling policy.
     io: ?Io = null,
+    /// Runtime-owned object-store connections shared by its document fetches.
+    connections: ?*scraping.ConnectionCache = null,
     /// Runtime-owned cancellation propagated through template remote I/O and
     /// provider calls. Set by `start`; callers do not configure this directly.
     cancellation: CancellationToken = .none,
@@ -4397,8 +4399,8 @@ const ScopedReplay = struct {
                 }
                 return err;
             };
-            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key={s} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
-                event.document.slice(),                                        event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
+            for (self.retry_events.items) |event| std.log.info("extraction reprocess deferred doc_key_bytes={d} artifact={s} accepted_sequence={d} retry_at_ms={d} stage={s} error={s}", .{
+                event.document.slice().len,                                    event.artifact.slice(), event.sequence, event.observation.retry_at_ms, @tagName(event.observation.stage orelse .enrichment),
                 if (event.observation.error_code) |code| code.slice() else "",
             });
             clearReprocessRetryEvents(runtime.alloc, &self.retry_events);
@@ -4659,7 +4661,7 @@ fn workerLoopRetryScopeIfAllowed(runtime: *EnrichmentRuntime, err: anyerror) ?Wo
     // bad source can stop every sibling index before the next pass parks that
     // source in the repair ledger. Errors without that one-shot authorization
     // are pipeline failures and retain the generation-wide no-progress cap.
-    const request_owned = runtime.retry_error_has_request_identity and
+    const request_owned = !requiresPipelineRetry(err) and runtime.retry_error_has_request_identity and
         runtime.active_failure_fingerprint != 0;
     runtime.retry_error_has_request_identity = false;
     if (request_owned) {
@@ -4785,10 +4787,93 @@ fn isEnrichmentProgressPending(err: anyerror) bool {
     return err == error.EnrichmentSourceChanged or err == error.IntentConflict or err == error.ArtifactPublicationPending or isGraphRecoveryPending(err);
 }
 
+// A voter can lose its work lease between dependency registration and
+// publication. Keep the replay cursor pinned and apply the bounded pipeline
+// budget even if an earlier request left a retry authorization behind.
+fn requiresPipelineRetry(err: anyerror) bool {
+    return err == error.ArtifactCatalogDrift or err == error.ContextDependencyNotOwner or err == error.NotLeader;
+}
+
 fn isEnrichmentControlError(err: anyerror) bool {
+    // A producer can observe the new local plan before its ordered catalog
+    // activates. Let handleWorkerLoopError verify that transition. Parking
+    // drift as a document failure would poison every downstream producer.
+    if (requiresPipelineRetry(err)) return true;
     return err == error.EnrichmentRetryAborted or err == error.Cancelled or err == error.Canceled or
         err == error.EnrichmentWaitCanceled or err == error.EnrichmentWaitTimeout or
         err == error.EnrichmentRetryInProgress or err == error.UncancellableInferenceProvider or isEnrichmentProgressPending(err);
+}
+
+test "enrichment voter handoff cannot park a document or bypass the pipeline retry cap" {
+    for ([_]anyerror{ error.ContextDependencyNotOwner, error.NotLeader }) |err| {
+        var runtime = EnrichmentRuntime{
+            .alloc = std.testing.allocator,
+            .io_impl = null,
+            .store = undefined,
+            .owns_store = false,
+            .change_journal = undefined,
+            .replay_source = undefined,
+            .index_manager = undefined,
+            .write_ctx = undefined,
+            .write_fn = undefined,
+            .notify_ctx = undefined,
+            .notify_fn = undefined,
+            .config = .{ .worker_retry_max_attempts = 2 },
+            .ownership = undefined,
+        };
+        var scope = FailureScope{};
+        scope.enter(101);
+        runtime.active_failure_fingerprint = 101;
+        runtime.retry_error_has_request_identity = true;
+        try std.testing.expectEqual(EnrichmentErrorDisposition.retryable_request, enrichmentErrorDisposition(err));
+        try std.testing.expectEqual(err, FailureScope.assetPublicationFailure(&scope, err));
+        try std.testing.expect(!scope.publication_failed);
+        try std.testing.expect(try scope.shouldYield(&runtime, err));
+        try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, err).?);
+        try std.testing.expect(!runtime.retry_error_has_request_identity);
+        runtime.consecutive_retry_count = 1;
+        try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, err));
+    }
+    try std.testing.expect(!isEnrichmentControlError(error.StoredDestinationAuthorizationRevoked));
+}
+
+test "enrichment catalog drift never spends a document retry or parks its consumers" {
+    var runtime = EnrichmentRuntime{
+        .alloc = std.testing.allocator,
+        .io_impl = null,
+        .store = undefined,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = undefined,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{ .worker_retry_max_attempts = 2 },
+        .ownership = undefined,
+    };
+    const drift = error.ArtifactCatalogDrift;
+    runtime.active_failure_fingerprint = 101;
+    runtime.retry_failure_fingerprint = 101;
+    runtime.retry_failure_count = 1;
+    var scope = FailureScope{};
+    scope.enter(101);
+    try std.testing.expect(!try scope.shouldYield(&runtime, error.EmbedRateLimited));
+    try std.testing.expect(try scope.shouldYield(&runtime, drift));
+    try std.testing.expect(shouldYieldRequestErrorFor(&runtime, 101, drift));
+    try std.testing.expect(shouldYieldRequestError(&runtime, drift));
+
+    // Only confirmed catalog convergence is a publication wait. An
+    // unexplained mismatch still hits the bounded pipeline supervisor,
+    // even when a preceding provider left a request authorization behind.
+    runtime.retry_error_has_request_identity = true;
+    try std.testing.expect(!isEnrichmentProgressPending(drift));
+    try std.testing.expectEqual(WorkerRetryScope.pipeline, workerLoopRetryScopeIfAllowed(&runtime, drift).?);
+    try std.testing.expect(!runtime.retry_error_has_request_identity);
+    runtime.consecutive_retry_count = 1;
+    try std.testing.expect(!workerLoopRetryBudgetAllowsYield(&runtime, drift));
+    try std.testing.expect(workerLoopRetryBudgetAllowsYield(&runtime, error.ArtifactPublicationPending));
 }
 
 test "commit requirements prepared sources defer background publication without terminal failure" {
@@ -9613,6 +9698,8 @@ const UnsupportedEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -10172,6 +10259,8 @@ const PlatformEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -10405,6 +10494,12 @@ const PlatformEnrichmentRuntime = struct {
         // allocations without releasing another worker's durable lease.
         errdefer runtime.ownership.deinitPreserveLease(alloc);
         if (config.recovery_only) return runtime;
+        if (runtime.config.io) |io| {
+            const connections = try alloc.create(scraping.ConnectionCache);
+            connections.* = .init(io);
+            runtime.config.connections = connections;
+        }
+        errdefer destroyConnections(&runtime);
         if (borrowed_io != null)
             runtime.publication_flights.cleanup_owner = .{ .backend = backend_runtime, .id = try backend_runtime.allocOwnerId() };
         errdefer runtime.publication_flights.deinit(alloc);
@@ -10449,6 +10544,7 @@ const PlatformEnrichmentRuntime = struct {
         self.publication_flights.deinit(self.alloc);
         self.ownership.deinit(self.alloc);
         if (self.owns_store) self.store.deinit();
+        destroyConnections(self);
         releaseConfigProviders(self.alloc, &self.config);
         self.* = undefined;
     }
@@ -11987,7 +12083,24 @@ test "post-provider caller deadline records a metric without changing admission"
 
 const FailedReplay = struct { generation: u64, through: u64 };
 
-fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, err: anyerror, failed: ?FailedReplay) void {
+// Ordered reconciliation changes physical indexes before the declaration
+// commits. Check only on drift and only at the worker boundary. A mismatch
+// never permits an output, advances the cursor or changes apply validation.
+fn awaitingProducerCatalog(runtime: *EnrichmentRuntime) !bool {
+    if (runtime.artifact_publication_dispatcher == null) return false;
+    var read = try runtime.store.beginRead();
+    defer read.abort();
+    const active = (try ordered_publication.authority(&read)) orelse return false;
+    var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    return @import("../artifact_inventory.zig").producerCatalogPending(runtime.alloc, &read, active, plan.plan());
+}
+
+fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, cause: anyerror, failed: ?FailedReplay) void {
+    const err: anyerror = if (cause == error.ArtifactCatalogDrift and (awaitingProducerCatalog(runtime) catch false))
+        error.ArtifactPublicationPending
+    else
+        cause;
     if (err == error.EnrichmentRetryAborted and runtimeShuttingDown(runtime)) return;
     if (enrichmentErrorDisposition(err) == .retryable_request) {
         if (workerLoopRetryScopeIfAllowed(runtime, err)) |scope| {
@@ -12327,7 +12440,7 @@ fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*Gene
     proof: ?MediaFailureProof = null,
     unpublished_children: []const []const u8 = &.{},
 }) !void {
-    std.log.warn("enrichment request failed index={s} artifact={s} doc_key={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key[0..@min(request.doc_key.len, 256)], request.doc_key.len, error_name });
+    std.log.warn("enrichment request failed index={s} artifact={s} doc_key_bytes={d}: {s}", .{ request.index_name, requestEmbeddingName(request), request.doc_key.len, error_name });
     const owned_indexes = if (runtime.coverage_apply_mutex != null)
         try affectedIndexesForOutputsAlloc(runtime, request, details.unpublished_children)
     else
@@ -12803,6 +12916,54 @@ fn workerRetryDelayAssumeLocked(runtime: *EnrichmentRuntime) u64 {
     return if (new_work) 0 else runtime.next_retry_at_ms -| runtime.clock.nowRealtimeMs();
 }
 
+fn destroyConnections(runtime: *EnrichmentRuntime) void {
+    const connections = runtime.config.connections orelse return;
+    runtime.config.connections = null;
+    connections.deinit();
+    runtime.alloc.destroy(connections);
+}
+
+/// Close stale connections of an idle runtime, and wake again for the rest.
+fn idleWakeMs(runtime: *EnrichmentRuntime, scheduled_ms: ?u64) ?u64 {
+    const connections = runtime.config.connections orelse return scheduled_ms;
+    const due_ns = connections.trim() orelse return scheduled_ms;
+    const due_ms = due_ns / std.time.ns_per_ms + 1;
+    return @min(scheduled_ms orelse due_ms, due_ms);
+}
+
+/// Leaves one idle connection behind.
+fn cacheTestConnection(alloc: Allocator, io: std.Io, connections: *scraping.ConnectionCache) !void {
+    const Server = struct {
+        fn answer(server_io: std.Io, listener: *std.Io.net.Server) !void {
+            const stream = try listener.accept(server_io);
+            defer stream.close(server_io);
+            var read_buffer: [4096]u8 = undefined;
+            var write_buffer: [256]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buffer);
+            var writer = stream.writer(server_io, &write_buffer);
+            while ((try reader.interface.takeDelimiterInclusive('\n')).len != 2) {}
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndata");
+            try writer.interface.flush();
+        }
+    };
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var answer = try io.concurrent(Server.answer, .{ io, &listener });
+    defer answer.cancel(io) catch {};
+    const endpoint = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer alloc.free(endpoint);
+    var content = try scraping.downloadContentAllocWithContext(
+        alloc,
+        .{ .io = io, .connections = connections },
+        "s3://bucket/doc.txt",
+        &.{ .block_private_ips = false },
+        &.{ .endpoint = endpoint, .access_key_id = @constCast("id"), .secret_access_key = @constCast("key") },
+    );
+    content.deinit(alloc);
+    try std.testing.expectEqual(1, connections.idle_len);
+}
+
 fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
     if (runtime.shutdown_requested.load(.acquire)) return null;
     maintainIndexDocumentCheckpoints(runtime) catch |err| {
@@ -12821,7 +12982,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
         runtime.mutex.unlock(io);
         const refreshed = refreshReplayAuthority(runtime, cut, null, .status) catch |err| {
             const backoff_ms: u64 = if (err == RuntimeError.EnrichmentRetryInProgress) 1_000 else parked_authority_check_ms;
-            return if (retry_at_ms) |at| @min(backoff_ms, at -| runtime.clock.nowRealtimeMs()) else backoff_ms;
+            return idleWakeMs(runtime, if (retry_at_ms) |at| @min(backoff_ms, at -| runtime.clock.nowRealtimeMs()) else backoff_ms);
         };
         if (refreshed.reconciled) return 0;
         runtime.mutex.lockUncancelable(io);
@@ -12831,7 +12992,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
         (runtime.target_sequence <= runtime.applied_sequence and !runtime.retrying and !runtime.graph_stage_recovery_pending))
     {
         runtime.mutex.unlock(io);
-        return if (shutting_down) null else if (runtime.document_checkpoint_gc_pending.load(.acquire)) 1000 else if (verify_parked or runtime.document_checkpoints_present.load(.acquire)) parked_authority_check_ms else null;
+        return if (shutting_down) null else idleWakeMs(runtime, if (runtime.document_checkpoint_gc_pending.load(.acquire)) 1000 else if (verify_parked or runtime.document_checkpoints_present.load(.acquire)) parked_authority_check_ms else null);
     }
     if (runtime.replay_pass_active) {
         runtime.mutex.unlock(io);
@@ -12842,7 +13003,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
     runtime.mutex.unlock(io);
     // Bound scheduler wakeups, never the persisted request deadline. This
     // also keeps overflow-sized Retry-After values out of duration casts.
-    if (delay > 0) return @min(delay, transient_worker_retry_max_sleep_ms);
+    if (delay > 0) return idleWakeMs(runtime, @min(delay, transient_worker_retry_max_sleep_ms));
     runForegroundCatchUpPass(runtime, io, target) catch |err| {
         if (err == error.EnrichmentReplayAuthorityBusy) return authority_retry_max_ms;
     };
@@ -17139,7 +17300,7 @@ const DocumentPreparationPipeline = struct {
             const producer = scopedAssetProducer(&self.context, self.producer.withInvocationContext(context), &cancellation);
             const a = self.allocator();
             try checkCancellation(self);
-            var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
+            var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, self.context.config.connections, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
             fetch_config.deadline_ns = producer.invocation_context.deadline_ns;
             const fetched = try self.cache.fetchControlled(self.source_url, if (self.config.credentials.len > 0) self.config.credentials else null, fetch_config, producer.invocation_context.cancellation);
             self.source = switch (fetched) {
@@ -20586,7 +20747,7 @@ fn processAsset(
         // leaves untouched: bind the publication to the rendered context so
         // a different context is a distinct, publishable input.
         if (context_publish) |publish| {
-            token.execution_identity = contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
+            token.execution_identity = context_dependency_store.contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
             token.execution_bound = true;
         }
         const settled = settled: {
@@ -20798,21 +20959,9 @@ const ContextDependencyFence = struct {
     artifact: []const u8,
     publish: *const ContextPublish,
     new_version: bool,
+    output_digest: ?[32]u8 = null,
     producer_recipe: ?[32]u8 = null,
 };
-
-/// Register-before-read capture. Returns null when the request already
-/// recorded an explicit failure (budget overflow, missing required input).
-/// Ordered publication identity of a context-source dependent built from
-/// context with this rendered fingerprint.
-fn contextExecutionIdentity(fingerprint: *const enrichment_context_sources.Digest) [32]u8 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly-context-sources-execution-v1\x00");
-    hash.update(fingerprint);
-    var out: [32]u8 = undefined;
-    hash.final(&out);
-    return out;
-}
 
 // A pinned route owns the parsed declaration on the normal path. An
 // ordered, legacy or ad hoc request can supply its own declaration.
@@ -20826,6 +20975,7 @@ fn contextPlan(arena: *std.heap.ArenaAllocator, scratch: Allocator, pinned: ?*co
     };
 }
 
+/// Register before reading and return null if a failure is already recorded.
 fn captureContextSources(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -20854,6 +21004,9 @@ fn captureContextSources(
     defer alloc.free(tuples);
     var capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
     const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+    const limits: context_resolution.Limits = .{
+        .capture_document_rows = reader.capture_document_rows and runtime.index_manager.context_committer == null,
+    };
     // Traversal discovers subscriptions only while reading (graph nodes and
     // members, top-N boundaries). Register what was discovered, then re-read
     // and require an identical result: any change between the first read
@@ -20861,7 +21014,7 @@ fn captureContextSources(
     // change finds the registration and advances the fenced generation.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
             error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding, error.ContextGraphUnavailable, error.ContextSearchUnavailable => {
                 recordContextFailure(runtime, request, artifact_name, capture, tuples, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
                 recordIsolatedRequestErrorNamed(runtime, window, request, @errorName(err), scope.attemptNumber(runtime)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -20879,7 +21032,7 @@ fn captureContextSources(
             const merged = try enrichment_context_sources.unionTuplesAlloc(alloc, tuples, resolution.tuples);
             defer alloc.free(merged);
             capture = registerContextDependencies(runtime, request.doc_key, artifact_name, merged, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
-            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
                 error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding => continue,
                 else => return err,
             };
@@ -20973,19 +21126,21 @@ fn recordContextFailure(
 /// Publish captured dependencies inside the caller's guarded batch. A
 /// superseded generation means an input changed after the context read; the
 /// invalidation already re-queued the document, so this output must not land.
-fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence) !void {
+fn planContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence, plan: *context_dependency_store.Plan) !void {
     var txn_reader = context_dependency_store.TxnReader(@TypeOf(batch.*)){ .txn = batch };
-    var plan = context_dependency_store.Plan.init(runtime.alloc);
-    defer plan.deinit();
     const resolution = &dependency.publish.resolution;
     var recipe_hex: [64]u8 = undefined;
     const recipe = if (dependency.producer_recipe) |r| std.fmt.bufPrint(&recipe_hex, "{x}", .{&r}) catch unreachable else "";
-    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), &plan, doc_key, dependency.artifact, .{
+    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), plan, doc_key, dependency.artifact, .{
         .capture = dependency.publish.capture,
         .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
         .producer_recipe = recipe,
+        .output_digest = dependency.output_digest,
+        .record_publication_audience = dependency.output_digest != null,
         .published_at_ms = @intCast(@divTrunc(runtime.clock.nowRealtimeNs(), std.time.ns_per_ms)),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -20997,7 +21152,6 @@ fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: 
         error.DependencyGenerationSuperseded => return error.EnrichmentSourceChanged,
         else => return err,
     };
-    try context_dependency_store.applyPlanToTxn(batch, &plan);
 }
 
 /// Publish dependency state for an output reused as is (the rendered
@@ -21047,6 +21201,9 @@ fn recordContextPublishIntent(runtime: *EnrichmentRuntime, doc_key: []const u8, 
         .tuples = resolution.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
+        .record_publication_audience = resolution.inherited_source_table_ids.len != 0 or context_dependency_store.hasRowDigests(resolution.inputs),
         .published_at_ms = @intCast(now_ms),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -23093,12 +23250,33 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .catalog_generation = publication.generation(), .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .upstream_proof = item.upstream_proof, .prior_receipt = item.prior_receipt, .inventory = item.inventory, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    const published = publishLocalAsset(runtime, writes.items, validated, publication.projection.text_indexes, .{
+        .catalog_generation = publication.generation(),
+        .doc_key = item.request.doc_key,
+        .digest = sourceRecordDigest(item.raw_doc),
+        .artifact_key = item.artifact_key,
+        .artifact_fence = item.artifact_fence,
+        .upstream_name = item.request.upstream_artifact_name,
+        .upstream_digest = item.upstream_digest,
+        .upstream_proof = item.upstream_proof,
+        .prior_receipt = item.prior_receipt,
+        .inventory = item.inventory,
+        .producer_name = requestArtifactName(item.request),
+        .producer_recipe = producer_recipe,
+        .dependency = if (item.context_publish) |publish| .{
+            .artifact = requestArtifactName(item.request),
+            .publish = publish,
+            .new_version = true,
+            .producer_recipe = producer_recipe,
+            .output_digest = local.outputDigest(&receipt),
+        } else null,
+    }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
 
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
-
-    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
+    if (!published) {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
+        try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, publication.projection.text_indexes);
+    }
     try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
     try publication.queue(runtime, window, item.request, .produced);
@@ -23188,6 +23366,12 @@ const UnitChunkPlan = struct {
 };
 
 const ExtractionReprocess = struct {
+    // Review continues an interrupted grounding pass. Only a metadata
+    // repair is forbidden to consult or replace the literal transcript.
+    fn needsLiteralReference(self: @This(), config: document_extraction_mod.Config) bool {
+        return !self.digest_only and (config.preserve_from.len != 0 or config.compare_with.len != 0);
+    }
+
     // Even an all-failed publication can contain searchable native text.
     fn retryLiteralPages(self: @This(), config: document_extraction_mod.Config, published: extraction_completion.Snapshot) bool {
         return self.only_incomplete and !self.digest_only and !self.review_only and published.failed_ocr != 0 and config.ocr_mode != .visual_descriptions;
@@ -23673,7 +23857,7 @@ fn skipRuntimeDocumentExtractionByFingerprint(
 
 const RepairPublication = @import("document_unit_payload.zig").RepairPublication;
 
-fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication) !void {
+fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink, repair_publication: ?RepairPublication, token: ?*const @import("../artifact_producer_context.zig").Token) !void {
     const inventory = try std.json.parseFromSlice(struct { unit_descriptors: []const DocumentExtractionUnitDescriptor }, a, state, .{ .ignore_unknown_fields = true });
     defer inventory.deinit();
     try sink.on_begin(sink.ptr, info);
@@ -23681,7 +23865,7 @@ fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []
         var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return error.InvalidDocumentExtractionState;
         defer ref.deinit(a);
         if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc_key) or !std.mem.eql(u8, ref.name, artifact)) return error.InvalidDocumentExtractionState;
-        const bytes = (try storeGetOptionalWithAllocator(runtime, a, descriptor.key, false)) orelse return error.InvalidDocumentExtractionState;
+        const bytes = if (token) |captured| try readOrderedExtractionUnit(runtime, a, captured, descriptor.key) else (try storeGetOptionalWithAllocator(runtime, a, descriptor.key, false)) orelse return error.InvalidDocumentExtractionState;
         defer a.free(bytes);
         var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint, .repair_publication = repair_publication });
         defer saved.deinit();
@@ -23871,8 +24055,8 @@ fn processDocumentExtractionAsset(
     // change triggered zero of these, the same way skip_by_hash_count
     // confirms the skip path did fire, without adding a new stats field to
     // the table status aggregation pipeline for a one-off verification.
-    std.log.info("document extraction fetching source: doc_key={s} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d} catalog_epoch={d}", .{
-        request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence, if (ordered) |token| token.epoch else 0,
+    std.log.info("document extraction fetching source: doc_key_bytes={d} artifact={s} replay_sequence={d} generation={d} reprocess={} accepted_sequence={d} catalog_epoch={d}", .{
+        request.doc_key.len, artifact_name, request.sequence, to_generation, force_reprocess, reprocess.sequence, if (ordered) |token| token.epoch else 0,
     });
     var resource_tracker = RuntimeDocumentExtractionResourceTracker.init(runtime);
     defer resource_tracker.deinit();
@@ -24158,7 +24342,7 @@ fn processDocumentExtractionAsset(
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
-    const compare_pdf = preserve_publication and same_pdf;
+    const compare_pdf = preserve_publication and same_pdf and !repair_retained;
     if (compare_pdf and (!source_is_pdf or published.pdf_sha256 == null or existing_state == null or
         !std.mem.eql(u8, prior._parent_doc_key, request.doc_key) or !std.mem.eql(u8, prior._artifact_name, artifact_name) or
         !try resumablePdfState(collection_alloc, existing_state.?, prior.source_fingerprint))) return error.OcrEvidenceRegression;
@@ -24171,7 +24355,27 @@ fn processDocumentExtractionAsset(
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
     if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
         return error.OcrResumeRequiresFullReprocess;
+    const load_references = source_is_pdf and reprocess.needsLiteralReference(config) and !repair_retained and retained_route == null;
+    var reference = if (load_references and config.preserve_from.len != 0)
+        try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, config.preserve_from, source_url, pdf_sha256)
+    else
+        null;
+    defer if (reference) |*ref| ref.deinit(collection_alloc);
+    // Witnesses can veto acceptance, never supply text. Pin all manifests
+    // before extraction. No document-sized buffers of witness bodies.
+    var witnesses: [document_extraction_mod.Config.max_comparisons]LiteralReference = undefined;
+    var pinned: usize = 0;
+    defer for (witnesses[0..pinned]) |*ref| ref.deinit(collection_alloc);
+    if (load_references) {
+        if (config.compare_with.len > witnesses.len) return error.InvalidDocumentExtractionConfig;
+        for (config.compare_with) |name| {
+            witnesses[pinned] = try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, name, source_url, pdf_sha256);
+            pinned += 1;
+        }
+    }
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .literal_reference = if (reference) |*ref| ref else null,
+        .literal_witnesses = witnesses[0..pinned],
         .review_selection_version = published.review_selection_version,
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
@@ -24213,7 +24417,13 @@ fn processDocumentExtractionAsset(
     var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
     defer collect_ctx.overlays.deinit(collection_alloc);
+    defer collect_ctx.reviewed_pages.deinit(collection_alloc);
     for (repair_pages) |*page| {
+        if (page.transcript) |change| {
+            if (compare_pdf) try collect_ctx.reviewed_pages.put(collection_alloc, change.page, change);
+            if (!repair_retained or change.generation != from_generation) continue;
+            if (!std.mem.eql(u8, change.pdf_sha256, &pdf_sha256)) return error.ArtifactSeedNotAccepted;
+        }
         if (page.review) |review| {
             if (!repair_retained) {
                 if (std.mem.eql(u8, review.pdf_sha256, &pdf_sha256) and review.fragments.len != 0) try collect_ctx.overlays.put(collection_alloc, page.page_number.?, page);
@@ -24238,7 +24448,7 @@ fn processDocumentExtractionAsset(
         .owner = preparedSourceOwnerProbe(&inspection_owner),
     };
     const extraction_result = if (retained_route) |route|
-        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink, repair_publication)
+        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, repaired_sink, repair_publication, ordered)
     else if (prepared_pdf_source) |source| pdf: {
         prepared_pdf_session = document_extraction_mod.PdfRenderSession.initFromFrozen(
             document_extraction_alloc,
@@ -24591,8 +24801,8 @@ fn processDocumentExtractionAsset(
     };
     publication_result catch |err| {
         if (reprocess.sequence != 0)
-            std.log.warn("extraction reprocess publication interrupted doc_key={s} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
-                request.doc_key[0..@min(request.doc_key.len, 256)], artifact_name, reprocess.sequence, request.sequence, @errorName(err),
+            std.log.warn("extraction reprocess publication interrupted doc_key_bytes={d} artifact={s} accepted_sequence={d} replay_sequence={d} error={s}", .{
+                request.doc_key.len, artifact_name, reprocess.sequence, request.sequence, @errorName(err),
             });
         return err;
     };
@@ -26752,9 +26962,9 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             }
             var route = recoveryRoute(config, unit.*) orelse continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
-            var calls: u8 = 0;
+            var progress: RecoveryProgress = .{};
             const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (!document_extraction_mod.validRecoveryGeometry(unit.*)) .unsupported_geometry else if (needsRecoveryReference(route, unit.*)) .missing_reference else outcome: {
-                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &calls, &route) catch |err| {
+                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &progress, &route) catch |err| {
                     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
                     const cause = if (err == error.OutOfMemory) cause: {
                         if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
@@ -26770,8 +26980,8 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
                     break :outcome .{ .failed = cause };
                 };
             };
+            const calls = if (progress.calls == 0) 0 else progress.calls + offset;
             if (calls != 0) {
-                calls += offset;
                 const model = if (config.ocr_recovery_model.len != 0) config.ocr_recovery_model else config.ocr_model;
                 unit.ocr_recovery = document_extraction_mod.Recovery.init(model, calls, route, switch (outcome) {
                     .failed => .failed,
@@ -26785,10 +26995,10 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             // terminal barcode disagreement marker used by pageQuality.
             if (outcome != .recovered and !(outcome == .review_only and route == .photo)) {
                 const warning = unit.extraction_warning orelse "";
-                const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}; region_calls={d}", .{ warning, switch (outcome) {
+                const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}{s}; region_calls={d}", .{ warning, switch (outcome) {
                     .failed => |cause| if (cause == error.ReadOutputTruncated) "output_limit" else @errorName(cause),
                     else => @tagName(outcome),
-                }, calls });
+                }, progress.preflightMarker(outcome), calls });
                 if (unit.extraction_warning) |owned| alloc.free(owned);
                 unit.extraction_warning = annotated;
             }
@@ -26885,7 +27095,7 @@ fn canReviewDetected(config: document_extraction_mod.Config, saved: document_ext
     } else {
         if (document_extraction_mod.hasGroundedCandidate(saved)) return false;
         if (document_extraction_mod.RecoveryDiagnostic.parse(saved.extraction_warning orelse "")) |prior| {
-            if (prior.calls != 0) return false;
+            if (prior.calls != 0 or prior.terminalSkip()) return false;
         }
     }
     const route = recoveryRoute(config, primary) orelse return false;
@@ -27065,17 +27275,23 @@ fn cropStampRejection(stamp: []const u8, line: []const u8) ?RegionRecoveryOutcom
 }
 
 fn retainDetectedReview(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, line: []const u8, model: []const u8) !RegionRecoveryOutcome {
+    return retainDetectedDetail(alloc, work, unit, box, line, model, null);
+}
+fn retainDetectedDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail) !RegionRecoveryOutcome {
     if (line.len > 8192) return .output_limit;
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
     if (pdf_evidence.hasFigure(line)) return .generated_description;
     if (pdf_evidence.nativeStamp(unit.text)) |stamp| {
         if (cropStampRejection(stamp, line)) |rejection| return rejection;
     } else if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
-    try grounded_page.addReview(alloc, work, unit, box, line, model);
+    try grounded_page.addDetail(alloc, work, unit, box, line, model, detail_info);
     return .review_only;
 }
 
 fn retainPlainReview(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, model: []const u8) !RegionRecoveryOutcome {
+    return retainPlainDetail(alloc, work, unit, line, model, null, null);
+}
+fn retainPlainDetail(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, model: []const u8, detail_info: ?grounded_page.Detail, evidence_box: ?[4]f64) !RegionRecoveryOutcome {
     if (line.len > 8192) return .output_limit;
     const before = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
@@ -27085,7 +27301,7 @@ fn retainPlainReview(alloc: Allocator, work: Allocator, unit: *document_extracti
     if (std.mem.eql(u8, line, before)) return .unchanged_text;
     const width = unit.ocr_rendered_width orelse return .unsupported_geometry;
     const height = unit.ocr_rendered_height orelse return .unsupported_geometry;
-    try grounded_page.addReview(alloc, work, unit, .{ 0, 0, @floatFromInt(width), @floatFromInt(height) }, line, model);
+    try grounded_page.addDetail(alloc, work, unit, evidence_box orelse .{ 0, 0, @floatFromInt(width), @floatFromInt(height) }, line, model, detail_info);
     return .review_only;
 }
 
@@ -27110,6 +27326,59 @@ test "content aware OCR limits the final photo and detector route only" {
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
+// A tightly cropped photograph can look like a figure to a reader that
+// transcribes the label with the surrounding page in view. Only retry an
+// inconclusive localized read. Never override an identifier disagreement,
+// retry a provider failure here, or publish the alternate as literal text.
+fn needsPageContext(localized: bool, result: RegionRecoveryOutcome, calls: u8, limit: u8) bool {
+    if (!localized or calls != 1 or limit < 2) return false;
+    return switch (result) {
+        .generated_description, .empty_band_result, .footer_echo, .unchanged_text => true,
+        else => false,
+    };
+}
+
+test "content aware OCR bounds contextual recovery to an inconclusive label crop" {
+    try std.testing.expect(needsPageContext(true, .generated_description, 1, 2));
+    try std.testing.expect(needsPageContext(true, .footer_echo, 1, 2));
+    try std.testing.expect(!needsPageContext(false, .generated_description, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .empty_band_result, 1, 1));
+    try std.testing.expect(!needsPageContext(true, .review_only, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .reference_mismatch, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .{ .failed = error.Timeout }, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .footer_echo, 2, 4));
+}
+
+// Distinguish an interrupted invocation from a failure while preparing
+// the next view. A failed preflight has no new call to repeat. A retry
+// with zero calls keeps the previous receipt in reviewPage.
+const RecoveryProgress = struct {
+    calls: u8 = 0,
+    invoking: bool = false,
+
+    fn preflightMarker(self: @This(), outcome: RegionRecoveryOutcome) []const u8 {
+        if (self.invoking or self.calls == 0 or outcome != .failed or outcome.failed == error.RecoveryWindowElapsed) return "";
+        return "; region_preflight=true";
+    }
+};
+
+test "content aware OCR resumes after the last completed crop on preflight failure" {
+    var progress = RecoveryProgress{};
+    const failure: RegionRecoveryOutcome = .{ .failed = error.InferenceCapacityUnavailable };
+    try std.testing.expectEqualStrings("", progress.preflightMarker(failure));
+    progress.calls = 1;
+    const a = std.testing.allocator;
+    const warning = try std.fmt.allocPrint(a, "; region_recovery={s}{s}; region_calls={d}", .{ @errorName(failure.failed), progress.preflightMarker(failure), progress.calls });
+    defer a.free(warning);
+    try std.testing.expectEqual(@as(?u8, 1), retryRegion(warning, 1));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion(warning, 2));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion("; region_recovery=Timeout; region_preflight=true; region_calls=1x", 1));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion("; region_recovery=BadRequest; region_preflight=true; region_calls=1", 1));
+    progress.invoking = true;
+    try std.testing.expectEqualStrings("", progress.preflightMarker(failure));
+    try std.testing.expectEqual(@as(?u8, 0), retryRegion("; region_recovery=InferenceCapacityUnavailable; region_calls=1", 1));
+}
+
 fn recoverTruncatedPdfPage(
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
@@ -27124,8 +27393,40 @@ fn recoverTruncatedPdfPage(
     unit: *document_extraction_mod.Unit,
     limit: u8,
     offset: u8,
-    calls: *u8,
+    progress: *RecoveryProgress,
     route: *@FieldType(document_extraction_mod.Recovery, "route"),
+) !RegionRecoveryOutcome {
+    const contextual = route.* == .quality_retry and config.recovery_render != null and
+        plainReview(config, unit.*) and document_extraction_mod.footerIdentifier(unit.text);
+    var localized = false;
+    if (!contextual or offset == 0) {
+        const result = try readRecoveryView(runtime, alloc, work, producer, coordinator, config, base_policy, source_bytes, fingerprint, content_type, unit, limit, offset, progress, route, &localized);
+        if (!needsPageContext(localized, result, progress.calls, limit)) return result;
+    } else if (offset != 1 or limit < 2) return .unsupported_geometry;
+    // The crop lease and high-resolution raster are released before a
+    // second render. Retry a failed second slot directly at baseline scale.
+    var original = config;
+    original.recovery_render = null;
+    return readRecoveryView(runtime, alloc, work, producer, coordinator, original, base_policy, source_bytes, fingerprint, content_type, unit, 1, 0, progress, route, &localized);
+}
+
+fn readRecoveryView(
+    runtime: *EnrichmentRuntime,
+    alloc: Allocator,
+    work: Allocator,
+    producer: asset_producer_mod.Producer,
+    coordinator: *RuntimePdfOcrCoordinator,
+    config: document_extraction_mod.Config,
+    base_policy: GeneratedTextBatchPolicy,
+    source_bytes: []const u8,
+    fingerprint: []const u8,
+    content_type: []const u8,
+    unit: *document_extraction_mod.Unit,
+    limit: u8,
+    offset: u8,
+    progress: *RecoveryProgress,
+    route: *@FieldType(document_extraction_mod.Recovery, "route"),
+    used_localized: *bool,
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
     const plain = route.* == .quality_retry and plainReview(config, unit.*);
@@ -27192,6 +27493,19 @@ fn recoverTruncatedPdfPage(
     var stop = std.atomic.Value(bool).init(false);
     // Respect explicit sampling. On an automatic retry use PDF interpolation
     // so smoothing cannot manufacture marks between a rule and its cells.
+    // Use a single admitted render. Only review suggestions can use
+    // different geometry. Never change the primary grounding frame.
+    const enhanced = config.recovery_render != null and (plain or route.* == .detected);
+    if (enhanced) {
+        const preset = config.recovery_render.?;
+        recovery_config.ocr_render_dpi = preset.dpi;
+        recovery_config.ocr_max_rendered_dimension = preset.dimension;
+        recovery_config.ocr_max_rendered_pixels = preset.pixels;
+        recovery_config.ocr_render_resolution = preset.resolution;
+        recovery_config.ocr_render_sampling = if (preset.sampling == .auto) .pdf else preset.sampling;
+        policy.preferred_image_width = null;
+        policy.preferred_image_height = null;
+    }
     const preparer = RuntimePdfRenderWindowPreparer{
         .runtime = runtime,
         .guard = runtime.active_provider_guard,
@@ -27220,8 +27534,16 @@ fn recoverTruncatedPdfPage(
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
-    if (plain and (page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height)) return .unsupported_geometry;
-    var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.planForRecovery(work, unit.*, page.width, page.height, limit, config, offset)) orelse return .unsupported_geometry else null;
+    const original_w = if (enhanced) unit.ocr_rendered_width orelse return .unsupported_geometry else page.width;
+    const original_h = if (enhanced) unit.ocr_rendered_height orelse return .unsupported_geometry else page.height;
+    if (plain and (original_w != unit.ocr_rendered_width or original_h != unit.ocr_rendered_height)) return .unsupported_geometry;
+    // Width and height are rounded separately at each PDF resolution.
+    const x_ratio = @as(u64, original_w) * page.height;
+    const y_ratio = @as(u64, original_h) * page.width;
+    if (enhanced and (original_w == 0 or original_h == 0 or @max(x_ratio, y_ratio) - @min(x_ratio, y_ratio) > @as(u64, original_w) + original_h + page.width + page.height)) return .unsupported_geometry;
+    var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.planForRecovery(work, unit.*, original_w, original_h, limit, config, offset)) orelse return .unsupported_geometry else null;
+    const localized = if (enhanced and plain and document_extraction_mod.footerIdentifier(unit.text)) try recovery.detailForReview(page.bytes, page.width, page.height, stride, owner, true) else null;
+    used_localized.* = localized != null;
     const detail = if (!plain and route.* == .quality_retry and config.ocr_mode == .auto)
         try recovery.photoDetail(page.bytes, page.width, page.height, stride, owner)
     else
@@ -27246,7 +27568,7 @@ fn recoverTruncatedPdfPage(
     // alternate request and does not recursively run the crop planner.
     const plan = if (detected) |regions| regions else if (full_page) sheet: {
         var grid = recovery.Plan{ .count = 1, .require_text_per_band = true };
-        grid.boxes[0] = .{ .left = 0, .top = 0, .right = page.width, .bottom = page.height };
+        grid.boxes[0] = if (localized) |region| region.box else .{ .left = 0, .top = 0, .right = page.width, .bottom = page.height };
         break :sheet grid;
     } else if (photo) |p| single: {
         var single_plan = recovery.Plan{ .count = 1, .require_text_per_band = true };
@@ -27268,7 +27590,12 @@ fn recoverTruncatedPdfPage(
     // Planning can narrow a full-page retry to a photograph or identify
     // a missing label after the band planner abstains. Apply both limits
     // to the final route before sizing the invocation or sending a crop.
-    const detail_recipe = try detailRecipeAlloc(work, config, route.*);
+    // A quality retry can become a localized plain read. Bound these small
+    // crops too, preserving the plain prompt and the full budget for tables.
+    const detail_recipe = if (localized != null)
+        try document_extraction_mod.alternateReaderAlloc(work, config, true, true)
+    else
+        try detailRecipeAlloc(work, config, route.*);
     defer if (detail_recipe) |owned| work.free(owned);
     if (detail_recipe) |limited| req.config_json = limited;
     req.source_parts_json = window.planned_parts_json[0];
@@ -27300,13 +27627,15 @@ fn recoverTruncatedPdfPage(
     const crop_producer = scoped.withInvocationContext(crop_context);
     if (offset >= plan.count or (offset != 0 and detected == null)) return .unsupported_geometry;
     for (plan.boxes[offset..plan.count], offset..) |evidence_box, index| {
-        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else evidence_box;
+        const mapped = if (enhanced and detected != null) evidence_box.rescale(original_w, original_h, page.width, page.height) orelse return .unsupported_geometry else evidence_box;
+        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else mapped;
+        const review_box = if (enhanced and plain) box.rescale(page.width, page.height, original_w, original_h) orelse return .unsupported_geometry else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
         if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) return .{ .failed = error.RecoveryWindowElapsed };
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
-            evidence_box.rasterBbox(),
+            mapped.rasterBbox(),
         ) orelse return .unsupported_geometry;
         const crop_width = box.right - box.left;
         const crop_height = box.bottom - box.top;
@@ -27317,11 +27646,24 @@ fn recoverTruncatedPdfPage(
         defer if (corrected) |buf| work.free(buf);
         const plane = corrected orelse original;
         const pitch = if (corrected != null) @as(usize, crop_width) * 4 else stride;
-        if (inspect_photo) barcode = try recovery.barcode(plane, crop_width, crop_height, pitch, owner);
-        const rotated = if (photo != null and photo.?.sideways) try recovery.quarterTurn(work, plane, crop_width, crop_height, pitch, false, owner) else null;
+        if (inspect_photo or enhanced) barcode = try recovery.barcode(plane, crop_width, crop_height, pitch, owner);
+        const rotation: u16 = if (enhanced and barcode != null) barcode.?.rotation_ccw else if ((photo != null and photo.?.sideways) or (localized != null and localized.?.sideways)) 90 else 0;
+        const quarter = rotation == 90 or rotation == 270;
+        const rotated = if (quarter) try recovery.quarterTurn(work, plane, crop_width, crop_height, pitch, rotation == 270, owner) else if (rotation == 180) flip: {
+            const buf = try work.alloc(u8, @as(usize, crop_width) * crop_height * 4);
+            errdefer work.free(buf);
+            for (0..crop_height) |y| {
+                try owner.check();
+                for (0..crop_width) |x| {
+                    const dest = buf.len - (y * crop_width + x + 1) * 4;
+                    @memcpy(buf[dest..][0..4], plane[y * pitch + x * 4 ..][0..4]);
+                }
+            }
+            break :flip buf;
+        } else null;
         defer if (rotated) |buf| work.free(buf);
-        const width = if (rotated != null) crop_height else crop_width;
-        const height = if (rotated != null) crop_width else crop_height;
+        const width = if (quarter) crop_height else crop_width;
+        const height = if (quarter) crop_width else crop_height;
         const bytes = rotated orelse plane;
         const crop_stride = if (rotated != null) @as(usize, width) * 4 else pitch;
         const id = try std.fmt.allocPrint(work, "{s}/crop/{d}-{d}-{d}-{d}", .{ unit.unit_id, box.left, box.top, box.right, box.bottom });
@@ -27356,10 +27698,12 @@ fn recoverTruncatedPdfPage(
         defer invocation.deinit();
         const invocation_alloc = invocation.allocator();
         retry_after_ms = null;
-        calls.* += 1;
+        progress.calls += 1;
+        progress.invoking = true;
         const result = produceRuntimeOcrCrop(runtime, crop_producer, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
             if (generator and err == error.InferenceOutputIncomplete) {
                 try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+                progress.invoking = false;
                 truncated_crop = true;
                 whole = false;
                 continue;
@@ -27371,6 +27715,7 @@ fn recoverTruncatedPdfPage(
             .value => |v| v,
             .item_error => |e| return recoveryInvocationFailure(runtime, scoped, policy.retry_fingerprint, cropInvocationCause(e.cause, detail_deadline), e.retryable, e.retry_after_ms orelse retry_after_ms),
         };
+        progress.invoking = false;
         defer invocation_alloc.free(value);
         // The completion envelope has already been checked. A generator may
         // transcribe literal JSON printed on the page, including a "text" key.
@@ -27395,11 +27740,13 @@ fn recoverTruncatedPdfPage(
         if (full_page and std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
             return try retainAlternateEvidence(alloc, unit, .page, line, config.ocr_quality);
         }
+        const detail_info: ?grounded_page.Detail = if (enhanced) .{ .width = width, .height = height, .dpi = page.effective_dpi, .rotation_ccw = rotation, .code128 = if (barcode) |*id_code| id_code.slice() else null, .corroborated = if (barcode) |*id_code| recovery.containsCode(line, id_code.slice()) else false } else null;
         if (plain) {
-            return try retainPlainReview(alloc, work, unit, line, config.ocr_recovery_model);
+            if (localized != null) return try retainDetectedDetail(alloc, work, unit, review_box.rasterBbox(), line, config.ocr_recovery_model, detail_info);
+            return try retainPlainDetail(alloc, work, unit, line, config.ocr_recovery_model, detail_info, null);
         }
         if (detected != null) {
-            const result_kind = try retainDetectedReview(alloc, work, unit, box.rasterBbox(), line, config.ocr_recovery_model);
+            const result_kind = try retainDetectedDetail(alloc, work, unit, review_box.rasterBbox(), line, config.ocr_recovery_model, detail_info);
             if (result_kind == .output_limit) return .output_limit;
             // Keep a real suggestion over a later abstention. Without a
             // suggestion, report conflicting evidence ahead of empty reads.
@@ -27475,7 +27822,7 @@ fn recoverTruncatedPdfPage(
         const evidence_json = try std.json.Stringify.valueAlloc(work, .{ .bbox = plan.boxes[0].rasterBbox(), .width = page.width, .height = page.height, .crop_quad = quad, .code128 = if (barcode) |*id| id.slice() else null }, .{});
         defer work.free(evidence_json);
         const mismatch = if (barcode) |*id| !recovery.containsCode(text.items, id.slice()) else false;
-        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", calls.*, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
+        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", progress.calls, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
         // Publish coordinates and review evidence together. Allocation failure
         // or rejection must leave the prior page diagnostics intact.
         errdefer alloc.free(warning);
@@ -32253,7 +32600,7 @@ fn repairablePage(a: Allocator, saved: document_extraction_mod.Unit, native: doc
         !document_extraction_mod.sameRotation(saved.page_rotation, native.page_rotation)) return false;
     if (saved.source_sha256) |prior| if (!std.mem.eql(u8, prior, &digest.?)) return false;
     if (@hasField(document_extraction_mod.Unit, "page_review")) if (saved.page_review != null) return false;
-    if (saved.ocr_attempted) return resumableOcrPage(a, saved);
+    if (saved.ocr_attempted or std.mem.eql(u8, saved.method, "reviewed_transcript")) return resumableOcrPage(a, saved);
     if (saved.ocr_used or saved.ocr_failure_stage != null or saved.ocr_failure_retryable != null or !std.mem.eql(u8, saved.method, "pdf_text")) return false;
     const status = saved.extraction_status orelse return true;
     return std.mem.eql(u8, status, "skipped_blank") or std.mem.eql(u8, status, "skipped_covered");
@@ -32265,6 +32612,8 @@ fn repairablePage(a: Allocator, saved: document_extraction_mod.Unit, native: doc
 fn preservesTranscript(a: Allocator, before: document_extraction_mod.Unit, after: document_extraction_mod.Unit) !bool {
     if (!std.mem.eql(u8, before.unit_type, "page") or !std.mem.eql(u8, after.unit_type, "page")) return false;
     if (!std.mem.eql(u8, before.extraction_status orelse "", "failed_ocr") and std.mem.eql(u8, after.extraction_status orelse "", "failed_ocr")) return false;
+    if (std.mem.eql(u8, before.method, "reviewed_transcript")) return std.mem.eql(u8, after.method, before.method) and
+        std.mem.eql(u8, before.text, after.text) and std.mem.eql(u8, before.ocr_output_quality orelse return false, after.ocr_output_quality orelse return false);
     if (before.tables_json) |grid| if (!std.mem.eql(u8, grid, after.tables_json orelse return false)) return false;
     if (std.mem.eql(u8, before.text, after.text)) return true;
     const projection = if (before.ocr_used) try pdf_evidence.project(a, "", before.text) else null;
@@ -32455,8 +32804,10 @@ test "content aware OCR in-place evidence guard refuses missing text, cells and 
 }
 
 fn resumableOcrPage(a: Allocator, page: document_extraction_mod.Unit) !bool {
-    if (!page.ocr_attempted or page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
+    if (page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
     const status = page.extraction_status orelse return false;
+    if (std.mem.eql(u8, page.method, "reviewed_transcript")) return !page.ocr_used and std.mem.eql(u8, status, "completed") and page.ocr_output_quality != null;
+    if (!page.ocr_attempted) return false;
     if (!page.ocr_used) {
         const blank = std.mem.trim(u8, page.text, &std.ascii.whitespace).len == 0;
         return std.mem.eql(u8, status, if (blank) "completed_no_text" else "completed_embedded_preferred");
@@ -32492,6 +32843,248 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
     try std.testing.expect(!try resumableOcrPage(a, page));
 }
 
+/// One frozen input per source window. Keep only the navigation descriptors
+/// and a witness to the manifest, never a second PDF's worth of page bodies.
+const LiteralReference = struct {
+    name: []const u8,
+    generation: u64,
+    manifest_key: []u8,
+    witness: [32]u8,
+    count: u32,
+    state: ?std.json.Parsed(ExtractionReceiptState) = null,
+    visited: usize = 0,
+
+    fn hash(raw: []const u8) [32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+        return digest;
+    }
+
+    // Older manifests without a digest provide no reusable OCR. For
+    // generation-pinned, content-addressed GCS objects, the freshly fetched
+    // bytes can independently prove the source for a new extraction. This
+    // never upgrades a legacy receipt or labels its text with a fresh hash.
+    fn pinnedLegacySource(a: Allocator, url: []const u8, digest: [64]u8) !bool {
+        if (!@hasDecl(scraping, "parseGcsLocationAlloc")) return false;
+        var location = scraping.parseGcsLocationAlloc(a, url) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer location.deinit(a);
+        const filename = if (std.mem.lastIndexOfScalar(u8, location.key, '/')) |pos| location.key[pos + 1 ..] else location.key;
+        return location.generation != null and filename.len == digest.len + 4 and
+            std.mem.startsWith(u8, filename, &digest) and std.mem.endsWith(u8, filename, ".pdf");
+    }
+
+    fn load(runtime: *EnrichmentRuntime, a: Allocator, doc: []const u8, artifact: []const u8, name: []const u8, url: []const u8, digest: [64]u8) !@This() {
+        if (std.mem.eql(u8, name, artifact)) return error.InvalidDocumentExtractionConfig;
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, doc, "asset", name);
+        errdefer a.free(key);
+        const raw = try storeGetOptionalWithAllocator(runtime, a, key, false) orelse return error.OcrEvidenceRegression;
+        defer a.free(raw);
+        const parsed = try extraction_completion.parseHeader(a, raw);
+        defer parsed.deinit();
+        const h = &parsed.value;
+        const count = std.math.cast(u32, h.unit_count) orelse return error.OcrEvidenceRegression;
+        if (count == 0 or h.generation == 0 or h.source_fingerprint.len == 0 or h.mergeState() != .complete or
+            !std.mem.eql(u8, h._parent_doc_key, doc) or !std.mem.eql(u8, h._artifact_name, name) or
+            !std.mem.eql(u8, h.source_url, url) or !std.mem.eql(u8, h.route_type orelse "", "pdf")) return error.OcrEvidenceRegression;
+        if (h.pdf_sha256) |prior| {
+            if (!std.mem.eql(u8, prior, &digest)) return error.OcrEvidenceRegression;
+        } else {
+            if (!try pinnedLegacySource(a, url, digest)) return error.OcrEvidenceRegression;
+            return .{ .name = name, .generation = h.generation, .manifest_key = key, .witness = hash(raw), .count = count };
+        }
+        const sk = try assetStateKeyAlloc(a, doc, name);
+        defer a.free(sk);
+        const bytes = try storeGetOptionalWithAllocator(runtime, a, sk, false) orelse return error.OcrEvidenceRegression;
+        defer a.free(bytes);
+        const state = try std.json.parseFromSlice(ExtractionReceiptState, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        errdefer state.deinit();
+        if (state.value.publishing_chunks or !try receiptNavigationMatches(runtime, a, doc, name, key, state.value, h.source_fingerprint, h.generation, count)) return error.OcrEvidenceRegression;
+        return .{ .name = name, .generation = h.generation, .manifest_key = key, .witness = hash(raw), .count = count, .state = state };
+    }
+
+    fn advance(self: *@This(), page: ?u32) !usize {
+        if (self.visited >= self.count or (page orelse return error.OcrEvidenceRegression) != self.visited + 1) return error.OcrEvidenceRegression;
+        const index = self.visited;
+        self.visited += 1;
+        return index;
+    }
+
+    fn verify(self: *const @This(), runtime: *EnrichmentRuntime, a: Allocator) !void {
+        if (self.visited != self.count) return error.OcrEvidenceRegression;
+        const raw = try storeGetOptionalWithAllocator(runtime, a, self.manifest_key, false) orelse return error.OcrEvidenceRegression;
+        defer a.free(raw);
+        if (!std.mem.eql(u8, &self.witness, &hash(raw))) return error.OcrEvidenceRegression;
+    }
+
+    fn deinit(self: *@This(), a: Allocator) void {
+        a.free(self.manifest_key);
+        if (self.state) |state| state.deinit();
+    }
+};
+
+const LiteralComparison = struct {
+    artifact: []const u8,
+    generation: u64,
+    unit_fingerprint: ?[]const u8 = null,
+    result: enum { unavailable, matches, differs } = .unavailable,
+};
+
+// A match is a diagnostic, not a vote for publication. The reader's own
+// quality and recovery checks still apply. A superset can add an invented
+// name, number or negation, so ordered containment is insufficient here.
+fn compareLiteralWitness(old: document_extraction_mod.Unit, current: document_extraction_mod.Unit, digest: [64]u8) !@FieldType(LiteralComparison, "result") {
+    const doc = document_extraction_mod;
+    if (old.page_number == null or old.page_number != current.page_number or !std.mem.eql(u8, old.unit_id, current.unit_id) or
+        !std.mem.eql(u8, old.unit_type, "page") or !std.mem.eql(u8, current.unit_type, "page") or
+        !std.meta.eql(old.page_bbox, current.page_bbox) or !doc.sameRotation(old.page_rotation, current.page_rotation)) return error.OcrEvidenceRegression;
+    const hash = old.source_sha256 orelse return .unavailable;
+    if (!std.mem.eql(u8, hash, &digest)) return error.OcrEvidenceRegression;
+    if (!doc.validRecoveryGeometry(old) or std.mem.startsWith(u8, old.method, "visual_") or
+        std.mem.eql(u8, old.extraction_status orelse "", "failed_ocr") or pdf_evidence.hasFigure(old.text)) return .unavailable;
+    if (!std.mem.eql(u8, old.tables_json orelse "", current.tables_json orelse "")) return .differs;
+    return if (grounded_page.sameFrozenLiteral(old.text, current.text)) .matches else .differs;
+}
+
+// Only small binding receipts are serialized. No comparison text reaches
+// the searchable unit, chunks, citations, public response or next reader.
+fn recordLiteralComparisons(a: Allocator, unit: *document_extraction_mod.Unit, receipts: []const LiteralComparison) !void {
+    var base: []const u8 = unit.ocr_output_quality orelse "{}";
+    // A recovery retry may carry the prior quality envelope. Replace its
+    // top-level receipts in place of stacking duplicate JSON keys.
+    if (std.mem.indexOf(u8, base, "\"literal_comparisons\"") != null) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, base, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.OcrEvidenceRegression;
+        _ = parsed.value.object.orderedRemove("literal_comparisons");
+        _ = parsed.value.object.orderedRemove("comparison_disagreement");
+        base = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    }
+    if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.OcrEvidenceRegression;
+    const conflict = for (receipts) |receipt| {
+        if (receipt.result != .matches) break true;
+    } else false;
+    const raw = try std.json.Stringify.valueAlloc(a, receipts, .{});
+    defer a.free(raw);
+    unit.ocr_output_quality = try std.mem.concat(a, u8, &.{
+        base[0 .. base.len - 1],                                     if (base.len > 2) "," else "",
+        "\"literal_comparisons\":",                                  raw,
+        if (conflict) ",\"comparison_disagreement\":true}" else "}",
+    });
+}
+
+const LiteralSelection = enum { migration, review };
+
+/// Select one complete transcript. Never concatenate witnesses or splice cells.
+/// All slices in the result are borrowed until the synchronous spool append.
+fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_extraction_mod.Unit, next: document_extraction_mod.Unit, name: []const u8, generation: u64, fingerprint: []const u8, digest: [64]u8) !?document_extraction_mod.Unit {
+    const doc = document_extraction_mod;
+    var prior = baseline;
+    if (prior.page_number == null or prior.page_number != next.page_number or
+        !std.mem.eql(u8, prior.unit_id, next.unit_id) or !std.mem.eql(u8, prior.unit_type, "page") or
+        !std.mem.eql(u8, next.unit_type, "page") or !std.meta.eql(prior.page_bbox, next.page_bbox) or
+        (prior.page_rotation orelse 0) != (next.page_rotation orelse 0)) return error.OcrEvidenceRegression;
+    const source_digest = prior.source_sha256 orelse return null;
+    if (!std.mem.eql(u8, source_digest, &digest)) return error.OcrEvidenceRegression;
+    if (@hasField(doc.Unit, "page_review") and (prior.page_review != null or next.page_review != null)) return null;
+    // This only covers the transition from plain machine OCR to grounding.
+    // A failed read, ambiguous baseline or different identifier stays visible
+    // to the qualification gate. Never assign a new digest to legacy text.
+    if (!prior.ocr_used or !prior.ocr_attempted or !std.mem.eql(u8, prior.method, "ocr_text") or
+        !std.mem.eql(u8, prior.extraction_status orelse "", "completed") or prior.grounded_page_json != null or
+        prior.tables_json != null or prior.ocr_output_quality == null or !doc.validRecoveryGeometry(prior) or
+        doc.pageTasks(prior).?.ocr != .completed or pdf_evidence.hasFigure(prior.text) or
+        !next.ocr_attempted or next.grounded_page_json == null or next.tables_json != null or
+        !(std.mem.eql(u8, next.extraction_status orelse "", "completed") or std.mem.eql(u8, next.extraction_status orelse "", "completed_embedded_preferred")) or
+        !(std.mem.eql(u8, next.method, "pdf_text") or std.mem.eql(u8, next.method, "ocr_text")) or
+        pdf_evidence.hasImageMarkup(next.text)) return null;
+    prior.text = try pdf_evidence.legacyLiteral(a, baseline.text);
+    const projected = prior.text.len != baseline.text.len;
+    // Never reuse spans or scores whose source text has changed.
+    if (projected and (prior.text_regions.len != 0 or prior.text_blocks.len != 0 or prior.ocr_bbox != null or
+        !doc.hasMeaningfulOcrContent(prior.text))) return null;
+    if (pdf_evidence.hasImageMarkup(prior.text) or try preservesTranscript(a, prior, next)) return null;
+    const quality = doc.pageQuality(prior);
+    if (quality.status != .accepted and quality.status != .recovered and
+        !(quality.status == .needs_review and quality.reasons.len == 1 and std.mem.eql(u8, quality.reasons[0], "redaction_marker"))) return null;
+    if (pdf_evidence.nativeStamp(prior.text)) |id| if (doc.identifiersConflict(id, next.text)) return null;
+    if (pdf_evidence.nativeStamp(next.text)) |id| if (doc.identifiersConflict(id, prior.text)) return null;
+    // Do not hide quarantined output, an unresolved failure or a lost crop
+    // behind the quality of a retained literal.
+    if (doc.hasReviewCrop(next) or doc.hasGeneratedFigure(next) or doc.hasMissingContactLabels(next)) return null;
+    const current = doc.pageQuality(next);
+    if (current.status != .accepted and current.status != .recovered and current.status != .needs_review) return null;
+    if (current.status == .needs_review and (current.reasons.len == 0 or
+        !(std.mem.eql(u8, current.reasons[0], "footer_only") or std.mem.eql(u8, current.reasons[0], "garbled_text") or std.mem.eql(u8, current.reasons[0], "uncovered_text_regions")))) return null;
+    // Only an accepted alternate or a corroborating suggestion can clear
+    // the alternate's failure state. In particular, a conflicting stamp
+    // is rejected before it enters the candidate text. A literal comparison
+    // alone would miss that disagreement. Keep terminal evidence visible
+    // and leave interrupted reads available for an explicit bounded retry.
+    const alternate_needs_review = if (next.ocr_recovery) |attempt| check: {
+        switch (attempt.outcome) {
+            .recovered => break :check false,
+            .review => break :check !try grounded_page.confirmsLiteral(a, next, prior.text),
+            .rejected, .partial => break :check true,
+            .failed => {},
+        }
+        const warning = next.extraction_warning orelse return null;
+        const diagnostic = doc.RecoveryDiagnostic.parse(warning) orelse return null;
+        // A terminal preflight after a previous invocation retains the last
+        // real receipt, whose count belongs to the earlier attempt.
+        if (diagnostic.terminalSkip()) break :check true;
+        if (attempt.calls == 0 or diagnostic.calls != attempt.calls or
+            (attempt.route != .detected and attempt.route != .quality_retry) or doc.retryRegion(warning, attempt.calls) != null) return null;
+        break :check true;
+    } else if (doc.RecoveryDiagnostic.parse(next.extraction_warning orelse "")) |diagnostic| check: {
+        // A preflight interruption has no receipt. Never infer completion
+        // from a missing receipt during a rolling upgrade.
+        if (!diagnostic.terminalSkip()) return null;
+        break :check true;
+    } else doc.hasGroundedCandidate(next);
+    // If neither reading subsumes the other a person must resolve the
+    // disagreement. Never claim that a longer or older reading is verified.
+    const covers_candidate = try preservesTranscript(a, next, prior);
+    // Migration has no published candidate yet. On review, even a disputed
+    // fallback must not remove terms already searchable on this producer.
+    if (selection == .review and !covers_candidate) return null;
+    const disputed = alternate_needs_review or projected or !covers_candidate;
+    const base = prior.ocr_output_quality.?;
+    if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.OcrEvidenceRegression;
+    const provenance = try std.json.Stringify.valueAlloc(a, .{
+        .artifact = name,
+        .generation = generation,
+        .unit_fingerprint = fingerprint,
+        .literal_disagreement = disputed,
+        .attachment_placeholder_removed = projected,
+        .candidate_method = next.method,
+        .candidate_text = next.text,
+        .candidate_status = next.extraction_status,
+        .candidate_quality = next.ocr_output_quality,
+        .render_width = prior.ocr_rendered_width,
+        .render_height = prior.ocr_rendered_height,
+    }, .{});
+    defer a.free(provenance);
+    // Grounding geometry, candidate rectangles and the recovery receipt
+    // describe the new render. Only literal spans belong to the old reader.
+    var result = next;
+    result.method = @constCast("ocr_retained");
+    result.ocr_output_quality = try std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], if (base.len == 2) "\"retained_literal\":" else ",\"retained_literal\":", provenance, "}" });
+    result.extraction_status = prior.extraction_status;
+    result.text = prior.text;
+    result.text_regions = prior.text_regions;
+    result.text_blocks = prior.text_blocks;
+    result.ocr_used = true;
+    result.ocr_confidence = if (projected) null else prior.ocr_confidence;
+    result.ocr_bbox = prior.ocr_bbox;
+    result.reader_model = prior.reader_model;
+    result.reader_revision = prior.reader_revision;
+    if (@hasField(doc.Unit, "reader_provenance_json")) result.reader_provenance_json = prior.reader_provenance_json;
+    return result;
+}
+
 // A logical unit key may still have a stale physical row. Resolve the
 // published generation and bind each page to the worker's captured head.
 fn readOrderedExtractionUnit(runtime: *EnrichmentRuntime, a: Allocator, token: *const @import("../artifact_producer_context.zig").Token, key: []const u8) ![]u8 {
@@ -32511,6 +33104,8 @@ fn readOrderedExtractionUnit(runtime: *EnrichmentRuntime, a: Allocator, token: *
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
+    literal_reference: ?*LiteralReference = null,
+    literal_witnesses: []LiteralReference = &.{},
     overlays: std.AutoHashMapUnmanaged(u32, *const @import("../artifact_seeds.zig").ExtractionUnit) = .empty,
     quality_counts: document_extraction_mod.QualityCounts = .{},
     recovery_ready: ?bool = null,
@@ -32528,6 +33123,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
     resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
     resume_token: ?*const @import("../artifact_producer_context.zig").Token = null,
+    // The seed record owns the strings. Only reviewed pages need an
+    // extra lookup before a full rerun. Machine pages still batch normally.
+    reviewed_pages: std.AutoHashMapUnmanaged(u32, @import("pdf_transcript.zig").Edit) = .empty,
     comparison_units: []const DocumentExtractionUnitDescriptor = &.{},
     compared: usize = 0,
     retain_published_units: bool = false,
@@ -32612,6 +33210,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.config.ocr_mode == .visual_descriptions and (self.review_only or self.overlays.count() != 0 or !std.mem.startsWith(u8, unit.method, "visual_"))) return error.InvalidDocumentExtractionConfig;
         const generated_kind = if (self.retain_published_units) null else runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
+        if (self.reviewed_pages.get(unit.page_number orelse 0)) |change| {
+            const index = change.page - 1;
+            if (index >= self.comparison_units.len) return error.OcrEvidenceRegression;
+            var saved = try self.previousPage(self.comparison_units[index], unit, true) orelse return error.OcrEvidenceRegression;
+            defer saved.deinit();
+            if (!try change.alreadyApplied(self.alloc, saved.unit) or
+                !std.meta.eql(saved.unit.page_bbox, unit.page_bbox) or
+                !document_extraction_mod.sameRotation(saved.unit.page_rotation, unit.page_rotation)) return error.OcrEvidenceRegression;
+            return self.acceptUnit(&saved.unit, null);
+        }
         // Reconcile against the previous page inventory even if the native
         // classifier no longer selects any pages. New classification alone
         // cannot establish that a failed read succeeded.
@@ -32625,14 +33233,27 @@ const RuntimeDocumentExtractionCollectContext = struct {
     }
 
     fn previousPage(self: *@This(), descriptor: DocumentExtractionUnitDescriptor, unit: *const document_extraction_mod.Unit, bind_url: bool) !?@import("document_unit_payload.zig").Owned {
+        return self.readBoundPage(self.artifact_name, descriptor, unit, bind_url);
+    }
+
+    fn readBoundPage(self: *@This(), artifact: []const u8, descriptor: DocumentExtractionUnitDescriptor, unit: *const document_extraction_mod.Unit, bind_url: bool) !?@import("document_unit_payload.zig").Owned {
         const a = self.alloc;
         var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return null;
         defer ref.deinit(a);
-        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, self.artifact_name) or
+        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, self.doc_key) or !std.mem.eql(u8, ref.name, artifact) or
             !std.mem.eql(u8, ref.unit_id orelse return null, unit.unit_id)) return null;
-        const bytes = (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return null;
+        const bytes = if (self.resume_token != null and std.mem.eql(u8, artifact, self.artifact_name))
+            try readOrderedExtractionUnit(self.runtime, a, self.resume_token.?, descriptor.key)
+        else if (self.resume_token != null) blk: {
+            // A frozen baseline has a separate publication head. The
+            // descriptor fingerprint and manifest witness bind this read.
+            var read = try self.runtime.store.beginProbe();
+            defer read.abort();
+            const value = try @import("../artifact_extraction_generation.zig").readUnit(a, &read, descriptor.key) orelse return null;
+            break :blk try a.dupe(u8, value);
+        } else (try storeGetOptionalWithAllocator(self.runtime, a, descriptor.key, false)) orelse return null;
         defer a.free(bytes);
-        return @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = self.artifact_name, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint, .source_url = if (bind_url) self.source_url else null }) catch |err| switch (err) {
+        return @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = self.doc_key, .producer = artifact, .unit = unit.unit_id, .fingerprint = descriptor.fingerprint, .source_url = if (bind_url) self.source_url else null }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -32655,10 +33276,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
         if (number == 0 or number > self.resume_units.len) return self.unverifiedPage();
         const descriptor = self.resume_units[number - 1];
         const a = self.alloc;
-        var saved = try self.previousPage(descriptor, unit, self.digest_only or self.retry_literal) orelse return self.unverifiedPage();
+        var saved = try self.previousPage(descriptor, unit, self.digest_only or self.retry_literal or self.review_only) orelse return self.unverifiedPage();
         defer saved.deinit();
         if (saved.unit.page_number != number) return self.unverifiedPage();
-        if (self.retry_literal) {
+        if (self.retry_literal or self.review_only) {
             if (number != self.verified_pages + 1) return error.OcrResumeRequiresFullReprocess;
             self.verified_pages += 1;
         }
@@ -32705,7 +33326,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             return true;
         }
         if (!saved.unit.ocr_attempted) {
-            if (!self.review_only and !self.retry_literal) return false;
+            if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
+                if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
+            } else if (!self.review_only and !self.retry_literal) return false;
             try self.acceptUnit(&saved.unit, null);
             return true;
         }
@@ -32718,7 +33341,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (q.reviewReason(saved.unit, self.review_selection_version)) |reason| if (reason.matches(self.review_mask)) {
                 if (self.remaining_review == 0) return error.OcrResumeRequiresFullReprocess;
                 self.remaining_review -= 1;
-                try self.reviewPage(unit.*, &saved.unit);
+                if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
+                    try self.acceptUnit(&saved.unit, null);
+                } else try self.reviewPage(unit.*, &saved.unit);
                 return true;
             };
         }
@@ -32957,14 +33582,70 @@ const RuntimeDocumentExtractionCollectContext = struct {
         owns_cloned = false;
     }
 
+    fn shouldCompare(self: *@This(), unit: *const document_extraction_mod.Unit, generated: bool) bool {
+        return (generated or self.resume_units.len == 0) and
+            !std.mem.eql(u8, unit.method, "reviewed_transcript") and
+            !(@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) and
+            !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr");
+    }
+
+    fn compareWitnesses(self: *@This(), scratch: Allocator, unit: *document_extraction_mod.Unit, compare: bool, primary: ?LiteralComparison) !void {
+        var receipts: [document_extraction_mod.Config.max_comparisons + 1]LiteralComparison = undefined;
+        for (self.literal_witnesses, 0..) |*reference, i| {
+            const index = try reference.advance(unit.page_number);
+            if (!compare) continue;
+            receipts[i] = .{ .artifact = reference.name, .generation = reference.generation };
+            const state = reference.state orelse continue;
+            const descriptor = state.value.unit_descriptors[index];
+            var witness = try self.readBoundPage(reference.name, descriptor, unit, true) orelse return error.OcrEvidenceRegression;
+            defer witness.deinit();
+            receipts[i].unit_fingerprint = descriptor.fingerprint;
+            receipts[i].result = try compareLiteralWitness(witness.unit, unit.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
+        }
+        if (!compare) return;
+        const n = self.literal_witnesses.len;
+        if (primary) |receipt| receipts[n] = receipt;
+        try recordLiteralComparisons(scratch, unit, receipts[0 .. n + @as(usize, @intFromBool(primary != null))]);
+    }
+
     fn finalizeUnit(self: *@This(), original: *document_extraction_mod.Unit, generated: bool) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var copy = original.*;
-        const unit = if (self.overlays.get(original.page_number orelse 0)) |seed| blk: {
+        const candidate = if (self.overlays.get(original.page_number orelse 0)) |seed| blk: {
             try @import("pdf_page_review.zig").replay(arena.allocator(), seed.review.?, seed.review_generation, &copy);
             break :blk &copy;
         } else original;
+        var previous: ?@import("document_unit_payload.zig").Owned = null;
+        defer if (previous) |*page| page.deinit();
+        var retained: document_extraction_mod.Unit = undefined;
+        const compare = self.literal_witnesses.len != 0 and self.shouldCompare(candidate, generated);
+        var primary: ?LiteralComparison = null;
+        const selected = if (self.literal_reference) |reference| chosen: {
+            const index = try reference.advance(candidate.page_number);
+            const preserve = generated and candidate.ocr_attempted and
+                (!self.review_only or (candidate.ocr_recovery != null and candidate.grounded_page_json != null));
+            if (!preserve and !compare) break :chosen candidate;
+            if (compare) primary = .{ .artifact = reference.name, .generation = reference.generation };
+            const state = reference.state orelse break :chosen candidate;
+            const descriptor = state.value.unit_descriptors[index];
+            previous = try self.readBoundPage(reference.name, descriptor, candidate, true) orelse return error.OcrEvidenceRegression;
+            // When preservation is requested, compare the original model
+            // output with the fallback before selecting either one.
+            if (primary) |*receipt| {
+                receipt.unit_fingerprint = descriptor.fingerprint;
+                receipt.result = try compareLiteralWitness(previous.?.unit, candidate.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
+            }
+            if (!preserve) break :chosen candidate;
+            retained = try retainLiteral(arena.allocator(), if (self.review_only) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse break :chosen candidate;
+            break :chosen &retained;
+        } else candidate;
+        var compared: document_extraction_mod.Unit = undefined;
+        const unit = if (self.literal_witnesses.len != 0) blk: {
+            compared = selected.*;
+            try self.compareWitnesses(arena.allocator(), &compared, compare, primary);
+            break :blk &compared;
+        } else selected;
         unit.char_start = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
         self.resolved_char_cursor = std.math.add(usize, self.resolved_char_cursor, unit.text.len) catch
             return error.DocumentExtractionOffsetOverflow;
@@ -33037,10 +33718,12 @@ const RuntimeDocumentExtractionCollectContext = struct {
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages or self.remaining_review != 0 or ((self.digest_only or self.retry_literal) and self.verified_pages != self.resume_units.len))
+        if (self.resumed != self.expected_resumed or self.reconciled_failed_pages != self.expected_failed_pages or self.remaining_review != 0 or ((self.digest_only or self.retry_literal or self.review_only) and self.verified_pages != self.resume_units.len))
             return error.OcrResumeRequiresFullReprocess;
         try self.flushPendingGeneratedText();
         if (self.compared != self.comparison_units.len) return error.OcrEvidenceRegression;
+        if (self.literal_reference) |reference| try reference.verify(self.runtime, self.alloc);
+        for (self.literal_witnesses) |*reference| try reference.verify(self.runtime, self.alloc);
         // The coordinator borrows the prepared document's immutable metadata.
         self.releasePdfCoordinator();
     }
@@ -40115,7 +40798,14 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
             return error.ArtifactPublicationPending;
     }
     if (runtime.artifact_publication_dispatcher) |dispatcher| {
-        const work = try dispatcher.acquireWork();
+        const work = dispatcher.acquireWork() catch |err| {
+            // A follower may already have applied the owner's publication.
+            // It still has to bind the provider revision before checking
+            // acceptance. Missing or stale receipts must not start inference.
+            if (err != error.ArtifactPublicationPending or captured == null) return err;
+            captured.?.observation_only = true;
+            return captured;
+        };
         if (captured) |*token| {
             token.work_token = work;
         } else if (work != null) {
@@ -40136,7 +40826,10 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        if (!try token.accepted(&read)) return false;
+        if (!try token.accepted(&read)) {
+            if (token.observation_only) return error.ArtifactPublicationPending;
+            return false;
+        }
     }
     if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(token)))
         return error.ArtifactPublicationPending;
@@ -40248,7 +40941,23 @@ fn embeddingSourceStillCurrent(alloc: Allocator, txn: anytype, write: GuardedEmb
     return true;
 }
 
-fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+pub const LocalEmbeddings = struct {
+    runtime: *EnrichmentRuntime,
+    writes: []const GuardedEmbeddingWrite,
+    accepted: []bool,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+        try self.validateLease(txn);
+        try stageGuardedEmbeddingsTxn(self.runtime, txn, plan, self.writes, self.accepted);
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn stageGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
     // Check against the write snapshot, before preparation or counter updates.
     // Process counters with each put so duplicate keys do not inflate counts.
     @memset(accepted, false);
@@ -40281,6 +40990,10 @@ fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *c
         }
         accepted[i] = true;
     }
+}
+
+fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+    try stageGuardedEmbeddingsTxn(runtime, txn, plan, writes, accepted);
     try txn.commit();
     for (writes, accepted) |write, committed| {
         if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
@@ -40308,6 +41021,18 @@ fn storeGuardedEmbeddings(runtime: *EnrichmentRuntime, writes: []const GuardedEm
         return;
     }
     for (writes) |write| if (write.ordered_input != null) return error.ArtifactCatalogDrift;
+    if (runtime.generated_publication == null) if (runtime.publish_embeddings) |publish| {
+        try publish(runtime.write_ctx, .{
+            .runtime = runtime,
+            .writes = writes,
+            .accepted = accepted,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        for (writes, accepted) |write, committed| {
+            if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
+        }
+        return;
+    };
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     if (runtime.generated_publication != null) {
@@ -41742,6 +42467,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         has_generation: bool,
         previous: inventory.Manifest,
         source_digest: ?[32]u8,
+        upstream_digest: ?[32]u8,
         persist: bool,
         retain_payload: bool,
         accepted: bool,
@@ -41775,17 +42501,25 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         head_key[internal_keys.findComponentTerminator(head_key, 1).? + 2] = internal_keys.producer_generation_head_kind;
         const head_raw = read.get(head_key) catch |err| if (err == error.NotFound) null else return err;
         try token.observePrecondition(head_key, head_raw, try ordered_publication.artifactRevision(&read, token.namespace, head_key));
+        var upstream_digest: ?[32]u8 = null;
         if (request.upstream_artifact_name.len != 0) {
             const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", request.upstream_artifact_name);
             defer runtime.alloc.free(upstream_key);
             const assets = @import("../artifact_asset_publication.zig");
             const definition = plan.plan().seed_catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.EnrichmentSourceChanged;
-            const upstream = if (@import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*))
+            const external = @import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*);
+            const upstream = if (external)
                 try assets.readExternalUpstream(runtime.alloc, &token, &read, upstream_key)
             else
                 try assets.readUpstream(runtime.alloc, &token, &read, upstream_key);
             defer if (upstream) |bytes| runtime.alloc.free(bytes);
-            if (token.source.exists and upstream == null) return error.ArtifactPublicationPending;
+            // A generated asset can publish a proven absence. readUpstream
+            // requires its current proof and inherits the causal inputs.
+            // External seeds have no such receipt. An absent seed still waits.
+            if (token.source.exists) {
+                if (external and upstream == null) return error.ArtifactPublicationPending;
+                if (upstream) |bytes| upstream_digest = sourceRecordDigest(bytes);
+            }
         }
         const accepted = try token.accepted(runtime.alloc, &read);
         // Resolve consumers from the same immutable catalog as the token,
@@ -41801,7 +42535,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
             if (consumer.consumes(requestArtifactName(request), include_default)) break true;
         } else false;
         const persist = try shouldStoreChunkArtifacts(runtime.alloc, request, has_text);
-        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
+        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .upstream_digest = upstream_digest, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
     };
     defer captured.token.deinit();
     if (captured.accepted) {
@@ -41816,7 +42550,8 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
     // Provider calls hold no storage snapshot or apply lock. Reusing a cached
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
-    if (!std.meta.eql(source.source_record_digest, captured.source_digest)) return error.EnrichmentSourceChanged;
+    if (!std.meta.eql(source.source_record_digest, captured.source_digest) or
+        !std.meta.eql(source.upstream_digest, captured.upstream_digest)) return error.EnrichmentSourceChanged;
     // The primary input position fences seed-only changes. Also record the
     // seed as a causal input when it supplied a nonlocal render, so reads can
     // distinguish a generated replacement without executing the template.
@@ -49404,7 +50139,29 @@ test "enrichment applied checkpoint stays degraded until runtime status clears" 
             defer lite_runtime.retrying = false;
             lite_runtime.applied_publication_mutex.lockUncancelable(std.testing.io);
             defer lite_runtime.applied_publication_mutex.unlock(std.testing.io);
-            try std.testing.expectEqual(@as(?u64, 10), workerStep(&lite_runtime));
+
+            // Waiting to retry still closes connections that have expired.
+            var threaded: std.Io.Threaded = .init(alloc, .{});
+            defer threaded.deinit();
+            var connections: scraping.ConnectionCache = .init(threaded.io());
+            defer connections.deinit();
+            lite_runtime.config.connections = &connections;
+            defer lite_runtime.config.connections = null;
+            const store_vtable = lite_runtime.store.vtable;
+            defer lite_runtime.store.vtable = store_vtable;
+            var unprobed_vtable = store_vtable.*;
+            unprobed_vtable.begin_authority_probe = null;
+            // The worker waits in one place when the authority is busy, and in
+            // another when the store has none to check.
+            for ([_]*const @TypeOf(unprobed_vtable){ store_vtable, &unprobed_vtable }) |vtable| {
+                lite_runtime.store.vtable = vtable;
+                try cacheTestConnection(alloc, threaded.io(), &connections);
+                try std.testing.expectEqual(@as(?u64, 10), workerStep(&lite_runtime));
+                try std.testing.expectEqual(1, connections.idle_len);
+                connections.idle[0].opened_ns = 0;
+                try std.testing.expectEqual(@as(?u64, 10), workerStep(&lite_runtime));
+                try std.testing.expectEqual(0, connections.idle_len);
+            }
         }
 
         try enrichment_state.saveProjectionCheckpoint(writer_store, scope_name, .{ .generation = lease_rewind.generation, .applied_sequence = 12 });
@@ -50663,6 +51420,68 @@ fn storePutBatchCheckedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
     }
 }
 
+/// Borrowed only for the duration of the live owner's commit. The primary
+/// and its standby must see the exact same producer output and source image.
+pub const LocalContextAsset = struct {
+    text_documents: []const derived_types.DerivedDocument,
+    runtime: *EnrichmentRuntime,
+    source: LocalSourceFence,
+    writes: []const KVPair,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *context_dependency_store.Plan) !void {
+        const runtime = self.runtime;
+        try self.validateLease(txn);
+        try validateLocalSourceFence(runtime, txn, self.source);
+        for (self.writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(txn, write.key);
+        const dependency = self.source.dependency.?;
+        try planContextPublishTxn(runtime, txn, self.source.doc_key, dependency, plan);
+        // Registration precedes provider execution and normally suppresses
+        // unchanged subscriptions. The standby never ran that registration.
+        for (dependency.publish.resolution.tuples) |tuple| {
+            const key = try context_dependency_store.subscriptionKeyAlloc(runtime.alloc, tuple.spec, tuple.tuple, dependency.artifact, self.source.doc_key);
+            defer runtime.alloc.free(key);
+            try plan.put(key, tuple.residual);
+        }
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
+    if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
+        const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+        const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        if (dependency.publish.resolution.inherited_rows.len != 0) {
+            const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        // Journal the text document with the accepted bytes. A later local
+        // replay window is invisible to the standby, and regeneration may
+        // be unavailable after promotion. Only the key enters the journal.
+        const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+        defer runtime.alloc.free(targets);
+        for (targets, text_indexes) |*target, name| target.* = .{ .kind = .full_text, .index_name = name };
+        try commit(runtime.write_ctx, .{
+            .text_documents = if (targets.len == 0) &.{} else &.{.{
+                .key = source.artifact_key,
+                .cleaned_value = validated,
+                .targets = targets,
+            }},
+            .runtime = runtime,
+            .writes = writes,
+            .source = source,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        return true;
+    };
+    try storePutBatchGuarded(runtime, writes, &.{}, source);
+    return false;
+}
+
 fn storePutBatchChecked(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, check: StoreBatchCheck) !void {
     const dependency_locked = check == .local and check.local.dependency != null;
     if (dependency_locked) runtime.index_manager.lockContextDependencies();
@@ -50683,7 +51502,12 @@ fn storePutBatchChecked(runtime: *EnrichmentRuntime, writes: []const KVPair, del
         .extraction => |guard| try guard.validate(runtime, &batch),
         .local => |guard| {
             try validateLocalSourceFence(runtime, &batch, guard.*);
-            if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+            if (guard.dependency) |dependency| {
+                var plan = context_dependency_store.Plan.init(runtime.alloc);
+                defer plan.deinit();
+                try planContextPublishTxn(runtime, &batch, guard.doc_key, dependency, &plan);
+                try context_dependency_store.applyPlanToTxn(&batch, &plan);
+            }
         },
     }
     for (writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, write.key);
@@ -50729,6 +51553,7 @@ fn remoteRenderConfig(
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
     io: ?Io,
+    connections: ?*scraping.ConnectionCache,
     cancellation: CancellationToken,
     max_media_parts: ?usize,
     retry_hint: ?template_remote.RetryHintObserver,
@@ -50746,6 +51571,9 @@ fn remoteRenderConfig(
     if (comptime @hasField(template_remote.RenderConfig, "io")) {
         config.io = io;
     }
+    if (comptime @hasField(template_remote.RenderConfig, "connections")) {
+        config.connections = connections;
+    }
     if (comptime @hasField(template_remote.RenderConfig, "cancellation")) {
         config.cancellation = scraping.CancellationToken.fromCallback(
             cancellation.ptr,
@@ -50761,6 +51589,7 @@ test "enrichment remote render config preserves runtime execution context" {
         null,
         null,
         std.Io.Threaded.global_single_threaded.io(),
+        null,
         CancellationToken.fromAtomic(&canceled),
         null,
         null,
@@ -50809,7 +51638,7 @@ fn fetchEnrichmentSource(
 ) !PreparedDocumentSourceCache.FetchOutcome {
     try checkProviderFailureGuard(runtime);
     const cancellation = enrichmentSourceCancellation(runtime);
-    var config = remoteRenderConfig(runtime.config.secret_store, runtime.config.remote_content, runtime.config.io, cancellation.token(), null, scopedRetryHint(runtime.config.fetch_retry_hint, request, raw));
+    var config = remoteRenderConfig(runtime.config.secret_store, runtime.config.remote_content, runtime.config.io, runtime.config.connections, cancellation.token(), null, scopedRetryHint(runtime.config.fetch_retry_hint, request, raw));
     config.deadline_ns = runtime.active_provider_guard.nativeDeadlineNs(null);
     return cache.fetchControlled(source_url, credentials, config, cancellation.token()) catch |err| return providerInvocationFailure(runtime, err);
 }
@@ -50855,7 +51684,7 @@ fn extractModelChunkSourceCached(a: Allocator, config: Config, raw: []const u8, 
         .none => return .{},
         .text => |value| {
             if (@import("../../../chunking/chunk.zig").isRemoteModelLocator(value)) {
-                var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, null, scopedRetryHint(config.fetch_retry_hint, request, raw));
+                var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, null, scopedRetryHint(config.fetch_retry_hint, request, raw));
                 render_config.deadline_ns = owner.deadline_ns;
                 if (comptime @hasField(template_remote.RenderConfig, "cancellation")) {
                     if (context) |controlled| if (controlled.cancellation) |token| {
@@ -51000,7 +51829,7 @@ fn renderSourceTemplateText(
     raw_doc: []const u8,
     source_template: []const u8,
 ) ![]const u8 {
-    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, null, config.fetch_retry_hint);
+    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, null, config.fetch_retry_hint);
     render_config.deadline_ns = config.source_deadline_ns;
     const owner: asset_producer_mod.InvocationContext = .{ .deadline_ns = config.source_deadline_ns, .cancellation = config.cancellation };
     try checkPreparedSourceOwner(owner);
@@ -51107,7 +51936,7 @@ fn renderSourceParts(
     max_media_parts: ?usize,
 ) !?[]template.ContentPart {
     if (request.source_template.len == 0) return null;
-    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, max_media_parts, scopedRetryHint(config.fetch_retry_hint, request, raw_doc));
+    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, max_media_parts, scopedRetryHint(config.fetch_retry_hint, request, raw_doc));
     render_config.deadline_ns = config.source_deadline_ns;
     const owner: asset_producer_mod.InvocationContext = .{ .deadline_ns = config.source_deadline_ns, .cancellation = config.cancellation };
     try checkPreparedSourceOwner(owner);
@@ -52997,6 +53826,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         provider_calls: usize = 0,
         generation: u8 = 1,
         work_generation: u8 = 1,
+        follower: bool = false,
         handoff_on_embed: bool = false,
         stale_submissions: usize = 0,
         pressure_on_dispatch: ?struct { runtime: *EnrichmentRuntime, manager: *resource_manager_mod.ResourceManager } = null,
@@ -53013,6 +53843,7 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         }
         fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.follower) return @import("kernel_error_identity").statusFromError(error.NotLeader);
             token.* = @splat(self.work_generation);
             return .ok;
         }
@@ -53161,6 +53992,10 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
         try expect.expectEqual(@as(usize, 0), harness.publications);
     }
     if (fenced) {
+        harness.follower = true;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 0), harness.provider_calls);
+        harness.follower = false;
         harness.handoff_on_embed = true;
         try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
         try expect.expectEqual(@as(usize, 1), harness.provider_calls);
@@ -53195,6 +54030,16 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
     }
     try Step.run(runtime, dense, request, &cache, &sources, &window);
     try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+    if (fenced) {
+        harness.follower = true;
+        defer harness.follower = false;
+        try Step.run(runtime, dense, request, &cache, &sources, &window);
+        harness.generation += 1;
+        defer harness.generation -= 1;
+        try expect.expectError(error.ArtifactPublicationPending, Step.run(runtime, dense, request, &cache, &sources, &window));
+        try expect.expectEqual(@as(usize, 1), harness.provider_calls);
+        try expect.expectEqual(@as(usize, 1), harness.publications);
+    }
     // Updating operational policy must preserve the exact authority and the
     // accepted causal proof, not just a high-level config hash.
     var policy_cfg = (try db.getEnrichment(alloc, .embedding, "model")).?;
@@ -53366,6 +54211,14 @@ test "ordered artifact inventory dense parts hash preserves legacy bytes without
 }
 
 test "ordered artifact inventory chunks of an external asset publish from its seeded bytes" {
+    try testOrderedAssetChunks(false);
+}
+
+test "ordered artifact inventory chunks require current evidence before accepting an absent generated asset" {
+    try testOrderedAssetChunks(true);
+}
+
+fn testOrderedAssetChunks(generated: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const inventory = @import("../artifact_chunk_manifest.zig");
     const alloc = std.testing.allocator;
@@ -53397,12 +54250,12 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     var db = try db_mod.DB.open(alloc, path, options);
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
-    // Maintained outside Antfly: only seeds write it, and no producer
-    // publishes a receipt for its consumers to bind to.
-    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    // An authored asset has no producer receipt. The generated case
+    // depends on a field that is deliberately absent from the live row.
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain", .field = if (generated) "missing" else "" });
     try db.addEnrichment(.{ .name = "notes_chunks", .kind = .chunk, .source_artifact_name = "notes", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"notes_chunks\"}]}" });
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = if (generated) "{}" else "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     catalog.binding.effect_protocol = 15;
@@ -53424,12 +54277,42 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer freeWorkerChunkCache(runtime.alloc, &cache);
     var window: GeneratedReplayWindow = .{ .alloc = runtime.alloc };
     defer window.deinit();
-    // Each round publishes through the ordered log; the consumer observes
-    // the external asset without a producer proof.
     var index: u64 = 4;
+    if (generated) {
+        // The initial inventory census may run without a parent, but it
+        // cannot publish a chunk outcome or discharge the parent's debt.
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        {
+            var census = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+            defer census.deinit();
+            try std.testing.expect(census.command.mode == .census);
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = census.command }, .{ .term = 1, .index = index });
+            index += 1;
+        }
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        var parent = for (plan.plan().generated_templates) |candidate| {
+            if (candidate.kind == .asset and std.mem.eql(u8, candidate.artifact_name, "notes")) break candidate;
+        } else return error.TestUnexpectedResult;
+        parent.doc_key = request.doc_key;
+        var batch: PreparedAssetBatch = .{};
+        defer batch.deinit(runtime.alloc);
+        var prepared_sources = PreparedDocumentSourceCache.init(runtime);
+        defer prepared_sources.deinit();
+        var scope: FailureScope = .{};
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, parent, &batch, &prepared_sources, &window, &scope));
+        var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+        defer decoded.deinit();
+        try std.testing.expect(decoded.command.mutations[0].value == null);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = decoded.command }, .{ .term = 1, .index = index });
+        index += 1;
+    }
     var published = false;
     for (0..4) |_| {
+        const before = harness.calls;
         processChunkText(runtime, request, &cache, &window, null) catch |err| {
+            try std.testing.expect(harness.calls > before);
             if (err != error.ArtifactPublicationPending) return err;
             var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
             defer decoded.deinit();
@@ -53445,7 +54328,11 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer alloc.free(manifest_key);
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
-    try std.testing.expectEqual(@as(u64, 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    try std.testing.expectEqual(@as(u64, if (generated) 0 else 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    if (generated) {
+        var accepted = try @import("../artifact_chunk_publication.zig").readAcceptedRoot(alloc, &read, "doc", "notes_chunks");
+        defer accepted.deinit();
+    }
 }
 
 test "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes" {
@@ -53762,6 +54649,16 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return @splat(self.generation);
         }
+        fn acquire(_: *anyopaque, token: *ordered_publication.WorkToken) callconv(.c) @import("kernel_error_identity").Status {
+            token.* = @splat(17);
+            return .ok;
+        }
+        fn enqueueOwned(ptr: *anyopaque, namespace: *const ordered_publication.Namespace, bytes: [*]const u8, len: usize, token: *const ordered_publication.WorkToken, receipt: *ordered_publication.DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status {
+            if (!std.mem.allEqual(u8, token, 17)) return @import("kernel_error_identity").statusFromError(error.NotLeader);
+            enqueue(ptr, namespace.*, bytes[0..len]) catch |err| return @import("kernel_error_identity").statusFromError(err);
+            receipt.* = .{};
+            return .ok;
+        }
         fn enqueue(ptr: *anyopaque, _: ordered_publication.Namespace, bytes: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const copy = try self.alloc.dupe(u8, bytes);
@@ -53858,7 +54755,12 @@ fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatc
         .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm },
         .start_index_workers = false,
         .start_optional_runtimes = false,
-        .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue },
+        // The batched case must carry ownership through both chunk creation
+        // and deferred vector submission. No unowned fallback is available.
+        .artifact_publication_dispatcher = if (batching == .items)
+            .{ .ptr = &harness, .acquire_work_status = Harness.acquire, .enqueue_owned_status = Harness.enqueueOwned }
+        else
+            .{ .ptr = &harness, .enqueue = Harness.enqueue },
     });
     defer db.close();
     try db.setSchemaJson(alloc, if (batching == .relational_retry)
@@ -55471,6 +56373,14 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     defer queued.deinit();
                     try std.testing.expectEqualDeep(try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 }), queued.command);
                 }
+                const command_page = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
+                var receiver = blk: {
+                    var snapshot = try db.core.store.beginReadTxn();
+                    defer snapshot.abort();
+                    break :blk try stream_progress.prepareCommand(alloc, &snapshot, db.root_incarnation, command_page, plan.plan());
+                };
+                defer receiver.deinit();
+                try std.testing.expectEqual(receiver.record.closed, receiver.coverage != null);
                 var competing: ?stream_progress.Prepared = null;
                 defer if (competing) |*value| value.deinit();
                 if (pass == 0 and committed_pages == 0) {
@@ -55484,32 +56394,21 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                 {
                     var writer = try db.core.store.beginWriteTxn();
                     defer writer.abort();
-                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &prepared));
-                    const page_command = try stream_progress.commandFor(&prepared, vector_request, plan.plan(), .{ .visits = 1 });
-                    var checked_page = try stream_progress.prepareCommand(alloc, &writer, db.root_incarnation, page_command, plan.plan());
-                    defer checked_page.deinit();
-                    try std.testing.expectEqual(if (prepared.record.closed) @as(?bool, pass == 0) else null, checked_page.coverage);
-                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
-                    try stream_progress.stageCommand(&writer, db.root_incarnation, &checked_page, page_command);
-                    if (checked_page.coverage) |produced| {
-                        const epoch = @import("../artifact_coverage_epoch.zig");
-                        const outcome = if (produced) "produced" else "skipped";
-                        const counter = try epoch.counter(alloc, epoch.forCommand(page_command), page_command.producer_name, page_command.producer_generation, outcome);
-                        defer alloc.free(counter);
-                        try std.testing.expectEqual(@as(u64, 1), try internal_keys.decodeDerivedCoverageOutcomeCount(try writer.get(counter)));
-
+                    try std.testing.expectError(error.DurableRootIncarnationUnavailable, stream_progress.stage(&writer, 0, &receiver));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
+                    if (receiver.coverage != null) {
                         // A closed legacy record authenticated its members but
                         // omitted the live-output bit. It cannot retire work
                         // before the receiver independently rescans the prefix.
-                        var legacy = checked_page.record.progress;
+                        var legacy = receiver.record.progress;
                         legacy.produced = false;
-                        const raw = try alloc.dupe(u8, checked_page.encoded);
+                        const raw = try alloc.dupe(u8, receiver.encoded);
                         defer alloc.free(raw);
                         @memcpy(raw[0..4], "AVP2");
                         @memcpy(raw[36..68], &try @import("../artifact_stream_census.zig").boundDigest(vector_request, plan.plan(), legacy));
                         raw[68] = 1;
                         std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
-                        try writer.put(&checked_page.selected, raw);
+                        try writer.put(&receiver.selected, raw);
                         try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &writer, db.root_incarnation, vector_request, plan.plan()));
                         var rescanned = (try stream_progress.prepare(alloc, &writer, db.root_incarnation, vector_request, plan.plan(), .{ .visits = 1 }, null)) orelse return error.TestMissingCensusRescan;
                         defer rescanned.deinit();
@@ -55522,8 +56421,8 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     var writer = try db.core.store.beginWriteTxn();
                     errdefer writer.abort();
                     const pending = (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents;
-                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &prepared));
-                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &prepared));
+                    try std.testing.expect(try stream_progress.stage(&writer, db.root_incarnation, &receiver));
+                    try std.testing.expect(!try stream_progress.stage(&writer, db.root_incarnation, &receiver));
                     if (competing) |*value| try std.testing.expectError(error.EnrichmentSourceChanged, stream_progress.stage(&writer, db.root_incarnation, value));
                     try std.testing.expectEqual(pending, (try @import("../artifact_producer_obligations.zig").load(&writer)).?.pending_documents);
                     try writer.commit();
@@ -55535,6 +56434,18 @@ fn testOrderedChunkVectorCallback(dense: bool) !void {
                     const stored = (try stream_progress.load(&snapshot, db.root_incarnation, vector_request, plan.plan())).?;
                     try std.testing.expectEqualDeep(prepared.record.claim, stored.claim);
                     try std.testing.expectEqual(stored.progress.enumerated, stored.closed);
+                    if (stored.closed) {
+                        try std.testing.expectEqual(pass == 0, stored.progress.produced);
+                        const epoch = @import("../artifact_coverage_epoch.zig");
+                        const marker = try epoch.marker(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, "doc");
+                        defer alloc.free(marker);
+                        try std.testing.expectEqualStrings(if (pass == 0) "produced" else "skipped", try snapshot.get(marker));
+                        for ([_][]const u8{ "produced", "skipped", "terminal_failed" }, 0..) |name, ordinal| {
+                            const counter = try epoch.counter(alloc, stored.progress.observation.authority, "sparse", command_page.producer_generation, name);
+                            defer alloc.free(counter);
+                            try std.testing.expectEqual(@as(u64, @intFromBool(ordinal == pass)), try internal_keys.decodeDerivedCoverageOutcomeCount(try snapshot.get(counter)));
+                        }
+                    }
                     if (!stored.progress.enumerated) try std.testing.expectError(error.ArtifactPublicationPending, stream_progress.prepareClosure(alloc, &snapshot, db.root_incarnation, vector_request, plan.plan()));
                     // Lost-reply duplicate reuses only the receiver's verified
                     // record, not the requester's private scan checkpoint.
@@ -66252,4 +67163,385 @@ test "content aware OCR replays retained grid geometry without guessing cell con
         if (after.ambiguous_table.len != 0) try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
         std.debug.print("grid {s} previous={d} localized={d} uncertain={d} planned={d}\n", .{ row.id, before.missing.len, after.missing.len, after.ambiguous_table.len, if (plan) |p| p.count else 0 });
     }
+}
+
+test "content aware OCR comparison never imports unverified literal evidence" {
+    const doc = document_extraction_mod;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest: [64]u8 = @splat('a');
+    var prior: doc.Unit = .{ .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .page_number = 1, .page_bbox = .{ 0, 0, 700, 600 }, .page_rotation = 90, .method = @constCast("ocr_text"), .source_sha256 = @constCast(&digest), .ocr_attempted = true, .ocr_used = true, .extraction_status = @constCast("completed"), .text = @constCast("Open weekdays from nine until five\nABCD00000012"), .ocr_output_quality = @constCast("{}"), .reader_model = @constCast("old") };
+    try std.testing.expect(grounded_page.sameFrozenLiteral("A B  \r\nC", "A  B\nC"));
+    const cases = [_][2][]const u8{
+        .{ "A\nB", "A\n← →\nB" },
+        .{ "A|B", "A| B" },
+        .{ "A | 30 | 22", "A | 22 | 30" },
+        .{ "To [REDACTED]", "To [REDACTED] Jane" },
+        .{ "December 23", "December 28" },
+        .{ "Drive 146GB", "Drive 14668" },
+        .{ "Badge SN104", "Badge SN104 EXTRA" },
+        .{ "Envelope", "Envelope Note" },
+        .{ "[ ] Checkbox", "[x] Checkbox" },
+    };
+    for (cases) |pair| {
+        var current = prior;
+        current.text = @constCast(pair[0]);
+        prior.text = @constCast(pair[1]);
+        const result = try compareLiteralWitness(prior, current, digest);
+        try std.testing.expect(result == .differs);
+        const receipt = LiteralComparison{ .artifact = "secondary", .generation = 1, .result = result };
+        try recordLiteralComparisons(a, &current, &.{receipt});
+        try std.testing.expectEqualStrings(pair[0], current.text);
+        try std.testing.expect(doc.pageQuality(current).status == .needs_review);
+        try std.testing.expect(std.mem.indexOf(u8, current.ocr_output_quality.?, pair[1]) == null);
+        try recordLiteralComparisons(a, &current, &.{.{ .artifact = "secondary", .generation = 2, .result = .matches }});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, current.ocr_output_quality.?, "literal_comparisons"));
+        try std.testing.expect(std.mem.indexOf(u8, current.ocr_output_quality.?, "comparison_disagreement") == null);
+        try std.testing.expectError(error.OcrEvidenceRegression, compareLiteralWitness(prior, current, @splat('b')));
+        try std.testing.expect(try compareLiteralWitness(current, current, digest) == .matches);
+    }
+    prior.source_sha256 = null;
+    try std.testing.expect(try compareLiteralWitness(prior, prior, digest) == .unavailable);
+}
+
+test "content aware OCR retains a verified literal without contaminating grounding or signing off a disagreement" {
+    const doc = document_extraction_mod;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest: [64]u8 = @splat('a');
+    var prior: doc.Unit = .{ .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .page_number = 1, .page_bbox = .{ 0, 0, 700, 600 }, .page_rotation = 90, .method = @constCast("ocr_text"), .source_sha256 = @constCast(&digest), .ocr_attempted = true, .ocr_used = true, .extraction_status = @constCast("completed"), .text = @constCast("Open weekdays from nine until five\nABCD00000012"), .ocr_output_quality = @constCast("{}"), .reader_model = @constCast("old") };
+    var candidate = prior;
+    candidate.text = @constCast("ABCD00000012");
+    candidate.reader_model = @constCast("new");
+    candidate.grounded_page_json = @constCast("{\"generated\":[{\"text\":\"description\"}]}");
+    const pinned = "gs://bucket/objects/sha256/" ++ ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ++ ".pdf";
+    if (@hasDecl(scraping, "parseGcsLocationAlloc")) {
+        try std.testing.expect(try LiteralReference.pinnedLegacySource(a, pinned ++ "?generation=7", digest));
+        try std.testing.expect(!try LiteralReference.pinnedLegacySource(a, pinned, digest));
+        try std.testing.expect(!try LiteralReference.pinnedLegacySource(a, pinned ++ "?generation=7&generation=9", digest));
+        try std.testing.expect(!try LiteralReference.pinnedLegacySource(a, pinned ++ "?generation=7", @splat('b')));
+    }
+    prior.source_sha256 = null;
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    prior.source_sha256 = @constCast(&digest);
+    var suggestion = candidate;
+    suggestion.ocr_rendered_width = 600;
+    suggestion.ocr_rendered_height = 700;
+    suggestion.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .review);
+    for ([_]struct { text: []const u8, disputed: bool, width: u32 = 600, reader: []const u8 = "alternate", code: ?[]const u8 = null, confirmed: bool = true }{
+        .{ .text = prior.text, .code = "ABCD00000012", .disputed = false },
+        .{ .text = prior.text, .code = "ABCD0000001", .disputed = true },
+        .{ .text = prior.text, .code = "BCD00000012", .disputed = true },
+        .{ .text = prior.text, .code = "ABCD00000013", .confirmed = false, .disputed = true },
+        .{ .text = "Open  weekdays from nine until five  \n← →\nABCD00000012", .disputed = false },
+        .{ .text = "Open weekends from noon until six\nABCD00000012", .disputed = true },
+        .{ .text = "ABCD00000012", .disputed = true },
+        .{ .text = prior.text, .width = 300, .disputed = true },
+        .{ .text = prior.text, .reader = "other", .disputed = true },
+        .{ .text = "", .disputed = true },
+    }) |case| {
+        suggestion.grounded_page_json = try std.json.Stringify.valueAlloc(a, grounded_page.Page{
+            .width = 600,
+            .height = 700,
+            .recovery_reader = case.reader,
+            .candidates = &.{.{
+                .box = .{ 0, 0, @floatFromInt(case.width), 700 },
+                .text = case.text,
+                .detail = if (case.code) |code| .{ .width = 600, .height = 700, .dpi = 240, .rotation_ccw = 0, .code128 = code, .corroborated = case.confirmed } else null,
+            }},
+        }, .{});
+        for ([_]LiteralSelection{ .migration, .review }) |mode| {
+            const retained = (try retainLiteral(a, mode, prior, suggestion, "units", 7, "fp", digest)).?;
+            try std.testing.expectEqualStrings(prior.text, retained.text);
+            try std.testing.expectEqualStrings(suggestion.grounded_page_json.?, retained.grounded_page_json.?);
+            const quality = doc.pageQuality(retained);
+            try std.testing.expectEqual(case.disputed, quality.status == .needs_review);
+            try std.testing.expectEqual(case.disputed, doc.pageTasks(retained).?.ocr == .partial);
+            if (case.disputed) try std.testing.expectEqualStrings("literal_disagreement", quality.reasons[0]);
+            try std.testing.expect(quality.reviewReason(retained, 2) == null);
+        }
+    }
+    var redacted = prior;
+    redacted.text = @constCast("[redacted] from nine until five\nABCD00000012");
+    const guarded = (try retainLiteral(a, .review, redacted, suggestion, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings("redaction_marker", doc.pageQuality(guarded).reasons[1]);
+    var unbound = suggestion;
+    unbound.ocr_recovery = null;
+    const unchecked = (try retainLiteral(a, .migration, prior, unbound, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(unchecked).reasons[0]);
+    for ([_][]const u8{ "{}", "{", "{\"candidates\":[]}" }) |invalid| {
+        suggestion.grounded_page_json = @constCast(invalid);
+        const retained = (try retainLiteral(a, .review, prior, suggestion, "units", 7, "fp", digest)).?;
+        try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(retained).reasons[0]);
+    }
+    // A crop can disagree even when the published footer matches the
+    // frozen page. The conflict is in the receipt, not the primary text.
+    var rejected = candidate;
+    rejected.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .rejected);
+    rejected.extraction_warning = @constCast("; region_recovery=reference_mismatch; region_calls=1");
+    for ([_]LiteralSelection{ .migration, .review }) |mode| {
+        const disputed = (try retainLiteral(a, mode, prior, rejected, "units", 7, "fp", digest)).?;
+        try std.testing.expectEqualStrings(prior.text, disputed.text);
+        try std.testing.expectEqualDeep(rejected.ocr_recovery, disputed.ocr_recovery);
+        try std.testing.expect(doc.pageTasks(disputed).?.ocr == .partial);
+        try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(disputed).reasons[0]);
+        try std.testing.expect(doc.pageQuality(disputed).reviewReason(disputed, 2) == null);
+    }
+    rejected.ocr_recovery.?.outcome = .partial;
+    const partial = (try retainLiteral(a, .review, prior, rejected, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(partial).?.ocr == .partial);
+    rejected.ocr_recovery.?.outcome = .failed;
+    rejected.extraction_warning = @constCast("; region_recovery=unsupported_geometry; region_calls=0");
+    const terminal_retry = (try retainLiteral(a, .review, prior, rejected, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(terminal_retry).?.ocr == .partial);
+    try std.testing.expectEqualDeep(rejected.ocr_recovery, terminal_retry.ocr_recovery);
+    const chosen = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings(prior.text, chosen.text);
+    try std.testing.expectEqualStrings("old", chosen.reader_model.?);
+    try std.testing.expectEqualStrings(candidate.grounded_page_json.?, chosen.grounded_page_json.?);
+    try std.testing.expect(doc.pageTasks(chosen).?.captioning == .completed);
+    try std.testing.expect(doc.pageTasks(chosen).?.ocr == .completed);
+    try std.testing.expect(!doc.pageQuality(chosen).human_verified);
+    try std.testing.expect(std.mem.indexOf(u8, chosen.ocr_output_quality.?, "\"generation\":7") != null);
+    candidate.text = @constCast("Open weekends\nABCD00000012");
+    const conflict = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(conflict).?.ocr == .partial);
+    try std.testing.expect(try retainLiteral(a, .review, prior, candidate, "units", 7, "fp", digest) == null);
+    try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(conflict).reasons[0]);
+    try std.testing.expect(doc.pageQuality(conflict).reviewReason(conflict, 2) == null);
+    candidate.text = @constCast("ABCD00000013");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.text = prior.text;
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.text = @constCast("ABCD00000012");
+    candidate.grounded_page_json = @constCast("{\"missing\":[[1,1,40,40]]}");
+    candidate.extraction_warning = @constCast("; region_recovery=InferenceCapacityUnavailable; region_calls=0");
+    try std.testing.expect(doc.pageQuality(candidate).reviewReason(candidate, 2) != null);
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.extraction_warning = @constCast("; region_recovery=unsupported_geometry; region_calls=0");
+    try std.testing.expect(doc.pageQuality(candidate).reviewReason(candidate, 2) == null);
+    const terminal = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(terminal).?.ocr == .partial);
+    candidate.extraction_warning = @constCast("; region_recovery=review_only; region_calls=1");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.extraction_warning = null;
+    const uncovered = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expect(doc.pageTasks(uncovered).?.ocr == .partial);
+    candidate.ocr_recovery = doc.Recovery.init("other", 1, .detected, .failed);
+    candidate.extraction_warning = @constCast("; region_recovery=ReadModelLoadTimeout; region_calls=1");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.extraction_warning = @constCast("; region_recovery=InvalidVisualDescription; region_calls=1");
+    const fallback = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings(prior.text, fallback.text);
+    try std.testing.expect(fallback.ocr_recovery.?.outcome == .failed);
+    try std.testing.expect(doc.pageTasks(fallback).?.ocr == .partial);
+    try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(fallback).reasons[1]);
+    candidate.ocr_recovery = null;
+    candidate.extraction_warning = null;
+    try std.testing.expectError(error.OcrEvidenceRegression, retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", @splat('b')));
+    candidate.ocr_output_quality = @constCast("{\"generated_figure\":true}");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    candidate.ocr_output_quality = @constCast("{}");
+    candidate.page_rotation = 270;
+    try std.testing.expectError(error.OcrEvidenceRegression, retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest));
+    candidate.page_rotation = 90;
+    prior.extraction_status = @constCast("failed_ocr");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    prior.extraction_status = @constCast("completed");
+    prior.text = @constCast("<figure>description</figure>\nABCD00000012");
+    try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    prior.text = @constCast("Printed label\n![image](image_2.png)\nABCD00000012");
+    const stripped = (try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest)).?;
+    try std.testing.expectEqualStrings("Printed label\n\nABCD00000012", stripped.text);
+    try std.testing.expectEqual(.partial, doc.pageTasks(stripped).?.ocr.?);
+    try std.testing.expect(std.mem.indexOf(u8, stripped.ocr_output_quality.?, "\"attachment_placeholder_removed\":true") != null);
+    for ([_][]const u8{ "label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">" }) |ambiguous| {
+        prior.text = @constCast(ambiguous);
+        try std.testing.expect(try retainLiteral(a, .migration, prior, candidate, "units", 7, "fp", digest) == null);
+    }
+}
+
+test "content aware OCR replays migration evidence against frozen transcripts" {
+    const a = std.testing.allocator;
+    const path = platform.env.getenv("ANTFLY_TEST_LITERAL_MIGRATION") orelse return error.SkipZigTest;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct {
+        id: u32,
+        digest: []const u8,
+        prior: document_extraction_mod.Unit,
+        next: document_extraction_mod.Unit,
+        expected: enum { unchanged, retained, disputed },
+    };
+    const parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.len > 0);
+    for (parsed.value) |row| {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try std.testing.expectEqual(@as(usize, 64), row.digest.len);
+        const result = try retainLiteral(scratch.allocator(), .migration, row.prior, row.next, "units", 1, "fp", row.digest[0..64].*);
+        const unit = result orelse row.next;
+        const quality = document_extraction_mod.pageQuality(unit);
+        const tasks = document_extraction_mod.pageTasks(unit).?;
+        std.debug.print("literal-check {d} {s} {s} {s}\n", .{ row.id, unit.method, @tagName(tasks.ocr.?), if (quality.reasons.len == 0) "ok" else quality.reasons[0] });
+        try std.testing.expectEqual(row.expected != .unchanged, result != null);
+        if (result != null) {
+            try std.testing.expectEqualStrings(try pdf_evidence.legacyLiteral(scratch.allocator(), row.prior.text), unit.text);
+            try std.testing.expectEqualStrings(row.next.grounded_page_json.?, unit.grounded_page_json.?);
+            try std.testing.expectEqual(row.expected == .disputed, tasks.ocr == .partial);
+        }
+    }
+}
+
+test "content aware OCR migration binds the physical publication and recomputes offsets before cloning" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "retry" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(a, store);
+    defer erased.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retry-indexes", .{tmp.sub_path});
+    defer a.free(path);
+    var manager = try index_manager_mod.IndexManager.init(a, path);
+    defer manager.deinit();
+    var runtime = EnrichmentRuntime{
+        .alloc = a,
+        .io_impl = null,
+        .store = erased,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = &manager,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{},
+        .ownership = undefined,
+    };
+    const digest: [64]u8 = @splat('a');
+    const saved = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .page_number = 1,
+        .unit_type = @constCast("page"),
+        .method = @constCast("ocr_text"),
+        .page_bbox = .{ 0, 0, 600, 700 },
+        .ocr_used = true,
+        .ocr_output_quality = @constCast("{}"),
+        .text = @constCast("invoice total 25\nABCD00000012"),
+        .extraction_status = @constCast("completed"),
+        .ocr_attempted = true,
+        .source_sha256 = @constCast(&digest),
+    };
+    const key = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", saved.unit_id);
+    defer a.free(key);
+    const fp = try documentExtractionUnitFingerprintAlloc(a, saved);
+    defer a.free(fp);
+    const bytes = try @import("document_unit_payload.zig").encodeAlloc(a, "doc", "pages", saved, fp, "source.pdf", "application/pdf", .{ .range_id = "r" });
+    defer a.free(bytes);
+    try storePutWithRetry(&runtime, key, bytes);
+
+    const descriptors = [_]DocumentExtractionUnitDescriptor{.{ .key = key, .fingerprint = fp }};
+    const nav = try hierarchy_navigation.artifactDigestAlloc(a, &descriptors);
+    defer a.free(nav);
+    const state_key = try assetStateKeyAlloc(a, "doc", "pages");
+    defer a.free(state_key);
+    const state = try documentExtractionStateValueAlloc(a, "source-version", &.{key}, &descriptors, &.{}, &.{}, nav, 1, true);
+    defer a.free(state);
+    const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(a, "doc", "pages");
+    defer a.free(summary_key);
+    const summary = try hierarchy_navigation.summaryValueAlloc(a, 7, nav, 1, 1);
+    defer a.free(summary);
+    const manifest_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "pages");
+    defer a.free(manifest_key);
+    const manifest = try std.json.Stringify.valueAlloc(a, .{ ._parent_doc_key = "doc", ._artifact_name = "pages", .route_type = "pdf", .source_url = "source.pdf", .unit_count = 1, .pdf_sha256 = @as([]const u8, &digest), .source_fingerprint = "source-version", .generation = 7, .merge_status = "converged" }, .{});
+    defer a.free(manifest);
+    if (@hasDecl(scraping, "parseGcsLocationAlloc")) {
+        const url = "gs://bucket/objects/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf?generation=7";
+        const legacy = try std.json.Stringify.valueAlloc(a, .{ ._parent_doc_key = "doc", ._artifact_name = "pages", .route_type = "pdf", .source_url = url, .unit_count = 1, .source_fingerprint = "source-version", .generation = 7, .merge_status = "converged" }, .{});
+        defer a.free(legacy);
+        try storePutWithRetry(&runtime, manifest_key, legacy);
+        try std.testing.expectError(error.OcrEvidenceRegression, LiteralReference.load(&runtime, a, "doc", "next", "pages", url, @splat('b')));
+        var reference = try LiteralReference.load(&runtime, a, "doc", "next", "pages", url, digest);
+        defer reference.deinit(a);
+        try std.testing.expect(reference.state == null);
+        try std.testing.expectError(error.OcrEvidenceRegression, reference.verify(&runtime, a));
+        reference.visited = 1;
+        try reference.verify(&runtime, a);
+    }
+    try storePutWithRetry(&runtime, manifest_key, manifest);
+    try storePutWithRetry(&runtime, state_key, state);
+    try std.testing.expectError(error.OcrEvidenceRegression, LiteralReference.load(&runtime, a, "doc", "next", "pages", "source.pdf", digest));
+    try storePutWithRetry(&runtime, summary_key, summary);
+    try std.testing.expectError(error.OcrEvidenceRegression, LiteralReference.load(&runtime, a, "doc", "next", "pages", "other.pdf", digest));
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, LiteralReference.load(&runtime, a, "doc", "pages", "pages", "source.pdf", digest));
+    const review = ExtractionReprocess{ .only_incomplete = true, .review_only = true };
+    const config = document_extraction_mod.Config{ .ocr_enabled = true, .preserve_from = "pages" };
+    try std.testing.expect(!(ExtractionReprocess{ .digest_only = true }).needsLiteralReference(config));
+    try std.testing.expect(!review.needsLiteralReference(.{}));
+    try std.testing.expect(review.needsLiteralReference(config));
+    var frozen = try LiteralReference.load(&runtime, a, "doc", "next", config.preserve_from, "source.pdf", digest);
+    defer frozen.deinit(a);
+    try std.testing.expectError(error.OcrEvidenceRegression, frozen.verify(&runtime, a));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var fingerprints: std.ArrayListUnmanaged([]const u8) = .empty;
+    var lengths: std.ArrayListUnmanaged(usize) = .empty;
+    var tracker = RuntimeDocumentExtractionResourceTracker{ .manager = null };
+    var generated = RuntimeGeneratedUnitCache{};
+    var ctx = RuntimeDocumentExtractionCollectContext{
+        .alloc = arena.allocator(),
+        .runtime = &runtime,
+        .config = .{ .ocr_enabled = true },
+        .doc_key = "doc",
+        .artifact_name = "next",
+        .source_url = "source.pdf",
+        .source_bytes = "",
+        .source_fingerprint = "source",
+        .literal_reference = &frozen,
+        .review_only = review.review_only,
+        .fresh_pdf_sha256 = digest,
+        .batch_policy = .{ .max_items = 4, .max_bytes = 1024 * 1024 },
+        .desired_unit_keys = &keys,
+        .desired_unit_fingerprints = &fingerprints,
+        .unit_text_lengths = &lengths,
+        .resource_tracker = &tracker,
+        .generated_units = &generated,
+    };
+    defer ctx.deinit();
+    var next = saved;
+    next.text = @constCast("ABCD00000012");
+    next.ocr_rendered_width = 600;
+    next.ocr_rendered_height = 700;
+    const grounding = try std.json.Stringify.valueAlloc(a, grounded_page.Page{
+        .width = 600,
+        .height = 700,
+        .recovery_reader = "alternate",
+        .candidates = &.{.{ .box = .{ 0, 0, 600, 700 }, .text = saved.text }},
+    }, .{});
+    defer a.free(grounding);
+    next.grounded_page_json = grounding;
+    next.ocr_recovery = document_extraction_mod.Recovery.init("alternate", 1, .quality_retry, .review);
+    next.extraction_warning = @constCast("; region_recovery=review_only; region_calls=1");
+    try ctx.finalizeUnit(&next, true);
+    try RuntimeDocumentExtractionCollectContext.onEnd(&ctx);
+    const published = generated.get(saved.unit_id).?;
+    try std.testing.expectEqualStrings(saved.text, published.text);
+    try std.testing.expectEqualStrings("ocr_retained", published.method);
+    try std.testing.expectEqualDeep(next.ocr_recovery, published.ocr_recovery);
+    try std.testing.expect(document_extraction_mod.pageQuality(published.*).status == .accepted);
+    try std.testing.expectEqual(saved.text.len, published.char_end.?);
+    try std.testing.expectEqual(saved.text.len, lengths.items[0]);
+    const check = try documentExtractionUnitFingerprintAlloc(a, published.*);
+    defer a.free(check);
+    try std.testing.expectEqualStrings(check, fingerprints.items[0]);
+    try storePutWithRetry(&runtime, manifest_key, "{}");
+    try std.testing.expectError(error.OcrEvidenceRegression, frozen.verify(&runtime, a));
 }

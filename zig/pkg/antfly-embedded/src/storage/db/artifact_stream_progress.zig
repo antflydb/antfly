@@ -95,8 +95,9 @@ pub const Prepared = struct {
     expected: ?publication.Digest,
     record: Record,
     document: []u8,
-    coverage: ?bool = null,
+    coverage: ?StreamCoverage = null,
     pub fn deinit(self: *Prepared) void {
+        if (self.coverage) |*credit| credit.arena.deinit();
         self.alloc.free(self.encoded);
         self.alloc.free(self.document);
         self.* = undefined;
@@ -720,34 +721,69 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     }
     var request = selected orelse return error.ArtifactCatalogDrift;
     request.doc_key = page.document_key;
-    var result = (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse return error.EnrichmentSourceChanged;
-    errdefer result.deinit();
-    if (!result.record.closed) return result;
-    // A consumer with several streams earns one marker only after every
-    // sibling is verified against the same document and catalog revision.
-    var produced = result.record.progress.produced;
-    for (plan.generated_templates) |candidate| {
-        if (!std.mem.eql(u8, candidate.index_name, request.index_name)) continue;
-        // An index can also name its upstream chunk and asset templates.
-        // Those are dependencies, not sibling vector outputs.
-        if (candidate.kind != .dense_embedding and candidate.kind != .sparse_embedding) continue;
-        if (candidate.kind != request.kind or candidate.input_kind != .materialized_chunks) return result;
-        if (@import("artifact_producer_input.zig").sameDefinition(candidate, request)) continue;
-        var sibling = candidate;
-        sibling.doc_key = request.doc_key;
-        const previous = (try load(txn, root, sibling, plan)) orelse return result;
-        if (!previous.closed or !previous.tracks_production) return result;
-        previous.progress.observation.requireCurrent(txn, request.doc_key) catch |err| switch (err) {
-            error.EnrichmentSourceChanged => return result,
+    var prepared = (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse return error.EnrichmentSourceChanged;
+    errdefer prepared.deinit();
+    if (prepared.record.closed) prepared.coverage = try StreamCoverage.prepareFor(alloc, txn, request, plan, &prepared);
+    return prepared;
+}
+
+// Only the receiver derives source outcomes from its verified streams.
+// Index coverage leaves the document's other obligations intact.
+const StreamCoverage = struct {
+    arena: std.heap.ArenaAllocator,
+    observation: Observation,
+    source: publication.Source,
+    transitions: []const publication.Coverage,
+
+    fn consumes(request: Request, index: []const u8) bool {
+        if (request.consumer_indexes.len == 0) return std.mem.eql(u8, request.index_name, index);
+        for (request.consumer_indexes) |name| if (std.mem.eql(u8, name, index)) return true;
+        return false;
+    }
+
+    fn prepareFor(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *const Plan, page: *const Prepared) !StreamCoverage {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const owned = arena.allocator();
+        var observation = page.record.progress.observation;
+        const namespace = observation.authority.namespace;
+        const source = publication.capturePrimarySource(owned, txn, namespace, page.document) catch |err| switch (err) {
+            error.EnrichmentSourceChanged => try publication.capturePrimaryTombstoneSource(owned, txn, namespace, page.document),
             else => return err,
         };
-        // A foreign input may change without changing this document.
-        if (previous.progress.observation.foreign_inputs) return result;
-        produced = produced or previous.progress.produced;
+        var transitions: std.ArrayList(publication.Coverage) = .empty;
+        const fallback = [_][]const u8{request.index_name};
+        const consumers: []const []const u8 = if (request.consumer_indexes.len == 0) &fallback else request.consumer_indexes;
+        consumer: for (consumers) |index| {
+            var produced = page.record.progress.produced;
+            // Every contributing stream must be current at this cut.
+            // A missing or stale sibling will drive its own census later.
+            for (plan.generated_templates) |candidate| {
+                if (candidate.kind != request.kind or !consumes(candidate, index)) continue;
+                if (candidate.input_kind != .materialized_chunks) continue :consumer;
+                var sibling = candidate;
+                sibling.doc_key = page.document;
+                const selected = try key(observation.authority, page.record.root, sibling, plan);
+                if (std.mem.eql(u8, &selected, &page.selected)) continue;
+                const record = (try load(txn, page.record.root, sibling, plan)) orelse continue :consumer;
+                if (!record.closed or !record.tracks_production) continue :consumer;
+                record.progress.observation.requireCurrent(txn, page.document) catch |err| switch (err) {
+                    error.EnrichmentSourceChanged => continue :consumer,
+                    else => return err,
+                };
+                try observation.merge(record.progress.observation);
+                produced = produced or record.progress.produced;
+            }
+            try transitions.append(owned, .{
+                .index_name = try owned.dupe(u8, index),
+                .generation = plan.coverageGeneration(index) orelse return error.ArtifactCatalogDrift,
+                .document_key = page.document,
+                .outcome = if (produced) .produced else .skipped,
+            });
+        }
+        return .{ .arena = arena, .observation = observation, .source = source, .transitions = transitions.items };
     }
-    result.coverage = produced;
-    return result;
-}
+};
 
 pub fn commandFor(prepared: *const Prepared, request: Request, plan: *const Plan, limits: census.Limits) !publication.Command {
     try limits.validate();
@@ -822,6 +858,7 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
 }
 
 fn encodeAlloc(alloc: std.mem.Allocator, root: u128, progress: census.Progress, claim: census.Claim, closed: bool) ![]u8 {
+    try progress.validate();
     if (closed and !progress.enumerated) return error.InvalidBatchRequest;
     const state: checkpoints.State = .{
         .root_incarnation = root,
@@ -864,29 +901,12 @@ pub fn stage(txn: anytype, root: u128, prepared: *const Prepared) !bool {
         if (std.mem.eql(u8, &previous.digest, &prepared.record.digest)) return false;
         if (prepared.expected == null or !std.mem.eql(u8, &previous.digest, &prepared.expected.?)) return error.EnrichmentSourceChanged;
     } else if (prepared.expected != null) return error.EnrichmentSourceChanged;
+    if (prepared.coverage) |credit| {
+        try credit.observation.requireCurrent(txn, prepared.document);
+        try publication.stageCoverageForSources(prepared.alloc, txn, credit.observation.authority, &.{credit.source}, &.{}, credit.transitions);
+    }
     try txn.put(&prepared.selected, prepared.encoded);
     return true;
-}
-
-/// The ordered apply owner commits coverage with the exact census CAS.
-/// Duplicate commands cannot increment a marker twice.
-pub fn stageCommand(txn: anytype, root: u128, prepared: *const Prepared, command: publication.Command) !void {
-    if (!try stage(txn, root, prepared)) return;
-    const produced = prepared.coverage orelse return;
-    const alloc = prepared.alloc;
-    var accounting = command;
-    const deleted: ?publication.Source = publication.capturePrimaryTombstoneSource(alloc, txn, command.namespace, prepared.document) catch |err| switch (err) {
-        error.EnrichmentSourceChanged => null,
-        else => return err,
-    };
-    defer if (deleted) |source| alloc.free(source.document_key);
-    if (deleted) |*source| accounting.sources = source[0..1];
-    try publication.stageCoverage(alloc, txn, accounting, &.{.{
-        .index_name = command.producer_name,
-        .generation = command.producer_generation,
-        .document_key = prepared.document,
-        .outcome = if (produced) .produced else .skipped,
-    }});
 }
 
 pub fn collectObsoletePage(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !bool {
@@ -931,6 +951,14 @@ test "ordered artifact inventory verified census records authenticate root ident
             const closed = try encodeAlloc(alloc, 17, closed_progress, claim, true);
             defer alloc.free(closed);
             try std.testing.expect((try decode(closed, &identity, 17)).closed);
+            var vector = closed_progress;
+            vector.produced = true;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeAlloc(alloc, 17, vector, claim, true));
+            vector.cursor = "chunk";
+            vector.members = 1;
+            const produced = try encodeAlloc(alloc, 17, vector, claim, true);
+            defer alloc.free(produced);
+            try std.testing.expectEqualDeep(vector, (try decode(produced, &identity, 17)).progress);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ selected, observation });

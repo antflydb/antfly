@@ -64,7 +64,9 @@ pub const visual_description_protocol: u16 = 24;
 /// Earlier readers reject the additional page and region selection fields.
 pub const caption_selection_protocol: u16 = 25;
 pub const content_aware_ocr_protocol: u16 = 26;
-pub const max_effect_protocol: u16 = content_aware_ocr_protocol;
+pub const retained_literal_protocol: u16 = 27;
+pub const multi_literal_protocol: u16 = 28;
+pub const max_effect_protocol: u16 = multi_literal_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -83,6 +85,11 @@ pub const Binding = struct {
     pub fn supportsProducerWitnesses(self: Binding) bool {
         return self.valid() and self.effect_protocol >= 15;
     }
+    /// The ordered writer installs publication authority in the same commit.
+    pub fn activatesWithCatalog(self: Binding) bool {
+        return self.valid() and self.effect_protocol >= 16;
+    }
+
     pub fn compatible(a: Binding, b: Binding) bool {
         return a.valid() and b.valid() and a.effect_protocol == b.effect_protocol and std.mem.eql(u8, &a.semantic_digest, &b.semantic_digest);
     }
@@ -94,6 +101,11 @@ pub const Catalogs = struct {
 
     // Inspect the decoded mode, including escaped JSON. Only catalog changes
     // need discovery. SemanticDigestCache retains the result for readiness.
+    pub fn requiresRetainedReplay(a: std.mem.Allocator, raw: []const u8) !bool {
+        if (std.mem.indexOf(u8, raw, "preserve_from") == null and std.mem.indexOf(u8, raw, "compare_with") == null and std.mem.indexOf(u8, raw, "recovery_render") == null and std.mem.indexOfScalar(u8, raw, '\\') == null) return false;
+        return (try visualProtocol(a, raw)) >= retained_literal_protocol;
+    }
+
     fn visualProtocol(alloc: std.mem.Allocator, raw: []const u8) !u16 {
         if (raw.len == 0) return 0;
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
@@ -109,6 +121,8 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
+        if (ocr.object.contains("compare_with")) return multi_literal_protocol;
+        if (ocr.object.contains("preserve_from") or ocr.object.contains("recovery_render")) return retained_literal_protocol;
         if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;
         if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;
@@ -558,7 +572,9 @@ test "grouped sources production ordered artifact inventory compatibility binds 
     try std.testing.expect(extended.compatible(extended));
     try std.testing.expect(!direct.supportsProducerWitnesses());
     try std.testing.expect(extended.supportsProducerWitnesses());
+    try std.testing.expect(!extended.activatesWithCatalog());
     extended.effect_protocol = 16;
+    try std.testing.expect(extended.activatesWithCatalog());
     try std.testing.expect(extended.supportsProducerWitnesses());
     try std.testing.expect(!direct.compatible(extended));
     extended.effect_protocol = 17;
@@ -1324,6 +1340,32 @@ pub fn status(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8) !Status
     const value = ordered orelse return .{ .ordered = null, .applied_index = 0, .local = current, .ready = false };
     return .{ .ordered = value.value.command.binding, .applied_index = value.value.applied_index, .local = current, .ready = std.mem.eql(u8, &value.value.command.namespace, &namespace) and std.mem.eql(u8, &value.value.command.binding.digest, &current.digest) };
 }
+/// Check the producer again when its queued control reaches proposal admission.
+/// A newer physical plan can be installed before its ordered declaration.
+/// Do not put an old census ahead of the command needed to close that gap.
+/// This read-only check never decides an already ordered command.
+pub fn preflightPlanAuthority(txn: anytype, namespace: [24]u8, expected: @import("artifact_publication.zig").Authority) !void {
+    if (!std.meta.eql(expected.namespace, namespace)) return error.IdentityNamespaceMismatch;
+    const active = (try @import("artifact_publication.zig").authority(txn)) orelse return error.ArtifactCatalogDrift;
+    if (!std.meta.eql(expected, active)) return error.ArtifactCatalogDrift;
+    const digest = if (try publicationIdentity(txn)) |seal| seal.digest else (try catalogs(txn)).digest();
+    if (!std.meta.eql(digest, expected.catalog_digest)) return error.ArtifactCatalogDrift;
+}
+
+/// Only a producer may defer while the sealed local materialization and
+/// ordered declaration converge. Never use this as a readiness or apply proof.
+pub fn producerCatalogPending(alloc: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, plan: anytype) !bool {
+    const seal = (try publicationIdentity(txn)) orelse return false;
+    if (std.meta.eql(seal.digest, active.catalog_digest)) return false;
+    const materialized = try catalogs(txn);
+    if (!std.meta.eql(materialized.digest(), seal.digest) or !plan.matchesArtifactInventory(materialized)) return false;
+    const ordered = (try load(alloc, txn)) orelse return false;
+    defer ordered.deinit();
+    const command = ordered.value.command;
+    return std.meta.eql(command.namespace, active.namespace) and command.binding.epoch == active.epoch and
+        std.meta.eql(command.binding.digest, active.catalog_digest);
+}
+
 pub fn requireReady(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, expected: Binding) !void {
     const observed = try status(alloc, txn, namespace);
     if (!observed.ready or !std.meta.eql(observed.ordered, @as(?Binding, expected))) return error.ArtifactCatalogDrift;
@@ -1439,6 +1481,82 @@ test "ordered artifact inventory semantic compatibility ignores history order an
     var forged: Command = .{ .namespace = @splat(1), .binding = left, .catalogs = first };
     forged.binding.semantic_digest[0] ^= 1;
     try std.testing.expectError(error.InvalidArtifactCatalogCommand, forged.validate());
+}
+
+test "ordered artifact inventory rejects queued plan commands across catalog changes" {
+    const publication = @import("artifact_publication.zig");
+    var txn = TestTxn.init();
+    defer txn.deinit();
+    const namespace: [24]u8 = @splat(7);
+    var command: publication.Command = .{
+        .mode = .activate,
+        .namespace = namespace,
+        .authority_epoch = 3,
+        .catalog_digest = (try catalogs(&txn)).digest(),
+        .producer_name = "semantic",
+        .producer_generation = 1,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+    };
+    try publication.stageAuthority(&txn, command);
+    command.mode = .census;
+    try preflightPlanAuthority(&txn, namespace, command.planAuthority());
+    try std.testing.expect(try publicationIdentity(&txn) == null);
+    try refresh(&txn);
+    try preflightPlanAuthority(&txn, namespace, command.planAuthority());
+    try std.testing.expectError(error.IdentityNamespaceMismatch, preflightPlanAuthority(&txn, @splat(9), command.planAuthority()));
+    command.authority_epoch -= 1;
+    try std.testing.expectError(error.ArtifactCatalogDrift, preflightPlanAuthority(&txn, namespace, command.planAuthority()));
+    command.authority_epoch += 1;
+    try txn.put(enrichment_key, "[]");
+    try refresh(&txn);
+    inline for (.{ .census, .complete_streams, .reconcile_units }) |mode| {
+        command.mode = mode;
+        try std.testing.expect(command.requiresLocalPlan());
+        try std.testing.expectError(error.ArtifactCatalogDrift, preflightPlanAuthority(&txn, namespace, command.planAuthority()));
+    }
+    command.mode = .activate;
+    try std.testing.expect(!command.requiresLocalPlan());
+}
+
+test "ordered artifact inventory defers producers only for a sealed local plan awaiting convergence" {
+    const Plan = struct {
+        expected: [32]u8,
+        pub fn matchesArtifactInventory(self: @This(), materialized: Catalogs) bool {
+            return std.meta.eql(self.expected, materialized.digest());
+        }
+    };
+    const a = std.testing.allocator;
+    var txn = TestTxn.init();
+    defer txn.deinit();
+    const declared: Catalogs = .{};
+    const command: Command = .{ .namespace = @splat(1), .binding = .{ .epoch = 1, .digest = declared.digest(), .semantic_digest = try declared.semanticDigest(a) }, .catalogs = declared };
+    try stageOrdered(a, &txn, command, 7);
+    const active: @import("artifact_publication.zig").Authority = .{ .namespace = command.namespace, .epoch = 1, .catalog_digest = command.binding.digest };
+    try txn.put(enrichment_key, "[]");
+    const plan = Plan{ .expected = (try catalogs(&txn)).digest() };
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, plan));
+    try refresh(&txn);
+    try std.testing.expect(try producerCatalogPending(a, &txn, active, plan));
+    try std.testing.expectError(error.ArtifactCatalogDrift, requireReady(a, &txn, command.namespace, command.binding));
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, Plan{ .expected = declared.digest() }));
+    var wrong = active;
+    wrong.namespace[0] ^= 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    wrong = active;
+    wrong.epoch += 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    wrong = active;
+    wrong.catalog_digest[0] ^= 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    try txn.put(resolver_key, "[]");
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, Plan{ .expected = (try catalogs(&txn)).digest() }));
+    try txn.delete(resolver_key);
+    try txn.delete(enrichment_key);
+    try refresh(&txn);
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, plan));
+    try requireReady(a, &txn, command.namespace, command.binding);
 }
 
 test "ordered artifact inventory is deterministic despite local drift and recovers after reconciliation" {

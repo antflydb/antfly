@@ -97,6 +97,7 @@ pub const TableApi = struct {
     /// Required transport-neutral context. Detached and test callers must opt
     /// into `.none` explicitly via an empty RequestContext.
     request: operation.RequestContext,
+    native_primary_backup: bool = false,
 
     fn ensureActive(self: TableApi) error{ Canceled, DeadlineExceeded }!void {
         self.request.ensureActive() catch |err| switch (err) {
@@ -269,11 +270,17 @@ pub const TableApi = struct {
         CatalogChanged,
         BackupAlreadyExists,
         BackupOutcomeAmbiguous,
+        BackupDecoderUnavailable,
         MethodNotAllowed,
         BackupManifestTooLarge,
         UnsupportedBackupFormat,
         UnsupportedBackupMigrationState,
         UnsupportedMultiRangeTable,
+        NativeBackupUnavailable,
+        NativeBackupManifestSigningRequired,
+        NativeBackupManifestPolicyChanged,
+        NativeBackupCipherPolicyMismatch,
+        NativeBackupRequiresPortableFormat,
         InternalFailure,
     };
 
@@ -405,6 +412,8 @@ pub const TableApi = struct {
     pub const ExecuteIndexMaintenanceError = error{ Canceled, DeadlineExceeded, NotLeader, Conflict, Backpressured, InvalidIndexMaintenance, NotFound, MethodNotAllowed, Unavailable, InternalFailure };
 
     pub const ExecutePutArtifactEnrichmentError = error{
+        MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         ArtifactAlreadyExists,
         DependencyConflict,
         Canceled,
@@ -438,6 +447,8 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteDeleteArtifactEnrichmentError = error{
+        MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         Canceled,
         DeadlineExceeded,
         NotLeader,
@@ -545,6 +556,15 @@ pub const TableApi = struct {
             receipt: *BackupExecutionReceipt,
             request: operation.RequestContext,
         ) ExecuteBackupError!void,
+        execute_native_primary_backup: ?*const fn (
+            ptr: *anyopaque,
+            table_name: []const u8,
+            backup_id: []const u8,
+            format: backups_api.BackupFormat,
+            expected_fence: ?backups_api.TableBackupFence,
+            location: *backups_api.BackupLocation,
+            request: operation.RequestContext,
+        ) ExecuteBackupError!void = null,
         execute_table_restore: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -700,6 +720,11 @@ pub const TableApi = struct {
         receipt: *BackupExecutionReceipt,
     ) ExecuteBackupError!void {
         try self.ensureActive();
+        if (self.native_primary_backup) {
+            const execute = self.vtable.execute_native_primary_backup orelse return error.NativeBackupUnavailable;
+            receipt.recordArtifactBackupId(backup_id);
+            return execute(self.ptr, table_name, backup_id, format, expected_fence, location, self.request);
+        }
         return try self.vtable.execute_table_backup(self.ptr, alloc, table_name, backup_id, format, expected_fence, location_uri, connection, location, receipt, self.request);
     }
 
@@ -859,6 +884,9 @@ pub const testing = if (builtin.is_test) struct {
 
 pub const MetadataMutationOutcome = @import("../metadata/authority.zig").MutationOutcome;
 
+const enrichment_mutation_outcome_unknown_json =
+    "{\"error\":\"metadata_mutation_outcome_unknown\",\"message\":\"artifact enrichment mutation outcome is unknown; observe the producer definition before retrying\",\"retryable\":false}";
+
 const index_mutation_outcome_unknown_json =
     "{\"error\":\"metadata_mutation_outcome_unknown\",\"message\":\"index mutation outcome is unknown; observe index state before retrying\",\"retryable\":false}";
 
@@ -875,16 +903,16 @@ pub const OwnedResponse = struct {
     }
 };
 
-fn indexMutationOutcomeUnknownResponse(alloc: std.mem.Allocator) !OwnedResponse {
+fn metadataMutationOutcomeUnknownResponse(alloc: std.mem.Allocator, body: []const u8) !OwnedResponse {
     return .{
         .status = 409,
-        .body = try alloc.dupe(u8, index_mutation_outcome_unknown_json),
+        .body = try alloc.dupe(u8, body),
         .json = true,
         .metadata_mutation_outcome = .unknown,
     };
 }
 
-fn indexMutationNotAppliedResponse(alloc: std.mem.Allocator, message: []const u8) !OwnedResponse {
+fn metadataMutationNotAppliedResponse(alloc: std.mem.Allocator, message: []const u8) !OwnedResponse {
     return .{
         .status = 503,
         .body = try std.json.Stringify.valueAlloc(alloc, .{
@@ -2512,6 +2540,11 @@ pub fn handleTableBackupExpectedFence(
         &execution_receipt,
     ) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
+        error.BackupDecoderUnavailable => return .{
+            .status = 503,
+            .body = try alloc.dupe(u8, backups_api.backup_decoder_unavailable_body),
+            .json = true,
+        },
         error.MetadataCapabilityUnavailable => return .{
             .status = 503,
             .body = try alloc.dupe(u8, backups_api.metadata_capability_unavailable_body),
@@ -2541,6 +2574,11 @@ pub fn handleTableBackupExpectedFence(
             .json = true,
         },
         error.UnsupportedMultiRangeTable => return .{ .status = 400, .body = try alloc.dupe(u8, "backup does not support multi-range tables") },
+        error.NativeBackupUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup unavailable") },
+        error.NativeBackupManifestSigningRequired => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup requires configured manifest signers") },
+        error.NativeBackupManifestPolicyChanged => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup signer policy does not match the required policy") },
+        error.NativeBackupCipherPolicyMismatch => return .{ .status = 503, .body = try alloc.dupe(u8, "no eligible shard backup matched the required archive cipher") },
+        error.NativeBackupRequiresPortableFormat => return .{ .status = 400, .body = try alloc.dupe(u8, "encrypted table backup requires portable format") },
         error.TenantPolicyBackupConflict => return .{ .status = 409, .body = try alloc.dupe(u8, backups_api.tenant_policy_backup_conflict) },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };
@@ -2733,8 +2771,8 @@ pub fn handleTableCreateIndex(
 ) !OwnedResponse {
     const response_body = api.executeTableCreateIndex(alloc, table_name, index_name, body) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
-        error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
-        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
+        error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, index_mutation_outcome_unknown_json),
+        error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.ResolverMergeNamespaceChange => {
@@ -2792,8 +2830,8 @@ pub fn handleTableDeleteIndex(
 ) !OwnedResponse {
     api.executeTableDeleteIndex(alloc, table_name, index_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
-        error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
-        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index deletion was superseded before application"),
+        error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, index_mutation_outcome_unknown_json),
+        error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "index deletion was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
@@ -2854,6 +2892,8 @@ pub fn handlePutArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executePutArtifactEnrichment(alloc, table_name, artifact_name, body) catch |err| switch (err) {
+        error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, enrichment_mutation_outcome_unknown_json),
+        error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "artifact enrichment update was superseded before application"),
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
@@ -2920,6 +2960,8 @@ pub fn handleDeleteArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executeDeleteArtifactEnrichment(alloc, table_name, artifact_name) catch |err| switch (err) {
+        error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, enrichment_mutation_outcome_unknown_json),
+        error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "artifact enrichment deletion was superseded before application"),
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
@@ -7269,6 +7311,52 @@ test "public table query returns hierarchy validation pointers without leaking b
     var next = try handleTableQueryRequest(std.testing.allocator, "docs", "{\"bad\":true}", null, api);
     defer next.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.indexOf(u8, next.body, "/hierarchy/") == null);
+}
+
+test "public artifact enrichment preserves consensus outcomes for updates and deletions" {
+    const Backend = struct {
+        failure: error{ MetadataMutationNotApplied, MetadataMutationOutcomeUnknown },
+        fn put(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: operation.RequestContext) TableApi.ExecutePutArtifactEnrichmentError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.failure;
+        }
+        fn delete(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: operation.RequestContext) TableApi.ExecuteDeleteArtifactEnrichmentError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.failure;
+        }
+    };
+    var backend = Backend{ .failure = error.MetadataMutationOutcomeUnknown };
+    const api: TableApi = .{ .ptr = &backend, .request = .{}, .vtable = &.{
+        .execute_table_batch = unsupportedBatch,
+        .execute_table_query_request = unsupportedQueryRequest,
+        .execute_table_query_view = unsupportedQueryView,
+        .execute_table_backup = unsupportedBackup,
+        .execute_table_restore = unsupportedRestore,
+        .execute_table_list_indexes = unsupportedListIndexes,
+        .execute_table_get_index = unsupportedGetIndex,
+        .execute_table_create_index = unsupportedCreateIndex,
+        .execute_table_delete_index = unsupportedDeleteIndex,
+        .execute_put_artifact_enrichment = Backend.put,
+        .execute_delete_artifact_enrichment = Backend.delete,
+    } };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |not_applied| {
+        backend.failure = if (not_applied) error.MetadataMutationNotApplied else error.MetadataMutationOutcomeUnknown;
+        for ([_]bool{ false, true }) |delete| {
+            var response = if (delete)
+                try handleDeleteArtifactEnrichment(a, "docs", "vectors", api)
+            else
+                try handlePutArtifactEnrichment(a, "docs", "vectors", "{}", api);
+            defer response.deinit(a);
+            try std.testing.expectEqual(@as(u16, if (not_applied) 503 else 409), response.status);
+            try std.testing.expectEqual(@as(?u32, if (not_applied) 1 else null), response.retry_after_seconds);
+            try std.testing.expectEqual(@as(MetadataMutationOutcome, if (not_applied) .not_applied else .unknown), response.metadata_mutation_outcome.?);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(not_applied, parsed.value.object.get("retryable").?.bool);
+            try std.testing.expectEqualStrings(if (not_applied) "metadata_mutation_not_applied" else "metadata_mutation_outcome_unknown", parsed.value.object.get("error").?.string);
+        }
+    }
 }
 
 test "public artifact enrichment preserves permanent inference budget and retryable probes" {

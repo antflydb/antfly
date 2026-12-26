@@ -392,11 +392,58 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	if full.reviewCandidates() != nil {
 		t.Fatal("full-page suggestion accepted crop geometry")
 	}
+	crop := full
+	crop.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, `"text":"OPEN","detail":{"width":90,"height":60,"dpi":240,"rotation_ccw":90,"code128":"OPEN","corroborated":true}`, 1)
+	if got := crop.reviewCandidates(); got == nil || got.Items[0].Detail.Rotation != 90 {
+		t.Fatal("missing rotated evidence")
+	}
+	for _, bad := range []string{strings.Replace(crop.Grounding, `"rotation_ccw":90`, `"rotation_ccw":45`, 1), strings.Replace(crop.Grounding, `"code128":"OPEN"`, `"code128":"OTHER"`, 1)} {
+		v := crop
+		v.Grounding = bad
+		if v.reviewCandidates() != nil {
+			t.Fatal("invalid recovery evidence")
+		}
+	}
 	full.Grounding = strings.ReplaceAll(full.Grounding, "1,2,30,50", "0,0,500,900")
 	if full.reviewCandidates() == nil {
 		t.Fatal("missing valid full-page review")
 	}
+	for _, box := range []string{"[null,0,500,900]", "[0,0,500]", "[0,0,500,900,null]", "[0,0,500,900,1]"} {
+		invalid := full
+		invalid.Grounding = strings.Replace(full.Grounding, "[0,0,500,900]", box, 1)
+		if invalid.reviewCandidates() != nil || !invalid.alternateDisagrees("OPEN") {
+			t.Errorf("accepted malformed box %s as a whole page", box)
+		}
+	}
+	fractional := g
+	fractional.Grounding = strings.Replace(g.Grounding, "[1,2,30,50]", "[1.25,2,30,50]", 1)
+	if got := fractional.reviewCandidates(); got == nil || got.Items[0].Box[0] != 1.25 {
+		t.Error("lost fractional pixel geometry")
+	}
+	// A barcode must be a whole identifier, even for older receipts.
+	// Preserve unconfirmed evidence for review without accepting it.
+	for _, tc := range []struct {
+		text, code                   string
+		confirmed, visible, disputed bool
+	}{
+		{"OPEN", "OPEN", true, true, false},
+		{"SN1234", "SN123", true, false, true},
+		{"ASN123", "SN123", true, false, true},
+		{"SN1234 SN123.", "SN123", true, true, false},
+		{"SN1234", "SN123", false, true, true},
+	} {
+		v := full
+		v.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q,"detail":{"width":500,"height":900,"dpi":240,"rotation_ccw":0,"code128":%q,"corroborated":%t}`, tc.text, tc.code, tc.confirmed), 1)
+		if (v.reviewCandidates() != nil) != tc.visible || v.alternateDisagrees(tc.text) != tc.disputed {
+			t.Errorf("barcode receipt: %+v", tc)
+		}
+	}
 	full.Recovery.Calls = 2
+	crop.Recovery.Calls = 2
+	if full.reviewCandidates() == nil || crop.reviewCandidates() != nil {
+		t.Fatal("second call must restore the original full-page frame")
+	}
+	full.Recovery.Calls = 3
 	if full.reviewCandidates() != nil {
 		t.Fatal("accepted multiple full-page invocations")
 	}
@@ -470,6 +517,49 @@ func TestStagedPageIsOnlySelectableByAdmin(t *testing.T) {
 		if w.Code != tc.want || strings.Contains(w.Body.String(), "staged") != (tc.admin && tc.want == 200) {
 			t.Fatalf("%v: %d %s", tc, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestPageRegionsRequiresConsistentTraversal(t *testing.T) {
+	version := strings.Repeat("a", 64) + ":1"
+	for _, tc := range []struct {
+		name, index, first, second, cursor string
+		want                               int
+	}{
+		{"alias revision cursor", "document_search", "", "", `["pos","key"]`, 200},
+		{"live first page", "document_search", `"live_read":true,`, "", `["pos","key"]`, 409},
+		{"live despite pin", "", `"remote_snapshot":"p",`, `"remote_snapshot":"p","live_read":true,`, `["pos","key"]`, 409},
+		{"producer lacks pin", "", "", "", `["pos","key"]`, 409},
+		{"empty position", "document_search", "", "", `["","key"]`, 409},
+		{"late snapshot", "document_search", "", `"remote_snapshot":"p",`, `["pos","key"]`, 409},
+		{"partial response", "document_search", "", `"errors":["failed shard"],`, `["pos","key"]`, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("X-Antfly-Version", "1")
+					fmt.Fprintf(w, `{"version":%q,"metadata":{"page_start":1,"page_end":2,"original_pages":2},"mime_type":"application/pdf"}`, version)
+					return
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				if body["search_after"] == nil {
+					fmt.Fprintf(w, `{"responses":[{"status":200,%s"hits":{"hits":[{"_sort":%s}]}}]}`, tc.first, tc.cursor)
+					return
+				}
+				fmt.Fprintf(w, `{"responses":[{"status":200,%s"hits":{"hits":[{"_source":{"provenance":{"page_number":2,"page_bbox":[0,0,5,5]}}}]}}]}`, tc.second)
+			}))
+			defer srv.Close()
+			c := explorerCollection{Profile: "pdf", tableURL: srv.URL, TextIndex: tc.index}
+			w := httptest.NewRecorder()
+			c.pageRegions(srv.Client())(w, httptest.NewRequest("GET", "/?id=x&page=2&version="+version, nil))
+			if w.Code != tc.want || tc.want != 200 && strings.Contains(w.Body.String(), "box") {
+				t.Fatalf("got %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }
 
@@ -655,5 +745,26 @@ func TestGeneratedGeometryBinding(t *testing.T) {
 		} else if w.Code != 200 || !strings.Contains(w.Body.String(), "visual_page_description") || !strings.Contains(w.Body.String(), `"generated":true`) {
 			t.Fatal(w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestRetainedLiteralReadingIsScoped(t *testing.T) {
+	g := pageGeometry{Method: "ocr_retained", Quality: `{"retained_literal":{"artifact":"document_units_v1","generation":9007199254740993,"literal_disagreement":true,"candidate_text":"NEW","candidate_quality":"private"}}`}
+	r := g.retainedReading()
+	if r == nil || r.Candidate != "NEW" || !r.Disputed {
+		t.Fatal(r)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil || strings.Contains(string(raw), "private") || !strings.Contains(string(raw), `"9007199254740993"`) {
+		t.Fatal(string(raw))
+	}
+	g.Method = "ocr_text"
+	if g.retainedReading() != nil {
+		t.Fatal("unrelated provenance accepted")
+	}
+	g.Method = "ocr_retained"
+	g.Quality = strings.Replace(g.Quality, "units_v1", "units_captions_v1", 1)
+	if g.retainedReading() != nil {
+		t.Fatal("generated producer accepted")
 	}
 }

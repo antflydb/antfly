@@ -135,9 +135,11 @@ pub const Admit = struct {
     limit: u64 = 256 * 1024 * 1024,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     ttl_sources: bool = false,
+    context_audiences: bool = false,
     dag_enrollment: ?DagEnrollment = null,
 
     pub fn nativeJsonSkipField(self: Admit, comptime name: []const u8) bool {
+        if (std.mem.eql(u8, name, "context_audiences")) return !self.context_audiences;
         return std.mem.eql(u8, name, "dag_enrollment") and self.dag_enrollment == null;
     }
 };
@@ -224,6 +226,12 @@ pub const Command = union(enum) {
     /// Explicit bounded maintenance; never reclaim an unacknowledged frame.
     reclaim: struct { scope: Scope, frame_limit: u8 = 16, byte_limit: u32 = 1024 * 1024 },
 
+    pub const Admission = Admit;
+
+    pub fn capturesContextAudiences(self: Command) bool {
+        return self == .admit and self.admit.context_audiences;
+    }
+
     pub fn scope(self: Command) Scope {
         return switch (self) {
             .release => |value| value,
@@ -235,6 +243,7 @@ pub const Command = union(enum) {
         switch (self) {
             .admit => |value| {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
+                if (value.context_audiences and value.scope.fence.role != .merge_source) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
                 if (value.dag_enrollment) |enrollment| {
                     if (!enrollment.matchesMerge(value.scope.fence.namespace, value.scope.receiver_namespace) or

@@ -143,6 +143,14 @@ pub fn scanOrder(a: std.mem.Allocator, binding: BoundStatement, statement: ast.S
     return result;
 }
 pub const BoundStatement = struct {
+    pub fn projectsManagedPlaintext(self: *const BoundStatement) bool {
+        if (self.table) |table| if (table.managed_private_projections.len != 0) return true;
+        if (self.relation) |relation| for (relation.scans) |scan| {
+            if (scan.table.managed_private_projections.len != 0) return true;
+        };
+        return false;
+    }
+
     locking: ?*const @import("locking.zig").Plan = null,
     effect_graph: ?*const @import("statement_effects.zig").Bound = null,
     copy_filter: ?bound_scalars.Bound = null,
@@ -298,7 +306,15 @@ pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backe
     return (try mutationAdmission(a, backend, statement, false)).guarded;
 }
 
+pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) anyerror!MutationAdmission {
+    return mutationAdmission(a, backend, statement, false);
+}
+
 const MutationAdmission = struct {
+    required: bool = false,
+    managed_relational: bool = false,
+    native: bool = false,
+    outgoing_fk: bool = false,
     guarded: bool = false,
     command_scope: bool = false,
 };
@@ -337,6 +353,12 @@ pub fn mutationAdmission(a: std.mem.Allocator, backend: catalog.Backend, stateme
     // triggers or incoming effects to bind into the ordered statement graph.
     // An incoming stamp proves coverage without identifying child storage.
     return .{
+        .required = @import("statement_effects.zig").requiresCoordination(table),
+        .managed_relational = table.managed_relational != null,
+        .native = table.sql_persistence != null,
+        .outgoing_fk = for (table.constraints) |constraint| {
+            if (constraint.kind == .foreign_key) break true;
+        } else false,
         .guarded = effects.requiresCoordination(table) or native_foreign_key or publication_scope,
         .command_scope = discover_command_scope and
             (publication_scope or native_target or (changes_parent_rows and effects.mayHaveIncomingForeignKeys(table))),
@@ -1386,6 +1408,13 @@ fn bindOrder(alloc: std.mem.Allocator, table: catalog.Table, statement: ast.Sele
 pub fn assignDatum(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, source_identity: ?@import("array/value.zig").ElementType, kind: ast.ColumnType, element_type: ?@import("array/value.zig").ElementType, limits: @import("scalar.zig").EvalLimits) !@import("scalar.zig").Datum {
     const assigned = if (kind == .string) try @import("scalar.zig").assignText(alloc, raw, source_identity, limits) else if (kind == .array) try @import("scalar.zig").assignArray(alloc, raw, element_type orelse return error.SqlAssignmentTypeMismatch, limits) else if (kind == .integer or kind == .number) try @import("scalar.zig").assignNumeric(alloc, raw, source_identity, element_type orelse (if (kind == .integer) .int64 else .float64), limits) else raw;
     return coerceDatum(alloc, assigned, kind, element_type);
+}
+
+/// Convert physical table values while the source page is pinned. Other
+/// SQL inputs (including bound parameters) have distinct wire semantics.
+pub fn coerceStorageDatumTyped(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, descriptor: @import("scalar.zig").Type) !@import("scalar.zig").Datum {
+    if (descriptor.kind == .bytea) return @import("document_row.zig").storageBytes(alloc, raw);
+    return coerceDatumTyped(alloc, raw, descriptor);
 }
 
 /// Logical row/derived relation boundary retains the complete SQL domain.

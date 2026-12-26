@@ -33,11 +33,16 @@ pub const StdHttpExecutorConfig = struct {
     /// permanently growing the owned Threaded executor without bound.
     io_concurrent_limit: u32 = std_http_listener.default_process_io_concurrent_limit,
     keep_alive: bool = false,
+    /// Retain sockets in the resolved HTTP client when keep-alive is enabled.
+    reuse_resolved_connections: bool = false,
     /// Resolve host names before opening a concrete IP socket. Zig 0.16's
     /// `HostName.connect` can corrupt its nested lookup future when a winning
     /// connection cancels the remaining attempts. This transport avoids that
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
+    tls_key_exchange: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
+    /// An absolute PEM path replaces the platform trust roots for this transport.
+    tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
     /// disabled for Kubernetes headless Services: an old Pod can remain
     /// connectable after the Service authority has moved to a new endpoint.
@@ -52,6 +57,12 @@ pub const StdHttpExecutorConfig = struct {
     /// Proactively retire pooled HTTP/1.1 connections before a server-side
     /// keep-alive cap closes them. 0 means unlimited client-side reuse.
     max_requests_per_connection: u32 = 32,
+
+    fn usesHttpx(self: StdHttpExecutorConfig, uri: []const u8) bool {
+        // The direct std.http path cannot enforce the negotiated TLS group.
+        return self.resolve_before_connect or self.tls_key_exchange.requiresTls() or
+            self.tls_ca_file != null or !std.ascii.startsWithIgnoreCase(uri, "http://");
+    }
 };
 
 pub const StdHttpExecutor = struct {
@@ -219,7 +230,7 @@ pub const StdHttpExecutor = struct {
             effective_req.timeout_ms = self.cfg.request_timeout_ms;
         if (effective_req.cancellation) |cancellation| if (cancellation.isCancelled())
             return error.Cancelled;
-        if (self.cfg.resolve_before_connect or
+        if (self.cfg.usesHttpx(req.uri) or
             effective_req.timeout_ms != null or effective_req.cancellation != null)
         {
             // The httpx transport owns an interruptible request task and can
@@ -327,6 +338,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -377,7 +389,7 @@ pub const StdHttpExecutor = struct {
     }
 
     fn executeTransport(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
-        if (self.cfg.resolve_before_connect) return try self.executeResolved(alloc, req);
+        if (self.cfg.usesHttpx(req.uri)) return try self.executeResolved(alloc, req);
         return try self.executeDirect(alloc, req);
     }
 
@@ -422,8 +434,10 @@ pub const StdHttpExecutor = struct {
             .retry_policy = .{ .max_retries = 0 },
             .redirect_policy = .{ .follow_redirects = false },
             .max_response_size = cfg.max_response_bytes,
-            .keep_alive = false,
+            .keep_alive = cfg.keep_alive and cfg.reuse_resolved_connections,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
+            .tls_key_exchange = cfg.tls_key_exchange,
+            .tls_ca_file = cfg.tls_ca_file,
         };
     }
 
@@ -637,6 +651,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -968,6 +983,14 @@ test "std http executor exports request Io for retained read connection admissio
     try receiver.io().randomSecure(&nonce);
     try std.testing.expect(!std.mem.allEqual(u8, &nonce, 0));
     try std.testing.expect(source.monotonicNs() != 0);
+}
+
+test "default HTTPS executor enforces hybrid exchange for buffered and streamed requests" {
+    const config: StdHttpExecutorConfig = .{};
+    try std.testing.expectEqual(.hybrid_on_tls, config.tls_key_exchange);
+    try std.testing.expect(config.usesHttpx("https://localhost"));
+    try std.testing.expect(config.usesHttpx("HTTPS://localhost"));
+    try std.testing.expect(!config.usesHttpx("http://localhost"));
 }
 
 test "std http executor module compiles" {
@@ -1321,6 +1344,17 @@ test "std http executor streams response metadata and body past buffered limit" 
     try listener.start();
     const uri = try listener.baseUri(std.testing.allocator);
     defer std.testing.allocator.free(uri);
+
+    for ([_]httpx.tls.KeyExchangePolicy{ .require_hybrid, .require_mlkem1024 }) |policy| {
+        var strict = StdHttpExecutor.init(std.testing.allocator, .{ .tls_key_exchange = policy });
+        defer strict.deinit();
+        const request = common.HttpRequest{ .method = .GET, .uri = uri };
+        var capture = Capture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.executor().execute(std.testing.allocator, request));
+        try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.executor().executeStream(std.testing.allocator, request, capture.writer()));
+        try std.testing.expectEqual(@as(usize, 0), capture.starts);
+    }
 
     for ([_]bool{ false, true }) |resolve_before_connect| {
         var executor = StdHttpExecutor.init(std.testing.allocator, .{

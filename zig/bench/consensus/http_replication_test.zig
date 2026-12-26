@@ -114,6 +114,39 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+
+    const table = antfly.data.quepaxa_table;
+    const setCapabilities = struct {
+        fn run(peer: *Group, mask: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = table.generation_successor_decoder_version;
+            peer.config.read_capabilities = mask;
+        }
+    }.run;
+    const required = table.context_capability;
+    const other = required << 1;
+    const proposer = &cluster.peers[0];
+    for (&cluster.peers) |*peer| setCapabilities(peer, required | other);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(0));
+    try proposer.requireAllCapabilities(required | other);
+    for (&cluster.peers) |*peer| {
+        // A voter can support the newest snapshot codec yet lack context apply.
+        setCapabilities(peer, other);
+        try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required | other));
+        setCapabilities(peer, required | other);
+        try proposer.requireAllCapabilities(required);
+    }
+    cluster.stop(2);
+    try proposer.requireDecoderQuorum(table.generation_successor_decoder_version);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+}
+
 test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenance" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -2835,15 +2868,34 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectEqual(2, try restored.appliedIndex(group_id));
         try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &restored, 0));
         try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &restored, 0));
+        // An identified receipt cannot resolve a slot-bound invocation.
+        try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(1, 1, "success", &restored));
         const rejection = try restored.commandResult(group_id, 2, Log.digest(2, "reject"), try peer.log.prefixHash(2));
         try std.testing.expect(rejection.primary_effect_absent);
         try std.testing.expectEqual(3, try peer.submitResult(3, "later", random.random(), 32, &restored, 1));
     }
     try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
     try std.testing.expectEqual(3, app.installs);
-    var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
-    defer advanced.deinit();
-    try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+    {
+        var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+        defer advanced.deinit();
+        try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+        try std.testing.expectEqual(4, try peer.submitSlotBoundResultAfter(3, 11, "success", random.random(), 32, &advanced, 1));
+        try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundResultAfter(4, 12, "reject", random.random(), 32, &advanced, 1));
+    }
+    // Recover lost replies from exact slot, nonce and command bytes. A busy
+    // peer must not delay observation or turn a miss into a resubmission.
+    var reopened = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+    defer reopened.deinit();
+    const late = try peer.trySlotBoundCommandResult(4, 11, "success", &reopened);
+    try std.testing.expectEqual(4, try late.requireSuccess());
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(4, 12, "success", &reopened));
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(4, 11, "different", &reopened));
+    const rejected = try peer.trySlotBoundCommandResult(5, 12, "reject", &reopened);
+    try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
+    try peer.mutex.lock(io);
+    defer peer.mutex.unlock(io);
+    try std.testing.expectError(error.ReadUnavailable, peer.trySlotBoundCommandResult(4, 11, "success", &reopened));
 }
 
 test "QuePaxa HTTP native snapshots resume installation against independently retained history" {
@@ -3003,11 +3055,11 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         const target_observer: Cursor.Observer = .{ .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
         var initializing = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .create, target_observer);
         initializing.deinit();
-        try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index));
+        try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index, null));
         try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer));
         try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
         target_app.fail_install = false;
-        try Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index);
+        try Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index, null);
         var finished = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer);
         defer finished.deinit();
         try finished.confirmCompactedVoting(&recovered);
@@ -3023,14 +3075,14 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     const key = receiver.config.key;
     try std.testing.expect(try receiver.catchUp(0, 1));
     try std.testing.expect(try receiver.catchUp(0, 2));
-    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 1));
-    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, @splat(19), limit, 2));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 1, null));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, @splat(19), limit, 2, null));
     try std.testing.expectEqual(0, app.installs);
-    try std.testing.expectError(error.InterruptedSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2));
+    try std.testing.expectError(error.InterruptedSnapshot, restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2, null));
     try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .recover, observer));
     app.fail_install = false;
-    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
-    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2, null);
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2, null);
     try std.testing.expectEqual(2, app.installs);
     {
         var restored = try Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .recover, observer);
@@ -3040,7 +3092,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         try std.testing.expectError(error.IntentConflict, receiver.submitResult(2, "reject", rng.random(), 32, &restored, 0));
         try std.testing.expectEqual(3, try receiver.submitResult(3, "after restore", rng.random(), 32, &restored, 1));
     }
-    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2);
+    try restore(io, target.dir, receiver.log, app.machine(), observer, bytes, key, limit, 2, null);
     try std.testing.expectEqual(2, app.installs);
 
     const client = cluster.source(donor, members[2]);
@@ -3090,7 +3142,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     try std.testing.expect(try recipient.catchUp(0, 2));
     var recipient_empty = try Cursor.openWithResults(io, transferred_target.dir, recipient.log, app.machine(), .create, observer);
     recipient_empty.deinit();
-    try restore(io, transferred_target.dir, recipient.log, app.machine(), observer, downloaded, key, limit, terminal);
+    try restore(io, transferred_target.dir, recipient.log, app.machine(), observer, downloaded, key, limit, terminal, null);
     var recipient_reopened = try Cursor.openWithResults(io, transferred_target.dir, recipient.log, app.machine(), .recover, observer);
     defer recipient_reopened.deinit();
     const restored_index = try recipient_reopened.appliedIndex(group_id);
@@ -3177,7 +3229,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     app.dir = staged.dir;
     var compacted_empty = try Cursor.openWithResults(io, staged.dir, &successor, app.machine(), .create, observer);
     compacted_empty.deinit();
-    try restore(io, staged.dir, &successor, app.machine(), observer, restore_bytes, key, limit, terminal);
+    try restore(io, staged.dir, &successor, app.machine(), observer, restore_bytes, key, limit, terminal, null);
     var from_archive = try Cursor.openWithResults(io, staged.dir, &successor, app.machine(), .recover, observer);
     defer from_archive.deinit();
     try std.testing.expectEqual(2, try from_archive.appliedIndex(group_id));

@@ -522,7 +522,7 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     // v39 added per-column type IDs and a registry. Produce the real
     // v32 layout instead of trimming bytes from today's frame.
     try std.testing.expect(!current.requires_uuid_defaults);
-    const bytes = try storage_schema.Testing.serializeFormat(a, runtime, 32);
+    const bytes = try storage_schema.test_support.serializeSchemaAtVersion(a, runtime, 32);
     defer a.free(bytes);
     const restored = try storage_schema.deserializeSchema(a, bytes);
     defer storage_schema.freeSchema(a, restored);
@@ -537,20 +537,15 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     defer a.free(corrupt);
     corrupt[corrupt.len - 1] = 2;
     try std.testing.expectError(error.InvalidSchema, storage_schema.deserializeSchema(a, corrupt));
-    // The new flag extends, rather than relabels, the deployed v31 frame.
-    // Its prefix remains the canonical legacy representation without the bit.
-    const legacy_bytes = try a.dupe(u8, bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnsupportedVersion, storage_schema.test_support.serializeSchemaAtVersion(a, runtime, 31));
+    var projection_only = runtime;
+    projection_only.requires_deferred_constraints = false;
+    const legacy_bytes = try storage_schema.test_support.serializeSchemaAtVersion(a, projection_only, 31);
     defer a.free(legacy_bytes);
-    std.mem.writeInt(u32, legacy_bytes[4..8], 31, .little);
     const legacy = try storage_schema.deserializeSchema(a, legacy_bytes);
     defer storage_schema.freeSchema(a, legacy);
     try std.testing.expectEqual(@as(u32, 31), legacy.decoded_format_version);
     try std.testing.expect(!legacy.requires_deferred_constraints);
-    var projection_only = runtime;
-    projection_only.requires_deferred_constraints = false;
-    const v31 = try storage_schema.Testing.serializeFormat(a, projection_only, 31);
-    defer a.free(v31);
-    try std.testing.expectEqualSlices(u8, v31, legacy_bytes);
     const old_projection = try storage_schema.serializeTextProjectionSchema(a, projection_only);
     defer a.free(old_projection);
     const next_projection = try storage_schema.serializeTextProjectionSchema(a, runtime);

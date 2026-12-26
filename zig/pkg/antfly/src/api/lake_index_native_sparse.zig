@@ -141,11 +141,10 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         defer a.free(path);
         try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
         defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
-        const overlay = if (seed) |root| try files.Overlay.create(a, root.generation, store.*, path, provider.context, cancellation) else null;
-        defer if (overlay) |candidate| candidate.release();
-        const candidate_storage = if (overlay) |candidate| candidate.storage() else null;
         var budget: local.sql_memory_budget = .{ .backing = a, .limit = 256 * 1024 * 1024 };
-        var index = try local.sparse_sparse.SparseIndex.open(budget.allocator(), path, .{ .lsm_storage = candidate_storage, .lsm_options = .{ .flush_threshold = 8 * 1024 * 1024 } });
+        var candidate = try files.candidateStorage(budget.allocator(), if (seed) |root| root.generation else null, store.*, path, provider.context, cancellation);
+        defer candidate.deinit();
+        var index = try local.sparse_sparse.SparseIndex.open(budget.allocator(), path, .{ .lsm_storage = candidate.view, .lsm_options = .{ .flush_threshold = 8 * 1024 * 1024 } });
         defer index.close();
         var baseline = if (seed != null) try index.pinNativeCheckpoint() else null;
         defer if (baseline) |*cut| cut.deinit();

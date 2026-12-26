@@ -63,7 +63,7 @@ fn stageReaderMarkers(txn: anytype, command: inventory.Command) !void {
 }
 
 pub fn stage(a: std.mem.Allocator, txn: anytype, command: inventory.Command) !void {
-    if (command.binding.effect_protocol < 16) return;
+    if (!command.binding.activatesWithCatalog()) return;
     try stageReaderMarkers(txn, command);
     const active = try publication.authority(txn);
     if (active) |value| if (value.epoch == command.binding.epoch and std.mem.eql(u8, &value.namespace, &command.namespace) and std.mem.eql(u8, &value.catalog_digest, &command.binding.digest)) return;

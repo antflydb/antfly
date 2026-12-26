@@ -367,6 +367,41 @@ class ComparisonTests(unittest.TestCase):
         second.close.assert_called_once()
         self.assertEqual(first.close.call_count, 2)
 
+    def test_cold_document_backoff_releases_admission_and_shares_deadline(self):
+        busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
+        permit = Mock()
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic",
+                side_effect=[0, 0, 0, 0.25, 0.5, 0.5, 0.75, 1.75, 1.75],
+            ),
+            patch(
+                "hosted_catalog_recovery.time.sleep",
+                side_effect=lambda _: self.assertEqual(
+                    permit.acquire.call_count, permit.release.call_count
+                ),
+            ) as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                side_effect=[
+                    busy,
+                    (503, b"", {"Retry-After": "1"}),
+                    (200, b'{"count":1}', {}),
+                ],
+            ) as get,
+        ):
+            self.assertEqual(
+                read_mixed_document(
+                    "peer", "row", 1, False, cold=True, admission=permit, timeout=2
+                ),
+                (True, {"loopback_unavailable": 1, "cold_unavailable": 1}),
+            )
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.25, 1])
+        self.assertEqual(
+            [c.kwargs["timeout"] for c in get.call_args_list], [2, 1.5, 0.25]
+        )
+        self.assertEqual(permit.release.call_count, 3)
+
     def test_cold_receipt_reads_share_the_original_deadline_across_port_pressure(self):
         uri = "http://localhost/documents/key?consistency=read_index"
         reader = ColdReader()

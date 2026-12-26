@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import requests
 import pytest
@@ -399,6 +400,16 @@ def test_lite_server_backup_roundtrip_under_connection_root(
 
     failed = True
     try:
+        recovery = tmp_path / "backup-key.json"
+        recovery.write_text(
+            json.dumps(
+                {
+                    "active": "recovery",
+                    "keys": [{"id": "recovery", "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+        recovery.chmod(0o600)
         seed = tmp_path / "seed.aflite"
         batch = tmp_path / "batch.json"
         batch.write_text(
@@ -551,6 +562,40 @@ def test_lite_server_backup_roundtrip_under_connection_root(
             (root / "promoted").as_uri(),
         )
         expect_docs("promoted")
+        if schema_version == 3:
+            protected = tmp_path / "encrypted.aflite"
+            scratch = tmp_path / "promotion-scratch"
+            scratch.mkdir(mode=0o700)
+            cli(
+                "lite",
+                "encrypt",
+                seed,
+                "--out",
+                protected,
+                "--new-keyring",
+                recovery,
+                "--cipher",
+                "aes256-gcm",
+            )
+            cli(
+                "lite",
+                "--file-keyring",
+                recovery,
+                "promote",
+                protected,
+                "--target",
+                server.url,
+                "--table",
+                "encrypted_promotion",
+                "--connection",
+                "bk",
+                "--location",
+                (root / "encrypted_promotion").as_uri(),
+                "--staging-dir",
+                scratch,
+            )
+            assert not list(scratch.iterdir())
+            expect_docs("encrypted_promotion")
         blocked_output = tmp_path / "occupied.afb"
         blocked_output.symlink_to(tmp_path / "missing-target")
         conflict = cli(
@@ -717,6 +762,14 @@ def test_lite_server_backup_roundtrip_under_connection_root(
                 assert failure.returncode != 0
                 sidecar.write_bytes(captured)
             elif schema_version:
+                # A regular file cannot host an extracted native tree.
+                report = json.loads(
+                    cli(
+                        "backup", "inspect", "--input", output, "--staging-dir", output
+                    ).stdout
+                )
+                assert report["completeness"]["scan_complete"], report
+                assert report["inventory"]["documents"] == 2, report
                 manifest = json.loads(
                     (root / f"export-{format}-metadata.json").read_bytes()
                 )
@@ -739,10 +792,59 @@ def test_lite_server_backup_roundtrip_under_connection_root(
                 assert "BackupArtifactIntegrityMismatch" in failure.stderr
                 assert not rejected.exists()
                 extra.unlink()
+            restore_source = output
+            credentials = ["--staging-dir", output] if format == "native" else []
+            if schema_version:
+                restore_source = tmp_path / f"{format}.afe"
+                credentials = ["--keyring", recovery, "--staging-dir", tmp_path]
+                cli(
+                    "backup",
+                    "--export-existing",
+                    "--backup-id",
+                    f"export-{format}",
+                    "--location",
+                    root.as_uri(),
+                    "--out",
+                    restore_source,
+                    "--keyring",
+                    recovery,
+                )
+                assert not Path(f"{restore_source}.manifest.json").exists()
+                corrupted = tmp_path / f"damaged-{format}.afe"
+                payload = bytearray(restore_source.read_bytes())
+                payload[-1] ^= 0x80
+                corrupted.write_bytes(payload)
+                blocked = f"corrupt_{format}"
+                failed_restore = cli(
+                    "restore",
+                    "--input",
+                    corrupted,
+                    *credentials,
+                    "--table",
+                    blocked,
+                    "--connection",
+                    "bk",
+                    "--location",
+                    (root / blocked).as_uri(),
+                    "--url",
+                    server.url,
+                    "--wait",
+                    check=False,
+                )
+                assert failed_restore.returncode != 0
+                assert "InvalidEncryptedBackup" in failed_restore.stderr
+                assert (
+                    requests.get(
+                        server.api_url + f"/tables/{blocked}", timeout=10
+                    ).status_code
+                    == 404
+                )
+                assert not (root / blocked).exists()
             cli(
                 "restore",
                 "--input",
-                output,
+                restore_source,
+                *credentials,
                 "--table",
                 f"returned_{format}",
                 "--connection",
@@ -764,7 +866,7 @@ def test_lite_server_backup_roundtrip_under_connection_root(
                 assert restored_alias.headers["ETag"] != source_etag
             if format == "portable":
                 restored = tmp_path / "returned.aflite"
-                cli("lite", "restore", output, "--out", restored)
+                cli("lite", "restore", restore_source, *credentials, "--out", restored)
                 query = tmp_path / "query.json"
                 query.write_text(json.dumps({"full_text_search": {"match_all": {}}}))
                 result = cli("lite", "query", restored, "--file", query)

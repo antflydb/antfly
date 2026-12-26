@@ -62,6 +62,7 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
 }
 
 pub const RestorePort = struct {
+    native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
     update: *const fn (*anyopaque, ?@import("job_state.zig").WorkToken) anyerror!void,
@@ -88,7 +89,8 @@ pub const ServiceAuth = struct {
             const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
                 public_routes.isPublicTableSchemaPath(path) and
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
-            if (public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
+            const transaction_status = ctx.request.method == .GET and public_routes.isTransactionStatusPath(path);
+            if (transaction_status or public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
                 if (!restore.available(restore.ptr)) {
                     const common = @import("antfly_local_sources").common_http_http_common;
                     if (public_routes.isPrivacyControlPath(path)) {
@@ -177,7 +179,11 @@ pub fn Server(comptime voters: usize) type {
                     .setting_authority_issuer = credentials.setting_authority_issuer,
                 }, catalog_http.adminSource(&host.voter.catalog)),
                 .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
-                .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
+                .http_server = httpx.Server.initWithConfig(a, io, .{
+                    .host = admin.host,
+                    .port = admin.port,
+                    .handler_thread_stack_size = routes.catalog_handler_stack_size,
+                }),
                 .admin_listener = undefined,
                 .peer_listener = undefined,
                 .service_auth = credentials,
@@ -185,6 +191,7 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
             try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            try self.http_server.post("/internal/v1/catalog/recovery-cut", httpx.Handler.bind(self, recoveryCut));
             try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
@@ -204,6 +211,9 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerSchemaProgress(&self.http_server);
             try self.admin.registerSecretRead(&self.http_server);
             try self.admin.registerSystemCatalog(&self.http_server);
+            if (credentials.restore) |restore| {
+                self.admin.native_recovery = restore.native_recovery;
+            }
             try self.admin.registerSchemaValidation(&self.http_server);
             try self.admin.registerTableRetirement(&self.http_server);
             try self.admin.registerScopeRetirement(&self.http_server);
@@ -841,6 +851,45 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
+        fn recoveryCut(self: *Self, ctx: *httpx.Context) !httpx.Response {
+            if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+            const body = (try ctx.body()) orelse return ctx.status(400).text("missing request");
+            if (body.len > 512) return ctx.status(413).text("request too large");
+            const Request = struct {
+                node: u64,
+                incarnation: []const u8,
+                generation: []const u8,
+                index: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
+            defer parsed.deinit();
+            const input = parsed.value;
+            if (input.index == 0) return ctx.status(400).text("invalid recovery index");
+            const profile = self.host.profile;
+            const generation: []const u8 = if (profile.voter_generation) |*v| v else "";
+            const catalog = &self.host.voter.catalog;
+            const cfg = catalog.peer.log.config;
+            if (input.node != cfg.node or !std.mem.eql(u8, input.incarnation, &profile.incarnation) or !std.mem.eql(u8, input.generation, generation))
+                return ctx.status(409).text("wrong catalog voter or generation");
+            const cut = catalog.recoveryCut(input.index) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                error.SnapshotRequired => return ctx.status(409).text("catalog cut compacted"),
+                else => return ctx.status(503).text("catalog cut unavailable"),
+            };
+            const prefix = std.fmt.bytesToHex(cut.prefix, .lower);
+            return ctx.json(.{
+                .version = 1,
+                .group = cut.group,
+                .node = cfg.node,
+                .members = cfg.members,
+                .epoch = cfg.epoch,
+                .incarnation = @as([]const u8, &cut.incarnation),
+                .generation = generation,
+                .index = cut.index,
+                .prefix = @as([]const u8, &prefix),
+            });
+        }
+
         fn journalCounters(self: *Self, ctx: *httpx.Context) !httpx.Response {
             if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
             const catalog = &self.host.voter.catalog;
@@ -851,6 +900,23 @@ pub fn Server(comptime voters: usize) type {
                 .sequence_counter = catalog.sequence_counter_proposals.snapshot(),
                 .other = catalog.other_journaled_proposals.snapshot(),
             });
+        }
+
+        fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
+            const catalog = &self.host.voter.catalog;
+            return cursor.reconcile(catalog, client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
+        }
+
+        pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {
+            self.ready.store(false, .release);
+            self.admin_listener.shutdown(deadline.remainingMilliseconds());
+            self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
+            self.http_server.deinit();
+            self.admin.deinit();
+            self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+            self.host.voter.catalog.ranked_sql = null;
+            if (self.ranked_gate) |gate| self.alloc.destroy(gate);
+            self.alloc.destroy(self);
         }
 
         fn rankedControl(self: *Self, ctx: *httpx.Context) !httpx.Response {
@@ -877,23 +943,6 @@ pub fn Server(comptime voters: usize) type {
                 else => return ctx.status(503).text(@errorName(err)),
             };
             return ctx.json(.{ .version = 1, .node = catalog.peer.log.config.node, .incarnation = @as([]const u8, &profile.incarnation), .generation = generation, .active = state.active, .epoch = state.epoch });
-        }
-
-        fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
-            const catalog = &self.host.voter.catalog;
-            return cursor.reconcile(catalog, client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
-        }
-
-        pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {
-            self.ready.store(false, .release);
-            self.admin_listener.shutdown(deadline.remainingMilliseconds());
-            self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
-            self.http_server.deinit();
-            self.admin.deinit();
-            self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
-            self.host.voter.catalog.ranked_sql = null;
-            if (self.ranked_gate) |gate| self.alloc.destroy(gate);
-            self.alloc.destroy(self);
         }
 
         fn health(_: *Self, ctx: *httpx.Context) !httpx.Response {

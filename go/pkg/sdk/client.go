@@ -223,6 +223,25 @@ func WithApiKey(keyID, keySecret string) oapi.RequestEditorFn {
 	}
 }
 
+// WithTokenSource obtains a current bearer token on each request. The source
+// owns caching, refresh and synchronization across concurrent calls.
+func WithTokenSource(source func(context.Context) (string, error)) oapi.RequestEditorFn {
+	return func(ctx context.Context, req *http.Request) error {
+		if source == nil {
+			return fmt.Errorf("missing token source")
+		}
+		token, err := source(ctx)
+		if err != nil {
+			return err
+		}
+		if token == "" || strings.ContainsAny(token, " \r\n\t") {
+			return fmt.Errorf("invalid bearer token")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		return nil
+	}
+}
+
 // WithToken returns a RequestEditorFn that adds token authentication.
 func WithToken(token string) oapi.RequestEditorFn {
 	return func(_ context.Context, req *http.Request) error {
@@ -410,6 +429,12 @@ type BackupOutcomeAmbiguousError struct {
 	Retryable        bool
 	BackupID         string
 	ArtifactBackupID string
+	RawBody          json.RawMessage
+}
+
+// Unwrap exposes the same bounded HTTP failure to generic API error handlers.
+func (e *BackupOutcomeAmbiguousError) Unwrap() error {
+	return &APIError{StatusCode: e.StatusCode, Code: e.Code, Message: e.Message, RawBody: e.RawBody}
 }
 
 func (e *BackupOutcomeAmbiguousError) Error() string {
@@ -502,6 +527,7 @@ func readErrorResponse(resp *http.Response) error {
 				Retryable:        false,
 				BackupID:         errResp.BackupID,
 				ArtifactBackupID: errResp.ArtifactBackupID,
+				RawBody:          respBody,
 			}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests &&
@@ -587,6 +613,10 @@ func readErrorResponse(resp *http.Response) error {
 		}
 	}
 	stableCode := errResp.Error
+	if resp.StatusCode == http.StatusServiceUnavailable && errResp.Code == "backup_decoder_unavailable" {
+		// The backup wire contract uses error for the human-readable label.
+		stableCode = errResp.Code
+	}
 	if stableCode == "" {
 		// Stateful Antfly historically used code for some error families. Keep
 		// that transport compatibility at the SDK boundary while exposing one

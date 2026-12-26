@@ -319,7 +319,43 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
 }
 
 const recovery = @import("ocr_region_recovery.zig");
-pub const Candidate = struct { box: PixelBox, text: []const u8 };
+pub const Detail = struct {
+    width: u32,
+    height: u32,
+    dpi: u16,
+    rotation_ccw: u16,
+    code128: ?[]const u8 = null,
+    corroborated: bool = false,
+};
+pub const Candidate = struct {
+    box: PixelBox,
+    text: []const u8,
+    detail: ?Detail = null,
+
+    // Old readers decode candidates strictly. Keep legacy bytes and their
+    // fingerprints unchanged unless the producer opted into detail.
+    pub fn jsonStringify(self: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
+        if (self.detail) |detail| return w.write(.{ .box = self.box, .text = self.text, .detail = detail });
+        return w.write(.{ .box = self.box, .text = self.text });
+    }
+};
+
+test "content aware OCR preserves legacy review bytes until detail is requested" {
+    const a = std.testing.allocator;
+    const old = .{ .box = @as(PixelBox, .{ 1, 2, 3, 4 }), .text = @as([]const u8, "label") };
+    const original = try std.json.Stringify.valueAlloc(a, old, .{});
+    defer a.free(original);
+    var c: Candidate = .{ .box = old.box, .text = old.text };
+    const plain = try std.json.Stringify.valueAlloc(a, c, .{});
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(original, plain);
+    c.detail = .{ .width = 12, .height = 10, .dpi = 240, .rotation_ccw = 90 };
+    const enhanced = try std.json.Stringify.valueAlloc(a, c, .{});
+    defer a.free(enhanced);
+    const decoded = try std.json.parseFromSlice(Candidate, a, enhanced, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u16, 90), decoded.value.detail.?.rotation_ccw);
+}
 pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8) !?recovery.Plan {
     return planForRecovery(a, unit, w, h, limit, null, 0);
 }
@@ -437,14 +473,119 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
     return crops;
 }
 
+// A review-only alternate lives in the grounding receipt, outside the
+// searchable text. Only a single, attributable whole-page reading can
+// corroborate a retained transcript. A crop cannot speak for the rest.
+pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    const receipt = unit.ocr_recovery orelse return false;
+    if (receipt.outcome != .review or receipt.route != .quality_retry or receipt.calls == 0 or receipt.calls > 2) return false;
+    const raw = unit.grounded_page_json orelse return false;
+    if (raw.len > 2 * 1024 * 1024) return false;
+    // Skip the (potentially large) detection and generation arrays.
+    const Witness = struct {
+        version: u8,
+        width: u32,
+        height: u32,
+        recovery_reader: []const u8,
+        candidates: [1]Candidate,
+    };
+    var parsed = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const page = parsed.value;
+    if (page.version != 1 or page.width == 0 or page.height == 0 or page.width != unit.ocr_rendered_width or page.height != unit.ocr_rendered_height or
+        page.recovery_reader.len == 0 or page.recovery_reader.len > 1024 or
+        !std.meta.eql(receipt, document.Recovery.init(page.recovery_reader, receipt.calls, .quality_retry, .review))) return false;
+    const item = page.candidates[0];
+    if (!std.meta.eql(item.box, PixelBox{ 0, 0, @floatFromInt(page.width), @floatFromInt(page.height) }) or item.text.len > 8192) return false;
+    if (item.detail) |d| {
+        const code = d.code128 orelse "";
+        if (receipt.calls != 1 or d.width == 0 or d.height == 0 or d.width > 8192 or d.height > 8192 or d.dpi == 0 or d.dpi > 600 or
+            d.rotation_ccw > 270 or d.rotation_ccw % 90 != 0 or code.len > 96 or
+            (d.corroborated and !recovery.containsCode(item.text, code))) return false;
+        // The reader may agree with a retained transcript yet miss an
+        // independently decoded identifier. Leave that conflict for review.
+        if (code.len != 0 and !d.corroborated) return false;
+    }
+    return sameLiteral(literal, item.text);
+}
+
+fn nextLine(text: *[]const u8) ?[]const u8 {
+    while (text.*.len != 0) {
+        const end = std.mem.indexOfScalar(u8, text.*, '\n') orelse text.*.len;
+        const line = std.mem.trim(u8, text.*[0..end], " \r");
+        text.* = text.*[@min(end + 1, text.*.len)..];
+        if (line.len != 0) return line;
+    }
+    return null;
+}
+
+// Keep row boundaries, cell separators, punctuation and multiplicity.
+// Permit a standalone navigation ornament added by the alternate on a
+// sign, never a missing token from the retained text or an inline arrow.
+fn sameLiteral(literal: []const u8, suggestion: []const u8) bool {
+    return matchLiteral(literal, suggestion, true);
+}
+
+pub fn sameFrozenLiteral(left: []const u8, right: []const u8) bool {
+    if (std.mem.eql(u8, left, right)) return true;
+    if (std.mem.indexOfAny(u8, left, "|\t<") != null or std.mem.indexOfAny(u8, right, "|\t<") != null) return false;
+    return matchLiteral(left, right, false);
+}
+
+fn matchLiteral(literal: []const u8, suggestion: []const u8, allow_ornament: bool) bool {
+    const structured = std.mem.indexOfAny(u8, literal, "|\t<") != null or std.mem.indexOfAny(u8, suggestion, "|\t<") != null;
+    var left = literal;
+    var right = suggestion;
+    var line = nextLine(&left) orelse return false;
+    var compared = false;
+    var ornament = false;
+    while (nextLine(&right)) |other| {
+        if (allow_ornament and !structured and compared and !ornament and std.mem.eql(u8, other, "← →") and !std.mem.eql(u8, line, other)) {
+            ornament = true;
+            continue;
+        }
+        if (structured) {
+            if (!std.mem.eql(u8, line, other)) return false;
+        } else {
+            var a = std.mem.tokenizeScalar(u8, line, ' ');
+            var b = std.mem.tokenizeScalar(u8, other, ' ');
+            while (a.next()) |word| if (!std.mem.eql(u8, word, b.next() orelse return false)) return false;
+            if (b.next() != null) return false;
+        }
+        compared = true;
+        line = nextLine(&left) orelse return nextLine(&right) == null;
+    }
+    return false;
+}
+
+test "content aware OCR compares the whole review reading and preserves structure" {
+    try std.testing.expect(sameLiteral("NO PARKING\nSTOP", " NO   PARKING  \r\n← →\n\n STOP "));
+    for ([_][2][]const u8{
+        .{ "not available", "available" },
+        .{ "100", "-100" },
+        .{ "100", "100 100" },
+        .{ "exit right", "exit → right" },
+        .{ "exit\n← →\nright", "exit\nright" },
+        .{ "| A | B |\n| C | D |", "| A | B | | C | D |" },
+        .{ "A\t\tB", "A\tB" },
+        .{ "", "" },
+    }) |pair| try std.testing.expect(!sameLiteral(pair[0], pair[1]));
+}
+
 pub fn addReview(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8) !void {
+    return addDetail(a, work, unit, box, line, model, null);
+}
+pub fn addDetail(a: std.mem.Allocator, work: std.mem.Allocator, unit: *document.Unit, box: PixelBox, line: []const u8, model: []const u8, detail: ?Detail) !void {
     var decoded = try std.json.parseFromSlice(Page, work, unit.grounded_page_json.?, .{});
     defer decoded.deinit();
     var page = decoded.value;
     var entries: [recovery.max_regions]Candidate = undefined;
     if (page.candidates.len >= entries.len or line.len > 8192) return error.InvalidDetection;
     @memcpy(entries[0..page.candidates.len], page.candidates);
-    entries[page.candidates.len] = .{ .box = box, .text = line };
+    entries[page.candidates.len] = .{ .box = box, .text = line, .detail = detail };
     page.candidates = entries[0 .. page.candidates.len + 1];
     page.recovery_reader = model;
     try save(a, unit, page);

@@ -122,6 +122,16 @@ def prepare(repo: Path, commit: str, version: str, stage: Path) -> None:
         )
     )
 
+    protected = binding / "tests/protected.rs"
+    if protected.is_file():
+        fixture = "go/pkg/embedded/testdata/field-v0.3.10.afb"
+        shutil.copy2(stage / fixture, binding / "tests/fixtures/field-v0.3.10.afb")
+        protected.write_text(
+            protected.read_text().replace(
+                f'"../../../../{fixture}"', '"fixtures/field-v0.3.10.afb"'
+            )
+        )
+
 
 def package(stage: Path, target: Path) -> None:
     run(

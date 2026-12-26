@@ -360,7 +360,12 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        const tests = b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} });
+        // Debug keeps the signed catalog requests and proof buffers in one
+        // test frame, which exceeds the default main-thread stack on macOS.
+        if (optimize == .debug and comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig"))
+            tests.stack_size = 32 * 1024 * 1024;
+        const run = b.addRunArtifact(tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
     }

@@ -3793,23 +3793,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// transaction as the primary write, instead of
         /// `setDerivedCoverageOutcomes`'s own separate `store.putBatch`.
         const InlineCoveragePlan = struct {
+            const tags = std.meta.tags(DerivedCoverageOutcome);
+            const Counter = struct {
+                key: []u8,
+                count: u64 = 0,
+                missing: bool = false,
+            };
+
             marker_key: []u8,
-            produced_counter_key: []u8,
-            produced_count_at_prepare: u64,
-            previous_counter: ?struct { outcome: DerivedCoverageOutcome, key: []u8, count_at_prepare: u64 } = null,
+            previous: ?DerivedCoverageOutcome,
+            counters: [tags.len]Counter,
 
             fn deinit(self: *const InlineCoveragePlan, alloc: Allocator) void {
                 alloc.free(self.marker_key);
-                alloc.free(self.produced_counter_key);
-                if (self.previous_counter) |pc| alloc.free(pc.key);
-            }
-
-            fn countAtTip(view: commit_participant.View, key: []const u8, fallback: u64) !u64 {
-                const bytes = view.get(key) catch |err| switch (err) {
-                    error.NotFound => return fallback,
-                    else => return err,
-                };
-                return internal_keys.decodeDerivedCoverageOutcomeCount(bytes);
+                for (self.counters) |counter| alloc.free(counter.key);
             }
 
             fn stage(self: *const InlineCoveragePlan, view: commit_participant.View) !void {
@@ -3817,22 +3814,35 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
-                if (marker) |value| {
-                    const previous = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
-                    if (previous == .produced) return;
-                    const counter = self.previous_counter orelse return error.QueuedDependencyRejected;
-                    if (counter.outcome != previous) return error.QueuedDependencyRejected;
-                    const count = try countAtTip(view, counter.key, counter.count_at_prepare);
-                    if (count == 0) return error.InvalidDerivedCoverageCounter;
+                const previous: ?DerivedCoverageOutcome = if (marker) |value|
+                    std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                else
+                    null;
+                if (previous != null and previous != .produced and previous != self.previous)
+                    return error.QueuedDependencyRejected;
+
+                // The first inline write after a restore may have no outcome
+                // counters. Publish the entire tuple with the marker. A queued
+                // predecessor may already have initialized it at the writer tip.
+                for (tags, self.counters) |outcome, counter| {
+                    const increment = previous != .produced and outcome == .produced;
+                    const decrement = previous != .produced and previous == outcome;
+                    if (!increment and !decrement and !counter.missing) continue;
+                    const raw = view.get(counter.key) catch |err| switch (err) {
+                        error.NotFound => null,
+                        else => return err,
+                    };
+                    if (raw != null and !increment and !decrement) continue;
+                    var count = if (raw) |bytes| try internal_keys.decodeDerivedCoverageOutcomeCount(bytes) else counter.count;
+                    if (decrement) {
+                        if (count == 0) return error.InvalidDerivedCoverageCounter;
+                        count -= 1;
+                    }
+                    if (increment) count +|= 1;
                     var stored: [8]u8 = undefined;
-                    _ = internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count - 1);
-                    try view.putReplay(counter.key, &stored);
+                    try view.putReplay(counter.key, internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count));
                 }
-                const count = try countAtTip(view, self.produced_counter_key, self.produced_count_at_prepare);
-                var stored: [8]u8 = undefined;
-                _ = internal_keys.encodeDerivedCoverageOutcomeCount(&stored, count +| 1);
-                try view.putReplay(self.produced_counter_key, &stored);
-                try view.putReplay(self.marker_key, @tagName(DerivedCoverageOutcome.produced));
+                if (previous != .produced) try view.putReplay(self.marker_key, @tagName(DerivedCoverageOutcome.produced));
             }
         };
 
@@ -3849,9 +3859,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ///
         /// Returns `null` for nothing to do: coverage tracking inactive
         /// (`orderedCoverageActive`), no coverage generation configured for
-        /// this index, or the doc_key's marker is already `.produced` (an
-        /// idempotent re-publication, e.g. a worker replay racing an
-        /// already-applied inline write).
+        /// this index. The commit view handles idempotent republication.
         fn prepareInlineCoveragePlan(
             alloc: Allocator,
             store: *docstore_mod.DocStore,
@@ -3865,7 +3873,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, doc_key);
             errdefer alloc.free(marker_key);
 
-            var existing_outcome: ?DerivedCoverageOutcome = null;
+            var plan = InlineCoveragePlan{ .marker_key = marker_key, .previous = null, .counters = undefined };
+            var initialized: usize = 0;
+            errdefer for (plan.counters[0..initialized]) |counter| alloc.free(counter.key);
             {
                 var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer probe.abort();
@@ -3873,55 +3883,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
-                if (existing) |value| {
-                    existing_outcome = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
-                }
-            }
-            const produced_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(DerivedCoverageOutcome.produced));
-            errdefer alloc.free(produced_key);
-            var previous_key: ?[]u8 = null;
-            errdefer if (previous_key) |k| alloc.free(k);
-            if (existing_outcome != null and existing_outcome.? != .produced) {
-                const prev = existing_outcome.?;
-                previous_key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(prev));
-            }
-
-            var produced_missing = false;
-            var produced_count: u64 = 0;
-            var previous_missing = false;
-            var previous_count: u64 = 0;
-            {
-                var probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
-                defer probe.abort();
-                const raw_produced = probe.get(produced_key) catch |err| switch (err) {
-                    error.NotFound => null,
-                    else => return err,
-                };
-                if (raw_produced) |v| produced_count = try internal_keys.decodeDerivedCoverageOutcomeCount(v) else produced_missing = true;
-                if (previous_key) |pk| {
-                    const raw_prev = probe.get(pk) catch |err| switch (err) {
-                        error.NotFound => null,
+                if (existing) |value| plan.previous = std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome;
+                for (InlineCoveragePlan.tags, &plan.counters) |outcome, *counter| {
+                    counter.* = .{ .key = try internal_keys.derivedCoverageOutcomeCountKeyAlloc(alloc, index_name, generation, @tagName(outcome)) };
+                    initialized += 1;
+                    const value = probe.get(counter.key) catch |err| switch (err) {
+                        error.NotFound => {
+                            counter.missing = true;
+                            continue;
+                        },
                         else => return err,
                     };
-                    if (raw_prev) |v| previous_count = try internal_keys.decodeDerivedCoverageOutcomeCount(v) else previous_missing = true;
+                    counter.count = try internal_keys.decodeDerivedCoverageOutcomeCount(value);
                 }
             }
-            // Mirrors `setDerivedCoverageOutcomes`'s own ordering: the
-            // legacy-migration scan runs only after the point-read probe
-            // transaction above has closed (LMDB does not universally
-            // permit nested read transactions on one thread).
-            if (produced_missing) produced_count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(DerivedCoverageOutcome.produced));
-            if (previous_key != null and previous_missing) {
-                previous_count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(existing_outcome.?));
-            }
-
-            var plan: InlineCoveragePlan = .{
-                .marker_key = marker_key,
-                .produced_counter_key = produced_key,
-                .produced_count_at_prepare = produced_count,
-            };
-            if (previous_key) |pk| {
-                plan.previous_counter = .{ .outcome = existing_outcome.?, .key = pk, .count_at_prepare = previous_count };
+            // Legacy marker scans must run after closing the probe. Some
+            // backends prohibit nested read transactions on the same thread.
+            for (InlineCoveragePlan.tags, &plan.counters) |outcome, *counter| {
+                if (counter.missing) counter.count = try scanDerivedCoverageOutcomeFromStore(alloc, store, index_name, generation, @tagName(outcome));
             }
             return plan;
         }
@@ -8622,13 +8601,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox != null or page.review != null) {
+                    if (page.page_bbox != null or page.review != null or page.transcript != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
-                        const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
-                        defer alloc.free(bytes);
+                        // The physical row can outlive the selected extraction generation.
+                        // Pin the resolved page for validation, including reviews of legacy units.
+                        var unit_read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                        defer unit_read.abort();
+                        const bytes = try @import("artifact_extraction_generation.zig").readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
+                        if (page.transcript) |edit| {
+                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
+                            try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(db, "core").*, request.doc_key, artifact_name, request.producer_json, from_generation, true);
+                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
+                                !(try completion.snapshot(alloc, existing_manifest.?)).complete() or
+                                !std.mem.eql(u8, published.?.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
+                            continue;
+                        }
                         const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const header = page_header.value.provenance;

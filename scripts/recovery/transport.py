@@ -1,0 +1,403 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile trusted deployed TLS observations against an independent inventory.
+
+Run python3 -m scripts.recovery.transport PLAN.json EVIDENCE.json from the
+repository root. The operator authenticates collector provenance and supplies
+a unique run_id and the complete list of links, including both sides of each
+terminating proxy. Each connection_id identifies a distinct observed session.
+A hop's observed_at is the oldest observation in its handshake and negative
+controls. An endpoint is the expected TLS authority including its port.
+
+This offline check cannot authenticate unsigned telemetry, discover omitted
+paths, or establish that an untested client enforces the same policy.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .authority import pin_file, read_bytes
+from .evidence import string_set, timestamp, unique_fields
+from .generations import current_generations
+
+_GROUPS = {
+    "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
+    "require_mlkem1024": {"SecP384r1MLKEM1024"},
+    "require_mlkem1024_mldsa87": {"SecP384r1MLKEM1024"},
+}
+_IDENTITY = {"id", "channel", "client", "server", "endpoint"}
+_BUILDS = ("client_build_sha256", "server_build_sha256")
+_INSTANCES = ("client_instance_id", "server_instance_id")
+_OPTIONAL_PINS = {
+    "issuer_rotation",
+    "cipher_suite",
+    "mutual_tls",
+    *_BUILDS,
+    *_INSTANCES,
+}
+_OBSERVATION = (
+    _IDENTITY
+    | _OPTIONAL_PINS
+    | {
+        "connection_id",
+        "observed_at",
+        "key_exchange",
+        "tls_version",
+        "peer_verified",
+        "classical_kex_rejected",
+        "mlkem768_rejected",
+        "server_signature",
+        "chain_mldsa87",
+        "classical_signature_rejected",
+    }
+)
+_SCOPE = {"version", "deployment", "run_id", "hops"}
+
+
+def _text(value):
+    return (
+        isinstance(value, str)
+        and value
+        and value.isprintable()
+        and value.strip() == value
+    )
+
+
+def _hops(data, plan=False):
+    if (
+        not isinstance(data, dict)
+        or not _SCOPE <= data.keys()
+        or type(data["version"]) is not int
+        or data["version"] != 1
+    ):
+        raise ValueError("expected version 1 transport evidence or plan")
+    if (
+        not all(_text(data[k]) for k in ("deployment", "run_id"))
+        or not isinstance(data["hops"], list)
+        or not data["hops"]
+    ):
+        raise ValueError("missing transport scope or hops")
+    result = {}
+    for hop in data["hops"]:
+        if not isinstance(hop, dict) or not all(_text(hop.get(k)) for k in _IDENTITY):
+            raise ValueError("missing transport hop identity")
+        endpoint = hop["endpoint"]
+        address = urlsplit("//" + endpoint)
+        if (
+            not address.hostname
+            or not address.port
+            or address.username is not None
+            or address.netloc != endpoint
+            or "\\" in endpoint
+            or any(c.isspace() for c in endpoint)
+        ):
+            raise ValueError("expected TLS authority with an explicit port")
+        if hop["id"] in result or hop["client"] == hop["server"]:
+            raise ValueError("duplicate or self-referential hop")
+        if not plan and hop.keys() - _OBSERVATION:
+            raise ValueError("unexpected transport observation fields")
+        if plan and (
+            hop.keys() - _OPTIONAL_PINS != _IDENTITY | {"policy"}
+            or not isinstance(hop["policy"], str)
+            or hop["policy"] not in _GROUPS
+        ):
+            raise ValueError("invalid hop policy")
+        result[hop["id"]] = hop
+    return result
+
+
+def _verified_endpoints(hop, row, instances):
+    """Do not credit a probe of a different binary at the same endpoint."""
+    pins = {}
+    for field in _BUILDS:
+        if field not in hop and field not in row:
+            continue
+        digest = hop.get(field)
+        if (
+            not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or row.get(field) != digest
+        ):
+            raise ValueError(f"unverified {field} for {hop['id']}")
+        pins[field] = digest
+    for field in _INSTANCES:
+        if field not in hop and field not in row:
+            continue
+        instance = hop.get(field)
+        if not _text(instance) or row.get(field) != instance:
+            raise ValueError(f"unverified {field} for {hop['id']}")
+        pins[field] = instance
+        side = field.removesuffix("_instance_id")
+        build = pins.get(side + "_build_sha256")
+        key = hop[side], instance
+        if build and instances.setdefault(key, build) != build:
+            raise ValueError(f"conflicting builds for {field} on {hop['id']}")
+    return pins
+
+
+def _mutual_tls(hop, row):
+    """Qualify the client independently of the server chain on this connection."""
+    if "mutual_tls" not in hop and "mutual_tls" not in row:
+        return {}
+    pin = hop.get("mutual_tls")
+    proof = row.get("mutual_tls")
+    controls = {
+        "client_verified",
+        "client_chain_mldsa87",
+        "missing_certificate_rejected",
+        "classical_client_signature_rejected",
+    }
+    if (
+        not isinstance(pin, dict)
+        or pin.keys() != {"client_spki_sha256"}
+        or not isinstance(pin["client_spki_sha256"], str)
+        or not re.fullmatch("[0-9a-f]{64}", pin["client_spki_sha256"])
+        or not isinstance(proof, dict)
+        or proof.keys() != controls | {"client_spki_sha256", "client_signature"}
+        or proof["client_spki_sha256"] != pin["client_spki_sha256"]
+        or proof["client_signature"] != "ML-DSA-87"
+        or any(proof[key] is not True for key in controls)
+    ):
+        raise ValueError(f"unverified mutual TLS client for {hop['id']}")
+    return {"mutual_tls": dict(proof)}
+
+
+def _issuer_rotation(hop, row, observed):
+    """Bind the successful chain and every retired issuer control to this hop."""
+    if "issuer_rotation" not in hop and "issuer_rotation" not in row:
+        return {}
+    pins = hop.get("issuer_rotation")
+    actual = row.get("issuer_rotation")
+    if (
+        not isinstance(pins, dict)
+        or pins.keys() != {"cutover_at", "active_spki_sha256", "retired_spki_sha256"}
+        or not isinstance(actual, dict)
+        or actual.keys() != {"active_spki_sha256", "rejected_spki_sha256"}
+    ):
+        raise ValueError("expected paired issuer rotation plan and observations")
+    active = pins["active_spki_sha256"]
+    retired = string_set(pins["retired_spki_sha256"])
+    if (
+        not retired
+        or not isinstance(active, str)
+        or active in retired
+        or any(not re.fullmatch("[0-9a-f]{64}", key) for key in retired | {active})
+    ):
+        raise ValueError("invalid active or retired issuer pin")
+    if (
+        observed < timestamp(pins["cutover_at"])
+        or actual["active_spki_sha256"] != active
+        or string_set(actual["rejected_spki_sha256"]) != retired
+    ):
+        raise ValueError("issuer rotation evidence does not cover the planned cutover")
+    return {
+        "issuer_rotation": {
+            "cutover_at": pins["cutover_at"],
+            "active_spki_sha256": active,
+            "rejected_spki_sha256": sorted(retired),
+        }
+    }
+
+
+def _check_paths(hops, proxies):
+    """Each proxy build needs an origin and destination on the same channel."""
+    if not proxies:
+        return
+    incoming, outgoing = defaultdict(list), defaultdict(list)
+    for hop in hops:
+        # During rollout the same endpoint can serve several builds. A
+        # successful upstream connection from the predecessor says nothing
+        # about whether the replacement negotiates the required policy.
+        client = (
+            hop["channel"],
+            hop["client"],
+            hop.get("client_build_sha256"),
+            hop.get("client_instance_id"),
+        )
+        server = (
+            hop["channel"],
+            hop["server"],
+            hop.get("server_build_sha256"),
+            hop.get("server_instance_id"),
+        )
+        incoming[server].append(client)
+        outgoing[client].append(server)
+    nodes = incoming.keys() | outgoing.keys()
+    if proxies - {node[1] for node in nodes} or any(
+        node[1] in proxies and (node not in incoming or node not in outgoing)
+        for node in nodes
+    ):
+        raise ValueError(
+            "proxy needs ingress and upstream evidence for every channel and build on each instance"
+        )
+
+    # Walk both directions from non-proxy endpoints. A cycle with no
+    # origin or no terminal can have perfectly balanced ingress and egress.
+    for edges in (incoming, outgoing):
+        seen = {node for node in nodes if node[1] not in proxies}
+        pending = list(seen)
+        while pending:
+            for neighbor in edges.get(pending.pop(), ()):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    pending.append(neighbor)
+        if seen != nodes:
+            raise ValueError(
+                "proxy path lacks an originating client or terminal server"
+            )
+
+
+def verify(plan, evidence, now=None):
+    """Return a receipt only when every planned link has matching evidence."""
+    pinned = _hops(plan, plan=True)
+    actual = _hops(evidence)
+    if (
+        plan.keys() - {"proxies"} != _SCOPE | {"max_age_seconds"}
+        or evidence.keys() != _SCOPE
+    ):
+        raise ValueError("unexpected transport fields")
+    if (
+        any(plan[k] != evidence[k] for k in ("deployment", "run_id"))
+        or pinned.keys() != actual.keys()
+    ):
+        raise ValueError("transport scope or hop inventory mismatch")
+    age = plan["max_age_seconds"]
+    if type(age) is not int or age <= 0:
+        raise ValueError("expected a positive maximum evidence age")
+    now = datetime.now(UTC) if now is None else now
+    connections = set()
+    instances = {}
+    verified = []
+    for name, hop in pinned.items():
+        row = actual[name]
+        policy = hop["policy"]
+        if any(row[k] != hop[k] for k in _IDENTITY):
+            raise ValueError(f"hop identity mismatch for {name}")
+        connection = row.get("connection_id")
+        if not _text(connection) or connection in connections:
+            raise ValueError(f"missing or reused connection for {name}")
+        connections.add(connection)
+        observed = timestamp(row.get("observed_at"))
+        elapsed = (now - observed).total_seconds()
+        if not 0 <= elapsed <= age:
+            raise ValueError(f"stale or future evidence for {name}")
+        # A weaker minimum can omit the stricter controls, but evidence
+        # supplied for this hop must still describe a consistent experiment.
+        for control in (
+            "mlkem768_rejected",
+            "chain_mldsa87",
+            "classical_signature_rejected",
+        ):
+            if control in row and type(row[control]) is not bool:
+                raise ValueError(f"invalid {control} observation for {name}")
+        if "server_signature" in row and not _text(row["server_signature"]):
+            raise ValueError(f"invalid server_signature observation for {name}")
+        group = row.get("key_exchange")
+        if group == "X25519MLKEM768" and row.get("mlkem768_rejected"):
+            raise ValueError(f"negotiated and rejected ML-KEM-768 for {name}")
+        if (
+            row.get("tls_version") != "TLSv1.3"
+            or not isinstance(group, str)
+            or group not in _GROUPS[policy]
+            or row.get("peer_verified") is not True
+            or row.get("classical_kex_rejected") is not True
+            or (policy != "require_hybrid" and row.get("mlkem768_rejected") is not True)
+        ):
+            raise ValueError(f"unverified TLS policy for {name}")
+        if policy == "require_mlkem1024_mldsa87" and (
+            row.get("server_signature") != "ML-DSA-87"
+            or row.get("chain_mldsa87") is not True
+            or row.get("classical_signature_rejected") is not True
+        ):
+            raise ValueError(f"unverified ML-DSA-87 authentication for {name}")
+        # Key exchange and authentication alone do not establish the
+        # record cipher. Only attest it when separately pinned on this hop.
+        cipher = {}
+        if "cipher_suite" in hop or "cipher_suite" in row:
+            if (
+                hop.get("cipher_suite") != "TLS_AES_256_GCM_SHA384"
+                or row.get("cipher_suite") != hop["cipher_suite"]
+            ):
+                raise ValueError(f"unverified cipher_suite for {name}")
+            cipher["cipher_suite"] = hop["cipher_suite"]
+        verified.append(
+            {
+                "id": name,
+                "policy": policy,
+                "observed_at": row["observed_at"],
+                "key_exchange": group,
+                **cipher,
+                **_verified_endpoints(hop, row, instances),
+                **_mutual_tls(hop, row),
+                **_issuer_rotation(hop, row, observed),
+            }
+        )
+    # Build and instance pins have now been validated on both plan and observation.
+    _check_paths(pinned.values(), string_set(plan.get("proxies", [])))
+    return {
+        "version": 1,
+        "deployment": plan["deployment"],
+        "run_id": plan["run_id"],
+        "verified_hops": verified,
+    }
+
+
+def _read_input(pins):
+    raw = read_bytes(pins)
+    return json.loads(raw, object_pairs_hook=unique_fields), hashlib.sha256(
+        raw
+    ).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    parser.add_argument("evidence", type=Path)
+    args = parser.parse_args()
+    try:
+        plan = pin_file(args.plan)
+        evidence = pin_file(args.evidence)
+        inventory, plan_digest = _read_input(plan)
+        observations, evidence_digest = _read_input(evidence)
+        started = datetime.now(UTC)
+        result = verify(inventory, observations, started)
+        result["plan_sha256"] = plan_digest
+        result["evidence_sha256"] = evidence_digest
+        if not current_generations((*plan, *evidence)):
+            raise ValueError("transport inputs changed during verification")
+        finished = datetime.now(UTC)
+        oldest = timestamp(min(hop["observed_at"] for hop in result["verified_hops"]))
+        if (
+            finished < started
+            or (finished - oldest).total_seconds() > inventory["max_age_seconds"]
+        ):
+            raise ValueError("transport clock moved backwards or evidence expired")
+    except (ValueError, OSError) as error:
+        print(f"transport verification failed: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

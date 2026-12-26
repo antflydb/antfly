@@ -15,6 +15,8 @@
 
 //! Ordered catalog commands and reads for a dedicated metadata group.
 const std = @import("std");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
@@ -35,8 +37,8 @@ pub const sql_cast_and_routine_reads: u64 = 1 << 0;
 /// The catalog application's baseline includes table lifecycle decoding and
 /// lake index catalog cleanup, which every table drop must understand.
 pub const table_topology_version = topology_protocol.lake_index_catalog_version;
-/// Restore controls may install the shared source-restore guard after every
-/// catalog voter supports the resulting durable activation floor.
+/// Install the source guard when the restore worker starts. Cohort audience
+/// bindings raise the floor only when a restore needs them.
 pub const restore_topology_version = topology_protocol.source_restore_guard_version;
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
 pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
@@ -111,6 +113,65 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
 pub const restore_activation_decoder_version: u16 = topology_protocol.quepaxa_successor_plan_version + 1;
 pub const restore_placement_decoder_version: u16 = restore_activation_decoder_version + 1;
 pub const restore_cancel_placement_decoder_version: u16 = restore_placement_decoder_version + 1;
+
+pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
+    return switch (version) {
+        0...restore_topology_version => restore_activation_decoder_version,
+        graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
+        topology_protocol.restore_audience_bindings_version,
+        topology_protocol.restore_single_audience_binding_version,
+        => topology_protocol.restore_single_audience_binding_version,
+        else => null,
+    };
+}
+
+/// Registration inherits the durable proof floor even when its own
+/// command needs an older decoder. These versions do not expand DDL or
+/// restore admission.
+pub fn isProofDecoder(version: u16) bool {
+    return switch (version) {
+        ProofPolicy.sql_binding.version(),
+        ProofPolicy.index_publication.version(),
+        ProofPolicy.schema_validation.version(),
+        topology_protocol.fenced_schema_validation_version,
+        ProofPolicy.logical_capture.version(),
+        ProofPolicy.logical_collection.version(),
+        ProofPolicy.fk_generation.version(),
+        GroupFloor.replication_receipts.version(),
+        GroupFloor.replication_bootstrap.version(),
+        GroupFloor.initial_child.version(),
+        ProofPolicy.native_initial_child.version(),
+        topology_protocol.lost_initial_child_version,
+        topology_protocol.remote_parent_loss_version,
+        topology_protocol.parent_boot_loss_version,
+        topology_protocol.consensus_proof_version,
+        => true,
+        else => false,
+    };
+}
+
+pub fn catalogDecoderVersion(version: u16) ?u16 {
+    if (isProofDecoder(version)) return version;
+    if (topologyActivationDecoder(version)) |decoder| return decoder;
+    return restoreTopologyDecoderVersion(version);
+}
+
+test "QuePaxa restore topology admits audience bindings with an explicit voter decoder" {
+    try std.testing.expectEqual(@as(?u16, restore_activation_decoder_version), restoreTopologyDecoderVersion(restore_topology_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_audience_bindings_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_single_audience_binding_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.managed_table_file_cipher_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.native_restore_mldsa87_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.sql_binding_pq_version), catalogDecoderVersion(topology_protocol.sql_binding_pq_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.sql_binding_pq_version));
+    try std.testing.expectEqual(@as(?u16, null), catalogDecoderVersion(topology_protocol.initial_fk_retirement_pq_version));
+    for ([_]u16{ topology_protocol.native_initial_child_version, topology_protocol.lost_initial_child_version, topology_protocol.remote_parent_loss_version, topology_protocol.parent_boot_loss_version, topology_protocol.consensus_proof_version }) |version| {
+        try std.testing.expect(isProofDecoder(version));
+        try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
+        try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
+    }
+}
+
 /// Application decoder capability. SQL admission still uses the catalog's
 /// independent table topology ceiling.
 pub const hidden_placement_decoder_version: u16 = 268;
@@ -391,7 +452,25 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn readCut(self: *Self) !ReadCut {
+            // Applying a relation publication on a follower can require
+            // several local proof slices. Only repeat the empty observation,
+            // never a caller's capture or the enclosing mutation.
+            for (0..2) |_| {
+                return self.captureReadCut(null) catch |err| switch (err) {
+                    error.CatalogPublicationProofPending => continue,
+                    else => return err,
+                };
+            }
             return self.captureReadCut(null);
+        }
+
+        /// Establish an applied quorum barrier, then attest a common prefix
+        /// even if another proposer advanced the catalog between voter probes.
+        pub fn recoveryCut(self: *Self, requested: ?u64) !ReadCut {
+            const applied = try self.readBarrier();
+            const index = requested orelse applied;
+            if (index == 0 or index > applied) return error.CatalogCutUnavailable;
+            return self.cutAt(index);
         }
 
         pub fn readWorkCut(self: *Self, token: jobs.WorkToken) !ReadCut {
@@ -740,7 +819,8 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .store = self.store, .group = group };
             const cut = try self.captureReadCut(&capture);
             const current = capture.activation;
-            if (current != null and topologyActivationDecoder(current.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
+            if (current) |activation| if (catalogDecoderVersion(activation.version) == null)
+                return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
             if (current == null or !current.?.satisfies(required)) {
@@ -776,6 +856,20 @@ pub fn Group(comptime Peer: type) type {
         pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             if (owner) |token| try self.requireWorkAfter(token, cut);
             try self.requireReadCut(cut, .historical);
+            if (command == .apply_transaction_sessions and owner == null) {
+                // Remote compares must match the exact observed projection.
+                // Plain proposals and maintenance work cannot use this path.
+                const sessions = @import("transaction_session_record.zig");
+                const change = try sessions.decode(self.peer.alloc, command.apply_transaction_sessions);
+                defer self.peer.alloc.free(change.changes);
+                var txn = try self.store.openSessionRead(self.peer.alloc, cut.group);
+                const matches = check: {
+                    defer txn.abort();
+                    break :check try sessions.matches(&txn, self.peer.alloc, cut.group, change);
+                };
+                if (!matches) return error.PrefixChanged;
+                return self.proposeObserved(cut.index, request_id, command, submitted, .{});
+            }
             return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
         }
 
@@ -976,6 +1070,24 @@ pub fn Group(comptime Peer: type) type {
             if (cut.index != observed.index) return error.PrefixChanged;
         }
 
+        /// Sessions serialize through the work owner. Bind the proposal to
+        /// the exact prefix proving that assignment, including on a retry.
+        pub fn publishSession(self: *Self, expected_generation: u64, request_id: u128, bytes: []const u8, submitted: *bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
+            try context.ensureActive();
+            const observed = try self.readOwnership();
+            const token = try self.requireWork(observed);
+            if (expected_generation == 0 or token.generation != expected_generation) return error.NotLeader;
+            const command: storage.TransitionCommand = .{ .apply_transaction_sessions = bytes };
+            // The compact comparison and splice frames have lower individual
+            // decoder versions. They still mutate the same session keyspace.
+            const required = @max(topology_protocol.transaction_sessions_version, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(self.peer.alloc, command));
+            const active = (try self.store.topologyActivation(token.group)) orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (catalogDecoderVersion(active.version) == null or restoreTopologyDecoderVersion(required) == null or
+                !active.satisfies(self.topologyActivation(required))) return error.TableTopologyProtocolUpgradeRequired;
+            try context.ensureActive();
+            return self.proposeObserved(observed.index, request_id, command, submitted, context);
+        }
+
         fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool, submitted: ?*bool) !CommittedReceipt {
             try self.validateUserProposal(prefix, command, owns_work);
             return self.proposeAtObserved(prefix, request_id, command, submitted);
@@ -1063,7 +1175,7 @@ pub fn Group(comptime Peer: type) type {
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
-            const version = if (voters == 5) topology_protocol.quepaxa_five_voter_split_version else if (source_epoch == null) topology_protocol.quepaxa_split_cutover_version else topology_protocol.quepaxa_split_successor_cutover_version;
+            const version = topology_protocol.consensus_proof_version;
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), splitDecoderKey(source_epoch, voters), version);
         }
 
@@ -1109,8 +1221,8 @@ pub fn Group(comptime Peer: type) type {
 
         /// The first release includes successor handoff on every metadata
         /// voter. The first replacement can proceed on a decoding quorum.
-        pub fn requireSuccessorDecoder(self: *Self, version: u16) !void {
-            try self.peer.requireDecoderQuorum(version);
+        pub fn requireSuccessorDecoder(self: *Self) !void {
+            try self.peer.requireDecoderQuorum(topology_protocol.consensus_proof_version);
         }
 
         fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
@@ -1147,7 +1259,7 @@ pub fn Group(comptime Peer: type) type {
                 defer parsed.deinit();
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
-                    const decoder = topologyActivationDecoder(activation.version) orelse return error.ApplicationDecoderUnavailable;
+                    const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
                 }
@@ -1159,11 +1271,8 @@ pub fn Group(comptime Peer: type) type {
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {
-                .complete_relational_index_source, .accept_relational_index_delivery => |bytes| if (index_wire.requiresQuePaxaIndexDelivery(bytes))
-                    topology_protocol.quepaxa_index_delivery_version
-                else
-                    topology_protocol.index_delivery_version,
-                .ack_relational_index_publication => |bytes| if (index_wire.requiresQuePaxaPrefix(bytes)) topology_protocol.quepaxa_index_receipt_version else 0,
+                .complete_relational_index_source, .accept_relational_index_delivery => |bytes| index_wire.indexDeliveryDecoderVersion(bytes),
+                .ack_relational_index_publication => |bytes| if (index_wire.indexOwnerAckDecoderVersion(bytes) > table_topology_version) index_wire.indexOwnerAckDecoderVersion(bytes) else 0,
                 else => 0,
             };
             if (index_decoder != 0) {
@@ -1201,7 +1310,7 @@ pub fn Group(comptime Peer: type) type {
                 if (decoded.value.split_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
                     if (decoded.value.placements.len == 5) {
-                        const version = topology_protocol.quepaxa_five_voter_split_version;
+                        const version = topology_protocol.consensus_proof_version;
                         if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
                     } else {
@@ -1263,35 +1372,36 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.WrongCatalogCut;
                 try self.peer.requireDecoderVersion(topology_protocol.native_return_cutover_version);
             }
+            if (command == .reserve_sql_catalog_restore) {
+                // Commit to the generation-aware publication semantics before
+                // any participant can fence the predecessor.
+                if (prefix == null) return error.WrongCatalogCut;
+                try self.peer.requireDecoderVersion(topology_protocol.quepaxa_generation_successor_version);
+            }
             if (command == .reserve_quepaxa_successor) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
-                try self.requireSuccessorPlacement(parsed.value);
                 if (parsed.value.predecessor.len != parsed.value.successor.len) return error.InvalidSuccessorPlan;
-                try self.requireSuccessorDecoder(if (parsed.value.predecessor.len == 5)
-                    topology_protocol.quepaxa_five_voter_successor_version
-                else if (parsed.value.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
+                try self.requireSuccessorPlacement(parsed.value);
+                // Before sealing, every catalog replica must understand the
+                // additional durable identity. Plain routed plans retain
+                // the existing quorum-only admission and wire encoding.
+                if (parsed.value.fk_reservation != null or parsed.value.restore_origin != null or parsed.value.split_reservation != null)
+                    try self.peer.requireDecoderVersion(topology_protocol.quepaxa_generation_successor_version)
                 else
-                    topology_protocol.quepaxa_successor_plan_version);
+                    try self.requireSuccessorDecoder();
             }
             if (command == .record_quepaxa_successor_readiness) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Readiness.decode(self.peer.alloc, command.record_quepaxa_successor_readiness);
                 defer parsed.deinit();
-                try self.requireSuccessorDecoder(if (parsed.value.ready.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
-                else
-                    topology_protocol.quepaxa_successor_readiness_version);
+                try self.requireSuccessorDecoder();
             }
             if (command == .activate_quepaxa_successor) {
                 if (prefix == null) return error.WrongCatalogCut;
-                const ready = try successor.ReadyCut.decode(self.peer.alloc, command.activate_quepaxa_successor);
-                try self.requireSuccessorDecoder(if (ready.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
-                else
-                    topology_protocol.quepaxa_successor_activation_version);
+                _ = try successor.ReadyCut.decode(self.peer.alloc, command.activate_quepaxa_successor);
+                try self.requireSuccessorDecoder();
             }
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
             errdefer self.peer.alloc.free(encoded);
@@ -1360,6 +1470,7 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn proposeJournaledAfterObserved(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             try self.requireReadCut(cut, .current);
+            if (command == .apply_transaction_sessions) return error.NotLeader;
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -1376,14 +1487,26 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeAtObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            if (command == .apply_transaction_sessions) return error.NotLeader;
+            return self.proposeObserved(prefix, request_id, command, submitted, .{});
+        }
+
+        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
+            try context.ensureActive();
             if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
-                try self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds)
+                self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
+                    // PrefixChanged proves a different command won this slot.
+                    if (err == error.PrefixChanged) if (submitted) |sent| {
+                        sent.* = false;
+                    };
+                    return err;
+                }
             else
                 try self.peer.submit(request_id, encoded, random, self.max_rounds);
             return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));

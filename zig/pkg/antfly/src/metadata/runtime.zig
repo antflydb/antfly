@@ -140,9 +140,7 @@ fn metadataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     };
 }
 
-fn metadataWalReplicaStateConfig() antfly.raft.storage.WalReplicaStateConfig {
-    return .{};
-}
+const catalog_protection = @import("raft_protection.zig");
 
 const agent_voter = @import("agent_voter_host.zig");
 const AgentHost = agent_voter.Host(3);
@@ -178,6 +176,8 @@ const CliConfig = struct {
     replica_root_dir: ?[]const u8 = null,
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
+    native_backup_keyring_file: ?[]const u8 = null,
+    native_restore_keyring_file: ?[]const u8 = null,
     extension_package_store_dir: ?[]const u8 = null,
     secret_store_paths: std.ArrayListUnmanaged([]const u8) = .empty,
     auth_enabled: ?bool = null,
@@ -191,6 +191,7 @@ const CliConfig = struct {
 };
 
 const Factory = struct {
+    catalog_owner: catalog_protection.Owner = undefined,
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     metadata_group_id: u64,
@@ -707,6 +708,8 @@ pub const Server = struct {
             break :blk try AgentHost.open(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context);
         } else null;
         errdefer if (result.agent_host) |v| v.deinit();
+        const catalog_wal = try catalog_protection.journal(&result.factory.catalog_owner, cfg.metadata_group_id, cfg.local_node_id, true);
+        if (catalog_wal.wal.directory_keyring != null and cfg.replica_state_backend != .wal) return error.InvalidConfiguration;
         result.server = try antfly.metadata_server.MetadataServer.init(alloc, .{
             .online_merge_enabled = cfg.online_merge_enabled,
             .http = .{
@@ -728,7 +731,7 @@ pub const Server = struct {
                         },
                     },
                 },
-                .wal_replica_state = metadataWalReplicaStateConfig(),
+                .wal_replica_state = catalog_wal,
             },
             .admin_listener = .{
                 .bind_host = result.admin_bind_host,
@@ -799,7 +802,10 @@ pub const Server = struct {
                 else => return err,
             };
             defer cut.deinit();
-            return cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            const grant = cut.catalog.grant;
+            std.log.info("paired agent backup cut index={d} metadata_group={d} metadata_incarnation={s} agent_group={d} agent_incarnation={s}", .{ cut.catalog.index, grant.metadata_group, &grant.metadata_incarnation, grant.agent_group, &grant.agent_incarnation });
+            return;
         }
         return error.AgentBackupCatalogChanged;
     }
@@ -1094,7 +1100,13 @@ pub fn runFromIterator(
     if (cli.write_agent_backup_path != null and cli.agent_profile_path == null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
-    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
+    // Co-located agent activation and replay run on this pool. They can apply
+    // retained commands just like the catalog and need the same stack budget.
+    const stack_size = if (cli.agent_profile_path != null)
+        @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size
+    else
+        setup_io_thread_stack_size;
+    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = stack_size });
     defer setup_io.deinit();
     const runtime_cadence = antfly.raft.RuntimeCadence.fromMillis(
         cli.raft_tick_ms,
@@ -1126,6 +1138,11 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
+    const managed_grant_secret = if (loaded_config) |*cfg| try cfg.storage.loadManagedGrantSecret(alloc, setup_io.io()) else null;
+    defer if (managed_grant_secret) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        alloc.free(bytes);
+    };
     antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("metadata startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
@@ -1305,7 +1322,7 @@ pub fn runFromIterator(
             kernel_auth_casbin_store = try storage_kernel_context.?.systemStore(alloc, "system/auth-casbin");
             kernel_auth_users_runtime = try kernel_owner_client.singleNamespaceStore(alloc, &kernel_auth_users_store.?, "usermgr_users");
             kernel_auth_casbin_runtime = try kernel_owner_client.singleNamespaceStore(alloc, &kernel_auth_casbin_store.?, "usermgr_casbin");
-            auth_user_store = antfly.usermgr.StorageUserStore.init(alloc, kernel_auth_users_runtime.?);
+            auth_user_store = antfly.usermgr.StorageUserStore.initWithPolicyStore(alloc, kernel_auth_users_runtime.?, kernel_auth_casbin_runtime.?);
             auth_casbin_store = antfly.usermgr.StorageCasbinAdapter.init(alloc, kernel_auth_casbin_runtime.?);
         } else {
             auth_backend = try antfly.lsm_backend.BackendHandle.open(alloc, resolved.auth_store_root_dir, .{});
@@ -1351,7 +1368,7 @@ pub fn runFromIterator(
     // exposed by the same admin listener.
     antfly.common.listener_security.warnIfUnauthenticated("metadata admin", admin_listener.bind_host, admin_listener.bind_port, effective_auth_enabled);
 
-    var native_keys: @import("../common/secret_keyring.zig").Keyring = undefined;
+    var native_keys: @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     var native_secrets: ?@import("secret_store.zig").Store = null;
     defer if (native_secrets) |*store| store.deinit();
     if (secret_store_initialized) {
@@ -1365,12 +1382,57 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
+    for ([_]?[]const u8{ cli.native_backup_keyring_file, cli.native_restore_keyring_file }) |keyring_path| {
+        if (keyring_path) |path| {
+            var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
+            try keyring.validate();
+        }
+    }
+    const backup_signing = @import("../storage/native_backup_signers.zig");
+    var native_backup_signers = try backup_signing.Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_backup_signers) |*signers| signers.deinit();
+    var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_restore_verifier) |*verifier| verifier.deinit();
+    // Both metadata consensus backends own replicated transaction sessions.
+    // Without a TTL the issuer only sweeps tagged SQL terminal decisions.
+    const sessions = if (loaded_config) |*cfg| cfg.transaction_sessions else antfly.common.config.Config.TransactionSessionConfig{};
+    const oauth = @import("../api/oauth.zig");
+    var oauth_arena = std.heap.ArenaAllocator.init(alloc);
+    defer oauth_arena.deinit();
+    const oauth_alloc = oauth_arena.allocator();
+    const oauth_verifier: ?oauth.Verifier = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.oauth.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
+    } else null;
+    const identity_config = if (try resolveMetadataRuntimeSecretValue(oauth_alloc, if (secret_store_initialized) &secret_store else null, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
+        .oauth_verifier = oauth_verifier,
+        .identity_config = identity_config,
+        .session_ttl_ns = sessions.ttl_seconds * std.time.ns_per_s,
+        .session_cleanup_interval_ns = sessions.cleanup_interval_seconds * std.time.ns_per_s,
+        .session_max_count = sessions.max_count,
+        .session_max_record_bytes = sessions.max_record_bytes,
+        .session_savepoint_limit = sessions.max_savepoints,
         .sql_deployment = sql_config,
+        .backup_staging_root = resolved.snapshot_root_dir,
+        .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
+        .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
+        .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
+        .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
+        .native_restore_keyring_file = cli.native_restore_keyring_file,
+        .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
+        .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
         .auth_enabled = effective_auth_enabled,
         .experimental = cli.experimental,
         .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
         .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+        .managed_grant_secret = managed_grant_secret,
         .trusted_principal_secret = trusted_principal_secret,
         .trusted_principal_issuer = trusted_principal_issuer,
         .setting_authority_secret = setting_authority_secret,
@@ -1394,7 +1456,6 @@ pub fn runFromIterator(
         .graph_execution_limits = if (loaded_config) |*cfg| cfg.resources.query.request_limits.graph else .{},
         .write_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.write.admission.max_concurrent_requests else antfly.common.config.default_write_max_concurrent_requests,
         .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
-        .backup_staging_root = data_dir,
         .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
         .node_config = if (loaded_config) |*cfg| cfg else null,
     };
@@ -1647,30 +1708,30 @@ fn runAgentRecovery(
     defer parsed.deinit();
     const plan = parsed.value;
     const key = try loadQuePaxaPeerKey(alloc, secret_store);
-    var encoded = try backup.MappedBackup.open(io, plan.backup, backup.max_package_bytes);
-    defer encoded.deinit();
+    var image = try backup.Package.openFile(alloc, io, plan.backup, plan.grant, key, backup.max_package_bytes);
+    defer image.deinit();
+    const configured = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.agent_recovery.authority_key") orelse
+        return error.MissingAgentRecoveryAuthorityKey;
+    defer alloc.free(configured);
+    var authority: backup.AdmissionAuthority = undefined;
+    const key_hex = std.mem.trim(u8, configured, " \t\r\n");
+    if (key_hex.len != authority.len * 2) return error.InvalidAgentRecoveryAuthorityKey;
+    _ = std.fmt.hexToBytes(&authority, key_hex) catch return error.InvalidAgentRecoveryAuthorityKey;
     switch (action) {
         .stage => {
-            try backup.stageFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node);
+            try backup.stageFreshVoter(alloc, io, &image, plan.root, plan.node, @import("antfly_local_sources").storage_db_root_signing_identity.pqKeyId(&authority));
             const challenge = try backup.admissionChallenge(io, plan.root);
             const hex = std.fmt.bytesToHex(challenge, .lower);
             try std.Io.File.stdout().writeStreamingAll(io, &(hex ++ "\n".*));
         },
         .admit => {
-            const configured = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.agent_recovery.authority_key") orelse
-                return error.MissingAgentRecoveryAuthorityKey;
-            defer alloc.free(configured);
-            var authority: [32]u8 = undefined;
-            const key_hex = std.mem.trim(u8, configured, " \t\r\n");
-            if (key_hex.len != authority.len * 2) return error.InvalidAgentRecoveryAuthorityKey;
-            _ = std.fmt.hexToBytes(&authority, key_hex) catch return error.InvalidAgentRecoveryAuthorityKey;
-            const signature_text = try cwd.readFileAlloc(io, signature_path.?, alloc, .limited(256));
+            const signature_text = try cwd.readFileAlloc(io, signature_path.?, alloc, .limited(2 * @sizeOf(backup.AdmissionSignature) + 2));
             defer alloc.free(signature_text);
             const signature_hex = std.mem.trim(u8, signature_text, " \t\r\n");
-            var signature: [64]u8 = undefined;
+            var signature: backup.AdmissionSignature = undefined;
             if (signature_hex.len != signature.len * 2) return error.InvalidAgentRecoverySignature;
             _ = std.fmt.hexToBytes(&signature, signature_hex) catch return error.InvalidAgentRecoverySignature;
-            try backup.admitFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node, authority, signature);
+            try backup.admitFreshVoter(alloc, io, &image, plan.root, plan.node, authority, signature);
         },
     }
 }
@@ -1717,7 +1778,7 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(alloc, options.api, null);
     defer cdc_payload.deinit(alloc);
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
-    const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
+    const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api, options.peers);
     defer restore.close();
     const lake_resolver = if (options.api.node_config) |node| resolver: {
         const artifacts = node.storage.artifacts;
@@ -2034,6 +2095,18 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         }
         if (std.mem.eql(u8, arg, "--snapshot-root-dir")) {
             cfg.snapshot_root_dir = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--native-backup-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_backup_keyring_file = keyring;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--native-restore-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_restore_keyring_file = keyring;
             continue;
         }
         if (std.mem.eql(u8, arg, "--extension-package-store")) {
@@ -2468,11 +2541,13 @@ fn printUsage(argv0: []const u8) void {
         \\  --write-agent-backup <file>    Write a paired catalog and agent backup after quorum startup
         \\  --stage-agent-recovery <file>  Rebuild one paired-backup voter from a recovery plan
         \\  --admit-agent-recovery <file>  Admit the staged voter using a signed fence receipt
-        \\  --agent-recovery-signature <file>  Hex Ed25519 signature for staged admission
+        \\  --agent-recovery-signature <file>  Hex ML-DSA-87 signature for staged admission
         \\  --check-tenant-upgrade <name>  Check tenant-v1, quepaxa-recovery-v1 or quepaxa-ranked-sql-v1 offline
         \\  --quepaxa-rebuild <file>       Rebuild one offline catalog voter from both locked survivors and exit
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
+        \\  --native-backup-keyring <path> Absolute path to the encrypted backup catalog keyring
+        \\  --native-restore-keyring <path> Absolute path to the encrypted backup recovery keyring
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path
         \\  --snapshot-root-dir <path>     Snapshot root directory

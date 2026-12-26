@@ -36,6 +36,49 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]
 
 
 class OpenApiBuildPathsTest(unittest.TestCase):
+    def test_backup_and_restore_routes_override_ambient_transport_policy(self):
+        paths = join_public_openapi.join_specs()["paths"]
+        seen = set()
+        for path, operations in paths.items():
+            if not path.startswith("/db/v1/") or not (
+                {"backup", "backups", "restore"} & set(path.split("/"))
+            ):
+                continue
+            for method, operation in operations.items():
+                if method not in {"get", "post", "delete", "put", "patch"}:
+                    continue
+                with self.subTest(path=path, method=method):
+                    seen.add(operation["operationId"])
+                    policy = operation["x-antfly-client-request-policy"]
+                    self.assertEqual(policy["max_retries"], 0)
+                    self.assertIs(policy["follow_redirects"], False)
+                    self.assertIs(policy["cookies_enabled"], False)
+                    if method == "post" and path.endswith("/backup"):
+                        responses = operation["responses"]
+                        self.assertEqual(
+                            responses["503"]["$ref"],
+                            "#/components/responses/BackupMetadataUnavailable",
+                        )
+                        if "/tables/" in path:
+                            self.assertEqual(
+                                responses["409"]["$ref"],
+                                "#/components/responses/TableBackupConflict",
+                            )
+        self.assertTrue(
+            {
+                "backup",
+                "restore",
+                "backupTable",
+                "restoreTable",
+                "backupNamespaceTable",
+                "restoreNamespaceTable",
+                "listBackups",
+                "listRestoreJobs",
+                "getRestoreJob",
+                "cancelRestoreJob",
+            }.issubset(seen)
+        )
+
     def test_context_extensions_use_generate_namespace_and_preserve_binary_transport(
         self,
     ):

@@ -107,7 +107,7 @@ pub const Coordinator = struct {
         const io = self.server.embedding_provider_runtime.io;
         phase.* = .source;
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
             phase.* = .executing;
@@ -168,7 +168,7 @@ pub const Coordinator = struct {
         const producer = @import("command_producer.zig");
         const io = self.server.embedding_provider_runtime.io;
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         while (true) {
             stage = .command;
@@ -230,7 +230,7 @@ pub const Coordinator = struct {
         const io = self.server.embedding_provider_runtime.io;
         const principal = http.transactionPrincipal(self.identity.*) orelse "";
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
             var owned = try frame.loadExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms, self.context);
@@ -502,6 +502,9 @@ pub const Adapter = struct {
             .search_path_committed = self.connection_search_path,
         } }, self.node_id, if (scope.principal.len == 0) null else scope.principal, self.connection_overlay, self.connection_id, txn_id) catch |err| {
             if (self.connection_id) |connection| self.connectionMutation(scope, .{ .abort_begin = .{ .id = connection, .txn_id = txn_id } }) catch {};
+            // The replicated registry rejected admission before BEGIN. Use
+            // the shared retryable capacity diagnostic for both SQL frontends.
+            if (err == error.SessionLimitExceeded) return error.SqlWriteCapacityUnavailable;
             return err;
         };
         if (self.connection_id) |connection| self.connectionMutation(scope, .{ .bind = .{ .id = connection, .txn_id = info.txn_id } }) catch |err| {

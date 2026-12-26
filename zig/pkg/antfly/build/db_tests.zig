@@ -195,6 +195,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "db repair activation",
             "storage.db.derived.index_repair_state",
+            "db managed directory native checkpoint",
+            "protected directory text native backup",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
             "db dense repair durably yields and resumes",
@@ -1048,6 +1050,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "storage.db.db.test.db reopens persisted",
+            "storage.db.db.test.db managed primary key policy",
             "storage.db.db.test.db owner open does not downgrade a newer durable schema for Raft catch-up",
             "storage.db.db.test.db split prepare and finalize work with durable lsm primary backend",
             "storage.db.db.test.db delete index persists",

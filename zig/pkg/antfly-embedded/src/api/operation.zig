@@ -182,6 +182,9 @@ pub const RequestContext = struct {
     /// Output for one sequence snapshot. Only elides redundant decoder
     /// preparation. The mutation still verifies current membership.
     sql_sequence_decoder_ready: ?*bool = null,
+    /// Background artifact producers cannot turn a declarer's decrypt
+    /// privilege into reusable plaintext. Set by trusted execution ingress.
+    forbid_managed_field_decryption: bool = false,
     /// Borrowed native ingress capability. The coordinator must reserve an
     /// owner proof before sealing a mutation; never deserialize this from SQL.
     sql_completion: ?struct {

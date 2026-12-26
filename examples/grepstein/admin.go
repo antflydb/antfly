@@ -146,11 +146,16 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
 		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
 	}
-	ops := adminOps{exactKey: os.Getenv("GREPSTEIN_EXACT_KEY") == "true", collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
+	publication, err := publicationPipelineName(os.Getenv("GREPSTEIN_PUBLICATION_PIPELINE"))
+	if err != nil {
+		return nil, err
+	}
+	ops := adminOps{publication: publication, exactKey: os.Getenv("GREPSTEIN_EXACT_KEY") == "true", collection: c, client: client, operator: os.Getenv("GREPSTEIN_OPERATOR_KEY"), jobs: os.Getenv("GREPSTEIN_RUN_JOBS")}
 	if ops.jobs != "" {
 		if !regexp.MustCompile(`^projects/[a-z0-9-]+/locations/[a-z0-9-]+/jobs/grepstein-$`).MatchString(ops.jobs) {
 			return nil, errors.New("invalid job prefix")
 		}
+		ops.jobs += publicationPrefix(publication)
 		run, err := google.DefaultClient(context.Background(), "https://www.googleapis.com/auth/cloud-platform")
 		if err != nil {
 			return nil, err
@@ -168,6 +173,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprintf(w, "globalThis.grepsteinExactKey=%t;\n", ops.exactKey)
+		fmt.Fprintf(w, "globalThis.grepsteinPublication=%q;\n", ops.publication)
 		names, _ := json.Marshal(pdfGenerations)
 		fmt.Fprintf(w, "globalThis.grepsteinGenerations=%s;\n", names)
 		fmt.Fprint(w, adminJS)
@@ -178,19 +184,20 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 }
 
 type adminOps struct {
+	publication    string
 	exactKey       bool
 	collection     explorerCollection
 	client, run    *http.Client
 	operator, jobs string
 }
-type operation struct{ Action, Pipeline, ID, From, To, Selection, Job, Confirm string }
+type operation struct{ Action, Pipeline, ID, From, To, Selection, Job, Confirm, Page string }
 
 func (o adminOps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var cmd operation
 	switch r.Method {
 	case "GET":
 		q := r.URL.Query()
-		cmd = operation{Action: q.Get("action"), ID: q.Get("id"), Pipeline: q.Get("pipeline"), Job: q.Get("job"), From: q.Get("from")}
+		cmd = operation{Action: q.Get("action"), ID: q.Get("id"), Page: q.Get("page"), Pipeline: q.Get("pipeline"), Job: q.Get("job"), From: q.Get("from")}
 	case "POST":
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		d.DisallowUnknownFields()
@@ -253,7 +260,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 	if !write {
 		switch cmd.Action {
 		case "overview":
-			out := map[string]any{"collection": c.ID, "reviewer": iapActor(ctx), "jobs": o.jobs != "", "operator": o.operator != "", "text_index": c.TextIndex}
+			out := map[string]any{"collection": c.ID, "reviewer": iapActor(ctx), "jobs": o.jobs != "", "publication_pipeline": o.publication, "operator": o.operator != "", "text_index": c.TextIndex}
 			for _, name := range pdfGenerations {
 				pipeline, _ := selectPipeline(name)
 				for _, idx := range []string{pipeline.pages, pipeline.text} {
@@ -349,16 +356,42 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			return o.metrics(ctx, cmd.Action)
 		case "audit":
 			return o.audit(ctx, cmd.From)
+		case "review-page":
+			// A baseline-only disagreement may have accepted machine quality.
+			// Open the exact sealed page from the private qualification queue
+			// without scanning unrelated records or running inference.
+			page, err := strconv.Atoi(cmd.Page)
+			if err != nil || page < 1 || strconv.Itoa(page) != cmd.Page || !validDocumentID(cmd.ID) || !reviewPipeline(cmd.Pipeline) {
+				return nil, errOperation
+			}
+			raw, err := get("/documents/" + url.PathEscape(cmd.ID) + "?fields=version,metadata,mime_type")
+			if err != nil {
+				return nil, err
+			}
+			var source reviewSource
+			if json.Unmarshal(raw, &source) != nil {
+				return nil, errOperation
+			}
+			if _, ok := source.window(page); !ok {
+				return nil, errOperation
+			}
+			return map[string]any{"collection": c.ID, "id": cmd.ID, "page": page, "version": source.Version}, nil
 		case "discover":
 			return o.discover(ctx, p, cmd.From)
 		}
 		return nil, errOperation
 	}
 	if slices.Contains(publicationActions, cmd.Action) {
-		// These jobs are sealed to v2 and only restore v1. Never dispatch
-		// one against a different generation selected for review.
-		target := "v2"
+		// Job identity and target come from the deployment. The UI sends
+		// only its expectation, so stale clients cannot switch generations.
+		target, err := publicationPipelineName(o.publication)
+		if err != nil {
+			return nil, err
+		}
 		if cmd.Action == "restore" {
+			if cmd.From != target && !(cmd.From == "" && target == "v2") {
+				return nil, errOperation
+			}
 			target = "v1"
 		}
 		if cmd.Pipeline != target {
@@ -553,16 +586,49 @@ func (o adminOps) audit(ctx context.Context, cursor string) (any, error) {
 	}
 	return map[string]any{"events": events, "cursor": next}, nil
 }
+func publicationPipelineName(name string) (string, error) {
+	switch name {
+	case "", "v2":
+		return "v2", nil
+	case "v3_preserved":
+		return name, nil
+	default:
+		return "", errOperation
+	}
+}
+
+// Use different jobs for each nonlegacy target. A staggered rollout can
+// never dispatch an existing v2 promotion in response to a v3 request.
+func publicationPrefix(name string) string {
+	if name == "v2" {
+		return ""
+	}
+	return strings.ReplaceAll(name, "_", "-") + "-"
+}
+func publicationTarget(action, name, job string) (string, string, error) {
+	suffix, err := publicationPipelineName(name)
+	if err != nil || !slices.Contains(publicationActions, action) {
+		return "", "", errOperation
+	}
+	if (job != "" || suffix != "v2") && job != "grepstein-"+publicationPrefix(suffix)+action {
+		return "", "", errOperation
+	}
+	if action == "restore" {
+		p, _ := selectPipeline(suffix)
+		return "v1", p.text, nil
+	}
+	return suffix, corpusTextIndex, nil
+}
+
 func publicationJob() error {
 	action := os.Getenv("GREPSTEIN_JOB")
 	execution := os.Getenv("CLOUD_RUN_EXECUTION")
 	if !slices.Contains(publicationActions, action) || execution == "" || os.Getenv("ANTFLY_API_KEY") == "" {
 		return errOperation
 	}
-	p, _ := selectPipeline("v2")
-	suffix, expected := "v2", corpusTextIndex
-	if action == "restore" {
-		suffix, expected = "v1", p.text
+	suffix, expected, err := publicationTarget(action, os.Getenv("GREPSTEIN_PUBLICATION_PIPELINE"), os.Getenv("CLOUD_RUN_JOB"))
+	if err != nil {
+		return err
 	}
 	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
 	if err := migratePipeline(args, os.Stdout, true); err != nil {
@@ -573,6 +639,27 @@ func publicationJob() error {
 		return err
 	}
 	return nil
+}
+
+// Discovery decodes the same bounded fields as the qualification queue.
+func discoveredInterruption(prov map[string]any) string {
+	if object(prov["quality"])["status"] != "needs_review" || prov["method"] == "ocr_retained" || prov["ocr_attempted"] != true {
+		return ""
+	}
+	warning, _ := prov["extraction_warning"].(string)
+	var r recoveryReceipt
+	if v := prov["ocr_recovery"]; v != nil {
+		fields := object(v)
+		calls, _ := fields["calls"].(float64)
+		if calls < 1 || calls > 8 || calls != float64(int(calls)) {
+			return ""
+		}
+		r.Calls = int(calls)
+		r.Route, _ = fields["route"].(string)
+		r.Outcome, _ = fields["outcome"].(string)
+		r.ModelHash, _ = fields["configured_model_sha256"].(string)
+	}
+	return recoveryInterruption(warning, r)
 }
 
 // Only a review receipt and a marked crop may expose a reader suggestion.
@@ -594,29 +681,178 @@ func reviewCrop(prov map[string]any) string {
 	return text
 }
 
+// Keep the 100-unit discovery window independent of the HTTP byte budget.
+// On overflow, retry from the same cursor. Never retain a window of private
+// evidence or combine a transcript and a suggestion from separate responses.
+func inventoryUnits(body map[string]any, corrected bool, query func(map[string]any) ([]map[string]any, error)) ([]map[string]any, error) {
+	const window = 100
+	base := body["fields"].([]string)
+	var units []map[string]any
+	size := window
+	withGrounding := false
+	for len(units) < window {
+		limit := min(size, window-len(units))
+		body["limit"], body["fields"] = limit, base
+		if withGrounding {
+			body["fields"] = append(base, "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
+		}
+		page, err := query(body)
+		if err != nil {
+			if limit > 1 && oversizedUnitResponse(err) {
+				size = limit / 2
+				continue
+			}
+			return nil, err
+		}
+		if len(page) > limit {
+			return nil, errOperation
+		}
+		if corrected && !withGrounding && slices.ContainsFunc(page, func(u map[string]any) bool {
+			prov := object(object(u["_source"])["provenance"])
+			method, _ := prov["method"].(string)
+			status, _ := object(prov["quality"])["status"].(string)
+			outcome, _ := object(prov["ocr_recovery"])["outcome"].(string)
+			return needsAlternate(method, status, outcome)
+		}) {
+			withGrounding = true
+			continue
+		}
+		// Process each response before advancing the cursor. In particular
+		// a retained transcript can embed the full displaced reading in
+		// ocr_output_quality. Do not accumulate that JSON across windows.
+		for _, u := range page {
+			if err := projectInventoryUnit(object(u["_source"]), corrected); err != nil {
+				return nil, err
+			}
+		}
+		units = append(units, page...)
+		if len(page) < limit {
+			break
+		}
+		cursor, ok := page[len(page)-1]["_sort"].([]any)
+		if !ok || len(cursor) != 2 {
+			return nil, errors.New("missing inventory cursor")
+		}
+		pos, _ := cursor[0].(string)
+		key, _ := cursor[1].(string)
+		previous, _ := body["search_after"].([]any)
+		if pos == "" || key == "" || len(previous) == 2 && previous[0] == pos && previous[1] == key {
+			return nil, errors.New("invalid inventory continuation")
+		}
+		body["search_after"] = cursor
+		withGrounding = false
+	}
+	return units, nil
+}
+
+func projectInventoryUnit(src map[string]any, corrected bool) error {
+	prov := object(src["provenance"])
+	if prov == nil {
+		delete(src, "text")
+		return nil
+	}
+	crop := reviewCrop(prov)
+	delete(prov, "ocr_output_quality")
+	// Only copy the bounded, marked crop. Discard unsolicited projections.
+	prov["review_crop"] = crop
+	native := prov["native_text_diagnostics"]
+	delete(prov, "native_text_diagnostics")
+	if !corrected {
+		delete(src, "text")
+		delete(prov, "grounded_page_json")
+		return nil
+	}
+	checkInventoryReading(src)
+	quality := object(prov["quality"])
+	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" &&
+		prov["ocr_attempted"] == false && prov["ocr_used"] == false && (prov["extraction_status"] == nil || prov["extraction_status"] == "skipped_covered") &&
+		object(prov["tasks"])["ocr"] == "not_applicable" {
+		raw, err := json.Marshal(native)
+		var layer nativeLayer
+		if err != nil || json.Unmarshal(raw, &layer) != nil {
+			return errors.New("invalid native layer diagnostics")
+		}
+		if layer.unverified() {
+			quality["status"] = "needs_review"
+			quality["reasons"] = []string{"unverified_text_layer"}
+		}
+	}
+	return nil
+}
+
+func checkInventoryReading(src map[string]any) {
+	prov := object(src["provenance"])
+	text, _ := src["text"].(string)
+	delete(src, "text")
+	var g alternateEvidence
+	g.Grounding, _ = prov["grounded_page_json"].(string)
+	delete(prov, "grounded_page_json")
+	quality := object(prov["quality"])
+	state, _ := quality["status"].(string)
+	if prov["method"] != "ocr_retained" || quality["version"] != float64(1) || (state != "accepted" && state != "recovered") {
+		return
+	}
+	// Decode the small receipt without copying the potentially large frame.
+	raw, err := json.Marshal(prov)
+	if err == nil && json.Unmarshal(raw, &g) == nil && !g.alternateDisagrees(text) {
+		return
+	}
+	quality["status"] = "needs_review"
+	quality["reasons"] = []string{"literal_disagreement"}
+	tasks := object(prov["tasks"])
+	if tasks == nil {
+		tasks = map[string]any{}
+		prov["tasks"] = tasks
+	}
+	tasks["ocr"] = "partial"
+}
+
 // Traverse a small keyset page, never an unbounded corpus scan on the request path.
 func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) (any, error) {
 	if after != "" && !validDocumentID(after) {
 		return nil, errOperation
 	}
 	query := func(body map[string]any) ([]map[string]any, error) {
-		raw, e := corpusRequestWithContext(ctx, o.client, "POST", o.collection.tableURL+"/query", body)
+		var headers http.Header
+		if body["hierarchy"] != nil {
+			headers = http.Header{"Prefer": {"retained-snapshot"}}
+		}
+		raw, e := corpusRequestHeaders(ctx, o.client, "POST", o.collection.tableURL+"/query", body, headers, nil)
 		var batch struct {
 			Errors    json.RawMessage
 			Responses []struct {
-				Status int
-				Errors json.RawMessage
-				Error  json.RawMessage
-				Hits   struct{ Hits []map[string]any }
+				Status   int
+				Snapshot string `json:"remote_snapshot"`
+				Live     bool   `json:"live_read"`
+				Errors   json.RawMessage
+				Error    json.RawMessage
+				Hits     struct{ Hits []map[string]any }
 			}
 		}
 		if e != nil {
 			return nil, e
 		}
-		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 || batch.Responses[0].Status != 200 || hasQueryErrors(batch.Responses[0].Errors) || hasQueryErrors(batch.Responses[0].Error) || batch.Responses[0].Hits.Hits == nil {
+		if json.Unmarshal(raw, &batch) != nil || hasQueryErrors(batch.Errors) || len(batch.Responses) != 1 {
 			return nil, errors.New("incomplete inventory")
 		}
-		return batch.Responses[0].Hits.Hits, nil
+		res := batch.Responses[0]
+		if res.Status == http.StatusRequestEntityTooLarge {
+			return nil, errCorpusResponseTooLarge
+		}
+		if res.Status != 200 || hasQueryErrors(res.Errors) || hasQueryErrors(res.Error) || res.Hits.Hits == nil {
+			return nil, errors.New("incomplete inventory")
+		}
+		if body["hierarchy"] != nil {
+			limit := body["limit"].(int)
+			pinned, _ := body["remote_snapshot"].(string)
+			if unitSnapshotChanged(pinned, res.Snapshot, res.Live, body["search_after"] != nil || len(res.Hits.Hits) == limit) {
+				return nil, errors.New("inventory snapshot changed")
+			}
+			if res.Snapshot != "" {
+				body["remote_snapshot"] = res.Snapshot
+			}
+		}
+		return res.Hits.Hits, nil
 	}
 	body := map[string]any{"query": map[string]any{"match_all": map[string]any{}}, "fields": []string{"version", "metadata.page_start"}, "limit": 4, "order_by": []any{map[string]string{"field": "_id"}}}
 	if after != "" {
@@ -637,8 +873,11 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
-		units, e := query(children)
+		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.method", "provenance.ocr_attempted", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
+		if p.units == correctedUnits {
+			children["fields"] = append(children["fields"].([]string), "provenance.ocr_used", "provenance.native_text_diagnostics")
+		}
+		units, e := inventoryUnits(children, p.units == correctedUnits, query)
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -647,17 +886,9 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		if e != nil {
 			return nil, e
 		}
-		if len(units) > 100 {
-			return nil, errOperation
-		}
 		// A full window may also be the final one. Probe just the next ID
 		// using the server's position cursor within the 100-unit limit.
 		if len(units) == 100 {
-			last, ok := units[99]["_sort"].([]any)
-			if !ok || len(last) != 2 {
-				return nil, errors.New("missing inventory cursor")
-			}
-			children["search_after"] = last
 			children["limit"] = 1
 			children["fields"] = []string{}
 			more, err := query(children)
@@ -680,8 +911,8 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if state == "" || quality["version"] != float64(1) {
 				state = "unknown"
 			}
-			counts[state]++
 			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
+			counts[state]++
 			if !partial && (state == "accepted" || state == "recovered") {
 				continue
 			}
@@ -689,7 +920,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
 		}
 	}
 	if len(docs) < 4 {

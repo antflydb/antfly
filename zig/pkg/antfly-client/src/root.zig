@@ -401,3 +401,111 @@ test "query builder transport keeps agent lifetime auth and explicit deadlines w
         }
     }
 }
+
+test "backup and restore client preserves admission identity and rejects an unconfirmed destination policy" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const id = "0123456789abcdef0123456789abcdef";
+    const request: types.RestoreRequest = .{ .backup_id = "daily", .connection = "reader", .location = "gs://bucket/daily", .destination_primary_key_policy_id = id };
+    const job =
+        \\{"job_id":"123","attempt_id":1,"scope":"table","backup_id":"daily","phase":"queued","cancel_requested":false,
+        \\"durability_pending_table_count":0,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1
+    ;
+    const Assert = struct {
+        fn check(info: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("recover-daily", info.header("Idempotency-Key").?);
+            try std.testing.expectEqualStrings("Bearer operator", info.header("Authorization").?);
+            var body = try std.json.parseFromSlice(types.RestoreRequest, std.testing.allocator, info.body, .{});
+            defer body.deinit();
+            try std.testing.expectEqualStrings(id, body.value.destination_primary_key_policy_id.?);
+        }
+    };
+    for ([_][]const u8{
+        job ++ ",\"destination_primary_key_policy_id\":\"" ++ id ++ "\"}",
+        job ++ "}",
+        job ++ ",\"destination_primary_key_policy_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+    }, 0..) |response, i| {
+        var server = try httpx.TestServer.start(a, io, &.{.{
+            .method = .POST,
+            .path = if (i == 0) "/db/v1/databases/default/namespaces/public/tables/docs/restore" else "/db/v1/tables/docs/restore",
+            .respond = .{ .status = 202, .body = response },
+            .assert_request = Assert.check,
+        }});
+        defer server.deinit();
+        var http = httpx.Client.initWithConfig(a, io, .{ .timeouts = .{ .request_ms = 2000 } });
+        defer http.deinit();
+        var client = try AntflyClient.init(a, &http, server.baseUrl());
+        defer client.deinit();
+        try client.setBearer("operator");
+        for ([_][]const u8{ "", "00000000000000000000000000000000", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }) |invalid| {
+            var bad = request;
+            bad.destination_primary_key_policy_id = invalid;
+            try std.testing.expectError(error.InvalidRestoreDestinationKeyPolicy, client.restoreTable("docs", bad));
+        }
+        var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+        defer serving.cancel(io) catch {};
+        if (i == 0) client.catalog_scope = .{};
+        const result = client.restoreTableWithOptions("docs", request, .{ .idempotency_key = "recover-daily" });
+        if (i == 0) {
+            var accepted = try result;
+            defer accepted.deinit();
+            try std.testing.expectEqualStrings("123", accepted.data.?.value.job_id);
+        } else try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, result);
+        try serving.await(io);
+        try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
+    }
+}
+
+test "backup and restore client forbids transport replay and keeps ambiguous generation IDs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const ambiguous =
+        \\{"code":"backup_outcome_ambiguous","backup_id":"daily","artifact_backup_id":"opaque","retryable":false}
+    ;
+    const backup: types.BackupRequest = .{ .backup_id = "daily", .connection = "writer", .location = "gs://bucket/daily", .format = "native" };
+    const restore: types.RestoreRequest = .{ .backup_id = "daily", .connection = "reader", .location = "gs://bucket/daily" };
+    const Operation = enum { table, scoped, cluster, restore_table, restore_scoped, restore_cluster, cancel };
+    for ([_]Operation{ .table, .scoped, .cluster, .restore_table, .restore_scoped, .restore_cluster, .cancel }) |op| {
+        const path: []const u8 = switch (op) {
+            .table => "/db/v1/tables/docs/backup",
+            .scoped => "/db/v1/databases/default/namespaces/public/tables/docs/backup",
+            .cluster => "/db/v1/backup",
+            .restore_table => "/db/v1/tables/docs/restore",
+            .restore_scoped => "/db/v1/databases/default/namespaces/public/tables/docs/restore",
+            .restore_cluster => "/db/v1/restore",
+            .cancel => "/db/v1/restore/jobs/123",
+        };
+        for ([_]u16{ 409, 503, 307 }) |status| {
+            var server = try httpx.TestServer.start(a, io, &.{.{
+                .method = if (op == .cancel) .DELETE else .POST,
+                .path = path,
+                .respond = .{ .status = status, .headers = &.{.{ .name = "Location", .value = "/redirected" }}, .body = if (status == 409) ambiguous else "{}" },
+            }});
+            defer server.deinit();
+            var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+            defer serving.cancel(io) catch {};
+            var http = httpx.Client.initWithConfig(a, io, .{ .retry_policy = .{ .retry_only_idempotent = false, .max_retries = 3, .initial_delay_ms = 0 }, .timeouts = .{ .request_ms = 1000 } });
+            defer http.deinit();
+            var client = try AntflyClient.init(a, &http, server.baseUrl());
+            defer client.deinit();
+            switch (op) {
+                .table, .scoped => {
+                    if (op == .scoped) client.catalog_scope = .{};
+                    var resp = try client.backupTableResponse("docs", backup);
+                    defer resp.deinit();
+                    try std.testing.expectEqual(status, resp.status_code);
+                    if (status == 409) try std.testing.expectEqualStrings(ambiguous, resp.err_body.?);
+                },
+                .cluster => try std.testing.expectError(error.ApiError, client.clusterBackup(.{ .backup_id = backup.backup_id, .location = backup.location, .connection = backup.connection })),
+                .restore_table, .restore_scoped => {
+                    if (op == .restore_scoped) client.catalog_scope = .{};
+                    try std.testing.expectError(error.ApiError, client.restoreTable("docs", restore));
+                },
+                .restore_cluster => try std.testing.expectError(error.ApiError, client.clusterRestore(.{ .backup_id = restore.backup_id, .location = restore.location, .connection = restore.connection })),
+                .cancel => try std.testing.expectError(error.ApiError, client.cancelRestoreJob("123")),
+            }
+            try serving.await(io);
+            try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
+        }
+    }
+}

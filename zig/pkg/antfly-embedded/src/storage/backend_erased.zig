@@ -195,6 +195,7 @@ pub const Cursor = struct {
         seek_at_or_before: *const fn (*anyopaque, []const u8) anyerror!?Entry,
         set_upper_bound: ?*const fn (*anyopaque, ?[]const u8) void = null,
         set_keys_only: ?*const fn (*anyopaque) void = null,
+        set_verified_keys: ?*const fn (*anyopaque) void = null,
         set_length_only: ?*const fn (*anyopaque) void = null,
         last_value_len: ?*const fn (*anyopaque) usize = null,
         bound_persisted_run_block_residency: ?*const fn (*anyopaque) void = null,
@@ -243,6 +244,12 @@ pub const Cursor = struct {
     /// Call before the first move. Unsupported adapters retain normal reads.
     pub fn setKeysOnly(self: *Cursor) void {
         if (self.vtable.set_keys_only) |set| set(self.ptr);
+    }
+
+    /// Validation consumes every value but does not need its bytes. Keep
+    /// normal full reads for adapters without a verifying traversal.
+    pub fn setVerifiedKeys(self: *Cursor) void {
+        if (self.vtable.set_verified_keys) |set| set(self.ptr);
     }
 
     /// Use lengths without loading external values when the backend can
@@ -831,6 +838,14 @@ pub const CurrentScanTxn = struct {
     }
 };
 
+/// Immutable bytes independent of transaction lifetime. Release the owner
+/// exactly once. A backend may decline a pin and leave copying to the caller.
+pub const PinnedValue = struct {
+    bytes: []const u8,
+    owner: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
 pub const NamespaceReadTxn = struct {
     allocator: Allocator,
     ptr: *anyopaque,
@@ -842,8 +857,14 @@ pub const NamespaceReadTxn = struct {
         get: *const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror![]const u8,
         get_many_sorted: ?*const fn (*anyopaque, backend_types.Namespace, []const []const u8, []?[]const u8) anyerror!void = null,
         open_cursor: ?*const fn (Allocator, *anyopaque, backend_types.Namespace) anyerror!Cursor = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    pub fn pinValue(self: *NamespaceReadTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceReadTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -1028,8 +1049,22 @@ pub const NamespaceWriteTxn = struct {
         /// pending-mutation list (today, `.native_catalog`). See
         /// `NamespaceWriteTxn.pendingMutations`.
         pending_mutations: ?*const fn (Allocator, *anyopaque) anyerror![]const PendingMutation = null,
+        try_adopt: ?*const fn (*anyopaque, backend_types.Namespace, []const u8, Allocator, *[]u8) anyerror!bool = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// False leaves the allocation untouched. On error the caller still
+    /// owns the slot unless it was cleared by the backend.
+    pub fn tryAdopt(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) !bool {
+        const adopt = self.vtable.try_adopt orelse return false;
+        return try BoundaryAbi.call("try_adopt", self.boundary_dispatch, adopt, .{ self.ptr, namespace, key, owner, bytes });
+    }
+
+    pub fn pinValue(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceWriteTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -1977,6 +2012,10 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             unbox(ptr).handle.setKeysOnly();
         }
 
+        fn setVerifiedKeys(ptr: *anyopaque) void {
+            unbox(ptr).handle.setVerifiedKeys();
+        }
+
         fn setLengthOnly(ptr: *anyopaque) void {
             unbox(ptr).handle.setLengthOnly();
         }
@@ -2003,6 +2042,7 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             .seek_at_or_before = vt.seekAtOrBefore,
             .set_upper_bound = if (@hasDecl(Handle, "setUpperBound")) vt.setUpperBound else null,
             .set_keys_only = if (@hasDecl(Handle, "setKeysOnly")) vt.setKeysOnly else null,
+            .set_verified_keys = if (@hasDecl(Handle, "setVerifiedKeys")) vt.setVerifiedKeys else null,
             .set_length_only = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.setLengthOnly else null,
             .last_value_len = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.lastValueLen else null,
             .bound_persisted_run_block_residency = if (@hasDecl(Handle, "boundPersistedRunBlockResidency")) vt.boundPersistedRunBlockResidency else null,
@@ -2239,6 +2279,10 @@ pub fn namespaceReadTxnFrom(
             unbox(ptr).requestAbort();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
@@ -2271,6 +2315,7 @@ pub fn namespaceReadTxnFrom(
         .ptr = box_ptr,
         .vtable = &.{
             .abort = vt.abort,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = vt.getManySorted,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,
@@ -2404,12 +2449,20 @@ pub fn namespaceWriteTxnFrom(
             try unbox(ptr).commit();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
 
         pub fn getManySorted(ptr: *anyopaque, namespace: backend_types.Namespace, keys: []const []const u8, values: []?[]const u8) anyerror!void {
             try unbox(ptr).handle.getManySorted(try mapNamespace(namespace), keys, values);
+        }
+
+        fn tryAdopt(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) anyerror!bool {
+            return try unbox(ptr).handle.tryAdopt(try mapNamespace(namespace), key, owner, bytes);
         }
 
         fn put(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, value: []const u8) anyerror!void {
@@ -2451,9 +2504,11 @@ pub fn namespaceWriteTxnFrom(
         .vtable = &.{
             .abort = vt.abort,
             .commit = vt.commit,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = if (@hasDecl(Handle, "getManySorted")) vt.getManySorted else null,
             .put = vt.put,
+            .try_adopt = if (@hasDecl(Handle, "tryAdopt")) vt.tryAdopt else null,
             .append_put = if (@hasDecl(Handle, "appendPut")) vt.appendPut else null,
             .delete = vt.delete,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,

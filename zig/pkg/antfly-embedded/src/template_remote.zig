@@ -57,19 +57,28 @@ const PdfFailure = struct {
 };
 const PdfOutcome = union(enum) { bytes: []u8, failure: PdfFailure };
 
+/// Borrowed for synchronous rendering. A template can issue many downloads
+/// from a single row, each of which may wait on an earlier download.
+pub const FetchGuard = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+};
+
 const RenderContext = struct {
     alloc: Allocator,
     pdf_backend: ?pdf_mod.Backend = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     secret_store: ?*common_secrets.FileStore = null,
     io: ?std.Io = null,
+    connections: ?*scraping.ConnectionCache = null,
     deadline_ns: ?u64 = null,
     cancellation: ?scraping.CancellationToken = null,
     remote_bytes_remaining: u64,
     max_media_parts: ?usize = null,
     retry_hint: ?RetryHintObserver = null,
+    fetch_guard: ?FetchGuard = null,
     emitted_media_parts: usize = 0,
-    fatal_error: ?FatalRenderError = null,
+    fatal_error: ?anyerror = null,
 
     fn pdfBytes(self: *@This(), bytes: []const u8, operation: PdfOperation) PdfOutcome {
         const options = @import("build_options");
@@ -135,6 +144,8 @@ pub const RenderConfig = struct {
     secret_store: ?*common_secrets.FileStore = null,
     /// Request-scoped I/O used by remote template helpers when provided.
     io: ?std.Io = null,
+    /// Object-store connections that outlive this request, when the caller has them.
+    connections: ?*scraping.ConnectionCache = null,
     /// Absolute monotonic request deadline shared by every remote helper.
     deadline_ns: ?u64 = null,
     /// Operation cancellation shared by template evaluation and every remote
@@ -142,6 +153,7 @@ pub const RenderConfig = struct {
     cancellation: ?scraping.CancellationToken = null,
     max_media_parts: ?usize = null,
     retry_hint: ?RetryHintObserver = null,
+    fetch_guard: ?FetchGuard = null,
 };
 
 pub const default_remote_fetch_max_download_size_bytes: u64 = 100 * 1024 * 1024;
@@ -236,11 +248,13 @@ pub fn renderJsonToTextWithConfig(
         .remote_content = config.remote_content,
         .secret_store = config.secret_store,
         .io = config.io,
+        .connections = config.connections,
         .deadline_ns = config.deadline_ns,
         .cancellation = config.cancellation,
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),
         .max_media_parts = config.max_media_parts,
         .retry_hint = config.retry_hint,
+        .fetch_guard = config.fetch_guard,
     };
     try ensureRenderActive(&render_ctx);
 
@@ -579,13 +593,15 @@ fn formatRemoteFetchErrorDirective(alloc: Allocator, err: anyerror) ![]const u8 
         return template_mod.formatErrorDirective(alloc, 503, @errorName(err));
     return switch (err) {
         error.StreamTooLong => try template_mod.formatErrorDirective(alloc, 413, @errorName(err)),
-        error.InvalidGcsUrl => try template_mod.formatErrorDirective(alloc, 400, @errorName(err)),
+        error.InvalidGcsUrl, error.InvalidAzureUrl => try template_mod.formatErrorDirective(alloc, 400, @errorName(err)),
         error.PathNotAllowed => try template_mod.formatErrorDirective(alloc, 403, @errorName(err)),
         error.HttpCredentialNotFoundOrOutOfScope,
         error.UnsupportedRemoteContentCredential,
         error.CredentialDestinationNotAllowed,
         error.GcsConnectionNotFoundOrOutOfScope,
         error.AmbiguousGcsConnection,
+        error.AzureConnectionNotFoundOrOutOfScope,
+        error.AmbiguousAzureConnection,
         error.S3CredentialNotFoundOrOutOfScope,
         error.InvalidCredentialName,
         => try template_mod.formatErrorDirective(alloc, 403, @errorName(err)),
@@ -610,8 +626,18 @@ fn downloadRemoteContentOutcomeAlloc(
     );
     resolved.security.max_download_size_bytes = fetch_budget;
     const download_context = try remoteFetchDownloadContext(render_ctx, &resolved.security);
+    // Check after credential resolution and before releasing any document URL.
+    // Keep the original denial even if a helper turns a fetch error into text.
+    if (render_ctx.fetch_guard) |guard| {
+        guard.check(guard.ptr) catch |err| {
+            render_ctx.fatal_error = err;
+            return err;
+        };
+    }
     const outcome = (if (resolved.gcs_connection) |*connection|
         gcsDownloadOutcome(render_ctx.alloc, download_context, url, &resolved.security, connection)
+    else if (resolved.azure_connection) |*connection|
+        azureDownloadOutcome(render_ctx.alloc, download_context, url, &resolved.security, connection)
     else if (download_context) |context|
         scraping.downloadContentOutcomeAllocWithHeadersAndContext(
             render_ctx.alloc,
@@ -673,6 +699,7 @@ fn remoteFetchDownloadContext(
     const io = render_ctx.io orelse return error.MissingRemoteFetchIo;
     return .{
         .io = io,
+        .connections = render_ctx.connections,
         // Leave this null when there is no request deadline. HTTP/S3 still
         // apply their configured ceiling; file:// can safely use caller-owned
         // cancellation without pretending std.Io files support a deadline.
@@ -828,11 +855,13 @@ pub fn downloadRemoteContentOutcomeAllocWithRenderConfig(
         .remote_content = config.remote_content,
         .secret_store = config.secret_store,
         .io = config.io,
+        .connections = config.connections,
         .deadline_ns = config.deadline_ns,
         .cancellation = config.cancellation,
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),
         .max_media_parts = config.max_media_parts,
         .retry_hint = config.retry_hint,
+        .fetch_guard = config.fetch_guard,
     };
     try ensureRenderActive(&render_ctx);
     return try downloadRemoteContentOutcomeAlloc(&render_ctx, url, credential_name);
@@ -873,6 +902,7 @@ const ResolvedRemoteContentFetchOptions = struct {
     s3_credentials: ?scraping.S3CredentialsConfig = null,
     http_headers: ?[]scraping.HTTPHeader = null,
     gcs_connection: ?scraping.GcsContentConnection = null,
+    azure_connection: ?scraping.AzureContentConnection = null,
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         if (self.s3_credentials) |*creds| creds.deinit(alloc);
@@ -881,6 +911,7 @@ const ResolvedRemoteContentFetchOptions = struct {
             if (connection.endpoint) |value| alloc.free(value);
             if (connection.project_id) |value| alloc.free(value);
         }
+        if (self.azure_connection) |*connection| connection.credentials.deinit(alloc);
         if (self.http_headers) |headers| {
             for (headers) |header| {
                 alloc.free(@constCast(header.name));
@@ -905,6 +936,7 @@ fn resolveRemoteContentFetchOptions(
     };
     const cfg = remote_content orelse {
         if (isUriScheme(parsed, "gs")) return error.GcsConnectionNotFoundOrOutOfScope;
+        if (isAzureScheme(parsed)) return error.AzureConnectionNotFoundOrOutOfScope;
         if (credential_name != null and isUriScheme(parsed, "s3")) return error.S3CredentialNotFoundOrOutOfScope;
         if (credential_name != null and (isUriScheme(parsed, "http") or isUriScheme(parsed, "https"))) {
             return error.HttpCredentialNotFoundOrOutOfScope;
@@ -918,6 +950,15 @@ fn resolveRemoteContentFetchOptions(
         return .{
             .security = effectiveRemoteContentSecurity(cfg, null),
             .gcs_connection = try resolveGcsConnection(alloc, secret_store, selected),
+        };
+    }
+    if (isAzureScheme(parsed)) {
+        var location = try scraping.parseAzureLocationAlloc(alloc, url);
+        defer location.deinit(alloc);
+        const selected = try selectAzureConnection(cfg, &location, credential_name);
+        return .{
+            .security = effectiveRemoteContentSecurity(cfg, null),
+            .azure_connection = try resolveAzureConnection(alloc, secret_store, selected),
         };
     }
     if (isUriScheme(parsed, "s3")) {
@@ -947,16 +988,34 @@ fn gcsDownloadOutcome(alloc: Allocator, context: ?scraping.DownloadContext, url:
     return .{ .ok = try scraping.downloadGcsContentAlloc(alloc, context, url, security, connection) };
 }
 
+fn azureDownloadOutcome(alloc: Allocator, context: ?scraping.DownloadContext, url: []const u8, security: *const scraping.ContentSecurityConfig, connection: *const scraping.AzureContentConnection) !scraping.DownloadOutcome {
+    return .{ .ok = try scraping.downloadAzureContentAlloc(alloc, context, url, security, connection) };
+}
+
 fn selectGcsConnection(cfg: *const scraping.RemoteContentConfig, location: *const scraping.GcsLocation, name: ?[]const u8) !*const scraping.GcsContentConnection {
+    return selectScopedConnection(scraping.GcsContentConnection, &cfg.gcs_connections, location, name) catch |err| switch (err) {
+        error.Ambiguous => error.AmbiguousGcsConnection,
+        error.OutOfScope => error.GcsConnectionNotFoundOrOutOfScope,
+    };
+}
+
+fn selectAzureConnection(cfg: *const scraping.RemoteContentConfig, location: *const scraping.AzureLocation, name: ?[]const u8) !*const scraping.AzureContentConnection {
+    return selectScopedConnection(scraping.AzureContentConnection, &cfg.azure_connections, location, name) catch |err| switch (err) {
+        error.Ambiguous => error.AmbiguousAzureConnection,
+        error.OutOfScope => error.AzureConnectionNotFoundOrOutOfScope,
+    };
+}
+
+/// An explicit name must be in scope. Otherwise the longest matching prefix wins.
+fn selectScopedConnection(comptime T: type, connections: *const std.StringArrayHashMapUnmanaged(T), location: anytype, name: ?[]const u8) error{ Ambiguous, OutOfScope }!*const T {
     if (name) |explicit| {
-        const connection = cfg.gcs_connections.getPtr(explicit) orelse return error.GcsConnectionNotFoundOrOutOfScope;
-        if (!connection.allows(location)) return error.GcsConnectionNotFoundOrOutOfScope;
-        return connection;
+        const connection = connections.getPtr(explicit) orelse return error.OutOfScope;
+        return if (connection.allows(location)) connection else error.OutOfScope;
     }
-    var selected: ?*const scraping.GcsContentConnection = null;
+    var selected: ?*const T = null;
     var longest: usize = 0;
     var ambiguous = false;
-    var it = cfg.gcs_connections.iterator();
+    var it = connections.iterator();
     while (it.next()) |entry| {
         const connection = entry.value_ptr;
         if (!connection.allows(location)) continue;
@@ -967,8 +1026,20 @@ fn selectGcsConnection(cfg: *const scraping.RemoteContentConfig, location: *cons
             ambiguous = false;
         } else if (length == longest) ambiguous = true;
     }
-    if (ambiguous) return error.AmbiguousGcsConnection;
-    return selected orelse error.GcsConnectionNotFoundOrOutOfScope;
+    if (ambiguous) return error.Ambiguous;
+    return selected orelse error.OutOfScope;
+}
+
+fn resolveAzureConnection(alloc: Allocator, store: ?*common_secrets.FileStore, source: *const scraping.AzureContentConnection) !scraping.AzureContentConnection {
+    // Scope fields stay borrowed from the configuration snapshot.
+    var resolved = source.*;
+    resolved.credentials = .{ .source = source.credentials.source };
+    errdefer resolved.credentials.deinit(alloc);
+    inline for (@typeInfo(scraping.AzureCredentialConfig).@"struct".field_names) |field| if (comptime !std.mem.eql(u8, field, "source")) {
+        if (@field(source.credentials, field)) |value|
+            @field(resolved.credentials, field) = try common_secrets.resolveReferenceOwned(alloc, store, value);
+    };
+    return resolved;
 }
 
 fn resolveGcsConnection(alloc: Allocator, store: ?*common_secrets.FileStore, source: *const scraping.GcsContentConnection) !scraping.GcsContentConnection {
@@ -1012,6 +1083,10 @@ fn applyContentSecurityOverride(
     if (override.max_image_dimension) |value| effective.max_image_dimension = value;
     if (override.allowed_paths) |value| effective.allowed_paths = value;
     if (override.user_agent) |value| effective.user_agent = value;
+}
+
+fn isAzureScheme(parsed: std.Uri) bool {
+    return isUriScheme(parsed, "az") or isUriScheme(parsed, "abfss");
 }
 
 fn isUriScheme(parsed: std.Uri, scheme: []const u8) bool {
@@ -2363,6 +2438,33 @@ test "GCS fetch connection scopes fail before resolving secrets and never use am
     try std.testing.expectError(error.GcsConnectionNotFoundOrOutOfScope, resolveRemoteContentFetchOptions(a, &cfg, null, "gs://originals/objects/sha256/doc.pdf", "missing"));
 }
 
+test "Azure fetch selects scoped connections and never uses ambient fallback" {
+    const a = std.testing.allocator;
+    const buckets = [_][]u8{@constCast("originals")};
+    var cfg = scraping.RemoteContentConfig{};
+    defer cfg.azure_connections.deinit(a);
+    const uri = "az://originals/objects/sha256/doc.pdf";
+    try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, resolveRemoteContentFetchOptions(a, null, null, uri, null));
+    try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, resolveRemoteContentFetchOptions(a, &cfg, null, uri, null));
+    try cfg.azure_connections.put(a, "archive", .{
+        .account = @constCast("acct"),
+        .buckets = &buckets,
+        .prefix = @constCast("objects"),
+        .credentials = .{ .source = .shared_key, .account_key = @constCast("a2V5") },
+    });
+    var resolved = try resolveRemoteContentFetchOptions(a, &cfg, null, uri, null);
+    defer resolved.deinit(a);
+    try std.testing.expectEqualStrings("a2V5", resolved.azure_connection.?.credentials.account_key.?);
+    try std.testing.expectError(error.AzureConnectionNotFoundOrOutOfScope, resolveRemoteContentFetchOptions(a, &cfg, null, "abfss://originals@other.dfs.core.windows.net/objects/doc.pdf", "archive"));
+    var peer = cfg.azure_connections.get("archive").?;
+    peer.account = @constCast("other");
+    try cfg.azure_connections.put(a, "peer", peer);
+    try std.testing.expectError(error.AmbiguousAzureConnection, resolveRemoteContentFetchOptions(a, &cfg, null, uri, null));
+    var named = try resolveRemoteContentFetchOptions(a, &cfg, null, "abfss://originals@other.dfs.core.windows.net/objects/doc.pdf", null);
+    defer named.deinit(a);
+    try std.testing.expectEqualStrings("other", named.azure_connection.?.account.?);
+}
+
 test "GCS fetch auto-selection is scoped and ambiguous peers require an explicit name" {
     const a = std.testing.allocator;
     const buckets = [_][]u8{@constCast("originals")};
@@ -2443,7 +2545,7 @@ test "remote fetch transport failures retain retryability through template direc
         try std.testing.expect(std.mem.indexOf(u8, directive, @errorName(failure)) != null);
         try std.testing.expectError(error.TransientPromptFailure, validateRenderedTemplate(a, directive));
     }
-    for ([_]anyerror{ error.PathNotAllowed, error.HttpCredentialNotFoundOrOutOfScope, error.InvalidGcsUrl, error.StreamTooLong }) |failure| {
+    for ([_]anyerror{ error.PathNotAllowed, error.HttpCredentialNotFoundOrOutOfScope, error.InvalidGcsUrl, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection, error.StreamTooLong }) |failure| {
         const directive = try formatRemoteFetchErrorDirective(a, failure);
         defer a.free(directive);
         try std.testing.expectError(error.PermanentPromptFailure, validateRenderedTemplate(a, directive));

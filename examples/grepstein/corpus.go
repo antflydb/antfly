@@ -466,6 +466,9 @@ type corpusIndexOptions struct {
 	ContentAware      bool
 	Grounding         bool
 	DetectorModel     string
+	PreserveFrom      string
+	CompareWith       []string
+	RecoveryDetail    bool
 	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
@@ -561,6 +564,15 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 					return nil, fmt.Errorf("explicit reader prompt conflicts with --grounding")
 				}
 				ocr["prompt"] = "grounding"
+				if len(options.CompareWith) > 0 {
+					ocr["compare_with"] = options.CompareWith
+				}
+				if options.PreserveFrom != "" {
+					ocr["preserve_from"] = options.PreserveFrom
+				}
+				if options.RecoveryDetail {
+					ocr["recovery_render"] = map[string]any{"dpi": 240, "resolution": "model_input", "max_dimension": 2880, "max_pixels": 6000000}
+				}
 			}
 			if options.DetectorModel != "" {
 				// Reader-specific endpoints and credentials stay private

@@ -20,6 +20,7 @@ const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const state_machine = @import("../raft/state_machine/mod.zig");
 const placement = @import("../metadata/initial_placement.zig");
 const successor_plan = @import("../metadata/quepaxa_successor_plan.zig");
@@ -117,7 +118,7 @@ pub fn Replica(comptime voters: usize) type {
             compacted_history: bool = false,
             context: operation.RequestContext = .{},
             /// A quiesced predecessor on the same physical application root.
-            retained: ?*const Self = null,
+            retained: ?*Self = null,
             /// An offline predecessor on the same physical application root.
             retained_root: ?[]const u8 = null,
             /// Private spool written before the predecessor seal.
@@ -168,7 +169,7 @@ pub fn Replica(comptime voters: usize) type {
             defer genesis.deinit();
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{layout.root_dir}, 0);
             defer a.free(path);
-            var journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            var journal = try replica_wal.open(io, path.ptr, config, genesis.pending);
             defer journal.close();
             var log = try genesis.openLog(a, &journal);
             defer log.deinit();
@@ -177,7 +178,7 @@ pub fn Replica(comptime voters: usize) type {
             var machine: state_machine.DataStateMachine = .{
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
-                .snapshot_builder = projection.snapshotBuilderWithHistory(.retain),
+                .snapshot_builder = @import("../raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(projection, .quepaxa),
                 .delegate = apply.stateMachine(),
             };
             var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
@@ -296,14 +297,14 @@ pub fn Replica(comptime voters: usize) type {
             defer a.free(path);
             const compaction = Peer.archiveCompaction(anchor, key);
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                var journal = try replica_wal.open(io, path.ptr, self.log.config, true);
                 defer journal.close();
                 const written = try self.log.writeCompactedVoter(a, &journal, compaction);
                 if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
                 try journal.sync(true);
             }
             {
-                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                var journal = try replica_wal.readRetained(io, path.ptr, self.log.config, .wal);
                 defer journal.close();
                 var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
                 defer log.deinit();
@@ -431,6 +432,14 @@ pub fn Replica(comptime voters: usize) type {
             try self.beginMountedCompaction();
             errdefer self.compaction_active.store(false, .release);
             try self.follower.check();
+            if (comptime linked_storage) {
+                const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                // A protected checkpoint must be portable before the log can
+                // shed its payloads. Probe all peers only on first activation.
+                if (projection.snapshot_transfer_configured and
+                    try projection.raftBatchProtocolVersionForRequest(self.log.config.group) < table.protected_snapshot_decoder_version)
+                    _ = try self.prepareProtectedCompaction(.{});
+            }
             // Local compaction preserves the committed and unresolved WAL
             // tail after this checkpoint. Keep advancing that tail through
             // the normal apply path while the immutable image is staged.
@@ -482,6 +491,9 @@ pub fn Replica(comptime voters: usize) type {
             }
             if (std.mem.allEqual(u64, &learners, 0)) return error.WrongReplicaPlacement;
             try context.ensureActive();
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (projection.snapshot_transfer_configured and try projection.raftBatchProtocolVersionForRequest(cfg.group) < table.protected_snapshot_decoder_version)
+                _ = try self.prepareProtectedCompaction(context);
             const entropy: std.Random.IoSource = .{ .io = io };
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
             defer pin.deinit();
@@ -594,7 +606,7 @@ pub fn Replica(comptime voters: usize) type {
             stage.* = .{
                 .source = self,
                 .generation = generation,
-                .journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm }),
+                .journal = try replica_wal.open(io, path.ptr, self.log.config, true),
                 .rewrite = undefined,
                 .snapshot_stat = undefined,
             };
@@ -696,7 +708,9 @@ pub fn Replica(comptime voters: usize) type {
             const io = self.genesis.io;
             const root = self.genesis.dir;
             try context.ensureActive();
-            const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            var donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (projection.snapshot_transfer_configured) donor.history.transfer.required_snapshot_prefix = Snapshot.protected_native_magic;
             {
                 try self.peer.mutex.lock(io);
                 defer self.peer.mutex.unlock(io);
@@ -729,7 +743,7 @@ pub fn Replica(comptime voters: usize) type {
             candidate.generation = generation;
             candidate.pinned = pinned;
             candidate.publishing = false;
-            candidate.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            candidate.journal = try replica_wal.open(io, path.ptr, self.log.config, true);
             errdefer candidate.journal.close();
             var history = donor.history.stream();
             defer history.deinit(a);
@@ -779,9 +793,35 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         /// Sign only after recovery verified and durably applied the sealed cut.
-        pub fn signSuccessorReadiness(self: *const Self, root: root_signing.State) !successor_plan.ReadyReceipt {
+        pub fn signSuccessorReadiness(self: *const Self, root: root_signing.State, pq: *const root_signing.PqIdentity) !successor_plan.ReadyReceipt {
             const checkpoint = self.successor_checkpoint orelse return error.NotSuccessorReplica;
-            return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root);
+            return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root, pq);
+        }
+
+        /// Activate while the predecessor roster is intact. The ordinary
+        /// successor seal can then proceed after a retiring voter stops.
+        pub fn prepareProtectedCompaction(self: *Self, context: operation.RequestContext) !u64 {
+            if (comptime !linked_storage) return error.UnsupportedOperation;
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (!projection.snapshot_transfer_configured) return error.ApplicationDecoderUnavailable;
+            try context.ensureActive();
+            try self.peer.requireDecoderVersion(table.protected_snapshot_decoder_version);
+            const protocol = table.protected_snapshot_decoder_version;
+            const group = self.log.config.group;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            for (0..self.mount.max_rounds) |_| {
+                try context.ensureActive();
+                const prefix = try self.peer.readBarrier(&self.checkpoint, random, self.mount.max_entries, self.mount.max_rounds);
+                if (try projection.raftBatchProtocolVersionForRequest(group) >= protocol) return prefix;
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.alloc, self.mount.binding.table, protocol);
+                defer self.alloc.free(barrier);
+                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.mount.max_rounds) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+            }
+            return error.ProposalBudgetExhausted;
         }
 
         /// Reconciliation serializes this check with successor staging. Only
@@ -832,7 +872,7 @@ pub fn Replica(comptime voters: usize) type {
             const digest = try plan.digest();
             try context.ensureActive();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            if (voters == 5 and known_seal == null) {
+            if (known_seal == null) {
                 const sealed = sealed: {
                     try self.peer.mutex.lock(self.peer.io);
                     defer self.peer.mutex.unlock(self.peer.io);
@@ -850,7 +890,13 @@ pub fn Replica(comptime voters: usize) type {
                             break;
                         }
                     }
-                    try self.peer.requireDecoderQuorumAmong(table.five_voter_successor_decoder_version, retained[0..count]);
+                    // The seal is irreversible. Require a retained majority
+                    // that can issue hybrid receipts even if the spare fails.
+                    const minimum = if (plan.restore_origin != null or plan.fk_reservation != null)
+                        table.generation_successor_decoder_version
+                    else
+                        table.consensus_proof_decoder_version;
+                    try self.peer.requireDecoderQuorumAmong(minimum, retained[0..count]);
                 }
             }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
@@ -886,6 +932,25 @@ pub fn Replica(comptime voters: usize) type {
             try self.peer.applyThrough(cut.cut.index, &self.checkpoint, 128);
         }
 
+        fn compactedHistoryAnchor(self: *Self) !?qp.membership.Anchor {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return self.log.compacted_snapshot;
+        }
+
+        pub fn hasRetainedCompactedSeal(self: *Self, ready: successor_plan.ReadyCut, application: u64) !bool {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (self.log.compacted_snapshot == null or self.log.sealed == null) return false;
+            const history = try self.log.handoffInfo(self.alloc);
+            if (history.group != ready.group or history.epoch != ready.predecessor_epoch or
+                history.application != application or history.anchor.index != ready.cut.index or
+                !std.mem.eql(u8, &history.anchor.hash, &ready.cut.hash) or
+                !std.meta.eql(try self.log.successorPlanDigest(self.alloc), @as(?[32]u8, ready.plan_digest)))
+                return error.WrongPredecessorHistory;
+            return true;
+        }
+
         /// The placement controller must authorize serving before calling this.
         /// Like mounting and retirement, publication is serialized by the caller.
         pub fn publishServing(self: *Self, router: *Router) !void {
@@ -893,7 +958,16 @@ pub fn Replica(comptime voters: usize) type {
             self.registration = try self.host.mountReplica(router, &self.mount);
         }
 
-        fn openReplica(host: *table.TableHost, options: Options, successor: ?Successor) !*Self {
+        fn openReplica(host: *table.TableHost, options: Options, incoming: ?Successor) !*Self {
+            var successor = incoming;
+            if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
+                if (successor) |*input| {
+                    if (input.predecessor) |*donor| donor.required_snapshot_prefix = Snapshot.protected_native_magic;
+                    if (input.application_snapshot) |image| {
+                        if (!std.mem.startsWith(u8, image.bytes, Snapshot.protected_native_magic)) return error.InvalidApplicationSnapshot;
+                    }
+                }
+            };
             const a = host.alloc;
             const io = host.io;
             var binding = options.binding;
@@ -985,6 +1059,11 @@ pub fn Replica(comptime voters: usize) type {
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
             var peer_config = options.peer;
+            if (comptime linked_storage) peer_config.read_capabilities |= table.context_capability;
+            if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
+                peer_config.maintenance_decoder_version = peer_config.decoder_version;
+                peer_config.decoder_version = @max(peer_config.decoder_version, table.generation_successor_decoder_version);
+            };
             var initialized_endpoints: usize = 0;
             errdefer for (peer_config.endpoints[0..initialized_endpoints]) |endpoint| a.free(endpoint);
             for (&peer_config.endpoints) |*endpoint| {
@@ -1057,7 +1136,7 @@ pub fn Replica(comptime voters: usize) type {
             else
                 try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
-            self.journal = try wal.WAL.open(wal_path.ptr, wal.WalOptions{ .backend = .lsm });
+            self.journal = try replica_wal.open(io, wal_path.ptr, config, self.genesis.pending);
             // Opening has no live owner to flush if verification or admission
             // fails. Preserve the durable WAL for the next attempt.
             errdefer self.journal.abandonAfterCrash();
@@ -1073,6 +1152,11 @@ pub fn Replica(comptime voters: usize) type {
                 self.log = Log.recoverCompactedSuccessor(a, &self.journal, config, plan, compaction) catch |err| recover: {
                     if (admitted or !self.genesis.pending) return err;
                     if (err != error.MissingReplicaLog and err != error.IncompleteHandoff) return err;
+                    if (input.retained) |prior| {
+                        try prior.peer.mutex.lock(io);
+                        defer prior.peer.mutex.unlock(io);
+                        break :recover try Log.installCompactedSuccessor(a, &self.journal, &prior.log, config, plan, compaction);
+                    }
                     if (!try self.hasStagedSnapshot()) return error.ApplicationSnapshotRecoveryRequired;
                     const donor = input.predecessor orelse return err;
                     break :recover try Log.installCompactedSuccessor(a, &self.journal, &donor, config, plan, compaction);
@@ -1110,7 +1194,7 @@ pub fn Replica(comptime voters: usize) type {
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
-                .snapshot_builder = options.projection.snapshotBuilderWithHistory(.retain),
+                .snapshot_builder = @import("../raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(options.projection, .quepaxa),
                 .delegate = options.apply.stateMachine(),
             };
             if (generation == null and !admitted) if (successor) |input| {
@@ -1121,7 +1205,16 @@ pub fn Replica(comptime voters: usize) type {
                 var empty = try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
                 empty.deinit();
             }
-            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted) else false;
+            const downloaded_snapshot = if (generation == null and successor != null) try self.restoreSuccessorApplication(successor.?, peer_config, compacted, options.apply) else false;
+            if (compacted) |selected| if (!downloaded_snapshot and !try self.hasStagedSnapshot()) {
+                const file = try self.genesis.dir.openFile(io, Peer.compaction_snapshot_name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                const image = try Snapshot.openNativeFile(io, file, peer_config.key, config.incarnation, staged_snapshot_limit);
+                try Checkpoint.verifySnapshotCut(&self.log, image.cut, config.parent.?.index);
+                if (image.cut.index != selected.snapshot.index or !std.mem.eql(u8, &image.cut.prefix, &selected.snapshot.hash))
+                    return error.WrongApplicationHistory;
+                try @import("../quepaxa/results.zig").Results.verifySnapshotFile(&self.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            };
             self.checkpoint = (if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
@@ -1130,7 +1223,7 @@ pub fn Replica(comptime voters: usize) type {
                     const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
                     defer file.close(io);
                     const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
-                    break :checkpoint Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit);
+                    break :checkpoint Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit, options.apply.quepaxaEnrollmentSnapshotInstaller());
                 }
                 break :checkpoint Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
             } else self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer())) catch |err| switch (err) {
@@ -1162,6 +1255,13 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
                 try self.validateProjection(options.projection);
+                // A crash can leave a partially replayed private bootstrap.
+                // Verify its publication receipt at the sealed cut even on
+                // resume, before the successor can vote.
+                if (comptime linked_storage) if (restore_owner) |value| {
+                    const native = options.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                    try native.verifyPublishedRestoreOwner(a, config.group, value.table_name, value.scope);
+                };
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             if (compacted != null and !downloaded_snapshot and try self.hasStagedSnapshot()) {
@@ -1278,7 +1378,34 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {
+            const retained = if (input.retained) |prior| try prior.compactedHistoryAnchor() else null;
             if (try Log.compactedSuccessorSnapshot(self.alloc, &self.journal)) |anchor| {
+                if (input.retained != null and !std.meta.eql(retained, @as(?qp.membership.Anchor, anchor)))
+                    return error.WrongReplicaPlacement;
+                return Peer.archiveCompaction(anchor, peer.key);
+            }
+            if (retained) |anchor| {
+                if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+                const prior = input.retained.?;
+                if (admitted or !self.genesis.pending or self.journal.lastLsn() != 0 or
+                    !prior.application_quiesced or anchor.index > input.cut.index or input.retained_root != null)
+                    return error.WrongReplicaPlacement;
+                try input.context.ensureActive();
+                const io = self.genesis.io;
+                const name = Peer.compaction_snapshot_name;
+                const source = prior.peer.voter_snapshot_dir orelse prior.checkpoint.dir;
+                const stat = try source.statFile(io, name, .{ .follow_symlinks = false });
+                if (stat.kind != .file or stat.size > staged_snapshot_limit) return error.InvalidApplicationSnapshot;
+                // Copy to a private inode so damage to a retired archive
+                // cannot modify this voter's recovery package.
+                std.Io.Dir.copyFile(source, name, self.genesis.dir, name, io, .{ .replace = false }) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                const file = try self.genesis.dir.openFile(io, name, .{ .follow_symlinks = false });
+                defer file.close(io);
+                try file.sync(io);
+                try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.genesis.dir);
                 return Peer.archiveCompaction(anchor, peer.key);
             }
             const donor = input.predecessor orelse {
@@ -1371,6 +1498,7 @@ pub fn Replica(comptime voters: usize) type {
                 error.InvalidApplicationSnapshot, error.SnapshotTooLarge => return null,
                 else => return err,
             };
+            if (donor.required_snapshot_prefix != null and !image.protected_native) return null;
             const anchor = snapshotAnchor(image.cut, config, input.cut, compacted_through) catch return null;
             if (!(donor.confirmsSealedPrefix(self.alloc, anchor.index, config.application, anchor.hash) catch |err| switch (err) {
                 error.HandoffUnavailable => false,
@@ -1455,7 +1583,7 @@ pub fn Replica(comptime voters: usize) type {
             try cursor.seedSuccessorPrefix(self.genesis.dir, &self.log, input.context);
         }
 
-        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: ?Log.Compaction) !bool {
+        fn restoreSuccessorApplication(self: *Self, input: Successor, peer: Peer.Config, compacted: ?Log.Compaction, apply: *TableApply) !bool {
             if (comptime !linked_storage) return false;
             if (input.retained != null or (input.retained_root != null and compacted == null)) return false;
 
@@ -1464,6 +1592,7 @@ pub fn Replica(comptime voters: usize) type {
             const dir = self.genesis.dir;
             const machine = self.machine.stateMachine();
             const observer = self.results.observer();
+            const installer = apply.quepaxaEnrollmentSnapshotInstaller();
             const fs = @import("antfly_runtime_fs").fs_paths;
             if (compacted) |base| if (input.retained_root != null and try Checkpoint.exists(io, dir)) {
                 // A previous attempt may have seeded the local cursor before
@@ -1489,7 +1618,7 @@ pub fn Replica(comptime voters: usize) type {
                 // checkpoint claim, which names these exact authenticated bytes.
                 try fs.syncDirectoryHandlePortable(io, dir);
                 try input.context.ensureActive();
-                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+                var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
                 checkpoint.deinit();
                 return true;
             }
@@ -1500,7 +1629,7 @@ pub fn Replica(comptime voters: usize) type {
                     var empty = try self.genesis.openApplication(&self.log, machine, observer);
                     empty.deinit();
                 }
-                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index);
+                try Checkpoint.restoreNativeSnapshot(io, dir, &self.log, machine, observer, snapshot.bytes, peer.key, snapshot.max_bytes, input.cut.index, installer);
                 return false;
             }
 
@@ -1534,7 +1663,7 @@ pub fn Replica(comptime voters: usize) type {
             try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
             try input.context.ensureActive();
-            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit);
+            var checkpoint = try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, image, peer.key, staged_snapshot_limit, installer);
             checkpoint.deinit();
             return true;
         }
@@ -1576,10 +1705,13 @@ pub fn Replica(comptime voters: usize) type {
                     .scope = bootstrap.value.scope,
                     .action = .status,
                 }, null, .{}, .{}) catch |err| {
-                    if (err != error.StorageKernelOwnerStaleDescriptor or !admitted.published) return err;
-                    // The published owner can already have a newer catalog
-                    // schema than the immutable restore bootstrap.
-                    return native.verifyPublishedRestoreOwner(a, group, admitted.table_name, bootstrap.value.scope);
+                    if (!admitted.published or (err != error.StorageKernelOwnerStaleDescriptor and err != error.RestoreValidationPending)) return err;
+                    // Verify the persisted publication on the existing root.
+                    // A later index build must not keep the group from voting.
+                    return native.verifyPublishedRestoreOwner(a, group, admitted.table_name, bootstrap.value.scope) catch |verify_err| switch (verify_err) {
+                        error.RestoreStagingInProgress => error.RestoreValidationPending,
+                        else => verify_err,
+                    };
                 };
                 if (status.phase == .reserved) return error.ApplicationSnapshotRecoveryRequired;
             } else {

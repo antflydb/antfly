@@ -19,11 +19,32 @@ const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const voter_wal = @import("../quepaxa/voter_wal.zig");
 const metadata_snapshot = @import("quepaxa_snapshot.zig");
+
+/// Both normal enrollment and offline voter replacement must resolve
+/// the owner from the destination replica, including its node ID.
+pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool) !storage.ApplyStore {
+    return openProjectionMode(a, projection, cfg, context, pending, false);
+}
+
+pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool, read_only: bool) !storage.ApplyStore {
+    var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
+    if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
+    var projection_owner: [192]u8 = undefined;
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+        store_cfg.directory_keyring = .{
+            .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
+            .keyring_path = keyring_path,
+            .create_if_missing = pending,
+        };
+    }
+    return storage.ApplyStore.init(a, store_cfg);
+}
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
@@ -89,6 +110,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer parent.close(io);
             self.genesis = try Voter.openDirectory(io, parent, std.fs.path.basename(root), cfg, if (profile.mode == .provision) .provision else .recover);
             errdefer self.genesis.deinit();
+            const migration = @import("../replication/replica_root.zig").metadata_migration_pending;
+            if (self.genesis.dir.access(io, migration, .{})) |_| {
+                return error.MetadataEncryptionMigrationPending;
+            } else |err| if (err != error.FileNotFound) return err;
             const catalog_checkpoints = comptime @hasField(Profile, "compact_after_entries");
             var generation: ?voter_wal.Generation = if (catalog_checkpoints) try voter_wal.Generation.read(io, self.genesis.dir) else null;
             if (self.genesis.pending and generation != null) return error.InvalidReplicaEnrollment;
@@ -98,9 +123,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (wal_open) self.closeWal();
             const projection = try std.fs.path.join(a, &.{ root, "metadata" });
             defer a.free(projection);
-            var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
-            if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
-            self.store = try storage.ApplyStore.init(a, store_cfg);
+            self.store = try openProjection(a, projection, cfg, context, self.genesis.pending);
             errdefer self.store.deinit();
             if (@hasDecl(Application, "restoreProjection")) try Application.restoreProjection(self, key, target);
             const peer_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20;
@@ -190,7 +213,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 const dir = try selected.openForReplay(self.genesis.io, self.genesis.dir);
                 dir.close(self.genesis.io);
             } else try voter_wal.checkInitialWal(self.genesis.io, self.genesis.dir, self.genesis.pending);
-            journal.* = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            journal.* = try replica_wal.open(self.genesis.io, path.ptr, self.genesis.config, self.genesis.pending);
             errdefer journal.abandonAfterCrash();
             const cfg = self.genesis.config;
             return if (generation) |selected|
@@ -280,7 +303,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
 
         fn loadCatalogCheckpoint(self: *Self, dir: std.Io.Dir, generation: voter_wal.Generation, key: [32]u8) !metadata_snapshot.Snapshot.FileImage {
             const cfg = self.genesis.config;
-            var image = try metadata_snapshot.Snapshot.openFile(self.genesis.io, dir, voter_wal.snapshot_name, cfg.group, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes);
+            var owner: [128]u8 = undefined;
+            var image = try metadata_snapshot.Snapshot.openGeneration(self.a, self.genesis.io, dir, voter_wal.snapshot_name, cfg.group, generation.snapshot.index, cfg.epoch, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
             errdefer image.deinit();
             if (image.snapshot.index != generation.snapshot.index or !std.meta.eql(image.snapshot.prefix, generation.snapshot.hash))
                 return error.InvalidMetadataSnapshot;
@@ -360,7 +384,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             {
                 const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
                 defer file.close(io);
-                try captured.?.writeFile(self.a, io, file, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes);
+                var owner: [128]u8 = undefined;
+                try captured.?.writeGeneration(self.a, io, file, cfg.epoch, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
                 captured.?.deinit();
                 captured = null;
                 try file.sync(io);
@@ -370,7 +395,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             verified.deinit();
             const path = try generation.walPath(self.a, root);
             defer if (!installed) self.a.free(path);
-            var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            var candidate = try replica_wal.open(io, path.ptr, cfg, true);
             defer candidate.close();
             var rewrite = try pinned.prepare(self.a, &candidate, .{ .snapshot = anchor, .key = signing_key });
             defer rewrite.deinit();
@@ -475,7 +500,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             {
                 const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
                 defer file.close(io);
-                if (!try donor.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
+                var transfer = donor.history.transfer;
+                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
+                if (!try transfer.downloadVoterSnapshot(self.a, io, file, donor.history.upper)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
             }
             var image = try self.loadCatalogCheckpoint(dir, generation, key);
@@ -492,7 +519,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             };
             const path = try generation.walPath(self.a, root);
             defer if (!installed) self.a.free(path);
-            var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            var candidate = try replica_wal.open(io, path.ptr, cfg, true);
             defer candidate.close();
             var history = donor.history.stream();
             defer history.deinit(self.a);
@@ -559,11 +586,14 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
             defer file.close(io);
             if (donor) |source| {
-                if (!try source.history.downloadSnapshot(self.a, io, file)) return error.ApplicationSnapshotUnavailable;
+                var transfer = source.history.transfer;
+                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
+                if (!try transfer.downloadVoterSnapshot(self.a, io, file, source.history.upper)) return error.ApplicationSnapshotUnavailable;
             } else {
                 const captured = try metadata_snapshot.pinSnapshot(&self.voter.catalog);
                 defer captured.deinit();
-                try captured.writeFile(self.a, io, file, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes);
+                var owner: [128]u8 = undefined;
+                try captured.writeGeneration(self.a, io, file, cfg.epoch, cfg.peerKey(key), Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
             }
             try file.sync(io);
             var snapshot = try self.loadCatalogCheckpoint(dir, generation, key);
@@ -572,7 +602,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer self.a.free(path);
             const compaction: Log.Compaction = .{ .snapshot = anchor, .key = cfg.peerKey(key) };
             {
-                var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+                var candidate = try replica_wal.open(io, path.ptr, cfg, true);
                 defer candidate.close();
                 if (donor) |source| {
                     var history = source.history.stream();
@@ -585,7 +615,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 try candidate.sync(true);
             }
             {
-                var candidate = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                var candidate = try replica_wal.readRetained(io, path.ptr, cfg, .wal);
                 defer candidate.close();
                 var recovered = try Log.recoverCompactedVoter(self.a, &candidate, cfg, cut, compaction);
                 defer recovered.deinit();

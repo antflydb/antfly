@@ -20,6 +20,7 @@ const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const backups_api = @import("../api/backups.zig");
 const db_mod = @import("db/selected_root.zig").db;
 const doc_identity = @import("db/doc_identity.zig");
+const object_storage = @import("object_storage.zig");
 const portable_backup = @import("portable_backup.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
@@ -137,7 +138,25 @@ fn validateExpectedArtifactBinding(
     }
 }
 
+/// Borrowed from the recipient for the lifetime of preparation and repair.
+/// Derive these owners from the live group, never from a staging path.
+pub const RestoreRecipientKeys = struct {
+    const Managed = @import("../common/directory_key.zig").Managed;
+
+    primary: Managed,
+    change_journal: Managed,
+    frozen: Managed,
+
+    pub fn configure(self: *const RestoreRecipientKeys, options: *db_mod.OpenOptions, create: bool) void {
+        options.primary_backend.lsm.directory_key = self.primary;
+        options.primary_backend.lsm.backend.create_if_missing = create;
+        options.change_journal_directory_key = self.change_journal;
+        options.frozen_directory_key = self.frozen;
+    }
+};
+
 pub const RestoreOptions = struct {
+    recipient_keys: ?*const RestoreRecipientKeys = null,
     expected_table_name: ?[]const u8 = null,
     expected_identity_namespace: ?doc_identity.Namespace = null,
 };
@@ -150,6 +169,7 @@ pub const RestoreOptions = struct {
 pub const PreparedRestore = struct {
     _generation: db_mod.generation_lifecycle.StagedGeneration,
     _native_open_plan: ?db_mod.NativeRestoreOpenPlan = null,
+    recipient_keys: ?*const RestoreRecipientKeys = null,
 
     pub fn deinit(self: *@This()) void {
         self._generation.deinit();
@@ -325,6 +345,7 @@ fn preparedRestoreOpenOptionsForRepair(
         try plan.optionsForStagedGeneration(prepared.stagedGeneration())
     else
         db_mod.OpenOptions{ .backend_runtime = restore.backend_runtime };
+    if (prepared.recipient_keys) |keys| keys.configure(&open_options, false);
     // These are repair execution policies, not backend topology. Apply them
     // after native admission while retaining the plan's storage capabilities.
     open_options.open_mode = .writer_no_replay;
@@ -613,7 +634,11 @@ fn prepareRestoreSnapshot(
     try validateExpectedArtifactBinding(restore, shard);
     const snapshot_path = shard.snapshot_path;
 
-    var prepared = PreparedRestore{ ._generation = try transition.beginStaging() };
+    if (options.recipient_keys != null and manifest.format == .native) {
+        if (shard.native_manifest_size_bytes == 0) return error.UnsupportedBackupFormat;
+        if (location != .file) return error.NativeBackupStorageBackendUnsupported;
+    }
+    var prepared = PreparedRestore{ ._generation = try transition.beginStaging(), .recipient_keys = options.recipient_keys };
     errdefer prepared.deinit();
     const staged_generation = prepared.stagedGeneration();
     const staged_path = prepared.path();
@@ -646,6 +671,7 @@ fn prepareRestoreSnapshot(
             restore,
             &location,
             shard,
+            manifest,
             options,
         );
         std.log.info("native restore staged generation phase=prepared", .{});
@@ -697,6 +723,110 @@ fn prepareRestoreSnapshot(
     return prepared;
 }
 
+fn restoreCheckpointVersion(io: std.Io, dir: std.Io.Dir) !u32 {
+    const checkpoint = @import("lsm_backend/wal_checkpoint.zig");
+    const file = try dir.openFile(io, "manifest.bin", .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    var prefix: [checkpoint.magic.len]u8 = undefined;
+    if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.InvalidNativeBackupManifest;
+    return checkpoint.version(&prefix);
+}
+
+/// Read only the immutable local donor. Authenticate the inventory before
+/// interpreting its owner, and check file identities across the streaming
+/// rewrite so that even a plaintext donor never needs a cleartext stage.
+fn rewriteRestorePrimary(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    location: []const u8,
+    snapshot_path: []const u8,
+    staged_path: []const u8,
+    manifest: *const db_mod.native_backup.Manifest,
+    keys: *const RestoreRecipientKeys,
+    cancellation: CancellationToken,
+) !u32 {
+    const directory_key = @import("../common/directory_key.zig");
+    const checkpoint = @import("lsm_backend/wal_checkpoint.zig");
+    const version = manifest.primary.artifact_version;
+    if (version != 1 and !checkpoint.isManagedVersion(version)) return error.UnsupportedBackupFormat;
+    try backups_api.validateArtifactRelativePath(snapshot_path);
+    const path = try std.fs.path.join(alloc, &.{ location, snapshot_path, "primary-lsm" });
+    defer alloc.free(path);
+    const source = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer source.close(io);
+    const output = try std.Io.Dir.cwd().openDir(io, staged_path, .{ .iterate = true, .follow_symlinks = false });
+    defer output.close(io);
+    const stats = try alloc.alloc(std.Io.File.Stat, manifest.artifacts.len);
+    defer alloc.free(stats);
+    var owner: ?[]u8 = null;
+    defer if (owner) |name| alloc.free(name);
+    var runs: usize = 0;
+    for (manifest.artifacts, 0..) |artifact, i| {
+        if (artifact.role != .primary) continue;
+        try cancellation.check();
+        if (!std.mem.startsWith(u8, artifact.path, "primary-lsm/")) return error.UnsupportedBackupFormat;
+        const file = try source.openFile(io, artifact.install_path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        stats[i] = stat;
+        if (std.mem.eql(u8, artifact.install_path, directory_key.basename)) {
+            if (owner != null or stat.size > directory_key.max_envelope_bytes) return error.InvalidNativeBackupManifest;
+            const envelope = try alloc.alloc(u8, @intCast(stat.size));
+            defer alloc.free(envelope);
+            if (try file.readPositionalAll(io, envelope, 0) != envelope.len or !sha256Matches(envelope, artifact.sha256))
+                return error.BackupArtifactIntegrityMismatch;
+            const record = try @import("../common/secret_record.zig").decode(envelope);
+            owner = try alloc.dupe(u8, record.identity.key);
+        } else {
+            if (std.mem.startsWith(u8, artifact.install_path, "runs/")) runs += 1;
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            try backups_api.hashFileContentsCancellable(io, file, stat, &hash, cancellation);
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), artifact.sha256))
+                return error.BackupArtifactIntegrityMismatch;
+        }
+    }
+    if ((owner != null) != checkpoint.isManagedVersion(version) or try restoreCheckpointVersion(io, source) != version)
+        return error.InvalidNativeBackupManifest;
+    // The checkpoint reader verifies every run against the inner manifest.
+    // Also require the outer inventory to cover that exact set of files.
+    if (source.openDir(io, "runs", .{ .iterate = true, .follow_symlinks = false })) |dir| {
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (runs == 0 or entry.kind != .file) return error.InvalidNativeBackupManifest;
+            runs -= 1;
+        }
+    } else |err| if (err != error.FileNotFound) return err;
+    if (runs != 0) return error.InvalidNativeBackupManifest;
+
+    const source_key: ?directory_key.Managed = if (owner) |name| .{
+        .io = keys.primary.io,
+        .provider = keys.primary.provider,
+        .owner = name,
+    } else null;
+    try db_mod.native_backup.writeHistoricalRestorePrimary(alloc, io, source, source_key, output, keys.primary, cancellation);
+    for (manifest.artifacts, 0..) |artifact, i| {
+        if (artifact.role != .primary) continue;
+        const after = try source.statFile(io, artifact.install_path, .{ .follow_symlinks = false });
+        if (!backups_api.localArtifactStatsEqual(stats[i], after)) return error.BackupArtifactIntegrityMismatch;
+    }
+    const installed_version = try restoreCheckpointVersion(io, output);
+    if (!checkpoint.isManagedVersion(installed_version)) return error.InvalidNativeBackupManifest;
+
+    // Subsequent opens require both recipient envelopes, including the first
+    // read-only catalog validation. The journal is local to this recipient.
+    const journal_mod = @import("db/derived/change_journal.zig");
+    const journal_path = try std.fmt.allocPrintSentinel(alloc, "{s}/change_journal", .{staged_path}, 0);
+    defer alloc.free(journal_path);
+    var options: journal_mod.OpenOptions = .{ .backend = .lsm };
+    options.lsm_options.directory_key = keys.change_journal;
+    options.lsm_options.backend.create_if_missing = true;
+    var journal = try journal_mod.Journal.open(journal_path, options);
+    defer journal.close();
+    return installed_version;
+}
+
 fn applyManifestNativeRestore(
     staged_generation: *const db_mod.generation_lifecycle.StagedGeneration,
     alloc: std.mem.Allocator,
@@ -705,6 +835,7 @@ fn applyManifestNativeRestore(
     restore: RestoreSource,
     location: *backups_api.BackupLocation,
     shard: *const backups_api.ShardSnapshot,
+    manifest: *const backups_api.TableBackupManifest,
     options: RestoreOptions,
 ) !db_mod.NativeRestoreOpenPlan {
     if (shard.native_manifest_size_bytes > db_mod.native_backup.max_manifest_bytes)
@@ -744,16 +875,16 @@ fn applyManifestNativeRestore(
     }
 
     const staged_path = staged_generation.path();
-    const restore_plan = try db_mod.DB.resolveNativeRestoreOpenPlan(
-        staged_generation.livePath(),
-        .{
-            .identity_namespace = options.expected_identity_namespace,
-            // The isolated candidate is rebound after integrity validation.
-            // Ordinary restore/repair opens keep exact namespace validation.
-            .prefer_existing_identity_namespace = if (options.expected_table_name) |name| try system_catalog.isRestoreTarget(name) else false,
-            .backend_runtime = restore.backend_runtime,
-        },
-    );
+    var requested: db_mod.OpenOptions = .{
+        .identity_namespace = options.expected_identity_namespace,
+        .table_storage = .{ .dense_embeddings = manifest.native_dense_embeddings orelse .primary_lsm },
+        // The isolated candidate is rebound after integrity validation.
+        // Ordinary restore/repair opens keep exact namespace validation.
+        .prefer_existing_identity_namespace = if (options.expected_table_name) |name| try system_catalog.isRestoreTarget(name) else false,
+        .backend_runtime = restore.backend_runtime,
+    };
+    if (options.recipient_keys) |keys| keys.configure(&requested, false);
+    const restore_plan = try db_mod.DB.resolveNativeRestoreOpenPlan(staged_generation.livePath(), requested);
     // Directory exchange cannot publish a composed external namespace. Reject
     // immediately after the authenticated bounded manifest read, before any
     // primary or projection corpus transfer. Portable restore remains the
@@ -770,23 +901,49 @@ fn applyManifestNativeRestore(
         "antfly-lsm-checkpoint",
     );
 
+    if (options.recipient_keys) |keys| {
+        if (!physical_primary or db_mod.native_backup.hasSourceVectors(generation.value()))
+            return error.UnsupportedBackupFormat;
+        // The authenticated source manifest and receipt stay immutable. Only
+        // the in-memory validation plan describes the new checkpoint suite.
+        generation.parsed.value.primary.artifact_version = try rewriteRestorePrimary(
+            alloc,
+            io,
+            location.file,
+            shard.snapshot_path,
+            staged_path,
+            generation.value(),
+            keys,
+            restore.cancellation,
+        );
+        // Derived files belong to the donor store. Rebuild from the newly
+        // sealed primary using the normal durable projection repair intents.
+        for (generation.value().projections) |projection|
+            try generation.invalidateProjection(projection.name, .backend_mismatch);
+        generation.shared_acceleration_invalid = true;
+    }
+
+    var copies: ManifestCopies = .{
+        .alloc = alloc,
+        .io = io,
+        .location = location,
+        .cancellation = restore.cancellation,
+        .generation = &generation,
+        .snapshot_path = shard.snapshot_path,
+        .staged_path = staged_path,
+        .logical_primary_root = logical_primary_root,
+        .physical_primary = physical_primary,
+    };
+
     // Primary and small durable metadata come first. They let the restored
     // catalog classify config/incarnation/checkpoint compatibility before any
     // projection corpus bytes are requested from remote storage.
     for (generation.value().artifacts) |artifact| {
         if (artifact.role == .projection) continue;
-        try copyNativeManifestArtifact(
-            alloc,
-            io,
-            restore,
-            location,
-            shard.snapshot_path,
-            staged_path,
-            logical_primary_root,
-            physical_primary,
-            artifact,
-        );
+        if (options.recipient_keys != null and artifact.role != .metadata) continue;
+        try copies.add(artifact);
     }
+    try copies.flush();
 
     std.log.info("native restore staged generation phase=primary_validation", .{});
     try db_mod.DB.restoreMaterializedNativePrimaryAndPlanProjectionsWithIoAndCancellation(
@@ -811,29 +968,12 @@ fn applyManifestNativeRestore(
 
     // Transfer only artifact groups which survived static and restored-catalog
     // planning. A single missing/corrupt member invalidates its projection and
-    // causes every later member of that group to be skipped.
+    // causes every later member of that group to be skipped, apart from those
+    // already being copied.
     for (generation.value().artifacts) |artifact| {
-        if (artifact.role != .projection or generation.projectionInvalid(artifact.projection_name)) continue;
-        copyNativeManifestArtifact(
-            alloc,
-            io,
-            restore,
-            location,
-            shard.snapshot_path,
-            staged_path,
-            logical_primary_root,
-            physical_primary,
-            artifact,
-        ) catch |err| switch (err) {
-            error.NativeBackupArtifactMissing => {
-                try generation.invalidateProjection(artifact.projection_name, .missing_artifact);
-            },
-            error.NativeBackupArtifactIntegrityMismatch => {
-                try generation.invalidateProjection(artifact.projection_name, .integrity_mismatch);
-            },
-            else => return err,
-        };
+        if (artifact.role == .projection) try copies.add(artifact);
     }
+    try copies.flush();
     try generation.discardInvalidProjectionArtifacts(io, staged_path);
 
     std.log.info("native restore staged generation phase=physical_validation", .{});
@@ -849,44 +989,219 @@ fn applyManifestNativeRestore(
     return restore_plan;
 }
 
-fn copyNativeManifestArtifact(
+/// Copies the artifacts of a native manifest. Object stores copy several at a
+/// time, within the memory budget of a single large transfer.
+const ManifestCopies = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    restore: RestoreSource,
     location: *backups_api.BackupLocation,
+    cancellation: CancellationToken,
+    generation: *db_mod.native_backup.LoadedManifest,
     snapshot_path: []const u8,
     staged_path: []const u8,
     logical_primary_root: []const u8,
     physical_primary: bool,
-    artifact: db_mod.native_backup.Artifact,
-) !void {
-    try restore.cancellation.check();
-    const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_path, artifact.path });
-    defer alloc.free(source_path);
-    const materialized_path = if (artifact.role == .primary and physical_primary)
-        artifact.path["primary-lsm/".len..]
-    else
-        artifact.path;
-    const destination_root = if (artifact.role == .primary and !physical_primary)
-        logical_primary_root
-    else
-        staged_path;
-    const destination_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, materialized_path });
-    defer alloc.free(destination_path);
-    backups_api.copyFileFromLocationVerifiedUsingIo(
-        alloc,
-        io,
-        location,
-        source_path,
-        destination_path,
-        artifact.size_bytes,
-        artifact.sha256,
-        restore.cancellation,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.NativeBackupArtifactMissing,
-        error.BackupArtifactIntegrityMismatch => return error.NativeBackupArtifactIntegrityMismatch,
-        else => return err,
+    /// Borrowed from the manifest.
+    pending: [64]db_mod.native_backup.Artifact = undefined,
+    /// Why a projection artifact could not be restored.
+    failures: [64]?db_mod.native_backup.InvalidProjectionReason = undefined,
+    len: usize = 0,
+    memory: u64 = 0,
+
+    fn add(self: *ManifestCopies, artifact: db_mod.native_backup.Artifact) !void {
+        const memory = object_storage.transfer.downloadMemory(artifact.size_bytes);
+        // Local files are copied one at a time, so waiting gains nothing.
+        const capacity: usize = if (self.location.* == .remote) self.pending.len else 1;
+        if (self.len == capacity or (self.len > 0 and self.memory + memory > object_storage.transfer.memory_budget)) try self.flush();
+        if (artifact.role == .projection and self.generation.projectionInvalid(artifact.projection_name)) return;
+        self.pending[self.len] = artifact;
+        self.failures[self.len] = null;
+        self.len += 1;
+        self.memory += memory;
+    }
+
+    fn flush(self: *ManifestCopies) !void {
+        if (self.len == 0) return;
+        // Only this thread may run a checkpoint. The workers poll its result.
+        try self.cancellation.check();
+        const remote = switch (self.location.*) {
+            .file => null,
+            .remote => |*store| &store.client,
+        };
+        try object_storage.parallel.forEach(self, .{
+            .alloc = if (remote) |client| client.allocator else self.alloc,
+            .io = if (remote) |client| client.fanOutIo() else null,
+            .count = self.len,
+            .cancellation = backups_api.objectCancellationToken(self.cancellation),
+        });
+        for (self.pending[0..self.len], self.failures[0..self.len]) |artifact, failure| {
+            if (failure) |reason| try self.generation.invalidateProjection(artifact.projection_name, reason);
+        }
+        self.len = 0;
+        self.memory = 0;
+    }
+
+    pub fn run(self: *ManifestCopies, index: usize, _: []u8, cancellation: ?object_storage.CancellationToken) !void {
+        const artifact = self.pending[index];
+        self.copy(artifact, cancellation) catch |err| {
+            const reason: db_mod.native_backup.InvalidProjectionReason = switch (err) {
+                error.NativeBackupArtifactMissing => .missing_artifact,
+                error.NativeBackupArtifactIntegrityMismatch => .integrity_mismatch,
+                else => return err,
+            };
+            if (artifact.role != .projection) return err;
+            self.failures[index] = reason;
+        };
+    }
+
+    fn copy(self: *ManifestCopies, artifact: db_mod.native_backup.Artifact, cancellation: ?object_storage.CancellationToken) !void {
+        const alloc = switch (self.location.*) {
+            .file => self.alloc,
+            .remote => |*store| store.client.allocator,
+        };
+        const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.snapshot_path, artifact.path });
+        defer alloc.free(source_path);
+        // Only logical streams are imported. Source vectors and shared
+        // acceleration use the authenticated runtime-relative install path.
+        const logical_stream = !self.physical_primary and artifact.role == .primary and
+            (std.mem.eql(u8, artifact.path, "store.bin") or std.mem.eql(u8, artifact.path, "change-journal.bin"));
+        const destination_root = if (logical_stream) self.logical_primary_root else self.staged_path;
+        const destination_path = try std.fs.path.join(alloc, &.{ destination_root, artifact.install_path });
+        defer alloc.free(destination_path);
+        backups_api.copyFileFromLocationVerifiedUsingIo(
+            alloc,
+            self.io,
+            self.location,
+            source_path,
+            destination_path,
+            artifact.size_bytes,
+            artifact.sha256,
+            if (self.location.* == .file) self.cancellation else if (cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else .none,
+        ) catch |err| switch (err) {
+            error.FileNotFound => return error.NativeBackupArtifactMissing,
+            error.BackupArtifactIntegrityMismatch => return error.NativeBackupArtifactIntegrityMismatch,
+            else => return err,
+        };
+    }
+};
+
+test "native manifest copies invalidate only the projections with a bad artifact" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const good = comptime digest: {
+        @setEvalBranchQuota(100_000);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("data", &digest, .{});
+        break :digest std.fmt.bytesToHex(digest, .lower);
     };
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote: backups_api.BackupLocation = .{ .remote = try backups_api.RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote.deinit(alloc);
+    try remote.remote.client.makeBucket("bucket");
+    const local_root = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(local_root);
+    var local: backups_api.BackupLocation = .{ .file = local_root };
+    try tmp.dir.createDirPath(io, "source/snap/indexes/vector-blocks");
+    try tmp.dir.createDirPath(io, "source/snap/source-vectors");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "indexes/vector-blocks/CURRENT", "data" },
+        .{ "source-vectors/CURRENT", "data" },
+        .{ "catalog", "data" },
+        .{ "indexes/good", "data" },
+        .{ "indexes/changed", "dat4" },
+        .{ "indexes/short", "dat" },
+        .{ "indexes/long", "data5" },
+        .{ "indexes/empty", "" },
+    }) |file| {
+        const key = try std.fmt.allocPrint(alloc, "backups/snap/{s}", .{file[0]});
+        defer alloc.free(key);
+        var stored = try remote.remote.client.putObject("bucket", key, file[1], .{});
+        stored.deinit(alloc);
+        const path = try std.fmt.allocPrint(alloc, "source/snap/{s}", .{file[0]});
+        defer alloc.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = file[1] });
+    }
+
+    for ([_]*backups_api.BackupLocation{ &local, &remote }, [_][]const u8{ "from-local", "from-remote" }) |location, name| {
+        const staged_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, name });
+        defer alloc.free(staged_path);
+        var generation: db_mod.native_backup.LoadedManifest = .{ .alloc = alloc, .parsed = undefined };
+        defer {
+            for (generation.invalid_projections.items) |invalid| alloc.free(invalid.name);
+            generation.invalid_projections.deinit(alloc);
+        }
+        var copies: ManifestCopies = .{
+            .alloc = alloc,
+            .io = io,
+            .location = location,
+            .cancellation = .none,
+            .generation = &generation,
+            .snapshot_path = "snap",
+            .staged_path = staged_path,
+            .logical_primary_root = staged_path,
+            .physical_primary = true,
+        };
+        // Shared vector acceleration drops the snapshot prefix on install,
+        // while source vectors retain their own namespace beside the primary.
+        try copies.add(.{ .path = "indexes/vector-blocks/CURRENT", .install_path = "vector-blocks/CURRENT", .size_bytes = 4, .sha256 = &good, .role = .shared_acceleration, .projection_name = "" });
+        try copies.add(.{ .path = "source-vectors/CURRENT", .install_path = "source-vectors/CURRENT", .size_bytes = 4, .sha256 = &good, .role = .primary, .projection_name = "" });
+        try copies.add(.{ .path = "catalog", .install_path = "catalog", .size_bytes = 4, .sha256 = &good, .role = .metadata, .projection_name = "" });
+        for ([_][]const u8{ "changed", "good", "short", "missing", "long", "empty" }) |projection| {
+            var path: [32]u8 = undefined;
+            const relative = try alloc.dupe(u8, try std.fmt.bufPrint(&path, "indexes/{s}", .{projection}));
+            defer alloc.free(relative);
+            try copies.add(.{ .path = relative, .install_path = relative, .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = projection });
+            try copies.flush();
+        }
+        const expected = [_]db_mod.native_backup.InvalidProjectionReason{ .integrity_mismatch, .integrity_mismatch, .missing_artifact, .integrity_mismatch, .integrity_mismatch };
+        try std.testing.expectEqual(expected.len, generation.invalid_projections.items.len);
+        for (expected, [_][]const u8{ "changed", "short", "missing", "long", "empty" }, generation.invalid_projections.items) |reason, projection, invalid| {
+            try std.testing.expectEqualStrings(projection, invalid.name);
+            try std.testing.expectEqual(reason, invalid.reason);
+        }
+        // Later members of an invalid projection are not even requested.
+        try copies.add(.{ .path = "indexes/good", .install_path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "missing" });
+        try std.testing.expectEqual(0, copies.len);
+        // Anything else that is missing or corrupt fails the restore.
+        for ([_]struct { []const u8, anyerror }{
+            .{ "absent", error.NativeBackupArtifactMissing },
+            .{ "indexes/changed", error.NativeBackupArtifactIntegrityMismatch },
+        }) |case| {
+            try copies.add(.{ .path = case[0], .install_path = case[0], .size_bytes = 4, .sha256 = &good, .role = .metadata, .projection_name = "" });
+            try std.testing.expectError(case[1], copies.flush());
+            copies.len = 0;
+            copies.memory = 0;
+        }
+        for ([_][]const u8{ "catalog", "indexes/good", "vector-blocks/CURRENT", "source-vectors/CURRENT" }) |relative| {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ name, relative });
+            defer alloc.free(path);
+            var buffer: [8]u8 = undefined;
+            try std.testing.expectEqualStrings("data", try tmp.dir.readFile(io, path, &buffer));
+            if (@import("builtin").os.tag != .windows) {
+                const stat = try tmp.dir.statFile(io, path, .{});
+                try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+            }
+        }
+
+        if (location.* == .file) continue;
+        // A failed request is not evidence of a corrupt artifact.
+        var vtable = location.remote.client.vtable.*;
+        vtable.get_object = struct {
+            fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: object_storage.GetOptions) !object_storage.GetResult {
+                return error.RemoteUnavailable;
+            }
+        }.get;
+        location.remote.client.vtable = &vtable;
+        try copies.add(.{ .path = "indexes/good", .install_path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "good" });
+        try std.testing.expectError(error.RemoteUnavailable, copies.flush());
+        try std.testing.expect(!generation.projectionInvalid("good"));
+    }
 }
 
 fn sha256Matches(bytes: []const u8, expected: []const u8) bool {
@@ -911,32 +1226,54 @@ fn applyPortableRestore(
 ) !void {
     const embedding_source_fields = try portableEmbeddingSourceFieldsFromIndexesJson(alloc, manifest.indexes_json);
     defer freePortableEmbeddingSourceFields(alloc, embedding_source_fields);
-    const afb_path = try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
+    const context_producers = try @import("../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(alloc, manifest.indexes_json);
     defer {
-        if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
+        for (context_producers) |name| alloc.free(name);
+        alloc.free(context_producers);
+    }
+    // Read admitted local artifacts in place. Do not create a second
+    // plaintext copy alongside a protected generation.
+    const direct = options.recipient_keys != null;
+    const afb_path = if (direct) source: {
+        if (location.* != .file) return error.InvalidStagedRestoreSource;
+        try backups_api.validateArtifactRelativePath(shard.snapshot_path);
+        break :source try std.fs.path.join(alloc, &.{ location.file, shard.snapshot_path });
+    } else try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
+    defer {
+        if (!direct) {
+            if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
+        }
         alloc.free(afb_path);
     }
-    try backups_api.verifyShardArtifactIntegrity(alloc, io, .portable, afb_path, shard);
+    var afb_file = if (std.fs.path.isAbsolute(afb_path))
+        try std.Io.Dir.openFileAbsolute(io, afb_path, .{ .follow_symlinks = false })
+    else
+        try std.Io.Dir.cwd().openFile(io, afb_path, .{ .follow_symlinks = false });
+    defer afb_file.close(io);
+    const afb_stat = try afb_file.stat(io);
+    if (!backups_api.isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    if (afb_stat.size != shard.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    try backups_api.hashFileContentsCancellable(io, afb_file, afb_stat, &hash, restore.cancellation);
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), shard.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
 
-    var db = try db_mod.DB.open(alloc, path, .{
+    var open_options: db_mod.OpenOptions = .{
         .identity_namespace = options.expected_identity_namespace,
         .start_index_workers = false,
         .staged_generation = staged_generation,
         .backend_runtime = restore.backend_runtime,
-    });
+    };
+    if (options.recipient_keys) |keys| keys.configure(&open_options, true);
+    var db = try db_mod.DB.open(alloc, path, open_options);
     var db_closed = false;
     defer if (!db_closed) db.close();
-    var afb_file = if (std.fs.path.isAbsolute(afb_path))
-        try std.Io.Dir.openFileAbsolute(io, afb_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, afb_path, .{});
-    defer afb_file.close(io);
-    const afb_stat = try afb_file.stat(io);
     try db.importPortableRestoreFileIntoUnpublishedEmpty(alloc, io, afb_file, afb_stat.size, .{
         .identity_namespace = options.expected_identity_namespace,
         .embedding_source_fields = embedding_source_fields,
+        .context_producers = context_producers,
         .cancellation = restore.cancellation,
     });
+    if (!backups_api.localArtifactStatsEqual(afb_stat, try afb_file.stat(io))) return error.SourceFileChanged;
     // Go portable AFBs may contain portable logical artifacts (for example
     // embedding batches) as well as old on-disk index directories. Keep the
     // logical artifacts in the DocStore, but drop runtime index directories so
@@ -1146,6 +1483,117 @@ test "restore binding pins the authenticated native generation manifest" {
         error.RestoreArtifactIdentityMismatch,
         validateExpectedArtifactBinding(changed_inner_manifest, &shard),
     );
+}
+
+test "historical native restore rekeys a donor with the same group labels without relaxing live transfer" {
+    const directory_key = @import("../common/directory_key.zig");
+    const native = db_mod.native_backup;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring_path = try tmp.dir.realPathFileAlloc(io, "keys.json", alloc);
+    defer alloc.free(keyring_path);
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = keyring_path };
+    const keys = RestoreRecipientKeys{
+        .primary = .{ .io = io, .provider = ring.provider(), .owner = "recipient-primary" },
+        .change_journal = .{ .io = io, .provider = ring.provider(), .owner = "recipient-journal" },
+        .frozen = .{ .io = io, .provider = ring.provider(), .owner = "recipient-frozen" },
+    };
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const donor = try std.fs.path.join(alloc, &.{ root, "db" });
+    defer alloc.free(donor);
+    {
+        var opts: db_mod.OpenOptions = .{ .start_index_workers = false, .start_optional_runtimes = false };
+        keys.configure(&opts, true);
+        var db = try db_mod.DB.open(alloc, donor, opts);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "invoice", .value = "{\"amount\":42}" }} });
+        _ = try db.snapshotNative("retained");
+    }
+    const snapshot = "db.snapshots/retained";
+    const raw = try tmp.dir.readFileAlloc(io, snapshot ++ "/" ++ native.manifest_file_name, alloc, .limited(native.max_manifest_bytes));
+    defer alloc.free(raw);
+    var generation = try native.parseManifestBytes(alloc, raw);
+    defer generation.deinit();
+    const path = try std.fs.path.join(alloc, &.{ root, "recipient" });
+    defer alloc.free(path);
+    var transition = try db_mod.generation_lifecycle.beginProcessExclusiveWithRuntime(path, null);
+    defer transition.deinit();
+    var stage = try transition.beginStaging();
+    defer stage.deinit();
+    const source = try tmp.dir.openDir(io, snapshot ++ "/primary-lsm", .{ .iterate = true });
+    defer source.close(io);
+    const output = try std.Io.Dir.cwd().openDir(io, stage.path(), .{ .iterate = true });
+    defer output.close(io);
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, native.writeUnpublishedManagedPrimary(alloc, io, source, keys.primary, output, keys.primary, .none));
+    _ = try rewriteRestorePrimary(alloc, io, root, snapshot, stage.path(), generation.value(), &keys, .none);
+    const old = try source.readFileAlloc(io, directory_key.basename, alloc, .limited(directory_key.max_envelope_bytes));
+    defer alloc.free(old);
+    const fresh = try output.readFileAlloc(io, directory_key.basename, alloc, .limited(directory_key.max_envelope_bytes));
+    defer alloc.free(fresh);
+    var previous = try directory_key.open(alloc, keys.primary, old);
+    defer previous.deinit();
+    var installed = try directory_key.open(alloc, keys.primary, fresh);
+    defer installed.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &previous.store_id, &installed.store_id));
+    try std.testing.expect(!std.crypto.timing_safe.eql([32]u8, previous.key, installed.key));
+    const journal = try output.readFileAlloc(io, "change_journal/" ++ directory_key.basename, alloc, .limited(directory_key.max_envelope_bytes));
+    defer alloc.free(journal);
+    var local = try directory_key.open(alloc, keys.change_journal, journal);
+    defer local.deinit();
+}
+
+test "prepared portable restore repair binds the recipient even on an unpublished sibling path" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring_path = try tmp.dir.realPathFileAlloc(io, "keys.json", alloc);
+    defer alloc.free(keyring_path);
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = keyring_path };
+    const keys = RestoreRecipientKeys{
+        .primary = .{ .io = io, .provider = ring.provider(), .owner = "recipient-primary" },
+        .change_journal = .{ .io = io, .provider = ring.provider(), .owner = "recipient-journal" },
+        .frozen = .{ .io = io, .provider = ring.provider(), .owner = "recipient-frozen" },
+    };
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/table-db", .{tmp.sub_path});
+    defer alloc.free(path);
+    var transition = try db_mod.generation_lifecycle.beginProcessExclusiveWithRuntime(path, null);
+    defer transition.deinit();
+    var prepared = PreparedRestore{ ._generation = try transition.beginStaging(), .recipient_keys = &keys };
+    defer prepared.deinit();
+    const restore = RestoreSource{
+        .backup_id = "backup",
+        .artifact_backup_id = "artifact",
+        .location = "file:///unused",
+        .snapshot_path = "unused",
+        .authority = .staged_local,
+        .expected_artifact_size_bytes = 0,
+        .expected_artifact_sha256 = "",
+    };
+    {
+        var options: db_mod.OpenOptions = .{ .staged_generation = prepared.stagedGeneration(), .start_index_workers = false, .start_optional_runtimes = false };
+        keys.configure(&options, true);
+        var candidate = try db_mod.DB.open(alloc, prepared.path(), options);
+        defer candidate.close();
+    }
+    const repair = try preparedRestoreOpenOptionsForRepair(&prepared, restore, .{});
+    try std.testing.expect(!repair.primary_backend.lsm.backend.create_if_missing);
+    try std.testing.expectEqualStrings(keys.change_journal.owner, repair.change_journal_directory_key.?.owner);
+    try std.testing.expectEqualStrings(keys.frozen.owner, repair.frozen_directory_key.?.owner);
+    var wrong = repair;
+    wrong.primary_backend.lsm.directory_key.?.owner = "donor-primary";
+    try std.testing.expectError(error.CorruptInput, db_mod.DB.open(alloc, prepared.path(), wrong));
+    var reopened = try db_mod.DB.open(alloc, prepared.path(), repair);
+    defer reopened.close();
 }
 
 test "prepared native restore repair reuses target backend admission" {

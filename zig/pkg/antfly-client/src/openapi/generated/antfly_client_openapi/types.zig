@@ -2840,6 +2840,13 @@ pub const BackupAlreadyExistsConflict = struct {
     retryable: bool,
 };
 
+/// Backup activation needs a compatible decoder on every voter. Check voter health and versions before submitting another request.
+pub const BackupDecoderUnavailableError = struct {
+    code: []const u8,
+    @"error": []const u8,
+    message: []const u8,
+};
+
 pub const BackupInfo = struct {
     /// The backup identifier
     backup_id: []const u8,
@@ -2940,10 +2947,11 @@ pub const BackupListResponse = struct {
     }
 };
 
-/// A retryable metadata-availability failure reported before backup side effects begin.
+/// Backup admission or preparation could not establish metadata authority or activate the required decoder.
 pub const BackupMetadataUnavailableError = union(enum) {
     metadata_capability_unavailable_error: MetadataCapabilityUnavailableError,
     metadata_leader_unavailable_error: MetadataLeaderUnavailableError,
+    backup_decoder_unavailable_error: BackupDecoderUnavailableError,
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -2969,6 +2977,9 @@ pub const BackupMetadataUnavailableError = union(enum) {
         if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
             return .{ .metadata_leader_unavailable_error = try std.json.parseFromSliceLeaky(MetadataLeaderUnavailableError, allocator, input, options) };
         }
+        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
+            return .{ .backup_decoder_unavailable_error = try std.json.parseFromSliceLeaky(BackupDecoderUnavailableError, allocator, input, options) };
+        }
         return error.UnexpectedToken;
     }
 
@@ -2992,6 +3003,9 @@ pub const BackupMetadataUnavailableError = union(enum) {
         if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
             return .{ .metadata_leader_unavailable_error = try std.json.parseFromValueLeaky(MetadataLeaderUnavailableError, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
+            return .{ .backup_decoder_unavailable_error = try std.json.parseFromValueLeaky(BackupDecoderUnavailableError, allocator, source, options) };
+        }
         return error.UnexpectedToken;
     }
 
@@ -2999,6 +3013,7 @@ pub const BackupMetadataUnavailableError = union(enum) {
         switch (self) {
             .metadata_capability_unavailable_error => |v| try jw.write(v),
             .metadata_leader_unavailable_error => |v| try jw.write(v),
+            .backup_decoder_unavailable_error => |v| try jw.write(v),
         }
     }
 };
@@ -3055,7 +3070,7 @@ pub const BackupOutcomeAmbiguousConflict = struct {
 pub const BackupRequest = struct {
     /// Unique identifier for this backup. Used to reference the backup for restore operations. Choose a meaningful name that includes date/version information.
     backup_id: []const u8,
-    /// Storage location for the backup. Supports multiple backends: - Scoped filesystem connection: an absolute `file:///path/inside/connection/root` - Amazon S3: `s3://bucket-name/path/to/backup` - Google Cloud Storage: `gs://bucket-name/path/to/backup` The backup includes all table data, indexes, and metadata for the specified table.
+    /// Storage location for the backup. Supports multiple backends: - Scoped filesystem connection: an absolute `file:///path/inside/connection/root` - Amazon S3: `s3://bucket-name/path/to/backup` - Google Cloud Storage: `gs://bucket-name/path/to/backup` - Azure Blob Storage: `az://container-name/path/to/backup` The backup includes all table data, indexes, and metadata for the specified table.
     location: []const u8,
     /// ID of a configured `external_io` connection. Required for every network API backup and restore. Object locations enforce bucket and prefix scopes; filesystem URI paths resolve beneath the connection root.
     connection: []const u8,
@@ -6410,7 +6425,7 @@ pub const CloudflareSTTConfig = struct {
 pub const ClusterBackupRequest = struct {
     /// Unique identifier for this backup. Used to reference the backup for restore operations. Choose a meaningful name that includes date/version information.
     backup_id: []const u8,
-    /// Storage location for the backup. Supports multiple backends: - Scoped filesystem connection: an absolute `file:///path/inside/connection/root` - Amazon S3: `s3://bucket-name/path/to/backup` - Google Cloud Storage: `gs://bucket-name/path/to/backup` The backup includes all table data, indexes, and metadata.
+    /// Storage location for the backup. Supports multiple backends: - Scoped filesystem connection: an absolute `file:///path/inside/connection/root` - Amazon S3: `s3://bucket-name/path/to/backup` - Google Cloud Storage: `gs://bucket-name/path/to/backup` - Azure Blob Storage: `az://container-name/path/to/backup` The backup includes all table data, indexes, and metadata.
     location: []const u8,
     /// Required configured `external_io` connection with the `backup.write` capability.
     connection: []const u8,
@@ -14028,6 +14043,11 @@ pub const DocumentExtractionOcrConfig = struct {
     detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
+    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+    preserve_from: ?[]const u8 = null,
+    /// Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+    compare_with: ?[]const []const u8 = null,
+    recovery_render: ?DocumentExtractionRenderConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14043,6 +14063,9 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "recovery_generator", "recovery_generator", true },
         .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
+        .{ "preserve_from", "preserve_from", true },
+        .{ "compare_with", "compare_with", true },
+        .{ "recovery_render", "recovery_render", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14101,6 +14124,18 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.content_aware) |value| {
             try jw.objectField("content_aware");
+            try jw.write(value);
+        }
+        if (self.preserve_from) |value| {
+            try jw.objectField("preserve_from");
+            try jw.write(value);
+        }
+        if (self.compare_with) |value| {
+            try jw.objectField("compare_with");
+            try jw.write(value);
+        }
+        if (self.recovery_render) |value| {
+            try jw.objectField("recovery_render");
             try jw.write(value);
         }
         try jw.endObject();
@@ -18954,6 +18989,7 @@ pub const ExternalIoConnection = struct {
 pub const ExternalIoProtocol = enum {
     s3,
     gcs,
+    azure_blob,
     filesystem,
     http,
 
@@ -18961,6 +18997,7 @@ pub const ExternalIoProtocol = enum {
         const s = switch (self) {
             .s3 => "s3",
             .gcs => "gcs",
+            .azure_blob => "azure_blob",
             .filesystem => "filesystem",
             .http => "http",
         };
@@ -18975,6 +19012,7 @@ pub const ExternalIoProtocol = enum {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "s3", .s3 },
             .{ "gcs", .gcs },
+            .{ "azure_blob", .azure_blob },
             .{ "filesystem", .filesystem },
             .{ "http", .http },
         });
@@ -38704,7 +38742,7 @@ pub const LakeCatalogCommitRequest = struct {
     updates: []const std.json.ArrayHashMap(std.json.Value),
 };
 
-/// Catalog authority is independent of S3/GCS storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery.
+/// Catalog authority is independent of S3, GCS, or Azure storage and deployment. managed uses a conditional durable head under the table root. rest uses a named HTTP connection; raw secrets are forbidden. Omit to retain explicit metadata URI/version-hint discovery.
 pub const LakeCatalogConfig = struct {
     type: []const u8,
     /// Required for rest. Named external_io/http connection with lake_catalog_read and, for commits, lake_catalog_write capabilities.
@@ -56921,6 +56959,18 @@ pub const RestoreJob = struct {
     updated_at_ms: i64,
     /// Unix epoch milliseconds after which this terminal job record and its idempotency key may be removed. Omitted while the job is nonterminal.
     expires_at_ms: ?i64 = null,
+    /// SHA-256 of the native manifest pinned at restore admission.
+    native_manifest_sha256: ?[]const u8 = null,
+    /// Destination primary key policy pinned at native restore admission.
+    destination_primary_key_policy_id: ?[]const u8 = null,
+    /// Verifier policy generation pinned at signed native restore admission.
+    manifest_policy_generation: ?u64 = null,
+    /// Repository ID pinned at signed native restore admission.
+    manifest_repository_id: ?[]const u8 = null,
+    /// SHA-256 of the pinned ML-DSA-87 public key.
+    manifest_mldsa_key_sha256: ?[]const u8 = null,
+    /// SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+    manifest_slhdsa_key_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -56941,6 +56991,12 @@ pub const RestoreJob = struct {
         .{ "created_at_ms", "created_at_ms", false },
         .{ "updated_at_ms", "updated_at_ms", false },
         .{ "expires_at_ms", "expires_at_ms", true },
+        .{ "native_manifest_sha256", "native_manifest_sha256", true },
+        .{ "destination_primary_key_policy_id", "destination_primary_key_policy_id", true },
+        .{ "manifest_policy_generation", "manifest_policy_generation", true },
+        .{ "manifest_repository_id", "manifest_repository_id", true },
+        .{ "manifest_mldsa_key_sha256", "manifest_mldsa_key_sha256", true },
+        .{ "manifest_slhdsa_key_sha256", "manifest_slhdsa_key_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -56999,6 +57055,30 @@ pub const RestoreJob = struct {
             try jw.objectField("expires_at_ms");
             try jw.write(value);
         }
+        if (self.native_manifest_sha256) |value| {
+            try jw.objectField("native_manifest_sha256");
+            try jw.write(value);
+        }
+        if (self.destination_primary_key_policy_id) |value| {
+            try jw.objectField("destination_primary_key_policy_id");
+            try jw.write(value);
+        }
+        if (self.manifest_policy_generation) |value| {
+            try jw.objectField("manifest_policy_generation");
+            try jw.write(value);
+        }
+        if (self.manifest_repository_id) |value| {
+            try jw.objectField("manifest_repository_id");
+            try jw.write(value);
+        }
+        if (self.manifest_mldsa_key_sha256) |value| {
+            try jw.objectField("manifest_mldsa_key_sha256");
+            try jw.write(value);
+        }
+        if (self.manifest_slhdsa_key_sha256) |value| {
+            try jw.objectField("manifest_slhdsa_key_sha256");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -57035,6 +57115,8 @@ pub const RestoreJobList = struct {
 };
 
 pub const RestoreRequest = struct {
+    /// Restore an encrypted native document backup into a new table in default.public using this operator-configured destination key policy. The job pins the published backup generation and rejects a destination already reserved for a different restore.
+    destination_primary_key_policy_id: ?[]const u8 = null,
     /// Explicit immutable routine identity handoff for trigger attachments. Cross-catalog restores require a mapping for every referenced trigger function. Destination functions must already exist and be authorized compatible zero-argument trigger functions. Routine bodies and names are never imported or rebound by this operation. Mappings are part of the durable job and its idempotency identity.
     routine_mappings: ?[]const RestoreRoutineMapping = null,
     /// Identifier of the published backup to restore.
@@ -57046,6 +57128,7 @@ pub const RestoreRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "destination_primary_key_policy_id", "destination_primary_key_policy_id", true },
         .{ "routine_mappings", "routine_mappings", true },
         .{ "backup_id", "backup_id", false },
         .{ "location", "location", false },
@@ -57062,6 +57145,10 @@ pub const RestoreRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.destination_primary_key_policy_id) |value| {
+            try jw.objectField("destination_primary_key_policy_id");
+            try jw.write(value);
+        }
         if (self.routine_mappings) |value| {
             try jw.objectField("routine_mappings");
             try jw.write(value);
@@ -58754,12 +58841,16 @@ pub const SQLDDLReceipt = struct {
     diagnostic: ?[]const u8 = null,
     /// Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed.
     restore_job_id: ?[]const u8 = null,
-    /// Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL.
+    /// Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation.
     idempotency_key: ?[]const u8 = null,
     /// Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL.
     fk_generation_publication_id: ?[]const u8 = null,
     index_publication_token: ?IndexPublicationToken = null,
     schema_validation_token: ?SchemaValidationToken = null,
+    /// Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID.
+    enrolled_file_id: ?[]const u8 = null,
+    /// Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas.
+    managed_installation_digest: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -58775,6 +58866,8 @@ pub const SQLDDLReceipt = struct {
         .{ "fk_generation_publication_id", "fk_generation_publication_id", true },
         .{ "index_publication_token", "index_publication_token", true },
         .{ "schema_validation_token", "schema_validation_token", true },
+        .{ "enrolled_file_id", "enrolled_file_id", true },
+        .{ "managed_installation_digest", "managed_installation_digest", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -58821,6 +58914,14 @@ pub const SQLDDLReceipt = struct {
         }
         if (self.schema_validation_token) |value| {
             try jw.objectField("schema_validation_token");
+            try jw.write(value);
+        }
+        if (self.enrolled_file_id) |value| {
+            try jw.objectField("enrolled_file_id");
+            try jw.write(value);
+        }
+        if (self.managed_installation_digest) |value| {
+            try jw.objectField("managed_installation_digest");
             try jw.write(value);
         }
         try jw.endObject();
@@ -58922,6 +59023,92 @@ pub const SQLDiagnostic = struct {
         }
         if (self.transaction_status) |value| {
             try jw.objectField("transaction_status");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Optional receipt protocol for a single exact-key autocommit write to an enrolled protected relational table. Use the same statement text, positional scalar values and namespace on every request. Omit session_id, connection_id and read_requirements.
+pub const SQLManagedWriteRequest = struct {
+    /// Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+    action: []const u8,
+    /// Ticket returned by prepare. Required for execute and observe. Omit for prepare.
+    ticket: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "action", "action", false },
+        .{ "ticket", "ticket", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("action");
+        try jw.write(self.action);
+        if (self.ticket) |value| {
+            try jw.objectField("ticket");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const SQLManagedWriteResult = struct {
+    /// An unknown receipt leaves open whether a submission may still commit.
+    state: []const u8,
+    /// Ticket to retain before submitting the write. Present on preparation.
+    ticket: ?[]const u8 = null,
+    /// Original committed Raft term as a decimal string.
+    term: ?[]const u8 = null,
+    /// Original committed Raft index as a decimal string.
+    index: ?[]const u8 = null,
+    /// Original terminal result when the state is committed.
+    outcome: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "state", "state", false },
+        .{ "ticket", "ticket", true },
+        .{ "term", "term", true },
+        .{ "index", "index", true },
+        .{ "outcome", "outcome", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("state");
+        try jw.write(self.state);
+        if (self.ticket) |value| {
+            try jw.objectField("ticket");
+            try jw.write(value);
+        }
+        if (self.term) |value| {
+            try jw.objectField("term");
+            try jw.write(value);
+        }
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
+        if (self.outcome) |value| {
+            try jw.objectField("outcome");
             try jw.write(value);
         }
         try jw.endObject();
@@ -59653,6 +59840,7 @@ pub const SQLPrepareRequest = struct {
 
 pub const SQLPreparedExecutionRequest = struct {
     read_requirements: ?ReadRequirements = null,
+    managed_write: ?SQLManagedWriteRequest = null,
     parameters: ?[]const std.json.Value = null,
     limit: ?i64 = null,
     /// Optional durable transaction session. Required when the resource was prepared against a session; otherwise independent of the prepared resource lifetime.
@@ -59663,6 +59851,7 @@ pub const SQLPreparedExecutionRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "read_requirements", "read_requirements", true },
+        .{ "managed_write", "managed_write", true },
         .{ "parameters", "parameters", true },
         .{ "limit", "limit", true },
         .{ "session_id", "session_id", true },
@@ -59681,6 +59870,10 @@ pub const SQLPreparedExecutionRequest = struct {
         try jw.beginObject();
         if (self.read_requirements) |value| {
             try jw.objectField("read_requirements");
+            try jw.write(value);
+        }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
             try jw.write(value);
         }
         if (self.parameters) |value| {
@@ -59768,6 +59961,7 @@ pub const SQLRequest = struct {
     session_id: ?[]const u8 = null,
     /// Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain.
     connection_id: ?[]const u8 = null,
+    managed_write: ?SQLManagedWriteRequest = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -59779,6 +59973,7 @@ pub const SQLRequest = struct {
         .{ "limit", "limit", true },
         .{ "session_id", "session_id", true },
         .{ "connection_id", "connection_id", true },
+        .{ "managed_write", "managed_write", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -59821,6 +60016,10 @@ pub const SQLRequest = struct {
             try jw.objectField("connection_id");
             try jw.write(value);
         }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -59839,6 +60038,7 @@ pub const SQLResponse = struct {
     /// SQL command completion tag.
     command_tag: []const u8,
     mutation_outcome: ?SQLMutationOutcome = null,
+    managed_write: ?SQLManagedWriteResult = null,
     ddl_receipt: ?SQLDDLReceipt = null,
     catalog_receipt: ?SQLCatalogOperationReceipt = null,
     /// Native transaction receipt for visibility or repair reconciliation; never replay a committed statement.
@@ -59857,6 +60057,7 @@ pub const SQLResponse = struct {
         .{ "sql_nulls", "sql_nulls", true },
         .{ "command_tag", "command_tag", false },
         .{ "mutation_outcome", "mutation_outcome", true },
+        .{ "managed_write", "managed_write", true },
         .{ "ddl_receipt", "ddl_receipt", true },
         .{ "catalog_receipt", "catalog_receipt", true },
         .{ "transaction_id", "transaction_id", true },
@@ -59896,6 +60097,10 @@ pub const SQLResponse = struct {
         try jw.write(self.command_tag);
         if (self.mutation_outcome) |value| {
             try jw.objectField("mutation_outcome");
+            try jw.write(value);
+        }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
             try jw.write(value);
         }
         if (self.ddl_receipt) |value| {
@@ -61853,12 +62058,53 @@ pub const StoreRootEnrollmentIdentity = struct {
     root_incarnation: []const u8,
     /// Ed25519 public key in lowercase hex.
     public_key: []const u8,
+    /// Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    pq_key_id: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "metadata_incarnation", "metadata_incarnation", false },
+        .{ "node_id", "node_id", false },
+        .{ "store_id", "store_id", false },
+        .{ "root_incarnation", "root_incarnation", false },
+        .{ "public_key", "public_key", false },
+        .{ "pq_key_id", "pq_key_id", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("metadata_incarnation");
+        try jw.write(self.metadata_incarnation);
+        try jw.objectField("node_id");
+        try jw.write(self.node_id);
+        try jw.objectField("store_id");
+        try jw.write(self.store_id);
+        try jw.objectField("root_incarnation");
+        try jw.write(self.root_incarnation);
+        try jw.objectField("public_key");
+        try jw.write(self.public_key);
+        if (self.pq_key_id) |value| {
+            try jw.objectField("pq_key_id");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const StoreRootEnrollmentRequest = struct {
     identity: StoreRootEnrollmentIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
     signature: []const u8,
+    /// ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint.
+    mldsa87: StoreRootMldsa87Binding,
     /// Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root.
     replaces_root: ?[]const u8 = null,
 
@@ -61866,6 +62112,7 @@ pub const StoreRootEnrollmentRequest = struct {
     pub const openApiFieldMetadata = .{
         .{ "identity", "identity", false },
         .{ "signature", "signature", false },
+        .{ "mldsa87", "mldsa87", false },
         .{ "replaces_root", "replaces_root", true },
     };
 
@@ -61883,12 +62130,19 @@ pub const StoreRootEnrollmentRequest = struct {
         try jw.write(self.identity);
         try jw.objectField("signature");
         try jw.write(self.signature);
+        try jw.objectField("mldsa87");
+        try jw.write(self.mldsa87);
         if (self.replaces_root) |value| {
             try jw.objectField("replaces_root");
             try jw.write(value);
         }
         try jw.endObject();
     }
+};
+
+pub const StoreRootMldsa87Binding = struct {
+    public_key: []const u8,
+    signature: []const u8,
 };
 
 pub const SuccessMessage = struct {
@@ -63172,11 +63426,14 @@ pub const TableStorageSettings = struct {
     engine: ?[]const u8 = null,
     /// Explicit ownership choice. vector_store requires a fresh local single-shard standalone table without HA or replication. An explicit empty storage object keeps primary_lsm; omit the storage object to use the deployment default.
     dense_embeddings: ?[]const u8 = null,
+    /// Operator-configured key policy for an encrypted local document primary in default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be empty or omitted. Retry an unconfirmed creation using the same table name and definition.
+    primary_key_policy_id: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "engine", "engine", true },
         .{ "dense_embeddings", "dense_embeddings", true },
+        .{ "primary_key_policy_id", "primary_key_policy_id", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -63195,6 +63452,10 @@ pub const TableStorageSettings = struct {
         }
         if (self.dense_embeddings) |value| {
             try jw.objectField("dense_embeddings");
+            try jw.write(value);
+        }
+        if (self.primary_key_policy_id) |value| {
+            try jw.objectField("primary_key_policy_id");
             try jw.write(value);
         }
         try jw.endObject();
@@ -67490,6 +67751,12 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "created_at_ms",
             "updated_at_ms",
             "expires_at_ms",
+            "native_manifest_sha256",
+            "destination_primary_key_policy_id",
+            "manifest_policy_generation",
+            "manifest_repository_id",
+            "manifest_mldsa_key_sha256",
+            "manifest_slhdsa_key_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -67555,6 +67822,12 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "created_at_ms",
             "updated_at_ms",
             "expires_at_ms",
+            "native_manifest_sha256",
+            "destination_primary_key_policy_id",
+            "manifest_policy_generation",
+            "manifest_repository_id",
+            "manifest_mldsa_key_sha256",
+            "manifest_slhdsa_key_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }

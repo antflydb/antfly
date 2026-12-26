@@ -1123,7 +1123,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
-            if (packet.version != 1) return error.VersionConflict;
+            // Seed-effect packets have their own version. Apply the same
+            // catalog binding and key validation as for legacy packets.
+            if (!packet.supportedVersion()) return error.VersionConflict;
             if (plan.artifact_catalogs) |catalogs| {
                 if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
             }
@@ -1715,7 +1717,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const upstream = request.upstream_artifact_name;
                     const reads_inventory = precompute_mode == .all and request.kind == .asset and upstream.len != 0 and
                         (pinned.local_coverage.label_inputs.contains(upstream) or pinned.local_coverage.needsInventory(upstream));
-                    const precompute = !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
+                    // A synchronous replacement cannot verify the previous PDF publication
+                    // or replay human repairs. Let the ordered collector own these producers.
+                    const retained = request.kind == .asset and try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json);
+                    if (retained and precompute_mode == .direct) return error.CommitRequirementFailed;
+                    const precompute = !retained and !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
                     const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests;
@@ -1736,6 +1742,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             };
                             defer if (manifest) |raw| alloc.free(raw);
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(self, "core").*, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
                             if (selection == .page_digests) {
                                 if (!reprocess_snapshot.canRepairDigests()) return error.OcrResumeRequiresFullReprocess;
                             } else if (selection == .needs_review) {
@@ -2945,6 +2952,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             rows: []?mapper.PreparedRelationalWrite,
             durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
             restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+            restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
             preserve_logical_values: bool,
         ) !void {
             if (writes.len != rows.len) return error.InvalidArgument;
@@ -2964,7 +2972,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .shadow = &S.ownerField(receiver, "shadow").*,
                 .transaction_recovery_local_context = &S.ownerField(receiver, "transaction_recovery_local_context").*,
             } else null;
-            return prepareRelationalRowsOwned(allocator_guard, io, if (owner) |*view| view else null, writes, validator, table_schema, physical_layout, write_plan, retain_text_roots, preparation_timestamp_ns, rows, durable_rows, restore_timestamps, preserve_logical_values);
+            return prepareRelationalRowsOwned(allocator_guard, io, if (owner) |*view| view else null, writes, validator, table_schema, physical_layout, write_plan, retain_text_roots, preparation_timestamp_ns, rows, durable_rows, restore_timestamps, restore_ttl_sources, preserve_logical_values);
         }
 
         // Borrow state rather than cloning DB/recovery scratch or capturing a
@@ -3006,6 +3014,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             rows: []?mapper.PreparedRelationalWrite,
             durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
             restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+            restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
             preserve_logical_values: bool,
         ) !void {
             const RowPreparationContext = struct {
@@ -3022,6 +3031,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 rows: []?mapper.PreparedRelationalWrite,
                 durable_rows: ?*const std.StringHashMapUnmanaged([]const u8),
                 restore_timestamps: ?*const std.StringHashMapUnmanaged(u64),
+                restore_ttl_sources: ?*const std.StringHashMapUnmanaged(i128),
                 preserve_logical_values: bool,
                 next: std.atomic.Value(usize) = .init(0),
                 failed: std.atomic.Value(bool) = .init(false),
@@ -3142,7 +3152,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 };
                             if (shouldWriteTimestamp(ctx.writes[index].key)) {
                                 const retained_timestamp = if (ctx.restore_timestamps) |timestamps| timestamps.get(ctx.writes[index].key) else null;
-                                const write_timestamp_ns = retained_timestamp orelse (resolveWriteTimestampForSchemaValue(
+                                const source = if (ctx.restore_ttl_sources) |sources| sources.get(ctx.writes[index].key) else null;
+                                const write_timestamp_ns = (if (source) |value| std.math.cast(u64, value) else null) orelse retained_timestamp orelse (resolveWriteTimestampForSchemaValue(
                                     ctx.table_schema,
                                     ctx.preparation_timestamp_ns,
                                     prepared.parsedValue(),
@@ -3214,6 +3225,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .rows = rows,
                 .durable_rows = durable_rows,
                 .restore_timestamps = restore_timestamps,
+                .restore_ttl_sources = restore_ttl_sources,
                 .preserve_logical_values = preserve_logical_values,
                 .io = io orelse std.Options.debug_io,
             };

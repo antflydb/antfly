@@ -193,6 +193,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	revision := f.String("caption-revision", "", "External deployment revision")
 	tokens := f.Int("caption-tokens", 1024, "Caption output budget per page")
 	contentAware := f.Bool("content-aware", false, "Use native content-aware OCR routing for a new PDF stage")
+	preserve := f.String("preserve-from", "", "Explicitly retain v1 as a fallback during grounded migration")
 	grounding := f.Bool("grounding", false, "Request grounded literal text and separate descriptions")
 	detector := f.String("detector-model", "", "Pinned Antfly detector for a new PDF stage")
 	reader := f.String("reader-config", "", "Primary reader configuration")
@@ -216,7 +217,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 	var errFlag error
 	f.Visit(func(option *flag.Flag) {
 		switch option.Name {
-		case "grounding", "content-aware", "detector-model":
+		case "grounding", "content-aware", "detector-model", "preserve-from":
 			if *action != "stage" || strings.HasPrefix(*suffix, "captions_") {
 				errFlag = fmt.Errorf("--%s requires a literal PDF stage", option.Name)
 			} else if option.Name == "detector-model" && !pinnedReader(*detector) {
@@ -352,6 +353,26 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		if !p.visual() && (*reader == "" || *recovery == "") {
 			return fmt.Errorf("stage requires --reader-config and --recovery-model")
 		}
+		var reference corpusPipeline
+		if *preserve != "" {
+			reference, err = selectPipeline(*preserve)
+			if err != nil || reference != originalPipeline || reference == p || !*grounding {
+				return fmt.Errorf("--preserve-from only supports v1 as a separate fallback with --grounding")
+			}
+		}
+		var comparisons []string
+		detail := p.units == correctedUnits
+		if detail {
+			if !*grounding {
+				return fmt.Errorf("v3_preserved requires --grounding")
+			}
+			// Neither frozen transcript is ground truth. Automatic retention
+			// is opt-in, and only the serving generation is eligible.
+			if reference.units == "" {
+				comparisons = append(comparisons, corpusUnits)
+			}
+			comparisons = append(comparisons, secondaryUnits)
+		}
 		primary, alternate := *reader, *recovery
 		if p.visual() {
 			alternate = ""
@@ -359,7 +380,7 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector})
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CompareWith: comparisons, RecoveryDetail: detail})
 		if e != nil {
 			return e
 		}
@@ -376,6 +397,14 @@ func migratePipeline(args []string, output io.Writer, sealed bool) error {
 		catalog, e := inventory()
 		if e != nil {
 			return e
+		}
+		for _, name := range comparisons {
+			if catalog[name].Kind != "asset" {
+				return fmt.Errorf("missing frozen comparison producer %s", name)
+			}
+		}
+		if reference.units != "" && catalog[reference.units].Kind != "asset" {
+			return fmt.Errorf("missing frozen literal producer %s", reference.units)
 		}
 		for _, name := range []string{p.units, p.chunks} {
 			if _, exists := catalog[name]; exists {

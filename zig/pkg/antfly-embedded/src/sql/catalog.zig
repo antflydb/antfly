@@ -113,6 +113,7 @@ pub const Column = struct {
                 .boolean => .boolean,
                 .datetime => .datetime,
                 .json => .json,
+                .blob => .bytea,
                 .sql_array => .array,
                 .enumeration => .enumeration,
                 else => return error.UnsupportedSqlExecution,
@@ -546,6 +547,11 @@ pub const Table = struct {
     };
     /// SQL identity is independent of the opaque physical generation id.
     /// Runtime-only identity for an unpublished relation in a SQL transaction.
+    managed_relational: ?@import("../system_catalog/domain.zig").ManagedRelationalVersion = null,
+    /// The managed owner checked implicit NATURAL keys against the full peer schema.
+    managed_natural_peer_id: ?u64 = null,
+    managed_private_projections: []const []const u8 = &.{},
+    managed_private_columns: []const []const u8 = &.{},
     private_generation: ?struct { transaction: [16]u8, nonce: [16]u8 } = null,
     required_indexes: []const @import("../common/sql_view_index_requirement.zig").Requirement = &.{},
     logical_relation_id: ?u64 = null,
@@ -749,7 +755,8 @@ pub const Table = struct {
             .path = column_.path,
             .column_type = switch (column_.type) {
                 .void => return error.SqlInvalidTableDefinition,
-                .enumeration, .bytea => return error.UnsupportedSqlShape,
+                .enumeration => return error.UnsupportedSqlShape,
+                .bytea => .blob,
                 .string, .uuid => .string,
                 .integer => .integer,
                 .number => if (column_.element_type == .numeric) .numeric else .number,
@@ -849,6 +856,12 @@ test "SQL document root null provenance marks only explicit declared JSON member
 }
 
 pub const Scan = struct {
+    pub const ManagedPrimaryBounds = struct {
+        pub const Bound = @import("../storage/read_reader_values.zig").PrimaryBound;
+        lower: ?Bound = null,
+        upper: ?Bound = null,
+    };
+
     pub fn needsDocument(self: Scan, table: Table) bool {
         if (self.include_document) return true;
         for (self.fields) |name| if (table.isDocumentRoot(name)) return true;
@@ -931,6 +944,9 @@ pub const Scan = struct {
     /// Exact physical identity, not a schema predicate. Point pages exhaust
     /// after their matching row (or absence), without a continuation probe.
     primary_key: ?[]const u8 = null,
+    /// Bytewise primary-key interval for managed relational reads.
+    /// The SQL predicate remains authoritative for residual evaluation.
+    managed_primary_bounds: ManagedPrimaryBounds = .{},
     /// Snapshot-bound remote candidates. null means a full scan; an empty
     /// slice means no rows. Consumers retain ranking separately from physical
     /// hydration order. The lake cursor owns and validates the selection.
@@ -1194,6 +1210,8 @@ pub const Page = struct {
     /// Ordinary pages allocate no argument vector or row metadata.
     aggregate_inputs: ?[]const ?AggregateInput = null,
     owned_arena: ?std.heap.ArenaAllocator = null,
+    /// Owned private cell copies to erase before releasing page storage.
+    sensitive_bytes: []const []u8 = &.{},
     storage_page: ?@import("../storage/relational_read_view.zig").View.Page = null,
     /// Exclusive native continuation; null proves exhaustion. Implementations
     /// must not report a short filtered page as exhaustion without that proof.
@@ -1263,6 +1281,7 @@ pub const Page = struct {
         return owned;
     }
     pub fn deinit(self: Page) void {
+        for (self.sensitive_bytes) |bytes| std.crypto.secureZero(u8, bytes);
         if (self.storage_page) |owned| {
             var page = owned;
             page.deinit();
@@ -1716,6 +1735,8 @@ pub const CreateTableDefinition = struct {
     creation_object_comments: []const @import("../system_catalog/object_annotations.zig").Copy = &.{},
     creation_revision: ?u64 = null,
     existing: bool = false,
+    managed_cluster_enrollment: ?ast.ManagedClusterEnrollment = null,
+    managed_enrollment: bool = false,
     schema_json: []const u8,
     if_not_exists: bool,
     tablespace: ?[]const u8 = null,
@@ -1758,6 +1779,35 @@ pub const DdlReceipt = struct {
     fk_generation_publication_id: ?[]const u8 = null,
     index_publication_token: ?[]const u8 = null,
     schema_validation_token: ?[]const u8 = null,
+    managed_installation_digest: ?[]const u8 = null,
+    enrolled_file_id: ?[]const u8 = null,
+
+    pub fn initPending(alloc: std.mem.Allocator, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, table_id: u64, version: u32) !DdlReceipt {
+        const database = try alloc.dupe(u8, database_name);
+        errdefer alloc.free(database);
+        const namespace = try alloc.dupe(u8, namespace_name);
+        errdefer alloc.free(namespace);
+        const table = try alloc.dupe(u8, table_name);
+        errdefer alloc.free(table);
+        return .{ .database = database, .namespace = namespace, .table = table, .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table_id}), .schema_version = version, .state = .pending };
+    }
+
+    pub fn jsonStringify(self: DdlReceipt, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(DdlReceipt).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            const managed_identity = comptime std.mem.eql(u8, field, "enrolled_file_id") or std.mem.eql(u8, field, "managed_installation_digest");
+            const omit = if (@typeInfo(@TypeOf(value)) == .optional)
+                value == null and (!writer.options.emit_null_optional_fields or managed_identity)
+            else
+                false;
+            if (!omit) {
+                try writer.objectField(field);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 /// Native catalog operations have no physical table/schema receipt. Identity
@@ -1976,6 +2026,8 @@ pub const Backend = struct {
     supports_graph_relations: bool = false,
     /// The DDL owner captures native placement and connection lifetime.
     supports_native_relation_lifetimes: bool = false,
+    /// The DDL owner can atomically publish an enrolled physical table.
+    supports_managed_table_enrollment: bool = false,
     supports_native_partition_membership: bool = false,
     /// Captured connection identity for relation namespace lookup only.
     temporary_relation_owner: ?@import("../common/relation_persistence.zig").Owner = null,

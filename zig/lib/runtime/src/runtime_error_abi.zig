@@ -24,7 +24,7 @@ const std = @import("std");
 
 // The merged graph/document detail inventories share the original prefix and
 // append both extensions under one new independently compiled boundary.
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 
 test "proved aborted graph policy denial retains its stable boundary identity" {
     const value = statusFromError(error.TransactionPrepareAbortedRowPolicyDenied);
@@ -1409,10 +1409,48 @@ pub const Detail = enum(c_int) {
     row_policy_topology_unsupported = 1277,
     address_unavailable = 1278,
     unsupported_raft_batch_protocol_version = 1279,
-    // 1280–1282 are assigned to Azure storage errors on main.
-    shard_work_changed = 1283,
-    missing_agent_placement = 1284,
-    stream_write_failed = 1285,
+    invalid_azure_url = 1280,
+    azure_connection_not_found_or_out_of_scope = 1281,
+    ambiguous_azure_connection = 1282,
+    unsupported_protected_document = 1283,
+    protected_field_too_large = 1284,
+    managed_primary_key_policy_unavailable = 1285,
+    managed_operation_id_conflict = 1286,
+    managed_operation_id_expired = 1287,
+    checkpoint_leader_unavailable = 1288,
+    invalid_checkpoint_activation = 1289,
+    invalid_checkpoint_verifier = 1290,
+    checkpoint_activation_changed = 1291,
+    checkpoint_policy_already_activated = 1292,
+    incomplete_checkpoint_activation = 1293,
+    invalid_checkpoint_proof_policy = 1294,
+    checkpoint_proof_downgrade = 1295,
+    managed_write_outcome_unknown = 1296,
+    invalid_managed_apply_identity = 1297,
+    managed_row_outside_range = 1298,
+    invalid_managed_row_command = 1299,
+    invalid_protected_row = 1300,
+    native_restore_manifest_required = 1301,
+    invalid_lite_write_cipher_policy = 1302,
+    lite_write_cipher_policy_mismatch = 1303,
+    backup_write_cipher_policy_mismatch = 1304,
+    remote_unavailable = 1305,
+    invalid_lsm_wal_cipher = 1306,
+    lsm_directory_write_cipher_mismatch = 1307,
+    native_backup_restore_keyring_unavailable = 1308,
+    invalid_protected_document_key = 1309,
+    protected_field_required = 1310,
+    native_primary_retired = 1311,
+    metadata_unavailable = 1312,
+    managed_private_value_too_large = 1313,
+    invalid_native_primary_readiness = 1314,
+    invalid_replica_state = 1315,
+    invalid_primary_key_policy_binding = 1316,
+    backend_runtime_unavailable = 1317,
+    application_decoder_unavailable = 1318,
+    shard_work_changed = 1319,
+    missing_agent_placement = 1320,
+    stream_write_failed = 1321,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1486,6 +1524,14 @@ pub const Status = extern struct {
 
 pub fn statusFromError(err: anyerror) Status {
     return switch (err) {
+        error.CheckpointLeaderUnavailable => status(.unavailable, .checkpoint_leader_unavailable),
+        error.InvalidCheckpointActivation => status(.invalid_argument, .invalid_checkpoint_activation),
+        error.InvalidCheckpointVerifier => status(.invalid_argument, .invalid_checkpoint_verifier),
+        error.CheckpointActivationChanged => status(.conflict, .checkpoint_activation_changed),
+        error.CheckpointPolicyAlreadyActivated => status(.conflict, .checkpoint_policy_already_activated),
+        error.IncompleteCheckpointActivation => status(.conflict, .incomplete_checkpoint_activation),
+        error.InvalidCheckpointProofPolicy => status(.conflict, .invalid_checkpoint_proof_policy),
+        error.CheckpointProofDowngrade => status(.forbidden, .checkpoint_proof_downgrade),
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
@@ -1551,6 +1597,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidGcsUrl => status(.invalid_argument, .invalid_gcs_url),
         error.GcsConnectionNotFoundOrOutOfScope => status(.forbidden, .gcs_connection_not_found_or_out_of_scope),
         error.AmbiguousGcsConnection => status(.invalid_argument, .ambiguous_gcs_connection),
+        error.InvalidAzureUrl => status(.invalid_argument, .invalid_azure_url),
+        error.AzureConnectionNotFoundOrOutOfScope => status(.forbidden, .azure_connection_not_found_or_out_of_scope),
+        error.AmbiguousAzureConnection => status(.invalid_argument, .ambiguous_azure_connection),
         error.InvalidConnectionCredentials => status(.invalid_argument, .invalid_connection_credentials),
         error.InvalidDocumentSource => status(.invalid_argument, .invalid_document_source),
         error.UnsupportedDocumentFormat => status(.invalid_argument, .unsupported_document_format),
@@ -2501,6 +2550,14 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedExtensionScope => status(.unsupported, .unsupported_extension_scope),
         error.InvalidExtensionLifecycleRequest => status(.invalid_argument, .invalid_extension_lifecycle_request),
         error.RestoreJobFenced => status(.conflict, .restore_job_fenced),
+        error.NativeRestoreManifestRequired => status(.unavailable, .native_restore_manifest_required),
+        error.InvalidLiteWriteCipherPolicy => status(.invalid_argument, .invalid_lite_write_cipher_policy),
+        error.LiteWriteCipherPolicyMismatch => status(.invalid_argument, .lite_write_cipher_policy_mismatch),
+        error.BackupWriteCipherPolicyMismatch => status(.unavailable, .backup_write_cipher_policy_mismatch),
+        error.RemoteUnavailable => status(.unavailable, .remote_unavailable),
+        error.InvalidLsmWalCipher => status(.invalid_argument, .invalid_lsm_wal_cipher),
+        error.LsmDirectoryWriteCipherMismatch => status(.invalid_argument, .lsm_directory_write_cipher_mismatch),
+        error.NativeBackupRestoreKeyringUnavailable => status(.retryable, .native_backup_restore_keyring_unavailable),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -2528,6 +2585,26 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
+        error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
+        error.ManagedOperationIdConflict => status(.conflict, .managed_operation_id_conflict),
+        error.ManagedOperationIdExpired => status(.conflict, .managed_operation_id_expired),
+        error.MetadataUnavailable => status(.retryable, .metadata_unavailable),
+        error.ManagedPrivateValueTooLarge => status(.invalid_argument, .managed_private_value_too_large),
+        error.InvalidNativePrimaryReadiness => status(.conflict, .invalid_native_primary_readiness),
+        error.InvalidReplicaState => status(.conflict, .invalid_replica_state),
+        error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
+        error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
+        error.ApplicationDecoderUnavailable => status(.unavailable, .application_decoder_unavailable),
+        error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
+        error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
+        error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
+        error.InvalidManagedRowCommand => status(.invalid_argument, .invalid_managed_row_command),
+        error.InvalidProtectedRow => status(.invalid_argument, .invalid_protected_row),
+        error.InvalidProtectedDocumentKey => status(.invalid_argument, .invalid_protected_document_key),
+        error.ProtectedFieldRequired => status(.invalid_argument, .protected_field_required),
+        error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
+        error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
+        error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
@@ -2835,6 +2912,14 @@ pub fn errorFromStatus(value: Status) anyerror {
 
 fn detailErrorName(comptime detail: Detail) []const u8 {
     return switch (detail) {
+        .checkpoint_leader_unavailable => "CheckpointLeaderUnavailable",
+        .invalid_checkpoint_activation => "InvalidCheckpointActivation",
+        .invalid_checkpoint_verifier => "InvalidCheckpointVerifier",
+        .checkpoint_activation_changed => "CheckpointActivationChanged",
+        .checkpoint_policy_already_activated => "CheckpointPolicyAlreadyActivated",
+        .incomplete_checkpoint_activation => "IncompleteCheckpointActivation",
+        .invalid_checkpoint_proof_policy => "InvalidCheckpointProofPolicy",
+        .checkpoint_proof_downgrade => "CheckpointProofDowngrade",
         .relational_check_violation => "RelationalCheckViolation",
         .invalid_document_source => "InvalidDocumentSource",
         .unsupported_document_format => "UnsupportedDocumentFormat",
@@ -3005,6 +3090,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_gcs_url => "InvalidGcsUrl",
         .gcs_connection_not_found_or_out_of_scope => "GcsConnectionNotFoundOrOutOfScope",
         .ambiguous_gcs_connection => "AmbiguousGcsConnection",
+        .invalid_azure_url => "InvalidAzureUrl",
+        .azure_connection_not_found_or_out_of_scope => "AzureConnectionNotFoundOrOutOfScope",
+        .ambiguous_azure_connection => "AmbiguousAzureConnection",
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
@@ -3817,6 +3905,14 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_extension_scope => "UnsupportedExtensionScope",
         .invalid_extension_lifecycle_request => "InvalidExtensionLifecycleRequest",
         .restore_job_fenced => "RestoreJobFenced",
+        .native_restore_manifest_required => "NativeRestoreManifestRequired",
+        .invalid_lite_write_cipher_policy => "InvalidLiteWriteCipherPolicy",
+        .lite_write_cipher_policy_mismatch => "LiteWriteCipherPolicyMismatch",
+        .backup_write_cipher_policy_mismatch => "BackupWriteCipherPolicyMismatch",
+        .remote_unavailable => "RemoteUnavailable",
+        .invalid_lsm_wal_cipher => "InvalidLsmWalCipher",
+        .lsm_directory_write_cipher_mismatch => "LsmDirectoryWriteCipherMismatch",
+        .native_backup_restore_keyring_unavailable => "NativeBackupRestoreKeyringUnavailable",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",
@@ -3923,6 +4019,26 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_too_large => "BodyTooLarge",
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
+        .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
+        .managed_operation_id_conflict => "ManagedOperationIdConflict",
+        .managed_operation_id_expired => "ManagedOperationIdExpired",
+        .metadata_unavailable => "MetadataUnavailable",
+        .managed_private_value_too_large => "ManagedPrivateValueTooLarge",
+        .invalid_native_primary_readiness => "InvalidNativePrimaryReadiness",
+        .invalid_replica_state => "InvalidReplicaState",
+        .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
+        .backend_runtime_unavailable => "BackendRuntimeUnavailable",
+        .application_decoder_unavailable => "ApplicationDecoderUnavailable",
+        .native_primary_retired => "NativePrimaryRetired",
+        .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
+        .managed_row_outside_range => "ManagedRowOutsideRange",
+        .invalid_managed_row_command => "InvalidManagedRowCommand",
+        .invalid_protected_row => "InvalidProtectedRow",
+        .invalid_protected_document_key => "InvalidProtectedDocumentKey",
+        .protected_field_required => "ProtectedFieldRequired",
+        .unsupported_protected_document => "UnsupportedProtectedDocument",
+        .protected_field_too_large => "ProtectedFieldTooLarge",
+        .managed_primary_key_policy_unavailable => "ManagedPrimaryKeyPolicyUnavailable",
         .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
         .graph_metric_global_materialization_required => "GraphMetricGlobalMaterializationRequired",
         .semantic_index_required => "SemanticIndexRequired",
@@ -4253,6 +4369,23 @@ test "every classified boundary outcome retains its identity" {
     }
 }
 
+test "signed native restore admission refusal retains its exact callback identity" {
+    const rejected = error.NativeRestoreManifestRequired;
+    const wire = statusFromErrorWithFallback(rejected, error.RestoreJobPersistenceUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1301), wire.detail);
+    try std.testing.expectEqual(rejected, errorFromStatus(wire));
+}
+
+test "native archive streaming preserves retryable callback identities" {
+    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1304..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
+    }
+}
+
 test "stable status has a C layout" {
     try std.testing.expectEqual(@sizeOf(c_int) * 2, @sizeOf(Status));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Status, "code"));
@@ -4535,6 +4668,43 @@ test "native normalization failures retain exact stable identities without accep
     for ([_][]const u8{ "RelationalCheckViolation\n", "relationalcheckviolation", "PrivateProviderSecret", "RuntimeBoundaryFailure" }) |name| try std.testing.expect(errorFromStableName(name) == null);
 }
 
+test "decoder admission errors keep their identity across the runtime boundary" {
+    const transported = statusFromError(error.ApplicationDecoderUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), transported.code);
+    try std.testing.expectEqual(error.ApplicationDecoderUnavailable, errorFromStatus(transported));
+}
+
+test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {
+    const cases = .{
+        .{ error.VersionConflict, Code.conflict },
+        .{ error.UniqueConstraintViolation, Code.conflict },
+        .{ error.ManagedWriteOutcomeUnknown, Code.unavailable },
+        .{ error.ManagedOperationIdConflict, Code.conflict },
+        .{ error.ManagedOperationIdExpired, Code.conflict },
+        .{ error.MetadataUnavailable, Code.retryable },
+        .{ error.ManagedPrivateValueTooLarge, Code.invalid_argument },
+        .{ error.InvalidNativePrimaryReadiness, Code.conflict },
+        .{ error.InvalidReplicaState, Code.conflict },
+        .{ error.InvalidPrimaryKeyPolicyBinding, Code.conflict },
+        .{ error.BackendRuntimeUnavailable, Code.retryable },
+        .{ error.NativePrimaryRetired, Code.conflict },
+        .{ error.InvalidManagedApplyIdentity, Code.conflict },
+        .{ error.ManagedRowOutsideRange, Code.conflict },
+        .{ error.InvalidManagedRowCommand, Code.invalid_argument },
+        .{ error.InvalidProtectedRow, Code.invalid_argument },
+        .{ error.InvalidProtectedDocumentKey, Code.invalid_argument },
+        .{ error.ProtectedFieldRequired, Code.invalid_argument },
+        .{ error.UnsupportedProtectedDocument, Code.invalid_argument },
+        .{ error.ProtectedFieldTooLarge, Code.invalid_argument },
+        .{ error.ManagedPrimaryKeyPolicyUnavailable, Code.unavailable },
+    };
+    inline for (cases) |entry| {
+        const wire = statusFromError(entry[0]);
+        try std.testing.expectEqual(@backingInt(entry[1]), wire.code);
+        try std.testing.expectEqual(entry[0], errorFromStatus(wire));
+    }
+}
+
 test "grouped and constrained producer failures preserve callback identity and behavior" {
     try std.testing.expectEqual(error.GroupedSourceOwnerChanged, errorFromStatus(statusFromError(error.GroupedSourceOwnerChanged)));
     try std.testing.expectEqual(@backingInt(Code.conflict), statusFromError(error.GroupedSourceOwnerChanged).code);
@@ -4812,7 +4982,7 @@ test "reader failures preserve retry semantics and GCS failures preserve scope s
     try std.testing.expectEqual(@backingInt(Code.retryable), statusFromError(error.ReadTransientFailure).code);
     try std.testing.expectEqual(@backingInt(Code.invalid_argument), statusFromError(error.ReadRequestFailed).code);
     try std.testing.expectEqual(@backingInt(Code.forbidden), statusFromError(error.GcsConnectionNotFoundOrOutOfScope).code);
-    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials }) |expected| {
+    inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.ReadTransientFailure, error.ReadRequestFailed, error.InvalidGcsUrl, error.GcsConnectionNotFoundOrOutOfScope, error.AmbiguousGcsConnection, error.InvalidConnectionCredentials, error.InvalidAzureUrl, error.AzureConnectionNotFoundOrOutOfScope, error.AmbiguousAzureConnection }) |expected| {
         try std.testing.expectEqual(expected, errorFromStatus(statusFromError(expected)));
     }
 }
@@ -4926,7 +5096,7 @@ test "SQL extension lifecycle callback identities retain exact behavior" {
 }
 
 test "merged runtime error details preserve the common prefix under ABI two" {
-    try std.testing.expectEqual(@as(u32, 2), abi_version);
+    try std.testing.expectEqual(@as(u32, 3), abi_version);
     try std.testing.expectEqual(@as(c_int, 674), @backingInt(Detail.inference_worker_executable_not_configured));
     try std.testing.expectEqual(@as(c_int, 675), @backingInt(Detail.inference_worker_unavailable));
     try std.testing.expectEqual(@as(c_int, 676), @backingInt(Detail.model_chunk_audio_too_large));
@@ -5100,6 +5270,24 @@ test "native lock recovery receives the external decision conflict across archiv
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
 }
 
+test "checkpoint rollout errors retain their behavior and identity across runtime callbacks" {
+    const errors = [_]anyerror{ error.CheckpointLeaderUnavailable, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade };
+    const codes = [_]Code{ .unavailable, .invalid_argument, .invalid_argument, .conflict, .conflict, .conflict, .conflict, .forbidden };
+    for (errors, codes, 1288..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+    }
+}
+
+test "native backup recovery key waits retain their runtime boundary identity" {
+    const wire = statusFromError(error.NativeBackupRestoreKeyringUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1308), wire.detail);
+    try std.testing.expectEqual(error.NativeBackupRestoreKeyringUnavailable, errorFromStatus(wire));
+}
+
 test "schema mutation callback preserves the foreign key publication preflight rejection" {
     const err = error.ForeignKeyGenerationPublicationRequired;
     const wire = statusFromError(err);
@@ -5131,7 +5319,7 @@ test "reader deadlines retain their stable runtime identity" {
 test "worker fencing and interrupted delivery preserve stable callback identities" {
     const failures = [_]anyerror{ error.ShardWorkChanged, error.MissingAgentPlacement, error.StreamWriteFailed };
     const codes = [_]Code{ .conflict, .unavailable, .internal };
-    for (failures, codes, 1283..) |err, code, detail| {
+    for (failures, codes, 1319..) |err, code, detail| {
         const wire = statusFromError(err);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
         try std.testing.expectEqual(@backingInt(code), wire.code);
