@@ -200,6 +200,9 @@ VERIFIER_ARCHIVE = {
         "test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash": (None,),
     },
     "test_cli": {"test_released_store_root_proof_status_only": (None,)},
+    "test_released_enrollment_archive": {
+        "test_released_enrollment_and_hybrid_successor": ("child", "fk"),
+    },
     "test_checkpoint_verifier_archive": {
         "test_checkpoint_verifier_archive_roundtrip": (None,),
         "test_checkpoint_verifier_archive_requires_original_digest": (None,),
