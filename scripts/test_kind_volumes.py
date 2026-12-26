@@ -203,7 +203,9 @@ def test_decryption_rechecks_retained_digest(tmp_path):
         read_bytes(cipher, path, b"same", receipt)
 
 
-@pytest.mark.parametrize("changed_at", ["cold", "post-write", "missing-row", None])
+@pytest.mark.parametrize(
+    "changed_at", ["cold", "post-write", "applied", "missing-row", None]
+)
 @pytest.mark.parametrize("groups", [(7,), (7, 9, 11)])
 def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
@@ -218,9 +220,12 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
 
     def bindings():
         phase = "post-write" if "write" in events else "cold"
+        if "post-write" in events:
+            assert "applied" in events
+            phase = "final"
         events.append(phase)
         result = {n: (f"uid-{n}", f"pv-{n}") for n in drill.diagnostic_nodes}
-        if phase == changed_at:
+        if phase == changed_at or (phase == "final" and changed_at == "applied"):
             result[1], result[2] = result[2], result[1]
         return result
 
@@ -237,6 +242,8 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     def checkpoints(*, offline=None):
         assert offline is None
         index = 2 if "write" in events else 1
+        if index == 2 and "applied" not in events:
+            events.append("applied")
         return {
             str(node): {
                 str(group): data_cursor(group, group + 1, index) for group in groups
@@ -278,9 +285,12 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         assert result["post_restore_placement"] == placement
         assert result["post_restore_checkpoints"] == checkpoints()
         assert result["restored_checkpoints"] != result["post_restore_checkpoints"]
-    assert events == (
-        ["cold"] if changed_at == "cold" else ["cold", "write", "post-write"]
-    )
+    expected = ["cold", "write", "post-write", "applied", "final"]
+    if changed_at == "cold":
+        expected = expected[:1]
+    elif changed_at == "post-write":
+        expected = expected[:3]
+    assert events == expected
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
@@ -386,3 +396,102 @@ def test_physical_stream_never_exposes_provisional_plaintext(tmp_path):
     with pytest.raises(InvalidTag):
         with volumes.unseal(key, path, b"identity"):
             pytest.fail("exposed provisional plaintext")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "phase",
+        "class",
+        "namespace",
+        "wrong_claim",
+        "deleting",
+        "missing",
+        "duplicate",
+        "new_uid",
+        "path_change",
+        "uid_reuse",
+        "path_reuse",
+        "unbound_claim",
+        None,
+    ],
+)
+def test_physical_volume_bindings_survive_replacement(monkeypatch, fault):
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    claims, volumes_by_name = [], []
+
+    def populate(prefix):
+        claims.clear()
+        volumes_by_name.clear()
+        for node in drill.diagnostic_nodes:
+            name = f"{prefix}-{node}"
+            claim = dict(
+                namespace=drill.namespace, name=f"voter-{node}", uid="claim-" + name
+            )
+            claims.append(
+                dict(
+                    metadata=claim,
+                    spec=dict(volumeName=name, storageClassName="standard"),
+                    status=dict(phase="Bound"),
+                )
+            )
+            volumes_by_name.append(
+                dict(
+                    metadata=dict(name=name, uid="id-" + name),
+                    spec=dict(
+                        claimRef=dict(kind="PersistentVolumeClaim", **claim),
+                        storageClassName="standard",
+                        hostPath=dict(path="/local/" + name),
+                    ),
+                    status=dict(phase="Bound"),
+                )
+            )
+
+    def run(command):
+        if command == drill.kube + ["get", "pvc", "-o", "json"]:
+            return json.dumps({"items": claims})
+        names = sorted(c["spec"]["volumeName"] for c in claims)
+        assert command == drill.base + ["get", "pv", *names, "-o", "json"]
+        return json.dumps({"items": volumes_by_name})
+
+    monkeypatch.setattr(volumes, "run", run)
+    populate("source")
+    before = drill.bound_volumes()
+    assert before == drill.bound_volumes()
+    original = volumes_by_name[0]
+    if fault not in ("new_uid", "path_change"):
+        populate("replacement")
+    row = volumes_by_name[0]
+    if fault == "phase":
+        row["status"]["phase"] = "Released"
+    elif fault == "class":
+        row["spec"]["storageClassName"] = "other"
+    elif fault == "namespace":
+        row["spec"]["claimRef"]["namespace"] = "other"
+    elif fault == "wrong_claim":
+        row["spec"]["claimRef"]["uid"] = "other"
+    elif fault == "deleting":
+        row["metadata"]["deletionTimestamp"] = "2026-12-26T00:00:00Z"
+    elif fault == "missing":
+        volumes_by_name.pop()
+    elif fault == "duplicate":
+        volumes_by_name.append(row)
+    elif fault == "new_uid":
+        row["metadata"]["uid"] = "recreated"
+    elif fault == "path_change":
+        row["spec"]["hostPath"]["path"] = "/local/changed"
+    elif fault == "uid_reuse":
+        row["metadata"]["uid"] = original["metadata"]["uid"]
+    elif fault == "path_reuse":
+        row["spec"]["hostPath"]["path"] = (
+            "/other/.." + original["spec"]["hostPath"]["path"]
+        )
+    elif fault == "unbound_claim":
+        claims[0]["status"]["phase"] = "Pending"
+    else:
+        after = drill.bound_volumes()
+        assert after != before and after == drill.bound_volumes()
+        return
+    with pytest.raises(RuntimeError):
+        drill.bound_volumes()
+    assert len(drill.volume_history) == len(before)

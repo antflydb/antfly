@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -160,7 +161,65 @@ def capture_archive(command, timeout=90):
                 process.kill()
 
 
+@dataclass(frozen=True)
+class VolumeIdentity:
+    voter: int
+    claim_uid: str
+    volume_uid: str
+    path: str
+
+
 class VolumeDrill(DataDrill):
+    def __init__(self, kubeconfig, cluster, image):
+        super().__init__(kubeconfig, cluster, image)
+        self.volume_history: dict[str, VolumeIdentity] = {}
+
+    def verify_backing_volumes(self, bindings):
+        # Kubernetes can reuse a PV name. Require both directions of the
+        # binding and preserve physical identities across source deletion.
+        expected = {name: (node, uid) for node, (uid, name) in bindings.items()}
+        rows = json.loads(
+            run(self.base + ["get", "pv", *sorted(expected), "-o", "json"])
+        )["items"]
+        observed = {}
+        for row in rows:
+            meta, spec = row["metadata"], row["spec"]
+            name = meta["name"]
+            if name not in expected or name in observed:
+                raise RuntimeError("unexpected voter volume")
+            node, uid = expected[name]
+            ref = spec.get("claimRef", {})
+            if (
+                meta.get("deletionTimestamp")
+                or row["status"]["phase"] != "Bound"
+                or spec.get("storageClassName") != "standard"
+                or ref.get("kind") != "PersistentVolumeClaim"
+                or ref.get("namespace") != self.namespace
+                or ref.get("name") != f"voter-{node}"
+                or ref.get("uid") != uid
+                or not meta.get("uid")
+            ):
+                raise RuntimeError("unexpected voter volume claim binding")
+            # The disposable kind cluster uses local-path storage. Reject
+            # reused paths even when new PV and PVC objects were allocated.
+            paths = [spec[k]["path"] for k in ("hostPath", "local") if k in spec]
+            if len(paths) != 1 or not Path(paths[0]).is_absolute():
+                raise RuntimeError("expected a local kind volume path")
+            observed[name] = VolumeIdentity(
+                node, uid, meta["uid"], os.path.normpath(paths[0])
+            )
+        if observed.keys() != expected.keys():
+            raise RuntimeError("missing voter volume")
+        for name, identity in observed.items():
+            if self.volume_history.get(name, identity) != identity:
+                raise RuntimeError("voter volume identity changed")
+        history = self.volume_history | observed
+        if len({item.volume_uid for item in history.values()}) != len(history) or len(
+            {item.path for item in history.values()}
+        ) != len(history):
+            raise RuntimeError("reused backing volume")
+        self.volume_history = history
+
     def helpers(self, *, capture):
         names = []
         for node in self.diagnostic_nodes:
@@ -228,6 +287,14 @@ class VolumeDrill(DataDrill):
                 raise RuntimeError("expected six distinct bound volumes")
         if bindings.keys() != set(self.diagnostic_nodes):
             raise RuntimeError("incomplete voter PVC inventory")
+        if any(
+            item["metadata"].get("namespace") != self.namespace
+            or item["spec"].get("storageClassName") != "standard"
+            or item["status"]["phase"] != "Bound"
+            for item in claims
+        ):
+            raise RuntimeError("expected bound standard voter claims")
+        self.verify_backing_volumes(bindings)
         return bindings
 
     def check_bindings(self, evidence, phase):
@@ -357,6 +424,7 @@ class VolumeDrill(DataDrill):
                         verified,
                     )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
+        self.check_bindings(evidence, "restored")
         return evidence
 
     def exercise(self):
@@ -400,6 +468,7 @@ class VolumeDrill(DataDrill):
             post_restore_writes=restored_writes,
             writes=len(self.docs),
         )
+        self.check_bindings(volumes, "restored")
         return report
 
 
