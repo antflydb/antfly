@@ -49,7 +49,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
-	var hidden, covered, interrupted, allowPreview, staleAlternate, liveAlternate, orphanAlternate bool
+	var hidden, retained, covered, interrupted, allowPreview, staleAlternate, liveAlternate, orphanAlternate bool
 	var legacy string
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey, changedEvent string
@@ -144,8 +144,14 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				const warning = `"provenance":{"extraction_warning":"private; region_recovery=InferenceCapacityUnavailable; region_calls=0",`
 				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(warning), 1))
 			}
+			if retained && producer == correctedUnits && pending == nil {
+				const diag = `"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":1,"source_run_count":2,"glyph_mappings":{"fallback":23}},"ocr_attempted":true`
+				data := bytes.Replace(out.(json.RawMessage), []byte(`"ocr_attempted":true`), []byte(diag), 1)
+				data = bytes.Replace(data, []byte(`"tasks":{"ocr":"partial"}`), []byte(`"tasks":{"native_text":"completed","ocr":"completed"}`), 1)
+				out = json.RawMessage(bytes.Replace(data, []byte(`"status":"needs_review","reasons":["partial_review"]`), []byte(`"status":"accepted","reasons":[]`), 1))
+			}
 			if (hidden || covered) && producer == correctedUnits {
-				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655}}`
+				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655,"direct":4}}`
 				data := bytes.Replace(out.(json.RawMessage), []byte(`"ocr_attempted":true`), []byte(native), 1)
 				data = bytes.Replace(data, []byte(`"tasks":{"ocr":"partial"}`), []byte(`"tasks":{"native_text":"completed","ocr":"not_applicable"}`), 1)
 				status, quality := `"extraction_status":null`, `"status":"accepted","reasons":[]`
@@ -332,11 +338,12 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 		}
 	})
-	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR", "covered native disagreement"} {
+	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR", "invisible text retained after OCR", "covered native disagreement"} {
 		t.Run(label, func(t *testing.T) {
 			hidden = label == "invisible text without OCR"
 			covered = label == "covered native disagreement"
-			defer func() { hidden, covered = false, false }()
+			retained = label == "invisible text retained after OCR"
+			defer func() { hidden, covered, retained = false, false, false }()
 			artifact, route = correctedUnits, route+"_preserved"
 			defer func() {
 				pending = nil
@@ -351,7 +358,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if covered && (p.Binding == nil || p.Binding.Reason != "literal_disagreement") {
 				t.Fatalf("missing covered dispute: %+v", p.Binding)
 			}
-			if hidden && (p.Binding == nil || p.Binding.Reason != "unverified_text_layer") {
+			if (hidden || retained) && (p.Binding == nil || p.Binding.Reason != "unverified_text_layer") {
 				t.Fatalf("accepted hidden OCR: %+v", p.Binding)
 			}
 			if p.Binding == nil || p.Binding.Change != "secondary_literal_regression" || p.Binding.PDF != hash || !reviewDigest.MatchString(p.Binding.Comparison) {

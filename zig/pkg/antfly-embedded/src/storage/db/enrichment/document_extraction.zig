@@ -1744,11 +1744,20 @@ pub const PageTasks = struct {
 // never appear on the page. Fallback glyph mapping is useful evidence for
 // review, but it cannot independently corroborate the underlying raster.
 fn unverifiedTextLayer(unit: Unit) bool {
-    if (unit.ocr_attempted or unit.ocr_used or unit.extraction_status != null or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
+    if (unit.ocr_used or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
+    // Running the reader does not corroborate a native candidate selected
+    // instead of its output. Leave failed, blank and pending states alone.
+    const status = unit.extraction_status orelse "";
+    if (unit.ocr_attempted) {
+        if (!std.mem.eql(u8, status, "completed_embedded_preferred")) return false;
+    } else if (status.len != 0 and !std.mem.eql(u8, status, "skipped_covered")) return false;
     const diag = unit.native_text_diagnostics orelse return false;
     const glyphs = diag.glyph_mappings orelse return false;
     return diag.policy == .page and diag.has_nontext_visual and diag.semantic_coverage == .partial and
-        diag.invisible_runs > diag.source_run_count / 2 and glyphs.direct == 0 and glyphs.fallback > 0;
+        // Even a single visible footer can tie the hidden run count or add
+        // direct glyphs to a much larger fallback-mapped scan.
+        diag.invisible_runs != 0 and diag.invisible_runs >= diag.source_run_count -| diag.invisible_runs and
+        glyphs.fallback > glyphs.direct;
 }
 
 pub fn pageTasks(unit: Unit) ?PageTasks {
@@ -1765,7 +1774,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
         (if (described) .partial else .failed)
     else if (described) .completed else null;
-    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unverifiedTextLayer(unit) or (!unit.ocr_attempted and (comparisonDisagreement(unit) or std.mem.eql(u8, unit.method, "reviewed_transcript")))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
+    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (!unit.ocr_attempted and (unverifiedTextLayer(unit) or comparisonDisagreement(unit) or std.mem.eql(u8, unit.method, "reviewed_transcript"))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1795,6 +1804,7 @@ fn disputedLiteral(u: Unit) bool {
 }
 
 fn incompleteTranscript(u: Unit) bool {
+    if (u.ocr_attempted and unverifiedTextLayer(u)) return true;
     if (std.mem.eql(u8, u.method, "reviewed_transcript") or disputedLiteral(u) or (u.ocr_attempted and comparisonDisagreement(u))) return true;
     if (u.grounded_page_json != null and u.ocr_attempted) {
         if (pageQuality(u).retryReason(u)) |reason| switch (reason) {
@@ -1910,6 +1920,8 @@ fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (quality.garbled or quality.replacement_corrupted or quality.font_corrupted) return .{ .status = .needs_review, .reasons = &.{"garbled_text"} };
     if (quality.non_whitespace_chars == 0) return .{ .status = .unknown, .reasons = &.{"no_text"} };
     if (std.mem.eql(u8, u.method, "ocr_text_regions") or std.mem.eql(u8, u.method, "ocr_quality_recovery")) return .{ .status = .recovered };
+    // Preserve more specific review and retry reasons above.
+    if (unverifiedTextLayer(u)) return .{ .status = .needs_review, .reasons = &.{"unverified_text_layer"} };
     if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "completed_embedded_preferred")) return .{ .status = .accepted };
     return .{};
 }

@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -92,11 +93,21 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	return ref, nil
 }
 
+func comparisonReason(err error) string {
+	if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+		return "literal_comparison_unsupported"
+	}
+	return "literal_regression"
+}
+
 func (ref *literalBaseline) compare(n int, text string) error {
 	if n < 1 || n > len(ref.pages) {
 		return fmt.Errorf("%s: unbound PDF page %d", ref.snapshot.ID, n)
 	}
 	if err := evidence.PreserveLiteral(ref.pages[n-1], text); err != nil {
+		if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+			return fmt.Errorf("%s: page %d cannot be compared with %s generation %d: %w", ref.snapshot.ID, n, ref.snapshot.Name, ref.snapshot.Generation, err)
+		}
 		return fmt.Errorf("%s: page %d regressed against %s generation %d: %w", ref.snapshot.ID, n, ref.snapshot.Name, ref.snapshot.Generation, err)
 	}
 	return nil
@@ -166,7 +177,7 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		return "", "", s.primary.compare(n, text)
 	}
 	var hashes [4]string
-	var changed bool
+	var changed, unsupported bool
 	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
 		if n < 1 || n > len(ref.pages) {
 			return "", "", fmt.Errorf("unbound baseline page %d", n)
@@ -176,6 +187,10 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		// identifier, a new negation or text added to a redaction.
 		changed = changed || !sameFrozenLiteral(ref.pages[n-1], text)
 		if err := ref.compare(n, text); err != nil {
+			if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+				unsupported = true
+				continue
+			}
 			if i == 0 {
 				reason = "literal_regression"
 			} else if reason != "" {
@@ -185,8 +200,14 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 			}
 		}
 	}
-	if changed && reason == "" {
-		reason = "literal_disagreement"
+	// Keep a proven loss on either side. If neither comparison proves
+	// loss, still require explicit inspection for unsupported structures.
+	if reason == "" {
+		if unsupported {
+			reason = "literal_comparison_unsupported"
+		} else if changed {
+			reason = "literal_disagreement"
+		}
 	}
 	raw, _ := json.Marshal(hashes)
 	return reason, reviewHash(raw), nil

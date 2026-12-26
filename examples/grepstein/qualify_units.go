@@ -346,7 +346,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				}
 				if visit != nil {
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
-						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && p.Tasks.OCR == "completed" {
+						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
+						// A completed legacy read can have a partial quality task.
+						// Its standalone attachment markers are still synthetic.
 						text = legacyLiteral(text)
 					}
 					if err := visit(units+1, text); err != nil {
@@ -366,9 +368,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					if native && p.Method == "pdf_text" && (p.Status == "" || p.Status == "skipped_covered") &&
 						(p.Quality.Status == "needs_review" || p.Quality.Status == "accepted") {
 						nativeReview = true
-						if reason == "" && expectedPDF != "" && p.Native.unverified() {
-							reason = "unverified_text_layer"
-						}
+					}
+					// An attempted read can still publish the original PDF text.
+					// Recheck earlier receipts even when the OCR task completed.
+					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && p.Native.unverified() {
+						reason = "unverified_text_layer"
 					}
 					if checkAlternate && reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
 						reason = "literal_disagreement"
@@ -556,7 +560,7 @@ type nativeLayer struct {
 
 func (l *nativeLayer) unverified() bool {
 	return l != nil && l.Policy == "page" && l.HasVisual && l.Coverage == "partial" &&
-		l.Invisible > l.Runs/2 && l.Glyphs.Direct == 0 && l.Glyphs.Fallback > 0
+		l.Invisible != 0 && l.Invisible >= l.Runs/2+l.Runs%2 && l.Glyphs.Fallback > l.Glyphs.Direct
 }
 
 // A completed extraction can publish a caption alongside partial OCR.

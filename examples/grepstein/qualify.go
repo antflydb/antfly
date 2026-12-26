@@ -627,7 +627,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 			if issues != nil {
 				visit = func(n int, text string) error {
 					if err := reference.compare(n, text); err != nil {
-						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: "literal_regression"})
+						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: comparisonReason(err)})
 					}
 					return nil
 				}

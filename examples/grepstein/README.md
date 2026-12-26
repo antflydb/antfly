@@ -1766,8 +1766,16 @@ reading. It never edits the frozen producer.
 An `unverified_text_layer` flag means the visible scan may disagree with
 its invisible text. Check dates, identifiers and addresses even if both
 frozen readings agree. Qualification checks older publications using their
-saved native diagnostics. A correction preserves the OCR attempt count,
+saved native diagnostics, including pages that retained PDF text after a
+completed reader call. A visible stamp or a caption cannot confirm the
+other text on the scan. A correction preserves the OCR attempt count,
 including zero. Publish or discard edits before verifying the indexed text.
+
+`literal_comparison_unsupported` means the comparator could not safely
+interpret a transcript. This requires manual comparison even when all
+three strings match. A confirmed loss against the other reference retains
+its own regression flag. Only standalone synthetic image markers from
+completed legacy OCR are omitted when building the comparison text.
 
 The private API accepts `action: "correct"` and a complete `transcript`
 with the same preview, row version and previous-event guards. A single
