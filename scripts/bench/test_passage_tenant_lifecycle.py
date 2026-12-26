@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import http.client
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from passage_tenant_lifecycle import (
     Lifecycle,
@@ -119,9 +120,30 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "counters"):
                 validate(result, 0, 4096, 0)
 
+    def test_every_control_query_must_prove_point_reads(self):
+        trial = Lifecycle.__new__(Lifecycle)
+        trial.probes = [None, None]
+        trial.owner = 0
+        trial.sample = lambda: {}
+        ids = ("0",)
+        valid = (ids, (2048, 0, 0, 0), "hbc_snapshot")
+        for invalid in (
+            (ids, (2048, 0, 0, 256), "hbc_snapshot"),
+            (ids, (0, 0, 0, 0), "hbc"),
+        ):
+            trial.query = Mock(side_effect=[valid, invalid])
+            with self.assertRaisesRegex(ValueError, "control_1"):
+                trial.wave("control_1", cached=False)
+        result = response()
+        result["profile"]["dense_search"]["ordinal_range_lookups"] = 129
+        with self.assertRaisesRegex(ValueError, "counters"):
+            validate(result, 0, 4096, 0)
+
     def test_io_interval_preserves_gauges(self):
         mem = "anon 10\nfile 11\npgmajfault 3\nworkingset_refault_file 8"
-        start = counters("1:0 rbytes=100 wbytes=0 rios=2 wios=0", mem)
+        start = counters("1:0 rbytes=100 wbytes=0 rios=2 wios=0\n2:0", mem)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            counters("1:0 rbytes=100 wbytes=0 rios=2", mem)
         end = counters(
             "1:0 rbytes=125 wbytes=0 rios=3 wios=0\n2:0 rbytes=30 wbytes=1 rios=1 wios=1",
             mem,
@@ -143,8 +165,10 @@ class LifecycleTests(unittest.TestCase):
         reads = [0, 0]
         drain = threading.Event()
 
-        def query(group):
+        def query(group, *, on_sent=None):
             reads[group] += 1
+            if on_sent:
+                on_sent()
             if reads[group] > 1:
                 drain.wait(timeout=5)
                 raise ConnectionResetError
@@ -152,7 +176,7 @@ class LifecycleTests(unittest.TestCase):
         ordered = []
 
         def write():
-            self.assertTrue(all(reads))
+            self.assertEqual(reads, [2, 2])
             ordered.append("committed")
 
         def stop():
@@ -171,8 +195,10 @@ class LifecycleTests(unittest.TestCase):
         active = threading.Event()
         counts = [0, 0]
 
-        def query(group):
+        def query(group, *, on_sent=None):
             counts[group] += 1
+            if on_sent:
+                on_sent()
             if counts[group] > 1:
                 active.set()
                 if not done.wait(timeout=5):
@@ -193,9 +219,34 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(ready.broken)
 
     def test_pre_shutdown_failures_are_never_dropped(self):
-        def fail(group):
+        def fail(group, *, on_sent=None):
             if group:
                 raise ValueError("scope")
+            if on_sent:
+                on_sent()
 
         with self.assertRaisesRegex(ValueError, "scope"):
             stop_under_load(fail, lambda: self.fail("premature shutdown"), 5)
+
+    def test_dispatch_failure_aborts_startup(self):
+        def query(group, *, on_sent=None):
+            if on_sent:
+                if group:
+                    raise ConnectionRefusedError("dispatch")
+                on_sent()
+
+        with self.assertRaisesRegex(ConnectionRefusedError, "dispatch"):
+            stop_under_load(query, lambda: self.fail("premature shutdown"), 5)
+
+    def test_shutdown_accepts_only_transport_disconnects(self):
+        for failure in (http.client.BadStatusLine("invalid"), TimeoutError()):
+            drain = threading.Event()
+
+            def query(group, *, on_sent=None):
+                if on_sent:
+                    on_sent()
+                    self.assertTrue(drain.wait(timeout=5))
+                    raise failure
+
+            with self.assertRaises(type(failure)):
+                stop_under_load(query, drain.set, 5)

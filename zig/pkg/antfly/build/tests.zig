@@ -4280,7 +4280,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // checkpoint scenario instantiation in the larger cold-split suite.
     const ordinal_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "dense bulk-ingest populates primary ordinal", "ordinal map budget keeps snapshot windows", "projection page cache ordinal prefix", "public HBC timings" },
+        .filters = &.{ "dense bulk-ingest populates primary ordinal", "ordinal map budget keeps snapshot windows", "projection page cache ordinal prefix", "public HBC timings", "ordinal transition recall" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, ordinal_tests, "install-ordinal-lookup-bench", "Install the pinned ordinal lookup fixture", "ordinal-lookup-bench");

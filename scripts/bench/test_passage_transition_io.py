@@ -134,20 +134,24 @@ class PhaseTests(unittest.TestCase):
         rows = [
             {
                 "phase": name,
+                "start_unix_ns": 100 + i * 2,
+                "end_unix_ns": 101 + i * 2,
                 "process_read_bytes": None,
                 "process_written_bytes": None,
                 "duration_ns": 1,
                 "device": {"reads": 1, "writes": 2, "bytes": 512, "written": 1024},
             }
-            for name in [
-                "indexed",
-                "consolidation",
-                "quiet",
-                "idle",
-                "intervention",
-                "reopened",
-                "warm",
-            ]
+            for i, name in enumerate(
+                [
+                    "indexed",
+                    "consolidation",
+                    "quiet",
+                    "idle",
+                    "intervention",
+                    "reopened",
+                    "warm",
+                ]
+            )
         ]
         truth = [{"queries": 4, "matches": 27, "total": 40}]
         result = verify_intervals(rows, truth, 4)
@@ -158,6 +162,13 @@ class PhaseTests(unittest.TestCase):
                 verify_intervals(invalid, truth, 4)
         with self.assertRaises(ValueError):
             verify_intervals(rows, truth, 5)
+        for fields in (
+            {"start_unix_ns": 0},
+            {"start_unix_ns": rows[1]["start_unix_ns"]},
+            {"end_unix_ns": rows[2]["start_unix_ns"] - 1},
+        ):
+            with self.assertRaisesRegex(ValueError, "interval clock"):
+                verify_intervals(rows[:2] + [rows[2] | fields] + rows[3:], truth, 4)
         rows[2]["device"] = None
         with self.assertRaises(ValueError):
             verify_intervals(rows, truth, 4)

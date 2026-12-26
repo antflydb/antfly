@@ -377,42 +377,65 @@ fn cohort(id: usize) ?usize {
     return if (local % 2 == 0) 4 + (local - 3072) / 1024 else null;
 }
 
-// Independent exhaustive reference for the fixed synthetic query. The
-// query norm is a positive constant. Equal scores retain ascending row ID.
-fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
-    return filteredTopTen(rows, cycle, query_id, null);
+// Independent exhaustive reference. The query norm is constant. Visit
+// rows in ID order and keep earlier rows on equal scores.
+const ExactProbe = struct {
+    query: [dims]f32,
+    scores: [10]f64 = @splat(-std.math.inf(f64)),
+    ids: [10]usize = @splat(0),
+
+    fn offer(self: *ExactProbe, id: usize, row: *const [dims]f32, norm: f64) void {
+        var dot: f64 = 0;
+        for (row, self.query) |x, y| dot += @as(f64, x) * y;
+        const score = dot / norm;
+        var pos = self.ids.len - 1;
+        if (score <= self.scores[pos]) return;
+        while (pos > 0 and self.scores[pos - 1] < score) : (pos -= 1) {
+            self.scores[pos] = self.scores[pos - 1];
+            self.ids[pos] = self.ids[pos - 1];
+        }
+        self.scores[pos] = score;
+        self.ids[pos] = id;
+    }
+};
+
+// Generate each row once, regardless of the number of held-out queries.
+// Only query vectors and ten candidates per query survive the iteration.
+fn exhaustive(probes: []ExactProbe, rows: usize, cycle: usize, mixed: bool) void {
+    const stride: usize = if (mixed) predicates.len else 1;
+    for (0..rows) |id| {
+        var q = if (mixed) cohort(id) orelse continue else @as(usize, 0);
+        const row = vector(id, cycle);
+        var squared: f64 = 0;
+        for (row) |x| squared += @as(f64, x) * x;
+        const norm = @sqrt(squared);
+        while (q < probes.len) : (q += stride) probes[q].offer(id, &row, norm);
+    }
 }
 
-fn filteredTopTen(rows: usize, cycle: usize, query_id: usize, group: ?usize) [10]usize {
-    const query = vector(query_id, cycle);
-    var scores: [10]f64 = @splat(-std.math.inf(f64));
-    var ids: [10]usize = undefined;
-    var count: usize = 0;
-    for (0..rows) |id| {
-        if (group != null and cohort(id) != group) continue;
-        const row = vector(id, cycle);
-        var dot: f64 = 0;
-        var norm: f64 = 0;
-        for (row, query) |x, y| {
-            dot += @as(f64, x) * y;
-            norm += @as(f64, x) * x;
-        }
-        const score = dot / @sqrt(norm);
-        var pos = @min(count, scores.len);
-        count += 1;
-        while (pos > 0 and scores[pos - 1] < score) : (pos -= 1) {
-            if (pos < scores.len) {
-                scores[pos] = scores[pos - 1];
-                ids[pos] = ids[pos - 1];
+fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
+    var probes = [_]ExactProbe{.{ .query = vector(query_id, cycle) }};
+    exhaustive(&probes, rows, cycle, false);
+    return probes[0].ids;
+}
+
+test "ordinal transition recall agrees with individual searches for every cohort" {
+    var probes: [2 * predicates.len]ExactProbe = undefined;
+    for ([_]bool{ false, true }) |mixed| {
+        for (&probes, 0..) |*p, q| p.* = .{ .query = vector(period + q, 7) };
+        exhaustive(&probes, period, 7, mixed);
+        for (&probes, 0..) |*p, q| {
+            var single = ExactProbe{ .query = p.query };
+            for (0..period) |id| {
+                if (mixed and cohort(id) != q % predicates.len) continue;
+                const row = vector(id, 7);
+                var squared: f64 = 0;
+                for (row) |x| squared += @as(f64, x) * x;
+                single.offer(id, &row, @sqrt(squared));
             }
-        }
-        if (pos < scores.len) {
-            scores[pos] = score;
-            ids[pos] = id;
+            try std.testing.expectEqualSlices(usize, &single.ids, &p.ids);
         }
     }
-    std.debug.assert(count >= scores.len);
-    return ids;
 }
 
 // Only bind mallinfo2 where the target libc exports it. Its arena
@@ -630,14 +653,17 @@ const Transition = struct {
 
     fn quality(self: Transition, rows: usize, seed: usize) !void {
         if (self.reference.len == 0) return;
+        const probes = try std.heap.page_allocator.alloc(ExactProbe, self.reference.len);
+        defer std.heap.page_allocator.free(probes);
+        for (probes, 0..) |*p, q| p.* = .{ .query = vector(rows + q, seed) };
+        exhaustive(probes, rows, seed, self.mixed);
         var matches: usize = 0;
-        for (self.reference, 0..) |result, q| {
-            const truth = filteredTopTen(rows, seed, rows + q, if (self.mixed) q % predicates.len else null);
+        for (self.reference, probes) |result, *probe| {
             for (result.rows, 0..) |maybe_id, rank| {
                 const id = maybe_id orelse return error.IncompleteDenseFixtureHits;
                 if (id >= rows or std.mem.indexOfScalar(?usize, result.rows[0..rank], id) != null)
                     return error.InvalidDenseFixtureHit;
-                if (std.mem.indexOfScalar(usize, &truth, id) != null) matches += 1;
+                if (std.mem.indexOfScalar(usize, &probe.ids, id) != null) matches += 1;
             }
         }
         std.debug.print("memory_transition_truth {f}\n", .{std.json.fmt(.{

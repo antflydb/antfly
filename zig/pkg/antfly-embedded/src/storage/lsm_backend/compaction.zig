@@ -6658,10 +6658,10 @@ const MergeReadBudget = struct {
 
     fn acquire(backend: anytype, count: usize) MergeReadBudget {
         if (comptime !@hasField(@TypeOf(backend.options), "resource_manager")) return .{};
-        if (count == 0 or !@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS")) return .{};
         const manager = backend.options.resource_manager orelse return .{};
+        if (!manager.lsm_merge_reads or count == 0) return .{};
         const stride = @min(128 * 1024, 1024 * 1024 / count);
-        var credit = manager.reserveWithoutReclaim(.lsm_table_builder_working_set, stride * count) catch return .{};
+        var credit = manager.tryReserveOptional(.lsm_table_builder_working_set, stride * count) orelse return .{};
         const memory = backend.allocator.alloc(u8, stride * count) catch {
             credit.release();
             return .{};
@@ -8694,11 +8694,12 @@ test "persisted merge verifies prefetched compressed blocks individually" {
 }
 
 test "persisted merge read budget respects aggregate limits and releases on allocation failure" {
-    if (!@import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_LSM_MERGE_READS")) return;
     var budgets = resource_manager_mod.Options.defaultBudgets();
     const slice = resource_manager_mod.Slice.lsm_table_builder_working_set;
-    budgets[@backingInt(slice)] = .{ .hard_limit_bytes = 1024 * 1024 };
+    budgets[@backingInt(slice)] = .{ .soft_limit_bytes = 1024 * 1024, .hard_limit_bytes = 2 * 1024 * 1024 };
     var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(std.testing.allocator);
+    manager.lsm_merge_reads = true;
     var backend: PersistedBoundsTestBackend = .{ .allocator = std.testing.allocator, .storage = null };
     backend.options.resource_manager = &manager;
     {
@@ -8709,6 +8710,7 @@ test "persisted merge read budget respects aggregate limits and releases on allo
         var declined = MergeReadBudget.acquire(&backend, 1);
         defer declined.deinit(backend.allocator);
         try std.testing.expectEqual(0, declined.memory.len);
+        try std.testing.expectEqual(0, manager.sliceStats(slice).soft_limit_events);
     }
     try std.testing.expectEqual(0, manager.sliceStats(slice).used_bytes);
     var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });

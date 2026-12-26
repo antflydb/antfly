@@ -264,9 +264,11 @@ python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench
   ordinal_fill ordinal_expand ordinal_control
 ```
 
-The first case clears inherited ordinal overrides. The subsequent cases
-add expanded windows, first fill, the three-position cursor and the
-bounded prefix in succession. All five use the same collection settings.
+All five cases clear inherited ordinal overrides and enable snapshot
+ranges and windows. The control explicitly disables all four treatments.
+The subsequent cases add expanded windows, first fill, the three-position
+cursor and the bounded prefix in succession. The third case matches the
+Linux defaults. All five use the same collection settings.
 The test-only slot mask scales the placement of ordinal mappings while
 leaving file pages, page size, memory accounting and eviction intact.
 Omit `--mapping-slots` to use the real cache capacity. The allowed override
@@ -1398,11 +1400,13 @@ snapshot with its own uncached mapping reads.
 Both tenants continue searching while the second table acknowledges a
 different document version and vector at `sync_level=write` before each
 restart. A stop requires a clean exit and the close milestones for both
-owners. The fixture accepts transport disconnects only after initiating
-shutdown. It checks every successful response through drain. Each restart
+owners. Each reader completes one search and sends a second request before
+shutdown can start. The fixture accepts transport disconnects only after
+initiating shutdown. It checks every successful response through drain. Each restart
 must return the acknowledged document and rank its vector first. It also
 repeats all 16 ordered top tens on the unchanged tenant table with ordinal
-ranges disabled and requires positive lookup counts with zero cache hits.
+ranges disabled and requires positive point lookup counts with zero cache
+hits, window lookups or cursor reads on every control query.
 
 The snapshot route in a profile identifies the reader. The same reader can
 choose exhaustive scoring for one probe and HBC for the next. Each wave
