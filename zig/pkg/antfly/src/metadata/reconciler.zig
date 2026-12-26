@@ -1318,14 +1318,8 @@ pub const Reconciler = struct {
                 // still need fresh placement evidence, admission and cooldown.
                 const boundary = if (partitioned) tenant_plan.cut(range.start_key, range.end_key orelse "") else null;
                 if (boundary == null and (self.config.max_shard_size_bytes == 0 or status.disk_bytes <= self.config.max_shard_size_bytes)) continue;
-                // QuePaxa source preparation and destination bootstrap both
-                // reject coordinated integrity handoff. An admitted transition
-                // would fence the table without a voter able to prepare it.
-                if (self.config.automatic_transition_backend == .quepaxa) {
-                    const integrity = @import("relational_topology_admission.zig");
-                    if (try integrity.coordinated(self.alloc, table.schema_json) or
-                        try integrity.coordinated(self.alloc, table.read_schema_json)) break;
-                }
+                // The shared transition preparation checks the integrity
+                // decoder floor and binds a quiescent handoff before admission.
                 if (guard) |g| {
                     if (!try g.allows(table.table_id)) continue :table_loop;
                     guard = null;
@@ -7481,16 +7475,18 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
 
     const original_report = reports[count - 1];
     var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
-    // Even a full roster with the Raft handoff decoder cannot perform
-    // coordinated integrity handoff through QuePaxa's split commands.
     for (&voters) |*store| {
         store.reporter_incarnation = 1;
         store.relational_topology_protocol_version = table_manager.relational_topology_protocol_version;
     }
-    const Case = enum { stale, wrong_roster, original, replacement, unversioned, unique, foreign };
-    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned, .unique, .foreign }) |case| {
+    const Case = enum { stale, wrong_roster, original, replacement, unversioned, unique, foreign, legacy_decoder };
+    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned, .unique, .foreign, .legacy_decoder }) |case| {
+        const last_voter = &voters[count - 1];
+        if (case == .legacy_decoder) last_voter.relational_topology_protocol_version = 0;
+        defer last_voter.relational_topology_protocol_version = table_manager.relational_topology_protocol_version;
+        defer tables[0].schema_json = "";
         tables[0].schema_json = switch (case) {
-            .unique => "{\"unique_constraints\":[{\"name\":\"pk\"}]}",
+            .unique, .legacy_decoder => "{\"unique_constraints\":[{\"name\":\"pk\"}]}",
             .foreign => "{\"foreign_keys\":[{\"name\":\"fk\"}]}",
             else => "",
         };
@@ -7506,7 +7502,7 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         switch (case) {
             .stale => reports[count - 1].updated_at_millis = now_ms -| 120_000,
             .wrong_roster => reports[count - 1].voter_set_fingerprint = table_manager.voterSetFingerprint(&wrong_roster, null),
-            .original, .replacement, .unversioned, .unique, .foreign => {},
+            .original, .replacement, .unversioned, .unique, .foreign, .legacy_decoder => {},
         }
         var manager = table_manager.TableManager.init(a);
         defer manager.deinit();
@@ -7532,9 +7528,11 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
             }},
         });
         defer plan.deinit(a);
-        const expected = case == .original or case == .replacement;
+        const coordinated = case == .unique or case == .foreign;
+        const expected = case == .original or case == .replacement or coordinated;
         try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+        if (coordinated) try std.testing.expectEqual(.distributed_quiescent_v1, plan.split_admissions[0].record.table_contract.integrity_protocol);
     }
 
     // A forced scan must observe this exact request from every placed voter.

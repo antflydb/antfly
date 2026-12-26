@@ -1507,6 +1507,16 @@ Raft's destination checkpoint activates the split decoder floor before
 publication, while every voter can confirm support.
 [Automatic split recovery test](../../e2e/antfly/test_backup_restore.py)
 
+Automatic splits of tables with unique constraints or foreign keys use
+the shared `distributed_quiescent_v1` handoff. Admission requires every
+data store to advertise the coordinated integrity protocol and rejects
+an in-progress schema migration. The source fences new mutations and
+drains transactions before the destination imports the baseline.
+The [relational split scenarios](../../e2e/antfly/test_relational_integrity_recovery.py)
+restart a cold majority and check uniqueness across the new boundary,
+claim reuse after deletion, and cascading deletes for references on
+both sides of a child split.
+
 A published restore retains its bootstrap identity. Split planning checks
 the published owner against the current placement. The first split prepare
 can initialize missing projection bounds from the ordered owner descriptor.

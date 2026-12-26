@@ -173,7 +173,20 @@ pub const Reconciler = struct {
 
 pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
     if (planner.config.disable_shard_alloc or !planner.config.hasRangeWork()) return;
-    _ = try planRanges(group, work, client, planner, null);
+    // Decoder enrollment itself advances the prefix. Store reports can
+    // also race the readiness and median probes on every periodic tick.
+    // Rebuild the plan from scratch on a proven conflict. Publication
+    // still requires the same work token and the newly observed cut.
+    for (0..4) |attempt| {
+        _ = planRanges(group, work, client, planner, null) catch |err| switch (err) {
+            error.PrefixChanged => continue,
+            else => return err,
+        };
+        if (attempt != 0)
+            std.log.debug("QuePaxa automatic range scan replanned after catalog changes retries={d}", .{attempt});
+        return;
+    }
+    return error.PrefixChanged;
 }
 
 pub const ForcedScan = struct { cut: ReadCut, request_id: u128 };

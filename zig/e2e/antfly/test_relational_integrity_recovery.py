@@ -1463,7 +1463,11 @@ def _submit_ddl_when_admitted(session, base, statement):
 
 
 @backups._replication_backends(
-    auth_enabled=True, repair_placements=True, default_shards_per_table=1
+    auth_enabled=True,
+    repair_placements=True,
+    default_shards_per_table=1,
+    # A successor cannot seal the existing group without protected transfer.
+    protect_quepaxa_replica=True,
 )
 @pytest.mark.usefixtures("policy_credentials")
 def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_cluster):
