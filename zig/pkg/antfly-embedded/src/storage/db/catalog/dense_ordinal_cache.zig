@@ -87,6 +87,16 @@ fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool
             _ = try self.tryPutLocked(alloc, key, value);
         }
 
+        // A batch holds its stripes throughout publication. After a failed
+        // rehash there, only replacements can affect the existing table.
+        pub fn putBatchLocked(self: *Self, alloc: std.mem.Allocator, key: Key, value: Value, refused: *u16) !void {
+            if (refused.* != 0 and refused.* & stripeBit(key) != 0) {
+                if (self.stripe(key).values.getPtr(key)) |ptr| ptr.* = value;
+                return;
+            }
+            if (!try self.tryPutLocked(alloc, key, value)) refused.* |= stripeBit(key);
+        }
+
         // Return false only for a budget refusal. Cold readers can then
         // bypass the rest of this stripe for the current request. Writers
         // still visit every key to replace already-cached values.

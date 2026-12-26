@@ -23988,11 +23988,6 @@ pub const IndexManager = struct {
         ordinal: ?doc_identity.DocOrdinal = null,
     };
 
-    const DenseOrdinalVectorCacheUpdate = struct {
-        ordinal: doc_identity.DocOrdinal,
-        vector_id: u64,
-    };
-
     pub fn applyDenseEmbeddingWrites(self: *IndexManager, store: *docstore_mod.DocStore, writes: []const mapper.DenseEmbeddingWrite) !void {
         return try self.applyDenseEmbeddingWritesWithOptions(store, writes, .{});
     }
@@ -34435,16 +34430,6 @@ pub const IndexManager = struct {
         return true;
     }
 
-    fn commitDenseVectorMappingsTxn(self: *IndexManager, txn: anytype, index_name: []const u8, pending: []const PendingDenseVectorMapping) !void {
-        for (pending) |mapping| {
-            if (mapping.ordinal) |ordinal| {
-                try self.writeDenseVectorMappingTxnWithOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, ordinal);
-            } else {
-                try self.writeDenseVectorMappingTxn(txn, index_name, mapping.doc_key, mapping.parent_doc_key, mapping.vector_id, mapping.vector_fingerprint);
-            }
-        }
-    }
-
     const DenseReplayKey = struct {
         index_name: []const u8,
         doc_key: []const u8,
@@ -34514,15 +34499,17 @@ pub const IndexManager = struct {
         txn: anytype,
         entry: *DenseIndex,
         index_name: []const u8,
-        pending: []const PendingDenseVectorMapping,
+        pending: []PendingDenseVectorMapping,
     ) !void {
         errdefer self.rollbackPendingDenseVectors(entry, pending);
-        const cache_updates = if (!entry.memberBacked() and entry.embedding_names.len == 0)
-            try self.collectDenseOrdinalVectorCacheUpdatesTxn(self.alloc, txn, pending)
-        else
-            &.{};
-        defer self.alloc.free(cache_updates);
-        try self.commitDenseVectorMappingsTxn(txn, index_name, pending);
+        // Resolve each identity once. Keep the proof on the pending row
+        // through commit so publication needs no second lookup or buffer.
+        for (pending) |*mapping| {
+            if (mapping.ordinal == null) {
+                mapping.ordinal = try doc_identity.lookupOrdinalTxn(self.alloc, txn, mapping.parent_doc_key orelse mapping.doc_key);
+            }
+            try self.writeDenseVectorMappingTxnOptionalOrdinal(txn, index_name, mapping.doc_key, mapping.vector_id, mapping.vector_fingerprint, mapping.ordinal);
+        }
         const trace_scope = wal_trace.scope(.hbc_metadata_commit);
         defer trace_scope.end();
         batch.commit() catch |err| {
@@ -34531,43 +34518,35 @@ pub const IndexManager = struct {
             }
             return err;
         };
-        applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, cache_updates);
-    }
-
-    fn collectDenseOrdinalVectorCacheUpdatesTxn(
-        self: *IndexManager,
-        alloc: Allocator,
-        txn: anytype,
-        pending: []const PendingDenseVectorMapping,
-    ) ![]DenseOrdinalVectorCacheUpdate {
-        const mutable_txn = txn;
-        var updates = std.ArrayListUnmanaged(DenseOrdinalVectorCacheUpdate).empty;
-        errdefer updates.deinit(alloc);
-        for (pending) |mapping| {
-            const ordinal = mapping.ordinal orelse blk: {
-                const ordinal_doc_key = mapping.parent_doc_key orelse mapping.doc_key;
-                break :blk (try doc_identity.lookupOrdinalTxn(self.alloc, mutable_txn, ordinal_doc_key)) orelse continue;
-            };
-            try updates.append(alloc, .{
-                .ordinal = ordinal,
-                .vector_id = mapping.vector_id,
-            });
-        }
-        return try updates.toOwnedSlice(alloc);
+        if (!entry.memberBacked() and entry.embedding_names.len == 0)
+            applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, pending);
     }
 
     fn applyDenseOrdinalVectorCacheUpdates(
         alloc: Allocator,
         entry: *DenseIndex,
-        updates: []const DenseOrdinalVectorCacheUpdate,
+        updates: []const PendingDenseVectorMapping,
     ) void {
         if (updates.len == 0) return;
+        if (!entry.ordinal_vector_ids.enabled() and !entry.vector_ordinals.enabled()) {
+            // A prepared filter still needs the mapping revision. With
+            // admission disabled, there are no table mutations to guard.
+            for (updates) |*update| {
+                if (update.ordinal == null) continue;
+                entry.ordinal_vector_ids.invalidate();
+                entry.vector_ordinals.invalidate();
+                break;
+            }
+            return;
+        }
         publish: {
             var forward: u16 = 0;
-            for (updates) |update| {
-                forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(update.ordinal);
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(ordinal);
                 if (forward == 0xffff) break;
             }
+            if (forward == 0) return;
             entry.ordinal_vector_ids.lockMask(forward, true);
             defer entry.ordinal_vector_ids.unlockMask(forward, true);
             const reverse = &entry.vector_ordinals.stripes[0];
@@ -34575,14 +34554,18 @@ pub const IndexManager = struct {
             defer reverse.gate.unlockExclusive();
             entry.ordinal_vector_ids.invalidate();
             entry.vector_ordinals.invalidate();
-            for (updates) |update| {
-                entry.ordinal_vector_ids.putLocked(alloc, update.ordinal, update.vector_id) catch break;
-                entry.vector_ordinals.putLocked(alloc, update.vector_id, update.ordinal) catch break;
+            var refused_forward: u16 = 0;
+            var refused_reverse: u16 = 0;
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                entry.ordinal_vector_ids.putBatchLocked(alloc, ordinal, update.vector_id, &refused_forward) catch break;
+                entry.vector_ordinals.putBatchLocked(alloc, update.vector_id, ordinal, &refused_reverse) catch break;
             } else break :publish;
             // The transaction committed. Invalidate every affected key before
             // releasing either direction, including entries after the failure.
-            for (updates) |update| {
-                _ = entry.ordinal_vector_ids.stripe(update.ordinal).values.remove(update.ordinal);
+            for (updates) |*update| {
+                const ordinal = update.ordinal orelse continue;
+                _ = entry.ordinal_vector_ids.stripe(ordinal).values.remove(ordinal);
                 _ = reverse.values.remove(update.vector_id);
             }
             return;
@@ -44470,6 +44453,48 @@ fn sortDenseOrdinalProbes(keys: [][]const u8, ordinals: []doc_identity.DocOrdina
     std.sort.pdqContext(0, keys.len, Context{ .keys = keys, .ordinals = ordinals });
 }
 
+test "ordinal map budget bounds batch retries while publishing replacements" {
+    const alloc = std.testing.allocator;
+    var apply_mutex = std.atomic.Mutex.unlocked;
+    var entry = IndexManager.DenseIndex{
+        .apply_mutex = &apply_mutex,
+        .config = .{ .name = "dense", .kind = .dense_vector, .config_json = "{}" },
+        .field_name = @constCast("embedding"),
+        .dims = 2,
+        .metric = .l2_squared,
+        .external = false,
+        .chunk_name = null,
+        .embedding_name = null,
+        .index = undefined,
+    };
+    const forward = &entry.ordinal_vector_ids;
+    const reverse = &entry.vector_ordinals;
+    defer forward.deinit(alloc);
+    defer reverse.deinit(alloc);
+
+    // Fill a table in each direction, then deny the next rehash.
+    var i: u32 = 1;
+    while (i == 1 or forward.stripe(1).values.available != 0) : (i += 1)
+        try forward.put(alloc, i, i);
+    i = 1;
+    while (i == 1 or reverse.stripe(1).values.available != 0) : (i += 1)
+        try reverse.put(alloc, i, i);
+    forward.local.limit = forward.local.total.load(.monotonic);
+    reverse.local.limit = reverse.local.total.load(.monotonic);
+    IndexManager.applyDenseOrdinalVectorCacheUpdates(alloc, &entry, &.{
+        .{ .doc_key = "u", .ordinal = 128, .vector_id = 128 },
+        .{ .doc_key = "v", .ordinal = 129, .vector_id = 129 },
+        .{ .doc_key = "a", .ordinal = 1, .vector_id = 2 },
+        .{ .doc_key = "b", .ordinal = 2, .vector_id = 1 },
+    });
+    try std.testing.expectEqual(2, forward.get(1).?);
+    try std.testing.expectEqual(1, reverse.get(2).?);
+    try std.testing.expectEqual(1, forward.get(2).?);
+    try std.testing.expectEqual(2, reverse.get(1).?);
+    try std.testing.expectEqual(1, forward.local.bypasses.load(.monotonic));
+    try std.testing.expectEqual(1, reverse.local.bypasses.load(.monotonic));
+}
+
 test "ordinal map budget keeps mixed current and legacy probes bounded and distinct" {
     const alloc = std.testing.allocator;
     const count = dense_ordinal_probe_batch * 2 + 4;
@@ -51473,7 +51498,7 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     entry.vector_ordinals = .{};
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     IndexManager.applyDenseOrdinalVectorCacheUpdates(failing.allocator(), entry, &.{
-        .{ .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
+        .{ .doc_key = "doc:a", .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
     });
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(@as(?u64, null), entry.ordinal_vector_ids.get(1));
@@ -51563,6 +51588,14 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     entry.vector_ordinals.deinit(alloc);
     entry.ordinal_vector_ids = .{ .local = .{ .limit = 0 } };
     entry.vector_ordinals = .{ .local = .{ .limit = 0 } };
+    // Prepared filters compare revisions even without a resident map.
+    const uncached_epoch = entry.ordinal_vector_ids.revision();
+    IndexManager.applyDenseOrdinalVectorCacheUpdates(alloc, entry, &.{
+        .{ .doc_key = "doc:a", .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
+    });
+    try std.testing.expect(entry.ordinal_vector_ids.revision() != uncached_epoch);
+    try std.testing.expectEqual(0, entry.ordinal_vector_ids.local.bypasses.load(.monotonic));
+    try std.testing.expectEqual(0, entry.vector_ordinals.local.bypasses.load(.monotonic));
     try Concurrent.check(&manager, &store);
     try std.testing.expectEqual(0, entry.ordinal_vector_ids.count());
     try std.testing.expectEqual(0, entry.vector_ordinals.count());
@@ -53916,6 +53949,7 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     const Shared = struct {
         commits: usize = 0,
         puts: usize = 0,
+        lookups: usize = 0,
         fail_lookup: bool = false,
     };
 
@@ -53927,6 +53961,7 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
             return error.CommitFailed;
         }
         pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            self.shared.lookups += 1;
             if (self.shared.fail_lookup) return error.LookupFailed;
             return error.NotFound;
         }
@@ -53938,25 +53973,16 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
 
     var shared = Shared{};
     var batch = MockBatch{ .shared = &shared };
+    var pending = [_]IndexManager.PendingDenseVectorMapping{.{ .doc_key = "doc:rollback", .vector_id = 1 }};
 
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{
-                .{
-                    .doc_key = "doc:rollback",
-                    .vector_id = 1,
-                },
-            },
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
 
     try std.testing.expectEqual(@as(usize, 1), shared.commits);
     try std.testing.expectEqual(@as(usize, 2), shared.puts);
+    try std.testing.expectEqual(@as(usize, 1), shared.lookups);
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
     try std.testing.expect(entry.index.experimentalPostingMutationCaptureActive());
     entry.index.cancelExperimentalPostingMutationCapture();
@@ -53965,20 +53991,15 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     defer if (metadata) |value| alloc.free(value);
     try std.testing.expect(metadata == null);
 
-    // A failure preparing the ordinal cache is also before the commit.
+    // An identity read failure must still roll back before the commit.
     try entry.index.batchInsertWithMetadata(&.{.{
         .vector_id = 3,
         .vector = &[_]f32{ 1.0, 2.0, 3.0 },
         .metadata = "doc:ordinal-failure",
     }});
     shared = .{ .fail_lookup = true };
-    try std.testing.expectError(error.LookupFailed, manager.commitDenseVectorMappingsWithRollback(
-        &batch,
-        &batch,
-        entry,
-        "dv_v1",
-        &.{.{ .doc_key = "doc:ordinal-failure", .vector_id = 3 }},
-    ));
+    pending[0] = .{ .doc_key = "doc:ordinal-failure", .vector_id = 3 };
+    try std.testing.expectError(error.LookupFailed, manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending));
     try std.testing.expectEqual(@as(usize, 0), shared.puts);
     try std.testing.expectEqual(@as(usize, 0), shared.commits);
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
@@ -53998,18 +54019,10 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
         },
     });
     shared = .{};
+    pending[0] = .{ .doc_key = "doc:base-less-candidate", .vector_id = 2 };
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{.{
-                .doc_key = "doc:base-less-candidate",
-                .vector_id = 2,
-            }},
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
     entry.index.cancelExperimentalPostingMutationCapture();
@@ -54041,20 +54054,10 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     });
 
     shared = .{};
+    pending[0] = .{ .doc_key = "doc:captured", .vector_id = 2 };
     try std.testing.expectError(
         error.CommitFailed,
-        manager.commitDenseVectorMappingsWithRollback(
-            &batch,
-            &batch,
-            entry,
-            "dv_v1",
-            &.{
-                .{
-                    .doc_key = "doc:captured",
-                    .vector_id = 2,
-                },
-            },
-        ),
+        manager.commitDenseVectorMappingsWithRollback(&batch, &batch, entry, "dv_v1", &pending),
     );
     try std.testing.expect(entry.index.experimentalPostingMutationCaptureActive());
     try std.testing.expectEqual(@as(u64, 2), entry.index.stats().active_count);
