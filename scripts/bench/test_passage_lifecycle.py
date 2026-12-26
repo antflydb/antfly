@@ -357,6 +357,16 @@ class ProbeTest(unittest.TestCase):
         writing, full, release = Event(), Event(), Event()
 
         class Probes(LifecycleProbes):
+            def run_schedule(self, stop, read, arrival):
+                import time
+
+                # Saturate the client inside the measured write window.
+                # Preflight slots can otherwise block after dispatch but
+                # have arrival times outside the window under CPU pressure.
+                if not writing.wait(3):
+                    raise TimeoutError("no write dispatch")
+                super().run_schedule(stop, read, time.monotonic())
+
             def record(self, probe, **fields):
                 event = super().record(probe, **fields)
                 if probe == "active_skipped" and fields["reason"] == "client_limit":
@@ -396,7 +406,7 @@ class ProbeTest(unittest.TestCase):
         window = result["scheduled_write_window"]
         self.assertGreaterEqual(window["skipped"], 1)
         self.assertFalse(window["passed"])
-        self.assertGreaterEqual(window["successful"], 7)
+        self.assertGreaterEqual(window["successful"], 8)
         self.assertEqual(window["arrivals"], window["successful"] + window["skipped"])
         self.assertLessEqual(window["p95_s"], window["max_s"])
         self.assertFalse(result["active_verified"])
