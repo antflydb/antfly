@@ -94,15 +94,46 @@ test "DiffusionGemma resident video checks image attachments before projector ad
     }
 }
 
-test "DiffusionGemma resident video checks the real projector and MP4 before inference" {
+/// The store directory the DiffusionGemma checkpoint tests read when the
+/// environment names no file, so a gate host that holds the checkpoint runs
+/// them instead of skipping.
+const test_store_model = ".antfly/inference/models/google/diffusiongemma-26B-A4B-it-bf16-gguf";
+
+/// `ANTFLY_DIFFUSIONGEMMA_VISION_GGUF`, else the store's projector (a GGUF
+/// with `mmproj` in its name), else null.
+pub fn testProjectorPath(a: std.mem.Allocator) !?[]u8 {
     const env = @import("antfly_platform").env;
-    const vision = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.SkipZigTest;
-    const clip_path = env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
+    if (env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF")) |path| return try a.dupe(u8, path);
+    const home = env.getenv("HOME") orelse return null;
+    const dir_path = try std.fs.path.join(a, &.{ home, test_store_model });
+    defer a.free(dir_path);
+    var dir = std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (std.mem.endsWith(u8, entry.name, ".gguf") and std.mem.indexOf(u8, entry.name, "mmproj") != null)
+            return try std.fs.path.join(a, &.{ dir_path, entry.name });
+    }
+    return null;
+}
+
+/// `ANTFLY_GEMMA4_VIDEO_TEST_CLIP`, else a committed four-second 256 x 256
+/// H.264 clip at one frame a second showing 1, 2, 3, 4.
+fn testClip(a: std.mem.Allocator) ![]u8 {
+    const path = @import("antfly_platform").env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse
+        return a.dupe(u8, @embedFile("../testdata/video/counting-1fps-4s.mp4"));
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+}
+
+test "DiffusionGemma resident video checks the real projector and MP4 before inference" {
     const a = std.testing.allocator;
+    const vision = (try testProjectorPath(a)) orelse return error.SkipZigTest;
+    defer a.free(vision);
     const source = try projector_mod.ProjectorStore.openDiffusion(a, vision);
     defer source.close();
     source.gguf.tensorStore().preserveFileCacheOnDeinit();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
+    const bytes = try testClip(a);
     defer a.free(bytes);
     const ordinary = try media.videoPlan(source, .metal);
     const mps_plan = try media.videoPlan(source, .metal_mps);
@@ -134,17 +165,16 @@ test "DiffusionGemma resident video checks the Metal projector weight lookup lif
 test "DiffusionGemma resident Metal projects the real video clip from its separate checkpoint" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-    const env = @import("antfly_platform").env;
-    const vision = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.SkipZigTest;
-    const clip_path = env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    const vision = (try testProjectorPath(a)) orelse return error.SkipZigTest;
+    defer a.free(vision);
     var device = try Runtime(.metal).initDevice(a);
     defer device.deinit(a);
     const cb = device.computeBackend();
     const source = try projector_mod.ProjectorStore.openDiffusion(a, vision);
     defer source.close();
     source.gguf.tensorStore().preserveFileCacheOnDeinit();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
+    const bytes = try testClip(a);
     defer a.free(bytes);
     var clip = try video_pipeline.encode(&cb, .{}, a, source, bytes);
     defer clip.deinit();

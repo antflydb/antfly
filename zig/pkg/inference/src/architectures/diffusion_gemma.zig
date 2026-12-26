@@ -3144,6 +3144,38 @@ fn projectFixtureImage(cb: *const ops.ComputeBackend, allocator: std.mem.Allocat
     return vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
 }
 
+test "DiffusionGemma projects the committed invoice and counting clip on the device" {
+    const allocator = std.testing.allocator;
+    const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
+    defer allocator.free(projector);
+    try checkOnDevice(projector, projectCommittedMedia);
+}
+
+/// Shapes and timestamps the checkpoint's processor gives these inputs: 270
+/// rows for the 1,200 x 360 invoice, four 64-row frames at whole seconds for
+/// the 256 x 256 clip. Values are checked finite; agreement with the
+/// checkpoint is the fixture tests' job.
+fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const vision = @import("gemma4_projector.zig");
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
+    defer store.close();
+    var image = try vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{@embedFile("../models/testdata/lightonocr3/invoice.png")}, .torchvision_bicubic);
+    defer image.deinit();
+    try std.testing.expectEqualSlices(usize, &.{270}, image.tokens_per_image);
+    try std.testing.expectEqual(@as(usize, 2816), image.hidden_size);
+    try std.testing.expectEqual(@as(usize, 270 * 2816), image.embeddings.len);
+    for (image.embeddings) |v| try std.testing.expect(std.math.isFinite(v));
+    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, @embedFile("../testdata/video/counting-1fps-4s.mp4"));
+    defer video.deinit();
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1_000_000, 2_000_000, 3_000_000 }, video.timestamps_us);
+    try std.testing.expectEqualSlices(usize, &.{ 64, 64, 64, 64 }, video.images.tokens_per_image);
+    const data = try cb.toFloat32(video.images.embeddings, allocator);
+    defer allocator.free(data);
+    try std.testing.expectEqual(@as(usize, 4 * 64 * 2816), data.len);
+    for (data) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
 test "DiffusionGemma image conditioned first refinement" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_IMAGE_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareInvoiceRefinement);
