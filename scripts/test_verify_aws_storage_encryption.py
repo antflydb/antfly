@@ -1193,6 +1193,24 @@ class AwsEncryptionTest(unittest.TestCase):
                 )
                 self.assertEqual(main(argv + ["--tls-policy", "require_mlkem1024"]), 1)
                 self.assertEqual(main(argv + ["--writer-principal", " "]), 1)
+            # Log rotation can split a retry and a conflicting record across
+            # files. Neither ordering should produce a successful CLI report.
+            other_log = Path(temp) / "other.json"
+            attempt = dict(pinned, eventID="range")
+            other_log.write_text(
+                json.dumps({"Records": [dict(attempt, eventName="HeadObject")]})
+            )
+            log.write_bytes(
+                gzip.compress(
+                    json.dumps({"Records": [write, pinned, attempt]}).encode()
+                )
+            )
+            for first, second in ((log, other_log), (other_log, log)):
+                args = [*argv[:-1], str(first), "--cloudtrail-log", str(second)]
+                with patch("builtins.print") as output:
+                    self.assertEqual(main(args), 1)
+                    output.assert_called_once()
+                    self.assertIn("conflicting CloudTrail", output.call_args.args[0])
         # A successful single PUT can follow a failed multipart upload.
         abandoned = event("UploadPart", ("abandoned", writer[1]), "x25519")
         abandoned["requestParameters"].update(uploadId="old", partNumber=1)
@@ -1221,6 +1239,14 @@ class AwsEncryptionTest(unittest.TestCase):
         )
         self.assertEqual(verified[0]["version"], "v/1+")
         for attempt in (retry, ranged):
+            other = {**other_key, "eventID": attempt["eventID"]}
+            for pair in ((other, attempt), (attempt, other)):
+                with self.assertRaisesRegex(
+                    VerificationError, "conflicting CloudTrail"
+                ):
+                    check(write, pinned, *pair)
+            # A repeated ID outside the drill does not affect its evidence.
+            self.assertEqual(check(write, read, other, other), result)
             with self.subTest(attempt=attempt["eventID"]):
                 with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
                     check(
@@ -1330,6 +1356,10 @@ class AwsEncryptionTest(unittest.TestCase):
             [(part["part_number"], part["succeeded"]) for part in result["parts"]],
             [(1, True), (2, True), (2, False)],
         )
+        other = {**first, "eventName": "HeadObject"}
+        for pair in ((other, first), (first, other)):
+            with self.assertRaisesRegex(VerificationError, "conflicting CloudTrail"):
+                check(*pair, second)
         create = event("CreateMultipartUpload", "create", writer[1])
         finish_retry = {**complete, "eventID": "retry", "errorCode": "SlowDown"}
         another_read = {**read, "eventID": "second-read"}

@@ -124,6 +124,10 @@ def verify_s3_tls(
         if not upload_id or not 1 <= part_count <= 10_000:
             raise VerificationError("expected an upload ID and 1 to 10000 parts")
     selected = {}
+    # Retry and part IDs become known only as we encounter scoped events.
+    # Remember just the IDs of earlier out-of-scope records so changing
+    # log order cannot hide a conflict with a later transfer.
+    unscoped_ids = set()
     part_ids = set()
     additional_attempts = {}
     # Drill keys are unique. Include all observed transfers by the named
@@ -181,14 +185,18 @@ def verify_s3_tls(
             event_id in event_ids
             or is_part
             or is_scoped_part
-            or event_id in part_ids
             or event_id in additional_attempts
+            or event_id in selected
         ):
-            if event_id in selected and selected[event_id] != event:
+            if event_id in unscoped_ids or (
+                event_id in selected and selected[event_id] != event
+            ):
                 raise VerificationError(
                     "conflicting CloudTrail records for an S3 event ID"
                 )
             selected[event_id] = event
+        elif event_id:
+            unscoped_ids.add(event_id)
 
     def verify_event(operation, event_id, principal, *, allow_failed_attempt=False):
         label = f"S3 {operation} event"

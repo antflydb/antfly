@@ -427,7 +427,10 @@ every matching read, including range requests and retries, must select
 the retained version. Use a fresh object key and supply logs for all
 attempts by the drill principals. The report lists additional attempts
 separately. Parts from an earlier upload get a TLS check but cannot
-satisfy the selected upload's part count.
+satisfy the selected upload's part count. Repeat `--cloudtrail-log` for
+each JSON or gzip file. The verifier accepts identical duplicate events
+and rejects conflicting records that share a transfer event ID across
+files, regardless of input order.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 ### Restoring a retained portable backup
