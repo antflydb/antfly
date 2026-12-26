@@ -88,15 +88,22 @@ const Diagnostics = struct {
     enabled: bool,
     device: ?[]const u8,
     io: std.Io,
+    io_stat: []const u8 = "/sys/fs/cgroup/io.stat",
 
     // Only the explicit synthetic cold-exact mode drops the caller's
     // synced training file. Ordinary geometry diagnostics never evict.
     cold_exact: ?ColdInput = null,
 
+    fn buildBaseline(self: Diagnostics) !?ColdInput.bio.Device {
+        // io.max may expose a device-only row until the first charged I/O.
+        // All samples after the opening boundary require real counters.
+        const dev = self.device orelse return null;
+        return try ColdInput.bio.Device.baselineFile(self.io, self.io_stat, dev);
+    }
+
     fn sample(self: Diagnostics) !?ColdInput.bio.Device {
         const dev = self.device orelse return null;
-        if (comptime @import("builtin").os.tag != .linux) return error.RequiresLinux;
-        return try ColdInput.bio.Device.sampleFile(self.io, "/sys/fs/cgroup/io.stat", dev);
+        return try ColdInput.bio.Device.sampleFile(self.io, self.io_stat, dev);
     }
 
     fn ioReport(self: Diagnostics, name: []const u8, before: ?ColdInput.bio.Device) !void {
@@ -141,6 +148,22 @@ const Diagnostics = struct {
         std.debug.print("geometry stage={s} {f}\n", .{ stage, std.json.fmt(info, .{}) });
     }
 };
+
+test "HBC geometry accepts a fresh cgroup only at build start" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/io.stat", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const diag = Diagnostics{ .enabled = true, .io = io, .device = "253:16", .io_stat = path };
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:16\n" });
+    const initial = (try diag.buildBaseline()).?;
+    try std.testing.expectError(error.UnaccountedBenchmarkDevice, diag.sample());
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:16 rios=3 rbytes=4096 wios=1 wbytes=512\n" });
+    const current = (try diag.sample()).?;
+    try std.testing.expectEqual(current, try current.difference(initial));
+    try std.testing.expectEqual(current, (try diag.buildBaseline()).?);
+}
 
 // Sample outside the query timer. Cgroup charges can be delayed or include
 // concurrent work, so report distributions as observations, never per-file
@@ -478,6 +501,7 @@ pub fn main(init: std.process.Init) !void {
         .device = init.environ_map.get("ANTFLY_BENCH_GEOMETRY_DEVICE"),
         .io = io,
     };
+    if (@import("builtin").os.tag != .linux and diag.device != null) return error.RequiresLinux;
     const file = try dir.openFile(io, args[1], .{});
     defer file.close(io);
     const size = try file.length(io);
@@ -515,7 +539,7 @@ pub fn main(init: std.process.Init) !void {
         return tiered(arena, .{ .values = &.{}, .dims = dims, .count = count, .file = file, .io = io, .loads = &loads }, queries, truth, unit, width, args[7], &budget, cold, resume_index, interrupt, diag, if (mode == .geometric) record else 0, arrival);
     }
     const initial = try ColdInput.begin(cold);
-    const io_start = try diag.sample();
+    const io_start = try diag.buildBaseline();
     const start = now();
     for (segments, 0..) |*seg, i| {
         const first = i * span;
@@ -873,7 +897,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     }
     var monitor = Monitor{ .service = &service, .queries = queries, .width = width };
     const initial = try ColdInput.begin(cold);
-    const io_start = try diag.sample();
+    const io_start = try diag.buildBaseline();
     const start = now();
     if (recovered_rows == source.count and service.live.layout.len == 1) host.completed_ns = start;
     const merger = try std.Thread.spawn(.{}, Service.run, .{&service});
@@ -891,6 +915,8 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     var policy = runs.Policy{ .target = unit, .streaming = resume_index or single };
     var appends: usize = 0;
     var through = recovered_rows;
+    var captured: ?Service.View = null;
+    defer if (captured) |*view| view.release(&host);
     while (through < source.count) {
         const state = try service.waitForSlot();
         const from = state.through;
@@ -900,16 +926,17 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
         const span = runs.Span{ .start = from, .end = @min(from + unit, source.count), .generation = 0 };
         const value = try host.build(span, &.{}, &service.stopping);
         errdefer host.release(value);
-        try service.publish(value, span, epoch, null);
+        if (record != 0 and span.end == source.count) {
+            captured = try service.appendAndPin(value, span, epoch);
+        } else try service.publish(value, span, epoch, null);
         if (appends == 0) std.debug.print("first_segment through={} ready_ns={}\n", .{ span.end, now() - start });
         through = span.end;
         appends += 1;
     }
     const all_ready = now() - start;
     std.debug.print("all_searchable through={} ns={}\n", .{ through, all_ready });
-    var previous = service.pin();
-    var held = true;
-    defer if (held) previous.release(&host);
+    if (captured == null) captured = service.pin();
+    const previous = &captured.?;
     const parts = previous.layout.len;
     service.drain();
     try ColdInput.finish(cold, initial, "build", all_ready);
@@ -921,7 +948,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     var before_hits: usize = 0;
     for (truth, 0..) |ids, i| {
         const began = now();
-        before_ids[i] = try rankView(&previous, queries[i * source.dims ..][0..source.dims], width, scratch);
+        before_ids[i] = try rankView(previous, queries[i * source.dims ..][0..source.dims], width, scratch);
         times[i] = now() - began;
         for (before_ids[i]) |id| before_hits += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
     }
@@ -942,11 +969,11 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     if (service.live.layout.len != 1 or service.live.layout.through() != source.count) return error.IncompleteMerge;
     const check_count = if (record != 0) before_ids.len else 1;
     for (before_ids[0..check_count], 0..) |ids, i| {
-        const old = try rankView(&previous, queries[i * source.dims ..][0..source.dims], width, scratch);
+        const old = try rankView(previous, queries[i * source.dims ..][0..source.dims], width, scratch);
         if (!std.mem.eql(u64, &old, &ids)) return error.PredecessorChanged;
     }
-    held = false;
     previous.release(&host);
+    captured = null;
     if (host.cleanup_failed.load(.acquire)) return error.RetirementFailed;
     std.debug.print("tiered appends={} max_parts={} merges={} live_merges={} merged_rows={} merge_ns={} consolidated_ns={} retire_ns={}\n", .{ appends, service.high_water, service.merges, service.concurrent_merges, host.merged_rows, host.merged_ns, host.completed_ns - start, now() - start });
     if (cold) |c| try ColdInput.finish(c, initial, "through_merge", now() - start);

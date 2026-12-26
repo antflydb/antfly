@@ -137,17 +137,22 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     if (!slab.space(c)) bin.unlink(slab);
     return p;
 }
-fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) bool {
+fn changeSize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize, comptime may_move: bool) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
     const to = Class.of(n, alignment);
     const old = Class.of(buf.len, alignment) orelse {
-        return to == null and self.fallback.rawResize(buf, alignment, n, ra);
+        // Free routes by size, so a change of owner needs a fresh allocation.
+        if (to != null) return null;
+        if (may_move) return self.fallback.rawRemap(buf, alignment, n, ra);
+        return if (self.fallback.rawResize(buf, alignment, n, ra)) buf.ptr else null;
     };
-    return to != null and to.?.index == old.index;
+    return if (to != null and to.?.index == old.index) buf.ptr else null;
+}
+fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) bool {
+    return changeSize(ctx, buf, alignment, n, ra, false) != null;
 }
 fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) ?[*]u8 {
-    if (!resize(ctx, buf, alignment, n, ra)) return null;
-    return buf.ptr;
+    return changeSize(ctx, buf, alignment, n, ra, true);
 }
 fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
     const self: *Self = @ptrCast(@alignCast(ctx));
@@ -270,6 +275,28 @@ test "lifetime scratch owner slabs release on cross-thread free and class change
     try std.testing.expectError(error.OutOfMemory, limited.allocator().alloc(u8, 128));
     const outside = try limited.allocator().alloc(u8, max_size + 1);
     limited.allocator().free(outside);
+}
+
+test "lifetime scratch owner slabs preserve large remaps without a second allocation" {
+    // This fallback can remap but cannot resize. There is room for the
+    // grown allocation alone, so allocating and copying would fail.
+    const storage = try std.testing.allocator.alloc(u8, max_size * 2);
+    defer std.testing.allocator.free(storage);
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    var fallback = fixed.allocator();
+    var ops = fallback.vtable.*;
+    ops.resize = Allocator.noResize;
+    fallback.vtable = &ops;
+    var owner: Self = .{ .pages = std.testing.allocator, .fallback = fallback };
+    defer owner.deinit();
+    const a = owner.allocator();
+    var bytes = try a.alloc(u8, max_size + 1);
+    defer a.free(bytes);
+    bytes[max_size] = 37;
+    bytes = try a.realloc(bytes, storage.len);
+    try std.testing.expectEqual(37, bytes[max_size]);
+    try std.testing.expect(a.remap(bytes, max_size) == null);
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
 }
 
 test "lifetime scratch owner slabs race optional trimming with workers" {

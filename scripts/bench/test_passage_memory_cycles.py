@@ -73,6 +73,7 @@ class MemoryCycles(unittest.TestCase):
             for sample in samples:
                 if sample["phase"] in ("indexed", "resumed"):
                     sample["ordered_rows"] = order
+                    sample["search_route"] = "hbc"
             output = "\n".join("memory_cycle " + json.dumps(s) for s in samples)
             if held_out is not None:
                 for i in range(2):
@@ -121,6 +122,37 @@ class MemoryCycles(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "held-out query order"),
             ):
                 main()
+
+    def test_filtered_order_rejects_a_route_change_even_when_ids_match(self):
+        samples = receipt()
+        for sample in samples:
+            if sample["phase"] in ("indexed", "resumed"):
+                sample.update(ordered_rows=[0, 2], search_route="hbc")
+        samples[-3]["search_route"] = "exact_native_filter"
+        output = "\n".join("memory_cycle " + json.dumps(s) for s in samples)
+        args = ["cycles", "bench", "--filtered", "--cycles", "2", "--cases", "both"]
+        with (
+            patch("sys.argv", args),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch("subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=output)
+            main()
+            self.assertNotIn(
+                "ANTFLY_BENCH_MEMORY_CHECK_ORDER", run.call_args.kwargs["env"]
+            )
+            with (
+                patch("sys.argv", args + ["--check-order"]),
+                self.assertRaisesRegex(ValueError, "HBC"),
+            ):
+                main()
+            self.assertEqual(
+                run.call_args.kwargs["env"]["ANTFLY_BENCH_MEMORY_CHECK_ORDER"], "1"
+            )
 
     def test_insert_only_seed_and_progress(self):
         sample = {"cycle": 0, "seed": 1, "ack_us": 10, "searchable_us": 15}
