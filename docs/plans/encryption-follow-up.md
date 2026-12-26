@@ -939,3 +939,22 @@ denied the pending response. A fresh request failed before reranking,
 and the key remained invalid after seeding and promotion. This covers
 withdrawal before seed capture. It leaves withdrawal during promotion
 as a separate qualification case.
+
+### Independent recovery mounts and lake index restart
+
+At `ca96e1db20`, the recovery verifier checks directory identity and
+resolved ancestry before scanning and again before releasing receipts.
+This catches a source that appears or changes to point at a restore
+during a scan. It does not establish physical volume independence or
+provide a continuous mount lock. The local artifact recovery and key
+retirement suites passed 1,986 tests in 73.30 seconds.
+
+With the same packaged CLI as the lineage tests, seven lake recovery
+cases passed in 117.63 seconds on macOS. These covered local protection,
+encrypted cache, plaintext upgrade and Raft and QuePaxa with and without
+cache. The eighth case passed separately in 5.27 seconds using released
+v0.3.10 writer SHA-256
+`158465942293243ffb8e78b093313173a743cef13df03c75cc919c3be7ae3276`.
+The checks include independent recovery of retained copies, unchanged
+sealed objects after rewrap, data-key replacement and cold search with
+the predecessor offline. These runs used local filesystems.
