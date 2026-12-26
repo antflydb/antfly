@@ -44742,6 +44742,264 @@ test "Metal sliding-window prefill attention lets a visible span see its later k
     try std.testing.expect(!setPrefillVisibleSpans(runtime, &.{.{ 4, 4 }}));
 }
 
+test "Metal head-width-512 prefill reads contiguous pages directly by default and matches the page lookup" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
+    const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
+    const originals = [_]?[:0]u8{
+        if (std.c.getenv(disable_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null,
+        if (std.c.getenv(enable_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null,
+    };
+    defer for (originals, [_][*:0]const u8{ disable_env, enable_env }) |original, name| {
+        if (original) |value| {
+            _ = setenv(name, value.ptr, 1);
+            std.testing.allocator.free(value);
+        } else {
+            _ = unsetenv(name);
+        }
+    };
+    try std.testing.expectEqual(@as(c_int, 0), unsetenv(enable_env));
+
+    // 72 keys on five physically contiguous pages starting at token 32, the
+    // last 24 of them queries; no direct-load setting.
+    const Exercise = struct {
+        fn run(expect_direct: bool, output: []f32) !void {
+            const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+            defer antfly_metal_decode_runtime_destroy(runtime);
+            defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+            if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+            const head_dim: usize = 512;
+            const kv_tokens: usize = 72;
+            const q_len: usize = 24;
+            const num_heads: usize = 4;
+            const num_kv_heads: usize = 2;
+            const page_size: usize = 16;
+            const kv_dim = num_kv_heads * head_dim;
+            const q_dim = num_heads * head_dim;
+            const key_row_bytes = kv_dim * @sizeOf(f16);
+            const q_data = try std.testing.allocator.alloc(f32, q_len * q_dim);
+            defer std.testing.allocator.free(q_data);
+            const k_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(k_data);
+            const v_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(v_data);
+            for (q_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.03125;
+            for (k_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.03125;
+            for (v_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.03125;
+            var q = try testDeviceTensorFromSlice(runtime, q_data, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer q.deinit();
+            var k = try testDeviceTensorFromSlice(runtime, k_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer k.deinit();
+            var v = try testDeviceTensorFromSlice(runtime, v_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer v.deinit();
+            var out = try MetalTensor.deviceAllocate(runtime, q_len * q_dim * @sizeOf(f32), .private, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer out.deinit();
+            const blocks = [_]u32{ 32, 48, 64, 80, 96 };
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+                runtime,
+                0,
+                3,
+                k.deviceHandle(),
+                k.deviceByteOffset(),
+                v.deviceHandle(),
+                v.deviceByteOffset(),
+                kv_tokens,
+                kv_tokens,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_dim,
+                0,
+                &blocks,
+                blocks.len,
+                page_size,
+            ));
+            const before = runtimeMemorySnapshot(runtime);
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
+                runtime,
+                0,
+                3,
+                q.deviceHandle(),
+                q.deviceByteOffset(),
+                &blocks,
+                blocks.len,
+                page_size,
+                q_len,
+                kv_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_tokens - q_len,
+                0,
+                0,
+                0.0,
+                null,
+                0,
+                out.deviceHandle(),
+                out.deviceByteOffset(),
+            ));
+            const after = runtimeMemorySnapshot(runtime);
+            try std.testing.expectEqual(before.attention_prefill_direct_kv_calls + @intFromBool(expect_direct), after.attention_prefill_direct_kv_calls);
+            try std.testing.expectEqual(before.attention_prefill_paged_kv_calls + @intFromBool(!expect_direct), after.attention_prefill_paged_kv_calls);
+            var view = try out.readView();
+            defer view.deinit();
+            @memcpy(output, try tensorHostSlice(&view));
+        }
+    };
+
+    const n = 24 * 4 * 512;
+    const direct = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(direct);
+    const paged = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(paged);
+    try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
+    try Exercise.run(true, direct);
+    try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
+    try Exercise.run(false, paged);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(paged), std.mem.sliceAsBytes(direct));
+}
+
+test "Metal prefill attention skipping the rescale of chunks that raise no maximum keeps every output bit" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const every_chunk_env = "ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK";
+    const original = if (std.c.getenv(every_chunk_env)) |value|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
+    else
+        null;
+    defer {
+        if (original) |value| {
+            _ = setenv(every_chunk_env, value.ptr, 1);
+            std.testing.allocator.free(value);
+        } else {
+            _ = unsetenv(every_chunk_env);
+        }
+    }
+
+    // 300 keys over 19 pages of 16 in reverse physical order, the last 20
+    // of them queries (a partial query tile and a partial key tile). The
+    // first 32 keys are large and the later ones small, so most chunks raise
+    // no row's maximum and skip the multiply; key 200 repeats head 0's first
+    // query four times over, so one chunk late in the walk does raise it.
+    const Exercise = struct {
+        fn run(comptime head_dim: usize, output: []f32) !void {
+            const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+            defer antfly_metal_decode_runtime_destroy(runtime);
+            defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+            if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+            const kv_tokens: usize = 300;
+            const q_len: usize = 20;
+            const num_heads: usize = 4;
+            const num_kv_heads: usize = 2;
+            const page_size: usize = 16;
+            const kv_dim = num_kv_heads * head_dim;
+            const q_dim = num_heads * head_dim;
+            const key_row_bytes = kv_dim * @sizeOf(f16);
+            try std.testing.expectEqual(q_len * q_dim, output.len);
+            const q_data = try std.testing.allocator.alloc(f32, q_len * q_dim);
+            defer std.testing.allocator.free(q_data);
+            const k_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(k_data);
+            const v_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(v_data);
+            var prng = std.Random.DefaultPrng.init(0x7e5ca1e);
+            const random = prng.random();
+            for (q_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -16, 16))) / 32.0;
+            for (0..kv_tokens) |key| {
+                const span: i32 = if (key < 32) 16 else 4;
+                for (0..kv_dim) |i| k_data[key * kv_dim + i] = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -span, span))) / 32.0;
+            }
+            for (0..num_kv_heads) |kvh| {
+                for (0..head_dim) |d| k_data[200 * kv_dim + kvh * head_dim + d] = 4.0 * q_data[d];
+            }
+            for (v_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -64, 64))) / 64.0;
+            var q = try testDeviceTensorFromSlice(runtime, q_data, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer q.deinit();
+            var k = try testDeviceTensorFromSlice(runtime, k_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer k.deinit();
+            var v = try testDeviceTensorFromSlice(runtime, v_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer v.deinit();
+            var out = try MetalTensor.deviceAllocate(runtime, q_len * q_dim * @sizeOf(f32), .private, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer out.deinit();
+            var blocks: [19]u32 = undefined;
+            for (&blocks, 0..) |*block, i| block.* = @intCast((blocks.len - 1 - i) * page_size);
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+                runtime,
+                0,
+                3,
+                k.deviceHandle(),
+                k.deviceByteOffset(),
+                v.deviceHandle(),
+                v.deviceByteOffset(),
+                kv_tokens,
+                kv_tokens,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_dim,
+                0,
+                &blocks,
+                blocks.len,
+                page_size,
+            ));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
+                runtime,
+                0,
+                3,
+                q.deviceHandle(),
+                q.deviceByteOffset(),
+                &blocks,
+                blocks.len,
+                page_size,
+                q_len,
+                kv_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_tokens - q_len,
+                0,
+                0,
+                0.0,
+                null,
+                0,
+                out.deviceHandle(),
+                out.deviceByteOffset(),
+            ));
+            var view = try out.readView();
+            defer view.deinit();
+            @memcpy(output, try tensorHostSlice(&view));
+        }
+    };
+
+    // Head widths of the split-head-dim schedule (512, 256) and the
+    // row-owned one (128).
+    inline for (.{ 512, 256, 128 }) |head_dim| {
+        const n = 20 * 4 * head_dim;
+        const skipping = try std.testing.allocator.alloc(f32, n);
+        defer std.testing.allocator.free(skipping);
+        const every = try std.testing.allocator.alloc(f32, n);
+        defer std.testing.allocator.free(every);
+        try std.testing.expectEqual(@as(c_int, 0), unsetenv(every_chunk_env));
+        try Exercise.run(head_dim, skipping);
+        try std.testing.expectEqual(@as(c_int, 0), setenv(every_chunk_env, "1", 1));
+        try Exercise.run(head_dim, every);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(every), std.mem.sliceAsBytes(skipping));
+        try std.testing.expectEqual(@as(c_int, 0), unsetenv(every_chunk_env));
+        var nonzero: usize = 0;
+        for (skipping) |x| nonzero += @intFromBool(x != 0);
+        try std.testing.expect(nonzero > n / 2);
+    }
+}
+
 test "metal native paged attention f16 single row uses 1x kernel across pages" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

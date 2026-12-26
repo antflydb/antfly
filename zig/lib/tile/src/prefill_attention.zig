@@ -70,6 +70,17 @@ pub const metal_helpers =
     \\// the span count, then the (first, end) pairs. Without the constant the
     \\// spans buffer is never read and the mask is causal.
     \\constant bool antfly_prefill_visible_spans [[function_constant(4)]];
+    \\// A chunk that raises no row's running maximum has a correction of
+    \\// exactly one for every row, and multiplying the output tiles by it
+    \\// returns them bit for bit, so the multiply is skipped (the scores, the
+    \\// sums and the order of accumulation are unchanged). A pipeline made with
+    \\// `antfly_prefill_rescale_every_chunk` multiplies on every chunk, the
+    \\// arithmetic before the skip, for the tests that hold the two equal.
+    \\constant bool antfly_prefill_rescale_every_chunk [[function_constant(5)]];
+    \\inline bool antfly_prefill_rescales(float corr) {
+    \\    if (is_function_constant_defined(antfly_prefill_rescale_every_chunk) && antfly_prefill_rescale_every_chunk) return true;
+    \\    return !simd_all(corr == 1.0f);
+    \\}
     \\inline uint antfly_prefill_visible_last(device const uint *spans, uint pos) {
     \\    const uint n = spans[0];
     \\    for (uint i = 0u; i < n; ++i) { const uint first = spans[1u + 2u * i]; const uint end = spans[2u + 2u * i]; if (pos >= first && pos < end) return end - 1u; }
@@ -153,11 +164,13 @@ pub const metal_helpers =
     \\        for (uint c = 0u; c < 8u; ++c) { const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn); sum += pe; sp[row * 32u + col0 + c] = half(pe); }
     \\        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);
     \\        l = l * corr + sum; m = mn;
-    \\        if ((lane % 4u) == 0u) sd[row * 9u] = corr;
-    \\        simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        if (antfly_prefill_rescales(corr)) {
+    \\            if ((lane % 4u) == 0u) sd[row * 9u] = corr;
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\            simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        }
     \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            const uint b = kc + j * 8u;
@@ -278,11 +291,13 @@ pub const metal_dsplit_helpers =
     \\        for (uint c = 0u; c < 8u; ++c) { const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn); sum += pe; sp[row * 32u + col0 + c] = half(pe); }
     \\        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);
     \\        l = l * corr + sum; m = mn;
-    \\        if ((lane % 4u) == 0u) sd[row * 9u] = corr;
-    \\        simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        if (antfly_prefill_rescales(corr)) {
+    \\            if ((lane % 4u) == 0u) sd[row * 9u] = corr;
+    \\            simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\            simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);
+    \\        }
     \\        #pragma clang loop unroll(full)
     \\        for (uint j = 0u; j < 4u; ++j) {
     \\            const uint b = kc + j * 8u;

@@ -2309,6 +2309,11 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> tiled_input_pack, tiled_projection;
     id<MTLBuffer> tiled_input;
     BOOL prefill_direct_kv_enabled;
+    // Head-width-512 prefill reads K/V rows at the contiguous base when a
+    // request's pages are physically contiguous, as the paged lookup would
+    // find them (no per-tile page lookup; the same output bit for bit).
+    // ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD=1 keeps the page lookup.
+    BOOL prefill_hd512_direct_kv;
     BOOL swa_scan_clamp_enabled;
     BOOL fast_prepared_frame_enabled;
     BOOL decode_gqa_split_enabled;
@@ -25162,6 +25167,17 @@ static NSString *antfly_metal_shader_source(void) {
            "// the span count, then the (first, end) pairs. Without the constant the\n"
            "// spans buffer is never read and the mask is causal.\n"
            "constant bool antfly_prefill_visible_spans [[function_constant(4)]];\n"
+           "// A chunk that raises no row's running maximum has a correction of\n"
+           "// exactly one for every row, and multiplying the output tiles by it\n"
+           "// returns them bit for bit, so the multiply is skipped (the scores, the\n"
+           "// sums and the order of accumulation are unchanged). A pipeline made with\n"
+           "// `antfly_prefill_rescale_every_chunk` multiplies on every chunk, the\n"
+           "// arithmetic before the skip, for the tests that hold the two equal.\n"
+           "constant bool antfly_prefill_rescale_every_chunk [[function_constant(5)]];\n"
+           "inline bool antfly_prefill_rescales(float corr) {\n"
+           "    if (is_function_constant_defined(antfly_prefill_rescale_every_chunk) && antfly_prefill_rescale_every_chunk) return true;\n"
+           "    return !simd_all(corr == 1.0f);\n"
+           "}\n"
            "inline uint antfly_prefill_visible_last(device const uint *spans, uint pos) {\n"
            "    const uint n = spans[0];\n"
            "    for (uint i = 0u; i < n; ++i) { const uint first = spans[1u + 2u * i]; const uint end = spans[2u + 2u * i]; if (pos >= first && pos < end) return end - 1u; }\n"
@@ -25245,11 +25261,13 @@ static NSString *antfly_metal_shader_source(void) {
            "        for (uint c = 0u; c < 8u; ++c) { const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn); sum += pe; sp[row * 32u + col0 + c] = half(pe); }\n"
            "        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);\n"
            "        l = l * corr + sum; m = mn;\n"
-           "        if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
-           "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
-           "        #pragma clang loop unroll(full)\n"
-           "        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        if (antfly_prefill_rescales(corr)) {\n"
+           "            if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
+           "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
+           "            #pragma clang loop unroll(full)\n"
+           "            for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        }\n"
            "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            const uint b = kc + j * 8u;\n"
@@ -25366,11 +25384,13 @@ static NSString *antfly_metal_shader_source(void) {
            "        for (uint c = 0u; c < 8u; ++c) { const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn); sum += pe; sp[row * 32u + col0 + c] = half(pe); }\n"
            "        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);\n"
            "        l = l * corr + sum; m = mn;\n"
-           "        if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
-           "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
-           "        #pragma clang loop unroll(full)\n"
-           "        for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        if (antfly_prefill_rescales(corr)) {\n"
+           "            if ((lane % 4u) == 0u) sd[row * 9u] = corr;\n"
+           "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            simdgroup_float8x8 md; simdgroup_load(md, sd, 8u);\n"
+           "            #pragma clang loop unroll(full)\n"
+           "            for (uint d = 0u; d < DT; ++d) simdgroup_multiply(mo[d], md, mo[d]);\n"
+           "        }\n"
            "        #pragma clang loop unroll(full)\n"
            "        for (uint j = 0u; j < 4u; ++j) {\n"
            "            const uint b = kc + j * 8u;\n"
@@ -28866,6 +28886,7 @@ static id<MTLComputePipelineState> antfly_metal_q4_0_ordered_pair_pipeline(antfl
     }
     return runtime->q4_0_ordered_pair_pipeline;
 }
+
 
 // The F32-tile pair keeps the one-row pair's operands (unrounded activations,
 // weights exact in F32) and changes only the order its F32 sums are taken in.
@@ -38026,6 +38047,14 @@ static id<MTLComputePipelineState> antfly_metal_make_prefill_sg8_pipeline(
         const bool on = true;
         [values setConstantValue:&on type:MTLDataTypeBool atIndex:4];
     }
+    // ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK=1 makes the
+    // pipeline multiply the output tiles by every chunk's correction, the
+    // arithmetic before chunks that raise no maximum skipped it; the outputs
+    // are the same bit for bit, which the tests hold.
+    if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK"))) {
+        const bool on = true;
+        [values setConstantValue:&on type:MTLDataTypeBool atIndex:5];
+    }
     id<MTLFunction> function = [runtime->precise_library newFunctionWithName:name constantValues:values error:&error];
     id<MTLComputePipelineState> pipeline = function == nil ? nil : [runtime->device newComputePipelineStateWithFunction:function error:&error];
     if (pipeline == nil) fprintf(stderr, "metal-make-pipeline name=%s key_row=%u value_row=%u error=%s\n", name.UTF8String,
@@ -39499,7 +39528,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         antfly_metal_select_hd512_paired_heads(runtime, q_len, num_heads, num_kv_heads, &prefill_hd512_pipeline);
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
     const bool use_prefill_direct_kv = !use_ordered_query_pair && (use_prefill_hd512 || use_prefill_sg) &&
-        (runtime->prefill_direct_kv_enabled ||
+        (runtime->prefill_direct_kv_enabled || (use_prefill_hd512 && runtime->prefill_hd512_direct_kv) ||
             (runtime->prefill_sg_model_enabled && !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD")))) &&
         extent.contiguous;
     if (use_prefill_direct_kv) {
@@ -42832,6 +42861,8 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         runtime->prefill_direct_kv_enabled = antfly_metal_prefill_direct_kv_enabled_for_device(
             device,
             runtime->apple_gpu_family);
+        runtime->prefill_hd512_direct_kv =
+            !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD"));
         runtime->swa_scan_clamp_enabled =
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"));
         runtime->fast_prepared_frame_enabled = antfly_metal_fast_prepared_frame_enabled_for_device(
@@ -80089,7 +80120,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         antfly_metal_select_hd512_paired_heads(runtime, q_len, num_heads, num_kv_heads, &prefill_hd512_pipeline);
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
     const bool use_prefill_direct_kv = !use_ordered_query_pair && (use_prefill_hd512 || use_prefill_sg) &&
-        (runtime->prefill_direct_kv_enabled ||
+        (runtime->prefill_direct_kv_enabled || (use_prefill_hd512 && runtime->prefill_hd512_direct_kv) ||
             (runtime->prefill_sg_model_enabled && !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD")))) &&
         extent.contiguous;
     if (use_prefill_direct_kv) {
@@ -86633,6 +86664,7 @@ static int antfly_metal_dispatch_quant_matmul_none(antfly_metal_provider *provid
             runtime.apple_gpu_family = source_runtime->apple_gpu_family;
             runtime.apple_simdgroup_device = source_runtime->apple_simdgroup_device;
             runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled;
+            runtime.prefill_hd512_direct_kv = source_runtime->prefill_hd512_direct_kv;
             runtime.q4_0_mmv_variant_override = source_runtime->q4_0_mmv_variant_override;
             memcpy(
                 runtime.q4_0_mmv_workload_variant_overrides,
