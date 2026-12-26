@@ -15,6 +15,7 @@
 
 import threading
 import unittest
+from unittest.mock import patch
 
 from passage_tenant_lifecycle import (
     Lifecycle,
@@ -182,8 +183,14 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(active.wait(timeout=5))
             done.set()
 
-        with self.assertRaisesRegex(ValueError, "stale mapping"):
-            stop_under_load(query, stop, 5)
+        # A peer can still be returning from wait() when a fast reader
+        # detects the error. Aborting then can mask the failure with a
+        # BrokenBarrierError from the peer collected first.
+        ready = threading.Barrier(3, timeout=5)
+        with patch("passage_tenant_lifecycle.threading.Barrier", return_value=ready):
+            with self.assertRaisesRegex(ValueError, "stale mapping"):
+                stop_under_load(query, stop, 5)
+        self.assertFalse(ready.broken)
 
     def test_pre_shutdown_failures_are_never_dropped(self):
         def fail(group):
