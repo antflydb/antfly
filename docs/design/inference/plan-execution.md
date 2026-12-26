@@ -3492,9 +3492,9 @@ fccad95a39's, whose runtime code this tree has).
 
 What is still not done, in the order it costs:
 
-- **Decode at depth** stays 1.09 to 1.45 times llama.cpp's step past
-  31,771 tokens (table above); the cause and the shape of the fix are the
-  bullet above.
+- ~~**Decode at depth** stays 1.09 to 1.45 times llama.cpp's step past
+  31,771 tokens.~~ Done: ahead of llama.cpp at every depth on all three
+  models (Attention at depth on the GB10 without cuDNN, 2026-12-25).
 - **Prefill at depth** stays 1.03 to 1.14 times llama.cpp's past 31,771
   tokens on E2B and past 63,511 on E4B and A4B: the flash block serves one
   query head, the same re-read as decode.
@@ -7959,8 +7959,10 @@ of the reference PyTorch environment) and the vLLM server at
 
 ### Not done
 
-- DiffusionGemma is 1.3x vLLM at 122 tokens, 3.5x at 3,480, 6.2x at
-  31,770 and 19x at 119,630. Prefill attention is materialized, so its cost
+- (Prefill attention now streams through the flash kernels: 2.6x vLLM at
+  3,480 and 2.4x at 31,770; see Attention at depth on the GB10 without
+  cuDNN.) DiffusionGemma was 1.3x vLLM at 122 tokens, 3.5x at 3,480, 6.2x at
+  31,770 and 19x at 119,630. Prefill attention was materialized, so its cost
   grows with the square of the prompt: a flash kernel for DiffusionGemma's
   head widths (256 with eight KV heads, 512 with two) is the missing piece,
   and the backend's dense GQA attention was not usable for it. The short
@@ -7971,7 +7973,10 @@ of the reference PyTorch environment) and the vLLM server at
   cache halves prefill at 3,480 tokens but adds up to 17 GB at 31,770; a
   default that removes the cuMemAlloc/cuMemFree churn without that memory
   (size-bucketed reuse, or planned workspaces) is still to do. 262,144 tokens were not run.
-- Decider past 8,192 tokens: 1.4x PyTorch at 16,384 with cuDNN (2.0x
+- (Decider's square segments now take an unmasked flash kernel without
+  cuDNN: ahead of PyTorch at 8,192 tokens, 1.3x at 16,384 and 2.4x at 38,912,
+  the rest outside attention; see Attention at depth on the GB10 without
+  cuDNN.) Decider past 8,192 tokens was: 1.4x PyTorch at 16,384 with cuDNN (2.0x
   without), 2.9x at 32,768 and 38,912. cuDNN's SM80 kernel is slower than
   what PyTorch's graph uses, the flash graph declined at 32,768 tokens for
   a reason not found, and without cuDNN the dense tiles are the only path.
