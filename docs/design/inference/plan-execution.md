@@ -5613,8 +5613,8 @@ hold releases a copy an earlier request built, so the copy is never
 resident beside a long request's cache and chunk workspace. The next
 greedy step after the last hold closes builds it again.
 `ANTFLY_INFERENCE_METAL_Q6_HEAD_SCREEN=q4` or `=off` still forces either
-screen, and a forced proxy ignores holds. E2B is unchanged: it keeps the
-exhaustive head. A4B's head is 2,816 wide, so it never took the screen.
+screen, and a forced proxy ignores holds. E2B was left unchanged at first
+and now takes the proxy too (below). A4B's head is 2,816 wide, so it never took the screen.
 
 Same session on stinkbug (M4 Max, 36 GB), ReleaseFast 86da74f0be,
 llama.cpp 0da2b84. Rows of 13 requests, median of the last ten, two runs
@@ -5666,8 +5666,8 @@ MB, still 32% under llama.cpp's 1,545.
 E2B would gain 7 to 15 ms a request from the proxy (1.6 to 3.5%), and
 its short peak would rise from 621 to 839 MB (llama.cpp: 1,384). E2B is
 already ahead of llama.cpp on all three rows without it, so its default
-was left alone as asked. The data say the proxy pays there too within
-the memory bar, so that call is open.
+was left alone as asked at first. The user then chose the proxy for E2B
+too (next paragraph).
 
 Tests (Debug, wolfspider): "metal greedy Q6_K head's default proxy yields
 to long-prompt holds" (the default builds the copy; the first hold
@@ -5687,13 +5687,72 @@ covered: a short prompt whose generated tokens carry the context past
 65,536. The hold is decided by the prompt alone, so that request would
 keep the copy.
 
+**E2B takes the proxy by default too (2c83ccf94d).**
+`metalGreedyHeadScreenByDefault` now also accepts E2B's geometry, which
+already excludes the MTP assistant. The long-prompt rule is the same.
+Same host and llama.cpp, ReleaseFast 2c83ccf94d, order new, `off`,
+llama.cpp, llama.cpp, `off`, new, 13 requests a row, median of the last
+ten (ms; peak MB):
+
+| E2B request | new default (proxy) | `off` (the old default) | llama.cpp | new against llama.cpp | peak: new, `off`, llama.cpp |
+| --- | --- | --- | --- | --- | --- |
+| short (21 tokens, 64 out) | 409.5, 412.0 | 423.0, 423.0 | 472.0, 469.5 | 12.7% ahead (`off`: 10.1%) | 839, 621, 1,383-1,384 |
+| long (3,483, 64 out) | 934.5, 939.0 | 949.0, 948.0 | 975.0, 965.0 | 3.4% ahead (`off`: 2.2%) | 1,185, 1,023, 1,917 |
+| image (287, 32 out) | 414.0, 415.0 | 421.0, 420.0 | 423.5, 423.5 | 2.1% ahead (`off`: 0.7%) | 1,472-1,529, 1,224-1,279, 1,998-1,999 |
+
+Each row's hash is the same for the new default and `off`. llama.cpp's
+equals ours on the image row; short and long differ from llama.cpp's as
+they did before.
+
+E2B at 130,901 tokens, one request per server. "After a short request"
+is as above: a 20-token request first, so the default had built the copy
+and its hold had to release it. Request ms; MB, footprint after / peak:
+
+| E2B, 130,901 tokens | request | footprint / peak | peak against llama.cpp |
+| --- | ---: | --- | ---: |
+| new default, long request alone (two servers) | 58,906 and 59,054 | 1,236 / 1,441 and 1,381 / 1,439 | +2.6%, +2.4% |
+| `off`, long request alone | 58,726 | 1,235 / 1,517 | +8.0% |
+| new default, after a short request (three servers) | 58,516, 58,628, 58,655 | 1,183 / 1,637, 1,182 / 1,639, 1,204 / 1,520 | +16.5%, +16.7%, +8.2% |
+| `off`, after a short request (two servers) | 58,610 and 58,605 | 1,205 / 1,609 and 1,204 / 1,568 | +14.5%, +11.6% |
+| `q4` (forced), after a short request | 58,454 | 1,402 / 1,786 | +27.1% |
+| llama.cpp (`-c 131072`, no projector), after a short request | 78,101 | 1,269 / 1,405 | |
+
+All responses at the limit have the same hash (168d3bdc), and it equals
+llama.cpp's. Ours is 25% faster than llama.cpp's request.
+
+Measured: with the long request alone the default peaks 2.4 to 2.6%
+above llama.cpp. After a short request it peaks 8.2 to 16.7% above, and
+`off` peaks 11.6 to 14.5% above in the same setup. Those ranges overlap,
+and the default's footprint after the long request equals `off`'s (1,182
+to 1,204 MB, against the forced proxy's 1,402). So the hold releases the
+copy, and the copy is not what is left above llama.cpp. Inferred: the
+extra 80 to 200 MB after a short request comes from what the short
+request leaves resident before the long prefill begins. It shows with the
+exhaustive head too, and the spread between servers of one setup (up to
+120 MB here) is as large as the gap between the two heads. Two of the
+three default samples after a short request are just over the 15% bar.
+That excess is the short-request residue, which this change neither adds
+nor removes. It is the next thing to cut at E2B's limit.
+
+Tests (Debug, wolfspider), 6 of 6 passed: "the greedy head's Q4_0
+screen is E2B's and E4B's default and long prompts go without it" (E2B
+and E4B yes; both MTP assistants and another Gemma width no; E2B's
+long-prompt threshold is the 512-row chunks'), "metal greedy Q6_K head's
+default proxy yields to long-prompt holds", "metal greedy Q6_K head is
+exhaustive unless the Q4_0 proxy screen is asked for", "metal greedy Q6_K
+head picks the exact row where its Q4_0 proxy cannot", "metal greedy Q6_K
+head derives one Q4_0 proxy and its row bounds" and "idle prefill ceiling
+applies only to qualified Gemma4 geometries".
+
 **Not done.**
 - E4B's short request is ahead of llama.cpp's only with the proxy,
   which is now its default (above). Without the proxy it is 1.1% behind
   (786.5 against 779.0 ms). Closing that without the copy still needs a
   Q6_K vocabulary GEMV faster than llama.cpp's schedule.
-- E2B's default is still the exhaustive head; the proxy would pay
-  there too within the memory bar (above).
+- E2B's peak at its limit after an earlier short request is 8 to 17%
+  above llama.cpp's with either head (12 to 15% with `off`). The memory
+  the short request leaves resident before a long prefill is not
+  identified.
 - A4B's prefill is 5.3 to 5.7% behind llama.cpp at depth and its long
   request 5.5% behind; the cause in the global layers' attention is not
   found. The K/V pair's F32 tile would take about 170 ms off the long
