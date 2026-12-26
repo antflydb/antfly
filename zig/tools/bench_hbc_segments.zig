@@ -88,15 +88,22 @@ const Diagnostics = struct {
     enabled: bool,
     device: ?[]const u8,
     io: std.Io,
+    io_stat: []const u8 = "/sys/fs/cgroup/io.stat",
 
     // Only the explicit synthetic cold-exact mode drops the caller's
     // synced training file. Ordinary geometry diagnostics never evict.
     cold_exact: ?ColdInput = null,
 
+    fn buildBaseline(self: Diagnostics) !?ColdInput.bio.Device {
+        // io.max may expose a device-only row until the first charged I/O.
+        // All samples after the opening boundary require real counters.
+        const dev = self.device orelse return null;
+        return try ColdInput.bio.Device.baselineFile(self.io, self.io_stat, dev);
+    }
+
     fn sample(self: Diagnostics) !?ColdInput.bio.Device {
         const dev = self.device orelse return null;
-        if (comptime @import("builtin").os.tag != .linux) return error.RequiresLinux;
-        return try ColdInput.bio.Device.sampleFile(self.io, "/sys/fs/cgroup/io.stat", dev);
+        return try ColdInput.bio.Device.sampleFile(self.io, self.io_stat, dev);
     }
 
     fn ioReport(self: Diagnostics, name: []const u8, before: ?ColdInput.bio.Device) !void {
@@ -141,6 +148,22 @@ const Diagnostics = struct {
         std.debug.print("geometry stage={s} {f}\n", .{ stage, std.json.fmt(info, .{}) });
     }
 };
+
+test "HBC geometry accepts a fresh cgroup only at build start" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/io.stat", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const diag = Diagnostics{ .enabled = true, .io = io, .device = "253:16", .io_stat = path };
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:16\n" });
+    const initial = (try diag.buildBaseline()).?;
+    try std.testing.expectError(error.UnaccountedBenchmarkDevice, diag.sample());
+    try tmp.dir.writeFile(io, .{ .sub_path = "io.stat", .data = "253:16 rios=3 rbytes=4096 wios=1 wbytes=512\n" });
+    const current = (try diag.sample()).?;
+    try std.testing.expectEqual(current, try current.difference(initial));
+    try std.testing.expectEqual(current, (try diag.buildBaseline()).?);
+}
 
 // Sample outside the query timer. Cgroup charges can be delayed or include
 // concurrent work, so report distributions as observations, never per-file
@@ -478,6 +501,7 @@ pub fn main(init: std.process.Init) !void {
         .device = init.environ_map.get("ANTFLY_BENCH_GEOMETRY_DEVICE"),
         .io = io,
     };
+    if (@import("builtin").os.tag != .linux and diag.device != null) return error.RequiresLinux;
     const file = try dir.openFile(io, args[1], .{});
     defer file.close(io);
     const size = try file.length(io);
@@ -515,7 +539,7 @@ pub fn main(init: std.process.Init) !void {
         return tiered(arena, .{ .values = &.{}, .dims = dims, .count = count, .file = file, .io = io, .loads = &loads }, queries, truth, unit, width, args[7], &budget, cold, resume_index, interrupt, diag, if (mode == .geometric) record else 0, arrival);
     }
     const initial = try ColdInput.begin(cold);
-    const io_start = try diag.sample();
+    const io_start = try diag.buildBaseline();
     const start = now();
     for (segments, 0..) |*seg, i| {
         const first = i * span;
@@ -873,7 +897,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     }
     var monitor = Monitor{ .service = &service, .queries = queries, .width = width };
     const initial = try ColdInput.begin(cold);
-    const io_start = try diag.sample();
+    const io_start = try diag.buildBaseline();
     const start = now();
     if (recovered_rows == source.count and service.live.layout.len == 1) host.completed_ns = start;
     const merger = try std.Thread.spawn(.{}, Service.run, .{&service});
