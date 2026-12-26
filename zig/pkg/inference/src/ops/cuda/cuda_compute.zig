@@ -17476,6 +17476,37 @@ fn allocFreshTempBufferUnlocked(self: *CudaCompute, len: usize, policy: TempAllo
     };
 }
 
+/// Free idle temporaries, least recently used first, until the cache holds
+/// at most `budget` bytes. Waits for queued work first: an idle buffer may
+/// still be read by a kernel the stream has not run yet.
+pub fn trimTemporaryCache(self: *CudaCompute, budget: usize) !void {
+    try self.ctx.synchronize();
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    while (self.temp_buffers.bytes > budget and self.temp_buffers.buffers.items.len != 0) {
+        var idle = self.temp_buffers.orderedRemove(0);
+        self.stats.temp_buffer_evictions += 1;
+        self.stats.device_free_calls += 1;
+        idle.free(&self.ctx);
+    }
+}
+
+test "CUDA temporary cache trims idle buffers to a budget, oldest first" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    try trimTemporaryCache(&compute, 0);
+    var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+    for (&buffers, [_]usize{ 1 << 20, 2 << 20, 4 << 20 }) |*buffer, bytes| buffer.* = try allocDeviceBuffer(&compute, bytes);
+    for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+    const cached = compute.temp_buffers.bytes;
+    try std.testing.expectEqual(@as(usize, 7 << 20), cached);
+    try trimTemporaryCache(&compute, cached - (1 << 20));
+    // The oldest (1 MiB) went first and the newer two stayed.
+    try std.testing.expectEqual(cached - (1 << 20), compute.temp_buffers.bytes);
+    try trimTemporaryCache(&compute, 0);
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+}
+
 fn evictIdleTempBytes(self: *CudaCompute, bytes: usize) void {
     const keep = self.temp_buffers.bytes -| bytes;
     while (self.temp_buffers.bytes > keep) {
