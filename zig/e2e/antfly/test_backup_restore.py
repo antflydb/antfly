@@ -7912,6 +7912,41 @@ def _assert_group_local_rows(
     )
 
 
+def test_local_recovery_reads_refresh_service_identity(monkeypatch):
+    from types import SimpleNamespace
+
+    attempts = []
+    credentials = iter(("first", "retry", "next-row"))
+
+    def get(_session, url, *, headers, params, timeout):
+        attempts.append((url.rsplit("/", 1)[1], headers["Authorization"]))
+        assert params == {"read_consistency": "stale"}
+        if len(attempts) == 1:
+            raise requests.ReadTimeout()
+        return SimpleNamespace(status_code=200, json=lambda: {"value": "ok"})
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setitem(
+        globals(),
+        "internal_service_headers",
+        lambda: {"Authorization": next(credentials)},
+    )
+    _assert_local_rows_at(
+        SimpleNamespace(debug_logs=lambda: ""),
+        {
+            "tables": [{"table_id": 1, "name": "physical"}],
+            "ranges": [
+                {"table_id": 1, "group_id": 2, "start_key": "", "end_key": None}
+            ],
+        },
+        ["http://replica"],
+        (1, {2}),
+        {"a": {"value": "ok"}, "b": {"value": "ok"}},
+        timeout_s=2,
+    )
+    assert attempts == [("a", "first"), ("a", "retry"), ("b", "next-row")]
+
+
 def _assert_local_rows_at(
     cluster,
     snapshot,
@@ -7940,7 +7975,6 @@ def _assert_local_rows_at(
     assert set(group_by_key.values()) == groups
 
     with requests.Session() as session:
-        session.headers.update(internal_service_headers())
         for index, data_url in enumerate(urls):
             if voters is not None and index not in voters:
                 continue
@@ -7962,8 +7996,13 @@ def _assert_local_rows_at(
 
                 def row_matches(url=url, expected=expected, observations=observations):
                     try:
+                        # Replaying a cold voter can outlast the 60-second
+                        # service credential, including across earlier rows.
                         response = session.get(
-                            url, params={"read_consistency": consistency}, timeout=5
+                            url,
+                            headers=internal_service_headers(),
+                            params={"read_consistency": consistency},
+                            timeout=5,
                         )
                         if expected is None:
                             if response.status_code == 404:
@@ -15834,6 +15873,38 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
         cluster.stop()
 
 
+def test_restored_scan_refreshes_service_identity_per_voter(monkeypatch):
+    from types import SimpleNamespace
+    from recovery.native_primary import group_inventory
+
+    cluster = SimpleNamespace(
+        last_metadata_snapshots=[{"tables": [{"table_id": 1, "name": "physical"}]}],
+        data_node_ids=[4, 5],
+        data_urls=["http://first", "http://second"],
+    )
+    attempts = []
+    credentials = iter(("first", "retry", "second"))
+
+    def post(_session, _url, *, headers, **options):
+        attempts.append(headers["Authorization"])
+        assert options["stream"] and not options["allow_redirects"]
+        response = requests.Response()
+        response.status_code = 503 if len(attempts) == 1 else 200
+        response._content = b'{"_id":"a","value":"ok"}\n'
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setitem(
+        globals(),
+        "internal_service_headers",
+        lambda: {"Authorization": next(credentials)},
+    )
+    docs = {"a": {"value": "ok"}}
+    _scan_restored_rows(cluster, (1, {2}), docs, group_inventory(docs.items()))
+    assert attempts == ["first", "retry", "second"]
+
+
 def _scan_restored_rows(
     cluster, topology, documents, expected, *, group=None, voters=None
 ):
@@ -15855,7 +15926,6 @@ def _scan_restored_rows(
 
     observed = {}
     with requests.Session() as session:
-        session.headers.update(internal_service_headers())
         for node, url in zip(cluster.data_node_ids, cluster.data_urls, strict=True):
             if voters is not None and node not in voters:
                 continue
@@ -15865,6 +15935,7 @@ def _scan_restored_rows(
                 try:
                     with session.post(
                         endpoint,
+                        headers=internal_service_headers(),
                         json={"fields": fields},
                         timeout=10,
                         stream=True,
