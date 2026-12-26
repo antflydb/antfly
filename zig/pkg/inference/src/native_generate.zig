@@ -702,10 +702,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         model.session,
         prompt_tokens,
         opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
-        decoder_prefill.idleChunkCeiling(
+        decoder_prefill.idleChunkCeilingForPrompt(
             backend_kind,
             gpt_config,
             (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+            prompt_tokens,
         ),
     );
     const decoder_runtime_scheduler_override = false;

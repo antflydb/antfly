@@ -103,6 +103,41 @@ pub fn idleChunkCeiling(
     return ceiling;
 }
 
+/// Prompt length from which E2B and E4B on Metal prefill in 512-row
+/// chunks. At that depth the KV planes are most of the process and the
+/// chunk's activations (about 190 MB of plan slots at E2B's 1,024 rows, 420
+/// at E4B's 1,536) are what put its peak over llama.cpp's. At 130,901
+/// tokens the peak falls from 1,609-1,766 MB to 1,519 on E2B and from
+/// 3,345-3,469 to 2,933 on E4B (llama.cpp: 1,401 and 2,751); prefill takes
+/// 62.2 s against 57.4-57.6 and 130.5 against 122.7 (llama.cpp's requests:
+/// 77.8 and 142.3 s).
+pub const metal_deep_prompt_tokens: usize = 65536;
+pub const metal_deep_prompt_rows: usize = 512;
+
+/// `idleChunkCeiling` for a known prompt: a deep prompt on a qualified
+/// E2B or E4B geometry on Metal takes `metal_deep_prompt_rows`.
+/// `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS` overrides both.
+pub fn idleChunkCeilingForPrompt(
+    backend: runtime.kv.pool.BackendKind,
+    config: gpt_arch.Config,
+    configured_ceiling: usize,
+    prompt_tokens: usize,
+) usize {
+    const ceiling = idleChunkCeiling(backend, config, configured_ceiling);
+    if (backend != .metal or prompt_tokens < metal_deep_prompt_tokens) return ceiling;
+    if (platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") != null) return ceiling;
+    if (!gemma4E2bGeometry(config) and !gemma4E4bGeometry(config)) return ceiling;
+    return @min(ceiling, metal_deep_prompt_rows);
+}
+
+fn gemma4E4bGeometry(config: gpt_arch.Config) bool {
+    return config.family == .gemma and config.hasPle() and config.num_attention_heads == 8 and
+        config.effectiveKVHeads() == 2 and config.headDim() == 256 and config.global_head_dim == 512 and
+        config.sliding_window == 512 and !config.gemma4_mtp_assistant and config.hidden_size == 2560 and
+        config.num_hidden_layers == 42 and config.intermediate_size == 10240 and
+        config.num_kv_shared_layers == 18 and !config.usesMoe();
+}
+
 fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
     return config.family == .gemma and
         config.hidden_size == 1536 and
@@ -3271,6 +3306,8 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
     try std.testing.expectEqual(@as(usize, 1536), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeilingForPrompt(.metal, e4b, 4096, 31934));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e4b, 4096, 130901));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
@@ -3308,6 +3345,10 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     );
     // The same geometry on Metal takes the bound E4B does.
     try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, gemma4_e2b_cuda, 2048));
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 2048, metal_deep_prompt_tokens - 1));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 2048, metal_deep_prompt_tokens));
+    try std.testing.expectEqual(@as(usize, 256), idleChunkCeilingForPrompt(.metal, gemma4_e2b_cuda, 256, 130901));
+    try std.testing.expectEqual(idleChunkCeiling(.cuda, gemma4_e2b_cuda, 2048), idleChunkCeilingForPrompt(.cuda, gemma4_e2b_cuda, 2048, 130901));
     try std.testing.expectEqual(@as(usize, 256), idleChunkCeiling(.metal, gemma4_e2b_cuda, 256));
     try std.testing.expectEqual(
         @as(usize, 2048),

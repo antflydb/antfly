@@ -7362,10 +7362,11 @@ pub const Node = struct {
         };
         const direct_prefill_ceiling = @min(
             prompt_tokens,
-            decoder_prefill.idleChunkCeiling(
+            decoder_prefill.idleChunkCeilingForPrompt(
                 backend_kind,
                 gpt_config,
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+                prompt_tokens,
             ),
         );
         const admitted_prefill_chunk = runtime.tier.memory.reserveGptGenerationAtLargestChunk(
@@ -19782,10 +19783,11 @@ pub const Node = struct {
             model.session,
             prompt_tokens,
             generateMessagesHaveMedia(effective_messages),
-            decoder_prefill.idleChunkCeiling(
+            decoder_prefill.idleChunkCeilingForPrompt(
                 backend_kind,
                 gpt_config,
                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+                prompt_tokens,
             ),
         );
         const cooperative_cuda = native_transfer == null and !selected_kv and
