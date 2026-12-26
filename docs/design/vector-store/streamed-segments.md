@@ -118,10 +118,10 @@ The empty index uses its normal builder. After ID assignment the worker separate
 Run from `zig/` with the normal repository toolchain.
 
 ```sh
-zig test lib/vectorindex/src/hbc_segments.zig
-zig build index-manager-test -- --test-filter 'dense replay subtrees'
-zig build dense-replay-construction-test
-ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 zig build dense-replay-construction-test
+zig test -fstrip lib/vectorindex/src/hbc_segments.zig
+zig build -Dstrip=true index-manager-test -- --test-filter 'dense replay subtrees'
+zig build -Dstrip=true dense-replay-construction-test
+ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES=0 zig build -Dstrip=true dense-replay-construction-test
 ```
 
 Keep recall against exhaustive cosine search separate from restart equivalence. Changing the builder can change approximate results. Reopening a fixed generation must reproduce its ordered hits. The database regression uses a populated index, explicit embeddings, delayed replay, updates and deletion. The standalone fixture measures the HBC portion without text, primary-store or HTTP costs.
@@ -174,3 +174,109 @@ ANTFLY_DENSE_FIXTURE_DIR="$pressure" \
 Check `attached_rows` and `attached_runs` before comparing timings. A worker that keeps up without coalescing can legitimately see no treatment. Such a run cannot measure the new path. Zero errors and zero missed probes are separate checks. The timing to first verified query after reopening includes a tree-link check and uses a clean shutdown.
 
 The standalone smoke test also submits a single 4,097-row replay transaction at 2,048 dimensions. Its transformed matrix would exceed 32 MiB by one row. It requires all 4,097 rows to take the new path and checks the ordered result after reopening.
+
+## Replay boundaries and geometric consolidation
+
+`ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY=1` opts the database into one complete
+matching journal record per dense placement decision. The collector stops
+before coalescing keys from different records. For external bulk replay, two
+full leaves of distinct additions qualify for attachment independently of
+the durable backlog and the worker's previous mode. Existing eligibility,
+coverage, cancellation and mutation checks still apply. The builder sorts
+new IDs, uses the persisted quantizer seed and traverses children in stored
+order, keeping the first equal-distance child. The switch does not change
+the search effort, quantization or persisted format.
+
+This isolates timing effects for a fixed journal. Different client batches
+can still produce different records. Small records can push indexing back
+onto ordinary insertions and increase checkpoint traffic. Leave the switch
+unset outside an experiment. Measure convergence and recall on real
+ingestion before considering deployment.
+
+From `zig/`, generate a separate synthetic fixture and run the comparison.
+
+```sh
+zig test -fstrip lib/vectorindex/src/hbc_geometry.zig
+zig test -fstrip lib/vectorindex/src/hbc_segments.zig
+zig build -Dstrip=true dense-replay-construction-test
+zig build bench-hbc-segments -Doptimize=fast -Dstrip=true
+fixture=.zig-cache/geometry
+uv run --with numpy python ../scripts/bench/hbc_geometry.py "$fixture"
+python3 ../scripts/bench/hbc_geometry.py "$fixture" \
+  --compare zig-out/bin/bench_hbc_segments --repeats 2 > .zig-cache/geometry.jsonl
+```
+
+The fixture uses 32,768 normalized 128-dimensional vectors, 64 overlapping
+clusters and 128 held-out queries. Its exhaustive cosine oracle scores the
+persisted float32 values in float64. Each arm uses a fresh directory. The
+runner reverses the order on alternate passes, verifies every ordered ID
+after reopen, and treats changes to the algorithm separately from changes
+to memory or arrival timing.
+
+- `attached` varies the actual placement batches. The small and large controls
+  must produce distinct rankings for this fixture.
+- `stable` feeds 773 or 8,192 available rows at a time into 4,096-row
+  placement units, including a short tail at the sealed end. The runner
+  checks both the ordered IDs and the geometry against the large control.
+  It also reopens one tree with 0, 32 and 512 cached nodes. The 128 and
+  512 MiB construction caps are upper bounds. Inspect peak allocations
+  before inferring that an arm experienced memory pressure.
+- `geometric` builds attached leaves and lets the merger construct a new
+  sampled Lloyd tree from a pinned source. The single-tree experiment
+  rebuilds one specific generation once, using a distinct output path.
+  The four-run experiment splits a total width of 64 among the visible
+  trees and keeps up to 100 candidates per tree. Existing `tiered` mode
+  keeps its original width per tree. Compare actual leaves, candidates
+  and exact loads even at equal total width.
+- The merger checks source membership and publishes through the synced
+  manifest. The benchmark rechecks the predecessor after publication,
+  compares the successor with a fresh Lloyd build and interrupts one
+  build before manifest replacement. Recovery must find the committed
+  prefix and complete the same rebuild. This experiment covers a sealed
+  append-only source. Production updates, tombstones, policy changes
+  and restores require additional validation before using that merger.
+
+The explicit geometry scan reads a pinned tree after timing. The diagnostic
+reports leaf depths, occupancy, mean cosine across nonzero sibling centroid
+pairs and the mean squared distance of normalized vectors from their leaf
+mean. The latter requires an exact source bound to the same generation.
+The scan rejects repeated nodes and stops at a caller-supplied node limit.
+Normal database searches never initiate a geometry scan.
+
+On Linux, pass `--device MAJOR:MINOR` for a dedicated cgroup v2 block device.
+The runner records physical I/O by phase and query interval. These counters
+include overlapping background work and can be charged late. Use wave totals
+for comparisons. `--cold-exact` also evicts only the synced synthetic training
+file before the isolated query waves. It leaves the posting index mapped and
+does not interrupt an active merge. Report this as a cold exact-vector test.
+The scan-byte counter measures logical work and cannot substitute for a
+device measurement.
+
+### Reproduction on two synthetic fixtures
+
+The following measurements use a total width of 64, top 100 and search
+effort 0.50. The 32K fixture uses the defaults above. Generate the 65K
+fixture with `--rows 65536 --dims 256 --queries 256 --seed 9421`. The
+larger run changes both dimension and distribution, so comparisons should
+stay within a column.
+
+| Construction | Recall@100, 32K | Recall@100, 65K |
+| --- | ---: | ---: |
+| Attached, 1,024 rows per batch | 51.55% | 40.99% |
+| Attached, 4,096 rows per batch | 59.98% | 62.44% |
+| Four independently built runs, before consolidation | 49.74% | 44.06% |
+| Single Lloyd tree, fresh or after consolidation | 68.05% | 72.45% |
+
+The first two 32K controls produced the same ordered IDs at each batch size
+on main at `38e1af4a47`, v0.3.x at `69c0f55b26` and the corresponding
+memory branches at `56ac2e65c8` and `16732c6ce6`. This reproduces build
+sensitivity on the bases. It cannot identify the cause of a latency change
+on a different corpus.
+
+The four-run comparison visited 16,384 leaves over 256 queries on the
+larger fixture, just like the single tree. It still reranked 172,868
+candidates compared with 45,351 after consolidation. Equal leaf counts do
+not imply equal reranking work. Pass `--width-sweep --repeats 4` with
+`--compare` to compare the attached control with fresh Lloyd trees at
+widths 24 through 64. Use both first and warm passes and inspect the timing
+breakdown before interpreting differences. Stage times can overlap.

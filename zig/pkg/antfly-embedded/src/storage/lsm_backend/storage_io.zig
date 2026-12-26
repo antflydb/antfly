@@ -729,6 +729,9 @@ pub const Storage = struct {
         /// the bytes addressed through this storage implementation.
         supports_host_path_generation_publication: bool = false,
         supports_native_path_locks: bool = false,
+        /// The provider retains WAL contents in files outside the process
+        /// heap. Unknown and in-memory providers keep the full host charge.
+        file_backed_wal: bool = false,
         // False on failure only when the provider proves that no bytes were
         // appended. Providers without this capability are treated as uncertain.
         append_file_absolute_checked: ?*const fn (*anyopaque, []const u8, []const u8, bool, *bool) anyerror!void = null,
@@ -2674,6 +2677,7 @@ const EventedNativeStorage = struct {
         .rename_is_atomic = true,
         .supports_host_path_generation_publication = true,
         .supports_native_path_locks = true,
+        .file_backed_wal = true,
     };
 
     pub fn init(allocator: Allocator, kind: RuntimeKind) !NativeStorage {
@@ -2986,6 +2990,7 @@ const ThreadedNativeStorage = struct {
         .rename_is_atomic = true,
         .supports_host_path_generation_publication = true,
         .supports_native_path_locks = true,
+        .file_backed_wal = true,
     };
 
     pub fn init(allocator: Allocator, kind: RuntimeKind) !NativeStorage {

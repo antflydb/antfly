@@ -27,6 +27,12 @@ pub fn nextId() u64 {
     return sequence.fetchAdd(1, .monotonic);
 }
 
+/// An open-profile close attempt shares a single ID across the wrapper,
+/// core and index owners. Unprofiled cleanup never reads the clock.
+pub fn closePhase(id: u64, comptime step: []const u8) void {
+    if (id != 0) std.log.info("antfly_close phase={s} at_ns={d} close_id={d}", .{ step, platform.time.monotonicNs(), id });
+}
+
 pub fn currentBatch() ?u64 {
     return current;
 }

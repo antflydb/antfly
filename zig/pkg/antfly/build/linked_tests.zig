@@ -215,6 +215,8 @@ fn finalizeStep(
             if (!entry.found_existing) {
                 const native = @import("../../../build_support/embedded/shared_library.zig");
                 entry.value_ptr.* = native.nativeExecutableLink(b, object, facade.name);
+                if (facade.stack_size) |bytes|
+                    entry.value_ptr.link.addArgs(&.{ "-stack_size", b.fmt("0x{x}", .{bytes}) });
                 native.addNativeExecutableLinks(b, entry.value_ptr.*, object, facade.root_module);
             }
             const image = entry.value_ptr.*;

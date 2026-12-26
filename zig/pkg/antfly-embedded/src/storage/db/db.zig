@@ -5446,9 +5446,6 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("close", .{self}) catch unreachable;
         if (self.closed) return;
         self.closed = true;
-        self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
-        self.rewrite_program_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
-        self.rewrite_tail_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
         self.deinitWrapperState(true);
     }
 
@@ -6551,9 +6548,7 @@ pub const DB = struct {
         self.embedding_activity.clear(self.alloc);
     }
 
-    fn traceClose(id: u64, comptime phase: []const u8) void {
-        if (id != 0) std.log.info("antfly_close phase={s} at_ns={d} close_id={d}", .{ phase, monotonicTimeNs(), id });
-    }
+    const traceClose = types.write_stall_trace.closePhase;
 
     fn deinitWrapperState(self: *DB, executor_ready: bool) void {
         // IDs belong to individual attempts. A failed fallible close may
@@ -6561,8 +6556,6 @@ pub const DB = struct {
         const close_id = if (openProfileEnabled() or (builtin.is_test and types.write_stall_trace.enabled())) types.write_stall_trace.nextId() else 0;
         traceClose(close_id, "begin");
         defer traceClose(close_id, "end");
-        if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
-        self.last_run_until_idle_no_progress = null;
         // Stop background workers before tearing down stores, runtimes, and
         // index state they may inspect.
         self.async_context.background_closing.store(true, .release);
@@ -6581,12 +6574,12 @@ pub const DB = struct {
         traceClose(close_id, "repair_stop");
         self.stopArtifactRepairMetadataWorker();
         traceClose(close_id, "repair_stopped");
-        self.clearGraphReplacementManager();
-        self.artifact_producer_scheduler.deinit(self.alloc);
         self.stopPortableActivationRetryWorker();
         self.stopQuarantineRetryWorker();
         self.group_source_owner.stop(self.backend_runtime.io());
         self.stopGraphEndpointCleanupWorker();
+        self.clearGraphReplacementManager();
+        self.artifact_producer_scheduler.deinit(self.alloc);
         traceClose(close_id, "transaction_stop");
         self.transaction_owner.deinitRuntime(self.runtime_alloc);
         self.transaction_runtime = null;
@@ -6604,7 +6597,6 @@ pub const DB = struct {
         traceClose(close_id, "projection_stop");
         stopNativeProjectionMaintenance(self.async_context);
         traceClose(close_id, "projection_stopped");
-        self.document_authority_repairs.deinit(self.alloc);
         self.async_context.enrichment_desired_running.store(false, .release);
         if (self.algebraic_hll_owner_id != 0) {
             self.backend_runtime.durable_jobs.closeOwner(self.algebraic_hll_owner_id);
@@ -6617,13 +6609,6 @@ pub const DB = struct {
         if (self.core.primary_store_owner.lsmBackend()) |primary| primary.stopOptionalMerges();
         self.backend_runtime.durable_jobs.closeOwner(self.backend_owner_id);
         traceClose(close_id, "primary_drained");
-        self.clearLiveDocSetCache();
-        self.clearNonVisibleDocSetCache();
-        self.clearEmbeddingActivityCache();
-        self.embedding_activity.deinit(self.alloc);
-        if (self.graph_restore_parse_cache) |*cache| cache.deinit(self.alloc);
-        self.graph_restore_parse_cache = null;
-        self.bulk_identity.deinit(self.alloc);
         self.clearActiveIndexRepairsLocked();
         self.active_index_repairs.deinit(self.alloc);
         self.closeShadowIndexManagerLocked() catch {};
@@ -6639,17 +6624,10 @@ pub const DB = struct {
         publishEnrichmentOwner(self);
         if (self.retained_recovery_config) |*config| deinitOwnedEnrichmentConfig(self.runtime_alloc, config);
         self.retained_recovery_config = null;
-        self.resolution_owner.deinitRuntime(self.runtime_alloc);
-        self.resolution_runtime = null;
-        self.async_context.resolution_runtime = null;
-        // After the resolution runtime (its final catch-up may journal
-        // resolution artifacts that notify the promoter) but before the
-        // resolution append context the promoter is wired into is destroyed.
-        self.promotion_owner_bundle.deinit(self.runtime_alloc);
-        self.promotion_runtime = null;
-        self.async_context.promotion_runtime = null;
-        self.resolution_owner.deinitContext(self.runtime_alloc);
-        self.resolution_append_context = null;
+        // Stop producers in dependency order while the executor can still
+        // service their final writes. An in-flight journal cleanup reads
+        // both replay watermarks, even with no configured resolvers.
+        self.stopResolverReplayRuntimes();
         // Derived full-text publishers may be asleep in merge backpressure
         // admission. Close that admission before joining their executor: the
         // merge runtime is the owner of the wakeup predicate, so joining the
@@ -6663,6 +6641,33 @@ pub const DB = struct {
         traceClose(close_id, "executor_deinit");
         if (executor_ready) self.executor.deinit(self.runtime_alloc);
         traceClose(close_id, "executor_stopped");
+        // Maintenance and replay can finish a mutation while close is
+        // draining their owners. Retire the DB's shared state only once
+        // those callbacks have returned, with the backend still alive.
+        traceClose(close_id, "mutation_cleanup");
+        self.clearLiveDocSetCache();
+        self.clearNonVisibleDocSetCache();
+        self.clearEmbeddingActivityCache();
+        self.embedding_activity.deinit(self.alloc);
+        if (self.graph_restore_parse_cache) |*cache| cache.deinit(self.alloc);
+        self.graph_restore_parse_cache = null;
+        self.bulk_identity.deinit(self.alloc);
+        self.document_authority_repairs.deinit(self.alloc);
+        if (self.last_run_until_idle_no_progress) |*diagnostic| diagnostic.deinit(self.alloc);
+        self.last_run_until_idle_no_progress = null;
+        self.restore_decoder_cache.deinit(self.backend_runtime.filesystemIo() orelse std.Options.debug_io);
+        self.rewrite_program_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
+        self.rewrite_tail_cache.deinit(self.backend_runtime.io() orelse std.Options.debug_io);
+        // No more truncateReplaySequenceAsync callbacks can borrow these
+        // runtimes. The promoter borrows the resolution append context.
+        self.resolution_owner.deinitRuntime(self.runtime_alloc);
+        self.resolution_runtime = null;
+        self.async_context.resolution_runtime = null;
+        self.promotion_owner_bundle.deinit(self.runtime_alloc);
+        self.promotion_runtime = null;
+        self.async_context.promotion_runtime = null;
+        self.resolution_owner.deinitContext(self.runtime_alloc);
+        self.resolution_append_context = null;
         self.runtime_alloc.destroy(self.executor);
         self.async_context.text_merge_runtime = null;
         self.text_merge_owner.deinit(self.runtime_alloc);
@@ -6700,7 +6705,7 @@ pub const DB = struct {
         if (self.local_execution.source_vectors.load(.acquire)) |source| source.cancelMarking();
         const core = self.core;
         traceClose(close_id, "core_deinit");
-        core.deinit();
+        core.deinitWithProgress(close_id);
         traceClose(close_id, "core_stopped");
         self.alloc.destroy(core);
         traceClose(close_id, "source_close");
@@ -9726,6 +9731,8 @@ pub const DB = struct {
     }
 
     noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.ingestion);
+        defer saved_origin.leave();
         try types.validateGraphEndpointCleanupCommand(req);
         for (req.writes) |write| if ((@import("group_source_identity.zig").isAnchor(write.key) or @import("group_source_transfer.zig").isKey(write.key))) return error.InvalidBatchRequest;
         for (req.deletes) |document| if ((@import("group_source_identity.zig").isAnchor(document) or @import("group_source_transfer.zig").isKey(document))) return error.InvalidBatchRequest;
@@ -11021,6 +11028,19 @@ pub const DB = struct {
         artifact.value = public_value;
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return artifact;
+    }
+
+    /// Only consult the other archive in split native builds. The caller
+    /// already includes local counters and owns the probe for this context.
+    pub fn physicalAllocationScope() ?*const fn () callconv(.c) u8 {
+        if (comptime storage_engine.enabled) return &storage_engine.antfly_storage_engine_allocation_scope_v1;
+        return null;
+    }
+
+    pub fn physicalPostingMemory() [6]u64 {
+        var bytes: [6]u64 = @splat(0);
+        if (comptime storage_engine.enabled) storage_engine.antfly_storage_engine_posting_memory_v1(&bytes);
+        return bytes;
     }
 
     /// Metrics recorded by replay belong to the physical engine, which is
@@ -45647,6 +45667,8 @@ pub const DB = struct {
     }
 
     pub fn search(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.query);
+        defer saved_origin.leave();
         if (comptime storage_engine.enabled) return storage_engine.call("search", .{ self, alloc, req });
         return try self.searchWithExecutionContext(alloc, req, .{});
     }
@@ -47929,6 +47951,9 @@ pub const DB = struct {
         }
 
         fn run(raw: ?*anyopaque, a: Allocator, components: []const db_query_search.ComposedComponent) !?db_query_search.ComposedComponentBatch {
+            // This release does not support dense search on freestanding
+            // targets. Leave its error handling to the serial path.
+            if (comptime builtin.os.tag == .freestanding) return null;
             const self: *HybridComponents = @ptrCast(@alignCast(raw.?));
             if (components.len != 2 or components[1].query != .dense) return null;
             if (components[0].query != .text and components[0].query != .default_text) return null;
@@ -51186,6 +51211,8 @@ pub const DB = struct {
     }
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.query);
+        defer saved_origin.leave();
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
         var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile, false)) orelse return null };
         const read = &txn.pinned;
@@ -51221,6 +51248,10 @@ pub const DB = struct {
                     else => return err,
                 };
             }
+            result.profile.ordinal_lookups = captured.ordinal_lookups;
+            result.profile.ordinal_cache_hits = captured.ordinal_cache_hits;
+            result.profile.ordinal_window_lookups = captured.ordinal_window_lookups;
+            result.profile.ordinal_partial_hits = captured.ordinal_partial_hits;
             result.profile.db_access_wait_ns = read.admitted -| read.admission_started;
             result.profile.request_prepare_ns = started -| read.admitted;
             result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
@@ -125513,6 +125544,12 @@ test "passage replay inventory distinguishes absent reservations from unrelated 
     try std.testing.expectError(error.IncompleteForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{ last, last }));
 }
 
+test "fixed-size post-ingest memory cycles" {
+    var dir = try TestDirectory.init("memory-cycles");
+    defer dir.cleanup();
+    try @import("memory_cycles.zig").run(DB, dir.path());
+}
+
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
     if (platform.env.getenv("ANTFLY_BENCH_SPLIT_QUALITY")) |path| return runScopedSplitQuality(path);
     const previous_level = std.testing.log_level;
@@ -135109,6 +135146,96 @@ test "db text merge shutdown cancels a worker blocked on descriptor admission" {
     try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
 }
 
+test "db close retains mutation state through the last maintenance callback" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Gate = struct {
+        var entered: std.Io.Event = .unset;
+        var epoch: u64 = 0;
+        var retained = false;
+
+        fn run(raw: *anyopaque, _: independent_maintenance.Owner.Work) !bool {
+            const db: *DB = @ptrCast(@alignCast(raw));
+            entered.set(db.backend_runtime.io().?);
+            // The release/acquire pair makes changes made before stop visible
+            // here. Return before stop joins us, without touching freed data.
+            while (!db.independent_maintenance.stopping.load(.acquire)) platform.time.yieldNow();
+            retained = db.rewrite_program_cache.epoch == epoch and
+                db.lastRunUntilIdleNoProgressDiagnostic() != null;
+            return false;
+        }
+    };
+
+    var directory = try TestDirectory.init("close-maintenance-state");
+    defer directory.cleanup();
+    var db = try DB.open(std.testing.allocator, directory.path(), .{});
+    var open = true;
+    defer if (open) db.close();
+    try db.setLastRunUntilIdleNoProgressDiagnostic("pending", 1, 2, 3);
+    Gate.epoch = db.rewrite_program_cache.epoch;
+    Gate.entered = .unset;
+    Gate.retained = false;
+    var port = db.independentMaintenancePort();
+    port.run = Gate.run;
+    db.independent_maintenance.start(port);
+    try std.testing.expect(db.independent_maintenance.future != null);
+    try Gate.entered.waitTimeout(db.backend_runtime.io().?, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    db.close();
+    open = false;
+    try std.testing.expect(Gate.retained);
+}
+
+test "db close retains replay watermarks until the last journal cleanup returns" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Runtime = @import("derived/io_threaded_runtime.zig").DerivedRuntime;
+    const Gate = struct {
+        var runtime: *Runtime = undefined;
+        var entered: std.Io.Event = .unset;
+        var verified = false;
+
+        fn truncate(raw: *anyopaque, sequence: u64) !void {
+            // Pause a real cleanup dispatch until close signals the executor.
+            // The condition and its predicate share the executor's mutex.
+            const io = runtime.threaded.io();
+            {
+                runtime.mutex.lockUncancelable(io);
+                defer runtime.mutex.unlock(io);
+                entered.set(io);
+                while (!runtime.shutdown) runtime.cond.waitUncancelable(io, &runtime.mutex);
+            }
+            const ctx: *AsyncContext = @ptrCast(@alignCast(raw));
+            const resolution = ctx.resolution_runtime orelse return;
+            const promotion = ctx.promotion_runtime orelse return;
+            if (!resolution.shutdown_flag.load(.acquire) or !promotion.shutdown_flag.load(.acquire)) return;
+            try truncateReplaySequenceAsync(raw, sequence);
+            verified = true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("close-replay-watermarks");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .executor = .{ .backend = .io_threaded } });
+    var open = true;
+    defer if (open) db.close();
+    Gate.runtime = @ptrCast(@alignCast(db.executor.ptr));
+    Gate.entered = .unset;
+    Gate.verified = false;
+    Gate.runtime.truncate_fn = Gate.truncate;
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"durable\"}" }}, .sync_level = .write });
+    try Gate.entered.waitTimeout(Gate.runtime.threaded.io(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    db.close();
+    open = false;
+    try std.testing.expect(Gate.verified);
+
+    var reopened = try DB.open(alloc, directory.path(), .{});
+    defer reopened.close();
+    try reopened.waitForCurrentSyncLevel(.full_text);
+    const value = (try reopened.get(alloc, "doc")).?;
+    defer alloc.free(value);
+    try std.testing.expectEqualStrings("{\"body\":\"durable\"}", value);
+}
+
 test "db close stops text admission before joining derived publishers" {
     if (builtin.single_threaded) return error.SkipZigTest;
 
@@ -141804,18 +141931,71 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
-    try qualifyDenseStreaming(doc_count, batch_docs, false);
+    try qualifyDenseStreaming(doc_count, batch_docs, .{});
+}
+
+test "db dense streaming budget rejection releases the write batch once" {
+    const memory = process_memory_mod.pressureSnapshot();
+    if (!memory.available or memory.resident_bytes <= 1) return error.SkipZigTest;
+    try std.testing.expectError(error.ResourceBudgetExceeded, qualifyDenseStreaming(128, 128, .{ .max_rss_bytes = 1 }));
 }
 
 test "db dense replay subtrees serve new vectors through catch-up and reopen" {
     // Withhold executor notification while writing to make replay debt
     // deterministic. This exercises the actual derived worker and capture.
-    try qualifyDenseStreaming(40 * 128, 128, true);
+    try qualifyDenseStreaming(40 * 128, 128, .{ .mode = .replay });
 }
 
-fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool) !void {
+test "db dense replay subtrees fit bounded scratch under pressure and publish once" {
+    try qualifyDenseStreaming(40 * 128, 128, .{ .mode = .pressured_replay });
+}
+
+fn writeDenseStreamingBatch(db: *DB, alloc: std.mem.Allocator, first: usize, count: usize) !void {
+    const writes = try alloc.alloc(types.BatchWrite, count);
+    var initialized: usize = 0;
+    defer {
+        for (writes[0..initialized]) |write| {
+            alloc.free(write.key);
+            alloc.free(write.value);
+        }
+        alloc.free(writes);
+    }
+    for (writes, 0..) |*write, offset| {
+        const doc_id = first + offset;
+        const key = try std.fmt.allocPrint(alloc, "doc:{d}", .{doc_id});
+        errdefer alloc.free(key);
+        const value = try std.fmt.allocPrint(
+            alloc,
+            "{{\"title\":\"doc-{d}\",\"_embeddings\":{{\"dense_idx\":[{d},{d},{d},{d},{d},{d},{d},{d}]}}}}",
+            .{
+                doc_id,
+                (doc_id *% 17 +% 3) % 997,
+                (doc_id *% 31 +% 5) % 991,
+                (doc_id *% 43 +% 7) % 983,
+                (doc_id *% 59 +% 11) % 977,
+                (doc_id *% 71 +% 13) % 971,
+                (doc_id *% 83 +% 17) % 967,
+                (doc_id *% 97 +% 19) % 953,
+                (doc_id *% 109 +% 23) % 947,
+            },
+        );
+        write.* = .{
+            .key = key,
+            .value = value,
+        };
+        initialized += 1;
+    }
+    try db.batch(.{ .writes = writes, .sync_level = .write });
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, options: struct {
+    mode: enum { ordinary, replay, pressured_replay } = .ordinary,
+    max_rss_bytes: ?u64 = null,
+}) !void {
+    const replay_case = options.mode != .ordinary;
+    const pressure = options.mode == .pressured_replay;
     const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
-    const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
+    const max_rss_bytes = options.max_rss_bytes orelse readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
     var peak_rss_bytes: u64 = 0;
     var peak_working_set_bytes: u64 = 0;
@@ -141832,7 +142012,14 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool)
     };
     const started_ns = monotonicTimeNs();
     {
+        var constrained = resource_manager_mod.ResourceManager.init(.{});
+        defer constrained.deinit(alloc);
+        if (pressure) {
+            constrained.lifetimes = .{ .limit = 512 * 1024, .enabled = .{ true, false, false }, .flex_windows = true };
+            constrained.lifetimes.pressured.store(true, .monotonic);
+        }
         var db = try DB.open(alloc, std.mem.span(path), .{
+            .resource_manager = if (pressure) &constrained else null,
             .ttl_cleanup = .{ .enabled = false },
         });
         defer db.close();
@@ -141857,46 +142044,7 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool)
                 bulk_open = true;
             }
             const count = @min(batch_docs, doc_count - first);
-            const writes = try alloc.alloc(types.BatchWrite, count);
-            var initialized: usize = 0;
-            errdefer {
-                for (writes[0..initialized]) |write| {
-                    alloc.free(write.key);
-                    alloc.free(write.value);
-                }
-                alloc.free(writes);
-            }
-            for (writes, 0..) |*write, offset| {
-                const doc_id = first + offset;
-                const key = try std.fmt.allocPrint(alloc, "doc:{d}", .{doc_id});
-                errdefer alloc.free(key);
-                const value = try std.fmt.allocPrint(
-                    alloc,
-                    "{{\"title\":\"doc-{d}\",\"_embeddings\":{{\"dense_idx\":[{d},{d},{d},{d},{d},{d},{d},{d}]}}}}",
-                    .{
-                        doc_id,
-                        (doc_id *% 17 +% 3) % 997,
-                        (doc_id *% 31 +% 5) % 991,
-                        (doc_id *% 43 +% 7) % 983,
-                        (doc_id *% 59 +% 11) % 977,
-                        (doc_id *% 71 +% 13) % 971,
-                        (doc_id *% 83 +% 17) % 967,
-                        (doc_id *% 97 +% 19) % 953,
-                        (doc_id *% 109 +% 23) % 947,
-                    },
-                );
-                write.* = .{
-                    .key = key,
-                    .value = value,
-                };
-                initialized += 1;
-            }
-            try db.batch(.{ .writes = writes, .sync_level = .write });
-            for (writes) |write| {
-                alloc.free(write.key);
-                alloc.free(write.value);
-            }
-            alloc.free(writes);
+            try writeDenseStreamingBatch(&db, alloc, first, count);
             const memory = process_memory_mod.pressureSnapshot();
             peak_rss_bytes = @max(peak_rss_bytes, memory.resident_bytes);
             const working_set_bytes = process_memory_mod.pressureWorkingSetBytes(memory);
@@ -141947,7 +142095,15 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool)
             // Exercise the actual startup default and the operator opt-out.
             // Neither changes visibility, update, delete or reopen semantics.
             const enabled = @import("../dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES") orelse true;
-            try std.testing.expectEqual(enabled, db.owned_resource_manager.?.dense_replay_subtrees);
+            const manager = if (pressure) &constrained else db.owned_resource_manager.?;
+            try std.testing.expectEqual(enabled, manager.dense_replay_subtrees);
+            if (pressure and enabled) {
+                const life = manager.lifetimes.snapshot();
+                try std.testing.expect(life.events[@backingInt(resource_manager_mod.Lifetime.Event.smaller_window)] > 0);
+                try std.testing.expect(life.acquired[0] > 0 and life.peak[0] <= 128 * 1024);
+                try std.testing.expectEqual(0, life.current[0]);
+                try std.testing.expectEqual(0, life.spills[0]);
+            }
             try std.testing.expectEqual(enabled, profile.appended_run_count > 0);
             try std.testing.expectEqual(enabled, profile.appended_run_rows > 0);
             try std.testing.expect(profile.appended_run_rows < doc_count);

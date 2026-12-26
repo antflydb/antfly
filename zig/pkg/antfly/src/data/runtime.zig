@@ -2771,6 +2771,15 @@ pub const HealthSource = struct {
         // One kernel snapshot supplies both ledgers and the cache metrics.
         const owner_metrics = if (comptime linked_storage) self.data_server.storageOwnerContextMetricsBestEffort() else null;
         var resource_snapshot = self.data_server.provisioned_storage.resource_manager.snapshot();
+        if (comptime !linked_storage) {
+            const posting = @import("antfly_local_sources").storage_hbc_adapter.postingMemory();
+            resource_snapshot.posting_blobs = posting[0];
+            resource_snapshot.posting_roots = posting[1];
+            resource_snapshot.posting_overlays = posting[2];
+            resource_snapshot.posting_superseded = posting[3];
+            resource_snapshot.hot_posting = @import("antfly_local_sources").storage_hbc_adapter.hotPostingBytes();
+            resource_snapshot.idle_workspace = @import("antfly_local_sources").storage_hbc_adapter.retainedWorkspaceBytes();
+        }
         if (owner_metrics) |*metrics| DataServer.mergeStorageOwnerResourceStats(&resource_snapshot, metrics);
         try writeResourceMetricsSnapshot(writer, resource_snapshot);
         try writeLsmCacheMetrics(writer, if (comptime linked_storage)
@@ -3517,6 +3526,9 @@ fn asyncMutexMetricValue(stats: antfly.db.types.DBMutexStats, field: AsyncMutexM
 fn storageOwnerLsmCacheStats(metrics: *const kernel_owner_client.ContextMetricsResult) lsm_backend_mod.CacheStats {
     return .{
         .used_bytes = @intCast(metrics.lsm_cache_used_bytes),
+        .peak_used_bytes = @intCast(metrics.lsm_cache_peak_used_bytes),
+        .data_block_used_bytes = @intCast(metrics.lsm_cache_data_block_used_bytes),
+        .data_block_peak_used_bytes = @intCast(metrics.lsm_cache_data_block_peak_used_bytes),
         .entry_count = @intCast(metrics.lsm_cache_entry_count),
         .run_state = storageOwnerLsmCacheKindStats(metrics.lsm_run_state),
         .run_table_raw = storageOwnerLsmCacheKindStats(metrics.lsm_run_table_raw),
@@ -3537,6 +3549,52 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_read_helpers_denied", "counter", "Bounded vector read helpers denied", snapshot.dense_read_tasks.denied);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_batches_total", "counter", "Rerank payload batches ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_batches);
     try health_metrics.appendPromMetric(writer, "antfly_dense_physically_ordered_requests_total", "counter", "Rerank payload requests ordered by retained file and offset", snapshot.dense_read_tasks.physically_ordered_requests);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_forward_bytes", "gauge", "Ordinal to vector hash allocation bytes across indexes", snapshot.ordinal_forward);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_reverse_bytes", "gauge", "Vector to ordinal hash allocation bytes across indexes", snapshot.ordinal_reverse);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_limit_bytes", "gauge", "Combined hash allocation limit in bytes", snapshot.ordinal_limit);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_bypasses_total", "counter", "Hash growth attempts skipped at the ordinal map limit", snapshot.ordinal_bypasses);
+    const life = snapshot.lifetime;
+    inline for (.{ "construction", "checkpoint", "query" }, 0..) |domain, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_bytes", "gauge", "Charged temporary page extent bytes", life.current[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_peak_bytes", "gauge", "Peak overlapping temporary page extent bytes", life.peak[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_admitted_total", "counter", "Admitted temporary page extents", life.acquired[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_denied_total", "counter", "Temporary page extents declined", life.declined[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_overflow_total", "counter", "Temporary allocations forwarded to the original allocator", life.spills[ix]);
+    }
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_pressured", "gauge", "Sustained memory or enabled I/O pressure with file fault activity", life.pressured);
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_major_faults_per_second", "gauge", "Cgroup major faults per second", life.faults);
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_refaults_per_second", "gauge", "Cgroup file page refaults per second", life.refaults);
+    try health_metrics.appendPromMetric(writer, "antfly_cache_admission_level", "gauge", "Pressure level from normal (0) to maximal (4)", life.admission_level);
+    inline for (resource_manager_mod.Lifetime.event_names, 0..) |event, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_memory_" ++ event ++ "_total", "counter", "Memory policy events for " ++ event, life.events[ix]);
+    }
+    if (snapshot.probe_enabled != 0) {
+        inline for (resource_manager_mod.LinkedAllocationProbe.origins, 0..) |scope, ix| {
+            try health_metrics.appendPromMetric(writer, "antfly_probe_medium_" ++ scope ++ "_bytes", "gauge", "Live requests over 32 KiB through 1 MiB by allocation scope", snapshot.probe_origins[ix]);
+            try health_metrics.appendPromMetric(writer, "antfly_probe_large_" ++ scope ++ "_bytes", "gauge", "Live requests over 1 MiB by allocation scope", snapshot.probe_origins[ix + 8]);
+        }
+        try health_metrics.appendPromMetric(writer, "antfly_probe_unclassified_bytes", "gauge", "Live requests omitted by the bounded origin table", snapshot.origin_missed);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_blob_bytes", "gauge", "Unique posting blobs retained across generations", snapshot.posting_blobs);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_roots", "gauge", "Posting roots still held including leased readers", snapshot.posting_roots);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_superseded_generations", "gauge", "Replaced posting generations pinned by readers or descendants", snapshot.posting_superseded);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_overlays", "gauge", "Posting overlays still held including leased readers", snapshot.posting_overlays);
+    }
+    try health_metrics.appendPromMetric(writer, "antfly_dense_hot_posting_bytes", "gauge", "Bytes held in hot posting blocks in this kernel", snapshot.hot_posting);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_idle_workspace_bytes", "gauge", "HBC search scratch bytes returned to idle slots in this kernel", snapshot.idle_workspace);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_enabled", "gauge", "Whether linked allocation measurement is enabled", snapshot.probe_enabled);
+    inline for (.{ "small", "medium", "large" }, 0..) |bucket, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_dense_probe_" ++ bucket ++ "_bytes", "gauge", "Live linked requests by size, up to 32 KiB, up to 1 MiB, or larger", snapshot.probe_sizes[ix]);
+    }
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_live_bytes", "gauge", "Live requested bytes through the linked context allocator", snapshot.probe_live);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_sampled_bytes", "gauge", "Historical sampled page footprint in bytes, including unmapped addresses", snapshot.probe_sampled);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_probe_idle_resident_bytes", "gauge", "Sampled resident page bytes with no live linked allocator overlap, including possible reuse outside this allocator", snapshot.probe_idle_resident);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_nodes_bytes", "gauge", "Bytes in individually allocated serving WAL tree nodes", snapshot.serving_wal.nodes);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_chunks_bytes", "gauge", "Bytes in shared serving WAL transaction buffers and headers", snapshot.serving_wal.chunks);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_pool_bytes", "gauge", "Bytes reserved by serving WAL node pools including unused slots", snapshot.serving_wal.pool);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_pooled_nodes_bytes", "gauge", "Live node bytes within serving WAL pools already included in pool bytes", snapshot.serving_wal.pooled_nodes);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_replay_bytes", "gauge", "Bytes in serving WAL recovery arrays and buffers", snapshot.serving_wal.replay);
+    try health_metrics.appendPromMetric(writer, "antfly_dense_serving_wal_retained_bytes", "gauge", "Serving WAL allocation bytes including pool slack, excluding source payloads, may overlap resource charges", snapshot.serving_wal.retained());
+    try health_metrics.appendPromMetric(writer, "antfly_resource_post_ingest_read_trim_bytes", "counter", "Bytes released from cold LSM blocks during post-ingest search traffic", snapshot.read_trim_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_used_bytes", "gauge", "Aggregate physical host memory currently charged to ResourceManager", snapshot.memory.used_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_peak_bytes", "gauge", "Upper bound on aggregate charged memory, summing independently recorded ledger peaks", snapshot.memory.peak_bytes);
     try health_metrics.appendPromMetric(writer, "antfly_resource_host_memory_soft_limit_bytes", "gauge", "Aggregate managed host-memory soft limit", snapshot.memory.soft_limit_bytes);
@@ -3556,6 +3614,7 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_waits_total", "counter", "Dense queries queued for candidate-scan permits", snapshot.dense_search_admission.waits);
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_cancellations_total", "counter", "Queued dense searches cancelled before admission", snapshot.dense_search_admission.cancellations);
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_wait_ns_total", "counter", "Cumulative nanoseconds dense queries spent queued for candidate-scan permits", snapshot.dense_search_admission.wait_ns);
+    if (snapshot.probe_enabled != 0) try writeResourceMetricFamily(writer, snapshot, .requested_bytes, "antfly_resource_budgeted_live_bytes", "gauge", "Live BudgetedAllocator demand per slice excluding spare credit, overlaps owner bytes");
     try writeResourceMetricFamily(writer, snapshot, .used_bytes, "antfly_resource_used_bytes", "gauge", "Resource slice bytes currently accounted");
     try writeResourceMetricFamily(writer, snapshot, .peak_bytes, "antfly_resource_peak_bytes", "gauge", "Upper bound on resource slice charged bytes, summing independently recorded ledger peaks");
     try writeResourceMetricFamily(writer, snapshot, .soft_limit_bytes, "antfly_resource_soft_limit_bytes", "gauge", "Resource slice soft limit in bytes");
@@ -3589,6 +3648,7 @@ fn writeCapacityDomainMetrics(
 }
 
 const ResourceMetricField = enum {
+    requested_bytes,
     used_bytes,
     peak_bytes,
     soft_limit_bytes,
@@ -3618,6 +3678,7 @@ fn writeResourceMetricFamily(
 
 fn resourceMetricValue(stats: resource_manager_mod.SliceStats, field: ResourceMetricField) u64 {
     return switch (field) {
+        .requested_bytes => stats.requested_bytes,
         .used_bytes => stats.used_bytes,
         .peak_bytes => stats.peak_bytes,
         .soft_limit_bytes => stats.soft_limit_bytes,
@@ -3652,6 +3713,9 @@ fn storageOwnerLsmCacheKindStats(stats: anytype) lsm_backend_mod.CacheKindStats 
         .hits = stats.hits,
         .misses = stats.misses,
         .inserts = stats.inserts,
+        .transient_serves = stats.transient_serves,
+        .policy_bypasses = stats.policy_bypasses,
+        .peak_used_bytes = @intCast(stats.peak_used_bytes),
         .evictions = stats.evictions,
         .invalidations = stats.invalidations,
         .waits = stats.waits,
@@ -5871,6 +5935,8 @@ pub const DataServer = struct {
     distributed_read_http_executor: ?*antfly.common.http.IoHttpExecutor = null,
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
+    pressure_future: ?std.Io.Future(void) = null,
+    pressure_ticking: std.atomic.Value(bool) = .init(false),
     dense_publication_future: ?std.Io.Future(void) = null,
     publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
@@ -6910,12 +6976,46 @@ pub const DataServer = struct {
     /// Sum the two ledgers using the kernel's limits. Peaks remain an upper
     /// bound, since independently recorded peaks need not occur together.
     fn mergeStorageOwnerResourceStats(stats: *resource_manager_mod.Stats, metrics: *const kernel_owner_client.ContextMetricsResult) void {
+        stats.read_trim_bytes +|= metrics.read_trim_bytes;
+        stats.ordinal_forward +|= metrics.ordinal_forward;
+        stats.ordinal_reverse +|= metrics.ordinal_reverse;
+        stats.ordinal_limit = metrics.ordinal_limit;
+        stats.ordinal_bypasses +|= metrics.ordinal_bypasses;
+        stats.posting_blobs = metrics.posting_blobs;
+        stats.posting_roots = metrics.posting_roots;
+        stats.posting_overlays = metrics.posting_overlays;
+        stats.posting_superseded = metrics.posting_superseded;
+        stats.probe_origins = metrics.probe_origins;
+        stats.origin_missed = metrics.origin_missed;
+        stats.lifetime.events = metrics.pressure_events;
+        stats.lifetime.admission_level = metrics.admission_level;
+        stats.probe_sizes = metrics.probe_sizes;
+        stats.hot_posting = metrics.hot_posting;
+        stats.idle_workspace = metrics.idle_workspace;
+        stats.probe_enabled = metrics.probe_enabled;
+        stats.probe_live = metrics.probe_live;
+        stats.probe_sampled = metrics.probe_sampled;
+        stats.lifetime.current = metrics.scratch_current;
+        stats.lifetime.peak = metrics.scratch_peak;
+        stats.lifetime.acquired = metrics.scratch_acquired;
+        stats.lifetime.declined = metrics.scratch_declined;
+        stats.lifetime.spills = metrics.scratch_spills;
+        stats.lifetime.pressured = metrics.file_pressured;
+        stats.lifetime.faults = metrics.file_faults;
+        stats.lifetime.refaults = metrics.file_refaults;
+        stats.probe_idle_resident = metrics.probe_idle_resident;
+        stats.serving_wal.nodes +|= metrics.serving_wal_nodes;
+        stats.serving_wal.pooled_nodes +|= metrics.serving_wal_pooled_nodes;
+        stats.serving_wal.chunks +|= metrics.serving_wal_chunks;
+        stats.serving_wal.replay +|= metrics.serving_wal_replay;
+        stats.serving_wal.pool +|= metrics.serving_wal_pool;
         mergeStorageOwnerBudgetStats(&stats.memory, metrics.resource_memory);
         const count = @min(@min(stats.slices.len, metrics.resource_slices.len), @as(usize, metrics.resource_slice_count));
         for (stats.slices[0..count], metrics.resource_slices[0..count]) |*slice, kernel| mergeStorageOwnerBudgetStats(slice, kernel);
     }
 
     fn mergeStorageOwnerBudgetStats(stats: anytype, kernel: kernel_owner_client.ContextResourceBudgetStats) void {
+        if (comptime @hasField(@TypeOf(stats.*), "requested_bytes")) stats.requested_bytes +|= kernel.requested_bytes;
         stats.used_bytes +|= kernel.used_bytes;
         stats.peak_bytes +|= kernel.peak_bytes;
         if (kernel.soft_limit_bytes != 0) stats.soft_limit_bytes = kernel.soft_limit_bytes;
@@ -10168,13 +10268,25 @@ pub const DataServer = struct {
             .maintenance => &self.maintenance_worker_lease,
             .store_report => &self.store_report_worker_lease,
         };
-        if (slot.* == null) slot.* = try (try self.ensureBackendRuntime()).acquireWorkers(.{
-            .capacity = switch (lane) {
-                // Builder and completed-publication consumer must progress independently.
-                .maintenance => 2,
-                .store_report => 1,
-            },
-        });
+        if (slot.* == null) {
+            const runtime = try self.ensureBackendRuntime();
+            // Reserve the optional sampler through the same bounded executor.
+            // Keep two independent slots for the builder and publication even
+            // when there is no room for the third.
+            const required: usize = if (lane == .maintenance) 2 else 1;
+            if (lane == .maintenance and self.provisioned_storage.resource_manager.monitorFilePressure()) {
+                slot.* = runtime.acquireWorkers(.{
+                    .capacity = required + 1,
+                    // Store reports start lazily. Leave their slot available
+                    // when maintenance wins the race to start first.
+                    .leave_free = if (self.store_report_worker_lease == null) 1 else 0,
+                }) catch |err| switch (err) {
+                    error.WorkerCapacityExceeded => null,
+                    else => return err,
+                };
+            }
+            if (slot.* == null) slot.* = try runtime.acquireWorkers(.{ .capacity = required });
+        }
         return slot.*.?.io();
     }
 
@@ -10239,6 +10351,11 @@ pub const DataServer = struct {
                 self.dense_publication_future = null;
             }
             self.lsm_maintenance_future = try io.concurrent(lsmMaintenanceWorkerMain, .{self});
+            // Optional sampling must never deny a required publication or
+            // maintenance worker. A saturated executor retains inline ticks.
+            if (self.maintenance_worker_lease.?.capacity > 2) {
+                self.pressure_future = io.concurrent(filePressureWorkerMain, .{self}) catch null;
+            }
         }
     }
 
@@ -10356,6 +10473,8 @@ pub const DataServer = struct {
             signal.notify();
             future.cancel(io);
             self.lsm_maintenance_future = null;
+            if (self.pressure_future) |*worker| worker.cancel(io);
+            self.pressure_future = null;
             self.dense_publication_future.?.cancel(io);
             self.dense_publication_future = null;
             self.detachLinkedCheckpointConsumer();
@@ -10453,6 +10572,32 @@ pub const DataServer = struct {
         return (err == error.Canceled or err == error.Cancelled) and self.lsmMaintenanceWorkerStopping();
     }
 
+    fn tickReadPressure(self: *DataServer) void {
+        const resources = &self.provisioned_storage.resource_manager;
+        if ((resources.post_ingest_read_trim or resources.rss_trim or resources.monitorFilePressure()) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+            // Only the manager that owns the block cache observes both
+            // foreground sessions and the corresponding write epoch.
+            if (comptime linked_storage) {
+                if (self.kernel_owner_source) |source| _ = source.trimDuringQueries();
+            } else {
+                _ = resources.trimDuringQueries();
+            }
+        }
+    }
+
+    // A compaction can spend minutes in filesystem calls. Keep the owner
+    // pressure decision current even if no other maintenance can progress.
+    // The manager rate-limits samples and rejects overlapping trim attempts.
+    fn filePressureWorkerMain(self: *DataServer) void {
+        const io = self.maintenance_worker_lease.?.io();
+        self.pressure_ticking.store(true, .release);
+        defer self.pressure_ticking.store(false, .release);
+        while (!self.lsmMaintenanceWorkerStopping()) {
+            self.tickReadPressure();
+            io.sleep(.fromMilliseconds(1000), .awake) catch return;
+        }
+    }
+
     fn lsmMaintenanceWorkerMain(self: *DataServer) void {
         var consecutive_lock_deferrals: usize = 0;
         while (!self.lsmMaintenanceWorkerStopping()) {
@@ -10461,6 +10606,7 @@ pub const DataServer = struct {
                 self.sleepLsmMaintenanceWorker();
                 continue;
             }
+            if (!self.pressure_ticking.load(.acquire)) self.tickReadPressure();
             // Consume accepted work only when its retry boundary is eligible.
             const woke = self.lsm_maintenance_wake.swap(false, .acq_rel);
             if (!woke and !self.backgroundMaintenanceDue(now_ns)) {
@@ -35302,6 +35448,13 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime !linked_storage)
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
 
+    // Isolate speculative warmup from the independent startup scan. A cold
+    // inspection can legitimately keep an owner when storage reports busy.
+    // Start with no outstanding scan, then request one after the first read.
+    if (comptime linked_storage) server.provisioned_startup_catch_up_completed_full_scan_epoch.store(
+        server.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
+        .release,
+    );
     try server.requestProvisionedCacheWarmup();
     server.drainDataServerBackgroundJobs();
 
@@ -35311,9 +35464,9 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        // Startup catch-up inspects this cold group once. The
-        // speculative warmup must never open its writable owner.
-        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_completed.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
     } else {
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
@@ -35332,9 +35485,6 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
     }
 
-    // Closing the transient catch-up owner can invalidate the first status.
-    // Observe the next refresh after that lifecycle change.
-    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
     var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
     defer snapshot_statuses.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
@@ -35360,7 +35510,14 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+
+        try server.requestProvisionedStartupCatchUpNow();
+        server.drainDataServerBackgroundJobs();
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_failed.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        try std.testing.expectEqual(owner_cache.miss_count, owner_source.cacheStats().miss_count);
     } else {
         const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
@@ -35376,7 +35533,7 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime linked_storage) {
         const owner_cache = server.kernel_owner_source.?.cacheStats();
         try std.testing.expect(owner_cache.hit_count > hits_before_batch);
-        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
     } else {
         const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
@@ -42789,13 +42946,78 @@ fn consumerTests() type {
 
             // Node usage and kernel usage together cross the kernel's hard limit.
             var slice: resource_manager_mod.SliceStats = .{ .name = "slice", .used_bytes = 10 };
-            DataServer.mergeStorageOwnerBudgetStats(&slice, .{ .used_bytes = 95, .soft_limit_bytes = 50, .hard_limit_bytes = 100 });
+            slice.requested_bytes = 3;
+            DataServer.mergeStorageOwnerBudgetStats(&slice, .{ .used_bytes = 95, .requested_bytes = 60, .soft_limit_bytes = 50, .hard_limit_bytes = 100 });
+            try std.testing.expectEqual(63, slice.requested_bytes);
             try std.testing.expectEqual(resource_manager_mod.Pressure.hard, slice.pressure);
 
             // A node-level state above what the merged numbers imply is kept.
             var node_hard: resource_manager_mod.MemoryStats = .{ .pressure = .hard };
             DataServer.mergeStorageOwnerBudgetStats(&node_hard, .{});
             try std.testing.expectEqual(resource_manager_mod.Pressure.hard, node_hard.pressure);
+        }
+
+        test "data runtime kernel resource metrics carry linked cache pressure and reclamation" {
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            defer manager.deinit(std.testing.allocator);
+            var snapshot = manager.snapshot();
+            snapshot.read_trim_bytes = 11;
+            snapshot.serving_wal.chunks = 19;
+            const owner: kernel_owner_client.ContextMetricsResult = .{
+                .read_trim_bytes = 37,
+                .ordinal_forward = 812,
+                .ordinal_reverse = 318,
+                .hot_posting = 7800,
+                .idle_workspace = 1003,
+                .probe_enabled = 1,
+                .probe_live = 9087,
+                .probe_origins = @splat(1234),
+                .origin_missed = 600,
+                .admission_level = 3,
+                .pressure_events = @splat(72),
+                .probe_sizes = .{ 9087, 0, 0 },
+                .scratch_peak = .{ 30, 40, 50 },
+                .posting_superseded = 7,
+                .probe_sampled = 8192,
+                .probe_idle_resident = 4096,
+                .serving_wal_chunks = 81,
+                .serving_wal_nodes = 80,
+                .serving_wal_replay = 120,
+                .serving_wal_pool = 200,
+                .serving_wal_pooled_nodes = 90,
+                .lsm_cache_used_bytes = 400,
+                .lsm_cache_peak_used_bytes = 620,
+                .lsm_cache_data_block_used_bytes = 300,
+                // Peaks may not be simultaneous. Never sum per-kind peaks.
+                .lsm_cache_data_block_peak_used_bytes = 450,
+                .lsm_run_table_index = .{ .used_bytes = 100 },
+                .lsm_run_table_block = .{ .used_bytes = 240, .peak_used_bytes = 390, .transient_serves = 12, .policy_bypasses = 7 },
+                .lsm_run_table_physical_block = .{ .used_bytes = 60, .peak_used_bytes = 80 },
+            };
+            DataServer.mergeStorageOwnerResourceStats(&snapshot, &owner);
+            try std.testing.expectEqual(48, snapshot.read_trim_bytes);
+            try std.testing.expectEqual(812, snapshot.ordinal_forward);
+            try std.testing.expectEqual(318, snapshot.ordinal_reverse);
+            try std.testing.expectEqual(7800, snapshot.hot_posting);
+            try std.testing.expectEqual(1003, snapshot.idle_workspace);
+            try std.testing.expectEqual(9087, snapshot.probe_live);
+            try std.testing.expectEqual(1234, snapshot.probe_origins[15]);
+            try std.testing.expectEqual(600, snapshot.origin_missed);
+            try std.testing.expectEqual(3, snapshot.lifetime.admission_level);
+            try std.testing.expectEqual(72, snapshot.lifetime.events[19]);
+            try std.testing.expectEqual(9087, snapshot.probe_sizes[0]);
+            try std.testing.expectEqual(40, snapshot.lifetime.peak[1]);
+            try std.testing.expectEqual(7, snapshot.posting_superseded);
+            try std.testing.expectEqual(4096, snapshot.probe_idle_resident);
+            try std.testing.expectEqual(500, snapshot.serving_wal.retained());
+            try std.testing.expectEqual(90, snapshot.serving_wal.pooled_nodes);
+            const stats = storageOwnerLsmCacheStats(&owner);
+            try std.testing.expectEqual(620, stats.peak_used_bytes);
+            try std.testing.expectEqual(300, stats.data_block_used_bytes);
+            try std.testing.expectEqual(450, stats.data_block_peak_used_bytes);
+            try std.testing.expectEqual(390, stats.run_table_block.peak_used_bytes);
+            try std.testing.expectEqual(12, stats.run_table_block.transient_serves);
+            try std.testing.expectEqual(7, stats.run_table_block.policy_bypasses);
         }
 
         test "data runtime kernel resource metrics preserve accounting counters" {
@@ -42897,16 +43119,21 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
             };
 
+            // initApiServer opens persistent job stores under the replica root.
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            defer std.testing.allocator.free(root);
             var server: DataServer = .{
                 .alloc = std.testing.allocator,
                 .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(std.testing.allocator),
                 .read_source = antfly.public_api.ProvisionedTableReadSource.init(
-                    ".",
+                    root,
                     FakeCatalog.iface(),
                     antfly.raft.read_gate.alreadyReadSafeBarrier(),
                 ),
                 .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
-                    ".",
+                    root,
                     FakeCatalog.iface(),
                 ),
                 .status_source = FakeStatus.iface(),
@@ -42918,7 +43145,7 @@ fn consumerTests() type {
             try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
             try server.initApiServer();
             const apply_sm = try std.testing.allocator.create(RaftTableApplyStateMachine);
-            apply_sm.* = try RaftTableApplyStateMachine.init(std.testing.allocator, ".", FakeCatalog.iface(), null);
+            apply_sm.* = try RaftTableApplyStateMachine.init(std.testing.allocator, root, FakeCatalog.iface(), null);
             apply_sm.attachProvisionedStorage(&server.provisioned_storage);
             apply_sm.writer_unavailable_retries_total.store(9, .monotonic);
             apply_sm.writer_unavailable_logs_suppressed_total.store(7, .monotonic);
@@ -43038,6 +43265,7 @@ fn consumerTests() type {
             server.provisioned_root_refresh_completed.store(7, .monotonic);
             server.provisioned_root_refresh_failed.store(1, .monotonic);
             server.provisioned_root_refresh_last_duration_ns.store(66, .monotonic);
+            server.provisioned_storage.resource_manager.ordinal_maps.bypasses.store(17, .monotonic);
             for (0..7) |_| server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.WriterLocked);
             server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.ResourceBudgetExceeded);
             server.provisioned_storage.resource_manager.recordDerivedRecoverableRetry(error.ReplayDocumentNotVisible);
@@ -43053,6 +43281,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_tables 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_groups 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_runtime_status_indexes 2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output, "\nantfly_dense_ordinal_bypasses_total 17\n") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_api_requests_total 1") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_raft_writer_unavailable_retries_total 9") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_raft_writer_unavailable_logs_suppressed_total 7") != null);
@@ -46152,6 +46381,7 @@ fn consumerTests() type {
             server.vector_block_maintenance_next_eligible_ns.store(100, .release);
             try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
 
+            manager.lifetimes.io_signal = true;
             // Completed publications have a joined consumer independent of the
             // pressure-deferred LSM task. An empty round must not start a build.
             server.lsm_maintenance_next_eligible_ns.store(0, .release);
@@ -46160,7 +46390,9 @@ fn consumerTests() type {
             try std.testing.expect(server.dense_publication_future != null);
             server.provisioned_storage.resource_manager.dense_checkpoint_ready.notify();
             const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-            while (server.dense_publication_rounds.load(.acquire) == 0) {
+            try std.testing.expectEqual(3, server.maintenance_worker_lease.?.capacity);
+            try std.testing.expect(server.pressure_future != null);
+            while (!server.pressure_ticking.load(.acquire) or server.dense_publication_rounds.load(.acquire) == 0) {
                 if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
@@ -46181,6 +46413,8 @@ fn consumerTests() type {
             try server.startLsmMaintenanceWorker();
             try std.testing.expect(server.lsm_maintenance_future == null);
             try std.testing.expect(server.dense_publication_future == null);
+            try std.testing.expect(server.pressure_future == null);
+            try std.testing.expect(!server.pressure_ticking.load(.acquire));
             try std.testing.expect(server.maintenance_worker_lease != null);
             // Producers can finish after this consumer shuts down, without retaining
             // a dead I/O runtime or a callback into the DataServer.
@@ -49050,7 +49284,15 @@ fn consumerTests() type {
                 .listener_cfg = undefined,
             };
             defer server.deinit();
+            // Start maintenance before the first report, with just enough
+            // slots for the two mandatory workers and the report worker.
+            server.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(server.alloc, .{ .lane_limits = .{ .worker_capacity = 3 } });
+            server.backend_runtime = server.owned_backend_runtime.?.ptr();
+            server.provisioned_storage.resource_manager.lifetimes.io_signal = true;
             const io = try server.ensureBackgroundWorkerIo(.maintenance);
+            _ = try server.ensureBackgroundWorkerIo(.store_report);
+            try std.testing.expectEqual(2, server.maintenance_worker_lease.?.capacity);
+            try std.testing.expectEqual(3, server.backend_runtime.?.laneStats().reserved_workers);
             var release: std.Io.Event = .unset;
             const Worker = struct {
                 fn run(task_io: std.Io, event: *std.Io.Event) void {
