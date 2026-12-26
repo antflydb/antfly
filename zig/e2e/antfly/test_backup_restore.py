@@ -1525,6 +1525,18 @@ def _create_cluster_table_when_admitted(
         result.setdefault("ttl_duration_ns", 0)
         return result
 
+    def canonical_indexes(indexes):
+        assert isinstance(indexes, dict), "observed table indexes mismatch"
+        normalized = {}
+        for name, index in indexes.items():
+            assert isinstance(index, dict) and index.get("name", name) == name, (
+                "observed table index name mismatch"
+            )
+            normalized[name] = {**index, "name": name}
+        # Compare the whole configuration, including the external flag and
+        # nested algorithm options. JSON keeps true distinct from integer 1.
+        return json.dumps(normalized, sort_keys=True, allow_nan=False)
+
     def verify_observed_definition(table):
         # An uncertain create requires a complete match against the options
         # this fixture can observe in the public table definition.
@@ -1533,6 +1545,7 @@ def _create_cluster_table_when_admitted(
             "description",
             "schema",
             "tablespace_name",
+            "indexes",
         }, "cannot reconcile unknown table create with unsupported definition fields"
         assert table.get("name") == table_name, "observed table name mismatch"
         if "num_shards" in definition:
@@ -1540,6 +1553,19 @@ def _create_cluster_table_when_admitted(
                 isinstance(table.get("shards"), dict)
                 and len(table["shards"]) == definition["num_shards"]
             ), "observed table shard count mismatch"
+        if "indexes" in definition or "indexes" in table:
+            requested = definition.get("indexes", {})
+            observed = table.get("indexes")
+            # Only the built-in text index may be added implicitly.
+            if (
+                isinstance(observed, dict)
+                and "full_text_index_v0" in observed
+                and "full_text_index_v0" not in requested
+            ):
+                requested = {**requested, "full_text_index_v0": {"type": "full_text"}}
+            assert canonical_indexes(observed) == canonical_indexes(requested), (
+                "observed table indexes mismatch"
+            )
         if "tablespace_name" in definition:
             assert table.get("tablespace_name") == definition["tablespace_name"], (
                 "observed table placement mismatch"
