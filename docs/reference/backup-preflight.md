@@ -1015,6 +1015,23 @@ generation blocks the receipt. If published bytes fail verification,
 start in a new directory. Never use the presence of refs alone as a
 recovery receipt.
 
+If the donor repository and signature sets will be unavailable, record
+the SHA-256 digest of the successful staging command's exact stdout,
+including the final newline. Store that digest with the independently
+approved recovery plan before detaching the donor. A pending progress
+report cannot serve as the receipt.
+
+Repeat the original command with `--verify-published` and
+`--published-receipt-sha256 "$APPROVED_RECEIPT_SHA256"`. Omit
+`--reference-file`, `--resume` and `--max-copy-bytes`. Keep the pinned
+inventory, ordered references, verifier policy, recovery keys and
+verification tools available. This mode reads the published manifests,
+refs, seals and attestations from the locked destination. It authenticates
+the complete selection and compares the regenerated receipt with the
+approved digest. A changed reference revision or selection blocks
+acceptance even when the individual manifests still verify. Never derive
+the approved digest from the repository under examination.
+
 For the drill, configure a fresh cluster with the historical verifier,
 the archive recovery keys and a fresh destination primary policy. Restore
 the reported backup ID through the staged filesystem connection. After

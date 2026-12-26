@@ -164,6 +164,25 @@ class NativeStage:
                 stream.flush()
                 os.fsync(fd)
 
+    def published_metadata(self, relative, observed, limit):
+        """Read a bounded member of a locked, published repository once."""
+        if not self.verify_published:
+            raise ValueError("expected published recovery verification")
+        path = self.root / relative
+        self.directory(path.parent)
+        size = self.check(path, stat.S_ISREG).st_size
+        if size > limit:
+            raise ValueError("oversized published metadata")
+        with self.output(relative, size) as stream:
+            generation = file_generation(os.fstat(stream.fileno()))
+            data = stream.read(size)
+            if len(data) != size or generation != file_generation(
+                os.fstat(stream.fileno())
+            ):
+                raise ValueError("published metadata changed")
+            observed.append((path, generation))
+            return data
+
     def _write(self, stream, data):
         # Buffered I/O can persist a prefix even when the first call raises.
         # Never advance the copy receipt past an incomplete chunk.

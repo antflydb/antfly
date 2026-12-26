@@ -5801,6 +5801,13 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "resume_busy",
         "resume_published",
         "recheck_complete",
+        "recheck_detached",
+        "recheck_detached_revision",
+        "recheck_detached_receipt",
+        "recheck_detached_corrupt",
+        "recheck_detached_keyring",
+        "recheck_detached_extra",
+        "recheck_detached_reference",
         "recheck_corrupt",
         "recheck_missing_blob",
         "recheck_missing_refs",
@@ -5922,7 +5929,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         assert case != "keyring_rotated_during_copy"
         if rechecking:
             checked.append(command[3])
-            if case == "recheck_keyring_change":
+            if case in ("recheck_keyring_change", "recheck_detached_keyring"):
                 (tmp_path / "shards").write_bytes(b"replaced")
             if case == "recheck_signature":
                 raise subprocess.CalledProcessError(1, command)
@@ -5993,7 +6000,27 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         # metadata and verifier inputs remain mounted.
         (root / "blobs").rename(tmp_path / "offline")
         blob = next((dest / "blobs/sha256").iterdir())
-        if case == "recheck_corrupt":
+        if case.startswith("recheck_detached"):
+            receipt_pin = hashlib.sha256(receipt.encode()).hexdigest()
+            assert (
+                staging.main([*arguments, "--published-receipt-sha256", receipt_pin])
+                == 2
+            )
+            assert not capsys.readouterr().out
+            (inventory.parent / copy["signature_set"]).unlink()
+            root.rename(tmp_path / "detached")
+            if case == "recheck_detached_receipt":
+                receipt_pin = "ab" * 32
+            if case == "recheck_detached_revision":
+                (dest / "refs/daily").write_bytes(
+                    original.replace(b'"generation":2', b'"generation":3')
+                )
+            if case == "recheck_detached_extra":
+                (dest / "refs/other").write_bytes(original)
+            if case == "recheck_detached_reference":
+                arguments.extend(["--reference-file", str(dest / "refs/daily")])
+            arguments.extend(["--published-receipt-sha256", receipt_pin])
+        if case in ("recheck_corrupt", "recheck_detached_corrupt"):
             blob.write_bytes(b"x" * blob.stat().st_size)
         elif case == "recheck_missing_blob":
             blob.unlink()
@@ -6020,7 +6047,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         status = staging.main([*arguments, "--verify-published"])
         console = capsys.readouterr()
         assert snapshot() == before
-        if case == "recheck_complete":
+        if case in ("recheck_complete", "recheck_detached"):
             assert status == 0 and console.out == receipt
             assert checked == ["verify-manifest", "verify", "verify"]
         else:
@@ -6558,6 +6585,8 @@ def test_stage_native_set_publishes_only_complete_selection(
                     raise subprocess.CalledProcessError(1, command)
                 if case == "changed_first_ref":
                     (root / "refs/daily").write_bytes(b"changed")
+                if case == "changed_published_ref":
+                    (dest / "refs/daily").write_bytes(b"changed")
                 if case == "changed_first_blob":
                     (dest / "blobs/sha256" / next(iter(reports)).name).write_bytes(
                         b"changed"
@@ -6680,6 +6709,28 @@ def test_stage_native_set_publishes_only_complete_selection(
             scans.clear()
             case = fault
             status = staging.main([*args, "--verify-published"])
+            rechecked = capsys.readouterr()
+            assert verified == ["daily", "weekly"]
+            if fault is None:
+                assert status == 0 and rechecked.out == output.out
+                assert len(scans) == len(reports) + 1
+            else:
+                assert status == 2 and not rechecked.out
+
+        for signature in {first["signature_set"], second["signature_set"]}:
+            (inventory.parent / signature).unlink()
+        root.rename(tmp_path / "detached")
+        detached = [
+            *args,
+            "--verify-published",
+            "--published-receipt-sha256",
+            hashlib.sha256(output.out.encode()).hexdigest(),
+        ]
+        for fault in (None, "second_signature", "changed_published_ref"):
+            case = fault
+            verified.clear()
+            scans.clear()
+            status = staging.main(detached)
             rechecked = capsys.readouterr()
             assert verified == ["daily", "weekly"]
             if fault is None:
