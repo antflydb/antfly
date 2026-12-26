@@ -1095,6 +1095,32 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 ).fetchone()[0]
                 == text
             )
+            # Use the same parameter-only expressions admitted for protected
+            # point writes. Compare persisted bytes, not only SELECT outputs.
+            reference.execute(
+                "CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)"
+            )
+            for statement, args in (
+                (
+                    "INSERT INTO vault (id, secret) VALUES (2, digest(%s::bytea, 'sha256'))",
+                    (text.encode(),),
+                ),
+                (
+                    "UPDATE vault SET secret = hmac(convert_to(%s::text, 'UTF8'), "
+                    "%s::bytea, 'sha256') WHERE id = 2",
+                    (text, password.encode()),
+                ),
+                (
+                    "UPDATE vault SET secret = encrypt_iv(%s::bytea, %s::bytea, "
+                    "%s::bytea, 'aes-cbc') WHERE id = 2",
+                    (text.encode(), secrets.token_bytes(32), secrets.token_bytes(16)),
+                ),
+            ):
+                for conn in (reference, antfly):
+                    assert conn.execute(statement, args, prepare=True).rowcount == 1
+                value = "SELECT secret FROM vault WHERE id = 2"
+                expected = reference.execute(value).fetchone()[0]
+                assert antfly.execute(value, binary=True).fetchone() == (expected,)
             first, second = antfly.execute(
                 "SELECT pgp_sym_encrypt(%s, %s), pgp_sym_encrypt(%s, %s)",
                 (text, password, text, password),
@@ -1118,6 +1144,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
         )
         server.restart()
         with psycopg.connect(**connection) as reopened:
+            assert reopened.execute(value, binary=True).fetchone() == (expected,)
             assert reopened.execute(
                 "SELECT secret, pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
                 (password,),

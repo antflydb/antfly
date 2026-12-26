@@ -6250,14 +6250,18 @@ def test_clustered_relational_column_replacement(
     update = "UPDATE column_records SET notes = $1::bytea WHERE _id = $2"
     params = ["\\x" + (notes_marker + bytes(34_000)).hex(), row_key]
 
-    def sql(action, ticket=None):
+    def sql(action, ticket=None, *, statement=update, parameters=params):
         request = {"action": action}
         if ticket is not None:
             request["ticket"] = ticket
         return requests.post(
             url,
             auth=writer,
-            json={"statement": update, "parameters": params, "managed_write": request},
+            json={
+                "statement": statement,
+                "parameters": parameters,
+                "managed_write": request,
+            },
             timeout=15,
         )
 
@@ -6397,6 +6401,52 @@ def test_clustered_relational_column_replacement(
             prepare=True,
         )
         assert secondary.fetchall() == [(attachment,)]
+
+        # Writers can transform supplied values without reading an existing
+        # protected cell. A ticket replay must not overwrite the next write.
+        digest_statement = (
+            "UPDATE column_records SET notes = digest($1::bytea, 'sha256') "
+            "WHERE _id = $2"
+        )
+
+        def digest_write(action, ticket=None):
+            response = sql(
+                action,
+                ticket,
+                statement=digest_statement,
+                parameters=["\\x" + notes_marker.hex(), row_key],
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        digest_ticket = digest_write("prepare")["managed_write"]["ticket"]
+        assert digest_write("execute", digest_ticket)["rows_affected"] == 1
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (hashlib.sha256(notes_marker).digest(), attachment, 2)
+        ]
+        secret = secrets.token_bytes(32)
+        assert (
+            writes.execute(
+                "UPDATE column_records SET notes = "
+                "hmac(convert_to(%s::text, 'UTF8'), %s::bytea, 'sha256') "
+                "WHERE _id = %s",
+                ("private 雪", secret, row_key),
+                prepare=True,
+            ).statusmessage
+            == "UPDATE 1"
+        )
+        assert digest_write("execute", digest_ticket)["rows_affected"] == 1
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (hmac.digest(secret, "private 雪".encode(), "sha256"), attachment, 2)
+        ]
+        assert (
+            writes.execute(
+                "UPDATE column_records SET notes = %s WHERE _id = %s",
+                (notes_marker, row_key),
+                prepare=True,
+            ).statusmessage
+            == "UPDATE 1"
+        )
 
         prepared = sql("prepare")
         assert prepared.status_code == 200, prepared.text

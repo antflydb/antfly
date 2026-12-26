@@ -205,12 +205,17 @@ const ScalarInputs = struct {
         return null;
     }
 
+    fn scalarCall(call: @FieldType(local.sql_ast.Scalar, "call"), function: local.sql_scalar.Function) bool {
+        if (call.operator or call.aggregate != null or call.window != null or call.subquery != null or
+            call.within_group != null or call.star or call.distinct or call.filter != null) return false;
+        local.sql_scalar.validateFunctionArity(function, call.args.len) catch return false;
+        return true;
+    }
+
     fn visitOutput(inputs: ?ScalarInputs, expr: *const local.sql_ast.Scalar) error{Forbidden}!void {
         const function = outputCipher(expr) orelse return visitProjection(inputs, expr);
         const call = expr.call;
-        if (call.operator or call.aggregate != null or call.window != null or call.subquery != null or
-            call.within_group != null or call.star or call.distinct or call.filter != null) return error.Forbidden;
-        local.sql_scalar.validateFunctionArity(function, call.args.len) catch return error.Forbidden;
+        if (!scalarCall(call, function)) return error.Forbidden;
         for (call.args) |arg| try visit(inputs, arg, false, 31);
     }
 
@@ -303,8 +308,7 @@ const ScalarInputs = struct {
                 if (call.operator or call.aggregate != null or call.window != null or
                     call.subquery != null or call.within_group != null) return error.Forbidden;
                 if (rowFunction(call.name)) |function| {
-                    if (call.star or call.distinct or call.filter != null) return error.Forbidden;
-                    local.sql_scalar.validateFunctionArity(function, call.args.len) catch return error.Forbidden;
+                    if (!scalarCall(call, function)) return error.Forbidden;
                     // Bind all operands, even after a non-null COALESCE input.
                     // Aggregates remain top-level for materialization and spill.
                     for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
@@ -643,12 +647,27 @@ fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
         (comparison.value == .string or comparison.value == .parameter);
 }
 
-fn constantAssignment(expression: *const local.sql_ast.Scalar) bool {
-    return switch (expression.*) {
-        .literal => true,
-        .cast => |cast| constantAssignment(cast.operand),
-        else => false,
-    };
+// A write-only principal never receives private preimages. A tracked
+// operation can also be retried, so every input must be statement-local
+// and deterministic. Keep randomized encryption at the output boundary.
+fn constantAssignment(expression: *const local.sql_ast.Scalar, depth: usize) bool {
+    if (depth == 0) return false;
+    switch (expression.*) {
+        .literal => return true,
+        .cast => |cast| return cast.named_type == null and cast.domain_view == null and
+            cast.enum_view == null and constantAssignment(cast.operand, depth - 1),
+        .call => |call| {
+            const function = ScalarInputs.rowFunction(call.name) orelse return false;
+            switch (function) {
+                .convert_to, .convert_from, .digest, .hmac, .encrypt, .encrypt_iv => {},
+                else => return false,
+            }
+            if (!ScalarInputs.scalarCall(call, function)) return false;
+            for (call.args) |arg| if (!constantAssignment(arg, depth - 1)) return false;
+            return true;
+        },
+        else => return false,
+    }
 }
 
 pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
@@ -658,7 +677,7 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
             if (update.source != null or update.returning != null or update.ctes.len != 0 or !exactKey(update.predicate)) return null;
             for (update.assignments) |assignment| {
                 if (assignment.use_default or assignment.capture_ordinal != null or assignment.capture_expression != null or assignment.deferred_scalar) return null;
-                if (assignment.expression) |expression| if (!constantAssignment(expression)) return null;
+                if (assignment.expression) |expression| if (!constantAssignment(expression, 32)) return null;
             }
             return .update;
         },
@@ -738,7 +757,7 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
     const name, const value = switch (compiled.statement) {
         .insert => |insert| blk: {
             if (insert.expressions.len != 0) for (insert.expressions[0]) |cell| {
-                if (cell) |expression| if (!constantAssignment(expression)) return error.UnsupportedSqlExecution;
+                if (cell) |expression| if (!constantAssignment(expression, 32)) return error.UnsupportedSqlExecution;
             };
             for (insert.columns, insert.rows[0], 0..) |column, cell, i| {
                 if (!std.mem.eql(u8, column, "_id")) continue;
@@ -2229,4 +2248,34 @@ test "managed pgcrypto compiled recipient expressions bind only their table inpu
         defer denied.deinit();
         try std.testing.expect(!directRead(denied.statement));
     }
+}
+
+test "managed point assignments accept deterministic pgcrypto without row access" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "UPDATE records SET payload = hmac(convert_to($1::text, 'UTF8'), $2::bytea, 'sha256') WHERE _id = $3",
+        "UPDATE records SET payload = digest($1::bytea, 'sha256') WHERE _id = $2",
+        "UPDATE records SET payload = encrypt_iv($1::bytea, $2::bytea, $3::bytea, 'aes-cbc') WHERE _id = $4",
+    }) |sql| {
+        var compiled = try local.sql_compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expect(pointWrite(compiled.statement) == .update);
+    }
+    for ([_][]const u8{
+        "UPDATE records SET payload = hmac($1, secret, 'sha256') WHERE _id = $2",
+        "UPDATE records SET payload = digest(convert_from(secret, 'UTF8'), 'sha256') WHERE _id = $1",
+        "UPDATE records SET payload = digest(gen_random_bytes(16), 'sha256') WHERE _id = $1",
+        "UPDATE records SET payload = pgp_sym_encrypt($1, $2) WHERE _id = $3",
+        "UPDATE records SET payload = digest($1) WHERE _id = $2",
+        "UPDATE records SET payload = digest($1, 'sha256') WHERE _id <> $2",
+    }) |sql| {
+        var compiled = try local.sql_compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expect(pointWrite(compiled.statement) == null);
+    }
+    var insert = try local.sql_compiler.compile(a, "INSERT INTO records (_id, payload) VALUES ($1, digest($2::bytea, 'sha256'))", .{});
+    defer insert.deinit();
+    const cell = insert.statement.insert.expressions[0][1].?;
+    try std.testing.expect(constantAssignment(cell, 32));
+    try std.testing.expect(!constantAssignment(cell, 1));
 }

@@ -3685,7 +3685,12 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         scalar_inputs = source[source.index("const ScalarInputs = struct") :]
         visit = function_flow(scalar_inputs, "visit")
         row = visit.index("if(rowFunction(call.name))")
-        arity = visit.index("validateFunctionArity(function,call.args.len)", row)
+        scalar = function_flow(scalar_inputs, "scalarCall")
+        self.assertIn(
+            "validateFunctionArity(function,call.args.len)catchreturnfalse;", scalar
+        )
+        guard = "if(!scalarCall(call,function))returnerror.Forbidden;"
+        arity = visit.index(guard, row)
         self.assertIn(
             "for(call.args)|arg|tryvisit(inputs,arg,false,depth-1);",
             visit[arity : visit.index("if(!allow_aggregate)", arity)],
@@ -3696,7 +3701,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "outputCipher(expr)orelsereturnvisitProjection(inputs,expr)", output
         )
+        self.assertLess(output.index(guard), output.index("for(call.args)"))
         self.assertIn("for(call.args)|arg|tryvisit(inputs,arg,false,31);", output)
+        assignment = function_flow(source, "constantAssignment")
+        self.assertIn("if(depth==0)returnfalse;", assignment)
+        checked_call = assignment.index(
+            "if(!ScalarInputs.scalarCall(call,function))returnfalse;"
+        )
+        self.assertIn(
+            "for(call.args)|arg|if(!constantAssignment(arg,depth-1))returnfalse;",
+            assignment[checked_call:],
+        )
+        self.assertNotIn("outputCipher(", assignment)
         self.assertIn(
             "ScalarInputs.visitOutput(null,expr)", function_flow(source, "directOutput")
         )
