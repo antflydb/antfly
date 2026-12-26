@@ -9689,8 +9689,8 @@ all-MiniLM-L6-v2 (F32, head width 32):
 | 8 x 56 | 6.05 / 5.98 | 4.93 | 16.7 | 4.47 / 4.50 | 15.7 | 3.30 | **3.13** | 4.12 |
 | 1 x 510 | 13.84 / 13.87 | 12.67 | 25.8 | 5.10 / 5.11 | 15.7 | 3.58 | **3.42** | 4.59 |
 | 8 x 510 | 77.41 / 77.49 | 75.22 / 75.17 | 86.9 | 18.21 / 18.22 | 32.3 | 16.50 | **14.25** | 38.39 |
-| 32 mixed | 34.16 / 34.21 | 31.17 / 31.21 | 43.0 | 18.01 / 17.96 | 29.5 | 16.69 | **14.29** | |
-| 8 mixed | 73.10 / 73.08 | 70.84 / 70.76 | 81.6 | 18.62 | 29.7 | 16.74 | **14.50** | |
+| 32 mixed | 34.16 / 34.21 | 31.17 / 31.21 | 43.0 | 18.01 / 17.96 | 29.5 | 16.69 | **14.29** | 20.23 |
+| 8 mixed | 73.10 / 73.08 | 70.84 / 70.76 | 81.6 | 18.62 | 29.7 | 16.74 | **14.50** | 17.98 |
 
 BAAI/bge-base-en-v1.5 (F32, head width 64):
 
@@ -9701,8 +9701,8 @@ BAAI/bge-base-en-v1.5 (F32, head width 64):
 | 8 x 56 | 18.02 / 18.06 | 15.28 / 15.27 | 29.3 | 13.65 / 13.70 | 26.2 | 12.45 | **11.24** | 13.48 | 14.09 |
 | 1 x 510 | 36.78 / 36.73 | 34.20 / 34.24 | 48.7 | 14.81 / 14.78 | 29.3 | 14.20 | **12.47** | 14.93 | 15.26 |
 | 8 x 510 | 240.6 / 240.1 | 229.9 / 229.7 | 242.9 | 88.28 / 88.30 | 104.6 | 91.42 | **76.04** | 116.9 | 121.7 |
-| 32 mixed | 139.9 / 139.6 | 128.3 / 128.4 | 141.1 | 90.82 | 102.5 | 94.06 | **80.23** | | |
-| 8 mixed | 210.8 / 209.8 | 200.6 / 200.7 | 210.6 | 89.19 / 89.25 | 100.3 | 92.15 | **77.43** | | |
+| 32 mixed | 139.9 / 139.6 | 128.3 / 128.4 | 141.1 | 90.82 | 102.5 | 94.06 | 80.23 | **66.67** | |
+| 8 mixed | 210.8 / 209.8 | 200.6 / 200.7 | 210.6 | 89.19 / 89.25 | 100.3 | 92.15 | 77.43 | **58.36** | |
 
 bge-base GGUFs, default only (ours exported with `antfly inference
 quantize`, llama.cpp's are CompendiumLabs' of the same checkpoint; the Q4_K
@@ -9730,7 +9730,7 @@ and before the batch bound:
 | 32 pairs | 19.2 / 30.6 | 9.31 / 9.56 | 10.13 / 9.35 | 4.42 | **4.11** | 5.74 |
 | 8 x 56 | 7.06 / 7.51 | 6.99 / 7.07 | 6.35 / 6.40 | 3.40 | 3.22 | **3.77** |
 | 8 x 510 | 78.2 / 78.0 | 78.30 / 78.16 | 21.14 / 21.02 | 16.60 | **14.30** | refused (517 > 512 tokens) |
-| 32 mixed | | 34.32 / 34.28 | 23.59 / 23.60 | 16.99 | **14.45** | |
+| 32 mixed | | 34.32 / 34.28 | 23.59 / 23.60 | 16.99 | **14.45** | 19.77 |
 
 (llama.cpp's 8 x 56 is slower than PyTorch fp16 there: 3.77 against 3.22.)
 `ANTFLY_INFERENCE_PLAN_SAFE_ARCHITECTURES=bert` (planned rerankers) was
@@ -9908,8 +9908,10 @@ mask test is CPU-only and compiles with the CUDA tests).
   `ANTFLY_CUDA_VENDOR_ATTENTION` are opt-in because their outputs differ in
   the last bits from the default kernels' (reference-validated, cosine
   1.000000 to PyTorch fp32). Making them the default is a decision for the
-  owner; on Metal it would put every BERT row within 1.3 times PyTorch fp16
-  and ahead of PyTorch fp32 at bge-base's long rows.
+  owner; on Metal it would put all-MiniLM-L6-v2's long and mixed rows
+  within 1.3 to 1.5 times PyTorch fp16 (from 3.7 to 5.3 times) and
+  bge-base's 8 x 510 and mixed rows ahead of PyTorch fp32 (1 x 510 within
+  4 percent), still behind PyTorch fp16 and, for the mixed rows, llama.cpp.
 - **Quantized BERT** is slower than F32 on both backends (the eager Metal
   encoder mirrors dequantized F16, CUDA dequantizes per projection) and
   uses more memory than llama.cpp's; not worked on.
