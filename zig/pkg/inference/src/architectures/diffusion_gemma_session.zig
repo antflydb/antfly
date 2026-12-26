@@ -375,6 +375,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.store.preserveFileCacheOnDeinit();
             errdefer self.store.deinit();
             self.device = try initDevice(a);
+            if (backend_kind == .cuda) self.device.request_high_water.enabled =
+                @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
             errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
             if (backend_kind == .cuda and allow_automatic_plan and !host_funded) {
@@ -442,6 +444,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer permit.deinit();
             try Scheduler.acquireSelected(&waiter, control);
             defer Scheduler.releaseGate(&waiter);
+            // Prefill chunks and refinement passes repeat their temporaries;
+            // the request keeps them under its own in-use peak.
+            if (backend_kind == .cuda) @import("../ops/cuda/cuda_compute.zig").beginHighWaterRequest(&self.device);
+            defer if (backend_kind == .cuda) @import("../ops/cuda/cuda_compute.zig").endHighWaterRequest(&self.device);
             if (self.source_provider) |*provider| try provider.activate();
             defer if (self.source_provider) |*provider| provider.deactivate();
             var controlled = sink;

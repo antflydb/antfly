@@ -1092,6 +1092,10 @@ pub fn prepareWithOptions(
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
     if (glide_nf4 and glide_fp32 and model_manifest.decider_joint) return error.IncompatibleGlidePrecision;
     cuda_compute.glide.cuda = model_manifest.glide_declared;
+    // Readout requests reuse their per-layer temporaries under their own
+    // in-use peak (`request_high_water.zig`).
+    cuda_compute.request_high_water.enabled = model_manifest.glide_declared and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
     cuda_compute.glide.grouped_chunk16 = model_manifest.decider_joint and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.glide.stream_mapped_upload = c_file.supports_posix_file_advice and (model_manifest.glide_midloop or model_manifest.decider_joint) and !glide_fp32;

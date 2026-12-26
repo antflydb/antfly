@@ -9043,6 +9043,10 @@ fn runGlideReadout(
     errdefer allocator.free(result);
     const logits = if (head.config.joint) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
+        if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+            cuda_compute_mod.CudaCompute.beginReadoutRequest(cb);
+        defer if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+            cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
@@ -9096,6 +9100,8 @@ pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: st
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
     if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
+    defer if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+        cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
 
     if (images.len > 0) {
         if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;

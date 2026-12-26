@@ -36,6 +36,7 @@ fn copyReleasingMappedPages(dest: []u8, source: []const u8, release: bool) void 
     }
 }
 const glide_family = @import("families/qwen35/glide/compute.zig");
+const request_high_water = @import("request_high_water.zig");
 const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
@@ -47,6 +48,7 @@ test {
     _ = glide_family;
     _ = gliner_family;
     _ = lightonocr_family;
+    _ = request_high_water;
 }
 // Family entry points reached from the model-independent code below.
 const debertaDisentangledAttentionCompact = deberta_family.debertaDisentangledAttentionCompact;
@@ -5323,6 +5325,8 @@ pub const CudaCompute = struct {
     dense_host_prefetch_epoch: u64 = 1,
     temp_buffer_mutex: std.atomic.Mutex = .unlocked,
     temp_buffers: @import("buffer_cache.zig").Cache(buffer_mod.DeviceBuffer) = .empty,
+    /// Request-scoped reuse of idle temporaries (`request_high_water.zig`).
+    request_high_water: request_high_water.State = .{},
     periodic_layout: periodic_workspace.PhysicalLayout = .{},
     periodic_workspace_buffer: buffer_mod.DeviceBuffer = .{},
     periodic_ticket: u32 = 0,
@@ -7109,6 +7113,7 @@ pub const CudaCompute = struct {
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
             self.temp_arena_planner.active or self.temp_arena_planner.ready_for_capture or
             cudaEffectiveTempSlotPeriod(self) != 0) return;
+        defer beginHighWaterRequest(self);
         if (platform.env.getenvBool("ANTFLY_GLIDE_CUDA_RETAIN_SHAPES")) {
             self.glide.request_shape = shape;
             return;
@@ -7127,6 +7132,23 @@ pub const CudaCompute = struct {
             self.stats.temp_buffer_cached_bytes = 0;
         }
         self.glide.request_shape = shape;
+    }
+
+    /// After a readout request: idle temporaries kept under the request's
+    /// high water go back to the driver down to the ordinary cache budget.
+    /// A joint Decider forward opens a readout request without the shape
+    /// bookkeeping of `prepareReadoutBatch`.
+    pub fn beginReadoutRequest(cb: *const ops.ComputeBackend) void {
+        if (!acceptsPhysicalImplementation(cb.vtable)) return;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (!self.glide.cuda or self.resident_training_cache or self.execution_scope != null or
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return;
+        beginHighWaterRequest(self);
+    }
+
+    pub fn finishReadoutBatch(cb: *const ops.ComputeBackend) void {
+        if (!acceptsPhysicalImplementation(cb.vtable)) return;
+        endHighWaterRequest(@ptrCast(@alignCast(cb.ptr)));
     }
 
     pub fn borrowGemma4ProjectorWeight(self: *CudaCompute, key: []const u8) !?CT {
@@ -17423,6 +17445,10 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
     var best_index: ?usize = null;
     var best_len: usize = std.math.maxInt(usize);
     const scan_sample = self.temp_scan_profile.begin(0);
+    // Under request high-water reuse a temporary takes an idle buffer at
+    // most an eighth larger than it asked for: a much larger one would raise
+    // the bytes in use, and with them the peak the request may keep.
+    const tight_fit = highWaterActive(self);
     if (reuse_cached) {
         for (self.temp_buffers.buffers.items, 0..) |buffer, i| {
             if (stable_reuse) {
@@ -17430,7 +17456,9 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
                     best_index = i;
                     break;
                 }
-            } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len)) {
+            } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len) and
+                (!tight_fit or request_high_water.fits(buffer.len, len)))
+            {
                 best_index = i;
                 best_len = buffer.len;
                 if (buffer.len == len) break;
@@ -17446,6 +17474,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         // Optional and scoped allocations do not advance the legacy ordinal.
         // A recording that borrowed this cache still has an unleased address.
         if (self.debug_cuda_graph_capture_active) self.debug_cuda_graph_capture_used_ordinary_scratch = true;
+        noteHighWaterUnlocked(self);
         self.stats.temp_buffer_hits += 1;
         traceCudaTempAlloc(self, seq, "alloc_hit", len, buffer);
         return buffer;
@@ -17463,10 +17492,22 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         return buffer;
     }
     self.stats.temp_buffer_misses += 1;
+    if (highWaterActive(self) and self.temp_buffers.bytes != 0) {
+        // Idle buffers that did not fit go back to the driver before the
+        // held bytes would pass the request's high water.
+        const in_use = heldBytesUnlocked(self) -| self.temp_buffers.bytes;
+        const allowance = request_high_water.idleAllowance(in_use, len, self.request_high_water.peak, cudaTempCacheBudgetBytes(self));
+        while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > allowance) {
+            var oldest = self.temp_buffers.orderedRemove(0);
+            self.request_high_water.evictions += 1;
+            evictTempBufferUnlocked(self, &oldest);
+        }
+    }
     const buffer = allocFreshTempBufferUnlocked(self, len, policy) catch |err| {
         if (policy != .optional and err == error.CudaMemoryLimitExceeded) return error.ResourceLimitExceeded;
         return err;
     };
+    defer noteHighWaterUnlocked(self);
     self.noteDeviceBytes(len);
     self.stats.device_alloc_calls += 1;
     traceCudaTempAlloc(self, seq, "alloc_miss", len, buffer);
@@ -17619,6 +17660,57 @@ fn recycleLightOnStateBufferAfterInvalidation(self: *CudaCompute, buffer: *buffe
     } else buffer.free(&self.ctx);
 }
 
+/// Request high-water reuse applies to ordinary eager temporaries.
+fn highWaterActive(self: *const CudaCompute) bool {
+    return self.request_high_water.active and
+        !self.resident_training_cache and self.execution_scope == null and
+        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
+        !self.temp_arena_planner.observing and !self.temp_arena_planner.active and
+        !self.temp_arena_planner.ready_for_capture and cudaEffectiveTempSlotPeriod(self) == 0;
+}
+
+/// Bytes the context holds outside the deferred-free queue (in use plus idle
+/// cached temporaries). Caller holds temp_buffer_mutex.
+fn heldBytesUnlocked(self: *CudaCompute) usize {
+    return self.ctx.device_allocations.snapshot().live -| self.deferred_device_free_bytes;
+}
+
+fn noteHighWaterUnlocked(self: *CudaCompute) void {
+    if (!highWaterActive(self)) return;
+    self.request_high_water.note(heldBytesUnlocked(self) -| self.temp_buffers.bytes);
+}
+
+/// Open a request whose idle temporaries stay cached under its in-use peak.
+pub fn beginHighWaterRequest(self: *CudaCompute) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    self.request_high_water.begin();
+    self.request_high_water.misses_at_begin = self.stats.temp_buffer_misses;
+    self.request_high_water.hits_at_begin = self.stats.temp_buffer_hits;
+}
+
+/// Close the request: idle temporaries beyond the ordinary cache budget go
+/// back to the driver.
+pub fn endHighWaterRequest(self: *CudaCompute) void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    if (!self.request_high_water.active) {
+        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER"))
+            std.debug.print("request_high_water: inactive enabled={} glide={}\n", .{ self.request_high_water.enabled, self.glide.cuda });
+        return;
+    }
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER")) std.debug.print(
+        "request_high_water: peak_mib={d} held_mib={d} cached_mib={d} buffers={d} retained={d} evictions={d} hits={d} misses={d} active_reuse={}\n",
+        .{ self.request_high_water.peak >> 20, heldBytesUnlocked(self) >> 20, self.temp_buffers.bytes >> 20, self.temp_buffers.buffers.items.len, self.request_high_water.retained, self.request_high_water.evictions, self.stats.temp_buffer_hits - self.request_high_water.hits_at_begin, self.stats.temp_buffer_misses - self.request_high_water.misses_at_begin, highWaterActive(self) },
+    );
+    self.request_high_water.end();
+    const budget = cudaTempCacheBudgetBytes(self);
+    while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > budget) {
+        var oldest = self.temp_buffers.orderedRemove(0);
+        evictTempBufferUnlocked(self, &oldest);
+    }
+}
+
 pub fn releaseDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
     releaseDeviceBufferUsing(self, buffer, false, .recycle) catch unreachable;
 }
@@ -17687,6 +17779,19 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
     }
     const cached_bytes = self.temp_buffers.bytes;
     if (sample) |started| self.temp_scan_profile.end(1, started, 0);
+    if (highWaterActive(self) and self.temp_buffers.buffers.items.len < max_buffers) {
+        const held = heldBytesUnlocked(self);
+        if (request_high_water.retains(held, held -| (cached_bytes + buffer.len), self.request_high_water.peak, cache_budget)) {
+            self.temp_buffers.append(self.allocator, buffer.*) catch {
+                try evictTempBufferUnlockedUsing(self, buffer, checked);
+                return;
+            };
+            self.stats.temp_buffer_releases += 1;
+            self.request_high_water.retained += 1;
+            buffer.* = .{};
+            return;
+        }
+    }
     if (self.temp_buffers.buffers.items.len < max_buffers and buffer.len <= cache_budget and cached_bytes <= cache_budget - buffer.len) {
         self.temp_buffers.append(self.allocator, buffer.*) catch {
             self.stats.temp_buffer_evictions += 1;
@@ -44310,6 +44415,42 @@ test "CUDA recurrent prefix convolution past 65,535 tokens matches the same rows
     var nonzero = false;
     for (outputs[0][(65535 - start) * channels ..]) |value| nonzero = nonzero or value != 0;
     try std.testing.expect(nonzero);
+}
+
+test "CUDA request high-water reuse keeps repeated temporaries past the cache budget without raising the peak" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.runtime_policy.temp_cache_mb = 1;
+    const mb: usize = 1 << 20;
+    for ([_]bool{ false, true }) |enabled| {
+        compute.request_high_water.enabled = enabled;
+        beginHighWaterRequest(&compute);
+        const before = compute.stats.device_alloc_calls;
+        const base = compute.ctx.device_allocations.snapshot().live;
+        var peak: usize = 0;
+        // Four "layers" of the same three 4 MiB temporaries.
+        for (0..4) |_| {
+            var buffers: [3]buffer_mod.DeviceBuffer = undefined;
+            for (&buffers) |*buffer| buffer.* = try allocOperationScratch(&compute, 4 * mb);
+            peak = @max(peak, compute.ctx.device_allocations.snapshot().live - base);
+            for (&buffers) |*buffer| releaseDeviceBuffer(&compute, buffer);
+            peak = @max(peak, compute.ctx.device_allocations.snapshot().live -| compute.deferred_device_free_bytes - base);
+        }
+        const fresh = compute.stats.device_alloc_calls - before;
+        endHighWaterRequest(&compute);
+        if (enabled) {
+            // Only the first layer allocates, and nothing held beyond it.
+            try std.testing.expectEqual(@as(usize, 3), fresh);
+            try std.testing.expect(peak <= 12 * mb);
+            try std.testing.expect(compute.temp_buffers.bytes <= cudaTempCacheBudgetBytes(&compute));
+        } else try std.testing.expect(fresh > 3);
+        try synchronizeAndDrainDeferredDeviceFreesUnlocked(&compute);
+    }
 }
 
 test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {
