@@ -264,14 +264,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         /// would its packed F32 copy, so the tower's output bits do not
         /// change. `ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE=0` restores the
         /// per-request F32 upload.
-        fn configureResidentVision(device: *Device, projector: *projector_mod.ProjectorStore) void {
+        fn configureResidentVision(projector: *projector_mod.ProjectorStore) void {
             if (comptime backend_kind != .cuda) @compileError("CUDA only");
-            if (!projector.diffusion_source or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE", true)) return;
-            device.gemma4.projector_cache_enabled = true;
-            projector.cuda_resident_bf16_vision = true;
-            // Small F32 tensors (norms, the patch matrix) are widened, so leave
-            // room for them above the file's own bytes.
-            device.gemma4.projector_weight_ceiling = @max(device.gemma4.projector_weight_ceiling, projector.fileBytes() +| (64 << 20));
+            projector.cuda_resident_bf16_vision = projector.diffusion_source and
+                @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PROJECTOR_CACHE", true);
         }
 
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
@@ -314,7 +310,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
-                if (comptime backend_kind == .cuda) configureResidentVision(&self.device, self.projector.?);
+                if (comptime backend_kind == .cuda) configureResidentVision(self.projector.?);
             }
             errdefer if (self.projector) |source| source.close();
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
@@ -420,6 +416,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer _ = arithmetic.setResidentText(previous_resident);
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
+            if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
             self.deinitDevice();
             if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(self.allocator);
             if (self.projector) |source| source.close();

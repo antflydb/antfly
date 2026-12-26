@@ -3290,27 +3290,19 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
     defer baseline.deinit(allocator);
     _ = reportSourceVision("per-request F32 weights (baseline)", baseline, baseline);
 
-    const cache_was_enabled = compute.gemma4.projector_cache_enabled;
-    const ceiling = compute.gemma4.projector_weight_ceiling;
-    defer {
-        compute.gemma4.projector_cache_enabled = cache_was_enabled;
-        compute.gemma4.projector_weight_ceiling = ceiling;
-    }
     const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
     defer store.close();
-    compute.gemma4.projector_cache_enabled = true;
-    compute.gemma4.projector_weight_ceiling = store.fileBytes() + (64 << 20);
+    defer store.releaseResidentWeights(cb);
     store.cuda_resident_bf16_vision = true;
-    const hits = compute.gemma4.projector_weight_hits;
-    for ([_][]const u8{ "resident BF16 weights, first request", "resident BF16 weights, second request" }) |name| {
+    for ([_][]const u8{ "resident BF16 weights, first request", "resident BF16 weights, second request" }, 0..) |name, request| {
+        const uploads = compute.stats.device_alloc_calls;
         const rows = try projectSourceVision(cb, allocator, store);
         defer rows.deinit(allocator);
         try std.testing.expect(reportSourceVision(name, rows, baseline));
+        std.debug.print("DiffusionGemma source vision {s}: {d} resident tensors, {d} MiB, {d} device allocations\n", .{ name, store.resident_weights.count(), store.resident_bytes >> 20, compute.stats.device_alloc_calls - uploads });
+        if (request == 0) try std.testing.expect(store.resident_bytes > 1 << 30);
     }
-    // The second request borrowed every matrix the first one uploaded.
-    try std.testing.expect(compute.gemma4.projector_weight_hits > hits);
-    try std.testing.expect(compute.gemma4.projector_weight_bytes > 1 << 30);
-
+    const resident = store.resident_weights.count();
     for (source_vision_options) |name| {
         _ = setenv(name.ptr, "1", 1);
         defer _ = unsetenv(name.ptr);
@@ -3318,6 +3310,8 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         defer rows.deinit(allocator);
         _ = reportSourceVision(name, rows, baseline);
     }
+    // Later requests borrowed every weight the first one uploaded.
+    try std.testing.expectEqual(resident, store.resident_weights.count());
 }
 
 test "DiffusionGemma image conditioned first refinement" {

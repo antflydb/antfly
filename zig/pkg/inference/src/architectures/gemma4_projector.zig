@@ -1001,12 +1001,17 @@ pub const ProjectorStore = struct {
     /// copying and preparing every matrix again for each media request.
     provider_slot_sources: bool = false,
     source_identities: std.StringHashMapUnmanaged(u64) = .empty,
-    /// Set by a CUDA model that keeps this store open for its lifetime with
-    /// the backend's projector weight cache on: the source-arithmetic tower
-    /// uploads each BF16 matrix once, as stored, and every request borrows
-    /// it. The source linear packs F32 weights to BF16 before its GEMM, so a
-    /// stored BF16 matrix gives the same bits without the widened copy.
+    /// Set by a CUDA model that keeps this store open for its lifetime: the
+    /// source-arithmetic tower uploads each weight once (BF16 matrices as
+    /// stored, small tensors widened as before) into `resident_weights`, and
+    /// every request borrows them. The source linear packs F32 weights to
+    /// BF16 before its GEMM, so a stored BF16 matrix gives the same bits
+    /// without the widened copy. The owner calls `releaseResidentWeights`
+    /// before its device goes away.
     cuda_resident_bf16_vision: bool = false,
+    resident_weights: std.StringHashMapUnmanaged(CT) = .empty,
+    resident_bytes: usize = 0,
+    resident_mutex: std.atomic.Mutex = .unlocked,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const gguf = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
@@ -1031,8 +1036,22 @@ pub const ProjectorStore = struct {
         return 0;
     }
 
+    /// Free the weights `cuda_resident_bf16_vision` kept; borrowers still
+    /// alive keep their own reference until they are freed.
+    pub fn releaseResidentWeights(self: *ProjectorStore, cb: *const ComputeBackend) void {
+        var it = self.resident_weights.iterator();
+        while (it.next()) |entry| {
+            cb.free(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.resident_weights.deinit(self.allocator);
+        self.resident_weights = .empty;
+        self.resident_bytes = 0;
+    }
+
     pub fn close(self: *ProjectorStore) void {
         const allocator = self.allocator;
+        std.debug.assert(self.resident_weights.count() == 0);
         var it = self.clamp_specs.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.clamp_specs.deinit(allocator);
@@ -1138,17 +1157,45 @@ const ProjectorWeights = struct {
         const owner = self.owner orelse return null;
         const gguf = self.gguf orelse return null;
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
+        if (owner.cuda_resident_bf16_vision and self.diffusionSource()) return try self.residentSourceWeight(owner, gguf, name, linear_shape);
         if (!compute.gemma4.projector_cache_enabled or owner.cache_identity == 0) return null;
         var key_buffer: [384]u8 = undefined;
         const dims = linear_shape orelse .{ 0, 0 };
         const key = std.fmt.bufPrint(&key_buffer, "projector:{d}:{d}:{d}:{s}", .{ owner.cache_identity, dims[0], dims[1], name }) catch return null;
         if (try compute.borrowGemma4ProjectorWeight(key)) |weight| return weight;
         const weight = if (linear_shape) |shape|
-            try loadProjectorLinearWeight(self.cb, self.allocator, gguf, name, shape[0], shape[1], owner.cuda_resident_bf16_vision and self.diffusionSource())
+            try loadLinearWeightCt(self.cb, self.allocator, gguf, name, shape[0], shape[1])
         else
             try loadWeightCt(self.cb, self.allocator, gguf, name);
         compute.retainGemma4ProjectorWeight(key, weight);
         return weight;
+    }
+
+    /// One device copy per projector tensor, kept by the model-owned store
+    /// (`cuda_resident_bf16_vision`); the request gets a borrowed view.
+    fn residentSourceWeight(self: *ProjectorWeights, owner: *ProjectorStore, gguf: *tensor_store_mod.GgufStore, name: []const u8, linear_shape: ?[2]usize) !CT {
+        if (comptime !@import("build_options").enable_cuda) unreachable;
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        const compute: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
+        var key_buffer: [320]u8 = undefined;
+        const dims = linear_shape orelse .{ 0, 0 };
+        const key = try std.fmt.bufPrint(&key_buffer, "{d}:{d}:{s}", .{ dims[0], dims[1], name });
+        platform.sync.lockYielding(&owner.resident_mutex);
+        defer owner.resident_mutex.unlock();
+        if (owner.resident_weights.get(key)) |parent| return cuda.borrowModelConstant(compute, cuda.tensorFromCt(parent));
+        try owner.resident_weights.ensureUnusedCapacity(owner.allocator, 1);
+        const weight = if (linear_shape) |shape|
+            try loadProjectorLinearWeight(self.cb, self.allocator, gguf, name, shape[0], shape[1], true)
+        else
+            try loadWeightCt(self.cb, self.allocator, gguf, name);
+        errdefer self.cb.free(weight);
+        const owned_key = try owner.allocator.dupe(u8, key);
+        errdefer owner.allocator.free(owned_key);
+        const view = try cuda.borrowModelConstant(compute, cuda.tensorFromCt(weight));
+        owner.resident_weights.putAssumeCapacityNoClobber(owned_key, weight);
+        const tensor = cuda.tensorFromCt(weight);
+        owner.resident_bytes += tensor.elem_count * tensor.dtype.byteSize();
+        return view;
     }
 
     fn weightCt(self: *ProjectorWeights, tensor_name: []const u8) !CT {
