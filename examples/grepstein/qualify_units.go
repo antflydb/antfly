@@ -118,7 +118,7 @@ func unitSnapshotChanged(pinned, returned string, live, continuing bool) bool {
 	return continuing && (live || returned == "")
 }
 
-func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error, comparisons ...comparisonSet) (int, error) {
+func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit literalVisitor, comparisons ...comparisonSet) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
 		uri, err := url.Parse(source)
@@ -150,7 +150,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if review != nil || unitsArtifact == correctedUnits {
+			if baseline != nil && len(comparisons) != 0 && comparisons[0].report != nil {
+				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning")
+			} else if review != nil || unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
@@ -166,7 +168,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if snapshot != "" {
 			body["remote_snapshot"] = snapshot
 		}
-		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
+		raw, err := qualificationQuery(ctx, client, tableURL, body, http.Header{"Prefer": {"retained-snapshot"}})
 		if err != nil {
 			if pageSize > 1 && oversizedUnitResponse(err) {
 				pageSize /= 2
@@ -371,13 +373,20 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
 				if visit != nil {
+					hybrid := false
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
 						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
 						// A completed legacy read can have a partial quality task.
 						// Its standalone attachment markers are still synthetic.
 						text = legacyLiteral(text)
+						for token := range strings.SplitSeq(p.Warning, ";") {
+							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
+								hybrid = true
+								break
+							}
+						}
 					}
-					if err := visit(units+1, text); err != nil {
+					if err := visit(units+1, text, hybrid); err != nil {
 						return 0, err
 					}
 				}

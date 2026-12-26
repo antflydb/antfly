@@ -644,7 +644,7 @@ func lookupReview(ctx context.Context, client *http.Client, tableURL, base, key 
 	if base == tableURL {
 		target += "?fields=version,metadata,mime_type,url"
 	}
-	raw, e := corpusRequestHeaders(ctx, client, "GET", target, nil, nil, &h)
+	raw, e := qualificationGetHeaders(ctx, client, target, &h)
 	var apiErr *corpusHTTPError
 	if errors.As(e, &apiErr) && apiErr.StatusCode == 404 {
 		return "0", nil

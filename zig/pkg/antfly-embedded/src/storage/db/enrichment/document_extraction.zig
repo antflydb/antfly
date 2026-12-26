@@ -1677,6 +1677,41 @@ pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
     return if (mark and (digits == 0 or std.mem.indexOf(u8, prefix, "•") != null)) stamp else null;
 }
 
+/// A hidden running header and a visible footer do not corroborate any
+/// content between them. In particular a region plan can spend its first
+/// call on a rule or solid bar and abandon the only readable row. Require
+/// a complete mapping to opposite margins before changing the retry view.
+pub fn marginOnlyStamp(u: Unit) bool {
+    if (u.text.len > 128 or u.tables_json != null or (u.page_rotation orelse 0) != 0 or
+        !@import("pdf_corroboration.zig").eligible(u.native_text_diagnostics orelse return false)) return false;
+    const bounds = u.page_bbox orelse return false;
+    for (bounds) |v| if (!std.math.isFinite(v)) return false;
+    if (!(bounds[0] < bounds[2] and bounds[1] < bounds[3])) return false;
+    const height = bounds[3] - bounds[1];
+    if (!std.math.isFinite(height)) return false;
+    const text = std.mem.trim(u8, u.text, &std.ascii.whitespace);
+    const id = @import("pdf_evidence.zig").nativeStamp(text) orelse return false;
+    if (!std.mem.endsWith(u8, text, id)) return false;
+    const header = std.mem.trimEnd(u8, text[0 .. text.len - id.len], &std.ascii.whitespace);
+    if (header.len == 0 or header.len > 48 or std.mem.indexOfAny(u8, header, "\r\n\t|<>[]") != null or
+        !hasMeaningfulOcrContent(header) or std.ascii.findIgnoreCase(header, "redact") != null) return false;
+    const id_start = std.mem.trimEnd(u8, u.text, &std.ascii.whitespace).len - id.len;
+    var end: usize = 0;
+    for (u.text_regions) |region| {
+        const start, const next = region.span;
+        if (start < end or start >= next or next > u.text.len or
+            std.mem.trim(u8, u.text[end..start], &std.ascii.whitespace).len != 0) return false;
+        const b = region.bbox;
+        if (!(bounds[0] <= b[0] and b[0] < b[2] and b[2] <= bounds[2] and
+            bounds[1] <= b[1] and b[1] < b[3] and b[3] <= bounds[3])) return false;
+        if (next <= id_start) {
+            if (b[1] < bounds[3] - height / 8) return false;
+        } else if (start < id_start or b[3] > bounds[1] + height / 8) return false;
+        end = next;
+    }
+    return std.mem.trim(u8, u.text[end..], &std.ascii.whitespace).len == 0;
+}
+
 pub fn footerIdentifier(text: []const u8) bool {
     const s = std.mem.trim(u8, text, &std.ascii.whitespace);
     if (s.len < 8 or s.len > 32) return false;
@@ -1766,7 +1801,7 @@ pub fn missingContactLabels(text: []const u8) bool {
 fn numberedLabel(word: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
     if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
-    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp" }) |ext| {
+    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd" }) |ext| {
         if (std.ascii.eqlIgnoreCase(word[dot + 1 ..], ext)) return true;
     }
     return false;
@@ -1874,6 +1909,11 @@ test "OCR resume contact sheet placeholders are not labels" {
     try std.testing.expect(!contactLabelsAdded(image, "![image](image_1.png 01.jpg)"));
     try std.testing.expect(!missingContactLabels(image ++ image ++ image));
     try std.testing.expect(!missingContactLabels(sheet ++ " 01.JPG 02.jpg 03.TIF 04.png"));
+    try std.testing.expect(!missingContactLabels(sheet ++ " IMG_05.CR2 IMG_06.cr2 007.psd 008.NEF"));
+    try std.testing.expect(hasNumberedPhotoLabels("IMG_05.CR2 IMG_05.JPG IMG_06.dng IMG_07.arw"));
+    try std.testing.expect(!hasNumberedPhotoLabels("IMG_05.CR2 IMG_05.JPG IMG_06.dng ![image](IMG_07.arw)"));
+    try std.testing.expect(!contactLabelsAdded(image, image ++ " IMG_01.CR2.exe"));
+    try std.testing.expect(!contactLabelsAdded(image ++ " IMG_01.JPG", image ++ " IMG_01.CR2"));
     try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
 }
 

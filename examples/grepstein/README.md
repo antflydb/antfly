@@ -1623,6 +1623,19 @@ summary with the publication hash means traversal finished. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
 
+Qualification retries an interrupted manifest or unit read at most twice
+with the same cursor and snapshot. It stops on a changed generation or a
+conflict. It never replays an export, review or write.
+
+On older contact sheets, `v1_contact_labels` and `v2_contact_labels`
+can help explain a discrepancy. With `repeated_layer_labels`, numbered
+filenames match the OCR grid in order and recur in the appended text
+layer. Check the other text, cell positions and original page too.
+`check_grid_labels` flags a difference from the grid. With
+`check_layer_labels` the extra layer has different filenames or counts.
+These are hints for reviewers. The complete readings still determine
+the comparison and its fingerprint.
+
 A quality issue can also carry a `recovery_interruption` code, even when
 the manifest reports zero failed OCR pages. Check reader readiness and
 pending work first. Preview `selection=needs_review` with the exact key
