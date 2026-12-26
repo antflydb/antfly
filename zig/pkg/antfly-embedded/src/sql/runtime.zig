@@ -1234,9 +1234,19 @@ pub const Context = struct {
             return interval;
         }
 
-        fn integerLiteral(expr: *const ast.Scalar) ?i64 {
-            if (expr.* != .literal or expr.literal != .integer) return null;
-            return expr.literal.integer;
+        // Derive bounds from this invocation's typed parameters. Never
+        // cache a width or a position in the prepared expression.
+        fn boundInteger(ctx: Context, input: ast.Value) !?i64 {
+            return switch (input) {
+                .integer => |number| number,
+                .parameter => |position| blk: {
+                    if (position == 0) return null;
+                    const datum = try ctx.parameterDatum(position - 1);
+                    if (datum.sql_null or datum.value != .integer) return null;
+                    break :blk datum.value.integer;
+                },
+                else => null,
+            };
         }
 
         fn prefixCall(ctx: Context, expr: *const ast.Scalar, equals: ?ast.Value, op: ast.Comparison) !KeyInterval {
@@ -1268,7 +1278,7 @@ pub const Context = struct {
             };
             if (std.mem.eql(u8, call.name, "strpos")) {
                 // Other positions and the zero miss sentinel imply no bounds.
-                if (op != .eq or call.args.len != 2 or rhs != .integer or rhs.integer != 1) return .{};
+                if (op != .eq or call.args.len != 2 or (try boundInteger(ctx, rhs)) != 1) return .{};
                 const interval = try prefixInterval(ctx, call.args[1].literal, null);
                 if (interval.bounds.lower) |lo| {
                     if (lo.key.len > 1024 or !std.unicode.utf8ValidateSlice(lo.key)) return .{};
@@ -1278,14 +1288,15 @@ pub const Context = struct {
             // The first component is a prefix, including when no delimiter
             // occurs. Keep the residual to check the component boundary.
             if (std.mem.eql(u8, call.name, "split_part")) {
-                if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or integerLiteral(call.args[2]) != 1) return .{};
+                if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or call.args[2].* != .literal or
+                    (try boundInteger(ctx, call.args[2].literal)) != 1) return .{};
                 return prefixInterval(ctx, rhs, null);
             }
             const width = if (std.mem.eql(u8, call.name, "left") and call.args.len == 2)
-                integerLiteral(call.args[1]) orelse return .{}
+                (try boundInteger(ctx, call.args[1].literal)) orelse return .{}
             else if ((std.mem.eql(u8, call.name, "substring") or std.mem.eql(u8, call.name, "substr")) and
-                call.args.len == 3 and integerLiteral(call.args[1]) == 1)
-                integerLiteral(call.args[2]) orelse return .{}
+                call.args.len == 3 and call.args[2].* == .literal and (try boundInteger(ctx, call.args[1].literal)) == 1)
+                (try boundInteger(ctx, call.args[2].literal)) orelse return .{}
             else
                 return .{};
             if (width <= 0 or width > std.math.maxInt(i32)) return .{};
@@ -7832,6 +7843,35 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         try std.testing.expectEqual(@as(usize, 1), matching.output.rows.len);
         try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
     }
+    for ([_]struct { sql: []const u8, becomes_exact: bool = false }{
+        .{ .sql = "SELECT _id FROM things WHERE left(_id, $1) = '2' LIMIT 1", .becomes_exact = true },
+        .{ .sql = "SELECT _id FROM things WHERE substring(_id, 1, $1) = '2' LIMIT 1", .becomes_exact = true },
+        .{ .sql = "SELECT _id FROM things WHERE substr(_id, $1, 1) = '2' LIMIT 1" },
+        .{ .sql = "SELECT _id FROM things WHERE split_part(_id, ':', $1) = '2' LIMIT 1" },
+        .{ .sql = "SELECT _id FROM things WHERE strpos(_id, '2') = $1 LIMIT 1" },
+    }) |case| {
+        var prepared = try compiler.compile(a, case.sql, .{});
+        defer prepared.deinit();
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var prefix = try execute(a, backend, &prepared, &.{.{ .integer = 1 }}, .{});
+        defer prefix.deinit();
+        try std.testing.expectEqual(@as(usize, 1), prefix.output.rows.len);
+        try std.testing.expectEqualStrings("2", prefix.output.rows[0][0].string);
+
+        // A wider slice becomes exact. A noninitial substring, component
+        // or match position no longer implies any primary-key prefix.
+        const reads = fixture.point_reads;
+        backend.vtable = if (case.becomes_exact)
+            &.{ .resolve = Provider.resolve, .scan = TestBackend.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint }
+        else
+            &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var rebound = try execute(a, backend, &prepared, &.{.{ .integer = 2 }}, .{});
+        defer rebound.deinit();
+        const expected: usize = @intFromBool(case.becomes_exact);
+        try std.testing.expectEqual(reads + expected, fixture.point_reads);
+        try std.testing.expectEqual(expected, rebound.output.rows.len);
+    }
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{ "2%", "2_", "2%9" }, 0..) |pattern, index| {
         var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE _id LIKE $1 LIMIT 1", .{});
         defer prepared.deinit();

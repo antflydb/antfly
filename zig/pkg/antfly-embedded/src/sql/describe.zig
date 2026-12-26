@@ -2392,14 +2392,15 @@ test "SQL protected mutation admission resolves actual source before session sel
         probe.table = base;
 
         probe.table.has_incoming_foreign_keys = true;
-        try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = scenario.changes_parent_rows }, try mutationAdmission(a, backend, compiled.statement, true));
+        try std.testing.expectEqual(MutationAdmission{ .required = true, .guarded = true, .command_scope = scenario.changes_parent_rows }, try mutationAdmission(a, backend, compiled.statement, true));
 
         probe.table = base;
         probe.table.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(1), .data_generation = 1 };
-        try std.testing.expectEqual(MutationAdmission{ .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
+        try std.testing.expectEqual(MutationAdmission{ .native = true, .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
         probe.table.constraints = &.{.{ .name = "fk", .kind = .foreign_key }};
-        try std.testing.expectEqual(MutationAdmission{ .guarded = true, .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
-        try std.testing.expectEqual(MutationAdmission{}, try mutationAdmission(a, backend, compiled.statement, false));
+        try std.testing.expectEqual(MutationAdmission{ .native = true, .outgoing_fk = true, .guarded = true, .command_scope = true }, try mutationAdmission(a, backend, compiled.statement, true));
+        // Disabling scope discovery preserves source facts for session selection.
+        try std.testing.expectEqual(MutationAdmission{ .native = true, .outgoing_fk = true }, try mutationAdmission(a, backend, compiled.statement, false));
     }
 }
 
