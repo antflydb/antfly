@@ -1156,6 +1156,54 @@ the ranges overlapped at 679–757 and 680–807 MiB respectively. Both
 orders returned to zero tracked bytes on close. Use these as a reason
 to check reclamation across cycles before considering a default change.
 
+### Tenant isolation, shutdown and recovery
+
+Use a static Linux server, a local Docker context with cgroup v2 and
+`busybox:1.36`, and Python 3.11 or later. Run from the repository root.
+The fixture creates two tables in one disposable container with four CPUs
+and a 3 GiB memory limit. All documents, 768-dimensional vectors, credentials
+and probes are generated locally. The output contains aggregate measurements.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --tenant-lifecycle --verify-restart --unprofiled --rows 4096 --polls 0 \
+  --restarts 3 --idle-seconds 5 --snapshot-diagnostics
+```
+
+The first process uses the binary's ordinal defaults. Use `--force-windows`
+only for a reference build that predates the Linux default. Two API keys
+have disjoint server-side row filters. Each key submits eight queries without
+a client filter. The fixture checks every returned ID and projected group,
+requires hits on ordinal windows for both keys and verifies direct document
+reads, including 404s for foreign and absent keys.
+
+The fixture moves the first probe's nearest neighbor to the other tenant,
+deletes it and reinserts the same key with a new vector. The deletion wave
+can take guarded HBC while a tombstone invalidates the all-visible proof.
+Reinsertion must restore verified window hits and rank the new vector first.
+The Zig `dense bulk-ingest populates primary ordinal windows keep pinned`
+test holds an older reader across all three operations and compares each new
+snapshot with its own uncached mapping reads.
+
+Both tenants continue searching while the second table acknowledges a
+different document version and vector at `sync_level=write` before each
+restart. A stop requires a clean exit and the close milestones for both
+owners. The fixture accepts transport disconnects only after initiating
+shutdown. It checks every successful response through drain. Each restart
+must return the acknowledged document and rank its vector first. It also
+repeats all 16 ordered top tens on the unchanged tenant table with ordinal
+ranges disabled and requires positive lookup counts with zero cache hits.
+
+The receipt separates query waves and idle time. `rios`, `wios`, `rbytes`,
+`wbytes`, major faults and file refaults are interval deltas for the whole
+container. Anonymous and file bytes are end-of-phase gauges. Use
+`--idle-seconds 300` to measure five minutes without client traffic.
+`--snapshot-diagnostics` counts snapshot refusals in the last 4,096 lines
+of the initial process log. Omit it for timing comparisons. The restart
+timers include Docker launch and readiness polling. This small fixture
+checks correctness and exposes background traffic. Use the matched
+workload to evaluate latency targets and physical device contention.
+
 ### Check allocation scopes in the linked Linux server
 
 Use Python 3.11+, a local Docker context with the matching platform and a local

@@ -198,10 +198,11 @@ def run(args, dense):
     secret = secrets.token_urlsafe(32)
     auth = "Basic " + base64.b64encode(("admin:" + secret).encode()).decode()
     image = docker("image", "inspect", "-f", "{{.Id}}", "busybox:1.36")
-    check_scope = dense and args.verify_ordinal_scope
-    transition = dense and args.serving_transition
+    lifecycle = dense and args.tenant_lifecycle
+    check_scope = dense and (args.verify_ordinal_scope or lifecycle)
+    transition = dense and (args.serving_transition or lifecycle)
     extra = []
-    if transition:
+    if args.serving_transition and dense:
         for setting in (
             "ORDINAL_EXPAND=1",
             "ORDINAL_MIB=64",
@@ -212,18 +213,32 @@ def run(args, dense):
             "POST_INGEST_READ_TRIM=1",
         ):
             extra.extend(("-e", "ANTFLY_EXPERIMENT_" + setting))
+    if transition:
         extra.extend(("-e", "ANTFLY_DB_OPEN_PROFILE=1"))
+    if lifecycle and args.snapshot_diagnostics:
+        extra.extend(
+            ("-e", "ANTFLY_BENCH_METRICS=1", "-e", "ANTFLY_BENCH_QUERY_PROFILE=1")
+        )
     # Run both paths over the same durable tree. The marker only affects
     # the second process, which performs authoritative uncached lookups.
     launcher = []
     if check_scope:
+        cached = (
+            "export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1 "
+            "ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1"
+        )
+        if lifecycle:
+            cached = (
+                "export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1"
+                if args.force_windows
+                else ":"
+            )
         launcher = [
             "sh",
             "-ec",
             (
                 "if test -e /tmp/control; then export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0; "
-                "else export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1 "
-                "ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1; fi; "
+                f"else {cached}; fi; "
                 'exec "$@"'
             ),
             "runner",
@@ -287,21 +302,33 @@ def run(args, dense):
             )
             return snap
 
-        def request(path, obj=None):
+        def request(
+            path, obj=None, *, method=None, auth_header=None, expect_missing=False
+        ):
             health = path == "/metrics"
             conn = http.client.HTTPConnection(
                 "127.0.0.1", ports[4200 if health else 8080], timeout=60
             )
             try:
                 conn.request(
-                    "GET" if obj is None else "POST",
+                    method or ("GET" if obj is None else "POST"),
                     path,
                     None if obj is None else json.dumps(obj).encode(),
                     {}
                     if health
-                    else {"Authorization": auth, "Content-Type": "application/json"},
+                    else {
+                        "Authorization": auth if auth_header is None else auth_header,
+                        "Content-Type": "application/json",
+                    },
                 )
                 r = conn.getresponse()
+                if expect_missing:
+                    r.read()
+                    if r.status != 404:
+                        raise ValueError(
+                            f"expected missing or hidden document, got HTTP {r.status}"
+                        )
+                    return None
                 if not 200 <= r.status < 300:
                     raise RuntimeError(f"HTTP {r.status}")
                 return sample(r.read().decode()) if health else json.loads(r.read())
@@ -429,7 +456,55 @@ def run(args, dense):
         if not args.unprofiled:
             time.sleep(12)
         timeline["idle"] = measure()
-        if args.verify_restart:
+        if lifecycle:
+            from passage_tenant_lifecycle import Lifecycle, sentinel, stop_under_load
+
+            trial = Lifecycle(args, table, request, probes, docker, container)
+            expected = trial.exercise()
+            docker("exec", container, "touch", "/tmp/control")
+
+            def run_cycle(cycle):
+                if cycle:
+                    start_ns = time.monotonic_ns()
+                    docker("start", container)
+                    refresh_ports()
+                    wait_for(up)
+                    doc = sentinel(cycle - 1)
+                    if request(serving + "/documents/0").get("body") != doc["body"]:
+                        raise ValueError("missing acknowledged document after restart")
+                    trial.receipt[f"document_{cycle}_ms"] = (
+                        time.monotonic_ns() - start_ns
+                    ) / 1e6
+                    wait_for(ready)
+                    probe = dict(probes[0], embeddings=doc["_embeddings"])
+                    wait_for(
+                        lambda: (
+                            ordered_ids(
+                                request(serving + "/query", probe), serving_rows
+                            )[0]
+                            == "0"
+                        )
+                    )
+                    trial.receipt[f"vector_{cycle}_ms"] = (
+                        time.monotonic_ns() - start_ns
+                    ) / 1e6
+                    if expected != trial.wave(f"control_{cycle}", cached=False):
+                        raise ValueError("tenant ranking changed after restart")
+                trial.receipt[f"drain_{cycle}"] = stop_under_load(
+                    lambda group: trial.query(group, probes[0]),
+                    lambda: checked_stop(
+                        docker, container, f"cycle {cycle}", profile=True
+                    ),
+                    args.timeout,
+                    write=(lambda: insert(serving, {"0": sentinel(cycle)}))
+                    if cycle < args.restarts
+                    else None,
+                )
+
+            for cycle in range(args.restarts + 1):
+                run_cycle(cycle)
+            timeline["tenant_lifecycle"] = trial.receipt
+        elif args.verify_restart:
 
             def search(cached):
                 results = []
@@ -514,12 +589,48 @@ def main():
         action="store_true",
         help="compare filtered snapshot windows to uncached results after restart",
     )
+    p.add_argument(
+        "--tenant-lifecycle",
+        action="store_true",
+        help="verify API-key row policies, mutations, concurrent shutdown and uncached restart",
+    )
+    p.add_argument(
+        "--force-windows",
+        action="store_true",
+        help="enable windows explicitly when testing older Linux builds",
+    )
+    p.add_argument(
+        "--idle-seconds",
+        type=int,
+        default=0,
+        help="also compare an idle interval with a second identical tenant wave",
+    )
+    p.add_argument(
+        "--snapshot-diagnostics",
+        action="store_true",
+        help="also count snapshot refusals in the tail of the fixture log",
+    )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
     if not 1 <= args.restarts <= 100 or (
         args.restarts != 1 and not args.verify_restart
     ):
         p.error("--restarts requires --verify-restart and a count from 1 to 100")
+    if args.tenant_lifecycle:
+        if (
+            not args.verify_restart
+            or args.verify_ordinal_scope
+            or args.serving_transition
+        ):
+            p.error(
+                "--tenant-lifecycle requires --verify-restart and runs separately from experimental scope modes"
+            )
+        if not 0 <= args.idle_seconds <= 3600:
+            p.error("invalid idle interval")
+    elif args.force_windows or args.idle_seconds or args.snapshot_diagnostics:
+        p.error(
+            "--force-windows, --idle-seconds and --snapshot-diagnostics require --tenant-lifecycle"
+        )
     if args.unprofiled and args.require_attribution:
         p.error("--unprofiled is incompatible with --require-attribution")
     if args.verify_ordinal_scope and not args.verify_restart:
@@ -537,8 +648,9 @@ def main():
         )
     with args.binary.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    for dense in (False, True):
+    for dense in (True,) if args.tenant_lifecycle else (False, True):
         series = run(args, dense)
+        lifecycle = series.pop("tenant_lifecycle", None)
         print(
             json.dumps(
                 {
@@ -548,6 +660,15 @@ def main():
                     "owner_slabs": args.owner_slabs,
                     "serving_transition": args.serving_transition and dense,
                     "ordinal_scope_checked": dense and args.verify_ordinal_scope,
+                    **(
+                        {
+                            "tenant_lifecycle": lifecycle,
+                            "force_windows": args.force_windows,
+                            "snapshot_diagnostics": args.snapshot_diagnostics,
+                        }
+                        if lifecycle is not None
+                        else {}
+                    ),
                     "restart_checked": args.verify_restart,
                     "clean_restarts": args.restarts if args.verify_restart else 0,
                     "allocation_probe": not args.unprofiled,
