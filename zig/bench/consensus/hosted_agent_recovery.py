@@ -320,6 +320,9 @@ def exercise(binary, root):
             if node == 1:
                 host.wait_for(node, "metadata admin api listening")
                 host.check_read(node, job_path, 503)
+                # No placement has committed. Refuse worker-only requests
+                # even though the local HTTP listener is already serving.
+                host.check_worker_unavailable(node, job_path)
         for node in host.processes:
             host.wait_for(node, "agent placement verified")
             host.check_read(node, job_path, 404)
