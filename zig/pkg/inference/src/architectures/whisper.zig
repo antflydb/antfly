@@ -1296,6 +1296,8 @@ pub const PreparedDecoderWeights = struct {
                 try fetcher.linear(layer, "self_attn.k_proj", &name),
                 try fetcher.linear(layer, "self_attn.v_proj", &name),
             };
+            const exact = beginExactF16DecoderScope(cb);
+            defer endExactF16DecoderScope(exact);
             groups[count] = (try ensureQkvSlots(cb, projections, width, .publish)) orelse break;
             count += 1;
         }
@@ -1308,8 +1310,11 @@ pub const PreparedDecoderWeights = struct {
     /// bound by the bytes it reads. A checkpoint whose weights are exact F16
     /// values (the released Whisper checkpoints are) is published at half the
     /// bytes with unchanged results. ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER=1
-    /// keeps F32 slots. The self Q/K/V and cross K/V slots stay F32: their
-    /// fused and matrix-product kernels read F32.
+    /// keeps F32 slots. The self Q/K/V slots are half too: the planned step
+    /// projects Q/K/V through the same row kernels as every other slot. The
+    /// cross K/V slots stay F32: the planned schedule projects the encoder
+    /// rows into its cross slabs through an assigned multi-row route, which
+    /// a half slot does not have.
     fn beginExactF16DecoderScope(cb: *const ComputeBackend) ExactF16DecoderScope {
         if (comptime !@import("build_options").enable_metal) return {};
         if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
@@ -1395,8 +1400,12 @@ pub const PreparedDecoderWeights = struct {
         // Slots live in the backend runtime; a backend without them (or one
         // that ran out of slots) leaves the separate projections in place.
         const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled()) .reuse else .request;
-        for (layer_weights) |*lw| {
-            lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
+        {
+            const exact = beginExactF16DecoderScope(cb);
+            defer endExactF16DecoderScope(exact);
+            for (layer_weights) |*lw| {
+                lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
+            }
         }
         const embed = try fetcher.fetch("model.decoder.embed_tokens.weight");
         var lm_head_source: @FieldType(PreparedDecoderWeights, "lm_head_source") = .projection;
