@@ -4455,6 +4455,11 @@ test "multi raft paused follower counts reads queued for its leader against the 
     try std.testing.expect(grp.raw_node.apply_paused);
     try std.testing.expectEqual(@as(?u64, 2), grp.raw_node.raft.soft_state.leader_id);
     // Transport does not run: forwarded requests stay in outbound messages.
+    // Reads node 3 sends through this follower keep node 3 as their sender
+    // when relayed to leader 2. They count against the bound too.
+    for (0..64) |_| try host.step(79, .{ .msg_type = .read_index, .from = 3, .to = 1, .term = 1, .context = @constCast("relayed-read") });
+    try std.testing.expect(queuedReads(grp) <= 16);
+    // So do this follower's own requests, on top of the relayed ones.
     var refused: usize = 0;
     for (0..64) |_| {
         host.readIndex(79, "follower-read") catch |err| switch (err) {
@@ -4462,12 +4467,22 @@ test "multi raft paused follower counts reads queued for its leader against the 
             else => return err,
         };
     }
+    try std.testing.expect(queuedReads(grp) <= 16);
+    try std.testing.expect(refused >= 48);
+    var queued_bytes: usize = 0;
+    for (grp.raw_node.raft.messages.items) |msg| {
+        if (msg.msg_type == .read_index or msg.msg_type == .read_index_response) queued_bytes += 16 + msg.context.len;
+    }
+    try std.testing.expectEqual(queuedReads(grp), grp.raw_node.raft.queued_read_messages);
+    try std.testing.expectEqual(queued_bytes, grp.raw_node.raft.queued_read_message_bytes);
+}
+
+fn queuedReads(grp: *const runtime.group.Group) usize {
     var queued: usize = 0;
     for (grp.raw_node.raft.messages.items) |msg| {
-        if (msg.msg_type == .read_index) queued += 1;
+        if (msg.msg_type == .read_index or msg.msg_type == .read_index_response) queued += 1;
     }
-    try std.testing.expect(queued <= 16);
-    try std.testing.expect(refused >= 48);
+    return queued;
 }
 
 test "multi raft burst of heartbeats before a drain fits the outbound message ceiling" {

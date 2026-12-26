@@ -185,6 +185,10 @@ pub const Raft = struct {
     /// see a drain followed by an append of the same count.
     read_states_generation: u64 = 0,
     messages: std.ArrayListUnmanaged(message.Message) = .empty,
+    /// ReadIndex requests and responses still in `messages`, relayed or our
+    /// own, kept as running totals so read admission need not scan the queue.
+    queued_read_messages: usize = 0,
+    queued_read_message_bytes: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config, storage: storage_mod.Storage) !Raft {
         var normalized_cfg = cfg.withNormalizedDefaults();
@@ -734,13 +738,25 @@ pub const Raft = struct {
     }
 
     pub fn ready(self: *Raft) ready_mod.Ready {
+        return self.readyWithApply(true);
+    }
+
+    /// The Ready for a host that has paused application: no committed
+    /// entries or read states, and no walk over the committed prefix to
+    /// select them, which would repeat on every control message while
+    /// application stays blocked.
+    pub fn readyExceptApply(self: *Raft) ready_mod.Ready {
+        return self.readyWithApply(false);
+    }
+
+    fn readyWithApply(self: *Raft, include_apply: bool) ready_mod.Ready {
         const rd: ready_mod.Ready = .{
             .soft_state = if (!types.SoftState.eql(self.soft_state, self.prev_soft_state)) self.soft_state else null,
             .hard_state = if (!types.HardState.eql(self.hard_state, self.prev_hard_state)) self.hard_state else null,
             .snapshot = if (self.pending_snapshot) |snapshot| snapshot else null,
             .entries = self.log.unstableEntries(),
-            .committed_entries = self.log.nextCommittedEntriesMax(self.cfg.max_committed_size_per_ready),
-            .read_states = self.read_states.items,
+            .committed_entries = if (include_apply) self.log.nextCommittedEntriesMax(self.cfg.max_committed_size_per_ready) else &.{},
+            .read_states = if (include_apply) self.read_states.items else &.{},
             .messages = self.messages.items,
         };
         self.trace(.ready, null);
@@ -773,7 +789,7 @@ pub const Raft = struct {
             self.read_states.shrinkRetainingCapacity(self.read_states.items.len - rd.read_states.len);
             self.read_states_generation +%= 1;
         }
-        for (self.messages.items[0..rd.messages.len]) |*msg| msg.deinit(self.alloc);
+        for (self.messages.items[0..rd.messages.len]) |*msg| self.releaseMessage(msg);
         std.mem.copyForwards(
             message.Message,
             self.messages.items[0 .. self.messages.items.len - rd.messages.len],
@@ -1788,6 +1804,28 @@ pub const Raft = struct {
     fn send(self: *Raft, msg: message.Message) !void {
         self.trace(.send_message, &msg);
         try self.messages.append(self.alloc, msg);
+        if (isReadMessage(msg)) {
+            self.queued_read_messages += 1;
+            self.queued_read_message_bytes +|= readMessageBytes(msg);
+        }
+    }
+
+    fn isReadMessage(msg: message.Message) bool {
+        return msg.msg_type == .read_index or msg.msg_type == .read_index_response;
+    }
+
+    pub fn readMessageBytes(msg: message.Message) usize {
+        return 16 +| msg.context.len;
+    }
+
+    /// Frees a message removed from `messages` and drops it from the queued
+    /// read totals. Every removal must come through here.
+    pub fn releaseMessage(self: *Raft, msg: *message.Message) void {
+        if (isReadMessage(msg.*)) {
+            self.queued_read_messages -|= 1;
+            self.queued_read_message_bytes -|= readMessageBytes(msg.*);
+        }
+        msg.deinit(self.alloc);
     }
 
     fn logf(self: *const Raft, level: logger_mod.LogLevel, comptime fmt: []const u8, args: anytype) void {

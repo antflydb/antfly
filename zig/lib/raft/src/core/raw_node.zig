@@ -261,13 +261,10 @@ pub const RawNode = struct {
     /// Its borrowed slices remain valid until the next prepare/step call.
     pub fn prepareReady(self: *RawNode) ready_mod.Ready {
         if (!self.async_storage_writes) {
-            var rd = self.raft.ready();
+            var rd = if (self.apply_paused) self.raft.readyExceptApply() else self.raft.ready();
             // advance() releases exactly the messages this Ready carried.
             rd.messages = rd.messages[0..@min(rd.messages.len, self.max_ready_messages)];
-            if (self.apply_paused) {
-                rd.committed_entries = &.{};
-                rd.read_states = &.{};
-            } else rd.read_states = rd.read_states[0..self.readStatePrefix(rd.read_states, rd.committed_entries, if (rd.snapshot) |snap| snap.data.len else 0)];
+            if (!self.apply_paused) rd.read_states = rd.read_states[0..self.readStatePrefix(rd.read_states, rd.committed_entries, if (rd.snapshot) |snap| snap.data.len else 0)];
             return rd;
         }
 
@@ -435,7 +432,7 @@ pub const RawNode = struct {
                 // unmoved when it is compared here.
                 if (kept != index and (found[0].kind < 3 or std.mem.eql(u8, msgs[kept].context, msg.context))) {
                     var dropped = msg;
-                    dropped.deinit(self.raft.alloc);
+                    self.raft.releaseMessage(&dropped);
                     continue;
                 }
             }
@@ -492,7 +489,7 @@ pub const RawNode = struct {
                 removed_count < result.len and size <= max_bytes -| bytes)
             {
                 var removed = msg;
-                removed.deinit(self.raft.alloc);
+                self.raft.releaseMessage(&removed);
                 bytes += size;
                 removed_count += 1;
             } else {
@@ -660,7 +657,7 @@ pub const RawNode = struct {
                 if (response.msg_type != .storage_append_response) captured += 1;
             }
         };
-        for (self.raft.messages.items[0..captured]) |*msg| msg.deinit(self.raft.alloc);
+        for (self.raft.messages.items[0..captured]) |*msg| self.raft.releaseMessage(msg);
         std.mem.copyForwards(message.Message, self.raft.messages.items, self.raft.messages.items[captured..]);
         self.raft.messages.shrinkRetainingCapacity(self.raft.messages.items.len - captured);
         if (rd.entries.len > 0) {

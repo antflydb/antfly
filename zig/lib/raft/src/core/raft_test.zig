@@ -23,7 +23,7 @@ const random_mod = @import("random.zig");
 const types = @import("types.zig");
 
 fn clearMessages(raft: *raft_mod.Raft) void {
-    for (raft.messages.items) |*msg| msg.deinit(std.testing.allocator);
+    for (raft.messages.items) |*msg| raft.releaseMessage(msg);
     raft.messages.clearRetainingCapacity();
 }
 

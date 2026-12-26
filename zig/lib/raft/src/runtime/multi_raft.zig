@@ -794,8 +794,10 @@ pub const MultiRaft = struct {
                 }
                 if (snapshot.metadata.index == 0 or snapshot.metadata.index <= desc.group.raft_config.applied)
                     return error.InvalidRecoverySnapshot;
-                if (snapshot.data.len > self.cfg.max_single_apply_ready_bytes or
-                    !self.hasApplyCapacity(1, snapshot.data.len)) return error.SnapshotAdmissionBackpressure;
+                // Same ceiling as a live Ready, which quarantines above it.
+                // Host queue room is not a precondition: a durable snapshot
+                // must never stop the replica from restarting.
+                if (snapshot.data.len > self.cfg.max_single_apply_ready_bytes) return error.SnapshotAdmissionBackpressure;
                 const snapshot_bytes = snapshot.data.len;
                 try self.reserveSnapshotBytes(snapshot_bytes);
                 var admission_owned = true;
@@ -807,7 +809,21 @@ pub const MultiRaft = struct {
                 // before installation. Put recovery ahead of every later
                 // apply/ReadState in this incarnation's ordinary retry queue.
                 // Repeated admission of a live group must not enqueue it twice.
-                try self.enqueueApply(desc.group.group_id, snapshot, &.{}, &.{}, snapshot.metadata.conf_state);
+                // Like live admission, an empty queue always takes one
+                // snapshot however large. Without room the snapshot waits
+                // deferred, and the group stays paused so nothing applies
+                // ahead of it, until the queue drains (promoteDeferredSnapshot).
+                if (self.hasApplyCapacity(1, snapshot.data.len) or self.hostAdmitsOneReady()) {
+                    try self.enqueueApply(desc.group.group_id, snapshot, &.{}, &.{}, snapshot.metadata.conf_state);
+                } else {
+                    // clone keeps the shared admission lifetime.
+                    var owned = try snapshot.clone(self.alloc);
+                    errdefer owned.deinit(self.alloc);
+                    try self.deferred_snapshots.putNoClobber(self.alloc, desc.group.group_id, owned);
+                    const grp = self.group(desc.group.group_id).?;
+                    grp.raw_node.apply_paused = true;
+                    self.apply_paused_groups.put(self.alloc, desc.group.group_id, {}) catch {};
+                }
                 // The state machine is at its configured applied index, which
                 // may be zero for a fresh replica that crashed before its
                 // first install. Raft's log already counts the snapshot.
@@ -1273,22 +1289,20 @@ pub const MultiRaft = struct {
 
     /// Whether a paused group already holds its limit of read requests.
     /// Requests still awaiting quorum count too: one acknowledgement can
-    /// release all of them into read states at once. So do a follower's
-    /// requests queued for its leader, which sit in the outbound messages
-    /// until transport takes them.
+    /// release all of them into read states at once. So does every ReadIndex
+    /// request or response sitting in the outbound messages until transport
+    /// takes it: our own, ones relayed to the leader for another follower, and
+    /// answers owed to followers. Those come from running totals, so admission
+    /// stays constant-time however long the stalled queue grows.
     fn readBacklogFull(self: *const MultiRaft, grp: *const group_mod.Group, new_context_len: usize) bool {
         if (!grp.raw_node.apply_paused) return false;
         const raft = &grp.raw_node.raft;
         const retained = raft.read_states.items;
         const awaiting = raft.pending_reads.items;
-        var count = retained.len +| awaiting.len;
-        var bytes: usize = 0;
+        var count = retained.len +| awaiting.len +| raft.queued_read_messages;
+        var bytes: usize = raft.queued_read_message_bytes;
         for (retained) |read| bytes +|= 16 + read.request_ctx.len;
         for (awaiting) |read| bytes +|= 16 + read.context.len;
-        for (raft.messages.items) |msg| if (msg.msg_type == .read_index and msg.from == raft.cfg.id) {
-            count +|= 1;
-            bytes +|= 16 + msg.context.len;
-        };
         if (count >= self.cfg.max_paused_read_states) return true;
         return bytes +| 16 +| new_context_len > self.cfg.max_paused_read_state_bytes;
     }
@@ -1703,7 +1717,7 @@ pub const MultiRaft = struct {
         if (self.pending_persistence.getPtr(group_id)) |pending| {
             if (pending.failure) |err| return err;
             if (pending.operation.isComplete()) {
-                const pressure = summarizeReady(group_id, pending.ready);
+                const pressure = summarizeReady(group_id, grp.localNodeId(), pending.ready);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
                 // Completed persistence is never held behind application: a
@@ -1813,7 +1827,7 @@ pub const MultiRaft = struct {
             return false;
         }
 
-        const ready_pressure = summarizeReady(group_id, ready);
+        const ready_pressure = summarizeReady(group_id, grp.localNodeId(), ready);
         const async_storage_writes = grp.asyncStorageWrites();
         const persistence_bytes = ownedMessageBytes(ready.messages) +| (3 *| ready_pressure.unstable_entry_bytes) +| ready_pressure.committed_entry_bytes +| approxReadStatesSize(ready.read_states) +| (if (ready.snapshot) |snapshot| if (snapshot.shared_data == null) 2 *| snapshot.data.len else 0 else 0) +| 1024;
         const has_async_persistence = async_storage_writes and persist_batch == null and
@@ -3321,11 +3335,12 @@ const TransportFlushStats = struct {
     }
 };
 
-fn summarizeReady(group_id: core.types.GroupId, ready: core.Ready) backpressure_iface.ReadyPressure {
+fn summarizeReady(group_id: core.types.GroupId, local_node_id: core.types.NodeId, ready: core.Ready) backpressure_iface.ReadyPressure {
+    const transport = transportPressure(local_node_id, ready.messages);
     return .{
         .group_id = group_id,
-        .message_count = ready.messages.len,
-        .message_bytes = approxMessagesSize(ready.messages),
+        .message_count = transport.count,
+        .message_bytes = transport.bytes,
         .committed_entries = ready.committed_entries.len,
         .committed_entry_bytes = core.types.entriesApproxEncodedSize(ready.committed_entries),
         .unstable_entries = ready.entries.len,
@@ -3333,6 +3348,29 @@ fn summarizeReady(group_id: core.types.GroupId, ready: core.Ready) backpressure_
         .has_snapshot = ready.snapshot != null,
         .snapshot_bytes = if (ready.snapshot) |snapshot| snapshot.data.len else 0,
     };
+}
+
+/// The messages a Ready puts in the transport outbox, as handleAsyncReady and
+/// handleLocalStorageAppend publish them: an asynchronous Ready's remote
+/// messages travel inside storage_append.responses, so the wrapper itself
+/// counts for nothing and each remote response counts for one, with its
+/// entries and snapshot. storage_apply and local responses stay on this node.
+fn transportPressure(local_node_id: core.types.NodeId, messages: []const core.Message) struct { count: usize, bytes: usize } {
+    var count: usize = 0;
+    var bytes: usize = 0;
+    for (messages) |msg| switch (msg.msg_type) {
+        .storage_append => for (msg.responses) |response| {
+            if (core.message.isLocalStorageThread(response.to) or response.to == local_node_id) continue;
+            count +|= 1;
+            bytes +|= approxMessagesSize(&.{response});
+        },
+        .storage_apply => {},
+        else => {
+            count +|= 1;
+            bytes +|= approxMessagesSize(&.{msg});
+        },
+    };
+    return .{ .count = count, .bytes = bytes };
 }
 
 fn approxMessagesSize(messages: []const core.Message) usize {
@@ -3362,6 +3400,29 @@ fn ownedMessageBytes(messages: []const core.Message) usize {
         bytes +|= ownedMessageBytes(msg.responses);
     }
     return bytes;
+}
+
+test "async Ready outbound pressure counts the remote messages inside storage_append" {
+    var payload: [256]u8 = @splat('p');
+    var entries = [_]core.Entry{.{ .term = 1, .index = 4, .data = &payload }};
+    var responses: [9]core.Message = undefined;
+    for (responses[0..8], 0..) |*response, peer| response.* = .{
+        .msg_type = .append_entries,
+        .from = 1,
+        .to = 2 + @as(core.types.NodeId, @intCast(peer)),
+        .term = 1,
+        .entries = &entries,
+    };
+    // A response this node steps itself never enters the outbox.
+    responses[8] = .{ .msg_type = .append_entries_response, .from = 1, .to = 1, .term = 1 };
+    var messages = [_]core.Message{
+        .{ .msg_type = .storage_append, .from = 1, .to = core.message.LocalAppendThread, .responses = &responses },
+        .{ .msg_type = .storage_apply, .from = 1, .to = core.message.LocalApplyThread, .entries = &entries },
+    };
+    const pressure = summarizeReady(7, 1, .{ .messages = &messages });
+    try std.testing.expectEqual(@as(usize, 8), pressure.message_count);
+    try std.testing.expectEqual(approxMessagesSize(responses[0..8]), pressure.message_bytes);
+    try std.testing.expect(pressure.message_bytes >= 8 * payload.len);
 }
 
 test "snapshot candidate coalescing ignores later read-only apply work" {
@@ -4328,6 +4389,49 @@ test "multi raft deferred snapshots stay charged to the snapshot byte budget" {
     // admission, so a fourth snapshot cannot exceed the ten-byte budget.
     try std.testing.expectEqual(@as(usize, 9), runtime.pending_snapshot_bytes.load(.acquire));
     try std.testing.expectError(error.SnapshotAdmissionBackpressure, receiver.admitSnapshot(.{ .group_id = 44, .from = 2, .term = 1, .locator = .{ .snapshot_id = "s" } }, 3));
+}
+
+test "multi raft restarts with persisted snapshots larger than the pending apply budget" {
+    const Fixture = struct {
+        installed: [2]u64 = .{ 0, 0 },
+        fn apply(ptr: *anyopaque, group: u64, snapshot: ?core.types.Snapshot, _: []const core.Entry, _: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (snapshot) |value| self.installed[group - 7] = value.metadata.index;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const payload = "persisted-snapshot-larger-than-the-apply-budget";
+    var stores: [2]core.MemoryStorage = undefined;
+    for (&stores) |*store| {
+        store.* = core.MemoryStorage.init(alloc);
+        // Each replica persisted a snapshot, then crashed before installing it.
+        try store.applySnapshot(.{ .metadata = .{ .index = 10, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{1}) } }, .data = @constCast(payload) });
+        store.setHardState(.{ .current_term = 2, .commit_index = 10 });
+    }
+    defer for (&stores) |*store| store.deinit();
+    var runtime = MultiRaft.init(alloc, .{ .max_pending_apply_bytes = 8 }, .{ .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply } } });
+    defer runtime.deinit();
+    for (&stores, 0..) |*store, i| {
+        const group_id: core.types.GroupId = 7 + i;
+        try std.testing.expect((try runtime.ensureReplica(.{
+            .group = .{ .group_id = group_id, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group_id, .peers = &.{1} }, .storage = store.storage() },
+            .recover_persisted_snapshot = true,
+        })).created);
+    }
+    // The empty queue takes the first snapshot; the second waits deferred.
+    try std.testing.expectEqual(@as(usize, 1), runtime.pending_apply.items.len);
+    try std.testing.expect(runtime.deferred_snapshots.contains(8));
+    try std.testing.expect(runtime.group(8).?.raw_node.apply_paused);
+    for (0..6) |_| {
+        try runtime.flushPendingApply();
+        _ = try runtime.drainReady(8);
+    }
+    try std.testing.expectEqual([2]u64{ 10, 10 }, fixture.installed);
+    try std.testing.expect(!runtime.deferred_snapshots.contains(8));
+    try std.testing.expectEqual(@as(u64, 10), runtime.groupStatus(7).?.applied_index);
+    try std.testing.expectEqual(@as(u64, 10), runtime.groupStatus(8).?.applied_index);
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));
 }
 
 test "multi raft recovered snapshot admission failure leaves no live replica" {
