@@ -32,6 +32,7 @@ from recovery.envelope_rotation import (
     InvalidRotation,
     authenticate_controls,
     replica_table_store,
+    require_paired_wal_modes,
     inspect_rotation,
     standalone_control_inventory,
     storage_controls,
@@ -455,13 +456,7 @@ def reconcile(args, root, fd):
         require(row["store_id"] not in identities, "duplicate voter store")
         identities.add(row["store_id"])
         entries[name] = row
-    for path in controls:
-        if path.name == "change_journal":
-            require(
-                ("wal_current" in controls[path.parent])
-                == ("wal_current" in controls[path]),
-                "inconsistent table and journal WAL modes",
-            )
+    require_paired_wal_modes(controls)
     check()
     if args.plan is None:
         return dict(spec, stores=entries)

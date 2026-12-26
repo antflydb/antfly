@@ -218,21 +218,32 @@ def test_detached_consensus_rejects_inconsistent_evidence(rotation, fault):
         "retained_receipt",
         "retained_missing",
         "retained_live",
+        "changed_journal_index",
+        "missing_primary_marker",
+        "missing_approval",
         "owner",
         "receipt",
     ],
 )
-def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
+def test_fleet_consensus_requires_complete_cold_disk(voter, fault):
     import json
     from recovery import voter_rotation as fleet
     from recovery.retained_inventory import directory_envelope_members
 
-    pin, plan, final, members, receipts, *_ = rotation
-    archive = "group-13/table-db/frozen-archive-" + "f" * 64
-    history_owner = fleet.table_owners("quepaxa", plan["root_id"], 13, frozen=True)[0]
-    frozen = dict(owner=history_owner, sha256=_digest(archive))
-    for document in (plan, final):
-        document["retained_primary"] = {archive: frozen}
+    from recovery.envelope_rotation import control_inventory, storage_controls
+    from test_frozen_inventory import history as create_history
+
+    imported, image, installed = create_history(voter.root / "group-13")
+    voter.plan = rotate.run(voter.command)
+    plan_path = Path(voter.approved[-3])
+    plan_path.write_text(json.dumps(voter.plan))
+    voter.approved[-1] = stopped.digest(plan_path)
+    pin, plan, final, members, receipts, *_ = evidence(voter)
+    archive = str(installed.relative_to(voter.root))
+    frozen = plan["retained_primary"][archive]
+    if fault == "missing_approval":
+        for document in (plan, final):
+            del document["retained_wal_controls"]
     pin["plan_sha256"] = final["plan_sha256"] = hashlib.sha256(
         json.dumps(plan).encode()
     ).hexdigest()
@@ -272,7 +283,33 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
         wrapping_key_id="old-primary",
         expected_sha256=frozen["sha256"],
     )
-    if fault == "retained_owner":
+    for store in (imported, imported / "change_journal", image):
+        label = str(store.relative_to(voter.root))
+        envelope = store / "directory.key"
+        key = members[envelope] = dict(
+            plan["retained_primary"][label],
+            path=str(envelope),
+            ref=label,
+            format="directory_key",
+        )
+        row = receipts[label] = dict(
+            ref=label,
+            object_id=_digest(label)[:32],
+            wrapping_key_id="old-primary",
+            expected_sha256=key["sha256"],
+        )
+        if store != image:
+            for control in control_inventory(key, storage_controls(store, {})):
+                members[Path(control["path"])] = control
+                receipts[control["ref"]] = dict(
+                    row, ref=control["ref"], expected_sha256=control["sha256"]
+                )
+    if fault == "changed_journal_index":
+        index = members[imported / "change_journal/wal/index"]
+        index["sha256"] = receipts[index["ref"]]["expected_sha256"] = _digest("changed")
+    elif fault == "missing_primary_marker":
+        del members[imported / "wal.protection"]
+    elif fault == "retained_owner":
         members[history]["owner"] = primary[name]
     elif fault == "retained_digest":
         members[history]["sha256"] = _digest("other")

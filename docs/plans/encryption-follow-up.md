@@ -645,3 +645,20 @@ behavior.
   same CLI. Raft and QuePaxa each ran the three-shard encrypted artifact
   vector search case and the ranked graph revocation case. The fifth
   check repeated ranked graph grants and revocation after standby promotion.
+
+### Frozen imports during QuePaxa consensus rotation
+
+The stopped consensus plan now records the WAL marker and any index
+control digests for each frozen import and its change journal. The two
+stores must agree on logged or unlogged mode. The consensus command
+pins the bytes without loading table keys. Fleet reconciliation uses
+the independent table audit and checks the same controls as a primary
+rotation. Generation images and installed archives remain envelope-only
+for this check. Regenerate outstanding plans covering mutable frozen
+imports before advancing them.
+
+Local tests exercise a stopped rotation through detached reconciliation,
+including a changed journal index, a missing primary marker and omitted
+approval. Separate tests check that changed, extra or missing controls in
+the plan prevent the first rewrap. These are local fixture checks with
+a simulated native rewrap command.

@@ -473,3 +473,55 @@ def test_invalid_runtime_lock_releases_earlier_shards(voter, kind):
     for path in locks[:-1]:
         with path.open("rb") as prior:
             fcntl.flock(prior, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_consensus_frozen_unlogged_pair(voter, paired):
+    from test_frozen_inventory import history
+
+    primary, _, _ = history(voter.root / "group-13")
+    journal = primary / "change_journal"
+    (primary / "wal/index").unlink()
+    if paired:
+        (journal / "wal/index").unlink()
+        approval = rotate.run(voter.command)
+        assert approval["retained_wal_controls"] == {
+            str(store.relative_to(voter.root)): {
+                "unlogged_protection": digest(store / "wal.protection")
+            }
+            for store in (primary, journal)
+        }
+    else:
+        with pytest.raises(ValueError, match="inconsistent table and journal"):
+            rotate.run(voter.command)
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("fault", ["omitted", "changed", "extra"])
+def test_consensus_checks_frozen_approval_before_rewrap(voter, fault, tmp_path):
+    from test_frozen_inventory import history
+
+    primary, image, _ = history(voter.root / "group-13")
+    plan = rotate.run(voter.command)
+    controls = plan["retained_wal_controls"]
+    journal = str((primary / "change_journal").relative_to(voter.root))
+    if fault == "omitted":
+        del controls[journal]
+    elif fault == "changed":
+        controls[journal]["wal_current"] = "f" * 64
+    else:
+        controls[str(image.relative_to(voter.root))] = controls[journal]
+    path = tmp_path / "frozen-plan.json"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="changed consensus plan"):
+        rotate.run(
+            [
+                *voter.command,
+                "--plan",
+                str(path),
+                "--expect-plan-sha256",
+                digest(path),
+                "--advance",
+            ]
+        )
+    assert not voter.writes

@@ -165,6 +165,19 @@ def store_owners(backend, identity, groups):
     return owners
 
 
+def _collect_frozen_controls(store, name, key, members, receipts, controls):
+    if not mutable_table_primary(store) and store.name != "change_journal":
+        return
+    mode = members.get(store / "wal.protection", {}).get("kind")
+    pins = {}
+    check_store_controls(store, mode, key, members, receipts, pins=pins)
+    if store.name == "change_journal" and mode != members.get(
+        store.parent / "wal.protection", {}
+    ).get("kind"):
+        raise ValueError("inconsistent frozen table and journal modes")
+    controls[name] = pins
+
+
 def _retained_owners(plan):
     """Only frozen copies can be exempted from the live rewrap roster."""
     retained = plan.get("retained_stores", {})
@@ -543,6 +556,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 rotation.unchanged[item["ref"]] = row["wrapping_key_id"]
             # Retained archives are audited but never counted as active
             # recovery stores. Their envelopes must survive rotation verbatim.
+            retained_controls = {}
             if "retained_primary" in plan:
                 retained = plan["retained_primary"]
                 if not isinstance(retained, dict) or not retained:
@@ -570,8 +584,15 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                     row = receipts[item["ref"]]
                     if path in keys or row["expected_sha256"] != approved["sha256"]:
                         raise ValueError("invalid retained consensus receipt")
+                    _collect_frozen_controls(
+                        path.parent, name, item, members, receipts, retained_controls
+                    )
                     # Immutable images may retain the source store ID.
                     keys.add(path)
+            if retained_controls != plan.get("retained_wal_controls", {}):
+                raise ValueError(
+                    "frozen WAL controls differ from approved consensus plan"
+                )
             rotations[identity] = rotation
             roots.add(str(rotation.root))
             summaries.append(
@@ -686,16 +707,9 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             audit_envelope(
                 key, receipts[key["ref"]], owner, receipt, dependency.key_reference
             )
-            if mutable_table_primary(store) or store.name == "change_journal":
-                mode = members[store / "wal.protection"]["kind"]
-                pins = {}
-                check_store_controls(store, mode, key, members, receipts, pins=pins)
-                if (
-                    store.name == "change_journal"
-                    and mode != members[store.parent / "wal.protection"]["kind"]
-                ):
-                    raise ValueError("inconsistent frozen table and journal modes")
-                retained_controls[name] = pins
+            _collect_frozen_controls(
+                store, name, key, members, receipts, retained_controls
+            )
             history_keys.add(dependency.key_reference)
             keys.add(path)
             # Installed archives already fall under the live primary walk.

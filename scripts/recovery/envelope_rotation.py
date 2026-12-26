@@ -235,6 +235,17 @@ def rewrap(binary, path, owner, current, successor):
     )
 
 
+def require_paired_wal_modes(controls):
+    for path in controls:
+        if path.name == "change_journal":
+            require(
+                path.parent in controls
+                and ("wal_current" in controls[path.parent])
+                == ("wal_current" in controls[path]),
+                "inconsistent table and journal WAL modes",
+            )
+
+
 def storage_controls(path, pins, *, require_logged=False):
     marker_path = path / "wal.protection"
     try:

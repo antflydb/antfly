@@ -26,7 +26,12 @@ from recovery.retained_inventory import (
     directory_envelope_members,
     retained_table_envelopes,
 )
-from recovery.envelope_rotation import require, rewrap
+from recovery.envelope_rotation import (
+    require,
+    rewrap,
+    storage_controls,
+    require_paired_wal_modes,
+)
 from recovery.stopped_rotation import (
     main,
     reconcile_logged,
@@ -34,7 +39,11 @@ from recovery.stopped_rotation import (
     run_locked,
     runtime_locks,
 )
-from recovery.evidence import validate_data_root, pin_inventory_file
+from recovery.evidence import (
+    mutable_table_primary,
+    validate_data_root,
+    pin_inventory_file,
+)
 from recovery.quepaxa import Shard, consensus_mount_digest, data_directories
 
 
@@ -68,15 +77,37 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
     # physical envelope without opening it with a WAL or projection key.
     groups = {root / f"group-{shard.group}" for shard in shards}
     retained = retained_table_envelopes("quepaxa", args.root_id, groups, original)
+    control_pins = {}
     if retained:
         cache = {}
         frozen = {}
+        controls = {}
         for path, owner in retained.items():
             name = str(path.parent.relative_to(root))
             require(".restore-stage-" not in name, "unsettled table exchange")
             frozen[name] = dict(
                 owner=owner, sha256=pin_inventory_file(path, original[path], cache)[1]
             )
+            store = path.parent
+            if mutable_table_primary(store) or store.name == "change_journal":
+                # The fleet audit authenticates these with the table keyring.
+                # Pin the bytes here without loading table keys into consensus.
+                pins = {}
+                rows = storage_controls(store, pins)
+                require(
+                    all(original.get(p) == pin for p, pin in pins.items()),
+                    "changed frozen WAL controls",
+                )
+                control_pins.update(pins)
+                controls[store] = rows
+        if controls:
+            require_paired_wal_modes(controls)
+            spec["retained_wal_controls"] = {
+                str(store.relative_to(root)): {
+                    kind: digest for kind, (_, digest) in rows.items()
+                }
+                for store, rows in controls.items()
+            }
         spec["retained_primary"] = frozen
         expected.update(retained)
 
@@ -114,6 +145,10 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
         require(
             all(generations.get(p) == original[p] for p in retained),
             "changed frozen envelope",
+        )
+        require(
+            all(generations.get(p) == pin for p, pin in control_pins.items()),
+            "changed frozen WAL controls",
         )
         require(envelopes == expected, "unexpected consensus voter roster")
         return consensus_mount_digest(root, generations, targets)
