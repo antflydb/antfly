@@ -132,7 +132,9 @@ pub fn audit(contents: []const u8) !void {
             }
         }
         if (!compatibility) {
-            std.debug.print("native kernel requires generator ownership: {s}\n", .{line});
+            // The negative-control test expects this error; printing there
+            // makes the build runner report the passing test binary as failed.
+            if (!@import("builtin").is_test) std.debug.print("native kernel requires generator ownership: {s}\n", .{line});
             return error.NativeKernelOutsideGenerator;
         }
     }
