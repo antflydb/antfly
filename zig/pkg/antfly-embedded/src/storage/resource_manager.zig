@@ -2169,7 +2169,7 @@ pub const ResourceManager = struct {
     /// never runs reclaimers or publishes a foreground write deadline.
     pub fn noteDenseReplayAdvance(self: *ResourceManager, through: u64, target: u64) void {
         if (!self.post_replay_reclaim or !self.post_ingest_reclaim or target == 0 or through < target) return;
-        _ = self.replay_trim_epoch.fetchMax(platform_time.monotonicNs(), .release);
+        _ = self.replay_trim_epoch.fetchMax(self.quietWindowNowNs(), .release);
     }
 
     fn trimEpoch(self: *const ResourceManager) u64 {
@@ -2269,15 +2269,17 @@ pub const ResourceManager = struct {
     }
 
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
-        const now = self.quietWindowNowNs();
         // File reads belong to maintenance, outside admission and ledger
-        // locks. A shared manager samples once across all indexes.
+        // locks. Sample freshness uses the ledger's host monotonic clock,
+        // independent of the clock driving write and replay deadlines.
         if (self.monitorFilePressure() and self.file_lock.tryLock()) {
             defer self.file_lock.unlock();
-            if (now -| self.file_monitor.at >= std.time.ns_per_s)
-                self.file_monitor.observe(&self.lifetimes, now, self.filePressureSample());
+            const sampled_at = platform_time.monotonicNs();
+            if (sampled_at -| self.file_monitor.at >= std.time.ns_per_s)
+                self.file_monitor.observe(&self.lifetimes, sampled_at, self.filePressureSample());
         }
         if (!self.post_ingest_reclaim) return 0;
+        const now = self.quietWindowNowNs();
         if (self.rss_trim or self.file_pressure) {
             const released = self.trimForAnonymousAt(now, null);
             if (released != 0) return released;
@@ -7040,6 +7042,16 @@ test "post-ingest trim honors a write completed during the last clock sample" {
     clock.now_ns += ResourceManager.trim_idle_ns + foreground_write_maintenance_quiet_ns;
     _ = manager.trimDuringQueries();
     try std.testing.expectEqual(manager.foreground_write_quiet_until_ns.load(.acquire), manager.read_trim_epoch);
+
+    // A dense catch-up can rearm this same deadline. A host timestamp
+    // would leave the supplied clock unable to reach the new epoch.
+    manager.post_replay_reclaim = true;
+    manager.noteDenseReplayAdvance(7, 7);
+    try std.testing.expectEqual(clock.now_ns, manager.trimEpoch());
+    try std.testing.expectEqual(ResourceManager.trim_idle_ns, manager.nextTrimDelayNs().?);
+    clock.now_ns += ResourceManager.trim_idle_ns;
+    _ = manager.trimDuringQueries();
+    try std.testing.expectEqual(manager.trimEpoch(), manager.read_trim_epoch);
 }
 
 test "post-ingest trim stays deferred until the last foreground deadline is visible" {
