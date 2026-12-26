@@ -34,6 +34,31 @@ fn mappedBytes(source: Source) ?[]const u8 {
     return if (source == .contiguous) source.contiguous else null;
 }
 
+/// Sequential view over the same authenticated pages used for random reads.
+/// The caller owns the reader and any plaintext buffering above this layer.
+pub const ReadStream = struct {
+    source: *const Reader,
+    offset: u64 = 0,
+    err: ?anyerror = null,
+    reader: std.Io.Reader = .{ .buffer = &.{}, .vtable = &.{ .stream = stream }, .end = 0, .seek = 0 },
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ReadStream = @fieldParentPtr("reader", r);
+        if (self.offset == self.source.length) return error.EndOfStream;
+        const target = limit.slice(try w.writableSliceGreedy(1));
+        var n: usize = @intCast(@min(self.source.length - self.offset, target.len));
+        // The prefix lives in the footer. Keep the next read page-aligned.
+        if (self.offset < pages.prefix_len) n = @intCast(@min(n, pages.prefix_len - self.offset));
+        self.source.readInto(self.offset, target[0..n]) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        self.offset += n;
+        w.advance(n);
+        return n;
+    }
+};
+
 pub const Writer = struct {
     pages_writer: pages.WriterFor(Destination),
     const Destination = union(enum) {

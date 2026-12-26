@@ -928,22 +928,33 @@ pub const Replica = struct {
     }
 
     pub fn decodeState(alloc: Allocator, opts: Options, bytes: []const u8) !Replica {
+        var input: std.Io.Reader = .fixed(bytes);
+        var r = leann.Frame{ .input = &input, .remaining = bytes.len };
+        return readState(alloc, opts, &r);
+    }
+
+    pub fn readFramedState(alloc: Allocator, opts: Options, parent: *leann.Frame) !Replica {
+        const len = try parent.takeInt(u32, .little);
+        try parent.reserve(len);
+        var r = leann.Frame{ .input = parent.input, .remaining = len };
+        return readState(alloc, opts, &r);
+    }
+
+    fn readState(alloc: Allocator, opts: Options, r: *leann.Frame) !Replica {
         var self = try Replica.init(alloc, opts);
         errdefer self.deinit();
-        var r: std.Io.Reader = .fixed(bytes);
-        const head = r.take(8) catch return error.InvalidState;
-        if (!std.mem.eql(u8, head, "LEANNRPL")) return error.InvalidState;
+        r.expectMagic("LEANNRPL") catch return error.InvalidState;
         self.generation = r.takeInt(u64, .little) catch return error.InvalidState;
         self.version = r.takeInt(u64, .little) catch return error.InvalidState;
         const n = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..n) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             try self.keys.append(alloc, k);
         }
         const has_graph = r.takeByte() catch return error.InvalidState;
         if (has_graph == 1) {
-            self.index = try leann.Index.deserialize(alloc, try readBytes(&r));
+            self.index = try leann.Index.readSerialized(alloc, r, try r.takeInt(u32, .little));
             if (self.index.?.node_count != n) return error.InvalidState;
             for (self.keys.items, 0..) |k, i| {
                 if (!self.index.?.isDeleted(@intCast(i))) try self.node_of.put(alloc, k, @intCast(i));
@@ -951,21 +962,22 @@ pub const Replica = struct {
         } else if (has_graph != 0 or n != 0) return error.InvalidState;
         const nb = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..nb) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             const v = try alloc.alloc(f32, opts.config.dims);
             errdefer alloc.free(v);
             for (v) |*f| f.* = @bitCast(r.takeInt(u32, .little) catch return error.InvalidState);
             try self.buffer_keys.append(alloc, k);
+            errdefer _ = self.buffer_keys.pop();
             try self.buffer_vectors.append(alloc, v);
         }
         const nd = r.takeInt(u32, .little) catch return error.InvalidState;
         for (0..nd) |_| {
-            const k = try alloc.dupe(u8, try readBytes(&r));
+            const k = try r.readSized(alloc);
             errdefer alloc.free(k);
             try self.digest_of.put(alloc, k, r.takeInt(u64, .little) catch return error.InvalidState);
         }
-        if (r.bufferedLen() != 0) return error.InvalidState;
+        if (r.remaining != 0) return error.InvalidState;
         return self;
     }
 

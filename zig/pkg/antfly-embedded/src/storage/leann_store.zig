@@ -180,22 +180,22 @@ pub const LeannStore = struct {
             self.opts.storage = self.owned_storage.?.storage();
             self.opts.directory_index = null;
             self.graph_protection = directoryGraphProtection(owner.parent, io, owner.name);
+            if (try self.loadProtectedGraph(&self.graph_protection.?)) return self;
         }
+        const existing = if (self.graph_protection == null) try self.readPersisted() else null;
+        defer if (existing) |bytes| self.freeSerialized(bytes);
         if (opts.replicated) {
             const state = try alloc.create(replicated_mod.ReplicatedState);
             errdefer alloc.destroy(state);
             const ropts = replicatedOptions(opts);
-            const existing = try self.readPersisted();
-            defer if (existing) |b| self.freeSerialized(b);
             state.* = if (existing) |b| try replicated_mod.ReplicatedState.decode(alloc, ropts, b) else try replicated_mod.ReplicatedState.init(alloc, ropts);
             self.replicated = state;
             self.durable_raft_index = state.applied_raft_index;
             return self;
         }
-        const bytes = (try self.readPersisted()) orelse return self;
-        defer self.freeSerialized(bytes);
+        const bytes = existing orelse return self;
         self.decode(bytes) catch |err| {
-            self.clearState();
+            self.discardDecoded();
             return err;
         };
         return self;
@@ -229,11 +229,7 @@ pub const LeannStore = struct {
             state.deinit();
             self.alloc.destroy(state);
         }
-        self.clearState();
-        self.nodes.deinit(self.alloc);
-        self.node_of.deinit(self.alloc);
-        self.pending.deinit(self.alloc);
-        self.pending_of.deinit(self.alloc);
+        self.discardDecoded();
         self.alloc.free(self.path);
         self.releaseProtection();
         self.alloc.destroy(self);
@@ -1288,7 +1284,7 @@ pub const LeannStore = struct {
 
     /// The persisted file, or null when it was never written.
     fn readPersisted(self: *LeannStore) !?[]u8 {
-        if (self.graph_protection) |*scope| return self.readProtectedGraph(scope);
+        std.debug.assert(self.graph_protection == null);
         if (self.opts.storage) |storage| {
             return storage.readFileAlloc(self.alloc, self.path, std.math.maxInt(usize)) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => null,
@@ -1301,9 +1297,9 @@ pub const LeannStore = struct {
         };
     }
 
-    noinline fn readProtectedGraph(self: *LeannStore, scope: *const graph_cipher.Protection) !?[]u8 {
+    noinline fn loadProtectedGraph(self: *LeannStore, scope: *const graph_cipher.Protection) !bool {
         const file = std.Io.Dir.cwd().openFile(self.io, self.path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
-            error.FileNotFound => return null,
+            error.FileNotFound => return false,
             else => return err,
         };
         defer file.close(self.io);
@@ -1314,10 +1310,38 @@ pub const LeannStore = struct {
         const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, stat.size);
         var reader = try graph_cipher.Reader.open(source, scope, @intFromBool(self.opts.replicated));
         defer reader.deinit();
-        const bytes = try self.alloc.alloc(u8, std.math.cast(usize, reader.length) orelse return error.FileTooBig);
-        errdefer self.freeSerialized(bytes);
-        try reader.readInto(0, bytes);
-        return bytes;
+        var stream: graph_cipher.ReadStream = .{ .source = &reader };
+        const len = std.math.cast(usize, reader.length) orelse return error.FileTooBig;
+        self.readCheckedGraph(&stream.reader, len) catch |err| return stream.err orelse err;
+        return true;
+    }
+
+    fn readCheckedGraph(self: *LeannStore, input: *std.Io.Reader, len: usize) !void {
+        var src = leann.Frame{ .input = input, .remaining = len };
+        var checked: leann.CheckedFrame = .{};
+        try checked.init(&src, len);
+        defer checked.deinit();
+        if (self.opts.replicated) {
+            const state = try self.alloc.create(replicated_mod.ReplicatedState);
+            errdefer self.alloc.destroy(state);
+            state.* = try replicated_mod.ReplicatedState.readBody(self.alloc, replicatedOptions(self.opts), &checked.body);
+            errdefer state.deinit();
+            try checked.finish();
+            self.replicated = state;
+            self.durable_raft_index = state.applied_raft_index;
+        } else {
+            errdefer self.discardDecoded();
+            try self.readBody(&checked.body);
+            try checked.finish();
+        }
+    }
+
+    fn discardDecoded(self: *LeannStore) void {
+        self.clearState();
+        self.nodes.deinit(self.alloc);
+        self.node_of.deinit(self.alloc);
+        self.pending.deinit(self.alloc);
+        self.pending_of.deinit(self.alloc);
     }
 
     /// Atomically replaces the persisted file. Every write lands in a new
@@ -1419,26 +1443,31 @@ pub const LeannStore = struct {
         if (bytes.len < magic.len + 8) return error.InvalidLeannStore;
         const body = bytes[0 .. bytes.len - 4];
         if (@import("antfly_hash").Crc32.hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return error.InvalidLeannStore;
-        var r: std.Io.Reader = .fixed(body);
-        const head = r.take(magic.len) catch return error.InvalidLeannStore;
-        if (!std.mem.eql(u8, head, magic)) return error.InvalidLeannStore;
+        var input: std.Io.Reader = .fixed(body);
+        var r = leann.Frame{ .input = &input, .remaining = body.len };
+        try self.readBody(&r);
+    }
+
+    fn readBody(self: *LeannStore, r: *leann.Frame) !void {
+        r.expectMagic(magic) catch return error.InvalidLeannStore;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
         if (version != format_version and version != 1) return error.InvalidLeannStore;
         if ((r.takeInt(u32, .little) catch return error.InvalidLeannStore) != self.opts.dims) return error.DimensionMismatch;
 
         const node_count = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
+        if (node_count > r.remaining / 12) return error.InvalidLeannStore;
         try self.nodes.ensureTotalCapacity(self.alloc, node_count);
         for (0..node_count) |_| {
             const vector_id = r.takeInt(u64, .little) catch return error.InvalidLeannStore;
             const len = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
-            const meta = try self.alloc.dupe(u8, r.take(len) catch return error.InvalidLeannStore);
+            const meta = try r.readOwned(self.alloc, len);
             self.nodes.appendAssumeCapacity(.{ .vector_id = vector_id, .metadata = meta });
         }
         const pending_count = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
         for (0..pending_count) |_| {
             const vector_id = r.takeInt(u64, .little) catch return error.InvalidLeannStore;
             const len = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
-            const meta = try self.alloc.dupe(u8, r.take(len) catch return error.InvalidLeannStore);
+            const meta = try r.readOwned(self.alloc, len);
             errdefer self.alloc.free(meta);
             const v = try self.alloc.alloc(f32, self.opts.dims);
             errdefer self.alloc.free(v);
@@ -1449,8 +1478,7 @@ pub const LeannStore = struct {
         const has_index = r.takeByte() catch return error.InvalidLeannStore;
         if (has_index == 1) {
             const len = r.takeInt(u64, .little) catch return error.InvalidLeannStore;
-            const blob = r.take(@intCast(len)) catch return error.InvalidLeannStore;
-            self.index = try leann.Index.deserialize(self.alloc, blob);
+            self.index = try leann.Index.readSerialized(self.alloc, r, std.math.cast(usize, len) orelse return error.InvalidLeannStore);
             if (self.index.?.node_count != node_count) return error.InvalidLeannStore;
             for (self.nodes.items, 0..) |node, i| {
                 if (self.index.?.isDeleted(@intCast(i))) continue;
@@ -1461,14 +1489,14 @@ pub const LeannStore = struct {
             const elide_count = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
             for (0..elide_count) |_| {
                 const len = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
-                const key = try self.alloc.dupe(u8, r.take(len) catch return error.InvalidLeannStore);
+                const key = try r.readOwned(self.alloc, len);
                 errdefer self.alloc.free(key);
                 const digest = r.takeInt(u64, .little) catch return error.InvalidLeannStore;
                 try self.appendElideOwned(.{ .key = key, .digest = digest });
             }
             self.elide_durable = self.elide_count;
         }
-        if (r.bufferedLen() != 0) return error.InvalidLeannStore;
+        if (r.remaining != 0) return error.InvalidLeannStore;
     }
 };
 
@@ -2667,7 +2695,7 @@ test "directory LEANN graph authenticates checkpoint bytes and pending vectors o
     try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, opts));
 }
 
-test "protected LEANN sync streams both writer roles within a fixed allocation budget" {
+test "protected LEANN sync and cold reopen stream both roles within a fixed allocation budget" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2701,13 +2729,29 @@ test "protected LEANN sync streams both writer roles within a fixed allocation b
             defer store.alloc = a;
             try store.sync();
         }
-        const actual = (try store.readPersisted()).?;
-        defer store.freeSerialized(actual);
-        try std.testing.expectEqualSlices(u8, expected, actual);
-        const reopened = try LeannStore.open(a, io, root, opts);
+        // One resident key in the local store, two in the replica (the
+        // binding and dirty set). A second plaintext image cannot fit.
+        const resident = metadata.len * @as(usize, if (replicated) 2 else 1);
+        const budget = try a.alloc(u8, resident + scratch.len);
+        defer a.free(budget);
+        var cold = std.heap.FixedBufferAllocator.init(budget);
+        const reopened = try LeannStore.open(cold.allocator(), io, root, opts);
         defer reopened.deinit();
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        try reopened.writeEncoded(&output.writer);
+        try std.testing.expectEqualSlices(u8, expected, output.written());
         if (reopened.replicated) |state| {
             try std.testing.expectEqual(@as(?u64, 1), state.bindings.get(metadata));
         } else try std.testing.expectEqual(@as(u64, 1), reopened.liveCount());
+
+        // Reject corruption after substantial state has been decoded and
+        // release partially constructed keys and maps on the error path.
+        const file = if (replicated) replicated_mod.file_name else file_name;
+        const wire = try tmp.dir.readFileAlloc(io, file, a, .unlimited);
+        defer a.free(wire);
+        wire[wire.len - 1024] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = wire });
+        try std.testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, root, opts));
     }
 }

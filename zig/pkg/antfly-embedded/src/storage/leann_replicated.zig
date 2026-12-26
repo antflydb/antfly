@@ -876,9 +876,13 @@ pub const ReplicatedState = struct {
         if (bytes.len < magic.len + 16) return error.InvalidLeannState;
         const body = bytes[0 .. bytes.len - 4];
         if (@import("antfly_hash").Crc32.hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return error.InvalidLeannState;
-        var r: std.Io.Reader = .fixed(body);
-        const head = r.take(magic.len) catch return error.InvalidLeannState;
-        if (!std.mem.eql(u8, head, magic)) return error.InvalidLeannState;
+        var input: std.Io.Reader = .fixed(body);
+        var r = leann.Frame{ .input = &input, .remaining = body.len };
+        return readBody(alloc, opts, &r);
+    }
+
+    pub fn readBody(alloc: Allocator, opts: Options, r: *leann.Frame) !ReplicatedState {
+        r.expectMagic(magic) catch return error.InvalidLeannState;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannState;
         if (version != format_version and version != 1) return error.InvalidLeannState;
         const applied = r.takeInt(u64, .little) catch return error.InvalidLeannState;
@@ -887,28 +891,41 @@ pub const ReplicatedState = struct {
             .generation_floor = floor,
             .alloc = alloc,
             .opts = opts,
-            .replica = try replica_mod.Replica.decodeState(alloc, opts.replica, try readBytes(&r)),
+            .replica = try replica_mod.Replica.readFramedState(alloc, opts.replica, r),
             .applied_raft_index = applied,
         };
         errdefer self.deinit();
         const nb = r.takeInt(u32, .little) catch return error.InvalidLeannState;
         for (0..nb) |_| {
-            const key = try readBytes(&r);
-            try self.bind(key, r.takeInt(u64, .little) catch return error.InvalidLeannState);
+            const key = try r.readSized(alloc);
+            errdefer alloc.free(key);
+            const id = try r.takeInt(u64, .little);
+            // The serialized maps contain each binding exactly once. Transfer
+            // ownership directly instead of copying a temporary decoded key.
+            if (self.bindings.contains(key) or self.key_of.contains(id)) return error.InvalidLeannState;
+            try self.bindings.ensureUnusedCapacity(alloc, 1);
+            try self.key_of.ensureUnusedCapacity(alloc, 1);
+            self.bindings.putAssumeCapacity(key, id);
+            self.key_of.putAssumeCapacity(id, key);
         }
         const nd = r.takeInt(u32, .little) catch return error.InvalidLeannState;
         for (0..nd) |_| {
-            const key = try readBytes(&r);
-            try self.markDirty(key, r.takeInt(u64, .little) catch return error.InvalidLeannState);
+            const key = try r.readSized(alloc);
+            errdefer alloc.free(key);
+            if (self.dirty.contains(key)) return error.InvalidLeannState;
+            self.dirty_seq += 1;
+            try self.dirty.put(alloc, key, .{ .digest = try r.takeInt(u64, .little), .seq = self.dirty_seq });
         }
         if (version >= 2) {
             const nc = r.takeInt(u32, .little) catch return error.InvalidLeannState;
             for (0..nc) |_| {
-                const key = try readBytes(&r);
-                try self.markCovered(key, r.takeInt(u64, .little) catch return error.InvalidLeannState);
+                const key = try r.readSized(alloc);
+                errdefer alloc.free(key);
+                if (self.covered.contains(key)) return error.InvalidLeannState;
+                try self.covered.put(alloc, key, try r.takeInt(u64, .little));
             }
         }
-        if (r.bufferedLen() != 0) return error.InvalidLeannState;
+        if (r.remaining != 0) return error.InvalidLeannState;
         return self;
     }
 };

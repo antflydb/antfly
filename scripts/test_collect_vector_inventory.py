@@ -912,7 +912,15 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
             )
         )
         db.batch(
-            [af.WriteIntent(key="one", value=b'{"_embeddings":{"profiles":[1,0,0]}}')],
+            [
+                af.WriteIntent(
+                    key="one" if i == 0 else f"patient-{i}",
+                    value=json.dumps(
+                        {"_embeddings": {"profiles": [1, i / 270, (i % 7) / 7]}}
+                    ).encode(),
+                )
+                for i in range(270)
+            ],
             timestamp=1,
         )
         db.run_until_idle()
@@ -1038,6 +1046,23 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
     assert retention.main(sealed_args) == 1
     receipt = json.loads(capsys.readouterr().out)
     fleet.match_local_inventory(source.read_bytes(), receipt, inventory_dir=root)
+    # A fresh filesystem digest cannot stand in for authentication of
+    # a later encrypted graph page in an otherwise unchanged sealed cut.
+    assert projection.stat().st_size > 8192
+    entry = sealed["copies"][1]
+    with projection.open("r+b") as stream:
+        stream.seek(-1024, os.SEEK_END)
+        byte = stream.read(1)
+        stream.seek(-1, os.SEEK_CUR)
+        stream.write(bytes([byte[0] ^ 1]))
+    entry["sha256"] = collector.file_sha256(projection).hex()
+    source.write_text(json.dumps(sealed))
+    assert retention.main(sealed_args) == 2
+    damaged = json.loads(capsys.readouterr().out)
+    assert (
+        next(r for r in damaged["copies"] if r["ref"] == entry["ref"])["status"]
+        == "unverified"
+    )
     # Even a valid control with a fresh inventory hash belongs to one lane.
     for kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay"):
         lanes = {row["lsm_scope"]: row for row in copies if row.get("kind") == kind}

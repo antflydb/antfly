@@ -630,6 +630,78 @@ fn recomputePreparedDistances(alloc: Allocator, metric: Metric, dims: u32, sourc
     }
 }
 
+/// Length-delimited input shared by a graph and its enclosing store. Bound
+/// every allocation by the frame, even when only one page is buffered.
+pub const Frame = struct {
+    input: *std.Io.Reader,
+    remaining: usize,
+
+    pub fn reserve(self: *Frame, len: usize) !void {
+        if (len > self.remaining) return error.InvalidFormat;
+        self.remaining -= len;
+    }
+
+    pub fn takeInt(self: *Frame, comptime T: type, comptime endian: std.builtin.Endian) !T {
+        try self.reserve(@sizeOf(T));
+        return self.input.takeInt(T, endian) catch error.InvalidFormat;
+    }
+
+    pub fn takeByte(self: *Frame) !u8 {
+        return self.takeInt(u8, .little);
+    }
+
+    pub fn expectMagic(self: *Frame, comptime magic: []const u8) !void {
+        var bytes: [magic.len]u8 = undefined;
+        try self.read(&bytes);
+        if (!std.mem.eql(u8, &bytes, magic)) return error.InvalidFormat;
+    }
+
+    fn read(self: *Frame, bytes: []u8) !void {
+        try self.reserve(bytes.len);
+        self.input.readSliceAll(bytes) catch return error.InvalidFormat;
+    }
+
+    pub fn readOwned(self: *Frame, alloc: Allocator, len: usize) ![]u8 {
+        if (len > self.remaining) return error.InvalidFormat;
+        const bytes = try alloc.alloc(u8, len);
+        errdefer alloc.free(bytes);
+        try self.read(bytes);
+        return bytes;
+    }
+
+    pub fn readSized(self: *Frame, alloc: Allocator) ![]u8 {
+        return self.readOwned(alloc, try self.takeInt(u32, .little));
+    }
+};
+
+/// Keep checksum read-ahead within this frame. The checksum itself belongs
+/// to the parent stream, outside the bytes covered by the checksum.
+pub const CheckedFrame = struct {
+    limited: std.Io.Reader.Limited = undefined,
+    hashed: std.Io.Reader.Hashed(@import("antfly_hash").Crc32) = undefined,
+    scratch: [4096]u8 = undefined,
+    body: Frame = undefined,
+
+    pub fn init(self: *CheckedFrame, parent: *Frame, len: usize) !void {
+        if (len < 4) return error.InvalidFormat;
+        try parent.reserve(len);
+        self.limited = parent.input.limited(.limited(len - 4), &.{});
+        self.hashed = self.limited.interface.hashed(@import("antfly_hash").Crc32.init(), &self.scratch);
+        self.body = .{ .input = &self.hashed.reader, .remaining = len - 4 };
+    }
+
+    pub fn deinit(self: *CheckedFrame) void {
+        std.crypto.secureZero(u8, &self.scratch);
+    }
+
+    pub fn finish(self: *CheckedFrame) !void {
+        if (self.body.remaining != 0) return error.InvalidFormat;
+        var raw: [4]u8 = undefined;
+        self.limited.unlimited.readSliceAll(&raw) catch return error.InvalidFormat;
+        if (std.mem.readInt(u32, &raw, .little) != self.hashed.hasher.final()) return error.InvalidFormat;
+    }
+};
+
 pub const Index = struct {
     alloc: Allocator,
     config: Config,
@@ -2471,26 +2543,45 @@ pub const Index = struct {
         const stored_crc = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
         if (@import("antfly_hash").Crc32.hash(body) != stored_crc) return error.InvalidFormat;
 
-        var r: std.Io.Reader = .fixed(body);
-        const head = r.take(magic.len) catch return error.InvalidFormat;
-        if (!std.mem.eql(u8, head, magic)) return error.InvalidFormat;
-        const file_version = try readU32(&r);
+        var input: std.Io.Reader = .fixed(body);
+        var frame = Frame{ .input = &input, .remaining = body.len };
+        return readBody(alloc, &frame);
+    }
+
+    pub fn readSerialized(alloc: Allocator, parent: *Frame, len: usize) !Index {
+        // A fully resident record can verify its checksum before allocating.
+        if (parent.input.bufferedLen() >= len) {
+            try parent.reserve(len);
+            return deserialize(alloc, parent.input.take(len) catch unreachable);
+        }
+        var checked: CheckedFrame = .{};
+        try checked.init(parent, len);
+        defer checked.deinit();
+        var index = try readBody(alloc, &checked.body);
+        errdefer index.deinit();
+        try checked.finish();
+        return index;
+    }
+
+    fn readBody(alloc: Allocator, r: *Frame) !Index {
+        try r.expectMagic(magic);
+        const file_version = try readU32(r);
         if (file_version != format_version and file_version != 4) return error.UnsupportedVersion;
-        var cfg = Config{ .dims = try readU32(&r) };
+        var cfg = Config{ .dims = try readU32(r) };
         cfg.metric = std.enums.fromInt(Metric, r.takeByte() catch return error.InvalidFormat) orelse return error.InvalidFormat;
         cfg.quantizer = std.enums.fromInt(Quantizer, r.takeByte() catch return error.InvalidFormat) orelse return error.InvalidFormat;
-        cfg.max_degree = try readU32(&r);
-        cfg.low_degree = try readU32(&r);
-        cfg.ef_construction = try readU32(&r);
-        cfg.hub_fraction = @bitCast(try readU32(&r));
-        cfg.pq_subspaces = try readU32(&r);
+        cfg.max_degree = try readU32(r);
+        cfg.low_degree = try readU32(r);
+        cfg.ef_construction = try readU32(r);
+        cfg.hub_fraction = @bitCast(try readU32(r));
+        cfg.pq_subspaces = try readU32(r);
         cfg.seed = r.takeInt(u64, .little) catch return error.InvalidFormat;
         // Version 4 predates multi-bit RaBitQ: its codes are 1-bit.
         cfg.rabitq_bits = if (file_version >= 5) r.takeByte() catch return error.InvalidFormat else 1;
         if (cfg.rabitq_bits == 0) return error.InvalidFormat;
         cfg = cfg.resolved() catch return error.InvalidFormat;
-        const n = try readU32(&r);
-        const entry = try readU32(&r);
+        const n = try readU32(r);
+        const entry = try readU32(r);
         const max_level = r.takeByte() catch return error.InvalidFormat;
         const version = r.takeInt(u64, .little) catch return error.InvalidFormat;
         if (n == 0 or entry >= n or max_level > max_level_cap) return error.InvalidFormat;
@@ -2500,31 +2591,34 @@ pub const Index = struct {
 
         switch (cfg.quantizer) {
             .pq => {
-                const k = try readU32(&r);
+                const k = try readU32(r);
                 if (k == 0 or k > 256) return error.InvalidFormat;
                 const sub: usize = cfg.pq_subspaces;
                 const centroid_len = @as(usize, k) * cfg.dims;
-                if (r.bufferedLen() < centroid_len * 4 + @as(usize, n) * sub) return error.InvalidFormat;
+                if (r.remaining < centroid_len * 4 + @as(usize, n) * sub) return error.InvalidFormat;
                 const centroids = try alloc.alloc(f32, centroid_len);
-                for (centroids) |*f| f.* = @bitCast(readU32(&r) catch unreachable);
                 index.pq = .{ .dims = cfg.dims, .subspaces = cfg.pq_subspaces, .sub_dims = cfg.dims / cfg.pq_subspaces, .k = k, .centroids = centroids };
-                try index.codes.appendSlice(alloc, r.take(@as(usize, n) * sub) catch unreachable);
+                for (centroids) |*f| f.* = @bitCast(try readU32(r));
+                try index.codes.resize(alloc, @as(usize, n) * sub);
+                try r.read(index.codes.items);
                 for (index.codes.items) |c| if (c >= k) return error.InvalidFormat;
             },
             .rabitq => {
                 index.rabitq = try RaBitQCodes.init(alloc, cfg);
-                try index.rabitq.?.read(alloc, &r, n);
+                try index.rabitq.?.read(alloc, r, n);
             },
         }
 
         // Fixed-size tail before allocating per-node structures.
-        if (r.bufferedLen() < @as(usize, n) * 2 + (@as(usize, n) + 1) * 4) return error.InvalidFormat;
-        try index.flags.appendSlice(alloc, r.take(n) catch unreachable);
+        if (r.remaining < @as(usize, n) * 2 + (@as(usize, n) + 1) * 4) return error.InvalidFormat;
+        try index.flags.resize(alloc, n);
+        try r.read(index.flags.items);
         for (index.flags.items) |f| {
             if (f & ~(flag_hub | flag_deleted) != 0) return error.InvalidFormat;
             if (f & flag_deleted != 0) index.deleted_count += 1;
         }
-        const levels = r.take(n) catch unreachable;
+        const levels = try r.readOwned(alloc, n);
+        defer alloc.free(levels);
         // A deleted node may sit above max_level: an insert into a graph
         // whose nodes were all deleted becomes the entry at its own level,
         // and deleted nodes' upper lists are never used as entry points.
@@ -2536,10 +2630,10 @@ pub const Index = struct {
 
         const offsets = try alloc.alloc(u32, @as(usize, n) + 1);
         defer alloc.free(offsets);
-        for (offsets) |*o| o.* = try readU32(&r);
+        for (offsets) |*o| o.* = try readU32(r);
         if (offsets[0] != 0) return error.InvalidFormat;
         for (offsets[1..], offsets[0..n]) |hi, lo| if (hi < lo) return error.InvalidFormat;
-        if (r.bufferedLen() < @as(usize, offsets[n]) * 4) return error.InvalidFormat;
+        if (r.remaining < @as(usize, offsets[n]) * 4) return error.InvalidFormat;
 
         try index.adjacency.ensureTotalCapacity(alloc, n);
         for (0..n) |i| {
@@ -2548,7 +2642,7 @@ pub const Index = struct {
             const list = &index.adjacency.items[i];
             try list.ensureTotalCapacity(alloc, len);
             for (0..len) |_| {
-                const nb = try readU32(&r);
+                const nb = try readU32(r);
                 if (nb >= n) return error.InvalidFormat;
                 list.appendAssumeCapacity(nb);
             }
@@ -2560,17 +2654,17 @@ pub const Index = struct {
             @memset(lists, NeighborList.empty);
             index.upper.appendAssumeCapacity(lists);
             for (lists, 1..) |*list, layer| {
-                const len = try readU32(&r);
+                const len = try readU32(r);
                 if (len > cfg.max_degree) return error.InvalidFormat;
                 try list.ensureTotalCapacity(alloc, len);
                 for (0..len) |_| {
-                    const nb = try readU32(&r);
+                    const nb = try readU32(r);
                     if (nb >= n or levels[nb] < layer) return error.InvalidFormat;
                     list.appendAssumeCapacity(nb);
                 }
             }
         }
-        if (r.bufferedLen() != 0) return error.InvalidFormat;
+        if (r.remaining != 0) return error.InvalidFormat;
         try index.rebuildIndegree();
         return index;
     }
@@ -3080,35 +3174,36 @@ pub const RaBitQCodes = struct {
         try writeWords(wr, self.centroid_dot_products.items);
     }
 
-    fn read(self: *RaBitQCodes, alloc: Allocator, r: *std.Io.Reader, n: u32) !void {
+    fn read(self: *RaBitQCodes, alloc: Allocator, r: *Frame, n: u32) !void {
         if (self.ex) |ex| {
             const total = @as(usize, n) * ex.rowBytes();
-            if (r.bufferedLen() < self.dims * 4 + 4 + total) return error.InvalidFormat;
+            if (r.remaining < self.dims * 4 + 4 + total) return error.InvalidFormat;
             self.centroid = try alloc.alloc(f32, self.dims);
-            for (self.centroid) |*f| f.* = @bitCast(readU32(r) catch unreachable);
-            self.centroid_norm = @bitCast(readU32(r) catch unreachable);
-            try self.ex_rows.appendSlice(alloc, r.take(total) catch unreachable);
+            for (self.centroid) |*f| f.* = @bitCast(try readU32(r));
+            self.centroid_norm = @bitCast(try readU32(r));
+            try self.ex_rows.resize(alloc, total);
+            try r.read(self.ex_rows.items);
             return;
         }
         const per_node: usize = self.width * 8 + 4 * 3 + (if (self.metric != .l2_squared) @as(usize, 4) else 0);
-        if (r.bufferedLen() < self.dims * 4 + 4 + per_node * n) return error.InvalidFormat;
+        if (r.remaining < self.dims * 4 + 4 + per_node * n) return error.InvalidFormat;
         self.centroid = try alloc.alloc(f32, self.dims);
-        for (self.centroid) |*f| f.* = @bitCast(readU32(r) catch unreachable);
-        self.centroid_norm = @bitCast(readU32(r) catch unreachable);
+        for (self.centroid) |*f| f.* = @bitCast(try readU32(r));
+        self.centroid_norm = @bitCast(try readU32(r));
         try self.codes.resize(alloc, @as(usize, n) * self.width);
-        for (self.codes.items) |*c| c.* = r.takeInt(u64, .little) catch unreachable;
+        for (self.codes.items) |*c| c.* = try r.takeInt(u64, .little);
         try self.code_counts.resize(alloc, n);
         for (self.code_counts.items) |*c| {
-            c.* = readU32(r) catch unreachable;
+            c.* = try readU32(r);
             if (c.* > self.dims) return error.InvalidFormat;
         }
         inline for (.{ &self.centroid_distances, &self.quantized_dot_products }) |list| {
             try list.resize(alloc, n);
-            for (list.items) |*f| f.* = @bitCast(readU32(r) catch unreachable);
+            for (list.items) |*f| f.* = @bitCast(try readU32(r));
         }
         if (self.metric != .l2_squared) {
             try self.centroid_dot_products.resize(alloc, n);
-            for (self.centroid_dot_products.items) |*f| f.* = @bitCast(readU32(r) catch unreachable);
+            for (self.centroid_dot_products.items) |*f| f.* = @bitCast(try readU32(r));
         }
     }
 };
@@ -3121,7 +3216,7 @@ fn writeWords(wr: *std.Io.Writer, words: anytype) !void {
     for (words) |word| try wr.writeInt(Word, @bitCast(word), .little);
 }
 
-fn readU32(r: *std.Io.Reader) !u32 {
+fn readU32(r: *Frame) !u32 {
     return r.takeInt(u32, .little) catch error.InvalidFormat;
 }
 
@@ -4252,6 +4347,30 @@ test "leann: serialization round-trips and rejects corruption" {
     var scratch: [4096]u8 = undefined;
     var short = std.Io.Writer.fixed(&scratch);
     try testing.expectError(error.WriteFailed, index.writeSerialized(&short));
+    // Force fragmented reads at the nested frame boundary. A short body or
+    // a damaged checksum must not consume bytes from the following record.
+    var pair: std.Io.Writer.Allocating = .init(alloc);
+    defer pair.deinit();
+    try pair.writer.writeAll(bytes);
+    try pair.writer.writeAll("next");
+    const joined = pair.written();
+    for ([_]bool{ false, true }) |damaged| {
+        if (damaged) joined[bytes.len - 1] ^= 1;
+        var source: std.Io.Reader = .fixed(joined);
+        var chunk: [23]u8 = undefined;
+        var fragmented = source.limited(.limited(joined.len), &chunk);
+        var frame = Frame{ .input = &fragmented.interface, .remaining = joined.len };
+        try testing.expectError(error.InvalidFormat, Index.readSerialized(alloc, &frame, joined.len + 1));
+        if (damaged) {
+            try testing.expectError(error.InvalidFormat, Index.readSerialized(alloc, &frame, bytes.len));
+        } else {
+            var loaded = try Index.readSerialized(alloc, &frame, bytes.len);
+            defer loaded.deinit();
+            try testing.expectEqual(index.node_count, loaded.node_count);
+        }
+        try frame.expectMagic("next");
+        try testing.expectEqual(0, frame.remaining);
+    }
     var copy = try Index.deserialize(alloc, bytes);
     defer copy.deinit();
     try testing.expectEqual(index.node_count, copy.node_count);
