@@ -132,10 +132,11 @@ pub fn idleChunkCeilingForPrompt(
 
 /// Whether a model's greedy steps screen its Q6_K head through a Q4_0 copy
 /// by default on Metal (`MetalPolicy.greedy_head_screen`): E4B's geometry,
-/// where the exhaustive head put its short request 0.8% behind llama.cpp's
-/// and the 360 MB copy puts it 2% ahead. E2B keeps the exhaustive head.
+/// where the exhaustive head put its short request 1.1% behind llama.cpp's
+/// and the 360 MB copy puts it 2.2% ahead, and E2B's, where the 216 MB copy
+/// takes 7 to 15 ms off a request. Not the MTP assistant.
 pub fn metalGreedyHeadScreenByDefault(config: gpt_arch.Config) bool {
-    return gemma4E4bGeometry(config);
+    return gemma4E4bGeometry(config) or gemma4E2bGeometry(config);
 }
 
 /// Whether a request goes without that copy (`MetalCompute.holdGreedyHeadScreen`):
@@ -3378,7 +3379,7 @@ test "prefill compact Native vocabulary rows match full head at unequal actual q
     try @import("../ops/media_residency_test.zig").onNative(CompiledPrefillFixture.populate, checkBatchLastHeadRows);
 }
 
-test "the greedy head's Q4_0 screen is E4B's default and long prompts go without it" {
+test "the greedy head's Q4_0 screen is E2B's and E4B's default and long prompts go without it" {
     var e4b = gpt_arch.Config{
         .family = .gemma,
         .num_attention_heads = 8,
@@ -3411,7 +3412,15 @@ test "the greedy head's Q4_0 screen is E4B's default and long prompts go without
         .sliding_window = 512,
         .ple_hidden_size = 256,
     };
-    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b));
+    try std.testing.expect(metalGreedyHeadScreenByDefault(e2b));
+    var e2b_assistant = e2b;
+    e2b_assistant.gemma4_mtp_assistant = true;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(e2b_assistant));
+    // Another Gemma width keeps the exhaustive head.
+    var other = e2b;
+    other.hidden_size = 2816;
+    try std.testing.expect(!metalGreedyHeadScreenByDefault(other));
+    try std.testing.expectEqual(metal_deep_prompt_rows, idleChunkCeilingForPrompt(.metal, e2b, 2048, metal_deep_prompt_tokens));
     // The hold starts where the 512-row chunks do.
     try std.testing.expect(!metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens - 1));
     try std.testing.expect(metalPromptHoldsGreedyHeadScreen(metal_deep_prompt_tokens));

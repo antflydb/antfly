@@ -1916,10 +1916,9 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         // Gemma 4's text decoders give the same tokens under the parallel
         // row-norm reduce (E2B, E4B, A4B checked) and run faster with it.
         .parallel_row_norms = self.arch_config == .gpt and self.arch_config.gpt.gemma4_channel_protocol and !self.arch_config.gpt.gemma4_mtp_assistant,
-        // E4B's greedy step screens its Q6_K head through the 360 MB Q4_0
-        // copy: 0.4 ms a token, which puts its short request ahead of
-        // llama.cpp's. Long prompts go without it (`holdGreedyHeadScreen`).
-        // E2B keeps the exhaustive head.
+        // E2B's and E4B's greedy steps screen their Q6_K head through a
+        // Q4_0 copy (216 and 360 MB): 0.2 and 0.4 ms a token. Long prompts
+        // go without it (`holdGreedyHeadScreen`).
         .greedy_head_screen = self.arch_config == .gpt and @import("decoder_prefill.zig").metalGreedyHeadScreenByDefault(self.arch_config.gpt),
     });
 }
