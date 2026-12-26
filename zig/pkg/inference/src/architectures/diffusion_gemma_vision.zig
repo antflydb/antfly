@@ -200,9 +200,20 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{@intCast(physical)}));
 }
 
+/// The probability planes of the source attention. Every path below gives the
+/// same bits (checked word for word on the invoice and a four-frame clip,
+/// which also match Transformers CUDA eager); the defaults avoid the F32
+/// score plane: the score GEMM publishes BF16 and one 1,024-thread row
+/// softmax over the valid key prefix writes BF16 probabilities in place.
+/// Without that kernel (widths up to 512 or over 3,072) the F32 plane takes
+/// the masked softmax and one direct BF16 pack. Each switch `=0` restores the
+/// earlier step: `..._COMPACT_VISION_SCORES` (BF16 scores),
+/// `..._MASKED_VISION_SOFTMAX` (padding bias rows), `..._PACKED_VISION_SOFTMAX`
+/// (round, then pack in the value GEMM).
 fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize) !CT {
     if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES")) {
+    const env = @import("antfly_platform").env;
+    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES", true)) {
         if (try @import("../ops/cuda/cuda_compute.zig").tryCompactAttentionProbabilities(cb, q, k, sequence, physical)) |probabilities| {
             if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
                 std.log.info("compact BF16 vision scores rows={d} width={d} valid={d}", .{ rows, physical, sequence });
@@ -213,7 +224,7 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
         errdefer cb.free(scores);
         const cuda = @import("../ops/cuda/cuda_compute.zig");
-        const masked = sequence < physical and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX");
+        const masked = sequence < physical and env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX", true);
         if (masked and physical > 1024 and physical <= 3072 and rows / physical <= 65535) {
             try cuda.sourceMaskedSquareSoftmaxInPlace(cb, scores, sequence, physical);
         } else {
@@ -227,7 +238,7 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         }
         break :block scores;
     };
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX")) {
+    if (env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX", true)) {
         defer cb.free(normalized);
         return @import("../ops/cuda/cuda_compute.zig").packSourceBf16(cb, normalized);
     }

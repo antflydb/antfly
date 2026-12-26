@@ -3176,7 +3176,7 @@ fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !
     for (data) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
-test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights and reused rotary planes" {
+test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights, BF16 score planes and shared inputs" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
@@ -3245,12 +3245,12 @@ fn reportSourceVision(name: []const u8, actual: SourceVisionRows, baseline: Sour
     return image.different == 0 and video.different == 0;
 }
 
-/// Source vision switches whose effect on the projected bits the test reports.
+/// The source vision tower's default-on attention and projection switches.
+/// The baseline turns them all off; the test turns each off alone.
 const source_vision_options = [_][:0]const u8{
     "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES",
     "ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX",
     "ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX",
-    "ANTFLY_DIFFUSIONGEMMA_CUDA_DEFER_VISION_PROBABILITY_ROUND",
     "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT",
     "ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT",
 };
@@ -3276,6 +3276,9 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         if (@import("antfly_platform").env.getenv(name.ptr)) |current| value.* = try allocator.dupeSentinel(u8, current, 0);
         _ = unsetenv(name.ptr);
     }
+    defer for (source_vision_options) |name| {
+        _ = unsetenv(name.ptr);
+    };
 
     // The baseline is the tower before this change: per-request F32 weights,
     // broadcast rotary planes rebuilt at every rotation and per-call linear
@@ -3285,6 +3288,12 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE");
         _ = setenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", "0", 1);
         defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE");
+        // And the F32 score plane: padding bias rows, softmax, round, then the
+        // pack in the value GEMM; each projection packs its own input.
+        for (source_vision_options) |name| _ = setenv(name.ptr, "0", 1);
+        defer for (source_vision_options) |name| {
+            _ = unsetenv(name.ptr);
+        };
         const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
         defer store.close();
         try std.testing.expect(store.diffusion_source);
@@ -3306,12 +3315,14 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         if (request == 0) try std.testing.expect(store.resident_bytes > 1 << 30);
     }
     const resident = store.resident_weights.count();
+    // Each default turned off alone keeps the bits too.
     for (source_vision_options) |name| {
-        _ = setenv(name.ptr, "1", 1);
+        _ = setenv(name.ptr, "0", 1);
         defer _ = unsetenv(name.ptr);
         const rows = try projectSourceVision(cb, allocator, store);
         defer rows.deinit(allocator);
-        _ = reportSourceVision(name, rows, baseline);
+        var label: [96]u8 = undefined;
+        try std.testing.expect(reportSourceVision(try std.fmt.bufPrint(&label, "{s}=0", .{name}), rows, baseline));
     }
     // Later requests borrowed every weight the first one uploaded.
     try std.testing.expectEqual(resident, store.resident_weights.count());

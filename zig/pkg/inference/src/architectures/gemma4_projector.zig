@@ -8646,7 +8646,9 @@ fn selfAttentionBatch(
         var count: usize = 0;
         defer for (projected[0..count]) |t| cb.free(t);
         const projections = [_][]const u8{ "attn_q", "attn_k", "attn_v" };
-        const shared = if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT"))
+        // One packed input serves the three projections (same bits; `=0`
+        // packs it per projection).
+        const shared = if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT", true))
             try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections)
         else
             null;
@@ -8914,7 +8916,8 @@ fn tryUnclippedSourceProjections(
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
 fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
     if (store.diffusionSource()) {
-        if (!platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT")) return null;
+        // Same bits as two separate projections; `=0` packs the input twice.
+        if (!platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT", true)) return null;
         const pair = (try tryUnclippedSourceProjections(2, cb, allocator, store, input, total, cfg.vision_hidden, cfg.intermediate_size, layer, .{ "ffn_gate", "ffn_up" })) orelse return null;
         return .{ .first = pair[0], .second = pair[1] };
     }
