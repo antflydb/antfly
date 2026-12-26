@@ -3259,3 +3259,10 @@ def test_hourly_index_activation_write(stateful_api, create_late):
     verify(1)
     confirm_batch(api, name, {"missing": {"other": hours[0]}}, indexed=True)
     verify(2)
+
+    # The original installed route may itself have included counts.
+    # A drop must also permit a write before any replacement exists.
+    api.delete_index(name, "counts")
+    confirm_batch(api, name, {"after_drop": {"other": hours[0]}}, indexed=False)
+    api._request("POST", path + "/indexes/counts", recipe).raise_for_status()
+    verify(3)

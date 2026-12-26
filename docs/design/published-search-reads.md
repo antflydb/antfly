@@ -25,7 +25,7 @@ results apply only to the tested revision. **Activation is disabled.**
 - [x] Merged origin/main through 83f24bc1b5 in 3bb1b51ea6. Run 1859
   built the server with diagnostics. Run 1861 passed 40 replacements
   on four shards with the temporal index defined at creation.
-- [ ] Repair the first write after index DDL. Run 1864 reproduced
+- [x] Repair the first write after index DDL. Run 1864 reproduced
   `MembershipChangeFenced` in `test_hourly_index_activation_write[late]`
   with one shard and two documents. The initial-index control passed.
   The durable route and proposed target digests differed with projection
@@ -33,9 +33,29 @@ results apply only to the tested revision. **Activation is disabled.**
   showed the same target mismatch on one and four shards. Require both
   controls, backfill and replacement to pass without weakening follower
   descriptor validation. Keep the independent 409 investigation open.
+  Run 1869 passed all 213 targeted Zig tests. Run 1870 passed both
+  initial and late index cases, including writes during absence and
+  sparse totals after replacement, and both 8,192-row backfills on
+  one and four shards. Runs 1866–1868 exposed a second failure in
+  exact fallback. Only a constrained source time range guarantees
+  that histogram mass equals the pinned primary count.
+  Unfiltered requests allow missing timestamps on both scan paths.
 - [ ] Requalify after upstream updates. Recheck the 120k workload with
   no competing compilers. Use `slow_commits.paired_delivery` to isolate
   acknowledgment time from remaining delivery time on matched writes.
+
+### Index changes on an activated route
+
+The installed route is immutable split and recovery evidence. Admission
+compares the table, statement binding and storage descriptor independently
+of mutable index definitions. Staged prepare reuse additionally requires
+the exact catalog revision and definitions. Statement profile 15 and
+mounted profile 17 carry the admitted index definitions and revision
+in the ordered envelope. The follower validates the installed binding,
+rejects older catalogs and conflicting same-revision definitions, and
+uses the entry's owned definitions for apply. Entries without a catalog
+still require the exact installed descriptor. Replay never consults
+the latest catalog to reconstruct a past write.
 
 ### Native diagnostics before performance tuning
 

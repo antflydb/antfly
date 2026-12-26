@@ -33,10 +33,20 @@ pub const Target = struct {
     fence: *const Fence,
     descriptor: Descriptor,
 
-    /// Bind admission to exactly what the follower decoder compares.
-    /// Use the canonical fixed payload to omit client deadlines, local
-    /// mount identities and unrelated catalog revision changes.
+    // Split lineage binds the installed storage route. Index DDL changes
+    // the write projection without changing this route or its timeline.
     pub fn admissionDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
+        try self.validate();
+        var route = self;
+        route.descriptor.indexes_json = "";
+        var baseline = self.fence.*;
+        baseline.catalog_revision = 1;
+        route.fence = &baseline;
+        return route.catalogDigest(a);
+    }
+
+    // Prepared bytes may only be reused for the exact admitted catalog.
+    pub fn catalogDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
         const projection = try encode(a, self, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
         defer a.free(projection);
         var digest: [32]u8 = undefined;
@@ -70,6 +80,22 @@ const Wire = struct {
     statement_v1: Stamp.Bytes,
     descriptor_json: []const u8,
     statement_rows: ?[]const u8,
+    catalog: ?Catalog = null,
+
+    const Catalog = struct {
+        revision: u64,
+        indexes_json: []const u8,
+    };
+
+    fn init(target: Target, header: Stamp.Bytes, descriptor: []const u8, body: ?[]const u8) Wire {
+        return .{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body, .catalog = .{ .revision = target.fence.catalog_revision, .indexes_json = target.descriptor.indexes_json } };
+    }
+
+    fn routeDescriptor(a: std.mem.Allocator, target: Target) ![]u8 {
+        var route = target.descriptor;
+        route.indexes_json = "";
+        return std.json.Stringify.valueAlloc(a, route, .{});
+    }
 };
 
 // A distinct canonical wrapper lets admission fence the unapplied
@@ -550,9 +576,9 @@ fn encodeCommand(a: std.mem.Allocator, target: Target, command: Participant) ![]
 }
 
 fn encodeBody(a: std.mem.Allocator, target: Target, header: Stamp.Bytes, body: []const u8, action: ?visibility.SealAction) ![]u8 {
-    const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
+    const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
-    const wire = Wire{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body };
+    const wire = Wire.init(target, header, descriptor, body);
     const options = std.json.Stringify.Options{ .emit_null_optional_fields = true };
     const bytes = if (action) |control| switch (control) {
         .freeze => try std.json.Stringify.valueAlloc(a, FreezeWire{ .statement_freeze = wire }, options),
@@ -742,6 +768,7 @@ pub fn applyBackup(a: std.mem.Allocator, db: anytype, fence: *const Fence, recei
 }
 
 pub const Owned = struct {
+    catalog_indexes: ?[]u8 = null,
     source: ?SourceControl = null,
     seal: ?SealCommand = null,
     seal_body: ?[]u8 = null,
@@ -767,6 +794,7 @@ pub const Owned = struct {
     }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
+        if (self.catalog_indexes) |indexes| a.free(indexes);
         if (self.source) |control| {
             a.free(control.boundary);
             if (control.original) |range| {
@@ -1118,7 +1146,7 @@ pub const StagedPrepare = struct {
     owner: [32]u8,
 
     pub fn init(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !StagedPrepare {
-        const owner = try target.admissionDigest(a);
+        const owner = try target.catalogDigest(a);
         const bytes = try encodePrepare(a, target, probe, clock, rows, observed);
         return .{ .bytes = bytes, .clock = clock, .id = rows.transaction.?.prepare.txn_id, .writes = rows.writes, .deletes = rows.deletes, .before = before, .probe = probe, .participant = observed, .owner = owner };
     }
@@ -1263,7 +1291,7 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
     if (rows) |*request| request.seed_report = null;
     try check(payload, rows);
     const header = try Stamp.encode(target.fence, payload);
-    const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
+    const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
     const body = if (rows) |req| try batch.encodeBatchRequest(a, req) else null;
     defer if (body) |json| a.free(json);
@@ -1272,7 +1300,7 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
         var parsed = owned;
         parsed.deinit(a);
     }
-    const wire = Wire{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body };
+    const wire = Wire.init(target, header, descriptor, body);
     const out = try std.json.Stringify.valueAlloc(a, wire, .{ .emit_null_optional_fields = true });
     errdefer a.free(out);
     if (out.len > max_bytes) return error.InvalidReplicatedBatch;
@@ -1352,9 +1380,24 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     } else try std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
     if (wire.batch != null or !std.mem.eql(u8, wire.table, target.table)) return error.InvalidReplicatedBatch;
     const payload = try Stamp.decode(&wire.statement_v1, target.fence);
-    const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
+    // Old entries must match the full installed descriptor. New entries
+    // carry the leader's projection at admission, independent of replay time.
+    const descriptor = if (wire.catalog != null) try Wire.routeDescriptor(a, target) else try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
+    if (wire.catalog) |cut| {
+        if (cut.revision < target.fence.catalog_revision or cut.indexes_json.len > 1024 * 1024 or
+            (cut.revision == target.fence.catalog_revision and !std.mem.eql(u8, cut.indexes_json, target.descriptor.indexes_json)))
+            return error.InvalidTimelineOwner;
+        if (cut.indexes_json.len != 0 and !try std.json.validate(a, cut.indexes_json)) return error.InvalidTimelineOwner;
+    }
+    var result = try decodePayload(a, target, wire, action, payload);
+    errdefer result.deinit(a);
+    if (wire.catalog) |cut| result.catalog_indexes = try a.dupe(u8, cut.indexes_json);
+    return result;
+}
+
+fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visibility.SealAction, payload: Stamp.Payload) !Owned {
     if (payload == .backup) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
@@ -1416,6 +1459,27 @@ pub fn checkOrderedEnvelope() !void {
         .fence = &fence,
         .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
+    {
+        var later = fence;
+        later.catalog_revision += 1;
+        var indexed = target;
+        indexed.fence = &later;
+        indexed.descriptor.indexes_json = "{}";
+        try std.testing.expectEqual(try target.admissionDigest(a), try indexed.admissionDigest(a));
+        try std.testing.expect(!std.meta.eql(try target.catalogDigest(a), try indexed.catalogDigest(a)));
+        const entry = try encode(a, indexed, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
+        defer a.free(entry);
+        var replay = try decode(a, target, entry);
+        defer replay.deinit(a);
+        try std.testing.expectEqualStrings("{}", replay.catalog_indexes.?);
+        indexed.descriptor.indexes_json = "";
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, indexed, entry));
+        later.catalog_revision += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, indexed, entry));
+        indexed.fence = &fence;
+        indexed.descriptor.lsm_root_generation += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, indexed, entry));
+    }
     const payload: Stamp.Payload = .{ .rows = .{ .lineage = timeline.lineage, .physical = 9007199254740993, .dependency = @fromBackingInt(1 << 98) } };
     for ([_]@FieldType(BackupControl.topology.Command, "action"){ .begin, .release, .cancel }) |action| {
         var backup = BackupControl{ .fence = .{ .transition_id = 1, .attempt = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) }, .action = action };

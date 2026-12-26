@@ -112,7 +112,8 @@ pub const statement_install_format: u16 = 5;
 // Profile 13 decodes ordered backup controls on activated groups.
 // Profile 14 understands the new mounted successor floor beyond the
 // optional protected checkpoint and generation decoder versions.
-pub const statement_v1_profile: u16 = 14;
+// Profile 15 carries the admitted index catalog with each statement.
+pub const statement_v1_profile: u16 = 15;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
@@ -228,7 +229,7 @@ pub const mounted_baseline_batch_floor: u16 = quepaxa_generation_successor_decod
 // A work transfer after installation also advances the native statement
 // position. Fence older decoders before drain, while all voters are present.
 pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
-pub const mounted_timeline_profile: u16 = 16;
+pub const mounted_timeline_profile: u16 = 17;
 pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
 // Mixed split decisions carry authenticated mounted parent prefixes.
 // Probe every voter before admission and retain the floor on replay.

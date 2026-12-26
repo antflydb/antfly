@@ -12736,6 +12736,12 @@ fn exactHistogramCoverage(statement_id: StatementTrace, a: std.mem.Allocator, re
 
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
+// Within an eligible temporal plan only an explicit source range
+// guarantees a timestamp contribution from every matching primary row.
+fn unfilteredTemporal(req: db_mod.types.SearchRequest) bool {
+    return req.filter_text == null and req.filter_query_json.len == 0;
+}
+
 fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
     // A mixed-coverage query can fold one shard at a time. Retire its
     // wire payloads and parsed partials before visiting the next owner.
@@ -12746,7 +12752,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const identities = try a.alloc(?u64, ids.len);
     const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
     errdefer alloc.free(observations);
-    const unfiltered = req.filter_text == null and req.filter_query_json.len == 0;
+    const unfiltered = unfilteredTemporal(req);
     var primary_total: u64 = 0;
     const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, null, io_impl);
     for (readers, ids, 0..) |*entry, id, i| {
@@ -12803,7 +12809,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
 /// supplies an exact bounded page on its original transaction. Release that
 /// page before reading the next one. The coordinator retains only bin counts
 /// and duplicate-key guards, never a second copy of the whole corpus.
-fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, partitioned: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
+fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, requested_limit: u32, temporal: bool, transfer: *local_query_contract.TemporalTransferBudget, reason: ?[]const u8, out: *query_api.QueryResponseMeta) !?db_mod.types.SearchResult {
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
     // Additivity depends on output shape, independently of whether the
@@ -12841,7 +12847,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     errdefer result.deinit();
     var cells = aggregation_contract.HistogramOutputBudget{};
     var have_scan = false;
-    var allow_covered = partitioned and (std.mem.eql(u8, reason orelse "", "scan_stale_temporal_index") or
+    var allow_covered = temporal and (std.mem.eql(u8, reason orelse "", "scan_stale_temporal_index") or
         std.mem.eql(u8, reason orelse "", "scan_temporal_index_not_ready"));
     for (readers) |entry| if (entry.proof.range_digest == null) {
         allow_covered = false;
@@ -12895,7 +12901,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
                         try map.put(alloc, bin.instant, .{ .key_json = key, .count = @intCast(bin.count) });
                     }
                 }
-                if (partitioned and mass != part.total) return error.InvalidRemoteResponse;
+                if (temporal and !unfilteredTemporal(req) and mass != part.total) return error.InvalidRemoteResponse;
             }
             continue;
         }
@@ -12971,7 +12977,7 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
             // Only an exact source time range proves every matching
             // row contributes a timestamp. A general scan may also
             // contain rows missing this field. Count hits separately.
-            if (partitioned and mass != count) return error.InvalidRemoteResponse;
+            if (temporal and !unfilteredTemporal(req) and mass != count) return error.InvalidRemoteResponse;
         }
         if (meta.aggregation_results.len == 0) {
             meta.aggregation_results = partial.aggregation_results;

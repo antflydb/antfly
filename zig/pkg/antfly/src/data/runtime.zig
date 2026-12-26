@@ -12614,6 +12614,7 @@ pub const DataServer = struct {
         before: antfly.raft.ReadSafetyBarrier.FrozenProof,
         probe: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         digest: [32]u8,
+        route_digest: [32]u8,
 
         fn refreshDecision(self: *@This(), next: @This(), group: u64, barrier: ?antfly.raft.ReadSafetyBarrier, deadline: u64) !void {
             if (self.before.native != null or next.before.native != null) return error.ReadUnavailable;
@@ -12755,7 +12756,8 @@ pub const DataServer = struct {
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
-        const digest = try target.admissionDigest(alloc);
+        const digest = try target.catalogDigest(alloc);
+        const route_digest = try target.admissionDigest(alloc);
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
             .unavailable => return error.ReadUnavailable,
             .mounted => |mounted| {
@@ -12773,14 +12775,14 @@ pub const DataServer = struct {
                     else => return error.ReadUnavailable,
                 }
                 if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .digest = digest };
+                return .{ .before = cut.proof, .probe = cut.observed.progress, .participant = cut.observed.participant, .digest = digest, .route_digest = route_digest };
             },
             .raft => {},
         };
         const before = try captureFrozenReadProof(self, group);
         if (before.quepaxa != null) return error.ReadUnavailable;
         const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline);
-        return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest };
+        return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .digest = digest, .route_digest = route_digest };
     }
 
     pub fn closeStatementRangeForTest(self: *DataServer, table_id: u64, table: []const u8, group: u64, physical_ns: u64) !void {
@@ -35070,7 +35072,7 @@ pub const DataServer = struct {
                             errdefer alloc.free(bytes);
                             try ensureDataRaftBatchRouteActive(route);
                             if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
-                            apply.statement_permit = .{ .group = group_id, .completed = proof.applied_index, .bytes = bytes, .target = input.digest };
+                            apply.statement_permit = .{ .group = group_id, .completed = proof.applied_index, .bytes = bytes, .target = input.route_digest };
                             break :stamp bytes;
                         } else try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer {

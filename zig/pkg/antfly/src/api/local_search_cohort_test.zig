@@ -694,7 +694,7 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, .{}, null));
         const canonical = try ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, phase, null);
         defer a.free(canonical);
-        const owner_digest = try destination.admissionDigest(a);
+        const owner_digest = try destination.catalogDigest(a);
         var staged = try ordered.StagedPrepare.init(a, destination, prepare_proof, prepared_probe, vote_clock, prepare_request, phase);
         defer staged.deinit(a);
         try std.testing.expectError(error.ReadUnavailable, staged.take(destination, ready, index, prepare_request, owner_digest));
