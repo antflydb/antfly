@@ -253,6 +253,43 @@ def test_new_recovery_requires_an_authenticated_stream_dependency():
         drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "restore_spools",
+        "quepaxa_generation",
+        "quepaxa_history",
+        "quepaxa_package_sha256",
+        "quepaxa_transfer",
+        "transfer_scope",
+        "payload_key_id",
+        "witness_key_id",
+        "primary_key_id",
+        "frozen_key_id",
+        "transfer_dependencies",
+        "transfer_materialization",
+        "transfer_ciphers",
+    ],
+)
+def test_nested_dependency_fields_must_have_an_owning_decoder(field):
+    row = archive()
+    row[field] = "retained"
+
+    def cli(*args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    with pytest.raises(drills.VerificationError, match="archive dependency"):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+    with pytest.raises(ValueError, match="unexpected"):
+        require_descriptors(row)
+    with pytest.raises(ValueError, match="unexpected"):
+        retained_model.retained_dependencies(row, False)
+    with pytest.raises(ValueError, match="unexpected"):
+        retained_model.s3_dependencies(
+            dict(row, object_id=STREAM, version_id="1", kms_key_arn="provider"), False
+        )
+
+
 def native_repository():
     catalog = archive()
     del catalog["format"]
@@ -636,7 +673,7 @@ def test_packaged_lite_recovery_with_independent_destination_key(tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_BIN"), reason="requires the packaged CLI"
 )
-def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
+def test_packaged_archive_and_lite_descriptors_match_manifest(tmp_path, capsys):
     cli = Path(os.environ["ANTFLY_BIN"]).resolve()
     db = tmp_path / "source.aflite"
     output = tmp_path / "backup.afe"
@@ -656,6 +693,7 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
             check=True,
             capture_output=True,
         )
+    projections = {}
     for path, credentials, kind in (
         (db, "--file-keyring", "file"),
         (output, "--keyring", "archive"),
@@ -677,10 +715,6 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
         )
         assert report["completeness"]["scan_complete"], report
         projection = report["source"][kind + "_protection"]
-        if kind == "archive" and projection is None:
-            # Earlier CLIs collected this only for native primary inspections.
-            assert os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") != "1"
-            continue
         if kind == "archive":
             assert (
                 projection["ciphertext_sha256"]
@@ -690,34 +724,25 @@ def test_packaged_archive_descriptor_or_legacy_projection(tmp_path, capsys):
         dependency = EnvelopeDependency.read(
             projection,
             "aflite" if kind == "file" else "afe",
-            required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1",
+            required=True,
         )
-        if dependency:
-            assert dependency.key_reference == "test"
-            assert (
-                dependency.member
-                == projection["file_id" if kind == "file" else "stream_id"]
-            )
+        projections[kind] = dependency
+        assert dependency.key_reference == "test"
+        assert (
+            dependency.member
+            == projection["file_id" if kind == "file" else "stream_id"]
+        )
     row = local.native_report(
         [cli, "backup", "verify", "--input", output, "--keyring", ring], 30
     )
-    descriptor = EnvelopeDependency.read(
-        row, "afe", required=os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
-    )
+    descriptor = EnvelopeDependency.read(row, "afe", required=True)
     assert row["wrapping_key_id"] == "test"
-    if descriptor:
-        assert (
-            descriptor.key_reference == "test" and descriptor.member == row["stream_id"]
-        )
-        print("packaged archive verified with native descriptor v1")
-    else:
-        print("packaged archive verified with legacy flat fields")
-
-    if os.environ.get("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
-        check_packaged_manifest(tmp_path, cli, ring, db, output, capsys)
+    assert descriptor.key_reference == "test" and descriptor.member == row["stream_id"]
+    assert descriptor == projections["archive"]
+    check_packaged_manifest(tmp_path, cli, ring, db, output, capsys, projections)
 
 
-def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
+def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys, projections):
     inventory = tmp_path / "inventory.json"
     copies = [
         dict(
@@ -801,6 +826,8 @@ def check_packaged_manifest(tmp_path, cli, ring, db, output, capsys):
         assert component["key_reference"] == "test"
         assert component["matched_retiring_keys"] == ["test"]
         assert component["envelope"] == row["key_dependency"]
+        kind = {"aflite": "file", "afe": "archive"}[row["ref"]]
+        assert EnvelopeDependency(**component["envelope"]) == projections[kind]
 
 
 def cohort_snapshot():

@@ -39,6 +39,7 @@ from .key_dependency import (
     KeyDependency,
     RetainedDependencies,
     archive_ciphers,
+    check_nested_dependencies,
     checkpoint_run_ids,
     cohort_descriptors,
     descriptor_fields,
@@ -193,8 +194,6 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     fmt = copy["format"]
     validate_archive_metadata(fmt, copy)
     spools = restore_spool_descriptors(copy, owner=owner)
-    if fmt != "directory_key" and "quepaxa_generation" in copy:
-        raise ValueError("unexpected QuePaxa generation evidence")
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
         raise ValueError("invalid index LSM scope")
     components = []
@@ -507,8 +506,7 @@ def s3_dependencies(copy, check_ciphers):
     """S3 reports name the archive suite and managed table list differently."""
     fmt = copy.get("format", "afe")
     validate_archive_metadata(fmt, copy)
-    if fmt != "directory_key" and "quepaxa_generation" in copy:
-        raise ValueError("unexpected QuePaxa generation evidence")
+    check_nested_dependencies(fmt, copy)
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],

@@ -503,6 +503,7 @@ class EnvelopeDependency:
         primary=None,
         binding=None,
     ):
+        check_nested_dependencies(fmt, row)
         if "key_dependency" not in row:
             # Source files always had owner-bound descriptors. Never downgrade
             # them to legacy key-ID-only evidence, even in key-only audits.
@@ -889,6 +890,33 @@ RAFT_TRANSFER_FIELDS = (
     "primary_key_id",
     "frozen_key_id",
 )
+
+
+_RAFT_SNAPSHOT_FIELDS = frozenset(
+    (
+        *RAFT_TRANSFER_FIELDS,
+        "transfer_dependencies",
+        "transfer_materialization",
+        "transfer_ciphers",
+    )
+)
+_DIRECTORY_RECOVERY_FIELDS = frozenset(
+    (
+        "restore_spools",
+        "quepaxa_generation",
+        "quepaxa_history",
+        "quepaxa_package_sha256",
+        "quepaxa_transfer",
+    )
+)
+
+
+def check_nested_dependencies(fmt, row):
+    """Reject nested key claims that the selected artifact decoder would skip."""
+    if fmt != "directory_key" and not _DIRECTORY_RECOVERY_FIELDS.isdisjoint(row):
+        raise ValueError("unexpected directory recovery evidence")
+    if fmt != "raft_snapshot" and not _RAFT_SNAPSHOT_FIELDS.isdisjoint(row):
+        raise ValueError("unexpected Raft snapshot transfer evidence")
 
 
 def raft_transfer_roles(receipt):
@@ -1348,6 +1376,7 @@ def restore_spool_descriptors(copy, *, owner=None):
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
+    check_nested_dependencies(fmt, copy)
     restore_spool_descriptors(copy)
     if fmt in RAFT_COHORT_COMPONENTS:
         cohort_descriptors(copy, required=True)
@@ -1369,6 +1398,8 @@ def require_descriptors(copy):
             managed_descriptors(tables, required=True)
         if fmt == "raft_snapshot":
             transfer_descriptors(copy, required=True)
+        elif fmt == "directory_key":
+            quepaxa_transfer(copy)
     else:
         raise ValueError("unregistered key dependency format")
 

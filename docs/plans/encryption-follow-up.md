@@ -1194,3 +1194,18 @@ backup and AWS storage tests passed 463 cases and 205 subtests with CLI
 `6d7a4a1181e9` and library `09083e75f644`. The providers were simulated.
 This changes new collection. It leaves the policy for replaying older
 key-only inventory reports unchanged.
+
+### Nested recovery descriptors and packaged clients
+
+Based at `7a2d624592`, the shared dependency reader rejects directory
+and Raft snapshot fields on artifacts without the corresponding decoder.
+Descriptor verification covers the selected QuePaxa transfer as well as its
+WAL. The packaged CLI tests always compare Lite inspection, archive
+inspection, verification and the retained manifest. Local runs now exercise
+the same descriptor assertions as CI without an environment switch.
+
+The expanded local retirement, provider, compacted snapshot and kind
+suites passed 3,725 tests and 205 subtests. After removing the optional
+test mode and adding the direct manifest comparison, 976 targeted tests
+and 205 subtests passed with CLI `6d7a4a1181e9` and library `09083e75f644`.
+These checks used simulated cloud services.

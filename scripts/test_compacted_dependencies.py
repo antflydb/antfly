@@ -23,7 +23,7 @@ import pytest
 from blake3 import blake3
 from recovery.evidence import voter_key_index
 from recovery.generations import current_generations
-from recovery.key_dependency import quepaxa_transfer
+from recovery.key_dependency import quepaxa_transfer, require_descriptors
 from recovery.restart_files import RestartFiles
 from recovery.quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME
 from recovery.retained_bindings import retention_conflict
@@ -94,6 +94,25 @@ def compacted(tmp_path):
         "quepaxa_transfer": history_transfer(),
     }
     return item, audit, selector, image
+
+
+def test_directory_descriptor_gate_requires_selected_snapshot_envelopes(compacted):
+    item, audit, _, _ = compacted
+    audit["key_dependency"] = dict(
+        version=1,
+        scope="antfly/directory-primary-key/v1",
+        role="directory",
+        member=item["owner"],
+        revision=1,
+        key_reference="wal",
+        key_version=None,
+        cipher="aes256-gcm",
+        recovery="cold_reopen_and_read",
+    )
+    require_descriptors(audit)
+    del audit["quepaxa_transfer"]["transfer_dependencies"]
+    with pytest.raises(ValueError, match="transfer"):
+        require_descriptors(audit)
 
 
 def load(item):

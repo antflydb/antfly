@@ -760,7 +760,11 @@ also checks any descriptor present without a pin. It compares the wrapping
 key and cipher against the flat report, verifies the role and scope, and
 checks the member against the independently expected directory owner
 or archive stream ID. Ordinary Raft snapshot descriptors cover the
-outer envelope. For retained Raft cohort snapshots, rotation
+outer envelope. The verifier rejects transfer keys on unrelated artifacts.
+QuePaxa snapshot keys belong to the directory that selects the snapshot.
+A directory descriptor alone cannot cover a selected snapshot. Its
+transfer must also supply the matching envelope for every encrypted
+component. For retained Raft cohort snapshots, rotation
 captures and selections, the verifier checks every wrapper against its
 role and the corresponding member derived from the pinned artifact
 identity. For local physical generations and ordinary Raft state, each

@@ -2300,97 +2300,89 @@ class AwsEncryptionTest(unittest.TestCase):
             report = json.loads(message)
             self.assertEqual(report["version"], "v2")
             self.assertEqual(report["verified_recovery_bytes"], len(retained))
-            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
-                import verify_key_retirement_evidence as fleet
+            import verify_key_retirement_evidence as fleet
 
-                receipt = root / "restore.json"
-                receipt.write_text(message)
-                pin = dict(
-                    report=receipt,
-                    report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
-                    lite_probe_sha256=approved_probe,
-                    object_key="retained.afe",
-                    version_id="v2",
-                )
-                archive = report["archive"]
-                audit = dict(
-                    bucket="backups",
-                    bucket_owner="123456789012",
-                    bucket_key_arn="current",
-                    recovery_role_id=role_id,
-                    recovery_principal=identity["Arn"],
-                    region="us-west-2",
-                    completed_at=report["started_at"],
-                    copies=[
-                        dict(
-                            object_key="retained.afe",
-                            version_id="v2",
-                            kms_key_arn="historical",
-                            size_bytes=len(retained),
-                            sha256=digest,
-                            object_id=archive["stream_id"],
-                            wrapping_key_id=archive_id,
-                            cipher="aes256-gcm",
-                            envelope_cipher="aes256-gcm",
-                            key_dependency=archive["key_dependency"],
-                        )
-                    ],
-                )
-                result = {}
-                fleet.match_s3_archives(
-                    dict(archive_recoveries=[pin]),
-                    audit,
-                    fleet.FleetEvidence(set()),
-                    [],
-                    result,
-                    fleet.timestamp(report["completed_at"]),
-                )
-                self.assertEqual(result, {"archive_recovery_count": 1})
-                status, alternate = run(retained, row_key="alternate")
-                self.assertEqual(status, 0, alternate)
-                receipt.write_text(alternate)
-                pin["report_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
-                result = {}
-                fleet.match_s3_archives(
-                    dict(archive_recoveries=[pin]),
-                    audit,
-                    fleet.FleetEvidence(set()),
-                    [],
-                    result,
-                    fleet.timestamp(json.loads(alternate)["completed_at"]),
-                )
-                self.assertEqual(result["status"], fleet.UNVERIFIED)
-                self.assertEqual(result["archive_recovery_count"], 0)
+            receipt = root / "restore.json"
+            receipt.write_text(message)
+            pin = dict(
+                report=receipt,
+                report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                lite_probe_sha256=approved_probe,
+                object_key="retained.afe",
+                version_id="v2",
+            )
             archive = report["archive"]
-            if (
-                "key_dependency" in archive
-                or os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1"
-            ):
-                self.assertEqual(
-                    archive.pop("key_dependency"),
-                    {
-                        "version": 1,
-                        "role": "backup_stream",
-                        "scope": "antfly/backup-stream-key/v1",
-                        "member": archive["stream_id"],
-                        "revision": 1,
-                        "key_reference": archive_id,
-                        "key_version": None,
-                        "cipher": "aes256-gcm",
-                        "recovery": "restore_and_read",
-                    },
-                )
+            audit = dict(
+                bucket="backups",
+                bucket_owner="123456789012",
+                bucket_key_arn="current",
+                recovery_role_id=role_id,
+                recovery_principal=identity["Arn"],
+                region="us-west-2",
+                completed_at=report["started_at"],
+                copies=[
+                    dict(
+                        object_key="retained.afe",
+                        version_id="v2",
+                        kms_key_arn="historical",
+                        size_bytes=len(retained),
+                        sha256=digest,
+                        object_id=archive["stream_id"],
+                        wrapping_key_id=archive_id,
+                        cipher="aes256-gcm",
+                        envelope_cipher="aes256-gcm",
+                        key_dependency=archive["key_dependency"],
+                    )
+                ],
+            )
+            result = {}
+            fleet.match_s3_archives(
+                dict(archive_recoveries=[pin]),
+                audit,
+                fleet.FleetEvidence(set()),
+                [],
+                result,
+                fleet.timestamp(report["completed_at"]),
+            )
+            self.assertEqual(result, {"archive_recovery_count": 1})
+            status, alternate = run(retained, row_key="alternate")
+            self.assertEqual(status, 0, alternate)
+            receipt.write_text(alternate)
+            pin["report_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+            result = {}
+            fleet.match_s3_archives(
+                dict(archive_recoveries=[pin]),
+                audit,
+                fleet.FleetEvidence(set()),
+                [],
+                result,
+                fleet.timestamp(json.loads(alternate)["completed_at"]),
+            )
+            self.assertEqual(result["status"], fleet.UNVERIFIED)
+            self.assertEqual(result["archive_recovery_count"], 0)
+            archive = report["archive"]
+            self.assertEqual(
+                archive.pop("key_dependency"),
+                {
+                    "version": 1,
+                    "role": "backup_stream",
+                    "scope": "antfly/backup-stream-key/v1",
+                    "member": archive["stream_id"],
+                    "revision": 1,
+                    "key_reference": archive_id,
+                    "key_version": None,
+                    "cipher": "aes256-gcm",
+                    "recovery": "restore_and_read",
+                },
+            )
             self.assertRegex(report["archive"].pop("stream_id"), "^[a-f0-9]{32}$")
             self.assertIn(
                 report["archive"].pop("payload_format"), ("other", "embedded")
             )
             self.assertEqual(report["archive"].pop("size_bytes"), len(retained))
             proof = report["lite_restore"].pop("file_protection")
-            if os.getenv("ANTFLY_REQUIRE_KEY_DESCRIPTORS") == "1":
-                self.assertEqual(proof["key_dependency"]["member"], proof["file_id"])
-                self.assertEqual(
-                    proof["key_dependency"]["key_reference"], "destination"
-                )
+            self.assertEqual(proof["key_dependency"]["member"], proof["file_id"])
+            self.assertEqual(proof["key_dependency"]["key_reference"], "destination")
             self.assertEqual(proof["documents"], 2)
             self.assertEqual(proof["wrapping_key_id"], "destination")
             self.assertRegex(proof["sha256"], "^[a-f0-9]{64}$")

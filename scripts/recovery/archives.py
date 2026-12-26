@@ -232,6 +232,9 @@ def archive_bindings(copy, fmt, *, local):
 def match_archive_payload(pin, report, copy):
     archive = report["archive"]
     managed = "managed_checks_sha256" in pin
+    EnvelopeDependency.read(
+        archive, "managed_afe" if managed else "afe", required=managed
+    )
     if (
         not valid_archive_size(archive["size_bytes"])
         or not valid_archive_size(copy["size_bytes"])
