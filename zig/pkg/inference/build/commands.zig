@@ -201,6 +201,21 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
 
     if (ctx.backend.enable_metal) {
         const root = b.createModule(.{
+            .root_source_file = ctx.path("src/gemma4_logits.zig"),
+            .target = ctx.target,
+            .optimize = ctx.optimize,
+            .link_libc = ctx.backend.link_libc,
+        });
+        var imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const logits = b.addExecutable(.{ .name = "antfly-inference-gemma4-logits", .root_module = root });
+        ctx.step("gemma4-logits", "Build the Gemma 4 teacher-forced Metal prefill logits dump for KL divergence").dependOn(&b.addInstallArtifact(logits, .{}).step);
+        const tests = b.addTest(.{ .root_module = root, .filters = &.{"Gemma 4 logits file"} });
+        ctx.step("test-gemma4-logits", "Check the Gemma 4 logits dump format").dependOn(&ctx.addRunArtifact(tests).step);
+    }
+
+    if (ctx.backend.enable_metal) {
+        const root = b.createModule(.{
             .root_source_file = ctx.path("src/inkling2_train_metal.zig"),
             .target = ctx.target,
             .optimize = ctx.optimize,

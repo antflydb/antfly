@@ -768,6 +768,11 @@ pub const PrefillRequest = struct {
     kv_only: bool = false,
     force_host_logits: bool = false,
     prefer_greedy_token: bool = false,
+    /// Measurement only: return the softcapped logits of every query row
+    /// (`query_seq_len * vocab`, row-major) instead of the last row's, for
+    /// teacher-forced KL divergence through the prefill kernels. Backends
+    /// that do not support it return error.UnsupportedAllRowLogits.
+    all_row_logits: bool = false,
 
     pub fn check(self: PrefillRequest) !void {
         if (self.prepared_rows) |rows| {

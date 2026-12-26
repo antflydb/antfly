@@ -2643,6 +2643,14 @@ fn runtimePrefill(
         metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, request.kv_backing_capacity_hint);
     defer if (reserve_prompt_backing)
         metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, 0);
+    if (request.all_row_logits) {
+        // Every row through the same prefill layers (decode context, frame
+        // route and pair kernels); only the head covers all rows.
+        if (request.prepared_rows != null or request.kv_only or request.attention_mode != .paged_prefill) return error.UnsupportedAllRowLogits;
+        const logits = try gpt_arch.forward(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context);
+        runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+        return .{ .logits = logits };
+    }
     if (request.prepared_rows) |rows| {
         if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
             const cb = &runtime_ctx.cb;
