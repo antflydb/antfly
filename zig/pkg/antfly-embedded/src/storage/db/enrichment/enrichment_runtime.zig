@@ -25861,8 +25861,7 @@ fn failedStampReview(config: document_extraction_mod.Config, unit: document_extr
     const id = pdf_evidence.nativeStamp(text) orelse return false;
     if (!std.mem.endsWith(u8, text, id)) return false;
     const fragment = std.mem.trim(u8, text[0 .. text.len - id.len], &std.ascii.whitespace);
-    if (fragment.len == 0 or fragment.len > 48 or std.mem.indexOfAny(u8, fragment, "\r\n\t|<>0123456789") != null) return false;
-    return !pdf_evidence.hasImageMarkup(fragment);
+    return document_extraction_mod.shortStampFragment(fragment);
 }
 
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
@@ -62434,7 +62433,8 @@ test "content aware OCR hidden marks cannot prevent review of a grounded footer"
     const doc = document_extraction_mod;
     const pin = "test/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const conf = doc.Config{ .pinned_ocr_reader = true, .ocr_model = pin, .ocr_recovery_model = "reader@1", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
-    for ([_][]const u8{ ".~", "•\n00,1••••" }) |prefix| {
+    for ([_][]const u8{ ".~", "•\n00,1••••", "IN" }) |prefix| {
+        const described = std.mem.eql(u8, prefix, "IN");
         const native = try std.mem.concat(a, u8, &.{ prefix, "\nABCD00000012\n" });
         defer a.free(native);
         var unit = try cloneDocumentExtractionUnit(a, .{
@@ -62455,7 +62455,9 @@ test "content aware OCR hidden marks cannot prevent review of a grounded footer"
         failed.method = @constCast("pdf_text");
         failed.extraction_status = @constCast("failed_ocr");
         failed.extraction_warning = @constCast("DocumentUnresolved");
-        try std.testing.expect(recoveryRoute(conf, failed) == .quality_retry);
+        if (described) {
+            try std.testing.expect(doc.sparseHiddenStamp(failed) == null);
+        } else try std.testing.expect(recoveryRoute(conf, failed) == .quality_retry);
         failed.extraction_warning = @constCast("ReadExecutionTimeout");
         try std.testing.expect(recoveryRoute(conf, failed) == null);
         for ([_][]const u8{ "42.3", "A", "2025 •", "表", "10 | •" }) |body| {
@@ -62465,12 +62467,24 @@ test "content aware OCR hidden marks cannot prevent review of a grounded footer"
             other.text = text;
             try std.testing.expect(doc.sparseHiddenStamp(other) == null);
         }
-        const output = try std.json.Stringify.valueAlloc(a, .{.{ .text = "![footer](780,900,967,969) ABCD00000012", .completion = "complete" }}, .{});
+        const footer = "![footer](780,900,967,969) ABCD00000012";
+        const response = if (described) "![image](0,10,996,880) Photograph of equipment\n" ++ footer else footer;
+        const output = try std.json.Stringify.valueAlloc(a, .{.{ .text = response, .completion = "complete" }}, .{});
         try applyRuntimeGeneratedUnitText(a, a, &unit, output, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
         const quality = doc.pageQuality(unit);
         try std.testing.expect(quality.retryReason(unit) == .garbled_text);
         try std.testing.expect(recoveryRoute(conf, unit) == .quality_retry);
         try std.testing.expect(doc.pageTasks(unit).?.ocr == .partial);
+        if (described) {
+            try std.testing.expect(doc.pageTasks(unit).?.captioning == .completed);
+            for ([_][]const u8{ "42.3", "[REDACTED]", "A | B", "other\nrows", "![x](image.png)" }) |body| {
+                const text = try std.mem.concat(a, u8, &.{ body, "\nABCD00000012" });
+                defer a.free(text);
+                var structured = unit;
+                structured.text = text;
+                try std.testing.expect(doc.sparseHiddenStamp(structured) == null);
+            }
+        }
         var visible = unit;
         visible.native_text_diagnostics.?.invisible_runs = 0;
         try std.testing.expect(doc.sparseHiddenStamp(visible) == null);
@@ -62497,7 +62511,7 @@ test "PDF evidence truncated grounding with a native stamp and short fragment re
     defer unit.deinit(a);
     try std.testing.expect(recoveryRoute(conf, unit) == .quality_retry);
     var other = unit;
-    for ([_][]const u8{ "cell 1\nAB00000012", "two\nrows\nAB00000012", "no stamp", "AB00000012\nmore" }) |text| {
+    for ([_][]const u8{ "cell 1\nAB00000012", "two\nrows\nAB00000012", "[REDACTED]\nAB00000012", "no stamp", "AB00000012\nmore" }) |text| {
         other.text = @constCast(text);
         try std.testing.expect(recoveryRoute(conf, other) == .regions);
     }
