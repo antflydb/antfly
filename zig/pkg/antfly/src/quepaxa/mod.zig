@@ -31,3 +31,7 @@ pub const Follower = @import("follower.zig").Follower;
 pub const Genesis = @import("genesis.zig").Genesis;
 pub const Apply = @import("apply.zig").QuePaxaApply;
 pub const CheckpointedApply = @import("checkpoint.zig").CheckpointedApply;
+
+pub const testing = struct {
+    pub const SelectorFault = @import("selector_fault.zig");
+};

@@ -715,13 +715,26 @@ pub const Host = struct {
         };
         defer stage.deinit();
         source.drainRoutes();
-        try stage.publish();
+        // Capacity failures in the private rewrite leave the drained
+        // source authoritative. Once selector replacement starts, only
+        // startup can determine which generation is safe to serve.
+        var deferred: ?anyerror = null;
+        stage.publish() catch |err| switch (err) {
+            error.NoSpaceLeft, error.DiskQuota => {
+                if (stage.publishing or source.log.store.poisoned) return err;
+                deferred = err;
+            },
+            else => return err,
+        };
         const archived = source.checkpoint.results.?.archive != null;
 
         try source.remountAfterCompaction(router);
         if (following) try self.scheduleFollowing(detached);
         self.publish(group, detached, null);
         remounted = true;
+        // Preserve the failure for reconciliation backoff. Only a newly
+        // selected generation may reclaim the old WAL and its receipts.
+        if (deferred) |err| return err;
         selected = .{ .generation = stage.generation, .archived = archived };
         const elapsed = std.Io.Clock.now(.awake, self.io).nanoseconds - started;
         std.log.info("QuePaxa compaction reopened group_id={d} cutover_ms={d}", .{ group, @divTrunc(elapsed, std.time.ns_per_ms) });

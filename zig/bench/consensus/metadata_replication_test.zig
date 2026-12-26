@@ -3715,21 +3715,7 @@ test "QuePaxa HTTP catalog keeps serving after selector staging runs out of spac
     try checkSigned(.selector_failure);
 }
 
-const SelectorFault = struct {
-    const Failure = error{ NoSpaceLeft, DiskQuota };
-    threadlocal var failure: ?Failure = null;
-
-    fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
-        // Fail only the sync of the 132-byte temporary generation selector.
-        if (failure) |err| {
-            if ((file.length(std.testing.io) catch 0) == 132) {
-                failure = null;
-                return err;
-            }
-        }
-        try std.testing.io.vtable.fileSync(userdata, file);
-    }
-};
+const SelectorFault = antfly.quepaxa.testing.SelectorFault;
 
 // Paired enrollment durably raises the decoder floor beyond the versions
 // under test in the rolling upgrade. Use fresh roots for each history.
@@ -3747,10 +3733,8 @@ fn checkSigned(history: SignedHistory) !void {
 fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const runtime = antfly.metadata.quepaxa_catalog_runtime;
     const Server = runtime.Server(3);
-    var fault_table = std.testing.io.vtable.*;
-    fault_table.fileSync = SelectorFault.sync;
-    var injected = std.testing.io;
-    injected.vtable = &fault_table;
+    var fault_table: std.Io.VTable = undefined;
+    const injected = if (history == .selector_failure) SelectorFault.wrap(std.testing.io, &fault_table) else std.testing.io;
     const host_module = antfly.metadata.quepaxa_catalog_host;
     const group = 42;
     const io = std.testing.io;
@@ -3784,7 +3768,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         roots[i] = try std.fmt.allocPrint(tmp, "{s}/catalog-{d}", .{ root, peer.node_id });
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
-        hosts[i] = try Server.Host.open(a, if (history == .selector_failure and i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
+        hosts[i] = try Server.Host.open(a, if (i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials);
     }
@@ -3865,10 +3849,10 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         const cut = try host.voter.catalog.readBarrier();
         for (hosts[1..]) |other| try std.testing.expectEqual(cut, try other.?.voter.catalog.readBarrier());
         for ([_]SelectorFault.Failure{ error.NoSpaceLeft, error.DiskQuota }) |failure| {
-            SelectorFault.failure = failure;
-            defer SelectorFault.failure = null;
+            SelectorFault.arm(.selector, failure);
+            defer SelectorFault.disarm();
             try std.testing.expectError(failure, host.compactLiveCatalog(roots[0], key, 1));
-            try std.testing.expect(SelectorFault.failure == null);
+            try std.testing.expect(SelectorFault.fired());
             try std.testing.expect(!host.log.store.poisoned);
             try std.testing.expect(host.snapshot_dir == null);
             // A failed retry must not consume more space with every attempt.

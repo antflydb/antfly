@@ -3117,7 +3117,10 @@ const QuePaxaWorkHandoff = struct {
         return .{ .writes = write, .sync_level = .write, .source_producer = .ordinary };
     }
 
-    fn runVoterSnapshotCatchUp(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+    fn runVoterSnapshotCatchUp(original_io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        const SelectorFault = @import("quepaxa/selector_fault.zig");
+        var vtable: std.Io.VTable = undefined;
+        const io = SelectorFault.wrap(original_io, &vtable);
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
         var catalog_fixture = Catalog{ .snapshot = .{
@@ -3462,6 +3465,26 @@ const QuePaxaWorkHandoff = struct {
         try lagging.expectRowInGroup(io, group, "after-capture", "{\"count\":5}");
         try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
 
+        // Fail the temporary selector sync after the old routes have drained.
+        // The source is still authoritative and must serve without a reopen.
+        {
+            const failed = try lagging.replica.prepareMountedCompaction(image);
+            const staged_name = failed.generation.name();
+            const before = lagging.host.localMountGeneration(group).?;
+            SelectorFault.arm(.selector, error.NoSpaceLeft);
+            defer SelectorFault.disarm();
+            try std.testing.expectError(error.NoSpaceLeft, lagging.host.publishMountedCompaction(failed, reopened_options.authority));
+            try std.testing.expect(SelectorFault.fired());
+            try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
+            try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &staged_name, .{}));
+            const live = lagging.host.mountedReplica(group) orelse return error.CompactionLostServingReplica;
+            try std.testing.expectEqual(lagging.replica, live.as(Replica).?);
+            try std.testing.expect(lagging.host.localMountGeneration(group).? > before);
+            try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+            try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
+            try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
+        }
+
         const reused = try lagging.replica.prepareMountedCompaction(image);
         try lagging.host.publishMountedCompaction(reused, reopened_options.authority);
         const next = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
@@ -3474,6 +3497,25 @@ const QuePaxaWorkHandoff = struct {
         try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
         try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
         try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
+
+        // The same error after replacement must leave the voter offline.
+        // Recovery settles the visible selector before reclaiming the old WAL.
+        const uncertain = try lagging.replica.prepareMountedCompaction(image);
+        const replacement = uncertain.generation;
+        SelectorFault.arm(.directory, error.NoSpaceLeft);
+        defer SelectorFault.disarm();
+        try std.testing.expectError(error.NoSpaceLeft, lagging.host.publishMountedCompaction(uncertain, reopened_options.authority));
+        try std.testing.expect(SelectorFault.fired());
+        try std.testing.expect(lagging.host.mountedReplica(group) == null);
+        try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "uncertain selector"));
+        try std.testing.expectEqualDeep(replacement, (try voter_wal.Generation.read(io, replica_dir)).?);
+        try replica_dir.access(io, &next.name(), .{});
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &next.name(), .{}));
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
+        try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
 
         // A peer can learn a duplicate decision while the local projection
         // is catching up. A mismatched snapshot must leave the selected WAL
@@ -3506,7 +3548,7 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.AppliedSnapshotIndexMismatch, lagging.host.reconcileCompaction(group, reopened_options.authority));
         }
         try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, current_mount));
-        try std.testing.expectEqualDeep(next, (try voter_wal.Generation.read(io, replica_dir)).?);
+        try std.testing.expectEqualDeep(replacement, (try voter_wal.Generation.read(io, replica_dir)).?);
         try lagging.replica.peer.applyThrough(pending.index, &lagging.replica.checkpoint, 1);
         try std.testing.expectEqual(pending.index, try lagging.replica.appliedIndex());
         try std.testing.expect(lagging.host.compactionNeedsReconciliation(group, current_mount));

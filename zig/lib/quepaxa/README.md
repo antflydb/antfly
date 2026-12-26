@@ -631,8 +631,14 @@ The data host can stage a replacement while the voter serves and consume
 the stage under fresh placement admission. Cutover drains the source routes,
 copies the tail and current checkpoint, and durably selects the replacement
 generation. The host then remounts the verified WAL and apply cursor under a
-fresh route generation. If selection or remount fails, normal startup
-verifies the selected files before admitting the voter.
+fresh route generation. If the private rewrite runs out of space or quota
+before the selector rename starts, the host remounts the healthy source
+and reports the failure for reconciliation backoff. An uncertain rename
+or failed remount requires startup verification before serving again.
+The [mounted voter test](../../pkg/antfly/src/data_runtime_test_root.zig)
+injects the same capacity error at the temporary selector sync and at the
+root directory sync after rename. It checks route fencing, retention of
+the selected WAL and replay of the original write receipt.
 
 A QuePaxa data server schedules WAL compaction after 4,096 durably applied
 slots beyond the latest snapshot cut. A fresh voter starts at zero or its
