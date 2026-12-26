@@ -4005,6 +4005,10 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
                 if role == "primary_file":
                     revision = 2
             elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+                wrapper["envelope_sha256"] = hashlib.sha256(role.encode()).hexdigest()
+                wrapper["store_id"] = hashlib.sha256(
+                    wrapper["path"].encode()
+                ).hexdigest()[:32]
                 native_scope, native_role = (
                     "antfly/directory-primary-key/v1",
                     "directory",
@@ -11708,7 +11712,18 @@ def test_snapshot_mount_rechecks_artifact(
 @pytest.mark.parametrize("ordinary", [True, False])
 @pytest.mark.parametrize(
     "fault",
-    [None, "changed", "moved", "missing", "unlisted_lock", "missing_tree", "domain"],
+    [
+        None,
+        "changed",
+        "moved",
+        "missing",
+        "unlisted_lock",
+        "missing_tree",
+        "domain",
+        "wrapper_digest",
+        "wrapper_location",
+        "partial_wrappers",
+    ],
 )
 @pytest.mark.parametrize("restored", [True, False])
 def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
@@ -11756,6 +11771,19 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
         (target.parent / "writer.lock").touch()
     elif fault == "missing_tree":
         (root / "snapshots").rmdir()
+    from recovery.key_dependency import RAFT_STATE_LOCAL_ROLES, apply_group_key_path
+
+    locations = dict(RAFT_STATE_LOCAL_ROLES, apply_group=apply_group_key_path(7))
+    wrappers = [
+        dict(role=role, path=path, envelope_sha256=envelopes[root / path])
+        for role, path in locations.items()
+    ]
+    if fault == "wrapper_digest":
+        wrappers[0]["envelope_sha256"] = "aa" * 32
+    elif fault == "wrapper_location":
+        wrappers[0]["path"] = wrappers[1]["path"]
+    elif fault == "partial_wrappers":
+        wrappers.pop()
     pins = evidence.SnapshotPaths()
     pins.register(
         root.parent,
@@ -11765,7 +11793,7 @@ def test_mounted_raft_generation(tmp_path, ordinary, fault, restored):
             sha256=tree.hexdigest(),
             descriptor=dict(group=7),
         ),
-        dict(files=len(contents)),
+        dict(files=len(contents), wrappers=wrappers),
     )
     args = ({root: "local"}, {"local"} if restored else set(), envelopes)
     # An empty directory contributes no member to a physical generation.

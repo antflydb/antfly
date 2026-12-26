@@ -24,6 +24,7 @@ dependency: Dependency,
 kind: Dependency.Role,
 content: union(enum) {
     single,
+    directory: struct { store_id: [16]u8, digest: [32]u8 },
     stream: []const u8,
     file: struct { pages: []const u8, outer: []const u8, digest: [32]u8 },
     field: struct { value: []const u8, digest: [32]u8 },
@@ -64,12 +65,18 @@ pub fn jsonStringify(self: Self, writer: anytype) !void {
     }
     try writer.objectField("cipher");
     try writer.write(switch (self.content) {
-        .single, .field => descriptor.cipher,
+        .single, .directory, .field => descriptor.cipher,
         .stream => |payload| payload,
         .file => |file| file.pages,
     });
     switch (self.content) {
         .single => {},
+        .directory => |directory| {
+            try writer.objectField("store_id");
+            try writer.write(&@import("std").fmt.bytesToHex(directory.store_id, .lower));
+            try writer.objectField("envelope_sha256");
+            try writer.write(&@import("std").fmt.bytesToHex(directory.digest, .lower));
+        },
         .stream => {
             try writer.objectField("envelope_cipher");
             try writer.write(descriptor.cipher);

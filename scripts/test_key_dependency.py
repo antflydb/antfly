@@ -935,6 +935,8 @@ def physical_fixture(ordinary=False, relational=False):
             dict(
                 role=role,
                 path=member + "/directory.key",
+                store_id=hashlib.sha256(role.encode()).hexdigest()[:32],
+                envelope_sha256=hashlib.sha256(member.encode()).hexdigest(),
                 wrapping_key_id=role,
                 cipher="aes256-gcm",
                 key_dependency=envelope(
@@ -1027,6 +1029,7 @@ def test_retained_generation_requires_complete_authenticated_members(ordinary):
     for row in copy["wrappers"]:
         del row["key_dependency"]
         row.pop("envelope_sha256", None)
+        row.pop("store_id", None)
     retained_model.retained_dependencies(copy, False)
     with pytest.raises(ValueError):
         require_descriptors(copy)
@@ -1199,6 +1202,7 @@ def test_raft_dependencies_bind_the_wal_replica_to_the_retained_group(layout, su
     for wrapper in row["wrappers"]:
         del wrapper["key_dependency"]
         wrapper.pop("envelope_sha256", None)
+        wrapper.pop("store_id", None)
     with pytest.raises(ValueError, match="WAL owner"):
         retained_model.retained_dependencies(row, False)
 
@@ -1224,6 +1228,7 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
     for item in copy["wrappers"]:
         del item["key_dependency"]
         item.pop("envelope_sha256", None)
+        item.pop("store_id", None)
     with pytest.raises(ValueError, match="unexpected Raft wrapper cipher layer"):
         retained_model.retained_dependencies(copy, False)
 
@@ -1291,3 +1296,54 @@ def test_primary_envelope_reconciliation(index):
     del wrapper["envelope_sha256"]
     with pytest.raises(ValueError):
         require_descriptors(other)
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("role", ["consensus_wal", "apply_sentinel", "apply_group"])
+def test_raft_envelope_matches_standalone_directory(ordinary, role):
+    from recovery.retained_bindings import retention_conflict
+
+    generation = dict(
+        physical_fixture(ordinary),
+        expected_sha256="76" * 32,
+        status="verified_other_key",
+    )
+    require_descriptors(generation)
+    wrapper = next(w for w in generation["wrappers"] if w["role"] == role)
+    item = dict(
+        format="directory_key",
+        owner=wrapper["key_dependency"]["member"],
+        sha256=wrapper["envelope_sha256"],
+    )
+    standalone = dict(
+        format="directory_key",
+        status="verified_other_key",
+        object_id=wrapper["store_id"],
+        expected_sha256=item["sha256"],
+        wrapping_key_id=wrapper["wrapping_key_id"],
+        envelope_cipher="aes256-gcm",
+    )
+
+    def conflict():
+        return retention_conflict([generation, item], [generation, standalone])
+
+    assert conflict() is None
+    for name, replacement in (("object_id", "cf" * 16), ("wrapping_key_id", "other")):
+        previous = standalone[name]
+        standalone[name] = replacement
+        assert conflict() == "conflicting_directory_evidence"
+        standalone[name] = previous
+    item["sha256"] = standalone["expected_sha256"] = "cd" * 32
+    standalone["wrapping_key_id"] = "replacement"
+    assert conflict() is None
+    item["owner"] = "other"
+    assert conflict() == "conflicting_directory_evidence"
+    for name in ("store_id", "envelope_sha256"):
+        original = wrapper.pop(name)
+        with pytest.raises(ValueError):
+            require_descriptors(generation)
+        for invalid in (None, True, "invalid", original.upper()):
+            wrapper[name] = invalid
+            with pytest.raises(ValueError):
+                require_descriptors(generation)
+        wrapper[name] = original

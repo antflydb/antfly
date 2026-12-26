@@ -42,6 +42,7 @@ from recovery.key_dependency import (
     RAFT_CAPTURE_FILES,
     PHYSICAL_FORMAT,
     RAFT_STATE_LOCAL_ROLES,
+    RAFT_DIRECTORY_ROLES,
     ROOT_MEMBERS,
     apply_group_key_path,
     checkpoint_run_ids,
@@ -365,8 +366,20 @@ class MountedRaft:
         self.count = audit["files"]
         self.members = []
         group = item["descriptor"]["group"]
-        owners = {root / name for name in RAFT_STATE_LOCAL_ROLES.values()}
-        owners.add(root / apply_group_key_path(group))
+        locations = dict(
+            RAFT_STATE_LOCAL_ROLES, apply_group=apply_group_key_path(group)
+        )
+        owners = {root / name for name in locations.values()}
+        self.envelopes = {}
+        for row in audit.get("wrappers", []):
+            role = row["role"]
+            if role in RAFT_DIRECTORY_ROLES and "envelope_sha256" in row:
+                path = root / locations[role]
+                if row["path"] != locations[role] or path in self.envelopes:
+                    raise ValueError("invalid mounted Raft envelope location")
+                self.envelopes[path] = row["envelope_sha256"]
+        if self.envelopes and self.envelopes.keys() != owners:
+            raise ValueError("incomplete mounted Raft envelope evidence")
         self.locks = {
             key.with_name(name)
             for key in owners
@@ -388,12 +401,14 @@ class MountedRaft:
             )
 
     def observe(self, path, size, digest):
+        if path in self.envelopes and self.envelopes.pop(path) != digest.hex():
+            raise ValueError("mounted Raft envelope differs from audit")
         if len(self.members) >= self.count:
             raise ValueError("unexpected mounted Raft member")
         self.members.append((os.fsencode(path.relative_to(self.root)), size, digest))
 
     def verify(self):
-        if len(self.members) != self.count:
+        if self.envelopes or len(self.members) != self.count:
             raise ValueError("incomplete mounted Raft generation")
         tree = hashlib.sha256(self.domain)
         self.members.sort()

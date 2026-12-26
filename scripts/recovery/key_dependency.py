@@ -90,6 +90,7 @@ RAFT_STATE_LOCAL_ROLES = {
     "consensus_wal": "raft-log/state-wal/directory.key",
     "apply_sentinel": "managed-apply/data-apply-store/directory.key",
 }
+RAFT_DIRECTORY_ROLES = (*RAFT_STATE_LOCAL_ROLES, "apply_group")
 PHYSICAL_LOCAL_ROLES = {
     **RAFT_STATE_LOCAL_ROLES,
     "cohort_manifest": "cohort.manifest",
@@ -140,8 +141,7 @@ def raft_wrapper_cipher_fields(role):
         "manifest",
         "selection",
         "cohort_manifest",
-        *RAFT_STATE_LOCAL_ROLES,
-        "apply_group",
+        *RAFT_DIRECTORY_ROLES,
     ):
         return ("cipher",)
     raise ValueError("unknown retained Raft wrapper role")
@@ -161,17 +161,27 @@ def validate_wrapper_layers(row, role):
 def raft_wrapper_suites(row, check_ciphers):
     role = row["role"]
     validate_wrapper_layers(row, role)
+    directory = role in RAFT_DIRECTORY_ROLES
+    if "store_id" in row or (directory and "key_dependency" in row):
+        store = row.get("store_id")
+        if (
+            not directory
+            or not isinstance(store, str)
+            or not re.fullmatch("[0-9a-f]{32}", store)
+        ):
+            raise ValueError("invalid Raft directory store identity")
+    scoped = directory or role in PRIMARY_CIPHERS
     if "envelope_sha256" in row or (
-        role in PRIMARY_CIPHERS and "key_dependency" in row
+        scoped and ("key_dependency" in row or "store_id" in row)
     ):
         digest = row.get("envelope_sha256")
         if (
-            role not in PRIMARY_CIPHERS
+            not scoped
             or "key_dependency" not in row
             or not isinstance(digest, str)
             or not re.fullmatch("[0-9a-f]{64}", digest)
         ):
-            raise ValueError("invalid managed primary envelope binding")
+            raise ValueError("invalid Raft envelope binding")
     if role in PRIMARY_CIPHERS:
         return managed_suites(row, role, check_ciphers)
     suites = set()
@@ -823,7 +833,7 @@ def physical_descriptors(copy, *, required=False):
         key = role if standalone else (role, row["path"])
         if role in ("primary_file", "primary_field"):
             dep = EnvelopeDependency.read(row, fmt, primary=desc, required=True)
-        elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+        elif role in RAFT_DIRECTORY_ROLES:
             if "envelope_cipher" in row:
                 raise ValueError("ambiguous directory cipher")
             owner = desc["wal_owner"]
