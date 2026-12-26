@@ -10224,6 +10224,289 @@ removed before a Debug run of the two-chain test. On the laptop: `zig build chec
 `test-tile-kernels`, tile codegen twice and
 `regen-metal-artifacts.sh --write`.
 
+## Whisper on Metal: float16 encoder tiles, a prompt without frame drains, and the timestamped ladder on dense speech, 2026-12-26
+
+One M4 Max (36 GB, shared; load average 1 to 3 while timing except where
+noted, 5 to 14 in parts of the reference session), ReleaseFast with
+`-Dstrip=true`, warm servers, greedy, language given. "Before" is the
+previous section's last build (`r3`, 24ab6430bd), "after" this section's
+code (`n4`). Each before/after pair was timed alternately in one session
+(before, after, before, after; five requests a clip after two warm ones;
+both medians listed); the PyTorch rows come from a second session in
+which ours ran before and after PyTorch MPS in float16 (transformers
+5.19, torch 2.16, in process, so without request or audio container
+cost). Same clips, clients and scripts as the sections above.
+
+### Where the encoder window goes
+
+Per kernel, one large-v3-turbo window (`ANTFLY_METAL_TRACE_ENCODER_TIMING=1`,
+ms; the large-v3 encoder is the same shape):
+
+| Part | Before | After |
+|------|--------|-------|
+| Frame on the device | 235.4 | 224.9 to 234.4 |
+| Feed-forward: two tiles and the GELU pass before, one fused pair after | 115 + 5.2 (GELU) | 113.8 to 117.4 |
+| Output projection | 15.7 (in the 130.7 of tiles) | in the next row |
+| Q/K/V | 46 (vendor product, untimed) + 3.5 (split) | 59.9 to 62.9 with the output projection (four tiles a layer) |
+| Attention, pack included | 42.8 | 43.0 to 44.2 |
+| Add and layer norm | 4.5 | 4.0 to 4.1 |
+| Untimed (vendor products) | 48.3 | 3.7 to 5.1 (the convolution stem) |
+
+Microbenchmarks at the encoder's shapes (1,500 rows, M4 Max, warm):
+the Metal 4 TensorOps tile the encoder uses runs 10.0 to 10.6 TFLOP/s
+with F32 activations and half weights, 10.4 to 11.4 with half
+activations, and PyTorch's float16 `linear` 9.2 to 10.4 at the same
+shapes; the vendor product (MPS) 9.5 to 10.6. PyTorch's float16 SDPA at
+1,500 rows by 20 heads is 1.19 ms against our packed kernel's 1.17 ms
+(1.34 to 1.38 in place with its pack). So the window's kernels already
+run at PyTorch's rate; what PyTorch does not pay is the vendor product's
+encoder switches and our separate passes. Tried and not kept: a
+hand-written SIMD-group GEMM with threadgroup staging (8.5 TFLOP/s at
+best, against the tile's 11.8 on the laptop), the packed attention
+kernel with 32 queries a threadgroup (1.22 against 1.17 ms), and the
+tile with relaxed precision (no faster than half inputs).
+
+Changes (Metal, float16 slots only):
+
+- **The feed-forward pair on tiles.** `denseMlp2` takes an explicit
+  `f16_tiles` request: the first projection's tile stores the tanh GELU
+  of its affine result (the activation kernel's arithmetic, kinds 0 and
+  1) and the second reads it, in one compute encoder
+  (`antfly_metal_dense_mlp2_f16_tiles`). For a checkpoint published in
+  half precision (`torch_dtype` float16, now
+  `Config.half_precision_checkpoint`: large-v3 and large-v3-turbo) the
+  hidden rows are stored in half precision, as PyTorch runs them; for a
+  float32 checkpoint they stay F32, so the only numerical change is the
+  GELU's library (`ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS=1` or
+  `0` overrides, `ANTFLY_WHISPER_METAL_DISABLE_ENCODER_FFN_TILES=1`
+  restores the three kernels). New tile entries
+  `antfly_f16_affine_gelu_tanh_tile32x64`,
+  `antfly_f16_affine_gelu_tanh_f16_output_tile32x64` and
+  `antfly_f16_affine_f16_input_tile32x64` (the epilogue template now takes
+  its input, weight and output storage as static parameters).
+- **Q/K/V planes on the tile.** A float16 packed Q/K/V projection wrote
+  one vendor product over the packed weight, then split it and added the
+  biases; each projection now writes its own plane with its bias in the
+  tile's store (`ANTFLY_METAL_DISABLE_F16_QKV_PLANES=1` restores the
+  vendor product).
+- **The convolution stem's shapes** (three taps over 80 or 128 mel bins,
+  three over the width) are admitted to the tile; the dense-linear trace
+  still shows both stem products on the vendor product for the large
+  sizes (3.7 to 5.1 ms untimed), so the admission does not take there;
+  not followed up.
+
+The window's device time moved by less than the frame-to-frame spread
+(224.9 to 235.4 ms over the traced windows). Measured as the request
+sees it, the wait for the encoder and the cross-attention projections
+(`setup_ms` of `ANTFLY_SERVER_GENERATE_TIMING=1`, 30 s clip, both
+binaries twice in one session) fell from 239 to 228 ms for
+large-v3-turbo, 268 to 256 for large-v3, 44 to 42 for small and 138 to
+133 for medium. PyTorch's float16 encoder in the same session: 225.1 ms
+(large sizes), 37.4 (small), 116.4 (medium, float16 run of a float32
+checkpoint).
+
+Float32 checkpoints in half precision: with
+`ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS=1` small's 5 s and 30 s
+transcripts are the same hashes as without (101.5 and 100.2 against
+102.3 and 100.9 ms at 5 s; 276.2 and 273.7 against 281.2 and 271.3 at
+30 s), within the noise; medium's too (250.5 and 250.2 against 252.4
+and 252.0 at 5 s, 646.9 and 646.2 against 649.1 and 648.7 at 30 s).
+That route is not the default: the gain is one to three milliseconds
+and the 180 s and dense clips were not compared with it.
+
+### The prompt: layer norm slots that drained the frame
+
+Verified cause, by a host-only step profile
+(`ANTFLY_WHISPER_METAL_HOST_PROFILE=1`, new: the marks do not flush, so
+each bucket is the host's encoding time) on large-v3 with plans off: the
+prompt's 4-row step spent 26.3 ms in `self_norm`, 10.1 in `self_out` and
+10.0 in `cross_out`, the buckets that hold the step's layer norms, and
+under 0.13 ms in every other. Each layer norm of a new decoder takes a
+request slot whose private scale and shift are filled by a blit the
+caller waits for, and that wait drains everything the frame has handed
+to the device. The encoder already ran under
+`MetalCompute.HostVisibleLayerNormScope`; the decoder step now does too
+(`WhisperNativeDecoder.stepWithImpl`, set on the backend itself so a
+planned step's ops see it at flush;
+`ANTFLY_WHISPER_METAL_DISABLE_DECODER_HOST_NORM_SLOTS=1` restores private
+slots). The same buckets are now 0.37, 0.33 and 0.29 ms, and the prompt
+waits 13.5 ms for the device. `prefill_ms`: large-v3 44 to 49 → 15 to
+16, large-v3-turbo 7 → 2 to 3. A float32 checkpoint's prompt (small 3
+to 4 ms, medium 9) runs the prepared schedule and was not affected.
+
+Two changes found on the way, which removed the vendor product from the
+prompt without changing its time on their own (the prompt frame was
+14.9 ms on the device before and 14.8 after them, 474 encoders against
+94):
+
+- **A few rows of a float16 slot** (2 to 16, frames with parallel row
+  kernels) take a batched row kernel, `antfly_dense_gemv_batch` in the
+  `quant_metal.dense_gemv` family: each SIMD group owns four outputs and
+  every weight chunk it loads serves four input rows, with the one-row
+  kernel's lane schedule, so each row's result is that kernel's bits
+  (the new test checks the bits). Packed float16 Q/K/V over such rows
+  take it per plane. `ANTFLY_METAL_DISABLE_DENSE_GEMV_ROWS=1` restores
+  the vendor product.
+- **A conditioned prompt of 17 to 127 rows** (a window after the first
+  carries the previous window's text) takes the TensorOps tile instead
+  of the vendor product (`ANTFLY_METAL_DISABLE_F16_TILE_DECODER_ROWS=1`).
+  Large-v3 at 180 s, where every window after the first has such a
+  prompt, went from 7,390 and 7,522 to 7,180 and 7,174 ms with the
+  changes of this section together; the share of this one was not
+  separated.
+
+Tried and not kept: a split-K form of the one-row float16 GEMV (four
+SIMD groups on four outputs) ran a 1,280 by 1,280 row in 11 µs against
+18 in a microbenchmark that reads the weights from memory, and no
+measured shape up to 2,560 lost; in place it changed large-v3's 30 s
+request from 1,029 to 1,026 ms, so it was removed. With the host encoding
+0.4 ms of each 7.6 ms decode step
+(`ANTFLY_WHISPER_TRACE_PIPELINE=1` now reports encode and wait time:
+7.1 ms encoding against 131 ms waiting over 18 steps), large-v3's decode
+is device-bound, and the device time of a step is not in its 1,280-wide
+GEMVs alone.
+
+### Large-v3-turbo's dense clip: the timestamped ladder, not extra windows
+
+Verified cause, by `ANTFLY_WHISPER_TRACE_WINDOWS=1`: the clip is three
+windows with or without the timestamped fallback. Its last window (8 s)
+ends its greedy attempt without timestamps after one token, and the
+timestamped greedy attempt repeats to the context limit (224 tokens,
+compression 15.7); the fallback then ran the five sampled attempts with
+timestamps, 224, 75, 74, 9 and 23 tokens, all failing the guards, and
+kept the last: 630 decode steps for a window whose text is one stray
+token. The previous section's attribution (phrase cuts adding windows,
+each with an encoder) was wrong. Every other size passes that window, or
+the first dense window, at the timestamped greedy attempt (tiny, base,
+small, large-v3) or without timestamps (medium).
+
+A window whose timestamped greedy attempt also fails now takes the
+sampled retries without timestamps (the ladder before the fallback, with
+the same seeds), since with timestamps a dense window's draws repeat to
+the context limit. Same session, alternating:
+
+| Size | Before | After | PyTorch float16 |
+|------|--------|-------|-----------------|
+| large-v3-turbo | 2,497.3, 2,503.4 (486 words, 23.0%) | 1,887.9, 1,903.8 (479, 24.0%) | 2,313.8 (612, 8.2%), the earlier section's |
+| small | 1,778.4, 1,777.2 (445, 34.6%) | 1,771.1, 1,769.1 (same text) | |
+| large-v3 | 6,347.4, 6,221.1 (466, 25.3%) | 6,177.5, 6,179.6 (same text) | |
+
+Words and word error against the script in brackets. Large-v3-turbo's
+last window now contributes no words (the ladder's last draw is a single
+token); its first two windows are unchanged. All sizes still lose most
+of their second window on this clip: it ends at the 224-token context
+limit without timestamps, so the words past the limit are dropped and
+the next window starts 30 s later, where PyTorch, decoding with
+timestamps, resumes from the last complete segment (its 612 words
+against our 445 to 479).
+
+### Before and after, and the references
+
+Before and after in one session (load average 1 to 3, 5 to 10 during
+large-v3's first round), ms, peak MB:
+
+| Size | Clip | Before | After |
+|------|------|--------|-------|
+| large-v3-turbo | 5 s | 284.1, 283.3 | 267.8, 273.5 |
+| | 30 s | 381.1, 378.9 | 364.9, 366.7 |
+| | 180 s | 2,676.0, 2,712.1 | 2,555.1, 2,563.9 |
+| | peak | 2,096 to 2,161 | 2,075 to 2,104 |
+| large-v3 | 5 s | 478.3, 484.4 | 434.9, 439.1 |
+| | 30 s | 1,032.5, 1,043.5 | 981.8, 998.6 |
+| | 180 s | 7,389.9, 7,521.5 | 7,179.9, 7,173.7 |
+| | peak | 3,747 to 3,845 | 3,747 to 3,833 |
+| medium | 5 s | 245.8, 246.4 | 241.7, 243.3 |
+| | 30 s | 599.6, 603.1 | 596.5, 605.2 |
+| | 180 s | 4,432.2, 4,563.6 | 4,400.6, 4,807.3 (a load spike in the second) |
+| | peak | 2,225 to 2,300 | 2,210 to 2,273 |
+| small | 5 s | 99.8, 99.5 | 98.1, 97.3 |
+| | 30 s | 256.1, 271.4 | 269.0, 251.8 |
+| | 180 s | 1,865.0, 1,853.3 | 1,851.9, 1,837.0 |
+| | peak | 957 to 1,018 | 960 to 997 |
+| base | 5 s | 37.7, 38.8 | 37.5, 38.3 |
+| | 30 s | 54.7, 54.0 | 52.0, 53.8 |
+| | 180 s | 864.4, 865.0 | 856.9, 845.5 |
+| | peak | 503 to 550 | 508 to 536 |
+| tiny | 5 s | 24.7, 25.6 | 25.0, 25.2 |
+| | 30 s | 35.6, 35.8 | 35.4, 34.9 |
+| | 180 s | 509.7, 508.6 | 504.2, 544.5 |
+| | peak | 394 to 439 | 402 to 426 |
+
+Every transcript of the 5 s, 30 s and 180 s clips is the same hash
+before and after for every size. Small's 30 s clip ran either about 255
+or about 270 ms in both binaries, in no fixed order.
+
+Against PyTorch MPS float16 in one session (ours before and after it,
+both medians; PyTorch's encoder in brackets), ms:
+
+| Size | Clip | Ours | PyTorch float16 | Ours against PyTorch |
+|------|------|------|-----------------|----------------------|
+| large-v3-turbo | 5 s | 274.7, 267.9 | 261.3 (225.1) | 3 to 5% behind |
+| | 30 s | 372.1, 364.2 | 347.2 | 5 to 7% behind |
+| | 180 s | 2,563.4, 2,552.3 | 2,869.1 | 11% ahead |
+| large-v3 | 5 s | 434.9, 439.0 | 414.3 (225.4) | 5 to 6% behind |
+| | 30 s | 982.0, 999.4 | 887.0 | 11 to 13% behind |
+| | 180 s | 7,190.6, 7,197.3 | 6,790.0 | 6% behind |
+| medium | 5 s | 252.7, 252.6 | 221.2 (116.4) | 14% behind |
+| | 30 s | 650.2, 650.5 | 500.2 | 30% behind |
+| | 180 s | 4,753.6, 4,756.6 | 4,172.4 | 14% behind |
+| small | 5 s | 102.5, 102.7 | 84.0 (37.4) | 22% behind |
+| | 30 s | 282.6, 278.0 | 203.3 | 37 to 39% behind |
+| | 180 s | 2,012.4, 2,010.9 | 2,136.1 | 6% ahead |
+| base | 5 s | 36.8, 37.3 | 36.4 (10.5) | 1 to 2% behind |
+| | 30 s | 53.0, 53.2 | 47.1 | 13% behind |
+| | 180 s | 764.7, 778.0 | 1,304.0 | 40% ahead |
+| tiny | 5 s | 24.2, 24.9 | 26.9 (5.3) | 7 to 10% ahead |
+| | 30 s | 34.8, 34.9 | 34.2 | 2% behind |
+| | 180 s | 504.8, 504.5 | 1,009.5 | 50% ahead |
+
+Load average 5 to 14 during the large-v3-turbo rows of that session and
+1 to 3 elsewhere; small's rows ran 5 to 10% slower than in the
+before/after session (both binaries were not run there, so this is the
+host). The 5 s and 30 s texts are the same in both runtimes for every
+size; at 180 s they differ by words and punctuation as recorded above.
+
+Where large-v3 still loses at 30 s (stage timing against PyTorch's own
+split): the encoder and cross-attention projections 256 ms against
+PyTorch's 225 ms encoder plus its cross projections inside the 660 ms
+"rest"; the prompt 16 ms; 87 decode steps 685 to 701 ms, about 7.9 ms a
+step against PyTorch's 7.1 to 7.3 (its rest less 30 ms of cross
+projections and a prompt). Large-v3-turbo's 30 s request is 359 ms of
+stages (setup 228, prefill 3, decode 119 to 120, mel 3, encoder hand-off
+4) plus 5 to 13 ms of request handling, against PyTorch's 347 ms in
+process (encoder 225.1, rest 119.9): the decode is level and the
+encoder within a few milliseconds.
+
+Peaks against whisper.cpp (its peaks from the sections above, same host
+and clips): large-v3-turbo 2,075 to 2,078 against 1,949 to 1,960 at 5 s
+and 30 s (6% over, was 7 to 8%), large-v3 3,747 to 3,759 against 3,633
+to 3,648 (3%), medium 2,210 to 2,237 against 1,979 to 1,983 (12 to
+13%), small 960 to 971 against 832 to 841 (15%), base 508 to 516
+against 428 to 436 (18 to 20%), tiny 400 to 404 against 331 to 338 (20
+to 21%). PyTorch's float16 peaks are 2,671 to 2,679 (large-v3-turbo),
+3,885 to 3,923 (large-v3), 3,407 to 3,628 (medium), 2,259 to 2,268
+(small), 1,812 (base) and 1,710 (tiny).
+
+### Tests
+
+Debug, `-Dstrip=true`, on the M4 Max, on this section's tree: `zig build
+test -Dstrip=true -- --test-filter "metal float16" --test-filter Whisper
+--test-filter transcription --test-filter "parse whisper" --test-filter
+"half key and value cache" --test-filter GEMV --test-filter "one-row
+Q/K/V" --test-filter "falls back to a prompt with them"`: 947 of 951
+selected tests passed and 4 were skipped; the inference binary selected
+138 (132 passed, 6 skipped: PJRT, CUDA and a Parakeet plan test that
+needs its model). The failed steps are `finetune-tests` exiting 1 with
+no matching test and the quant kernel code generator's compile over its
+declared memory bound (2.61 GB over 2.55), as in the section above. New:
+"metal float16 rows of a decoder prompt take the batched row kernel with
+the one-row kernel's bits", "metal float16 feed-forward tiles match the
+projections and tanh GELU, with a half hidden within its rounding"; the
+config tests check `half_precision_checkpoint`. `zig build check`
+(Metal and `-Dcuda=true`) passed on the laptop; tile codegen was run
+twice and the Metal artifacts regenerated (782 pipelines in each shader
+library, 41 in the tensor program library).
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
@@ -10314,12 +10597,17 @@ removed before a Debug run of the two-chain test. On the laptop: `zig build chec
   PyTorch on Metal, and Whisper on Metal: failed windows, a half
   cross-attention cache, base and medium, concurrency):
   - A window whose greedy attempt fails without timestamps is decoded
-    with them (fixed for small's dense clip: 445 words where it gave 23
-    to 96). On large-v3-turbo's dense clip that is 56% slower than the
-    sampled retry it replaced (2,439 against 1,559 ms; PyTorch float16 2,314 ms with 611 words at 8% error against ours 23%):
-    the phrase cuts add windows, each with an encoder. The large sizes
-    still answer 464 to 486 words on that clip against the references'
-    611 to 627.
+    greedily with them, and with the sampled retries without them when
+    that fails too (small's dense clip 445 words where it gave 23 to 96;
+    large-v3-turbo's 1,888 to 1,904 ms against PyTorch float16's 2,314,
+    see float16 encoder tiles and the timestamped ladder). Every size
+    still answers 445 to 479 words on that clip against the references'
+    611 to 627 (24 to 35% error against PyTorch's 8%): the second window
+    ends at the 224-token context limit without timestamps, the words
+    past it are dropped and the next window starts 30 s later. A window
+    that ends at the context limit would need to be decoded with
+    timestamps (one more decode of the window, and the windows its cut
+    adds) to resume where PyTorch does; not tried.
   - Concurrent transcriptions are served in turn on one lane, not as a
     batch: four 30 s requests take four times one (PyTorch's batch of
     four takes 1.5 to 2 times one). On the pipelined lane the others are
@@ -10340,31 +10628,29 @@ removed before a Debug run of the two-chain test. On the laptop: `zig build chec
     context after the one-row split from 32 keys was not profiled.
     Tiny is 1 to 5% behind PyTorch on 30 s of dense speech; small is
     level or ahead.
-  - Large-v3-turbo is 3 to 10% behind PyTorch MPS in float16 on the
-    5 s and 30 s clips (11% ahead at 180 s) and large-v3 17, 14 and 8%
-    behind at 5 s, 30 s and 180 s, with the half cross-attention cache
-    (2026-12-26). The encoder window is about 240 ms against 224: its
-    attention is now 1.37 ms a layer (43.9 ms a window) and the float16
-    projection tiles 130.8 ms, at the same 10.9 TFLOP/s as before; the
-    43 ms of vendor products for QKV and the stem and the separate GELU
-    pass (5 ms) are what a float16 tile for QKV and a fused epilogue
-    would remove. A large-v3 decode step is 8.3 to 9.7 ms against 7.6;
-    the step is one device encoder of 7.6 ms on its own, which reads
-    52 MB of float16 weights and 15 MB of float32 cross-attention
-    planes a layer (67 MB by 32 layers in 7.6 ms is 280 GB/s), so it is
-    bound by memory bandwidth (inferred from the byte count, not
-    measured per kernel). The half cross-attention cache now removes a
-    ninth of the bytes (30 to 50 ms of large-v3's 30 s request);
-    anything more needs quantized weights.
+  - Large-v3-turbo is 3 to 5% behind PyTorch MPS in float16 at 5 s, 5
+    to 7% at 30 s and 11% ahead at 180 s; large-v3 5 to 6%, 11 to 13%
+    and 6% behind (2026-12-26, after the float16 encoder tiles and the
+    prompt fix; they were 3 to 10% and 17, 14 and 8%). The encoder is
+    within a few milliseconds of PyTorch's (228 ms of encoder wait and
+    cross projections for large-v3-turbo against its 225 ms encoder), and
+    its kernels run at PyTorch's rate. Large-v3-turbo's remaining short-clip
+    gap is request handling (5 to 13 ms that PyTorch, timed in process,
+    does not pay), the 4 ms of cross projections and the 3 ms prompt.
+    Large-v3's is its decode step: about 7.9 ms against PyTorch's 7.1 to
+    7.3 (inferred from the stage split, not traced per kernel), and the
+    step is device-bound (the host encodes it in 0.4 ms). A step is one
+    device encoder; which of its kernels is slower than PyTorch's was not
+    attributed. A split-K one-row GEMV that halved a 1,280-wide
+    projection's read time in a microbenchmark did not shorten the step.
   - A float16 checkpoint (large-v3, large-v3-turbo) still has no dense
     decode schedule: preparation stops at the first held weight plane,
     which is float32 only (`heldHostProjectionPlane`). Its free steps
     no longer need one (they run pipelined from the 16-bit token
-    table). What the schedule would still change is the prompt: four
-    rows cost five to six steps (49 ms a window for large-v3, 7 to 8
-    for large-v3-turbo), host-bound in encoding the frame. It needs float16 witness planes for the
-    held weights and a 16-bit prepared token and position table through
-    the assigned gather route.
+    table), and its prompt no longer does either: the prompt's 49 ms
+    (large-v3) were layer norm slots draining the frame, and it is now
+    15 to 16 ms, about two steps of device time (7 to 8 → 2 to 3 for
+    large-v3-turbo).
   - Tiny at 30 s is level with PyTorch in process as a request (34.9 to
     35.2 ms against 33.6 to 34.9); what is left around the pipeline is
     the transport, the WAV decode, the base64 decode and the SHA-256,
@@ -10372,11 +10658,12 @@ removed before a Debug run of the two-chain test. On the laptop: `zig build chec
   - The multi-row prefill is not a prepared schedule on Metal: a
     float16 slot over N rows has no route in an assigned plan, and the
     direct-row kernels are slower there than the vendor product.
-  - Tiny's and small's short-clip peaks are 18 to 20% and 15 to 16%
-    above whisper.cpp's (60 to 70 and 130 MB), base's 18 to 20% (514
-    against 428 to 436) and medium's 13% (2,234 to 2,240 against 1,979
-    to 1,983); large-v3-turbo's 7 to 8% and large-v3's 3 to 4% with the
-    half cross-attention cache (they were 8 to 11% and 10%). For tiny the excess is attributed (program
+  - Tiny's and small's short-clip peaks are 20 to 21% and 15%
+    above whisper.cpp's (about 70 and 130 MB), base's 18 to 20% (508 to
+    516 against 428 to 436) and medium's 12 to 13% (2,210 to 2,237
+    against 1,979 to 1,983); large-v3-turbo's 6% and large-v3's 3%
+    (2026-12-26; they were 8 to 11% and 10% before the half
+    cross-attention cache). For tiny the excess is attributed (program
     variants and library images of the whole kernel catalog, pages the
     allocator keeps, 45 to 65 MB of encoder activations a window) and
     not reduced; small's was not attributed again.
@@ -10389,9 +10676,17 @@ removed before a Debug run of the two-chain test. On the laptop: `zig build chec
     26.3, 34.0 and 992 ms at 5 s, 30 s and 180 s against ours 25.3,
     35.2 and 503 (3% behind at 30 s); small 84.2, 201.5 and 2,136
     against ours 102.8, 262.6 and 1,897, 22% and 30% behind on the
-    short clips. Every float32 size runs its encoder in float32; a
-    float16 encoder path for the float32 checkpoints (their weights are
-    exact float16 values) is what the short clips need.
+    short clips. On 2026-12-26 (after the float16 encoder tiles) small
+    is 22% behind at 5 s and 37 to 39% at 30 s, medium 14%, 30% and 14%
+    behind at 5 s, 30 s and 180 s, base 13% behind at 30 s; tiny is 2%
+    behind at 30 s. The feed-forward pair's hidden rows in half precision
+    keep small's and medium's 5 s and 30 s texts but gain one to three
+    milliseconds (opt-in, `ANTFLY_WHISPER_METAL_ENCODER_HALF_ACTIVATIONS=1`).
+    What PyTorch float16 runs that ours does not: half activations into
+    Q/K/V, the output projection and attention (our layer norms and
+    attention write F32), and a float16 decoder with float16 activations
+    (ours is the float32 prepared schedule over exact float16 slots, 5.3
+    ms a medium step against about 4.2, inferred from the stage splits).
     Large-v3's cold preparation was not measured.
 - **Memory on Metal against the references** (see Process memory
   against the reference runtimes on Metal):
