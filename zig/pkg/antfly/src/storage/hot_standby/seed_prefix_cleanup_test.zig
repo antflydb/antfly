@@ -426,3 +426,174 @@ test "storage.hot_standby seed namespace hands active authority to a newer same-
         "foreign-topology",
     ));
 }
+
+fn requestAtAlloc(alloc: std.mem.Allocator, uri: []const u8, secret: []const u8) !cleanup.Request {
+    var request = try requestAlloc(alloc);
+    alloc.free(request.prefix_sha256);
+    alloc.free(request.request_sha256);
+    request.location = uri;
+    request.credentials_secret_name = secret;
+    request.prefix_sha256 = try cleanup.sha256HexAlloc(alloc, uri);
+    request.request_sha256 = "";
+    request.request_sha256 = try cleanup.requestSha256Alloc(alloc, request);
+    return request;
+}
+
+test "storage.hot_standby seed prefix cleanup accepts GCS and Azure locations with or without a credentials Secret" {
+    const alloc = std.testing.allocator;
+    inline for (.{
+        .{ "gs://ha_bucket.example.com/", "ha_bucket.example.com" },
+        .{ "az://ha-bucket/", "ha-bucket" },
+        .{ "abfss://ha-bucket@acct.dfs.core.windows.net/", "ha-bucket@acct.dfs.core.windows.net" },
+    }) |case| for ([_][]const u8{ "", "instance-a-ha-seed-store" }) |secret| {
+        var versioned = VersionedTestStore.init(alloc);
+        var client = versioned.client(alloc);
+        defer client.deinit();
+        try client.makeBucket(case[1]);
+        const request = try requestAtAlloc(alloc, case[0] ++ object_prefix, secret);
+        defer freeRequest(alloc, request);
+        try std.testing.expectEqualStrings(object_prefix, cleanup.exactObjectPrefix(request));
+        // A store opened for any other bucket is refused.
+        try std.testing.expectError(error.InvalidSeedPrefixCleanupPrefix, cleanup.deleteAll(alloc, .{
+            .client = &client,
+            .bucket = "other-bucket",
+            .prefix = object_prefix,
+        }, request, .{}));
+        var result = try cleanup.deleteAll(alloc, .{ .client = &client, .bucket = case[1], .prefix = object_prefix }, request, .{});
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), result.deleted_objects);
+        try std.testing.expectEqual([_]bool{ true, true, true }, versioned.deleted);
+    };
+}
+
+test "storage.hot_standby seed prefix cleanup rejects malformed provider locations" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "file://ha-bucket/" ++ object_prefix,
+        "wasbs://ha-bucket@acct.blob.core.windows.net/" ++ object_prefix,
+        "az://ha-bucket@acct.dfs.core.windows.net/" ++ object_prefix,
+        "az://Ha-bucket/" ++ object_prefix,
+        "az://ha--bucket/" ++ object_prefix,
+        "az://$root/" ++ object_prefix,
+        "abfss://ha-bucket/" ++ object_prefix,
+        "abfss://ha-bucket@/" ++ object_prefix,
+        "abfss://ha-bucket@acct/x@y/" ++ object_prefix,
+        "gs://ha..bucket/" ++ object_prefix,
+        "gs://ha-bucket",
+    }) |uri| {
+        const request = try requestAtAlloc(alloc, uri, "");
+        defer freeRequest(alloc, request);
+        try std.testing.expectError(error.InvalidSeedPrefixCleanupPrefix, cleanup.validateRequestAuthority(alloc, request));
+    }
+    // S3 has no pod identity path here, so its Secret stays mandatory.
+    const request = try requestAtAlloc(alloc, location, "");
+    defer freeRequest(alloc, request);
+    try std.testing.expectError(error.InvalidSeedPrefixCleanupCredentialsSecret, cleanup.validateRequestAuthority(alloc, request));
+}
+
+test "storage.hot_standby seed prefix cleanup writes no receipt while the provider retains deleted copies" {
+    const alloc = std.testing.allocator;
+    const Retaining = struct {
+        fn list(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: object_storage.ListStoredCopiesOptions) !object_storage.ListStoredCopiesResult {
+            const entries = try a.alloc(object_storage.StoredCopy, 1);
+            entries[0] = .{ .key = try a.dupe(u8, object_prefix ++ "uploads/orphan.part"), .id = try a.dupe(u8, ""), .kind = .retained };
+            return .{ .entries = entries };
+        }
+    };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("ha-bucket");
+    var vtable = client.vtable.*;
+    vtable.list_stored_copies = Retaining.list;
+    client.vtable = &vtable;
+    const request = try requestAtAlloc(alloc, "az://ha-bucket/" ++ object_prefix, "");
+    defer freeRequest(alloc, request);
+    const store = cleanup.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    // The same request resumes once the provider lets go.
+    var result = try cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false });
+    result.deinit(alloc);
+}
+
+test "storage.hot_standby seed prefix cleanup remembers retention after the bucket policy is turned off" {
+    const alloc = std.testing.allocator;
+    const Bucket = struct {
+        var live = true;
+        var policy = true;
+        var until_ms: u64 = 0;
+
+        fn list(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: object_storage.ListStoredCopiesOptions) !object_storage.ListStoredCopiesResult {
+            const entries = try a.alloc(object_storage.StoredCopy, if (live or policy) 1 else 0);
+            for (entries) |*entry| entry.* = .{
+                .key = try a.dupe(u8, object_prefix ++ "generations/gen-a/COMPLETE.json"),
+                .id = try a.dupe(u8, "1"),
+                .kind = if (live) .version else .retained,
+                .retained_until_ms = until_ms,
+            };
+            return .{ .entries = entries, .soft_delete = if (policy) .listed else .unavailable };
+        }
+        fn delete(_: *anyopaque, _: []const u8, _: object_storage.StoredCopy, _: ?object_storage.CancellationToken) !void {
+            live = false;
+        }
+    };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("ha-bucket");
+    var vtable = client.vtable.*;
+    vtable.list_stored_copies = Bucket.list;
+    vtable.delete_stored_copy = Bucket.delete;
+    client.vtable = &vtable;
+    const request = try requestAtAlloc(alloc, "gs://ha-bucket/" ++ object_prefix, "");
+    defer freeRequest(alloc, request);
+    const store = cleanup.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    Bucket.until_ms = std.math.maxInt(i64);
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    Bucket.policy = false;
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    // Let the recorded hold expire.
+    Bucket.policy = true;
+    Bucket.until_ms = 1;
+    try std.testing.expectError(error.SeedPrefixCleanupRetentionActive, cleanup.deleteAll(alloc, store, request, .{}));
+    Bucket.policy = false;
+    var result = try cleanup.deleteAll(alloc, store, request, .{});
+    defer result.deinit(alloc);
+    // The finished control object stays readable by earlier releases.
+    var control = try client.getObject("ha-bucket", object_prefix[0 .. object_prefix.len - 1] ++ ".control.json", .{});
+    defer control.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, control.body, "retained_until_ms") == null);
+}
+
+test "storage.hot_standby seed prefix cleanup replaces an abandoned publication only when writers are stopped" {
+    const alloc = std.testing.allocator;
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("ha-bucket");
+    const binding = namespace_control.Binding{ .topology_id = "topology-a", .topology_generation = 7 };
+    const control_store = namespace_control.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    const store = cleanup.Store{ .client = &client, .bucket = "ha-bucket", .prefix = object_prefix };
+    var abandoned = try namespace_control.acquirePublish(alloc, control_store, binding, "generation-failed");
+    defer abandoned.deinit(alloc);
+    var chunk = try client.putObject("ha-bucket", object_prefix ++ "generations/generation-failed/chunk", "x", .{});
+    chunk.deinit(alloc);
+
+    const request = try requestAlloc(alloc);
+    defer freeRequest(alloc, request);
+    try std.testing.expectError(error.SeedPrefixCleanupWriterActive, cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false }));
+    var result = try cleanup.deleteAll(alloc, store, request, .{ .require_version_purge = false, .writers_stopped = true });
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), result.deleted_objects);
+    // The replaced lease no longer authorizes its writer.
+    try std.testing.expectError(error.SeedNamespaceControlLost, namespace_control.releasePublish(alloc, control_store, binding, "generation-failed", abandoned));
+
+    // Another topology's publication is never taken over.
+    var foreign_memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer foreign_memory.deinit();
+    var foreign = foreign_memory.client();
+    try foreign.makeBucket("ha-bucket");
+    var other = try namespace_control.acquirePublish(alloc, .{ .client = &foreign, .bucket = "ha-bucket", .prefix = object_prefix }, .{ .topology_id = "topology-b", .topology_generation = 7 }, "generation-b");
+    defer other.deinit(alloc);
+    try std.testing.expectError(error.SeedNamespaceUnavailable, cleanup.deleteAll(alloc, .{ .client = &foreign, .bucket = "ha-bucket", .prefix = object_prefix }, request, .{ .writers_stopped = true }));
+}

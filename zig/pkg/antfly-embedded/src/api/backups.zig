@@ -1289,7 +1289,7 @@ pub const RemoteBackupStore = struct {
     /// stable v1 tree-hash envelope; the second pass streams payload bytes.
     /// Strict key progress rejects unordered/repeated pages, while the page
     /// ceiling also bounds pathological empty-page token chains.
-    fn scanNativeArtifact(
+    pub fn scanNativeArtifact(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         key_prefix: []const u8,

@@ -94,7 +94,9 @@ if MODE in ("safetensors-only", "qwen4-tokenizer"):
     }
 if MODE == "qwen4-tokenizer":
     FILES["config.json"] = b'{"model_type":"qwen4_moe"}'
-    FILES["tokenizer-compat/tokenizer.json"] = b'{"model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1}}}'
+    FILES["tokenizer-compat/tokenizer.json"] = (
+        b'{"model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"hello":1}}}'
+    )
 if MODE == "missing-dependency":
     del FILES["onnx/Constant_7_attr__value"]
 if MODE == "unsafe-dependency":
