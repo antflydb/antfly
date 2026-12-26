@@ -1319,3 +1319,27 @@ pre-binding row, persistence of its upgraded identity, an orphan and
 a replacement owner. This does not qualify an actual released binary
 or mixed-version cluster. The architecture suite passed 183 tests and
 863 subtests before the owner identity change.
+
+### Standby and direct credential restore
+
+Capture, standby admission and direct import now check the same identity
+relationships. Each key must name its row ID and an account with a
+password. Bound keys require the exact persistent instance. Duplicate
+instances, malformed key material and pending account deletion markers
+prevent publication. The cluster bootstrap guard survives capture even
+though its original owner may subsequently be removed.
+
+Standby installation hashes the buffer it parses against the topology
+descriptor on each read. The shared installer consumes that parsed seed
+and rejects nonempty account or policy namespaces. The intended target
+is an exclusively held, fresh generation. The identity check keeps a
+summary per username while the caller holds the seed bytes.
+
+On spiderbeetle the stripped Debug user manager storage target passed
+76 tests with no skips or leaks. Coverage includes the shared installer,
+changed bytes, size mismatch, inconsistent account identity, an existing
+destination and a synthetic earlier credential restored to disk. The
+authorization architecture checks passed 59 tests and 31 subtests.
+These checks cover the caller wiring statically. Running the complete
+standby promotion with the rebuilt server, testing a released binary
+and proving distributed revocation after capture remain separate gates.

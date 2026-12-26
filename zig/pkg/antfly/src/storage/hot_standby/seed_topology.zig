@@ -34,21 +34,12 @@ pub const logical_snapshot_manifest_name = @import("antfly_local_sources").stora
 pub const max_topology_bytes: usize = 64 * 1024 * 1024;
 pub const max_files: usize = 1_000_000;
 pub const max_file_bytes: u64 = 64 * 1024 * 1024 * 1024;
-pub const portable_auth_seed_format_version: u16 = 1;
-pub const auth_users_namespace = @import("../../usermgr/portable_seed_contract.zig").users_namespace;
-pub const auth_casbin_namespace = @import("../../usermgr/portable_seed_contract.zig").casbin_namespace;
-
-pub const PortableAuthSeedEntry = struct {
-    namespace: []const u8,
-    key_base64: []const u8,
-    value_base64: []const u8,
-};
-
-pub const PortableAuthSeed = struct {
-    format_version: u16,
-    generation: []const u8,
-    entries: []const PortableAuthSeedEntry,
-};
+const auth_seed = @import("../../usermgr/portable_seed_contract.zig");
+pub const portable_auth_seed_format_version = auth_seed.format_version;
+pub const auth_users_namespace = auth_seed.users_namespace;
+pub const auth_casbin_namespace = auth_seed.casbin_namespace;
+pub const PortableAuthSeedEntry = auth_seed.PortableAuthSeedEntry;
+pub const PortableAuthSeed = auth_seed.PortableAuthSeed;
 
 pub const LogicalCatalog = struct {
     epoch: u64,
@@ -274,65 +265,30 @@ pub fn validate(
         defer alloc.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.size != artifact.size_bytes) return error.AuthSeedArtifactMismatch;
-        try expectFileSha256(io, alloc, path, artifact.sha256);
-        const body = try readFileAlloc(io, alloc, path, @intCast(max_file_bytes));
+        const body = try readFileAlloc(io, alloc, path, @intCast(artifact.size_bytes));
         defer alloc.free(body);
-        validatePortableAuthSeedBody(alloc, expected_generation, body) catch |err| switch (err) {
-            error.AuthSeedGenerationMismatch => return error.AuthSeedGenerationMismatch,
-            else => return error.InvalidAuthSeedArtifact,
-        };
+        const seed = try parseAuthArtifact(alloc, expected_generation, artifact, body);
+        seed.deinit();
     }
+}
+
+// Check the exact buffer consumed on each read, including the later read
+// during installation. A valid generation alone does not identify the bytes.
+pub fn parseAuthArtifact(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []const u8) !auth_seed.Validated {
+    if (body.len != artifact.size_bytes) return error.AuthSeedArtifactMismatch;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(body, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &hex, artifact.sha256)) return error.SeedLogicalDigestMismatch;
+    return auth_seed.parse(alloc, generation, body) catch |err| switch (err) {
+        error.AuthSeedGenerationMismatch => return err,
+        else => return error.InvalidAuthSeedArtifact,
+    };
 }
 
 pub fn validatePortableAuthSeedBody(alloc: Allocator, expected_generation: []const u8, artifact_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(PortableAuthSeed, alloc, artifact_json, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = false,
-    }) catch return error.InvalidPortableAuthSeed;
-    defer parsed.deinit();
-    if (parsed.value.format_version != portable_auth_seed_format_version or parsed.value.entries.len == 0)
-        return error.InvalidPortableAuthSeed;
-    if (!std.mem.eql(u8, parsed.value.generation, expected_generation)) return error.AuthSeedGenerationMismatch;
-    var previous_namespace: []const u8 = "";
-    var previous_key: []const u8 = "";
-    var user_count: usize = 0;
-    for (parsed.value.entries) |entry| {
-        if (!std.mem.eql(u8, entry.namespace, auth_users_namespace) and
-            !std.mem.eql(u8, entry.namespace, auth_casbin_namespace)) return error.InvalidPortableAuthSeed;
-        const order = std.mem.order(u8, previous_namespace, entry.namespace);
-        if (previous_namespace.len > 0 and (order == .gt or
-            (order == .eq and std.mem.order(u8, previous_key, entry.key_base64) != .lt)))
-            return error.NonCanonicalPortableAuthSeed;
-        const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(key);
-        const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(value);
-        if (key.len == 0 or !validPortableAuthSeedKey(entry.namespace, key)) return error.InvalidPortableAuthSeed;
-        if (std.mem.startsWith(u8, key, "userpass:")) {
-            if (key.len == "userpass:".len or !@import("../../usermgr/portable_seed_contract.zig").validPassword(value)) return error.InvalidPortableAuthSeed;
-            user_count += 1;
-        }
-        if (std.mem.startsWith(u8, key, "usermeta:")) {
-            var metadata = std.json.parseFromSlice(std.json.Value, alloc, value, .{}) catch
-                return error.InvalidPortableAuthSeed;
-            metadata.deinit();
-        }
-        previous_namespace = entry.namespace;
-        previous_key = entry.key_base64;
-    }
-    if (user_count == 0) return error.InvalidPortableAuthSeed;
-}
-
-fn validPortableAuthSeedKey(namespace: []const u8, key: []const u8) bool {
-    return @import("../../usermgr/portable_seed_contract.zig").validKey(namespace, key);
-}
-
-fn decodeBase64Alloc(alloc: Allocator, raw: []const u8) ![]u8 {
-    const size = try std.base64.standard.Decoder.calcSizeForSlice(raw);
-    const out = try alloc.alloc(u8, size);
-    errdefer alloc.free(out);
-    try std.base64.standard.Decoder.decode(out, raw);
-    return out;
+    const seed = try auth_seed.parse(alloc, expected_generation, artifact_json);
+    seed.deinit();
 }
 
 fn validateJson(raw: []const u8, allow_empty: bool) !void {

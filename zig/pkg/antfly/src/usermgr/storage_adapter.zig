@@ -27,29 +27,9 @@ const lsm_backend = storage.lsm_backend;
 pub const users_namespace: backend_types.Namespace = .{ .name = portable_seed_contract.users_namespace };
 pub const casbin_namespace: backend_types.Namespace = .{ .name = portable_seed_contract.casbin_namespace };
 
-const PersistedPermission = struct {
-    resource: []const u8,
-    resource_type: []const u8,
-    type: []const u8,
-};
-
-const PersistedRowFilterEntry = struct {
-    table: []const u8,
-    filter: []const u8,
-};
-
-const PersistedApiKey = struct {
-    owner_instance: ?[16]u8 = null,
-    key_id: []const u8,
-    secret_hash: []const u8,
-    secret_salt: []const u8,
-    username: []const u8,
-    name: []const u8,
-    permissions: []const PersistedPermission,
-    row_filter: []const PersistedRowFilterEntry,
-    created_at_ns: u64,
-    expires_at_ns: ?u64 = null,
-};
+const PersistedPermission = portable_seed_contract.PersistedPermission;
+const PersistedRowFilterEntry = portable_seed_contract.PersistedRowFilterEntry;
+const PersistedApiKey = portable_seed_contract.PersistedApiKey;
 
 pub const StorageUserStore = struct {
     alloc: Allocator,
@@ -243,7 +223,7 @@ pub const StorageUserStore = struct {
                 .allocate = .alloc_always,
             });
             defer parsed.deinit();
-            if (!std.mem.eql(u8, entry.key["apikey:".len..], parsed.value.key_id)) return error.InvalidApiKeyRecord;
+            try parsed.value.validate(alloc, entry.key["apikey:".len..]);
             try out.ensureUnusedCapacity(alloc, 1);
             out.appendAssumeCapacity(try recordFromPersisted(alloc, parsed.value));
         }
@@ -314,12 +294,8 @@ pub const StorageUserStore = struct {
     }
 };
 
-pub const portable_seed_format_version: u16 = 1;
-pub const PortableSeedEntry = struct {
-    namespace: []const u8,
-    key_base64: []const u8,
-    value_base64: []const u8,
-};
+pub const portable_seed_format_version = portable_seed_contract.format_version;
+pub const PortableSeedEntry = portable_seed_contract.PortableAuthSeedEntry;
 pub const PortableSeed = struct {
     format_version: u16 = portable_seed_format_version,
     generation: []const u8,
@@ -346,6 +322,8 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
         for (entries.items) |*entry| entry.deinit(alloc);
         entries.deinit(alloc);
     }
+    var identities = portable_seed_contract.Identities.init(alloc);
+    defer identities.deinit();
     const namespaces = [_]struct { store: *backend_erased.NamespaceStore, namespace: backend_types.Namespace }{
         .{ .store = users, .namespace = users_namespace },
         .{ .store = policies, .namespace = casbin_namespace },
@@ -359,6 +337,7 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
         while (next) |entry| : (next = try cursor.next()) {
             if (std.mem.startsWith(u8, entry.key, "userpass:") and !portable_seed_contract.validPassword(entry.value))
                 return error.UserDeletionPending;
+            try identities.observe(item.namespace.name.?, entry.key, entry.value);
             try entries.append(alloc, .{
                 .namespace = try alloc.dupe(u8, item.namespace.name.?),
                 .key_base64 = try encodeBase64(alloc, entry.key),
@@ -366,6 +345,7 @@ fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.Namespa
             });
         }
     }
+    try identities.finish();
     std.mem.sort(OwnedPortableSeedEntry, entries.items, {}, struct {
         fn lessThan(_: void, left: OwnedPortableSeedEntry, right: OwnedPortableSeedEntry) bool {
             const ns = std.mem.order(u8, left.namespace, right.namespace);
@@ -385,50 +365,12 @@ pub fn materializePortableSeedToPath(
     expected_generation: []const u8,
     artifact_json: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(PortableSeed, alloc, artifact_json, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = false,
-    }) catch return error.InvalidPortableAuthSeed;
-    defer parsed.deinit();
-    if (parsed.value.format_version != portable_seed_format_version or
-        !std.mem.eql(u8, parsed.value.generation, expected_generation))
-        return error.InvalidPortableAuthSeed;
-
-    var backend = try lsm_backend.BackendHandle.open(alloc, target_root, .{ .flush_threshold = 1 });
-    defer backend.close();
-    var store = try backend.backend.runtimeNamespaceStore(alloc);
-    defer store.deinit();
-    var batch = try store.beginBatch();
-    errdefer batch.abort();
-    var previous_namespace: []const u8 = "";
-    var previous_key: []const u8 = "";
-    for (parsed.value.entries) |entry| {
-        const namespace = if (std.mem.eql(u8, entry.namespace, users_namespace.name.?))
-            users_namespace
-        else if (std.mem.eql(u8, entry.namespace, casbin_namespace.name.?))
-            casbin_namespace
-        else
-            return error.InvalidPortableAuthSeed;
-        const order = std.mem.order(u8, previous_namespace, entry.namespace);
-        if (previous_namespace.len > 0 and (order == .gt or
-            (order == .eq and std.mem.order(u8, previous_key, entry.key_base64) != .lt)))
-            return error.NonCanonicalPortableAuthSeed;
-        const key = decodeBase64Owned(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(key);
-        const value = decodeBase64Owned(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(value);
-        if (key.len == 0 or !validPortableSeedKey(namespace, key)) return error.InvalidPortableAuthSeed;
-        if (std.mem.startsWith(u8, key, "userpass:") and !portable_seed_contract.validPassword(value))
-            return error.InvalidPortableAuthSeed;
-        try batch.put(namespace, key, value);
-        previous_namespace = entry.namespace;
-        previous_key = entry.key_base64;
-    }
-    try batch.commit();
-}
-
-fn validPortableSeedKey(namespace: backend_types.Namespace, key: []const u8) bool {
-    return portable_seed_contract.validKey(namespace.name orelse return false, key);
+    const seed = portable_seed_contract.parse(alloc, expected_generation, artifact_json) catch |err| switch (err) {
+        error.AuthSeedGenerationMismatch => return error.InvalidPortableAuthSeed,
+        else => return err,
+    };
+    defer seed.deinit();
+    try seed.install(alloc, lsm_backend.BackendHandle, target_root);
 }
 
 pub const StorageCasbinAdapter = struct {
@@ -639,18 +581,26 @@ fn recordFromPersisted(alloc: Allocator, persisted: PersistedApiKey) !user_manag
         filled_filters += 1;
     }
 
+    const key_id = try alloc.dupe(u8, persisted.key_id);
+    errdefer alloc.free(key_id);
+    const username = try alloc.dupe(u8, persisted.username);
+    errdefer alloc.free(username);
+    const name = try alloc.dupe(u8, persisted.name);
+    errdefer alloc.free(name);
+    const hash = try decodeBase64Owned(alloc, persisted.secret_hash);
+    errdefer alloc.free(hash);
     return .{
         .key = .{
-            .key_id = try alloc.dupe(u8, persisted.key_id),
-            .username = try alloc.dupe(u8, persisted.username),
-            .name = try alloc.dupe(u8, persisted.name),
+            .key_id = key_id,
+            .username = username,
+            .name = name,
             .permissions = permissions,
             .row_filter = row_filter,
             .created_at_ns = persisted.created_at_ns,
             .expires_at_ns = persisted.expires_at_ns,
         },
         .owner_instance = persisted.owner_instance,
-        .secret_hash = try decodeBase64Owned(alloc, persisted.secret_hash),
+        .secret_hash = hash,
         .secret_salt = try decodeBase64Owned(alloc, persisted.secret_salt),
     };
 }
@@ -697,7 +647,12 @@ test "usermgr.cluster bootstrap shares a fresh principal and rejects rebinding o
             try users.ensureClusterAdmin(&manager, if (boot == 0) password else null, instance);
             try std.testing.expectError(error.BootstrapAdminInstanceMismatch, users.ensureClusterAdmin(&manager, password, "223456789abcdef0123456789abcdef0"));
             try std.testing.expectEqual(expected, try manager.currentUserInstance("admin"));
-            if (boot == 1) try manager.deleteUser("admin");
+            if (boot == 1) {
+                const seed = try users.iface().exportPortableSeed(a, "cluster");
+                defer a.free(seed);
+                try @import("../storage/hot_standby/seed_topology.zig").validatePortableAuthSeedBody(a, "cluster", seed);
+                try manager.deleteUser("admin");
+            }
         }
     }
 }
@@ -869,7 +824,26 @@ fn checkPortableAuthSeed(split: bool) !void {
     defer alloc.free(root);
     const target = try std.fs.path.join(alloc, &.{ root, "auth" });
     defer alloc.free(target);
-    try materializePortableSeedToPath(alloc, target, "seed-auth-7", artifact);
+    const topology = @import("../storage/hot_standby/seed_topology.zig");
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(artifact, &hash, .{});
+    const digest = std.fmt.bytesToHex(hash, .lower);
+    const descriptor = topology.AuthArtifact{
+        .path = "auth/auth-seed.json",
+        .size_bytes = artifact.len,
+        .sha256 = &digest,
+    };
+    try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.parseAuthArtifact(alloc, "seed-auth-7", descriptor, artifact[1..]));
+    const changed = try alloc.dupe(u8, artifact);
+    defer alloc.free(changed);
+    changed[changed.len - 1] ^= 1;
+    try std.testing.expectError(error.SeedLogicalDigestMismatch, topology.parseAuthArtifact(alloc, "seed-auth-7", descriptor, changed));
+    {
+        const verified = try topology.parseAuthArtifact(alloc, "seed-auth-7", descriptor, artifact);
+        defer verified.deinit();
+        try verified.install(alloc, lsm_backend.BackendHandle, target);
+    }
+    try std.testing.expectError(error.AuthSeedTargetNotEmpty, materializePortableSeedToPath(alloc, target, "seed-auth-7", artifact));
 
     var target_backend = try lsm_backend.BackendHandle.open(alloc, target, .{ .flush_threshold = 1 });
     defer target_backend.close();
@@ -915,6 +889,30 @@ fn checkPortableAuthSeed(split: bool) !void {
     try std.testing.expectEqual(@as(usize, 2), parsed_effective.value.object.get("conjuncts").?.array.items.len);
     try std.testing.expect(std.mem.indexOf(u8, effective.json, "\"tenant_id\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, effective.json, "\"tier\":\"gold\"") != null);
+
+    // Change just the account instance, leaving the key bound to its
+    // original owner. Both admission paths must reject before creating files.
+    const parsed = try std.json.parseFromSlice(PortableSeed, alloc, artifact, .{});
+    defer parsed.deinit();
+    const rows = try alloc.dupe(PortableSeedEntry, parsed.value.entries);
+    defer alloc.free(rows);
+    const foreign_id = try encodeBase64(alloc, &@as([16]u8, @splat(9)));
+    defer alloc.free(foreign_id);
+    for (rows) |*row| {
+        const decoded = try decodeBase64Owned(alloc, row.key_base64);
+        defer alloc.free(decoded);
+        if (std.mem.eql(u8, decoded, "userinstance:alice")) {
+            row.value_base64 = foreign_id;
+            break;
+        }
+    } else return error.MissingInstance;
+    const inconsistent = try std.json.Stringify.valueAlloc(alloc, PortableSeed{ .generation = "seed-auth-7", .entries = rows }, .{});
+    defer alloc.free(inconsistent);
+    const rejected = try std.fs.path.join(alloc, &.{ root, "rejected-auth" });
+    defer alloc.free(rejected);
+    try std.testing.expectError(error.InvalidPortableAuthSeed, @import("../storage/hot_standby/seed_topology.zig").validatePortableAuthSeedBody(alloc, "seed-auth-7", inconsistent));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, materializePortableSeedToPath(alloc, rejected, "seed-auth-7", inconsistent));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, rejected, .{}));
 
     const wrong_target = try std.fs.path.join(alloc, &.{ root, "wrong-auth" });
     defer alloc.free(wrong_target);
@@ -1132,6 +1130,30 @@ test "usermgr.bind legacy API keys once and reject orphaned or reassigned record
         try txn.commit();
     }
     {
+        const old_seed = try users.iface().exportPortableSeed(a, "legacy");
+        defer a.free(old_seed);
+        const parsed = try portable_seed_contract.parse(a, "legacy", old_seed);
+        defer parsed.deinit();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        defer a.free(root);
+        const target = try std.fs.path.join(a, &.{ root, "auth" });
+        defer a.free(target);
+        try parsed.install(a, lsm_backend.BackendHandle, target);
+        var disk = try lsm_backend.BackendHandle.open(a, target, .{ .flush_threshold = 1 });
+        defer disk.close();
+        var restored = try disk.backend.runtimeNamespaceStore(a);
+        defer restored.deinit();
+        var restored_users = StorageUserStore.init(a, restored);
+        var restored_policies = StorageCasbinAdapter.init(a, restored);
+        var migrated = try user_manager.UserManager.init(a, restored_users.iface(), try user_manager.initDefaultEnforcer(a, restored_policies.iface()));
+        defer migrated.deinit();
+        var identity = try migrated.validateApiKey(id, key.key_secret);
+        defer identity.deinit(a);
+        try std.testing.expectEqual(owner.instance_id, migrated.api_keys.get(id).?.owner_instance.?);
+    }
+    {
         var upgraded = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
         defer upgraded.deinit();
         var identity = try upgraded.validateApiKey(id, key.key_secret);
@@ -1147,8 +1169,24 @@ test "usermgr.bind legacy API keys once and reject orphaned or reassigned record
     // Simulate a partial historical delete, then a different account using
     // the same name. Neither state may publish the prior credential.
     try std.testing.expect(try users.iface().deleteUser("reader"));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, users.iface().exportPortableSeed(a, "orphan"));
     try std.testing.expectError(error.InvalidApiKeyOwner, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
     owner.instance_id[0] ^= 1;
     try users.iface().saveUser(a, &owner);
+    try std.testing.expectError(error.InvalidPortableAuthSeed, users.iface().exportPortableSeed(a, "reassigned"));
     try std.testing.expectError(error.InvalidApiKeyOwner, user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface())));
+}
+
+test "usermgr.seed capture rejects malformed credentials and duplicate identities" {
+    const a = std.testing.allocator;
+    var identities = portable_seed_contract.Identities.init(a);
+    defer identities.deinit();
+    const ns = portable_seed_contract.users_namespace;
+    const id: [16]u8 = @splat(4);
+    try identities.observe(ns, "userinstance:reader", &id);
+    try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userinstance:other", &id));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userinstance:short", id[0..15]));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userinstance:zero", &@as([16]u8, @splat(0))));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "apikey:ci", "{\"key_id\":\"ci\",\"username\":\"reader\"}"));
+    try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userpass:reader", user_manager.deletion_marker));
 }

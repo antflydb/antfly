@@ -3329,6 +3329,48 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_standby_and_direct_restore_install_the_checked_auth_seed(self):
+        root = ROOT / "antfly/src"
+        standby = root / "storage/hot_standby"
+        adapter = (root / "usermgr/storage_adapter.zig").read_text()
+        direct = function_flow(adapter, "materializePortableSeedToPath")
+        live = function_flow(
+            (standby / "seed_materialization.zig").read_text(), "materialize"
+        )
+        for flow, admission, target in (
+            (
+                direct,
+                "portable_seed_contract.parse(alloc,expected_generation,artifact_json)",
+                "target_root",
+            ),
+            (
+                live,
+                "seed_topology.parseAuthArtifact(alloc,request.generation,artifact,artifact_json)",
+                "auth_root",
+            ),
+        ):
+            with self.subTest(target=target):
+                check = flow.index(admission)
+                self.assertIn(
+                    f"seed.install(alloc,lsm_backend.BackendHandle,{target})",
+                    flow[check:],
+                )
+                self.assertNotIn("beginBatch(", flow)
+        topology = (standby / "seed_topology.zig").read_text()
+        bound = function_flow(topology, "parseAuthArtifact")
+        self.assertLess(
+            bound.index("Sha256.hash(body,"), bound.index("auth_seed.parse(")
+        )
+        contract = (root / "usermgr/portable_seed_contract.zig").read_text()
+        self.assertIn(
+            "validateEntries(alloc,parsed.value.entries)",
+            function_flow(contract, "parse"),
+        )
+        capture = function_flow(adapter, "exportPortableSeedFromStores")
+        self.assertLess(
+            capture.index("identities.observe("), capture.index("identities.finish()")
+        )
+
     def test_derived_release_translates_errors_across_compiled_libraries(self):
         # The API and execution libraries can assign different numeric IDs
         # to error.Forbidden even when a single-module unit test passes.

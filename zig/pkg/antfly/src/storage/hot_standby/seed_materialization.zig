@@ -26,7 +26,6 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const raft_catalog = @import("../../raft/storage/catalog.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
 const generation_lifecycle = @import("antfly_local_sources").storage_db_generation_lifecycle;
-const backend_types = @import("antfly_local_sources").storage_backend_types;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const validation = @import("validation.zig");
 const topology_records = @import("antfly_local_sources").common_topology_records;
@@ -41,8 +40,6 @@ pub const max_topology_bytes = seed_topology.max_topology_bytes;
 pub const max_materialized_receipt_bytes: usize = 64 * 1024 * 1024;
 pub const max_files = seed_topology.max_files;
 pub const max_file_bytes = seed_topology.max_file_bytes;
-const auth_users_namespace: backend_types.Namespace = .{ .name = "usermgr_users" };
-const auth_casbin_namespace: backend_types.Namespace = .{ .name = "usermgr_casbin" };
 
 pub const PortableAuthSeedEntry = seed_topology.PortableAuthSeedEntry;
 pub const PortableAuthSeed = seed_topology.PortableAuthSeed;
@@ -143,11 +140,13 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     if (parsed.value.auth_artifact) |artifact| {
         const source = try std.fs.path.join(alloc, &.{ request.raw_generation_root, artifact.path });
         defer alloc.free(source);
-        const artifact_json = try readFileAlloc(io, alloc, source, @intCast(max_file_bytes));
+        const artifact_json = try readFileAlloc(io, alloc, source, @intCast(artifact.size_bytes));
         defer alloc.free(artifact_json);
         const auth_root = try std.fs.path.join(alloc, &.{ metadata_root, "auth" });
         defer alloc.free(auth_root);
-        try materializePortableAuthSeedToPath(alloc, auth_root, request.generation, artifact_json);
+        const seed = try seed_topology.parseAuthArtifact(alloc, request.generation, artifact, artifact_json);
+        defer seed.deinit();
+        try seed.install(alloc, lsm_backend.BackendHandle, auth_root);
     }
 
     const local_catalog_path = try std.fs.path.join(alloc, &.{ metadata_root, "local-metadata.json" });
@@ -648,52 +647,6 @@ pub fn validateTopology(
     const private = topology.private_provisioning;
     if (private) |projection| _ = try @import("../../data/private_provisioning.zig").validate(proof_alloc, topology.catalog.tables, topology.catalog.ranges, projection);
     return seed_topology.validate(alloc, io, raw_root, expected_generation, topology);
-}
-
-fn materializePortableAuthSeedToPath(
-    alloc: Allocator,
-    target_root: []const u8,
-    expected_generation: []const u8,
-    artifact_json: []const u8,
-) !void {
-    try validatePortableAuthSeedBody(alloc, expected_generation, artifact_json);
-    var parsed = std.json.parseFromSlice(PortableAuthSeed, alloc, artifact_json, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = false,
-    }) catch return error.InvalidPortableAuthSeed;
-    defer parsed.deinit();
-    var backend = try lsm_backend.BackendHandle.open(alloc, target_root, .{ .flush_threshold = 1 });
-    defer backend.close();
-    var store = try backend.backend.runtimeNamespaceStore(alloc);
-    defer store.deinit();
-    var batch = try store.beginBatch();
-    errdefer batch.abort();
-    for (parsed.value.entries) |entry| {
-        const namespace = if (std.mem.eql(u8, entry.namespace, auth_users_namespace.name.?))
-            auth_users_namespace
-        else if (std.mem.eql(u8, entry.namespace, auth_casbin_namespace.name.?))
-            auth_casbin_namespace
-        else
-            return error.InvalidPortableAuthSeed;
-        const key = decodeBase64Alloc(alloc, entry.key_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(key);
-        const value = decodeBase64Alloc(alloc, entry.value_base64) catch return error.InvalidPortableAuthSeed;
-        defer alloc.free(value);
-        try batch.put(namespace, key, value);
-    }
-    try batch.commit();
-}
-
-fn validatePortableAuthSeedBody(alloc: Allocator, expected_generation: []const u8, artifact_json: []const u8) !void {
-    return seed_topology.validatePortableAuthSeedBody(alloc, expected_generation, artifact_json);
-}
-
-fn decodeBase64Alloc(alloc: Allocator, raw: []const u8) ![]u8 {
-    const size = try std.base64.standard.Decoder.calcSizeForSlice(raw);
-    const out = try alloc.alloc(u8, size);
-    errdefer alloc.free(out);
-    try std.base64.standard.Decoder.decode(out, raw);
-    return out;
 }
 
 fn validateMaterializeRequest(request: MaterializeRequest) !void {
