@@ -1471,12 +1471,35 @@ def _submit_ddl_when_admitted(session, base, statement):
 )
 @pytest.mark.usefixtures("policy_credentials")
 def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_cluster):
+    _exercise_foreign_key_drain(three_by_three_backup_cluster)
+
+
+@pytest.fixture
+def without_quepaxa_transfer_keys(monkeypatch):
+    monkeypatch.delenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", raising=False)
+    monkeypatch.delenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", raising=False)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        backups._quepaxa_backend(
+            auth_enabled=True, repair_placements=True, default_shards_per_table=1
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.usefixtures("policy_credentials", "without_quepaxa_transfer_keys")
+def test_drain_rejects_unprotected_foreign_key_transfer(three_by_three_backup_cluster):
+    _exercise_foreign_key_drain(three_by_three_backup_cluster, expect_refusal=True)
+
+
+def _exercise_foreign_key_drain(cluster, *, expect_refusal=False):
     from test_scaling import (
         _metadata_mutation_once,
         _retry_metadata_mutation_until_admitted,
     )
 
-    cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     base = cluster.data_api_urls[0]
@@ -1576,6 +1599,30 @@ def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_clust
                     json_body={"type": "remove", "reason": "e2e"},
                 )
             )
+            if expect_refusal:
+                message = "QuePaxa voter replacement deferred err=ApplicationDecoderUnavailable"
+                assert wait_until(
+                    lambda: any(
+                        message in path.read_text(errors="replace")
+                        for path in cluster.metadata_log_paths
+                    ),
+                    timeout_s=45,
+                ), cluster.debug_logs()
+                assert voters() == original_nodes
+                progress = requests.get(
+                    cluster.metadata_admin_urls[0] + shutdown,
+                    headers=internal_service_headers(),
+                    timeout=5,
+                )
+                assert progress.ok and not progress.json()["safe_to_terminate"], (
+                    progress.text
+                )
+                visible = query(base, f"SELECT id, parent_id FROM {child} ORDER BY id")
+                assert visible.ok and visible.json()["rows"] == [["1", "7"]], (
+                    visible.text
+                )
+                return
+
             survivors = original_nodes - {draining} | {replacement}
 
             def drained():
