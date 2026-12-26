@@ -133,11 +133,11 @@ function reviewControls(side, original, page, version, pipeline) {
     message.textContent = "";
   });
   const verification = document.createElement("div");
-  const candidates = pipeline ? [pipeline] : ["v2", "v3", "v3_preserved"];
+  const candidates = globalThis.grepsteinReviewGenerations || [];
   let loadID = 0;
   for (const name of candidates) {
-    if (name !== "v2" && name !== "v3" && name !== "v3_preserved") continue;
-    const suffix = "&pipeline=" + name;
+    if (pipeline && pipeline !== name) continue;
+    const suffix = "&pipeline=" + encodeURIComponent(name);
     button(side, "Review full " + name + " transcript", async () => {
       const id = ++loadID;
       verification.replaceChildren();
@@ -162,6 +162,9 @@ function reviewControls(side, original, page, version, pipeline) {
       const changed = () => edit && edit.value !== original;
       if (receipt.reason === "unverified_text_layer") {
         help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
+      }
+      if (receipt.reason === "footer_only") {
+        help.textContent += " Only the footer was found. Check the whole image for signs, labels and handwriting. If the footer is the only readable text, a matching footer is a complete transcript. Keep photo descriptions separate.";
       }
       if (receipt.change === "literal_comparison_unsupported") {
         help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";

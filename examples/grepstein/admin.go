@@ -168,7 +168,8 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /{$}", serveAdminPage)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
-		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n", explorerJS, "\n", reviewJS)
+		fmt.Fprint(w, "globalThis.grepsteinAdmin=true;\n")
+		writeReviewerScripts(w)
 	})
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -264,6 +265,9 @@ var publicationActions = []string{"attach", "validate", "promote", "restore"}
 
 func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, error) {
 	c := o.collection
+	if !write && cmd.Action == "review-page" && !reviewPipeline(cmd.Pipeline) {
+		return nil, reviewInputError("Select the generation from your review queue. Transcript review is available for " + strings.Join(reviewGenerations, ", ") + ".")
+	}
 	if cmd.Pipeline != "" && !slices.Contains(pdfGenerations, cmd.Pipeline) {
 		return nil, errOperation
 	}
@@ -375,9 +379,6 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 			// Open the exact sealed page from the private qualification queue
 			// without scanning unrelated records or running inference.
 			page, err := strconv.Atoi(cmd.Page)
-			if !reviewPipeline(cmd.Pipeline) {
-				return nil, reviewInputError("Select a generation that supports transcript review.")
-			}
 			if !validDocumentID(cmd.ID) || strings.TrimSpace(cmd.ID) == "" {
 				return nil, reviewInputError("Enter the full Document ID from the review queue.")
 			}

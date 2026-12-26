@@ -1895,10 +1895,17 @@ or partial OCR. Machine quality counts remain visible. A missing journal,
 stale or revoked decision cannot clear a flag. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
-To open a private qualification queue entry, select its generation,
-enter the document ID and original page, then choose **Open review page**.
+To open a private qualification queue entry, select its generation
+(`v2`, `v3` or `v3_preserved`), enter the document ID and original page,
+then choose **Open review page**. You can compare against `v1`, but
+whole-page verification is unavailable for that baseline.
 This works even for a machine-accepted page that differs from a frozen
 reading. Load the current transcript before acting on an older queue.
+
+For a `footer_only` photo, check the stamp and look for other readable
+text anywhere on the page, including labels, signs and handwriting.
+If only the stamp is legible, the matching stamp is a complete transcript.
+Keep visual descriptions in the separate caption.
 
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only

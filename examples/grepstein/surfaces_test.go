@@ -297,7 +297,7 @@ func TestWebAssets(t *testing.T) {
 	}
 	for _, path := range []string{"/", "/explorer.js"} {
 		w := callSurface(h, "GET", path, "")
-		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "Graph evidence</option>", "Extracted relationships"} {
+		for _, private := range []string{"X-Grepstein-Reviewer", "/api/reviews", "/api/operations", "Reviewer token", "grepsteinReviewGenerations", "Graph evidence</option>", "Extracted relationships"} {
 			if strings.Contains(w.Body.String(), private) {
 				t.Fatal(path, private)
 			}
@@ -1032,11 +1032,20 @@ func TestOpenQualifiedReviewPage(t *testing.T) {
 	}
 }
 
+func TestReviewerScriptsShareVerificationScope(t *testing.T) {
+	var scripts bytes.Buffer
+	writeReviewerScripts(&scripts)
+	if !strings.HasPrefix(scripts.String(), `globalThis.grepsteinReviewGenerations=["v2","v3","v3_preserved"];`) {
+		t.Fatal("wrong transcript review scope")
+	}
+}
+
 func TestReviewPageReportsMissingInputPrivately(t *testing.T) {
 	for _, tc := range []struct{ query, want string }{
 		{"pipeline=v3_preserved&id=private.doc&page=", "original PDF page number"},
 		{"pipeline=v3_preserved&id=&page=1", "full Document ID"},
-		{"pipeline=v1&id=private.doc&page=1", "generation"},
+		{"pipeline=v1&id=private.doc&page=1", "v2, v3, v3_preserved"},
+		{"pipeline=unknown&id=private.doc&page=1", "v2, v3, v3_preserved"},
 	} {
 		req := httptest.NewRequest("GET", "/api/operations?action=review-page&"+tc.query, nil)
 		for _, signed := range []bool{false, true} {
