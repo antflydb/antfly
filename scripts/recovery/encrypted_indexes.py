@@ -500,11 +500,7 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
 
 
-@_stable_index_scan
-def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
-    """Authenticate each graph against the selected placement's writer role."""
-    filename = "leann.replica" if replicated else "leann.store"
-    role = LEANN_FILES[filename]
+def _leann_paths(primary, name, filename):
     paths = [
         path
         for path in primary.rglob("indexes/*/leann.*")
@@ -517,6 +513,43 @@ def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
     for path in paths:
         if path.name != filename:
             raise ValueError(f"unexpected LEANN writer role: {path}")
+    return paths
+
+
+def verify_leann_inventory(primaries, copies, name, *, replicated):
+    """Reconcile live and repair graphs against their owning envelopes."""
+    filename = "leann.replica" if replicated else "leann.store"
+    expected = {
+        path: primary / "directory.key"
+        for primary in primaries
+        for path in _leann_paths(primary, name, filename)
+    }
+    if not expected:
+        raise ValueError("no LEANN primary supplied")
+    for row in copies:
+        if "disposition" in row or row.get("index_name") != name:
+            continue
+        if row.get("kind") != "leann_graph":
+            continue
+        path = Path(row["path"])
+        if expected.pop(path, None) != Path(row["envelope"]):
+            raise ValueError(f"unexpected LEANN graph or envelope: {path}")
+        _require_fields(
+            row,
+            path,
+            format="directory_index_artifact",
+            artifact_id=LEANN_FILES[filename],
+        )
+    if expected:
+        raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
+
+
+@_stable_index_scan
+def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
+    """Authenticate each graph against the selected placement's writer role."""
+    filename = "leann.replica" if replicated else "leann.store"
+    role = LEANN_FILES[filename]
+    for path in _leann_paths(primary, name, filename):
         report = _verify_index_file(
             binary,
             primary,

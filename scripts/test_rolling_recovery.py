@@ -2561,3 +2561,112 @@ def test_raft_restart_replays_surviving_quorum(fault):
             require_raft_catalog_restart(evidence, cluster, nodes, 3, 50)
     else:
         assert require_raft_catalog_restart(evidence, cluster, nodes, 3, 50) == 65
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wal",
+        "snapshot",
+        "symlink",
+        "missing",
+        "changed",
+        "unlisted",
+        "other_disk",
+        "key",
+        "lock",
+    ],
+)
+def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
+    from recovery.generations import current_generations
+    from recovery.quepaxa import Shard
+
+    catalog = "ce" * 32
+    shard = Shard(42, 2, 2)
+    prior = Shard(42, 2, 1)
+    live = tmp_path / shard.wal_path(42, 1, 2) / "directory.key"
+    retired = (tmp_path / prior.wal_path(42, 1, 1)).parent
+    disk = tmp_path / "other" if fault == "other_disk" else tmp_path
+    archive = disk / "quepaxa-history-archives" / catalog / "42-1"
+    manifest = archive / "archive.v1.json"
+    sealed = archive / "wal/directory.key"
+    retired.mkdir(parents=True)
+    (retired / ("quepaxa-genesis-v1-" + "f" * 64)).touch()
+    (retired / "quepaxa-serving.v1").touch()
+
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+
+    active = dict(
+        ref="active",
+        format="directory_key",
+        path=str(live),
+        owner=shard.wal_owner(1, catalog),
+        sha256=write(live, b"active"),
+    )
+    history = dict(
+        ref="history",
+        format="directory_key",
+        path=str(sealed),
+        owner=prior.history_owner(1, catalog),
+        sha256=write(sealed, b"history"),
+        quepaxa_history=dict(
+            manifest_sha256=write(manifest, b"manifest"),
+            node=1,
+            voters=3,
+            compacted=False,
+            ready=dict(
+                group=42,
+                predecessor_epoch=1,
+                plan_digest=[17] * 32,
+                cut=dict(index=33, hash=[37] * 32),
+            ),
+        ),
+    )
+    rows = [active] if fault == "missing" else [active, history]
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory="inventory.json",
+        inventory_sha256=write(
+            tmp_path / "inventory.json",
+            json.dumps(dict(version=1, copies=rows)).encode(),
+        ),
+    )
+    files = RestartFiles(tmp_path, [scope])
+    index = {
+        "key": [
+            dict(
+                cluster="primary",
+                voter="1",
+                scope_id="local",
+                ref="active",
+                envelope_sha256=active["sha256"],
+            )
+        ]
+    }
+
+    def check():
+        return files.check("primary", ["1"], index)
+
+    if fault not in ("missing", "other_disk"):
+        observed = check()
+        if fault == "wal":
+            (retired / "wal").mkdir()
+        elif fault == "snapshot":
+            (retired / "quepaxa-handoff-archive.v1").touch()
+        elif fault == "symlink":
+            (retired / "quepaxa-applied.v1").symlink_to(manifest)
+        elif fault == "lock":
+            (retired / "quepaxa-applied.lock").write_bytes(b"unexpected")
+        elif fault == "key":
+            sealed.write_bytes(b"changed")
+        elif fault == "changed":
+            manifest.write_bytes(b"changed")
+        else:
+            (retired.parent / "node-1-quepaxa-epoch-3").mkdir()
+        assert not current_generations(observed)
+    with pytest.raises(ValueError, match="QuePaxa|restart file"):
+        check()

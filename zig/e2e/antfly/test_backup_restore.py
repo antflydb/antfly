@@ -124,6 +124,7 @@ with pytest.MonkeyPatch.context() as patch:
         verify_index_lsm,
         verify_index_repair,
         verify_leann_files,
+        verify_leann_inventory,
         verify_text_inventory,
         verify_text_segments,
     )
@@ -203,6 +204,27 @@ def _retain_quepaxa_archives(cluster, pins):
     return saved
 
 
+def _archive_pin(cluster, nodes, ready, node, path, digest):
+    manifest = json.loads(path.read_bytes())
+    config = manifest["config"]
+    assert set(config["members"]) == nodes
+    assert config["node"] == node
+    pin = dict(
+        node=node,
+        voters=len(nodes),
+        ready=ready,
+        manifest_sha256=digest,
+        compacted="snapshot" in manifest,
+    )
+    package = manifest.get("snapshot") or manifest.get("handoff")
+    if package:
+        pin.update(
+            snapshot_index=package["index"],
+            transfer_scope=cluster.process_env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"],
+        )
+    return config["application"], pin
+
+
 def _audit_quepaxa_archives(cluster, histories, ring, *, retained=None):
     """Replay every sealed predecessor together against the observed activations."""
     scope = cluster.catalog_incarnation.encode().hex()
@@ -234,32 +256,12 @@ def _audit_quepaxa_archives(cluster, histories, ring, *, retained=None):
         donors.extend(("retained", node, pin) for node, pin in saved.items())
         for role, node, (root, path, digest) in donors:
             ref = f"{role}-{ready['group']}-{ready['predecessor_epoch']}-{node}"
-            manifest = json.loads(path.read_bytes())
-            config = manifest["config"]
-            assert set(config["members"]) == nodes
-            assert config["node"] == node
-            pin = dict(
-                node=node,
-                voters=len(nodes),
-                ready=ready,
-                manifest_sha256=digest,
-                compacted="snapshot" in manifest,
-            )
-            package = manifest.get("snapshot") or manifest.get("handoff")
-            if package:
-                pin.update(
-                    snapshot_index=package["index"],
-                    transfer_scope=cluster.process_env[
-                        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
-                    ],
-                )
-            inventory = collect_archive(
-                root, node, scope, config["application"], pin, ref=ref
-            )
+            application, pin = _archive_pin(cluster, nodes, ready, node, path, digest)
+            inventory = collect_archive(root, node, scope, application, pin, ref=ref)
             copies.extend(inventory["copies"])
-            placements.append((root, config["application"], "WAL", pin))
+            placements.append((root, application, "WAL", pin))
             archives.append(path.parent)
-            if package:
+            if "snapshot_index" in pin:
                 packages.add(ref)
 
     base = cluster.root / "sealed-history.json"
@@ -8724,7 +8726,7 @@ def test_encrypted_quepaxa_generated_replacement(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.parametrize("chunked", [False, True], ids=["generated", "chunked"])
+@pytest.mark.parametrize("kind", ["generated", "chunked", "leann"])
 @pytest.mark.parametrize(
     "backend",
     [
@@ -8739,14 +8741,15 @@ def test_encrypted_quepaxa_generated_replacement(
     ],
 )
 def test_encrypted_vector_lost_volume(
-    request, monkeypatch, rate_limited_openai_embedder, backend, chunked
+    request, monkeypatch, rate_limited_openai_embedder, backend, kind
 ):
     _run_vector_replacement(
         request,
         monkeypatch,
         rate_limited_openai_embedder,
         backend,
-        chunked,
+        chunked=kind == "chunked",
+        leann=kind == "leann",
         outage=True,
         lose_volume=True,
     )
@@ -8789,6 +8792,7 @@ def _run_vector_replacement(
     chunked,
     outage,
     *,
+    leann=False,
     lose_volume=False,
     chained=False,
 ):
@@ -8844,7 +8848,14 @@ def _run_vector_replacement(
             with requests.Session() as session:
                 session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
                 cut = _replace_vector_voter(
-                    cluster, session, provider, chunked, outage, disks, chained=chained
+                    cluster,
+                    session,
+                    provider,
+                    chunked,
+                    outage,
+                    disks,
+                    chained=chained,
+                    leann=leann,
                 )
         finally:
             cluster.stop()
@@ -8929,12 +8940,21 @@ def _restart_pending_handoff(
 
 
 def _replace_vector_voter(
-    cluster, session, provider, chunked, outage, disks, *, chained
+    cluster, session, provider, chunked, outage, disks, *, chained, leann
 ):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     table = f"vectors_{time.time_ns()}"
-    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    definition = {"num_shards": 1}
+    if leann:
+        from test_index_lifecycle import (
+            _leann_doc,
+            _leann_index_definition,
+            _leann_vector,
+        )
+
+        definition["indexes"] = {"profiles": _leann_index_definition()}
+    _create_cluster_table_when_admitted(cluster, session, table, definition)
     topology = wait_until(
         lambda: cluster.fully_replicated_topology(
             table, shard_count=1, replica_count=3
@@ -8958,7 +8978,8 @@ def _replace_vector_voter(
     outgoing = max(original)
     successors = original - {outgoing} | {incoming}
     writer = cluster.data_api_urls[incoming - 4]
-    _create_generated_index(session, writer, table, provider, chunked=chunked)
+    if not leann:
+        _create_generated_index(session, writer, table, provider, chunked=chunked)
     keys = (secrets.token_hex(24), secrets.token_hex(24))
     docs = {
         key: {"content": (word + " body ") * 5 + word + " tail"}
@@ -8978,6 +8999,22 @@ def _replace_vector_voter(
         ("generated", [0.0, 1.0, 0.0], keys[1]),
     ]
 
+    if leann:
+        provider.deny_requests()
+        profile_keys = [secrets.token_hex(24) for _ in range(300)]
+        result = _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
+                key: _leann_doc("profiles", i) for i, key in enumerate(profile_keys)
+            },
+            sync_level="full_index",
+            timeout_s=60,
+        )
+        assert result is not None and result["inserted"] == len(profile_keys)
+        probes = [("profiles", _leann_vector(i), profile_keys[i]) for i in (7, 299)]
+
     def check(voters, expected):
         apis = [cluster.data_api_urls[n - 4] for n in voters]
         _assert_local_rows_at(
@@ -8988,6 +9025,17 @@ def _replace_vector_voter(
             expected,
         )
         _check_vector_probes(cluster, session, table, probes, apis=apis)
+        if leann:
+            filename = (
+                "leann.replica" if cluster.backend == "quepaxa" else "leann.store"
+            )
+            for node in voters:
+                primary = (
+                    cluster.data_volumes[node - 4]
+                    / f"data-{node}-replicas/group-{group}/table-db"
+                )
+                path = primary / "indexes" / "profiles" / filename
+                assert wait_until(path.is_file, timeout_s=30), cluster.debug_logs()
         if graph:
             _assert_document_terms(
                 cluster, session, table, [n - 4 for n in voters], terms, expected
@@ -9009,13 +9057,18 @@ def _replace_vector_voter(
     chunks = check(original, docs)
     provider.deny_requests()
     cut = provider.stats()
-    assert cut["successful_requests"] > 0
+    assert (cut["successful_requests"] > 0) == (not leann)
     ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
     )
     markers = _retained_row_markers(dict(enumerate(keys)))
     for row in docs.values():
         markers.extend(_retained_row_markers(row))
+
+    if leann:
+        for _, vector, key in probes:
+            markers.extend(embedded_markers(key.encode()))
+            markers.extend(embedded_markers(struct.pack("<8f", *vector)))
 
     def audit(node):
         replica = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
@@ -9027,6 +9080,17 @@ def _replace_vector_voter(
             node_ring = cluster.voter_primary_keyrings.get(node, ring)
             verify_graph_files(cluster.cli_binary, primary, owner, node_ring)
             verify_text_segments(cluster.cli_binary, primary, owner, node_ring)
+        if leann:
+            verify_leann_files(
+                cluster.cli_binary,
+                primary,
+                owner,
+                cluster.voter_primary_keyrings.get(node, ring),
+                "profiles",
+                replicated=cluster.backend == "quepaxa",
+            )
+            _assert_markers_absent(replica, markers)
+            return []
         pending = verify_dense_postings(
             cluster.cli_binary,
             primary,
@@ -9326,7 +9390,13 @@ def _replace_vector_voter(
                 raft_key_ids=raft_ids,
             )
             lost_scope = _lose_voter_volume(
-                cluster, outgoing, disks[outgoing], stores, directories, graph=graph
+                cluster,
+                outgoing,
+                disks[outgoing],
+                stores,
+                directories,
+                graph=graph,
+                leann=leann,
             )
     if not outage or cluster.backend == "raft":
         response = requests.put(
@@ -9412,41 +9482,61 @@ def _replace_vector_voter(
     if disks:
         assert not cluster.data_volumes[outgoing - 4].exists()
         assert provider.stats() == cut
-        # Exercise new inference only for a deliberate source update. Swap
-        # the ranking to distinguish the recovered cut from the new one.
-        provider.allow_all_requests()
-        docs = {
-            key: {"content": (word + " revised ") * 5 + word + " end"}
-            for key, word in zip(keys, ("beta", "alpha"), strict=True)
-        }
-        if graph:
-            # Keep the old target readable to distinguish removal of its
-            # reverse edge from disappearance of the destination row.
-            docs[keys[0]]["parent_id"] = new_target
-            for key, term in zip(keys, terms[3:], strict=True):
-                docs[key]["title"] = term
-        probes = [
-            ("generated", [1.0, 0.0, 0.0], keys[1]),
-            ("generated", [0.0, 1.0, 0.0], keys[0]),
-        ]
-        result = _batch_cluster_docs_when_writable(
-            cluster,
-            session,
-            table,
-            inserts=docs,
-            api_url=writer,
-            offline_data=offline,
-            sync_level="full_index",
-            timeout_s=60,
-        )
-        assert result is not None and result["inserted"] == len(docs)
-        updated = check(majority, docs | fresh)
-        if chunked:
-            assert updated != chunks
-        provider.deny_requests()
-        previous = cut
-        cut = provider.stats()
-        assert cut["successful_requests"] > previous["successful_requests"]
+        if leann:
+            # Replace a graph member on the new majority. Both the offline
+            # survivor and the rewrapped voters must learn the new winner.
+            winner = secrets.token_hex(24)
+            result = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={winner: _leann_doc("profiles", 7)},
+                deletes=(profile_keys[7],),
+                api_url=writer,
+                offline_data=offline,
+                sync_level="full_index",
+                timeout_s=60,
+            )
+            assert result is not None and result["inserted"] == 1
+            probes[0] = ("profiles", _leann_vector(7), winner)
+            markers.extend(embedded_markers(winner.encode()))
+            updated = check(majority, docs | fresh)
+        else:
+            # Exercise new inference only for a deliberate source update. Swap
+            # the ranking to distinguish the recovered cut from the new one.
+            provider.allow_all_requests()
+            docs = {
+                key: {"content": (word + " revised ") * 5 + word + " end"}
+                for key, word in zip(keys, ("beta", "alpha"), strict=True)
+            }
+            if graph:
+                # Keep the old target readable to distinguish removal of its
+                # reverse edge from disappearance of the destination row.
+                docs[keys[0]]["parent_id"] = new_target
+                for key, term in zip(keys, terms[3:], strict=True):
+                    docs[key]["title"] = term
+            probes = [
+                ("generated", [1.0, 0.0, 0.0], keys[1]),
+                ("generated", [0.0, 1.0, 0.0], keys[0]),
+            ]
+            result = _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=docs,
+                api_url=writer,
+                offline_data=offline,
+                sync_level="full_index",
+                timeout_s=60,
+            )
+            assert result is not None and result["inserted"] == len(docs)
+            updated = check(majority, docs | fresh)
+            if chunked:
+                assert updated != chunks
+            provider.deny_requests()
+            previous = cut
+            cut = provider.stats()
+            assert cut["successful_requests"] > previous["successful_requests"]
         for row in docs.values():
             markers.extend(_retained_row_markers(row))
         markers.extend(_retained_row_markers(fresh[new_target]))
@@ -9502,8 +9592,12 @@ def _replace_vector_voter(
                 )
             inventories.append(json.loads(inspect("--inventory-profile", "rotated")))
         cold_plan = _audit_replacement_primaries(
-            cluster, inventories, successor, lost_scope, graph=graph
+            cluster, inventories, successor, lost_scope, graph=graph, leann=leann
         )
+        if cluster.backend == "quepaxa":
+            full_audit = _audit_quepaxa_replacement(
+                cluster, successors, group, successor, cold_plan, original, activation
+            )
         cluster.restart_crashed_nodes(
             metadata=False, indices=[n - 4 for n in successors]
         )
@@ -9515,13 +9609,29 @@ def _replace_vector_voter(
             assert provider.stats() == cut
             assert not cluster.data_volumes[outgoing - 4].exists()
 
+        rolling = (table, topology, docs | fresh, admitted, verify_replacement)
+        if cluster.backend == "quepaxa":
+            # Verify the full live consensus roster before clearing the
+            # separate primary-only rotation plan.
+            _roll_audited_voters(
+                cluster,
+                table,
+                topology,
+                docs | fresh,
+                *full_audit,
+                ["data", "data_snapshot", "metadata", "replacement", "wal"],
+                verify_replacement,
+                voters=successors,
+                admitted=admitted,
+            )
+            rolling = None
         _verify_rotated_recovery(
             cluster,
             cold_plan,
             successor,
             successors,
             lost_scope,
-            rolling=(table, topology, docs | fresh, admitted, verify_replacement),
+            rolling=rolling,
         )
         if cluster.backend == "quepaxa":
             assert (
@@ -9713,7 +9823,9 @@ def _audit_rotated_copies(
     return manifest, report
 
 
-def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *, graph):
+def _audit_replacement_primaries(
+    cluster, inventories, successor, lost_scope, *, graph, leann
+):
     """Reconcile all three new primary inventories, excluding the lost disk."""
     assert len(inventories) == 3
     copies = [row for inventory in inventories for row in inventory["copies"]]
@@ -9725,11 +9837,18 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
         if Path(row["path"]).parent.name != "change_journal"
     ]
     assert len(set(roots)) == 6
-    assert {
-        Path(row["envelope"]).parent
-        for row in copies
-        if row["format"] == "directory_index_control"
-    } == {root for root in roots if root.name == "table-db"}
+    primaries = {root for root in roots if root.name == "table-db"}
+    if leann:
+        # LEANN stores a graph artifact without a dense posting WAL.
+        verify_leann_inventory(
+            primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
+        )
+    else:
+        assert {
+            Path(row["envelope"]).parent
+            for row in copies
+            if row["format"] == "directory_index_control"
+        } == primaries
     if graph:
         for inventory in inventories:
             _assert_graph_and_text_inventory(inventory["copies"])
@@ -9747,6 +9866,97 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
         range(len(copies))
     )
     return _prepare_rotated_recovery(cluster, copies, roots, successor)
+
+
+def _audit_quepaxa_replacement(
+    cluster, successors, group, successor, primary_plan, original, activation
+):
+    """Pin the epoch-two WAL and projections alongside the rewrapped primaries."""
+    root = cluster.root
+    profiles = root / "replacement-profiles.json"
+    profiles.write_text(
+        json.dumps(
+            {
+                "PRIMARY": {"keyring": str(successor)},
+                **{
+                    role: {
+                        "keyring": cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
+                    }
+                    for role in ("WAL", "DATA")
+                },
+            }
+        )
+    )
+    voters = []
+    placements = []
+    for node in sorted(successors):
+        disk = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+        identity = (disk / "root_identity.checkpoint").read_bytes()[12:28].hex()
+        wal = disk / QuePaxaShard.wal_path(group, node, 2)
+        placements.append(
+            (disk, QuePaxaShard(group, _quepaxa_application(wal, group), 2))
+        )
+        voters.append((str(node), disk, identity, "WAL", "DATA", "PRIMARY"))
+    archives = _pin_quepaxa_archives(cluster, successors, activation)
+    assert archives and archives.keys() <= original
+    histories = []
+    for node, (disk, path, digest) in archives.items():
+        application, pin = _archive_pin(
+            cluster, original, activation, node, path, digest
+        )
+        histories.append((disk, application, "WAL", pin))
+    inventory = quepaxa_inventory.collect(
+        cluster.catalog_incarnation,
+        sorted(successors),
+        (),
+        voters,
+        disk_shards=placements,
+        histories=histories,
+        antfly=Path(cluster.cli_binary),
+        keyring_profiles=profiles,
+    )
+    base = root / "replacement-live.json"
+    base.write_text(json.dumps(inventory))
+    roots = [v[1] for v in voters]
+    primary = json.loads(primary_plan.read_bytes())
+    (prior,) = primary["fleet_retiring_keys"]
+    (scope,) = primary["scopes"]
+    rotated = json.loads((root / scope["inventory"]).read_bytes())
+
+    def envelopes(rows):
+        return {
+            row["path"]: (row["owner"], row["sha256"])
+            for row in rows
+            if row["format"] == "directory_key"
+        }
+
+    assert (
+        envelopes(rotated["copies"]).items() <= envelopes(inventory["copies"]).items()
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+            base,
+            "--antfly",
+            cluster.cli_binary,
+            "--keyring-profiles",
+            profiles,
+            "--require-key-descriptors",
+            "--retiring-key",
+            prior,
+            *(arg for disk in roots for arg in ("--directory-envelope-root", disk)),
+        ],
+        env=cluster.process_env,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, (result.stderr, result.stdout[:1024])
+    report = json.loads(result.stdout)
+    _check_voter_fleet(base, roots, report, [prior], 0)
+    settings = json.loads((root / "replacement-live-plan.json").read_bytes())
+    return settings, {row["ref"]: row for row in report["copies"]}, profiles
 
 
 def _prepare_rotated_recovery(cluster, copies, roots, successor):
@@ -17015,6 +17225,8 @@ def _roll_audited_voters(
     approved,
     check_index=None,
     *,
+    voters=None,
+    admitted=None,
     expected_snapshot_key=None,
 ):
     root = cluster.root
@@ -17028,8 +17240,11 @@ def _roll_audited_voters(
         assert snapshot_voters
     roles = json.loads(profiles.read_bytes())
     roster, recovered, stores = [], [], {}
-    for node in cluster.data_node_ids:
-        disk = root / f"data-{node}-replicas"
+    for node in cluster.data_node_ids if voters is None else sorted(voters):
+        disk = (
+            cluster.data_volumes[cluster.data_node_ids.index(node)]
+            / f"data-{node}-replicas"
+        )
         member = dict(
             cluster=cluster.catalog_incarnation,
             voter=str(node),
@@ -17041,6 +17256,8 @@ def _roll_audited_voters(
         for item in copies:
             path = Path(item["path"])
             if item["format"] != "directory_key" or not path.is_relative_to(disk):
+                continue
+            if "quepaxa_history" in item:
                 continue
             ref = item["ref"]
             receipt = receipts[ref]
@@ -17081,6 +17298,13 @@ def _roll_audited_voters(
         fleet_retiring_keys=scope["retiring_keys"],
         voter_recovery=dict(roster=roster, path=recovery.name),
     )
+    retained = [
+        item["ref"]
+        for item in copies
+        if "quepaxa_history" in item and item["format"] == "directory_key"
+    ]
+    if retained:
+        settings["voter_recovery"]["retained_directories"] = {scope["id"]: retained}
     checkpoint = _roll_recovered_voters(
         cluster,
         table,
@@ -17097,6 +17321,7 @@ def _roll_audited_voters(
         check_index=check_index,
         expected_snapshot_key=expected_snapshot_key,
         snapshot_voters=snapshot_voters,
+        admitted=admitted,
     )
     result = subprocess.run(
         [
@@ -17163,7 +17388,7 @@ def _roll_audited_voters(
         if owner.startswith(("antfly/data-raft/wal/", "quepaxa-wal/"))
     )
     del member["stores"][wal]
-    roster["retained_directories"] = {member["scope_id"]: [wal]}
+    roster["retained_directories"] = {member["scope_id"]: [*retained, wal]}
     report = json.loads(recovery.read_bytes())
     (receipt,) = (row for row in report["voters"] if row["voter"] == member["voter"])
     del receipt["stores"][wal]
@@ -20106,7 +20331,9 @@ def _reopen_before_volume_loss(cluster, node):
     cluster.restart_crashed_nodes(metadata=False, indices=[index])
 
 
-def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False):
+def _lose_voter_volume(
+    cluster, node, disk, stores, directories, *, graph=False, leann=False
+):
     """Pin the stopped disk inventory. Losing access never proves retirement."""
     home = cluster.data_volumes[node - 4]
     replica = home / f"data-{node}-replicas"
@@ -20150,6 +20377,10 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
     indexes.finish()
     if graph:
         _assert_graph_and_text_inventory(copies)
+    if leann:
+        verify_leann_inventory(
+            primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
+        )
     assert directory_envelope_members(replica, track_payloads=True) == before
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 

@@ -883,6 +883,32 @@ def test_retained_extent_requires_approved_historical_control(
     assert row["committed_bytes"] == 54 and "control_ref" not in row
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
+    from recovery.encrypted_indexes import verify_leann_inventory
+
+    primary = tmp_path / "table-db"
+    filename = "leann.replica" if replicated else "leann.store"
+    copies = []
+    for root in (primary, primary / ".repair-shadow-12-2"):
+        graph = root / "indexes/profiles" / filename
+        graph.parent.mkdir(parents=True)
+        graph.touch()
+        copies.append(
+            dict(
+                format="directory_index_artifact",
+                kind="leann_graph",
+                index_name="profiles",
+                path=str(graph),
+                envelope=str(primary / "directory.key"),
+                artifact_id=int(replicated),
+            )
+        )
+    verify_leann_inventory([primary], copies, "profiles", replicated=replicated)
+    with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
+        verify_leann_inventory([primary], copies[:1], "profiles", replicated=replicated)
+
+
 def test_native_leann_graph_inventory(tmp_path, capsys):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
@@ -939,7 +965,11 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
                 "sync_level": "full_index",
             }
         )
-    from recovery.encrypted_indexes import verify_graph_files, verify_leann_files
+    from recovery.encrypted_indexes import (
+        verify_graph_files,
+        verify_leann_files,
+        verify_leann_inventory,
+    )
 
     verify_graph_files(binary, primary, "primary", ring)
     (graph,) = primary.rglob("leann.store")
@@ -980,6 +1010,15 @@ def test_native_leann_graph_inventory(tmp_path, capsys):
     (member,) = [row for row in copies if row.get("kind") == "leann_graph"]
     assert Path(member["path"]) == graph
     assert member["artifact_id"] == 0 and member["index_name"] == "profiles"
+    verify_leann_inventory([primary], copies, "profiles", replicated=False)
+    for invalid in (
+        [],
+        [member, member],
+        [dict(member, envelope="wrong")],
+        [dict(member, artifact_id=1)],
+    ):
+        with pytest.raises(ValueError):
+            verify_leann_inventory([primary], invalid, "profiles", replicated=False)
     profiles = root / "profiles.json"
     profiles.write_text(json.dumps(dict(current=dict(keyring=str(ring)))))
     source = root / "inventory.json"

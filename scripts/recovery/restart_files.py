@@ -24,7 +24,12 @@ from .authority import pin_file, read_bytes
 from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
 from .generations import ReservedDirectories, current_generations, path_absent
 from .key_dependency import validate_wal_owner
-from .quepaxa import applied_checkpoint, parse_consensus_owner, require_install_claim
+from .quepaxa import (
+    Shard,
+    applied_checkpoint,
+    parse_consensus_owner,
+    require_install_claim,
+)
 from .quepaxa_journals import (
     SELECTOR_NAME,
     SNAPSHOT_NAME,
@@ -56,7 +61,66 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
             raise ValueError("unlisted Raft restart snapshot")
 
 
-def _check_quepaxa_group(directory, roots, observed):
+def _sealed_predecessor(root, owner, histories, expect):
+    """A sealed WAL on a different disk cannot account for this directory."""
+    incarnation, app, group, epoch, node, _ = parse_consensus_owner(owner)
+    if epoch == 1:
+        return None
+    prior = Shard(group, app, epoch - 1)
+    disk = root.parent.parent
+    folder = disk / "quepaxa-history-archives" / incarnation / f"{group}-{prior.epoch}"
+    key = folder / "wal/directory.key"
+    archive = histories.get((prior.history_owner(node, incarnation), key))
+    if archive is None:
+        return None
+    expect(key, archive["sha256"])
+    expect(folder / "archive.v1.json", archive["quepaxa_history"]["manifest_sha256"])
+    return (disk / prior.wal_path(group, node, prior.epoch)).parent
+
+
+def _reclaimed_epoch(directory, observed):
+    """Only enrollment and result metadata may remain after WAL reclamation."""
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("invalid reclaimed QuePaxa epoch")
+    observed.add((directory, file_generation(info)))
+    names = set()
+    for path in directory.iterdir():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unexpected file in reclaimed QuePaxa epoch")
+        observed.add((path, file_generation(info)))
+        if re.fullmatch(r"quepaxa-genesis-v1-[0-9a-f]{64}", path.name):
+            name = "genesis"
+        elif path.name in {
+            "quepaxa-replica.lock",
+            "quepaxa-applied.lock",
+            "quepaxa-serving.v1",
+            "quepaxa-applied.v1",
+            "quepaxa-results.v1",
+            "quepaxa-results.v2",
+            "quepaxa-results-prefix.v1",
+        }:
+            name = path.name
+        else:
+            raise ValueError(f"unexpected reclaimed QuePaxa epoch member: {path.name}")
+        if name in names or (
+            name
+            in {
+                "genesis",
+                "quepaxa-replica.lock",
+                "quepaxa-applied.lock",
+                "quepaxa-serving.v1",
+            }
+            and info.st_size
+        ):
+            raise ValueError("invalid reclaimed QuePaxa enrollment")
+        names.add(name)
+    if not {"genesis", "quepaxa-serving.v1"} <= names:
+        raise ValueError("missing reclaimed QuePaxa enrollment")
+
+
+def _check_quepaxa_group(directory, roots, observed, reclaimed):
     """Successor control spools learner images beside the genesis replica."""
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode):
@@ -69,7 +133,9 @@ def _check_quepaxa_group(directory, roots, observed):
             raise ValueError("unlisted QuePaxa restart transfer")
         # An incoming epoch can contain a snapshot before it has a WAL.
         if replica_wal_path(item / "wal") and item not in roots:
-            raise ValueError("unlisted QuePaxa restart epoch")
+            if item not in reclaimed:
+                raise ValueError("unlisted QuePaxa restart epoch")
+            _reclaimed_epoch(item, observed)
 
 
 def _check_table_group(group, files, observed):
@@ -296,6 +362,8 @@ class RestartFiles:
         quepaxa_directories = set()
         quepaxa_groups = set()
         quepaxa_roots = {}
+        reclaimed = set()
+        histories = {}
         observed = set()
         covered = set()
 
@@ -400,6 +468,19 @@ class RestartFiles:
                     continue
                 if replica_wal_path(path.parent):
                     quepaxa_groups.add(root.parent)
+                    scope = use["scope_id"]
+                    if scope not in histories:
+                        histories[scope] = {
+                            (row["owner"], base / row["path"]): row
+                            for row in copies.values()
+                            if "quepaxa_history" in row
+                            and row["format"] == "directory_key"
+                        }
+                    prior = _sealed_predecessor(
+                        root, item["owner"], histories[scope], expect
+                    )
+                    if prior is not None:
+                        reclaimed.add(prior)
                 if quepaxa_roots.setdefault(root, selected) != selected:
                     raise ValueError("conflicting QuePaxa restart generations")
 
@@ -416,7 +497,7 @@ class RestartFiles:
             _check_raft_directory(directory, files, observed)
 
         for directory in quepaxa_groups:
-            _check_quepaxa_group(directory, quepaxa_roots, observed)
+            _check_quepaxa_group(directory, quepaxa_roots, observed, reclaimed)
 
         # A staged compaction can acquire its own snapshot and key before
         # publishing the selector. Never use the directory order to pick a WAL.

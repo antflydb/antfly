@@ -418,8 +418,10 @@ FOCUSED = {
             "test_encrypted_chained_replacement": ("raft", "quepaxa"),
             "test_encrypted_vector_lost_volume": (
                 "raft-generated",
+                "raft-leann",
                 "raft-chunked",
                 "quepaxa-generated",
+                "quepaxa-leann",
                 "quepaxa-chunked",
             ),
             "test_encrypted_raft_replacement_voter": (
