@@ -68,6 +68,9 @@ pub const State = struct {
     encoder_attention: bool = false,
     mixed_attention: bool = false,
     boundary_inference: bool = false,
+    /// Boundary (relative) attention of width 64 runs the F16 tensor-core
+    /// tiles of `mixed_attention` while the projections keep F32 weights.
+    tensor_core_boundary_attention: bool = false,
     /// Diagnostic boundary compute mirrors. Original artifact tensors retain
     /// their FP32 identity; these buffers are owned for the model lifetime.
     boundary_f16_mirrors: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},

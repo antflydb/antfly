@@ -5125,16 +5125,17 @@ pub const CudaCompute = struct {
             }
             if (try tryGliner25GemmAttention(self, output, inputs[0..7].*, descriptor.dims[0], descriptor.dims[1], descriptor.dims[2], descriptor.dims[4], true)) return;
         }
-        if (try self.kernels.launchGliner25Boundary(&self.ctx, inputs, output, descriptor, work, self.gliner.boundary_inference, self.gliner.mixed_attention, self.gliner.deberta_bf16)) {
+        if (try self.kernels.launchGliner25Boundary(&self.ctx, inputs, output, descriptor, work, self.gliner.boundary_inference, self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention, self.gliner.deberta_bf16)) {
             if (descriptor.kind == 6) self.stats.gliner25_bf16_banded_attention_calls += 1 else self.stats.gliner25_bf16_parallel_head_calls += 1;
         }
-        if (self.gliner.boundary_inference and self.gliner.mixed_attention and descriptor.kind == 30 and
+        const tensor_core_attention = self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention;
+        if (self.gliner.boundary_inference and tensor_core_attention and descriptor.kind == 30 and
             descriptor.dims[3] == 64 and descriptor.dims[1] >= 512 and
             self.kernels.gliner_boundary_attention_f32 != null and
             (self.kernels.gliner_boundary_attention_tc_f16_m64 != null or
                 (descriptor.dims[1] >= 2048 and self.kernels.gliner_boundary_attention_tc_f16_compact != null)))
             self.stats.gliner_boundary_wide_attention_launches += 1;
-        if (self.gliner.boundary_inference and self.gliner.mixed_attention and descriptor.kind == 30 and
+        if (self.gliner.boundary_inference and tensor_core_attention and descriptor.kind == 30 and
             descriptor.dims[3] == 64 and descriptor.dims[1] >= 2048 and self.kernels.gliner_boundary_attention_f32 != null and
             self.kernels.gliner_boundary_attention_tc_f16_compact != null)
             self.stats.gliner_boundary_compact_attention_launches += 1;

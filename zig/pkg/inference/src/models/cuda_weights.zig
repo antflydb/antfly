@@ -1160,6 +1160,19 @@ pub fn prepareWithOptions(
     cuda_compute.gliner.boundary_inference = cuda_profile == .gliner25_boundary;
     if (cuda_compute.gliner.boundary_inference or cuda_compute.qualified_decide_fp32) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
     cuda_compute.gliner.mixed_attention = cuda_compute.gliner.encoder_attention and ((model_manifest.glide_declared and !glide_fp32) or gliner_precision == .fp16 or gliner_precision == .bf16);
+    // F32 boundary models (GLiNER2.5) take the F16 tensor-core boundary
+    // attention and TF32 projections. GB10: 4,096 words 2,680 -> 297 ms in a
+    // Debug build, entity F1 1.000 against PyTorch F32 on the sweep's rows.
+    // `ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION=0` keeps the
+    // F32 per-query kernel, `ANTFLY_INFERENCE_CUDA_GLINER_TF32=0` F32 compute.
+    // Decision and specialty bundles keep their qualified F32 arithmetic.
+    const reduced_boundary = cuda_compute.gliner.boundary_inference and !experimental_deberta_bf16 and
+        host_weights_owner.decision_identity == null and !cuda_compute.qualified_span_fp32 and !cuda_compute.qualified_decide_fp32 and
+        cuda_compute.ctx.info.compute_major >= 8;
+    cuda_compute.gliner.tensor_core_boundary_attention = reduced_boundary and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", true);
+    if (reduced_boundary and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TF32", true)) cuda_compute.tf32_projections = true;
+    if (cuda_compute.gliner.boundary_inference) std.log.info("gliner_boundary_cuda_arithmetic tensor_core_attention={any} tf32_projections={any}", .{ cuda_compute.gliner.tensor_core_boundary_attention, cuda_compute.tf32_projections });
     cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
         platform.env.getenvBool("ANTFLY_CUDA_GLINER_1B_Q8_F16_MIRRORS"));

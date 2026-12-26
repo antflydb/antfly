@@ -2885,6 +2885,21 @@ test "GLiNER CUDA boundary inference attention preserves masked FP32 semantics" 
                 try std.testing.expectApproxEqAbs(want, got, 5e-4);
                 if (mask[i / hidden] == 0) try std.testing.expectEqual(@as(f32, 0), got);
             }
+            // F32 boundary models select the same tensor-core tiles without
+            // the mixed profile's F16 projection mirrors (where the SM89 F32
+            // GEMM attention declines the shape).
+            device.backend.gliner.mixed_attention = false;
+            device.backend.gliner.tensor_core_boundary_attention = true;
+            defer device.backend.gliner.tensor_core_boundary_attention = false;
+            const tensor_core = try kernel(device.backend, request);
+            defer cb.free(tensor_core);
+            const routed = try a.alloc(f32, count);
+            defer a.free(routed);
+            try cb.glinerBoundaryDownload(tensor_core, routed);
+            for (routed, expected, 0..) |got, want, i| {
+                try std.testing.expectApproxEqAbs(want, got, 5e-4);
+                if (mask[i / hidden] == 0) try std.testing.expectEqual(@as(f32, 0), got);
+            }
         }
     }
 }
