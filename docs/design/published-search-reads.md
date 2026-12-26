@@ -10,6 +10,56 @@ results apply only to the tested revision. **Activation is disabled.**
 
 ### Main integration and qualification
 
+**Release gates** require no mixed revisions, unauthorized delivery, leaks,
+lost committed decisions or avoidable availability failures. Slow readers
+must permit writer progress and recovery must converge. Latency targets
+are engineering objectives. Investigate material regressions on comparable
+workloads and report outliers separately from correctness failures.
+
+- [x] Main merge bd58b1c357 includes 889e1c57e7. Run 1928 passed 432
+  transaction, cohort, snapshot and mounted QuePaxa tests. Run 1933 passed
+  154 cold-split tests with the linked owner page sample skipped. Sources,
+  Colony 81171b6b7 Cloud and importjobs, and Cloud CLI bd2ec64 passed
+  Go tests with GOWORK=off. Nectar fast-forwarded to 79347bd.
+- [x] Run 1935 passed 40 storage tests for commit-time closure. Explicit
+  assignments, ordinary writes and participant commits now publish the
+  row position and monotonic close together. Existing votes cap the read
+  interval until resolved. Old readers retain their original interval.
+- [x] Main 23a4b37d7c separates durable decision, visible participant
+  effects and requested index coverage. Runs 1936/39 passed 432 tests.
+  Run 1937 checked 176 reads and all 20 handoffs drained. Run 1941
+  passed four live and restart cases including process loss after
+  synchronous write and full-index confirmation with sealing held.
+  Reuse the observed read revision for the restart visibility check.
+- [x] Main 974830330c rotates workers within each class and the first
+  class across capacity-limited passes. Run 1942 passed 85 tests including
+  the deterministic starvation regression. Run 1943 passed 117 common
+  tests with one skip. The Python workload checks passed 78 with five
+  skips. Repeated scrapes of one metrics generation count as one sample.
+  The metrics cache age, millisecond rounding and client request duration
+  bound publication time. The report separates writes between scrapes
+  from possible overlap with publication. Neither establishes causality.
+- [x] Main ac17861dd9 removes the query issuance callback and moves
+  physical fence state to legacy cohorts. Main 415908eaa3 shares
+  scalar projection across histograms and numeric folds. Run 1949
+  passed 200 build steps and 661 tests, including pinned aggregation
+  on Lite and LSM. This supersedes 1944 (shadowed declaration) and
+  1946 (an invalid cross-suite filter). Run 1948 passed all 86 tests,
+  including live rotation, cancellation and replacement under saturation.
+- [x] Debug 1950 checked 132 materialized and 44 exact reads across 20
+  replacements. Of 68 admissions at or above 20 ms, 57 replaced readers
+  due to disjoint visibility intervals. Run 1951 checked 1,042 materialized
+  and 101 exact reads across 100 replacements. All 103 decisions retired.
+  Five or six competing compilers invalidated 1951 for timing comparison.
+  Recheck the admission distribution on the optimized workload.
+- [ ] Verify sustained worker progress and bounded debt for each class
+  under saturation, including cancellation, replacement and shutdown.
+- [ ] Measure admission separately on the merged build. Coalesce repeated
+  cached metric observations before interpreting maintenance deltas.
+  Trials 1923–26 never started because other compilers remained active.
+  Compare equal workload arms, reporting completed work and reader costs
+  alongside write latency. Keep the current Lite behavior.
+
 - [x] Runs 1914/15 passed medium controls. Optimized runs 1916–20
   (120k rows, 16 shards) passed 27,495 reads and 6,000 confirmed writes.
   Maximum observed materialized, forced scan and confirmed write times
@@ -922,6 +972,17 @@ completion protocols. Qualify decision delivery separately from the
 full-index comparison workload, which still waits for index visibility.
 
 ### Recovery scheduling
+
+An irrevocable decision permits proposal acknowledgement. A synchronous
+write still waits for participant application. Full-index acknowledgement
+also waits for the requested coverage. Neither visibility nor coverage
+depends on retiring a completed decision. For an eligible same-table
+ephemeral operation with a complete participant roster, the foreground
+hands the roster to a bounded worker after these barriers. Capacity denial
+keeps the work inline. Strict and retained transactions remain synchronous.
+Both paths seal the coordinator before retiring followers, then retire
+the coordinator last. A lost handoff leaves the durable decision available
+for ordinary recovery. An uncertain seal cannot authorize retirement.
 
 Transaction resolution and retirement share one duplicate check per
 server. A decision can be executing in only one of the two stages.
@@ -4194,6 +4255,14 @@ Implementation and qualification are tracked separately.
   must use pinned fallback. A dimension absent from the materialization
   cannot authorize a filtered count. Check old and new group membership
   on every correction, including moves across two axes and sparse rows.
+- [x] Exercise the shared scalar projection on pinned numeric aggregates.
+  The reader selects each field once per row and stores up to 64 values
+  per column for up to 32 requests. The numeric reducer drains in input
+  order before switching to ordinary array handling. Scalar roots and
+  dotted fields keep the stored-field traversal. Both paths operate on
+  bytes from the same pinned reader. No decoded row outlives scratch.
+  Hold the temporal correction budget through the final bucket fold.
+  Budget denial must decline acceleration without ignoring pending rows.
 - [x] Run 1096 completed 116 build steps and 188 tests including
   sibling unwind, disjoint intervals, typed projection and group changes.
   These paths use the existing ordinal visibility mask. The hourly

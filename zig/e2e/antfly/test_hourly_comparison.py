@@ -1247,6 +1247,7 @@ class NativePhases:
         self.complete = 0
         self.admission_counts = Counter()
         self.slowest_admission = None
+        self.admission_paths = defaultdict(Counter)
 
     def observe(self, result, elapsed_ns, shards):
         self.samples += 1
@@ -1258,6 +1259,16 @@ class NativePhases:
             or row.get("worker_calls", 0) < shards
         ):
             return
+        # Count each request once. A retry may include alignment, so
+        # separate the joint population before comparing tail latencies.
+        attempts = row.get("admission_attempts")
+        repins = row.get("admission_alignment_repins")
+        if not attempts or repins is None:
+            path = "unknown"
+        else:
+            path = "retried" if attempts > 1 else "first"
+            path += "_repinned" if repins else "_no_repins"
+        self.admission_paths[path][duration_bin_us(row["admission_elapsed_ns"])] += 1
         self.complete += 1
         for field in (
             "attempts",
@@ -1332,6 +1343,8 @@ class NativePhases:
     def merge(self, other):
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
+        for path, bins in other.admission_paths.items():
+            self.admission_paths[path].update(bins)
         self.samples += other.samples
         self.complete += other.complete
         for key, bins in other.bins.items():
@@ -1348,6 +1361,14 @@ class NativePhases:
             "slowest": self.slowest,
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
+            "admission_paths": {
+                path: {
+                    "samples": bins.total(),
+                    "p99_ms": percentile_99_ms(bins) / 1_000,
+                    "at_least_20ms": sum(n for us, n in bins.items() if us >= 20_000),
+                }
+                for path, bins in self.admission_paths.items()
+            },
             "milliseconds": {
                 key.removesuffix("_ns"): {
                     "samples": bins.total(),
@@ -2296,3 +2317,33 @@ def test_cached_publication_can_precede_scrape_by_several_batches():
     assert window["publication"] == dict(
         min_ns=598000000, max_ns=602000000, possible_slow_batches=[1]
     )
+
+
+def test_admission_paths_partition_retries_and_alignment_without_double_counting():
+    total = NativePhases()
+    for attempts, repins, elapsed in [
+        (1, 0, 19_999_999),
+        (1, 1, 20_000_000),
+        (2, 0, 21_000_000),
+        (2, 3, 30_000_000),
+        (3, 1, 31_000_000),
+        (0, 0, 40_000_000),
+    ]:
+        part = NativePhases()
+        row = dict(
+            shards=1,
+            worker_calls=1,
+            execution_ns=1,
+            admission=dict(
+                attempts=attempts, alignment_repins=repins, elapsed_ns=elapsed
+            ),
+        )
+        part.observe({"profile": {"execution_stats": row}}, elapsed + 1, 1)
+        total.merge(part)
+    paths = total.report()["admission_paths"]
+    assert sum(group["samples"] for group in paths.values()) == 6
+    assert paths["first_no_repins"]["at_least_20ms"] == 0
+    assert paths["first_repinned"]["at_least_20ms"] == 1
+    assert paths["retried_no_repins"]["samples"] == 1
+    assert paths["retried_repinned"] == dict(samples=2, p99_ms=31, at_least_20ms=2)
+    assert paths["unknown"]["samples"] == 1
