@@ -215,6 +215,8 @@ def run(args, dense):
             extra.extend(("-e", "ANTFLY_EXPERIMENT_" + setting))
     if transition:
         extra.extend(("-e", "ANTFLY_DB_OPEN_PROFILE=1"))
+    if lifecycle and args.conservative_exact:
+        extra.extend(("-e", "ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT=1"))
     if lifecycle and args.snapshot_diagnostics:
         extra.extend(
             ("-e", "ANTFLY_BENCH_METRICS=1", "-e", "ANTFLY_BENCH_QUERY_PROFILE=1")
@@ -488,8 +490,8 @@ def run(args, dense):
                     trial.receipt[f"vector_{cycle}_ms"] = (
                         time.monotonic_ns() - start_ns
                     ) / 1e6
-                    if expected != trial.wave(f"control_{cycle}", cached=False):
-                        raise ValueError("tenant ranking changed after restart")
+                    stage = f"control_{cycle}"
+                    trial.compare(stage, expected, trial.wave(stage, cached=False))
                 trial.receipt[f"drain_{cycle}"] = stop_under_load(
                     lambda group: trial.query(group, probes[0]),
                     lambda: checked_stop(
@@ -503,6 +505,7 @@ def run(args, dense):
 
             for cycle in range(args.restarts + 1):
                 run_cycle(cycle)
+            trial.require_ordered()
             timeline["tenant_lifecycle"] = trial.receipt
         elif args.verify_restart:
 
@@ -595,6 +598,11 @@ def main():
         help="verify API-key row policies, mutations, concurrent shutdown and uncached restart",
     )
     p.add_argument(
+        "--conservative-exact",
+        action="store_true",
+        help="test guarded exhaustive routing on both sides of the tenant comparison",
+    )
+    p.add_argument(
         "--force-windows",
         action="store_true",
         help="enable windows explicitly when testing older Linux builds",
@@ -627,9 +635,14 @@ def main():
             )
         if not 0 <= args.idle_seconds <= 3600:
             p.error("invalid idle interval")
-    elif args.force_windows or args.idle_seconds or args.snapshot_diagnostics:
+    elif (
+        args.force_windows
+        or args.idle_seconds
+        or args.snapshot_diagnostics
+        or args.conservative_exact
+    ):
         p.error(
-            "--force-windows, --idle-seconds and --snapshot-diagnostics require --tenant-lifecycle"
+            "--force-windows, --idle-seconds, --snapshot-diagnostics and --conservative-exact require --tenant-lifecycle"
         )
     if args.unprofiled and args.require_attribution:
         p.error("--unprofiled is incompatible with --require-attribution")
@@ -663,6 +676,7 @@ def main():
                     **(
                         {
                             "tenant_lifecycle": lifecycle,
+                            "conservative_exact": args.conservative_exact,
                             "force_windows": args.force_windows,
                             "snapshot_diagnostics": args.snapshot_diagnostics,
                         }
