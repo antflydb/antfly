@@ -60,6 +60,26 @@ pub const layer_tensors: std.EnumArray(Layer, Tensor) = .init(.{
     .down_bias = .{ .name = "mlp.c_proj.bias", .shape = &.{width} },
 });
 
+/// Bytes of the tower's BF16 weights as stored and uploaded, one copy.
+pub fn weightBytes() usize {
+    var elements: usize = 0;
+    for (std.enums.values(Weight)) |key| elements += tensorElements(model_tensors.get(key).shape);
+    for (std.enums.values(Layer)) |key| elements += layers * tensorElements(layer_tensors.get(key).shape);
+    return elements * 2;
+}
+
+fn tensorElements(shape: []const i64) usize {
+    var count: usize = 1;
+    for (shape) |axis| count *= @intCast(axis);
+    return count;
+}
+
+test "Inkling 2 vision weight bytes count every stored BF16 tensor once" {
+    // About 607 MiB on the GB10 in the 2026-12-25 memory measurement.
+    const bytes = weightBytes();
+    try std.testing.expect(bytes > 500 << 20 and bytes < 700 << 20);
+}
+
 pub const Geometry = struct {
     grid_x: u32,
     grid_y: u32,

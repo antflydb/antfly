@@ -75,7 +75,12 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     ctx: Context,
     model: decoder.Decoder,
-    encoder: vision.Vision,
+    /// Loaded by the first request with an image (`loadEncoder`) and kept
+    /// until close: a text-only server never holds the tower's weights.
+    /// `ANTFLY_INKLING2_EAGER_VISION=1` loads it with the model instead.
+    encoder: ?vision.Vision,
+    config_path: []u8,
+    shard_path: []u8,
     draft: ?dspark.Draft = null,
     eos: u32,
     fast_matvec: bool,
@@ -103,6 +108,11 @@ pub const Runtime = struct {
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
+        self.encoder = null;
+        self.config_path = try allocator.dupe(u8, manifest.config_path.?);
+        errdefer allocator.free(self.config_path);
+        self.shard_path = try allocator.dupe(u8, manifest.inkling2_shard_path.?);
+        errdefer allocator.free(self.shard_path);
         self.execution_gate = .unlocked;
         self.steps = .{};
         self.batch_lock = .unlocked;
@@ -125,8 +135,9 @@ pub const Runtime = struct {
             .retain_raw_head = has_draft,
         });
         errdefer self.model.deinit();
-        self.encoder = try vision.Vision.load(&self.ctx, &source);
-        errdefer self.encoder.deinit();
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_EAGER_VISION"))
+            self.encoder = try vision.Vision.load(&self.ctx, &source);
+        errdefer if (self.encoder) |*encoder| encoder.deinit();
         if (has_draft) self.draft = try dspark.Draft.loadWeights(
             allocator,
             &self.ctx,
@@ -160,6 +171,23 @@ pub const Runtime = struct {
         try self.steps.enter(waiter, &self.execution_gate, control);
         errdefer StepScheduler.leave(waiter);
         try self.ctx.makeCurrent();
+    }
+
+    /// The vision tower, read from the checkpoint on first use. The caller
+    /// holds the execution gate, so one request loads it and the rest wait.
+    fn loadEncoder(self: *Runtime) !*vision.Vision {
+        if (self.encoder) |*encoder| return encoder;
+        var source = try checkpoint.Checkpoint.openFiles(self.allocator, self.config_path, self.shard_path);
+        defer source.deinit();
+        self.encoder = try vision.Vision.load(&self.ctx, &source);
+        self.resident_bytes = self.ctx.device_allocations.snapshot().physical_live;
+        return &self.encoder.?;
+    }
+
+    /// Device bytes a request must still admit for the tower: its weights
+    /// until the first image request has loaded them.
+    fn pendingEncoderBytes(self: *const Runtime) usize {
+        return if (self.encoder == null) @import("inkling2_vision.zig").weightBytes() else 0;
     }
 
     fn enterCleanup(self: *Runtime) void {
@@ -298,9 +326,11 @@ pub const Runtime = struct {
         self.ctx.makeCurrent() catch {};
         if (self.planner) |planner| planner.destroy(self.allocator);
         if (self.draft) |*draft| draft.deinit();
-        self.encoder.deinit();
+        if (self.encoder) |*encoder| encoder.deinit();
         self.model.deinit();
         self.ctx.deinit();
+        self.allocator.free(self.config_path);
+        self.allocator.free(self.shard_path);
         self.allocator.destroy(self);
     }
 };
@@ -471,7 +501,8 @@ pub const Pipeline = struct {
         var turn: StepScheduler.Waiter = .{};
         try self.model.enterStep(&turn, self.control);
         defer StepScheduler.leave(&turn);
-        return observation.callOperation(self.session.invocation_diagnostics, .encoder, vision.Vision.encodeRgb, .{ &self.model.encoder, &self.model.model.blas, rgb.data, rgb.width, rgb.height });
+        const encoder = try self.model.loadEncoder();
+        return observation.callOperation(self.session.invocation_diagnostics, .encoder, vision.Vision.encodeRgb, .{ encoder, &self.model.model.blas, rgb.data, rgb.width, rgb.height });
     }
 
     fn prefillImage(self: *Pipeline, request: *decoder.Request, image: Prompt.Image, progress: ?*diagnostics.PrefillProgress) !void {
@@ -536,6 +567,7 @@ pub const Pipeline = struct {
             image_pixels = @max(image_pixels, pixels);
             image_workspace = @max(image_workspace, try vision.requestWorkspaceBytes(item.image.width, item.image.height));
         }
+        if (self.prompt.media.len != 0) image_workspace = try std.math.add(usize, image_workspace, model.pendingEncoderBytes());
         const media_host = try std.math.mul(usize, image_pixels, 11);
         const preferred = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
         const capacity = std.mem.alignForward(usize, self.context_tokens, preferred.kv.layout.page_tokens);
