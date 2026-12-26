@@ -135,6 +135,19 @@ pub const ExecutorCancellation = executor_microbatch.Cancellation;
 const execution_control_mod = @import("../execution_control.zig");
 const InferenceExecutionControl = execution_control_mod.InferenceExecutionControl;
 const cancellable_rerank_batch_size: usize = 8;
+
+/// A cancelled client must release the model between bounded batches. A
+/// cross-encoder forward is bounded by the tokens of eight full-length pairs
+/// rather than eight pairs: 32 short pairs ran as four forwards of eight
+/// (30 ms for ms-marco-MiniLM-L-6-v2 on an M4 Max, against 7.5 for eight).
+/// Other scoring modes keep eight items per batch.
+fn boundRerankBatches(pipeline: *@import("../pipelines/reranking.zig").RerankingPipeline) void {
+    if (pipeline.config.mode == .cross_encoder) {
+        pipeline.config.max_batch_tokens = cancellable_rerank_batch_size * pipeline.config.max_length;
+    } else {
+        pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+    }
+}
 const native_call_cancellation_grace_ns: u64 = 5 * std.time.ns_per_s;
 
 const admission_failure_key = "antfly.inference_admission_failure";
@@ -6283,7 +6296,7 @@ pub const Node = struct {
         defer model_handle.release();
         const model = model_handle.get();
         var pipeline = self.createRerankingPipeline(allocator, model);
-        pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+        boundRerankBatches(&pipeline);
         pipeline.execution_control = execution_control;
         var prepared = try pipeline.prepareInputs(query, documents);
         defer prepared.deinit();
@@ -18059,7 +18072,7 @@ pub const Node = struct {
             // batches. Metal/CUDA cannot stop a driver call in place;
             // restarting the worker for every abandoned search would evict
             // the model for the next one.
-            pipeline.config.batch_size = @min(pipeline.config.batch_size, cancellable_rerank_batch_size);
+            boundRerankBatches(&pipeline);
             pipeline.execution_control = model_path_selection_control;
             var prepared = pipeline.prepareInputs(query, flat_texts) catch |err|
                 return inferenceFailureResponse(ctx, err);
