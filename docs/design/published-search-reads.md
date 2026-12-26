@@ -262,6 +262,77 @@ separately from the fixture's correctness checks.
 
 #### Diagnostic coverage on main
 
+- [ ] Isolate the write tail on the 120,000-row, 16-shard fixture.
+  Use one optimized binary built with `-Dstatement-close-experiment=true`
+  and terminal tracing off. Keep the release fixture above, four readers,
+  `ANTFLY_READER_PERIOD_MS=100`, `ANTFLY_COMPARISON_DEBT=1`,
+  `ANTFLY_HOURLY_DIAGNOSTICS=1` and `ANTFLY_SLOW_OPERATION_MS=100` fixed.
+  Keep a separate JSON report for each run. Repeat the reference at the
+  end. Discard timing comparisons with compiler overlap or major load drift.
+
+  | One variable per run | Reference | Alternatives |
+  | --- | --- | --- |
+  | `ANTFLY_TEST_CLOSE_CADENCE` | immediate | paced, spaced |
+  | `ANTFLY_COMPARISON_READERS` | mixed | none, normal |
+  | `ANTFLY_COMPARISON_SYNC` | full_index | write |
+  | `ANTFLY_COMPARISON_PAUSE_MS` | 0 | 10000 every 200 replacements |
+
+  Paced waits a quantum between slices. Spaced resumes a productive
+  slice immediately and bases the next sweep on the last dispatch.
+  Immediate bases the next sweep on its first dispatch. Check the server
+  gauge on every sample. These controls leave transaction ordering and
+  resolution intact. Normal uses four ordinary histogram readers and
+  allows planner fallback. None retains correctness checks outside the
+  timed write loop. Pauses leave readers active.
+
+  Inspect per-size acknowledgement and confirmation distributions, slow
+  counts by 200-batch window and matched public write and commit spans.
+  Compare the nearest 20 replacements on either side of each pause.
+  Use differences of cumulative counters between samples. Coordinator,
+  worker and storage durations overlap. Maintenance snapshots may lag
+  refresh and log overlap alone cannot attribute a delay. Require
+  repeatable changes in both phase cost and supporting counters before
+  attributing causality. Keep instrumented runs separate from release gates.
+
+
+- [x] Diagnostic fixture controls and phase correlation. Run 1799 passed
+  195 Zig tests. The hourly suite passed 85 tests with 11 opt-in skips.
+  Runs 1803–1808, 1814 and 1815 completed 9,600 replacements. Matching
+  write and transaction IDs covered 1,248 of 1,249 slow write windows.
+  Delivery was the largest cumulative phase in each arm (37–51% of
+  matched slow commit time). Compiler overlap disqualifies all eight
+  runs for performance comparisons. Runs 1809 and 1812 hit the disk
+  headroom guard and are excluded.
+- [ ] Resolve eight HTTP 504s in 1815. All four readers exceeded their
+  deadlines during both batch 18 and batch 292. The longest admission
+  in the first window spent 3.15 s routing and the second spent 3.99 s
+  fencing. Decision and delivery together exceeded five seconds in each
+  overlapping commit. There were 54,092 successful reads across the eight
+  runs. A green rerun cannot resolve these two incidents.
+- [x] Restore optimized worker timing coverage. Runs 1819 and 1823
+  showed WAL activity only on replay. A stripped ReleaseFast regression
+  linking two static libraries reproduced split thread-local counters.
+  Preventing inlining alone failed. Native clients now import one hidden
+  storage-engine definition for each collector. Run 1827 measured WAL
+  appends on 419/419 native jobs, 419/419 projections and 160/160 replay
+  jobs. Repeat with the small fixture and `ANTFLY_SLOW_OPERATION_MS=0`.
+  The test requires nonzero append samples for both consensus paths.
+  Discard pre-fix cross-library counter comparisons.
+- [x] Locate an actual durability stall. In run 1829 (paced, no observed
+  compiler overlap), batch 538 took 3.157 s in the coordinator. During
+  that window separate apply and projection workers spent 2.618 s and
+  2.612 s inside file sync, with WAL lock waits of 2 and 1 microseconds.
+  Append timing includes sync. The cached LSM sync metric covers the
+  whole synchronous append and can omit other stores. The 1,200 writes
+  and 5,382 correct reads passed the fixture. Commit p99 was 557 ms.
+- [ ] Determine recurring delivery costs independently of rare sync
+  stalls. Runs 1828–1833 had 29,761 correct reads and 7,200 writes.
+  In 22 of 552 slow windows a retained apply, projection or replay event
+  showed file sync above 100 ms. Only 1829 passed the compiler guard.
+  The 1828 and 1830–1833 timings cannot establish pacing impact.
+  `delivery_ack_ns` is a subset of `delivery_ns` covering acknowledgment,
+  sealing and any inline retirement. Exclude it from top-level sums.
+
 - [x] Runs 1790–1792 repeated both stalled-worker profiles and both
   deadline checks after the log framing change. Run 1793 returned
   754 correct reads and retired 44 decisions with empty failure and

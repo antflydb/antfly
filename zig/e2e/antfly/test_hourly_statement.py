@@ -1131,10 +1131,11 @@ COMMIT_FIELDS = (
 )
 
 
-def slow_operation_summary(stream):
+def slow_operation_summary(stream, *, pair_commit=False):
     # Keep the CPU, wall and wait measurements from the *same* event.
     # Never aggregate across statements to infer critical path attribution.
     worst = {}
+    paired_ids = {}
     for line in stream:
         pos = line.find('{"event":')
         if pos < 0 or len(line) - pos > 8192:
@@ -1155,6 +1156,8 @@ def slow_operation_summary(stream):
             "retained_rpc_client",
             "consensus_apply",
             "consensus_projection",
+            "flush",
+            "compaction",
             "transaction_commit",
             "recovery",
             "temporal_scan",
@@ -1172,6 +1175,9 @@ def slow_operation_summary(stream):
                 "rows_scanned",
                 "inclusive_wall_ns",
                 "backend_lock_wait_ns",
+                "wal_lock_ns",
+                "wal_append_ns",
+                "append_fsync_ns",
             )
             if type(event.get(key)) is int and 0 <= event[key] < 2**64
         }
@@ -1198,11 +1204,21 @@ def slow_operation_summary(stream):
                 sample.update(
                     {
                         "commit_" + key: commit[key]
-                        for key in COMMIT_FIELDS
+                        for key in (*COMMIT_FIELDS, "delivery_ack_ns")
                         if type(commit.get(key)) is int and 0 <= commit[key] < 2**64
                     }
                 )
             worst[op] = sample
+            if pair_commit and op in ("transaction_commit", "write"):
+                paired_ids[op] = event.get("statement_id")
+    if pair_commit and "transaction_commit" in worst:
+        key = paired_ids.get("write")
+        worst["transaction_commit"]["matched_write"] = (
+            type(key) is int
+            and 2**127 <= key < 2**128
+            and type(paired_ids.get("transaction_commit")) is int
+            and paired_ids["transaction_commit"] == key
+        )
     return worst
 
 
@@ -1261,6 +1277,8 @@ def check_operation_logs(path, table_name, shards):
                     (stats[key] or 0) for key in COMMIT_FIELDS if key.endswith("_ns")
                 )
                 assert 0 <= duration <= record["wall_ns"]
+                if stats.get("delivery_ack_ns") is not None:
+                    assert 0 <= stats["delivery_ack_ns"] <= stats["delivery_ns"]
                 # Seed batches touch a subset of the shards scanned by the query.
                 if stats["decision_ns"] is not None and stats["participants"] > 1:
                     assert stats["participants"] <= shards

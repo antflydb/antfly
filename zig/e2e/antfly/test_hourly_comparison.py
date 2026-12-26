@@ -79,6 +79,107 @@ def require_disk_headroom(root):
     return free
 
 
+def observe_worker_io(line, counts):
+    """Use threshold-zero controls to check timing coverage across linked units."""
+    start = line.find(b'{"event":"slow_operation"')
+    if start < 0:
+        return
+    try:
+        event = json.loads(line[start:])
+    except (ValueError, RecursionError):
+        return
+    op = event.get("operation")
+    if op not in ("consensus_apply", "consensus_projection", "replay"):
+        return
+    counts[op] += 1
+    for name in ("wal_lock_ns", "wal_append_ns", "append_fsync_ns"):
+        value = event.get(name)
+        if type(value) is int and 0 < value < 2**64:
+            counts[op + "_" + name] += value
+            counts[op + "_" + name + "_samples"] += 1
+
+
+def test_worker_io_coverage_is_numeric_and_bounded():
+    counts = Counter()
+    observe_worker_io(
+        b'{"event":"slow_operation","operation":"consensus_apply","wal_append_ns":12,"wal_lock_ns":true,"append_fsync_ns":-1}',
+        counts,
+    )
+    assert counts == {
+        "consensus_apply": 1,
+        "consensus_apply_wal_append_ns": 12,
+        "consensus_apply_wal_append_ns_samples": 1,
+    }
+
+
+def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=None):
+    # Seeding is often much slower than replacement. Bound the scan to
+    # complete lines appended during the measured window. Never retain raw
+    # log data or count a partial record crossing either boundary.
+    def records(stream):
+        stream.seek(start)
+        if start:
+            stream.seek(start - 1)
+            skipping = stream.read(1) != b"\n"
+        else:
+            skipping = False
+        while stream.tell() < end:
+            line = stream.readline(min(8192, end - stream.tell()))
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                skipping = True
+                continue
+            if not skipping:
+                if worker_io is not None:
+                    observe_worker_io(line, worker_io)
+                yield line.decode(errors="replace")
+            skipping = False
+
+    with path.open("rb") as stream:
+        return slow_operation_summary(records(stream), pair_commit=pair_commit)
+
+
+def test_write_and_commit_pair_requires_matching_trace():
+    def record(op, key):
+        return json.dumps(
+            dict(event="slow_operation", operation=op, statement_id=key, wall_ns=100)
+        )
+
+    key = 2**127
+    for other in (key, key + 1, None):
+        pair = slow_operation_summary(
+            [record("write", key), record("transaction_commit", other)],
+            pair_commit=True,
+        )
+        assert pair["transaction_commit"]["matched_write"] is (other == key)
+        assert "statement_id" not in pair["transaction_commit"]
+
+
+def test_measured_window_excludes_seed_and_incomplete_records(tmp_path):
+    path = tmp_path / "data.log"
+
+    def event(ns):
+        return (
+            json.dumps(
+                {
+                    "event": "slow_operation",
+                    "operation": "transaction_commit",
+                    "wall_ns": ns,
+                    "commit": {"decision_ns": ns, "secret": 9},
+                }
+            ).encode()
+            + b"\n"
+        )
+
+    start = len(event(1000))
+    data = event(1000) + event(900) + b"!" * 9000 + event(800) + event(12) + event(500)
+    path.write_bytes(data)
+    assert workload_slow_operations(path, start + 1, len(data) - 2) == {
+        "transaction_commit": {"wall_ns": 12, "commit_decision_ns": 12}
+    }
+
+
 def admission_evidence(path):
     # Count internal attempts separately from HTTP outcomes. A single query
     # can exhaust scheduler capacity more than once before its deadline.
@@ -495,6 +596,151 @@ def test_comparison_preserves_only_known_categories(body, expected):
     response = requests.Response()
     response._content = body
     assert failure_category(response) == expected
+
+
+DEBT_GAUGES = frozenset(
+    """
+antfly_lsm_immutable_bytes antfly_lsm_immutable_memtables
+antfly_lsm_backend_lock_wait_ns_total antfly_lsm_wal_sync_records_total
+antfly_lsm_wal_sync_ns_total antfly_lsm_wal_append_ns_total
+antfly_lsm_manifest_ns_total antfly_lsm_compaction_ns_total
+antfly_lsm_write_pressure_ns_total antfly_lsm_wal_pressure_ns_total
+antfly_lsm_immutable_flush_ns_total
+antfly_lsm_write_stall_l0_run_debt antfly_lsm_write_stall_l0_byte_debt
+antfly_lsm_flushes_total antfly_lsm_wal_pressure_flushes_total
+antfly_lsm_immutable_rotations_total antfly_data_replay_debt_sequences
+antfly_data_replay_debt_groups antfly_async_index_workers_with_replay_debt
+antfly_lsm_active_immutable_logical_bytes antfly_lsm_compactions_total
+antfly_raft_pending_apply_entries antfly_lsm_write_stalls_total
+antfly_statement_close_cadence
+antfly_statement_close_attempts_total antfly_statement_close_accepted_total
+antfly_statement_close_ns_total antfly_statement_close_admission_ns_total
+antfly_statement_peer_barriers_total antfly_statement_peer_barrier_ns_total
+antfly_statement_local_apply_waits_total antfly_statement_local_apply_wait_ns_total
+antfly_statement_visibility_waits_total antfly_statement_visibility_wait_ns_total
+""".split()
+)
+
+
+def debt_sample(server):
+    response = requests.get(
+        server.health_url + "/metrics", timeout=5, allow_redirects=False
+    )
+    response.raise_for_status()
+    values = {}
+    for line in response.text.splitlines():
+        name, _, value = line.partition(" ")
+        if name in DEBT_GAUGES and value.isdecimal():
+            values[name] = int(value)
+        match = re.fullmatch(
+            r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|flush|compaction|recovery|replay)"\} ([0-9]+(?:\.[0-9]+)?)',
+            line,
+        )
+        if match:
+            values[match[2] + "_" + match[1]] = float(match[3])
+    assert values, "missing maintenance metrics"
+    cadence = os.getenv("ANTFLY_TEST_CLOSE_CADENCE")
+    if cadence:
+        expected = ("immediate", "paced", "spaced").index(cadence)
+        assert values.get("antfly_statement_close_cadence") == expected, (
+            "server missing requested frontier scheduling control",
+            cadence,
+        )
+    return values
+
+
+def recovery_windows(receipts, pauses, width=20):
+    """Compare equal numbers of replacements without crossing another pause."""
+    cuts = [0, *(item["after_batch"] for item in pauses), len(receipts)]
+    for i, item in enumerate(pauses, 1):
+        cut = cuts[i]
+        size = min(width, cut - cuts[i - 1], cuts[i + 1] - cut)
+        if size:
+            item["before"], item["after"] = chronological_writes(
+                receipts[cut - size : cut + size], size
+            )
+
+
+def test_pause_windows_stay_within_each_epoch():
+    rows = [
+        {"rows": 24, "batch": i, "status": "committed", "confirmed_ns": 5}
+        for i in range(1, 12)
+    ]
+    pauses = [{"after_batch": 4}, {"after_batch": 8}]
+    recovery_windows(rows, pauses)
+    assert pauses[0]["after"]["last"] == 8
+    assert pauses[1]["before"]["first"] == 6
+    assert pauses[1]["after"]["confirmed"] == 3
+
+
+def chronological_writes(receipts, width=200):
+    windows = []
+    for start in range(0, len(receipts), width):
+        group = receipts[start : start + width]
+        values = [r["confirmed_ns"] for r in group if "confirmed_ns" in r]
+        windows.append(
+            {
+                "first": group[0]["batch"],
+                "last": group[-1]["batch"],
+                "over_250ms": sum(v > 250000000 for v in values),
+                "confirmed": len(values),
+                "batch_latency": write_distribution(group),
+            }
+        )
+    return windows
+
+
+def test_chronological_writes_separate_incomplete_and_strict_slow():
+    rows = [
+        {"rows": 24, "status": "committed", "batch": i, "ack_ns": v, "confirmed_ns": v}
+        for i, v in enumerate((250000000, 250000001, 500000000), 1)
+    ]
+    del rows[-1]["confirmed_ns"]
+    a, b = chronological_writes(rows, 2)
+    assert (a["first"], a["last"], a["over_250ms"]) == (1, 2, 1)
+    assert (b["first"], b["confirmed"], b["over_250ms"]) == (3, 0, 0)
+
+
+def write_distribution(receipts):
+    """Separate initial responses from confirmation, including pending decisions."""
+
+    def summary(group, field):
+        values = sorted(row[field] for row in group if field in row)
+        return {
+            "samples": len(values),
+            **{
+                f"p{p}_ms": values[(p * len(values) + 99) // 100 - 1] / 1e6
+                for p in (50, 95, 99)
+                if values
+            },
+        }
+
+    result = {}
+    for size in sorted({r["rows"] for r in receipts}):
+        group = [r for r in receipts if r["rows"] == size]
+        result[str(size)] = {
+            "ack": summary(group, "ack_ns"),
+            "confirmed": summary(group, "confirmed_ns"),
+            "outcomes": dict(Counter(r["status"] for r in group)),
+        }
+    return result
+
+
+def test_distribution_separates_batch_size_and_missing_confirmation():
+    result = write_distribution(
+        [
+            {"rows": 24, "status": "committed_pending", "ack_ns": 1_000_000},
+            {
+                "rows": 120,
+                "status": "committed",
+                "ack_ns": 2_000_000,
+                "confirmed_ns": 3_000_000,
+            },
+        ]
+    )
+    assert result["24"]["ack"]["p50_ms"] == 1
+    assert result["24"]["confirmed"] == {"samples": 0}
+    assert result["120"]["confirmed"]["p99_ms"] == 3
 
 
 def measured_write(write, ids, shift, receipts, *, origin=None):
@@ -1108,12 +1354,18 @@ def test_hourly_comparison(stateful_api):
     activation_ms = round((time.monotonic() - started) * 1000)
     print(f"activation after {activation_ms} ms, pending {pending_reads}", flush=True)
 
+    sync = os.getenv("ANTFLY_COMPARISON_SYNC", "full_index")
+    assert sync in ("write", "full_index")
+
     def write(ids, shift, on_ack=None):
+        # Keep setup and the final visibility sentinel fully indexed.
+        # Only the timed replacement loop varies the acknowledgment level.
         confirm_batch(
             api,
             name,
             hourly_documents(hours, prefixes, ids, shift),
             indexed=True,
+            wait_for_index=sync == "full_index" or shift == 0 or shift > rounds,
             on_ack=on_ack,
         )
 
@@ -1147,7 +1399,15 @@ def test_hourly_comparison(stateful_api):
     assert not serial or os.environ["ANTFLY_COMPARISON_SIZE"] != "release"
     period = int(os.getenv("ANTFLY_READER_PERIOD_MS", "0")) * 1000000
     clock = []
-    workers = 1 if serial else 4
+    reader_mode = os.getenv("ANTFLY_COMPARISON_READERS", "mixed")
+    assert reader_mode in ("mixed", "normal", "none")
+    diagnostic = os.getenv("ANTFLY_COMPARISON_DEBT") == "1"
+    pause_ms = int(os.getenv("ANTFLY_COMPARISON_PAUSE_MS", "0"))
+    pause_every = int(os.getenv("ANTFLY_COMPARISON_PAUSE_EVERY", "200"))
+    assert pause_every > 0 and pause_ms >= 0
+    assert not isolated or (reader_mode == "mixed" and not pause_ms)
+    reader_count = 0 if reader_mode == "none" else 4
+    workers = 1 if serial else reader_count
     ready = Barrier(
         workers + 1, timeout=60, action=lambda: clock.append(time.monotonic_ns())
     )
@@ -1174,7 +1434,7 @@ def test_hourly_comparison(stateful_api):
     data_path = api._server.data_log_path
 
     def reader(index):
-        exact = index == 3
+        exact = index == 3 and reader_mode == "mixed"
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         completions = []
         phases = defaultdict(NativePhases)
@@ -1225,7 +1485,11 @@ def test_hourly_comparison(stateful_api):
     compiler_overlap = {}
     sampler_ns = []
 
-    def sample(batch):
+    snapshots = []
+    slow_windows = []
+    pauses = []
+
+    def sample(batch, after_pause=False):
         begin = time.monotonic_ns()
         if os.environ["ANTFLY_COMPARISON_SIZE"] in ("medium", "release"):
             count = competing_zig_processes()
@@ -1233,6 +1497,16 @@ def test_hourly_comparison(stateful_api):
                 compiler_overlap[batch] = count
         available.append(require_disk_headroom(api._server.root))
         usage = hourly_resources(api._server, batch)
+        if diagnostic:
+            snapshots.append(
+                {
+                    "batch": batch,
+                    "time_ns": begin,
+                    "after_pause": after_pause,
+                    **usage,
+                    **debt_sample(api._server),
+                }
+            )
         loads.append(os.getloadavg()[0])
         rss.append(usage["metadata_rss"] + usage["data_rss"])
         disk.append(usage["metadata_disk"] + usage["data_disk"])
@@ -1253,8 +1527,8 @@ def test_hourly_comparison(stateful_api):
     # Sample outside the measured loops. Process totals include maintenance
     # and all server threads, never attribute them to an individual request.
     cpu_start = fixture_cpu(api._server)
-    with ThreadPoolExecutor(workers) as pool:
-        futures = [pool.submit(reader, i) for i in range(4)]
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        futures = [pool.submit(reader, i) for i in range(reader_count)]
         try:
             ready.wait()
             if isolated:
@@ -1262,14 +1536,26 @@ def test_hourly_comparison(stateful_api):
                     future.result()
                 read_end_ns = time.monotonic_ns()
                 cpu_split = fixture_cpu(api._server)
-            if trace:
-                phase_start = api._server.data_log_path.stat().st_size
+            phase_start = data_path.stat().st_size
             writer_start = time.monotonic_ns()
             for i in range(rounds):
+                if pause_ms and i and i % pause_every == 0:
+                    if diagnostic and i % 10:
+                        sample(i)
+                    before = time.monotonic_ns()
+                    time.sleep(pause_ms / 1000)
+                    pauses.append(
+                        {"after_batch": i, "elapsed_ns": time.monotonic_ns() - before}
+                    )
+                    if diagnostic:
+                        sample(i, after_pause=True)
+                event_start = data_path.stat().st_size if diagnostic else 0
                 count = 120 if i % 2 else 24
                 stopped = measured_write(
                     write, range(count), i + 1, receipts, origin=clock[0]
                 )
+                if diagnostic and (stopped or receipts[-1]["confirmed_ns"] > 250000000):
+                    slow_windows.append((i + 1, event_start, data_path.stat().st_size))
                 if stopped:
                     break
                 batches[duration_bin_us(receipts[-1]["confirmed_ns"])] += 1
@@ -1288,8 +1574,7 @@ def test_hourly_comparison(stateful_api):
         if isolated
         else {"concurrent": cpu_interval(cpu_start, cpu_end)}
     )
-    if trace:
-        read_end = data_path.stat().st_size
+    read_end = data_path.stat().st_size
     seconds = ((read_end_ns if isolated else end) - clock[0]) / 1e9
     if retirement and not stopped:
         require_retirement(api, len(seed_receipts) + rounds)
@@ -1305,7 +1590,7 @@ def test_hourly_comparison(stateful_api):
     by_route = defaultdict(NativePhases)
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases = future.result()
-        kind = "forced" if i == 3 else "normal"
+        kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
@@ -1325,7 +1610,7 @@ def test_hourly_comparison(stateful_api):
             if route != "failed":
                 if isolated:
                     verified[kind + "/" + route] += bins.total()
-                (scan if i == 3 else normal).update(bins)
+                (scan if kind == "forced" else normal).update(bins)
         outcomes.update(counts)
     final = [] if stopped else [quiet(1), quiet(2, True)]
     sentinel = []
@@ -1345,8 +1630,35 @@ def test_hourly_comparison(stateful_api):
                         bool(exact),
                     )
                 )
-    scheduled = 4 * ((clock[1] - clock[0] + period - 1) // period) if period else None
+    scheduled = (
+        reader_count * ((clock[1] - clock[0] + period - 1) // period)
+        if period
+        else None
+    )
+    recovery_windows(receipts, pauses)
+    pause_ns = sum(item["elapsed_ns"] for item in pauses)
+    worker_io = Counter()
     report = dict(
+        active_batches_s=batches.total()
+        * 1e9
+        / max(1, clock[1] - writer_start - pause_ns),
+        pause_seconds=pause_ns / 1e9,
+        close_cadence=os.getenv("ANTFLY_TEST_CLOSE_CADENCE"),
+        replacement_sync=sync,
+        reader_mode=reader_mode,
+        pauses=pauses,
+        debt=snapshots,
+        chronological=chronological_writes(receipts),
+        slow_write_windows=[
+            {
+                "batch": batch,
+                "overlap": workload_slow_operations(
+                    data_path, start, finish, pair_commit=True
+                ),
+            }
+            for batch, start, finish in slow_windows
+        ],
+        batch_latency=write_distribution(receipts),
         fixture_cpu=cpu,
         latency_bins="lower edges in microseconds, four significant digits",
         native_phases=native.report(),
@@ -1358,14 +1670,18 @@ def test_hourly_comparison(stateful_api):
         confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
         writer_seconds=(clock[1] - writer_start) / 1e9,
         reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,
-        writer_window=None
-        if isolated
-        else dict(
-            before=window["before"],
-            completed=window["completed"],
-            correct=window["correct"],
-            drained=window["drained"],
-            correct_reads_s=window["correct"] * 1e9 / max(1, clock[1] - writer_start),
+        writer_window=(
+            None
+            if isolated
+            else dict(
+                before=window["before"],
+                completed=window["completed"],
+                correct=window["correct"],
+                drained=window["drained"],
+                correct_reads_s=window["correct"]
+                * 1e9
+                / max(1, clock[1] - writer_start),
+            )
         ),
         resource_sampling="endpoints and every tenth write",
         writer_sampler_seconds=sum(sampler_ns[1:-1]) / 1e9,
@@ -1385,12 +1701,12 @@ def test_hourly_comparison(stateful_api):
             )
             for key, bins in latency.items()
         },
-        ack_p99_ms=percentile_99_ms(
-            Counter(duration_bin_us(r["ack_ns"]) for r in receipts)
-        )
-        / 1_000
-        if receipts
-        else None,
+        ack_p99_ms=(
+            percentile_99_ms(Counter(duration_bin_us(r["ack_ns"]) for r in receipts))
+            / 1_000
+            if receipts
+            else None
+        ),
         arm=arm,
         rows=rows,
         shards=shards,
@@ -1405,6 +1721,10 @@ def test_hourly_comparison(stateful_api):
         catalog_misses=missing,
         stopped=stopped,
         admission=admission_evidence(api._server.data_log_path),
+        measured_slow_operations=workload_slow_operations(
+            data_path, phase_start, read_end, worker_io=worker_io
+        ),
+        logged_worker_io=worker_io,
         outcomes=outcomes,
         routes=route_counts,
         failed_windows=[
@@ -1465,11 +1785,19 @@ def test_hourly_comparison(stateful_api):
         json.dumps(report, indent=2)
     )
     assert startup_failure is None and stopped is None and all(route_counts), report
-    assert initial == "ok" and any(
-        r["materialized_temporal"] for r in route_counts[:3]
+    assert initial == "ok" and (
+        not reader_count or any(r["materialized_temporal"] for r in route_counts[:3])
     ), report
-    assert set(outcomes) == {"ok"} and final == ["ok", "ok"], report
+    assert set(outcomes) == ({"ok"} if reader_count else set()) and final == [
+        "ok",
+        "ok",
+    ], report
     assert sentinel == ["ok", "ok"], report
+    if arm == "fresh" and diagnostic and os.getenv("ANTFLY_SLOW_OPERATION_MS") == "0":
+        # A linked ReleaseFast server must observe WAL work in both worker
+        # paths. An inlined weak TLS accessor can silently report all zeros.
+        for op in ("consensus_apply", "consensus_projection"):
+            assert worker_io[op + "_wal_append_ns_samples"] > 0, worker_io
     if trace and retirement:
         assert report["write_phases"].get("write_retirement_handoff"), report
     assert not isolated or outcomes.total() == 4 * rounds, report

@@ -4002,6 +4002,9 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_bytes", "gauge", "Shared inference cache bytes in use", api_request_stats.inference_cache_budget.used_bytes);
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_limit_bytes", "gauge", "Shared inference cache byte limit", api_request_stats.inference_cache_budget.max_bytes);
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_rejected_reservations_total", "counter", "Shared inference cache reservations rejected by the hard limit", api_request_stats.inference_cache_budget.rejected_reservations);
+        try self.data_server.statement_stats.write(writer);
+        const cadence = @import("statement_close.zig").CloseSchedule.Cadence.configured();
+        try health_metrics.appendPromMetric(writer, "antfly_statement_close_cadence", "gauge", "Local pacing arm (0 immediate, 1 paced, 2 spaced)", @backingInt(cadence));
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_tables", "gauge", "Tables currently represented in the cached local runtime-status snapshot", runtime_summary.table_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_groups", "gauge", "Local provisioned groups represented in the cached local runtime-status snapshot", runtime_summary.group_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_indexes", "gauge", "Indexes represented in the cached local runtime-status snapshot", runtime_summary.index_count);
@@ -6937,6 +6940,35 @@ fn storeRootRegistrationRefreshDue(confirmed: bool, active: bool, urgent: bool, 
     return elapsed_ms >= 60_000 or (urgent and elapsed_ms >= 5_000);
 }
 
+// Bounded cumulative counters. Storage and consensus paths never format
+// strings or wait for a scrape. Durations across workers can overlap.
+const StatementStats = struct {
+    const Field = enum {
+        close_attempts,
+        close_accepted,
+        close_ns,
+        close_admission_ns,
+        peer_barriers,
+        peer_barrier_ns,
+        local_apply_waits,
+        local_apply_wait_ns,
+        visibility_waits,
+        visibility_wait_ns,
+    };
+    const names = @typeInfo(Field).@"enum".field_names;
+    values: [names.len]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn add(self: *StatementStats, field: Field, amount: u64) void {
+        _ = self.values[@backingInt(field)].fetchAdd(amount, .monotonic);
+    }
+
+    fn write(self: *const StatementStats, writer: *std.Io.Writer) !void {
+        inline for (names, 0..) |name, index| {
+            try health_metrics.appendPromMetric(writer, "antfly_statement_" ++ name ++ "_total", "counter", "Cumulative statement coordination " ++ name, self.values[index].load(.monotonic));
+        }
+    }
+};
+
 pub const DataServer = struct {
     const StoreReportWorkState = enum(u8) { idle, capturing, ready };
     const StoreReportCollection = struct {
@@ -6981,6 +7013,7 @@ pub const DataServer = struct {
     statement_sweeping: std.atomic.Value(bool) = .init(false),
     timeline_recovery_slots: @import("statement_recovery.zig").HintAdmission = .{},
     // Owned by the sole sweep worker across bounded dispatches.
+    statement_stats: StatementStats = .{},
     statement_closes: @import("statement_close.zig").CloseSchedule = .{},
     dag_activation_cursors: std.AutoHashMapUnmanaged(u64, [32]u8) = .empty,
     graph_cleanup_retry_at_ns: std.atomic.Value(u64) = .init(0),
@@ -8567,6 +8600,7 @@ pub const DataServer = struct {
         const operation_ns = Schedule.operation_ns;
         const dispatch_ns = self.dataRaftMonotonicNs();
         const deadline = dispatch_ns +| Schedule.quantum;
+        self.statement_closes.cadence = Schedule.Cadence.configured();
         self.statement_closes.dispatch(dispatch_ns);
         defer if (self.statement_sweep.finishIfExhausted()) {
             self.statement_closes.finish(self.dataRaftMonotonicNs());
@@ -9442,6 +9476,8 @@ pub const DataServer = struct {
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
         // The final lock under admission must remain nonblocking.
         const close_start = self.dataRaftMonotonicNs();
+        self.statement_stats.add(.close_attempts, 1);
+        defer self.statement_stats.add(.close_ns, self.dataRaftMonotonicNs() -| close_start);
         const slice = @min(10 * std.time.ns_per_ms, deadline -| close_start);
         if (slice == 0) return error.ReadUnavailable;
         var phase: enum { capture, catalog, observe, admission, append, accepted } = .capture;
@@ -9509,6 +9545,7 @@ pub const DataServer = struct {
             if (cut.observed.progress.progress.idleClose(physical) == null) return;
             phase = .append;
             _ = try host.submitStatement(read, cut, .{ .close = physical });
+            self.statement_stats.add(.close_accepted, 1);
             phase = .accepted;
             return;
         }
@@ -9526,7 +9563,11 @@ pub const DataServer = struct {
         phase = .admission;
         const admission_source = &(self.data_raft_apply orelse return).write_source;
         const admission_deadline = admission_source.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
-        var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
+        var guard = blk: {
+            const started = platform_time.monotonicNs();
+            defer self.statement_stats.add(.close_admission_ns, platform_time.monotonicNs() -| started);
+            break :blk try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
+        };
         defer guard.deinit();
         try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
         phase = .append;
@@ -9557,9 +9598,13 @@ pub const DataServer = struct {
         defer apply.statement_permit = null;
         var accepted: ?u64 = null;
         host.proposeWithReceipt(group, encoded, &accepted) catch |err| {
-            if (accepted != null) return;
+            if (accepted != null) {
+                self.statement_stats.add(.close_accepted, 1);
+                return;
+            }
             return err;
         };
+        self.statement_stats.add(.close_accepted, 1);
         phase = .accepted;
     }
 
@@ -24856,6 +24901,9 @@ pub const DataServer = struct {
     }
 
     fn readTransactionBarrierControlled(self: *DataServer, group_id: u64, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) !*RaftTableApplyStateMachine {
+        const barrier_start = platform_time.monotonicNs();
+        self.statement_stats.add(.peer_barriers, 1);
+        defer self.statement_stats.add(.peer_barrier_ns, platform_time.monotonicNs() -| barrier_start);
         try cancellation.check();
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
@@ -28569,7 +28617,12 @@ pub const DataServer = struct {
                     };
                     if (comptime linked_storage) {
                         const owner_source = self.ensureKernelOwnerSource() catch |err| return visibility.classify(err);
-                        owner_source.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, proposal_req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
+                        {
+                            const wait_start = platform_time.monotonicNs();
+                            self.statement_stats.add(.visibility_waits, 1);
+                            defer self.statement_stats.add(.visibility_wait_ns, platform_time.monotonicNs() -| wait_start);
+                            owner_source.waitForCurrentSyncGroupLocalWithContext(group_id, table_name, proposal_req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
+                        }
                         // Publish a second status wake for the derived
                         // projection that the caller has observed.
                         self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
@@ -29369,6 +29422,8 @@ pub const DataServer = struct {
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
         const apply_started_ns = self.dataRaftMonotonicNs();
+        self.statement_stats.add(.local_apply_waits, 1);
+        defer self.statement_stats.add(.local_apply_wait_ns, self.dataRaftMonotonicNs() -| apply_started_ns);
         apply_sm.waitApplyOutcome(token, deadline_ns, cancellation) catch |err| {
             if (err == error.Timeout) {
                 const elapsed = self.dataRaftMonotonicNs() -| apply_started_ns;

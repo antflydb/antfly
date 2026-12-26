@@ -6972,7 +6972,12 @@ pub const Backend = struct {
             manager.observeUsage(.lsm_wal_write_working_set, &wal_write_bytes, 0);
         };
         @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_lock");
-        var wal_lock = try self.acquireWalOperationLock(.exclusive);
+        const Timer = @import("db/operation_trace.zig").IoTimer;
+        var wal_lock = lock: {
+            const timer = Timer.begin();
+            defer timer.end(.wal_lock_ns);
+            break :lock try self.acquireWalOperationLock(.exclusive);
+        };
         defer wal_lock.release();
         @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_locked");
         if (self.wal_unrepaired_tail) |torn| {
@@ -6992,20 +6997,24 @@ pub const Backend = struct {
             @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append_sync")
         else
             @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append");
-        const append_result = try self.wal_retention.append(
-            self.storage.?,
-            self.allocator,
-            self.root_dir.?,
-            state,
-            self.options.wal_sync_on_commit,
-            .{
-                .segment_bytes = self.options.wal_segment_bytes,
-                .admitted_record_bytes = encoded_bytes,
-                .unrepaired_tail = &self.wal_unrepaired_tail,
-                .proven_unwritten = &proven_unwritten,
-            },
-            self.writeStatsNowNs(),
-        );
+        const append_result = append: {
+            const timer = Timer.begin();
+            defer timer.end(.wal_append_ns);
+            break :append try self.wal_retention.append(
+                self.storage.?,
+                self.allocator,
+                self.root_dir.?,
+                state,
+                self.options.wal_sync_on_commit,
+                .{
+                    .segment_bytes = self.options.wal_segment_bytes,
+                    .admitted_record_bytes = encoded_bytes,
+                    .unrepaired_tail = &self.wal_unrepaired_tail,
+                    .proven_unwritten = &proven_unwritten,
+                },
+                self.writeStatsNowNs(),
+            );
+        };
         @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_appended");
         self.noteMutableWalSegment(append_result.segment);
         self.syncTrackedWalRetentionUsageCurrentLocked();

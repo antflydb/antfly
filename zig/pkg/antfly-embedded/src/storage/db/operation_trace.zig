@@ -20,7 +20,42 @@ pub const flight = @import("flight.zig");
 
 // Counter differences are sampled on the same worker only. No request
 // pointers survive a yield or migrate between executors.
+// Inclusive elapsed times on the calling worker. WAL append includes any
+// synchronous local file sync. Other append callers may also sync files.
+const IoCounters = struct {
+    wal_lock_ns: u64 = 0,
+    wal_append_ns: u64 = 0,
+    append_fsync_ns: u64 = 0,
+};
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v1", IoCounters, .{}, true);
+pub const IoTimer = struct {
+    start: u64,
+    pub fn begin() IoTimer {
+        return .{ .start = time.monotonicNs() };
+    }
+    pub fn end(self: IoTimer, comptime field: std.meta.FieldEnum(IoCounters)) void {
+        @field(WorkerIo.get().*, @tagName(field)) +%= time.monotonicNs() -| self.start;
+    }
+};
+test "worker IO counters measure span deltas across wrap" {
+    const io = WorkerIo.get();
+    const prior = io.*;
+    defer io.* = prior;
+    io.wal_append_ns = std.math.maxInt(u64) - 2;
+    const span = Span.begin(.consensus_apply);
+    io.wal_append_ns +%= 7;
+    try std.testing.expectEqual(7, span.ioElapsed(.wal_append_ns).?);
+    try std.testing.expectEqual(0, span.ioElapsed(.wal_lock_ns).?);
+}
+
 const BackendWait = @import("operation_state.zig").shared("antfly_operation_wait_v1", u64, 0, true);
+pub fn provideState() void {
+    WorkerIo.provide();
+    BackendWait.provide();
+    flight.provideState();
+    metrics.provideState();
+}
+
 pub fn lockWaitTotal() u64 {
     return BackendWait.get().*;
 }
@@ -260,6 +295,8 @@ pub const Commit = struct {
     revalidate_ns: ?u64 = null,
     decision_ns: ?u64 = null,
     delivery_ns: ?u64 = null,
+    // Subset of delivery_ns. Includes sealing and any inline retirement.
+    delivery_ack_ns: ?u64 = null,
     tail_ns: u64 = 0,
 };
 
@@ -270,6 +307,8 @@ pub const Span = struct {
     thread: std.Thread.Id,
     cpu: ?u64,
     backend_start: u64,
+    io_start: IoCounters,
+
     recovery: ?*const Recovery = null,
     failure: ?anyerror = null,
     rows: ?u64 = null,
@@ -278,8 +317,13 @@ pub const Span = struct {
     statement_id: u128 = 0,
     shard: u64 = 0,
 
+    fn ioElapsed(self: *const Span, comptime field: std.meta.FieldEnum(IoCounters)) ?u64 {
+        if (self.thread != std.Thread.getCurrentId()) return null;
+        return @field(WorkerIo.get().*, @tagName(field)) -% @field(self.io_start, @tagName(field));
+    }
+
     pub fn begin(op: metrics.Operation) Span {
-        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs(), .backend_start = lockWaitTotal() };
+        return .{ .op = op, .start_ns = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .cpu = time.threadCpuNs(), .io_start = WorkerIo.get().*, .backend_start = lockWaitTotal() };
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {
@@ -362,6 +406,9 @@ pub const Span = struct {
             .apply_index = self.apply_index,
             .queued_ns = self.queued_ns,
             .thread_cpu_ns = cpu,
+            .wal_lock_ns = self.ioElapsed(.wal_lock_ns),
+            .wal_append_ns = self.ioElapsed(.wal_append_ns),
+            .append_fsync_ns = self.ioElapsed(.append_fsync_ns),
             .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,

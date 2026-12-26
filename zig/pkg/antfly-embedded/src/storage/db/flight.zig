@@ -222,8 +222,14 @@ pub const Recorder = struct {
     }
 };
 
+const FlightState = @import("operation_state.zig").shared("antfly_operation_flight_v6", Recorder, .{}, false);
+
+pub fn provideState() void {
+    FlightState.provide();
+}
+
 pub fn recorder() *Recorder {
-    return @import("operation_state.zig").shared("antfly_operation_flight_v6", Recorder, .{}, false).get();
+    return FlightState.get();
 }
 
 test "flight recorder preserves preceding and following operations across wraps" {

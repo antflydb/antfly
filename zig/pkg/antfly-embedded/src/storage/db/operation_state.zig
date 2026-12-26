@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The server links storage, HTTP and distributed execution as separate
-// compilation units. A module global would give each its own collector.
-// Coalesce hidden accessors in the final image. The symbols are private
-// to this build and never interpose across independently loaded libraries.
-const builtin = @import("builtin");
+// Native server archives must all resolve the same storage-owned address.
+// Weak definitions can become archive-local under Mach-O optimization,
+// splitting both worker TLS and process-wide histograms. Standalone tests
+// and inline engines have no separate storage owner.
+const linked = @import("../engine_selection.zig").enabled;
 
 pub fn shared(comptime name: []const u8, comptime T: type, comptime initial: T, comptime per_thread: bool) type {
     return struct {
@@ -28,12 +28,13 @@ pub fn shared(comptime name: []const u8, comptime T: type, comptime initial: T, 
             return if (per_thread) &thread_value else &process_value;
         }
 
+        pub fn provide() void {
+            @export(&address, .{ .name = name, .visibility = .hidden });
+        }
+
         pub fn get() *T {
-            if (comptime builtin.object_format != .elf and builtin.object_format != .macho) return address();
-            comptime {
-                @export(&address, .{ .name = name, .linkage = .weak, .visibility = .hidden });
-            }
-            return @extern(*const @TypeOf(address), .{ .name = name })();
+            if (comptime linked) return @extern(*const @TypeOf(address), .{ .name = name })();
+            return address();
         }
     };
 }

@@ -242,6 +242,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     // Recovery and fresh activation must run the same WAL worker policy as
     // qualification. Allow the off control to isolate activation overhead.
     const ordered_apply = b.option(bool, "statement-ordered-apply", "Use ordered WAL workers even with timeline rollout disabled") orelse false;
+    production_build_options.addOption(bool, "statement_close_experiment", b.option(bool, "statement-close-experiment", "Enable local frontier pacing controls for qualification only") orelse false);
     production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply or trace_terminal or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
     if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {

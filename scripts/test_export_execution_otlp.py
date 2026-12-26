@@ -228,6 +228,9 @@ def test_worker_queue_and_unsigned_position(op):
         "start_ns": 100,
         "wall_ns": 5,
         "queued_ns": 20,
+        "wal_lock_ns": 1,
+        "wal_append_ns": 4,
+        "append_fsync_ns": 3,
         "apply_index": 2**64 - 1,
         "clock_offset_ns": 1000,
         "thread_cpu_ns": 0,
@@ -242,6 +245,12 @@ def test_worker_queue_and_unsigned_position(op):
     attrs = {a["key"]: a["value"] for a in span["attributes"]}
     assert attrs["antfly.apply_index"] == {"stringValue": str(2**64 - 1)}
     assert attrs["antfly.queued_ns"] == {"intValue": "20"}
+    for key, value in (
+        ("wal_lock_ns", 1),
+        ("wal_append_ns", 4),
+        ("append_fsync_ns", 3),
+    ):
+        assert attrs["antfly." + key] == {"intValue": str(value)}
     assert attrs["antfly.thread_cpu_ns"] == {"intValue": "0"}
 
 
@@ -258,12 +267,13 @@ def test_commit_profile_omits_unreached_laps_and_untrusted_fields():
             "tail_ns": 10,
             "prepare_ns": None,
             "delivery_ns": -1,
+            "delivery_ack_ns": 5,
             "secret": 8,
         },
     }
     out = io.StringIO()
     assert export(io.BytesIO(json.dumps(event).encode()), out) == 1
-    for key in ("participants", "route_ns", "tail_ns"):
+    for key in ("participants", "route_ns", "tail_ns", "delivery_ack_ns"):
         assert "antfly.commit." + key in out.getvalue()
     for key in ("prepare_ns", "delivery_ns", "secret"):
         assert key not in out.getvalue()

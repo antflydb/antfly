@@ -200,3 +200,7 @@ test "operation metrics bound series and export cumulative durations including f
         "antfly_operation_failures_total{operation=\"compaction\"} 0\n",
     }) |line| try std.testing.expect(std.mem.indexOf(u8, text, line) != null);
 }
+
+pub fn provideState() void {
+    inline for (.{ Operations, Scanned, RouteCounts, Repins, AlignmentRepins, HttpFailures }) |State| State.provide();
+}

@@ -4405,6 +4405,7 @@ fn executeMultiTableCommitOnce(
         resume_committed,
         fanout_slots,
         delivery_options,
+        timing.commit,
     );
     timing.lap("delivery", participants.items.len);
     // All slots were reset before follower delivery. Slot zero may now
@@ -5006,10 +5007,19 @@ fn runResolveFollowerFanout(
     resume_committed: bool,
     slots: []ParticipantFanoutSlot,
     options: ExecuteOptions,
+    telemetry: ?*CommitTelemetry.Commit,
 ) void {
+    // The coordinator alone updates the counter, after joining each
+    // follower window. No stack pointers travel with background retirement.
+    var ack_ns: u64 = 0;
+    defer if (telemetry) |stats| {
+        stats.delivery_ack_ns = ack_ns;
+    };
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
     for (slots) |*slot| slot.reset();
     if (participants.len <= 1) {
+        const start_ack = platform_time.monotonicNs();
+        defer ack_ns +|= platform_time.monotonicNs() -| start_ack;
         _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true, options);
         return;
     }
@@ -5068,6 +5078,8 @@ fn runResolveFollowerFanout(
                 ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
             }
         };
+        const start_ack = platform_time.monotonicNs();
+        defer ack_ns +|= platform_time.monotonicNs() -| start_ack;
         if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true, options))
             acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
     }

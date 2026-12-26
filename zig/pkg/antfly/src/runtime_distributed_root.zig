@@ -18,6 +18,7 @@
 const options = @import("build_options");
 pub const statement_decoder = @hasDecl(options, "statement_decoder") and options.statement_decoder;
 pub const statement_fresh = @hasDecl(options, "statement_fresh") and options.statement_fresh;
+pub const statement_close_experiment = @hasDecl(options, "statement_close_experiment") and options.statement_close_experiment;
 pub const statement_ordered_apply = @hasDecl(options, "statement_ordered_apply") and options.statement_ordered_apply;
 pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
 pub const statement_qualification_table = if (@hasDecl(options, "statement_qualification_table")) options.statement_qualification_table else "";

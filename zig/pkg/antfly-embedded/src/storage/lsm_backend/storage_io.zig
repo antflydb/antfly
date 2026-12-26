@@ -3349,7 +3349,10 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         append_sync_demand.enter();
         defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
-        file.sync(io) catch |err| {
+        const timer = @import("../db/operation_trace.zig").IoTimer.begin();
+        const synced = file.sync(io);
+        timer.end(.append_fsync_ns);
+        synced catch |err| {
             std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
             return err;
         };

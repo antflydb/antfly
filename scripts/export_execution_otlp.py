@@ -220,7 +220,13 @@ def spans(record, prefix, offset=None):
         attr("thread_cpu_ns", event.get("cpu_ns" if flight else "thread_cpu_ns"))
         if not flight or op == "temporal_scan":
             attr("rows_scanned", event.get("rows" if flight else "rows_scanned"))
-        attr("backend_lock_wait_ns", event.get("backend_lock_wait_ns"))
+        for key in (
+            "backend_lock_wait_ns",
+            "wal_lock_ns",
+            "wal_append_ns",
+            "append_fsync_ns",
+        ):
+            attr(key, event.get(key))
         attr("inclusive_wall_ns", event.get("inclusive_wall_ns"))
         commit = event.get("commit")
         if op == "transaction_commit" and isinstance(commit, dict):
@@ -233,6 +239,7 @@ def spans(record, prefix, offset=None):
                 "revalidate_ns",
                 "decision_ns",
                 "delivery_ns",
+                "delivery_ack_ns",
                 "tail_ns",
             ):
                 attr("commit." + key, commit.get(key))
