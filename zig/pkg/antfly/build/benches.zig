@@ -323,6 +323,9 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
     const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
+    // Server fixtures also reach voter_wal through the storage test root.
+    // Keep that file and its types in a single module.
+    wal_bench_wal_mod.addImport("quepaxa", quepaxa_mod);
     const quepaxa_wal_test = b.createModule(.{
         .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
         .target = target,
@@ -331,14 +334,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
-    const voter_wal_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/quepaxa/voter_wal.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    voter_wal_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
-    voter_wal_mod.addImport("quepaxa", quepaxa_mod);
-    quepaxa_wal_test.addImport("quepaxa_voter_wal", voter_wal_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
         .filters = &.{"QuePaxa "},
@@ -360,7 +355,12 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
         if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        const tests = b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} });
+        // Debug keeps the signed catalog requests and proof buffers in one
+        // test frame, which exceeds the default main-thread stack on macOS.
+        if (optimize == .debug and comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig"))
+            tests.stack_size = 32 * 1024 * 1024;
+        const run = b.addRunArtifact(tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
     }
@@ -1197,6 +1197,7 @@ fn makeStorageBenchModule(
 ) *std.Build.Module {
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
+    module.addImport("antfly_credentials", imports.credentials);
     module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
     module.addImport("bloom", imports.bloom);
     return module;

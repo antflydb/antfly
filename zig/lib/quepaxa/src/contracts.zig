@@ -797,8 +797,13 @@ test "two cold backups recover with lost replies in all four phases including th
     try replaySlowRecovery(.all_phases);
 }
 
-fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, draws, retry_draw, concurrent_draws, later_retries, repeated_retries, long_retries, all_phases }) !void {
-    const later_retries = trace == .later_retries or trace == .repeated_retries or trace == .long_retries or trace == .all_phases;
+test "two cold backups hold overlapping step nine and step twelve replies across WAL reopen" {
+    try replaySlowRecovery(.overlapping_replies);
+}
+
+fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, overlapping_replies, draws, retry_draw, concurrent_draws, later_retries, repeated_retries, long_retries, all_phases }) !void {
+    const delayed_reply = trace == .delayed_reply or trace == .overlapping_replies;
+    const later_retries = trace == .overlapping_replies or trace == .later_retries or trace == .repeated_retries or trace == .long_retries or trace == .all_phases;
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -887,7 +892,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
 
         // Replay the later-round reachability trace from
         // QuePaxaSlowRecovery with real proposer and WAL transitions.
-        if (trace != .paired and trace != .delayed_reply and !later_retries) _ = try Core.Recorder.record(id, delayed, &replicas[2]);
+        if (trace != .paired and !delayed_reply and !later_retries) _ = try Core.Recorder.record(id, delayed, &replicas[2]);
         var first = try Core.Proposer.init(id, 1, 43, &replicas[1]);
         var second = try Core.Proposer.init(id, 2, 43, &replicas[2]);
         try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
@@ -946,7 +951,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
             continue;
         }
         try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
-        if (trace == .paired or trace == .delayed_reply or later_retries) {
+        if (trace == .paired or delayed_reply or later_retries) {
             // PairedSpec witness. The first backup stalls midway through
             // step nine. Its second reply catches it up to step twelve.
             try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
@@ -957,7 +962,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
             try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 1, &replicas[1], random));
             try std.testing.expectEqual(8, second.step);
             try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 1, 2, &replicas, random));
-            const held = if (trace == .delayed_reply)
+            const held = if (delayed_reply)
                 try Schedule.Lost.record(&first, 1, null, &replicas, random)
             else
                 undefined;
@@ -974,7 +979,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, delayed_reply, 
                 pending = try Schedule.Lost.record(&second, 0, 1, &replicas, random);
                 try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 1, &replicas[1], random));
             } else try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
-            if (trace == .delayed_reply) {
+            if (delayed_reply) {
                 // Voter one durably answered at nine. Its WAL has since
                 // advanced to twelve, but both replies match the same request.
                 const reopened = try Replica.open(a, &wals[1], 2);

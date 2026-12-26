@@ -64,12 +64,14 @@ pub fn Listener(comptime Wire: type) type {
             host: []const u8,
             port: u16,
             max_frame_bytes: usize,
+            handler_thread_stack_size: usize,
         ) !Runtime {
             return startConfigured(alloc, io, target, .{
                 .host = host,
                 .port = port,
                 .max_connections = 32,
                 .max_body_size = max_frame_bytes,
+                .handler_thread_stack_size = handler_thread_stack_size,
                 // The dedicated peer route handles one bounded frame at a time.
                 // Reuse its admitted connection task while retaining socket timers.
                 .h1_request_execution = .connection_task,

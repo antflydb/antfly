@@ -47,6 +47,14 @@ fn readSqlSequenceSnapshot(svc: anytype, alloc: std.mem.Allocator, context: oper
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const bytes = try store.sqlSequenceSnapshot(alloc, svc.metadata_group_id, request, context);
     errdefer alloc.free(bytes);
+    // Read-only binding cannot activate a decoder. A missing proof
+    // preserves explicit preparation before the user command is admitted.
+    if (context.sql_sequence_decoder_ready) |ready| {
+        ready.* = if (comptime @hasDecl(@TypeOf(svc.*), "sqlSequenceDecoderActive"))
+            svc.sqlSequenceDecoderActive(context) catch false
+        else
+            false;
+    }
     try context.ensureActive();
     return bytes;
 }

@@ -397,6 +397,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
                 const proof = ready == topology_protocol.pq_store_root_version or ready == ProofPolicy.sql_binding.version() or
+                    ready == ProofPolicy.initial_fk_retirement.version() or
                     (self.restore_control and ready == ProofPolicy.native_restore.version());
                 if (ready == topology_protocol.sql_external_completion_version) {
                     // The graph registry decoder includes SQL history plans.
@@ -471,17 +472,23 @@ fn AdapterFor(comptime Group: type) type {
                     try self.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
             }
 
+            fn sequenceDecoderActive(self: *@This(), version: u16) !bool {
+                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return false;
+                return Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version));
+            }
+
+            pub fn sqlSequenceDecoderActive(self: *@This(), request: operation.RequestContext) !bool {
+                try request.ensureActive();
+                return self.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version);
+            }
+
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
                 try request.ensureActive();
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
                 // A durable activation proves decoder readiness for this
                 // membership. Mutations still acquire a fresh applied cut
                 // before previewing and proposing the user's command.
-                if (try self.group.store.topologyActivation(self.metadata_group_id)) |active| {
-                    if (Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version))) {
-                        return request.ensureActive();
-                    }
-                }
+                if (try self.sequenceDecoderActive(version)) return request.ensureActive();
                 return self.ensureCatalogDecoderActivation(request, version);
             }
 
@@ -564,9 +571,15 @@ fn AdapterFor(comptime Group: type) type {
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
                 const source_payload = self.catalog_worker != null and isSourcePayloadDecoder(required_version);
+                // A restore may be the first operation to bind its source and
+                // target tables. Requiring the binding floor before proposing
+                // its activation would leave a fresh catalog unable to advance.
+                const restore_binding = self.restore_control and
+                    (required_version == topology_protocol.restore_audience_bindings_version or
+                        required_version == topology_protocol.restore_single_audience_binding_version);
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (!Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                if (!restore_binding and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
@@ -654,6 +667,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Proof enrollment raises a membership-bound floor only for
                 // commands in that proof family. It never widens DDL support.
                 const proof_command = switch (command) {
+                    .ack_initial_fk_retirement => required == ProofPolicy.initial_fk_retirement.version(),
                     .ack_relational_index_publication, .complete_relational_index_source, .accept_relational_index_delivery => required == ProofPolicy.index_publication.version(),
                     .apply_schema_validation => required == ProofPolicy.schema_validation.version() or required == topology_protocol.fenced_schema_validation_version,
                     .apply_fk_initial_create => required == GroupFloor.initial_child.version(),
@@ -1275,7 +1289,7 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            try session.ensureSubmissionDecoder(request, if (input.store_root_enroll.mldsa87 != null) ProofPolicy.sql_binding.version() else if (input.store_root_enroll.replaces_root != null) topology_protocol.store_root_replacement_version else topology_protocol.store_root_enrollment_version);
+            try session.ensureSubmissionDecoder(request, ProofPolicy.sql_binding.version());
             return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
         }
 
@@ -1734,6 +1748,7 @@ fn AdapterFor(comptime Group: type) type {
                 .schema_validation_submit => |command| return retryUnapplied(&session, request, submitSchemaValidation, .{ a, request, command }),
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
+                    if (input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
                     try input.store_root_enroll.validate();
                     return retryUnapplied(&session, request, submitStoreRootEnrollment, .{ a, request, input });
                 },

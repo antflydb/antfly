@@ -96,6 +96,18 @@ Both orders converge at step twelve and the original decision survives
 through step eighteen. This covers one delayed reply at a time.
 Run `make tla-check-quepaxa-delayed-reply` from `zig/`.
 
+The [overlap configuration](../../specs/tla/QuePaxaDelayedReplyOverlap.cfg)
+allows both backups to hold one reply each at steps nine and twelve.
+Other steps pair requests with replies. A separate reachability check
+found a step-nine reply and a step-twelve reply outstanding together at
+depth 22. TLC checked agreement through step fourteen over 9,234,684
+distinct states to depth 36. Disabling the phase-three carry produced
+conflicting decisions at depth 14. The [WAL replay](src/contracts.zig)
+races the step-nine reply against a retry while the other backup holds
+a step-twelve reply, reopens the affected recorders and recovers the
+original winner at step eighteen. Run
+`make tla-check-quepaxa-delayed-overlap` from `zig/`.
+
 The [lost reply model](../../specs/tla/QuePaxaRetryDraw.tla) adds a
 phase-zero request whose recorder saves the vote before its reply is lost.
 One such request can be outstanding at a time. The proposer can advance
@@ -365,6 +377,14 @@ admission marker so a later lost WAL cannot trigger another predecessor import.
 
 This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and streams up to 16 GiB per handoff package. The receiver can retry with the earlier 1 GiB or 256 MiB limits before accepting the first chunk.
 
+Before draining a voter for a restored shard or a shard with a foreign key
+reservation, configure protected snapshot transfer on the data voters and
+the replacement. Supply `ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and a common
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE`. The predecessor checks that a retained
+majority supports the generation transfer before issuing an irreversible
+seal. An unconfigured voter cannot count toward that majority. Keep the
+old voters online until the drain reports `safe_to_terminate`.
+
 Learner pre-copy and sealed successor transfer can resume from a synced
 offset after interruption. The learner keeps one partial file per local
 replica. A changed plan or checkpoint index invalidates its saved offset.
@@ -516,6 +536,13 @@ The generation pointer continues to fence the root after reclamation.
 Normal startup settles the selected pointer and verifies the WAL, snapshot,
 and application cursor before reclaiming superseded WAL directories. An
 incomplete selected generation leaves the prior generation on disk.
+The [WAL recovery test](../../bench/consensus/wal_recovery_test.zig) injects
+a full disk at each publication sync. The first four failures leave the old
+selector visible. If the final directory sync fails after replacement, the
+new selector may already be visible. The test reopens that WAL, checks both
+write receipts and verifies that a failed cleanup barrier preserves the old
+generations. This exercises reported sync errors. Physical power interruption
+still needs separate qualification.
 
 `ReplicaLog.writeCaughtUpVoter` stages the committed prefix covered by a newer
 snapshot from an authenticated voter in the same ordered configuration. It
@@ -645,6 +672,17 @@ Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A singl
 
 `QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. On the first voting step, one verified WAL read supplies the payload for all remote voters. The sender keeps those bytes until every RPC task returns, including tasks canceled after a quorum replies. Later steps fetch missing content on demand. A canceled payload read can be retried on the live replica. Once a local durable mutation starts, the peer defers caller cancellation until it can finish the WAL or application checkpoint operation. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
 
+When the peer executor cannot start another task, the caller retains
+the unsent RPC arguments for this operation. It counts replies from
+started tasks first and issues outstanding calls itself only as needed.
+Votes retain their exact step and priority. Reads, repair and decoder
+checks use the same fallback and keep their original voter requirements.
+This requires a functioning transport. With no spare peer tasks, a slow
+endpoint can delay the next call until its RPC deadline. The
+[HTTP recovery tests](../../bench/consensus/http_replication_test.zig)
+exercise a cold reader with zero and one spare task, an offline proposer,
+and a subsequent loss of quorum.
+
 A managed host can pass `MetadataView.peerResolver()` to the peer's `config.peer_resolver` and to a handoff client's `peer_resolver`. Each remote RPC looks up the persisted group and destination node and uses the first advertised HTTP-capable address. Route replacement or withdrawal applies to subsequent calls. An in-flight RPC owns its resolved URI and still verifies the reply against the original recipient, epoch and frame. A handoff reads the predecessor's donor route, which must remain published while a receiver imports its history. Hosts with static membership addresses can supply full RPC URIs during bootstrap. The process recovery suite publishes voter addresses through the metadata view. The HTTP suite moves the only reachable remote voter to another listener, withdraws its route, and checks that a group on the same physical hosts keeps committing.
 
 A host can attach `QuePaxaFollower` after mounting a replica and configuring its routes. Remote polls pull decided entries in order. A local poll drains the durable application prefix even when peers are unavailable. The standalone driver starts a task for each voter, while the data host schedules polls across a shared worker pool. The host supplies an idle interval and an entry budget. Each turn checks the application cursor, and local storage or apply failures surface through `check`. Call `stop` before closing the peer, WAL or application. Construct a fresh follower for each host start. A failed source can be retried independently. The follower only imports authenticated decisions. Finishing an unannounced vote after the proposer disappears still requires the ordinary quorum protocol. Idle polling traffic grows with the number of groups and voting peers. [Follower implementation](../../pkg/antfly/src/quepaxa/follower.zig).
@@ -667,7 +705,11 @@ the nonce. Readers arriving during the exchange need a later probe, even
 if the current one succeeds. Each caller retains its own repair budget and
 snapshot capture. A failed quorum supplies no read authority. Cancellation
 of the caller performing the probe leaves the other readers free to retry.
-Frozen prefix validation always issues a separate probe.
+All-voter SQL capability checks use a separate queue and share evidence
+only for identical feature masks. Activated SQL majority reads batch at
+the catalog gate, which also verifies the activation generation. Both
+queues fall back to fresh probes on ticket exhaustion. Frozen prefix
+validation always issues a separate probe.
 
 The [queued read model](../../specs/tla/QuePaxaReadBatch.tla) adds three
 reader tickets to the three-voter, two-slot read model. It permits a
@@ -779,7 +821,7 @@ A storage node can register several local table groups with `TableHost`. The hos
 
 Table voters can enroll with `quepaxa_table.Genesis` under a durable storage root. Before opening storage, the host creates or reserves an empty child directory, locks it and records the digest of the exact local WAL manifest. It syncs both the directory and its parent. After a crash, the same claim can resume with an absent WAL or its single manifest frame and finish the zero-index application checkpoint. The host syncs a serving marker before opening the peer route. Subsequent starts, including repeated provision requests, require both the matching WAL and the existing application checkpoint. A pre-enrollment voter can use strict recovery against its existing files. All processes eligible to provision or serve a newly enrolled directory must honor the enrollment lock and markers. Hold the directory lock through shutdown and keep the complete replica directory together on restore. [Voter provisioning](../../pkg/antfly/src/quepaxa/genesis.zig)
 
-A data process shares four catch-up workers across its mounted QuePaxa shards. Each source voter has at most one poll in flight for a shard. Workers rotate across ready polls and release their queue position after each budgeted attempt. Unmount removes queued polls and waits for in-flight work before closing the replica. This keeps the follower task count bounded as a restore mounts more shards. [Follower scheduler](../../pkg/antfly/src/quepaxa/follower.zig)
+A data process shares four catch-up workers per voter-set size across its mounted QuePaxa shards. At most three workers can poll remote nodes at once. This leaves one worker available for local application even if different shards have different unreachable voters. Across shards the scheduler counts remote polls by node ID, regardless of voter-list order. A three-voter pool allows two polls per remote node and a five-voter pool allows one. A shared failed minority therefore leaves capacity for a healthy remote source as well. When different minorities occupy all three remote slots, other remote calls wait for completion or an RPC deadline. Each source voter has at most one poll in flight per shard. Unmount removes queued polls and waits for in-flight work before closing the replica. [Follower scheduler](../../pkg/antfly/src/quepaxa/follower.zig)
 
 Each ordinary table call gets a fresh request ID, so two clients submitting identical increments perform two mutations. A dropped response can leave the caller with an unknown outcome. Retrying that public invocation can repeat the increment. Routed writes use the caller’s deadline and cancellation while waiting for a read quorum, profile activation or a row decision. If the wait ends before row dispatch, the caller can retry. An interrupted row vote returns an unknown outcome, including when a revoked admission reports a normally retryable error. A successful `propose` waits for a winning slot. A successful `write` requires the matching application result. The higher visibility levels also wait on the local storage owner. Prepared enrichment packets, SQL and retained-history protocol upgrades still need separate qualification.
 
@@ -1593,6 +1635,37 @@ an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
 from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
+
+### December 25 restore and rolling restart checks
+
+The [distributed restore suite](../../e2e/antfly/test_backup_restore.py)
+exposed an intermittent Raft scan failure after a cold restore. The first
+release build passed 16 of 17 cases. A gateway had started a successful
+NDJSON response before a later shard returned
+`StorageReadTemporarilyUnavailable`. The client saw a truncated stream.
+
+At `7a4515b0ef`, the [public document handler](../../pkg/antfly/src/api/httpx_handler.zig)
+defers HTTP status for a limited scan while its response fits in 32 KiB.
+A temporary refusal during that window returns 503 without partial rows.
+Unbounded scans and pages beyond the byte limit still stream. A failure
+after publication interrupts the stream. Clients must verify completion
+before treating the response as a complete page.
+
+The stripped ReleaseFast binary on macOS arm64 had SHA-256
+`04a3b7d4c3a032f0a513e57c46761981c96afcc5463bd9c79779560451285367`.
+With `ANTFLY_E2E_QUEPAXA=1`, all 17 cases passed, including native and
+portable recovery after coordinator and owner loss, damaged backup
+rejection and a five-voter QuePaxa overwrite. Six further public API
+restore scans passed per engine. The same six repetitions per engine
+passed on stripped Debug. The client still treats an interrupted stream
+as a failure.
+
+All four [rolling restart checks](../../e2e/antfly/test_replication_recovery.py)
+passed from the stripped ReleaseFast build at `91a74a7ee1` to this binary.
+Each engine restarted metadata and data voters with live writes, then
+repeated with an index backlog. These were development revisions within
+the first QuePaxa release series. The [matched performance trials](../../bench/consensus/README.md#mixed-workloads-after-checkpoint-changes)
+used the preceding server build, before the scan change.
 
 On December 24 the stripped Debug build with the bounded Raft checkpoint
 change passed the [history pressure workload](../../e2e/antfly/test_changefeed_cluster.py)

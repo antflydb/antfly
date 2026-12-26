@@ -782,7 +782,7 @@ def _session_directory(replica, identity):
     )
 
 
-def _raft_apply_directories(replica, groups, identity):
+def _data_apply_directories(replica, groups, identity):
     scope = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
     yield replica / "data-apply-store", f"{scope}/root"
     for group in groups:
@@ -799,7 +799,7 @@ def _raft_wal_directories(replica, node, groups, identity):
 def _raft_directory_inventory(replica, node, groups, identity):
     """Enumerate the complete set of per-role directory keys for a Raft replica."""
     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-    yield "DATA", _raft_apply_directories(replica, groups, identity)
+    yield "DATA", _data_apply_directories(replica, groups, identity)
     yield "WAL", _raft_wal_directories(replica, node, groups, identity)
     yield (
         "PRIMARY",
@@ -1412,6 +1412,7 @@ def _wait_for_relational_index_publication(
     columns: tuple[str, ...],
     receipt: dict,
     *,
+    cluster=None,
     qualified: bool = True,
 ) -> bool:
     token = receipt["index_publication_token"]
@@ -1421,6 +1422,8 @@ def _wait_for_relational_index_publication(
 
     def published():
         nonlocal last_status
+        if cluster is not None:
+            cluster.assert_processes_alive()
         try:
             response = session.get(
                 status_url,
@@ -1440,13 +1443,14 @@ def _wait_for_relational_index_publication(
             and not last_status["replication_pending"]
         )
 
-    assert wait_until(published, timeout_s=90), json.dumps(
-        {
+    if not wait_until(published, timeout_s=90):
+        status = {
             key: value
             for key, value in (last_status or {}).items()
             if key != "publication_token"
         }
-    )
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(f"index publication stalled: {json.dumps(status)}\n{logs}")
     schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
     (definition,) = (
         entry
@@ -1455,6 +1459,47 @@ def _wait_for_relational_index_publication(
     )
     assert tuple(key["column"] for key in definition["keys"]) == columns
     return True
+
+
+def _assert_catalog_tablespace(cluster, session, table, expected, deadline):
+    # Public table reads expose shards but omit the tablespace binding.
+    # Resolve both identities at one linearizable metadata cut. A same-name
+    # replacement must never prove an ambiguous create.
+    for origin in cluster.metadata_admin_urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            response = session.post(
+                origin + "/internal/v1/system-catalog",
+                json={"snapshot": {}},
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                timeout=min(5, remaining),
+            )
+        except (requests.Timeout, requests.ConnectionError):
+            continue
+        if response.status_code in (409, 503, 504):
+            continue
+        resources = _check_response(response)["resources"]
+        (record,) = [
+            r
+            for r in resources
+            if r["kind"] == "table" and int(r["id"]) == int(table["table_id"])
+        ]
+        (space,) = [
+            r
+            for r in resources
+            if r["kind"] == "tablespace" and r["id"] == record["tablespace_id"]
+        ]
+        assert record["name"] == table["name"]
+        assert space["name"] == expected, "observed table placement mismatch"
+        return
+    raise AssertionError("no catalog voter confirmed the table placement")
 
 
 def _create_cluster_table_when_admitted(
@@ -1475,6 +1520,10 @@ def _create_cluster_table_when_admitted(
     table_url = f"{cluster.data_api_urls[0]}{namespace_path}/tables/{table_name}"
 
     def remember_table(table: dict) -> dict:
+        if "tablespace_name" in definition:
+            _assert_catalog_tablespace(
+                cluster, session, table, definition["tablespace_name"], deadline
+            )
         if attempts > 1:
             print(f"backup table create admitted after {attempts} attempts")
         if not namespace_path and hasattr(cluster, "table_ids"):
@@ -1565,10 +1614,6 @@ def _create_cluster_table_when_admitted(
                 requested = {**requested, "full_text_index_v0": {"type": "full_text"}}
             assert canonical_indexes(observed) == canonical_indexes(requested), (
                 "observed table indexes mismatch"
-            )
-        if "tablespace_name" in definition:
-            assert table.get("tablespace_name") == definition["tablespace_name"], (
-                "observed table placement mismatch"
             )
         assert (table.get("description") or "") == definition.get("description", ""), (
             "observed table description mismatch"
@@ -2453,7 +2498,9 @@ class ThreeByThreeBackupCluster:
                 prefix="antfly-zig-metadata-backup-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
-            self.root = Path(self.tempdir.name)
+            # Use one physical root for the voters and the offline inventory.
+            # macOS TMPDIR commonly starts with the /var symlink.
+            self.root = Path(self.tempdir.name).resolve(strict=True)
             if backend == "quepaxa" or protect_primary:
                 roles = []
                 if protect_primary or protect_quepaxa_replica or protect_raft_transfer:
@@ -3470,8 +3517,9 @@ class ThreeByThreeBackupCluster:
                 log = self.data_log_files[index]
                 url, path = self.data_api_urls[index], "/status"
             env = self.process_env
-            if not metadata and index + 4 in self.voter_consensus_keyrings:
-                env = {**env, **self.voter_consensus_keyrings[index + 4]}
+            voter = index + (1 if metadata else 4)
+            if voter in self.voter_consensus_keyrings:
+                env = {**env, **self.voter_consensus_keyrings[voter]}
             if not metadata and index + 4 in self.voter_primary_keyrings:
                 setting = f"ANTFLY_{self.data_backend.upper()}_PRIMARY_KEYRING"
                 env = {**env, setting: str(self.voter_primary_keyrings[index + 4])}
@@ -5879,7 +5927,7 @@ def _assert_table_protection(
             # Include inactive groups, snapshots and staging files.
             _assert_markers_absent(replica, markers)
         if projection_ring:
-            for path, owner in _raft_apply_directories(replica, groups, identity):
+            for path, owner in _data_apply_directories(replica, groups, identity):
                 verify_store(path, owner, projection_ring)
                 _assert_markers_absent(path, markers)
         for group in groups:
@@ -8107,7 +8155,7 @@ def test_three_by_three_automatically_merges_undersized_shards(
                 assert _check_response(response)["title"] == expected["title"]
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024)
+@_replication_backends(automatic_split_bytes=32 * 1024, protect_quepaxa_replica=True)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -14884,8 +14932,16 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     cluster, session, table, inserts=documents
                 )
 
+            def query_probe(url, *, json):
+                # Cold quorum admission can outlast one probe. Only read-only
+                # queries may be repeated by the enclosing readiness poll.
+                try:
+                    return session.post(url, json=json, timeout=3)
+                except requests.Timeout:
+                    return None
+
             def search_retained(api_url):
-                response = session.post(
+                response = query_probe(
                     f"{api_url}/tables/{table}/query",
                     json={
                         "full_text_search": {
@@ -14893,9 +14949,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         },
                         "limit": 5,
                     },
-                    timeout=3,
                 )
-                if response.status_code in (404, 409, 503):
+                if response is None or response.status_code in (404, 409, 503):
                     return False
                 results = _check_response(response)["responses"]
                 return any(
@@ -14913,7 +14968,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             def read_retained(api_url):
                 if storage_mode == "document":
                     return _lookup_doc_from_url(session, api_url, table, "retained")
-                response = session.post(
+                response = query_probe(
                     f"{api_url}/tables/{table}/rows/query",
                     json={
                         "schema_version": schema_version,
@@ -14923,9 +14978,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "lower": {"values": [marker]},
                         "upper": {"values": [marker]},
                     },
-                    timeout=3,
                 )
-                if response.status_code in (404, 409, 503):
+                if response is None or response.status_code in (404, 409, 503):
                     return None
                 assert response.status_code == 200, response.text
                 rows = [json.loads(line) for line in response.text.splitlines()]
@@ -15008,6 +15062,12 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             )
             assert rewrapped.returncode == 0, rewrapped.stderr.decode(errors="replace")
             assert_recovery_rejected(cluster.process_env)
+            # Only voter one was rewrapped. A later restore can stop either
+            # of the other catalog voters and must reopen its original disk.
+            for node in (2, 3):
+                cluster.voter_consensus_keyrings[node] = {
+                    metadata_keyring: str(metadata_ring)
+                }
             cluster.process_env[metadata_keyring] = str(next_metadata_ring)
             cluster.restart_crashed_node(metadata=True, index=0)
 
@@ -15711,6 +15771,40 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         "primary_recovery_profile": "historical",
                     },
                 )
+                # The live data roster must prove the WAL and both apply
+                # stores alongside the table, change journal and session.
+                wal_ring = Path(cluster.process_env[journal_keyring])
+                for node, members in live_stores.items():
+                    root = cluster.root / f"data-{node}-replicas"
+                    identity = (root / "root_identity.checkpoint").read_bytes()
+                    wal = root / QuePaxaShard.wal_path(restored_group, node, 1)
+                    app = _quepaxa_application(wal, restored_group)
+                    shard = QuePaxaShard(restored_group, app, 1)
+                    assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                    for path, binding, profile, keys, key_id in (
+                        (
+                            wal,
+                            shard.wal_owner(
+                                node, cluster.catalog_incarnation.encode().hex()
+                            ),
+                            "wal",
+                            wal_ring,
+                            "journal",
+                        ),
+                        *(
+                            (path, binding, "data", data_ring, "projection")
+                            for path, binding in _data_apply_directories(
+                                root, [restored_group], identity
+                            )
+                        ),
+                    ):
+                        receipt = verify_key(path, binding, keys, key_id)
+                        ref = f"voter-{node}-{path.name}"
+                        members[ref] = (path, binding)
+                        retirement_roots.append(path)
+                        record_directory_key(
+                            ref, path, binding, profile, receipt["sha256"]
+                        )
                 profiles = tmp_path / "directory-recovery-profiles.json"
                 profiles.write_text(
                     json.dumps(
@@ -15718,6 +15812,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                             "transport": {"keyring": str(replacement)},
                             "historical": {"keyring": str(primary_ring)},
                             "successor": {"keyring": str(next_primary_ring)},
+                            "wal": {"keyring": str(wal_ring)},
+                            "data": {"keyring": str(data_ring)},
                         }
                     )
                 )
@@ -15946,7 +16042,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     full_report,
                     retirement_roots,
                     live_stores,
-                    next_primary_ring,
+                    profiles,
                     restored_group,
                     table=table,
                     topology=restored_topology,
@@ -16799,7 +16895,7 @@ def _check_voter_retirement(
     report,
     roots,
     stores,
-    ring,
+    profiles,
     group,
     *,
     table,
@@ -16815,6 +16911,12 @@ def _check_voter_retirement(
     # Independently re-open each live envelope with only the replacement key.
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
     digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    roles = json.loads(profiles.read_bytes())
+    keyrings = {
+        row["ref"]: Path(roles[row["recovery_profile"]]["keyring"])
+        for row in copies
+        if row["format"] == "directory_key"
+    }
     roster, recovered = [], []
     utc = "%Y-%m-%dT%H:%M:%SZ"
     for voter in cluster.data_node_ids:
@@ -16824,29 +16926,28 @@ def _check_voter_retirement(
             "rollout": str(group),
             "scope_id": "tables",
         }
-        roster.append(
-            dict(
-                **member,
-                stores={
-                    f"voter-{voter}-{name}": "table-next"
-                    for name in (
-                        "table-db",
-                        "change_journal",
-                        "api-transaction-sessions",
-                    )
-                },
-            )
-        )
         opened = {}
+        assert len(stores[voter]) == 6
         for ref, (path, owner) in stores[voter].items():
+            keys = keyrings[ref]
             receipt = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "table-next"
+                cluster.cli_binary,
+                path,
+                owner,
+                keys,
+                json.loads(keys.read_text())["active"],
             )
             opened[ref] = {
                 "store_id": receipt["store_id"],
                 "envelope_sha256": receipt["sha256"],
                 "wrapping_key_id": receipt["wrapping_key_id"],
             }
+        roster.append(
+            dict(
+                **member,
+                stores={ref: item["wrapping_key_id"] for ref, item in opened.items()},
+            )
+        )
         recovered.append(
             dict(
                 **member,
@@ -16952,7 +17053,7 @@ def _check_voter_retirement(
                 "verified_write_count": 1,
             }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
-        assert fleet["voter_recovery"]["store_count"] == 9
+        assert fleet["voter_recovery"]["store_count"] == 18
         assert fleet["voter_recovery"]["retained_directory_count"] == len(
             settings["voter_recovery"]["retained_directories"]["tables"]
         )
@@ -17025,7 +17126,7 @@ def _check_voter_retirement(
         recovery,
         plan,
         {
-            node: {ref: (*store, ring) for ref, store in members.items()}
+            node: {ref: (*store, keyrings[ref]) for ref, store in members.items()}
             for node, members in stores.items()
         },
         approved_keys=[
@@ -18372,6 +18473,11 @@ def _three_by_three_cluster_backup_restore(
         interval_s=0.5,
     ), cluster.debug_logs()
 
+    if spread:
+        # This gateway cannot satisfy a complete scan from its own mounts.
+        # Check routing before restore as well as after cold recovery.
+        assert_strong_scan(session, data_api_url, table_name, source_docs)
+
     verify_checkpoint_cut = cold_restart_after_backup or overwrite
     checkpoint_hits = {
         "alpha": ["0:backup"],
@@ -18918,7 +19024,9 @@ def _three_by_three_cluster_backup_restore(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(repair_placements=True)],
+    # Restored generations require protected application snapshot transfer
+    # on a retained quorum before a predecessor may seal.
+    [_quepaxa_backend(repair_placements=True, protect_quepaxa_replica=True)],
     indirect=True,
 )
 def test_quepaxa_drain_relocates_published_restore(three_by_three_backup_cluster):
@@ -18969,7 +19077,10 @@ def test_quepaxa_drain_relocates_published_split(three_by_three_backup_cluster):
     "three_by_three_backup_cluster",
     [
         _quepaxa_backend(
-            repair_placements=True, automatic_split_bytes=32 * 1024, shard_limits=(3, 4)
+            repair_placements=True,
+            protect_quepaxa_replica=True,
+            automatic_split_bytes=32 * 1024,
+            shard_limits=(3, 4),
         )
     ],
     indirect=True,
@@ -19702,6 +19813,7 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             index,
             ("tenant", "id"),
             ddl.json()["ddl_receipt"],
+            cluster=cluster,
         ), (ddl.text, cluster.debug_logs())
 
 
@@ -21345,7 +21457,7 @@ def _cross_backend_table_recovery(
                     for role, directories in (
                         (
                             "DATA",
-                            _raft_apply_directories(replica, topology[1], identity),
+                            _data_apply_directories(replica, topology[1], identity),
                         ),
                         (
                             "WAL",

@@ -179,6 +179,9 @@ pub const RequestContext = struct {
     catalog_compare_rejected: ?*bool = null,
     /// Optional capability from the same authoritative prepared snapshot.
     sql_scope_supersession_ready: ?*bool = null,
+    /// Output for one sequence snapshot. Only elides redundant decoder
+    /// preparation. The mutation still verifies current membership.
+    sql_sequence_decoder_ready: ?*bool = null,
     /// Background artifact producers cannot turn a declarer's decrypt
     /// privilege into reusable plaintext. Set by trusted execution ingress.
     forbid_managed_field_decryption: bool = false,

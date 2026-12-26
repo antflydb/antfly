@@ -209,6 +209,10 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         }
 
         fn replayWal(self: *Self, journal: *wal.WAL, path: [:0]const u8, generation: ?voter_wal.Generation, key: [32]u8) !Log {
+            if (generation) |selected| {
+                const dir = try selected.openForReplay(self.genesis.io, self.genesis.dir);
+                dir.close(self.genesis.io);
+            } else try voter_wal.checkInitialWal(self.genesis.io, self.genesis.dir, self.genesis.pending);
             journal.* = try replica_wal.open(self.genesis.io, path.ptr, self.genesis.config, self.genesis.pending);
             errdefer journal.abandonAfterCrash();
             const cfg = self.genesis.config;

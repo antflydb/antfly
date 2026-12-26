@@ -1652,9 +1652,24 @@ pub const DurableSessionStore = struct {
         pub const VTable = struct {
             read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.ReadTxn,
             write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.WriteTxn,
+            get_owned: ?*const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const u8) anyerror!?[]u8 = null,
         };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
+        /// One independent observation. Never combine separate calls to
+        /// reconstruct a coherent multi-key read or a conditional write.
+        pub fn getOwned(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, key: []const u8) !?[]u8 {
+            try context.ensureActive();
+            if (self.vtable.get_owned) |get|
+                return Boundary.call("get_owned", self.boundary_dispatch, get, .{ self.ptr, alloc, context, key });
+            var txn = try self.read(alloc, context);
+            defer txn.abort();
+            const bytes = txn.get(key) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            return try alloc.dupe(u8, bytes);
+        }
         fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.ReadTxn {
             return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context });
         }
@@ -2272,6 +2287,17 @@ pub const DurableSessionStore = struct {
         defer self.alloc.free(key);
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
+            // This lookup decodes a single session. Admission and lease
+            // checks still open one consistent snapshot for all their keys.
+            if (self.routing_access) |access| {
+                const result = access.getOwned(self.alloc, context orelse .{}, key) catch |err| {
+                    if (retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+                const raw = result orelse return null;
+                defer self.alloc.free(raw);
+                return try self.decodeDurableSessionForOwner(alloc, id, raw, recovery_owner);
+            }
             var txn = if (context) |routing| try self.beginRoutingRead(store, routing) else try store.beginRead();
             defer txn.abort();
             const raw = txn.get(key) catch |err| {
@@ -4715,6 +4741,7 @@ pub const SessionStoreScope = enum {
 pub const SessionLeaseStore = struct {
     alloc: std.mem.Allocator,
     backend: DurableSessionStore.Backend,
+    routing_access: ?DurableSessionStore.RoutingAccess = null,
     mutation_mutex: ?*std.atomic.Mutex = null,
 
     pub fn init(alloc: std.mem.Allocator, store: *docstore_mod.DocStore) SessionLeaseStore {
@@ -4729,12 +4756,24 @@ pub const SessionLeaseStore = struct {
     }
 
     pub fn initFromDurable(durable: *DurableSessionStore) SessionLeaseStore {
-        return .{ .alloc = durable.alloc, .backend = durable.backend, .mutation_mutex = durable.mutationMutex() };
+        return .{
+            .alloc = durable.alloc,
+            .backend = durable.backend,
+            .routing_access = durable.routing_access,
+            .mutation_mutex = durable.mutationMutex(),
+        };
     }
 
     pub fn load(self: *const SessionLeaseStore, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?lease_mod.LeaseRecord {
         const key = try makeSessionLeaseKey(self.alloc, txn_id);
         defer self.alloc.free(key);
+        // Only standalone lease observations may skip opening a cut.
+        // Conditional mutations still read the lease inside their transaction.
+        if (self.routing_access) |access| {
+            const raw = (try access.getOwned(alloc, .{}, key)) orelse return null;
+            defer alloc.free(raw);
+            return lease_mod.Lease.decodeRecord(alloc, raw);
+        }
         var lease = switch (self.backend) {
             .docstore => |store| try lease_mod.Lease.init(self.alloc, store, key),
             .runtime => |store| try lease_mod.Lease.init(self.alloc, store, key),
@@ -4809,8 +4848,19 @@ pub const SessionLeaseStore = struct {
         defer lease.deinit();
         const owner_id = try ownerLeaseId(self.alloc, owner_node_id);
         defer self.alloc.free(owner_id);
-        if (existing_owner_only) return lease.renewExistingOwner(owner_id, now_ms, ttl_ms);
-        return lease.renew(owner_id, now_ms, ttl_ms);
+        if (!existing_owner_only) return lease.renew(owner_id, now_ms, ttl_ms);
+
+        // renewExistingOwner returns false for a missing or replaced owner.
+        // The colocated store separately reports a stale read cut or rejected
+        // compare as SessionLeaseLost. Rebuild from a fresh transaction with
+        // the original owner and timestamp. An uncertain submission escapes.
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            return lease.renewExistingOwner(owner_id, now_ms, ttl_ms) catch |err| {
+                if (DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                return err;
+            };
+        }
     }
 
     pub fn release(self: *const SessionLeaseStore, txn_id: db_mod.types.TxnId, owner_node_id: u64) !bool {
@@ -8796,6 +8846,7 @@ pub const SessionRegistry = struct {
         self.mutex.unlock();
 
         var renewed: usize = 0;
+        var unknown = false;
         var eligible: usize = 0;
         for (ids.items) |txn_id| {
             const session_lock = self.sessionLock(txn_id);
@@ -8808,6 +8859,13 @@ pub const SessionRegistry = struct {
             if (leased) {
                 self.renewLeaseLockedAt(txn_id, owner_node_id, now_ns) catch |err| switch (err) {
                     error.SessionLeaseLost => continue,
+                    // A lost acknowledgement is specific to this session.
+                    // Exclude its snapshot, but do not starve unrelated
+                    // sessions later in the same heartbeat pass.
+                    error.SessionWriteOutcomeUnknown => {
+                        unknown = true;
+                        continue;
+                    },
                     else => return err,
                 };
                 renewed += 1;
@@ -8841,6 +8899,7 @@ pub const SessionRegistry = struct {
                 cut.renew(deadline) catch {};
             }
         }
+        if (unknown) return error.SessionWriteOutcomeUnknown;
         return renewed;
     }
 

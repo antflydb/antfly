@@ -5360,10 +5360,11 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
 
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         if (forwarding != null)
             return textResponse(ctx, 400, "raft batch forwarding headers require routed endpoint");
@@ -6978,10 +6979,11 @@ pub const AntflyApiHandler = struct {
         const windowed_scope = if (write_identity) |key| key.windowed_scope else null;
         if (windowed_scope) |scope| if (scope.group != params.group_id)
             return textResponse(ctx, 409, "WrongRequestScope");
-        const forwarding = internal_batch_forwarding.parseValues(
+        const forwarding = internal_batch_forwarding.parseHop(
             ctx.header(internal_batch_forwarding.remaining_ms_header),
             ctx.header(internal_batch_forwarding.forwards_remaining_header),
             ctx.header(internal_batch_forwarding.campaign_allowed_header),
+            ctx.header(internal_batch_forwarding.previous_node_header),
         ) catch return textResponse(ctx, 400, "invalid raft batch forwarding headers");
         const forwarding_context = forwarding orelse return textResponse(ctx, 400, "missing raft batch forwarding headers");
         const body = (try ctx.body()) orelse "";
@@ -15013,6 +15015,12 @@ pub const AntflyApiHandler = struct {
         const HttpScanSink = struct {
             ctx: *httpx.Context,
             writer: ?httpx.Context.StreamWriter = null,
+            // A later shard can refuse ReadIndex after an earlier shard has
+            // emitted rows. Defer the HTTP status for small, limited pages.
+            // Unbounded scans stream immediately. Larger pages switch once
+            // to the transport and retain its backpressure from then on.
+            prefix_limit: usize,
+            prefix: std.ArrayListUnmanaged(u8) = .empty,
 
             fn sink(state: *@This()) table_reads.ScanStreamSink {
                 return .{ .context = state, .start_fn = start, .write_fn = write };
@@ -15020,17 +15028,29 @@ pub const AntflyApiHandler = struct {
 
             fn start(raw: ?*anyopaque) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
+                if (state.prefix_limit == 0) try state.publish();
+            }
+
+            fn publish(state: *@This()) !void {
                 if (state.writer != null) return;
                 state.writer = try state.ctx.streamResponseWithContentType(200, "application/x-ndjson");
+                if (state.prefix.items.len != 0) {
+                    try state.writer.?.write(state.prefix.items);
+                    state.prefix.clearAndFree(state.ctx.allocator);
+                }
             }
 
             fn write(raw: ?*anyopaque, bytes: []const u8) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
-                if (state.writer == null) try start(state);
+                if (state.writer == null and bytes.len <= state.prefix_limit - state.prefix.items.len) {
+                    return state.prefix.appendSlice(state.ctx.allocator, bytes);
+                }
+                try state.publish();
                 try state.writer.?.write(bytes);
             }
         };
-        var stream = HttpScanSink{ .ctx = ctx };
+        var stream = HttpScanSink{ .ctx = ctx, .prefix_limit = if (scan_req.opts.limit == 0) 0 else 32 * 1024 };
+        defer stream.prefix.deinit(alloc);
         const found = source.scanStream(
             alloc,
             decoded_table_name,
@@ -15112,9 +15132,11 @@ pub const AntflyApiHandler = struct {
             };
         };
         if (!found) {
+            if (stream.writer != null) return error.TableNotFound;
             _ = ctx.status(404);
             return ctx.text("not found");
         }
+        try stream.publish();
         try stream.writer.?.close();
         return ctx.response.build();
     }
@@ -15202,6 +15224,7 @@ pub const AntflyApiHandler = struct {
                 error.RowPolicyCatalogChanged, error.RowPolicyReadersActive, error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported => return textResponse(ctx, 409, "row policy publication changed"),
                 error.RowPolicyAuthorityUnavailable => return textResponse(ctx, 503, "row policy authority unavailable"),
                 error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout => {
+                    if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=binding_unavailable err={s}", .{@errorName(err)});
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(ctx.allocator);
                     return respondOwnedApiResponse(ctx, &response);
                 },
@@ -15340,6 +15363,7 @@ pub const AntflyApiHandler = struct {
             error.RestoreStagingInProgress,
             error.GenerationTransitionActive,
             => {
+                if (db_mod.types.write_stall_trace.enabled()) std.log.info("antfly_stall_lookup phase=lookup_unavailable err={s}", .{@errorName(err)});
                 var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(alloc);
                 return respondOwnedApiResponse(ctx, &response);
             },
@@ -26506,8 +26530,13 @@ test "httpx antfly scan reports a stale owner descriptor as temporarily unavaila
             return error.UnexpectedTestCall;
         }
 
-        fn scanStream(_: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency, _: table_reads.ScanStreamSink) !bool {
+        fn scanStream(_: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: []const u8, _: []const u8, opts: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency, sink: table_reads.ScanStreamSink) !bool {
             try std.testing.expectEqualStrings("docs", table_name);
+            if (opts.limit != 0) {
+                try sink.start();
+                try sink.write("{\"title\":\"first-shard\"}\n");
+                return error.StorageReadTemporarilyUnavailable;
+            }
             return error.StorageKernelOwnerStaleDescriptor;
         }
 
@@ -26522,13 +26551,17 @@ test "httpx antfly scan reports a stale owner descriptor as temporarily unavaila
     }, null);
     defer api_server.deinit();
     var handler = AntflyApiHandler{ .api_server = &api_server };
-    var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/documents");
-    defer request.deinit();
-    var ctx = httpx.Context.init(alloc, undefined, &request);
-    defer ctx.deinit();
-    var response = try handler.scanKeys(&ctx, "docs");
-    defer response.deinit();
-    try std.testing.expectEqual(@as(u16, 503), response.status.code);
+    for ([_][]const u8{ "{}", "{\"limit\":10}" }) |body| {
+        var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/tables/docs/documents");
+        defer request.deinit();
+        request.body = body;
+        var ctx = httpx.Context.init(alloc, undefined, &request);
+        defer ctx.deinit();
+        var response = try handler.scanKeys(&ctx, "docs");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body orelse "", "first-shard") == null);
+    }
 }
 
 test "httpx antfly scan honors optional body and documented bad requests" {
@@ -26585,6 +26618,30 @@ test "httpx antfly scan honors optional body and documented bad requests" {
     try std.testing.expect(std.mem.indexOf(u8, bodyless.body.?, "\"_id\":\"doc:a\"") != null);
 
     const headers = [_][2][]const u8{.{ "content-type", "application/json" }};
+    var limited = try requestWithRetry(&client, client_io.io(), .POST, scan_url, "{\"limit\":10}", &headers, 20);
+    defer limited.deinit();
+    try std.testing.expectEqual(@as(u16, 200), limited.status.code);
+    try std.testing.expectEqualStrings(bodyless.body.?, limited.body.?);
+
+    // Crossing the prefix budget must flush the first row exactly once,
+    // preserve the large row and stream the suffix in order.
+    const large: [33 * 1024]u8 = @splat('x');
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:b", .value = "{\"title\":\"" ++ large ++ "\"}" },
+            .{ .key = "doc:c", .value = "{\"title\":\"omega\"}" },
+        },
+        .timestamp_ns = 4322,
+    });
+    var spilled = try requestWithRetry(&client, client_io.io(), .POST, scan_url, "{\"limit\":10,\"fields\":[\"title\"]}", &headers, 20);
+    defer spilled.deinit();
+    try std.testing.expectEqual(@as(u16, 200), spilled.status.code);
+    var lines = std.mem.tokenizeScalar(u8, spilled.body.?, '\n');
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, &large) != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, "omega") != null);
+    try std.testing.expect(lines.next() == null);
+
     var unsupported = try requestWithRetry(
         &client,
         client_io.io(),

@@ -61,9 +61,10 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
-/// Linux Debug registration can nest a retained catalog apply inside an
-/// HTTP request. Both consensus backends need the same worker stack.
-pub const catalog_handler_stack_size: usize = if (@import("builtin").os.tag == .linux and @import("builtin").mode == .debug)
+/// Registration and partition recovery can nest retained catalog apply and
+/// schema projection inside a request. Debug frames exceed 16 MiB on both
+/// Linux and macOS. Use the same budget for peer, admin and worker threads.
+pub const catalog_handler_stack_size: usize = if (@import("builtin").mode == .debug)
     32 * 1024 * 1024
 else
     std.Thread.SpawnConfig.default_stack_size;
@@ -2479,6 +2480,10 @@ pub const MetadataHttpServer = struct {
             null;
         const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
+        // Reject unsigned enrollment while the response still proves that
+        // no catalog owner was invoked. Older commands remain replayable.
+        if (input == .store_root_enroll and input.store_root_enroll.mldsa87 == null)
+            return ctx.status(400).text("InvalidStoreRootEnrollment");
         // An exact catalog receipt is read behind the backend's linearizable
         // read barrier. A follower can serve it without proposal authority.
         if (input != .sql_catalog_outcome)
@@ -2489,6 +2494,8 @@ pub const MetadataHttpServer = struct {
         if (input == .resolver_authority_mutate) context.catalog_compare_rejected = &compare_rejected;
         var scope_supersession_ready = false;
         if (input == .sql_prepared_read) context.sql_scope_supersession_ready = &scope_supersession_ready;
+        var sequence_decoder_ready = false;
+        if (input == .sql_sequence_snapshot) context.sql_sequence_decoder_ready = &sequence_decoder_ready;
         // Default to unknown before invoking an owner. Any later allocation
         // failure must not preserve a stale not-proposed response header.
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
@@ -2530,6 +2537,7 @@ pub const MetadataHttpServer = struct {
             // owner has checked the complete live membership at this cut.
             if (input.requiresSqlSnapshotCapability()) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_snapshot_header, if (self.source.quorum_ranked_sql) "2" else "1");
             if (scope_supersession_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_scope_supersession_header, "1");
+            if (sequence_decoder_ready) try ctx.setHeader(@import("http_client.zig").MetadataHttpClient.sql_sequence_decoder_header, "1");
         }
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_committed);
         try ctx.setHeader("content-type", input.responseContentType());

@@ -49,6 +49,7 @@ pub const DirectoryKeyringOptions = struct {
 pub const WalOptions = struct {
     directory_keyring: ?DirectoryKeyringOptions = null,
     no_sync: bool = false,
+    disable_compression: bool = false,
     artificial_sync_delay_ns: u64 = 0,
     group_commit_window_ns: u64 = 0,
     group_commit_max_requests: usize = 64,
@@ -96,6 +97,7 @@ pub const WAL = struct {
             .group_commit_max_requests = @intCast(opts.group_commit_max_requests),
             .commit_backend = commitBackendRaw(opts.commit_backend),
             .no_sync = @intFromBool(opts.no_sync),
+            .disable_compression = @intFromBool(opts.disable_compression),
             .read_only = @intFromBool(opts.read_only),
             .model_commit_backend_completions = @intFromBool(opts.model_commit_backend_completions),
         }, &result));

@@ -1056,20 +1056,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
     }
 }
 
-fn applyCommittedSnapshotFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, table: []const u8, body: []const u8, term: u64, index: u64) !@import("kernel_owner_client.zig").Response {
-    const clock = @import("antfly_platform").time;
-    const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
-    while (true) {
-        return owner.replicatedBatchAtRaftEntryJson(table, body, term, index) catch |err| switch (err) {
-            error.RaftApplyWriterUnavailable => {
-                if (clock.monotonicNs() >= deadline) return err;
-                try std.testing.io.sleep(.fromMilliseconds(2), .awake);
-                continue;
-            },
-            else => return err,
-        };
-    }
-}
+const applyCommittedSnapshotFixtureEntry = @import("committed_entry_fixture.zig").apply;
 
 /// Actual native snapshot materialization/installation followed by retained
 /// control replay. Committed entries are fixture inputs, not quorum evidence;

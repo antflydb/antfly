@@ -346,7 +346,12 @@ def execute_distributed_sql(
     """Retry read restarts, refused DDL and opt-in precommit read failures."""
     label = diagnostic_label or statement
 
+    attempts = 0
+    last_refusal = None
+
     def submit_once():
+        nonlocal attempts, last_refusal
+        attempts += 1
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
@@ -355,11 +360,17 @@ def execute_distributed_sql(
             # effects. Follow the API's explicit snapshot restart result.
             assert statement.startswith("SELECT ")
             diagnostic = response.json()
+            last_refusal = (
+                response.status_code,
+                diagnostic.get("code"),
+                diagnostic.get("message"),
+            )
             if retryable_snapshot_restart(diagnostic):
                 return None
         if response.status_code == 503:
             diagnostic = response.json()
             message = diagnostic.get("message", "")
+            last_refusal = (response.status_code, diagnostic.get("code"), message)
             if retry_precommit_read and retryable_precommit_read(diagnostic):
                 return None
             unavailable_read = statement.startswith("SELECT ") and message.startswith(
@@ -381,7 +392,11 @@ def execute_distributed_sql(
         return response.json()
 
     result = wait_until(submit_once, timeout_s=timeout_s)
-    assert result, (label, cluster.debug_logs())
+    assert result, (
+        label,
+        {"attempts": attempts, "last_refusal": last_refusal},
+        cluster.debug_logs(),
+    )
     return result
 
 

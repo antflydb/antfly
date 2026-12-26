@@ -15,31 +15,186 @@ from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
     CatalogFaultCut,
+    ColdReader,
     ContendedCounter,
+    CrashRead,
     UnconfirmedIncrement,
+    assert_mixed_document,
     catalog_sequence_identities,
     check_counter_history,
+    crash_payload,
     check_unconfirmed_sequence,
     create_mixed_catalog_objects,
     journal_counters,
     journal_deltas,
+    longest_ack_gap_ms,
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
     read_cold_receipt,
+    read_mixed_document,
+    recovery_snapshot,
+    restart_catalog_majority,
+    request,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
     PROFILES,
     arguments,
+    catalog_totals,
     retained_storage,
     trial_medians,
     trial_metrics,
     verify,
+    verify_voter_counts,
 )
 
 
+def voter_samples(data=3, metadata=3):
+    def readings(start, end):
+        return {"initial": {"live_voters": start}, "final": {"live_voters": end}}
+
+    return {
+        "samples": 2,
+        "data": readings(3, data),
+        "metadata": readings(3, metadata),
+        "cluster": readings(6, data + metadata),
+    }
+
+
+class VoterCountTests(unittest.TestCase):
+    def test_only_the_expected_voter_may_exit(self):
+        for profile, samples in (
+            ("steady", voter_samples(data=2)),
+            ("contended", voter_samples(metadata=2)),
+            ("metadata_crash", voter_samples(data=2)),
+            ("catalog_concurrent_crash", voter_samples(metadata=2, data=2)),
+            ("public_voter_crash", voter_samples()),
+        ):
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                verify_voter_counts(samples, profile)
+
+    def test_rejects_missing_or_inconsistent_observations(self):
+        for role, boundary in (("data", "initial"), ("cluster", "final")):
+            samples = voter_samples(data=2)
+            del samples[role][boundary]
+            with self.assertRaisesRegex(ValueError, f"live {role} voters"):
+                verify_voter_counts(samples, "public_voter_crash")
+
+
+class CatalogSurvivorTests(unittest.TestCase):
+    def test_crash_on_other_survivor_is_reported_before_cold_restart(self):
+        cluster = Mock(processes={2: Mock(), 3: Mock()})
+        cluster.processes[2].poll.return_value = None
+        cluster.processes[3].poll.return_value = -6
+        with self.assertRaisesRegex(AssertionError, "voter 3 .*status -6"):
+            restart_catalog_majority(cluster)
+        cluster.stop.assert_not_called()
+
+    @patch("hosted_catalog_recovery.await_ready")
+    @patch("hosted_catalog_recovery.start_catalog_voter")
+    def test_intentional_owner_loss_allows_restart_of_survivors(self, start, ready):
+        cluster = Mock(processes={1: Mock(), 3: Mock()})
+        for process in cluster.processes.values():
+            process.poll.return_value = None
+        restart_catalog_majority(cluster, voters=(1, 3))
+        self.assertEqual([c.args[1] for c in start.call_args_list], [1, 3])
+        ready.assert_called_once_with(cluster, (1, 3))
+
+
+class RecoverySnapshotTests(unittest.TestCase):
+    unavailable = (
+        503,
+        b"metadata authority unavailable",
+        {
+            "X-Antfly-Metadata-Not-Leader": "true",
+            "Retry-After": "1",
+        },
+    )
+
+    def setUp(self):
+        self.cluster = Mock(cluster={"1": {"orchestration_url": "http://node"}})
+        for name in ("service_token", "json_response", "time.sleep", "time.monotonic"):
+            mock = patch("hosted_catalog_recovery." + name)
+            setattr(self, name.split(".")[-1], mock.start())
+            self.addCleanup(mock.stop)
+        self.monotonic.return_value = 10
+
+    def test_authority_read_retries_with_remaining_time(self):
+        self.monotonic.side_effect = [10, 10, 11]
+        self.json_response.side_effect = [self.unavailable, (200, b'{"tables":[]}', {})]
+        self.assertEqual(recovery_snapshot(self.cluster, 1, 13), {"tables": []})
+        self.sleep.assert_called_once_with(1)
+        for call, timeout in zip(
+            self.json_response.call_args_list, [3, 2], strict=True
+        ):
+            self.assertEqual(
+                call.args,
+                ("http://node/internal/v1/catalog/linearizable-snapshot", "POST", {}),
+            )
+            self.assertEqual(call.kwargs["timeout"], timeout)
+
+    def test_no_retry_without_hint_or_time_for_another_read(self):
+        for reply in ((503, b"busy", {}), self.unavailable):
+            self.json_response.return_value = reply
+            with self.assertRaises(AssertionError):
+                recovery_snapshot(self.cluster, 1, 11)
+        self.assertEqual(self.json_response.call_count, 2)
+        self.sleep.assert_not_called()
+
+    def test_persistent_refusal_is_bounded(self):
+        self.json_response.return_value = self.unavailable
+        with self.assertRaises(AssertionError):
+            recovery_snapshot(self.cluster, 1, 60)
+        self.assertEqual(self.json_response.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_authority_hint_cannot_retry_an_ambiguous_table_create(self):
+        self.json_response.return_value = self.unavailable
+        result = request(self.cluster, 1, "POST", "/internal/v1/tables/companion", {})
+        self.assertEqual(result, self.unavailable[:2])
+        self.json_response.assert_called_once()
+        self.sleep.assert_not_called()
+
+
 class ComparisonTests(unittest.TestCase):
+    def test_catalog_totals_keep_rare_retries_and_unknowns_separate(self):
+        clean = {
+            "count": 64,
+            "unconfirmed": 0,
+            "admission_retry_reasons": {},
+            "admission_retries": 0,
+            "dispatch_retries": 0,
+            "recovered_commit_receipts": 0,
+        }
+        slow = dict(
+            clean,
+            count=63,
+            unconfirmed=1,
+            admission_retry_reasons={"statement_read": 1, "superseded": 2},
+            admission_retries=3,
+            recovered_commit_receipts=1,
+        )
+        totals = catalog_totals(
+            [
+                ("first", clean),
+                ("second", slow),
+                ("third", clean),
+                ("fourth", dict(clean, dispatch_retries=2)),
+            ]
+        )
+        self.assertEqual(totals["count"], 255)
+        self.assertEqual(totals["unconfirmed"], 1)
+        self.assertEqual(totals["recovered_commit_receipts"], 1)
+        self.assertEqual(totals["trials_with_retries"], ["second", "fourth"])
+        self.assertEqual(
+            totals["admission_retry_reasons"], slow["admission_retry_reasons"]
+        )
+        self.assertEqual(totals["admission_retries"], 3)
+        self.assertEqual(totals["dispatch_retries"], 2)
+        with self.assertRaisesRegex(ValueError, "second"):
+            catalog_totals([("second", dict(slow, admission_retries=2))])
+
     def test_catalog_fault_waits_for_request_body_and_keeps_original_reply(self):
         cut = CatalogFaultCut(2)
         stopped = Event()
@@ -129,18 +284,29 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 journal_deltas(invalid, start)
 
+    def test_ack_gaps_follow_completion_order_and_require_two_successes(self):
+        self.assertIsNone(longest_ack_gap_ms([]))
+        self.assertIsNone(longest_ack_gap_ms([42]))
+        self.assertEqual(longest_ack_gap_ms([42, 42]), 0)
+        completions = (t for t in [14_000_000, 1_750_000, 19_000_000, 1_000_000])
+        self.assertEqual(longest_ack_gap_ms(completions), 12.25)
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
             "data": {"total_bytes": 40, "allocated_total_bytes": 32},
         }
         resources = {
+            "host_busy_percent": 71,
+            "data": {"sampled_cpu_s": 1.5, "sampled_peak_rss_bytes": 48},
+            "metadata": {"sampled_cpu_s": 0.5, "sampled_peak_rss_bytes": 20},
             "cluster": {
+                "sampled_disk_write_bytes": 1024,
                 "sampled_cpu_s": 2,
                 "sampled_peak_rss_bytes": 50,
                 "sampled_peak_threads": 20,
                 "threads_at_peak_rss": 15,
-            }
+            },
         }
         row = {
             "voter_resources": resources,
@@ -151,10 +317,16 @@ class ComparisonTests(unittest.TestCase):
             "ms_to_first_new_update_ack": 11,
             "ms_to_first_new_catalog_commit": 200,
         }
+        row["updates"]["longest_ack_gap_ms"] = 0
+        row["catalog_creates"]["longest_ack_gap_ms"] = 250
         first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["longest_catalog_ack_gap_ms"], 250)
+        self.assertEqual(first["longest_update_ack_gap_ms"], 0)
         self.assertEqual(first["retained_allocated_bytes"], 48)
         self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
         self.assertEqual(first["data_operations_per_s"], 123)
+        self.assertEqual(first["sampled_disk_write_bytes"], 1024)
+        del resources["cluster"]["sampled_disk_write_bytes"]
         del storage["data"]["allocated_total_bytes"]
         resources["cluster"]["sampled_peak_threads"] = 24
         resources["cluster"]["threads_at_peak_rss"] = 17
@@ -162,6 +334,11 @@ class ComparisonTests(unittest.TestCase):
         second = trial_metrics("metadata_crash", row, storage)
         summary = trial_medians([first, second])
         self.assertNotIn("retained_allocated_bytes", summary)
+        self.assertNotIn("sampled_disk_write_bytes", summary)
+        self.assertEqual(summary["host_busy_percent"], 71)
+        self.assertEqual(summary["metadata_sampled_cpu_s"], 0.5)
+        self.assertEqual(summary["data_sampled_peak_rss_bytes"], 48)
+        self.assertEqual(summary["sampled_peak_rss_bytes"], 50)
         self.assertEqual(summary["retained_logical_bytes"], 60)
         self.assertEqual(summary["update_p99_ms"], 20)
         self.assertEqual(summary["sampled_peak_threads"], 22)
@@ -171,15 +348,22 @@ class ComparisonTests(unittest.TestCase):
             {
                 "voter_resources": resources,
                 "acknowledged_writes_per_s": 45,
+                "unacknowledged_visible": 3,
+                "unacknowledged_missing": 2,
+                "post_crash_dispatched_unacknowledged": 1,
+                "unacknowledged_first_seen_cold": 1,
+                "unacknowledged_absent_cold": 1,
                 "acknowledged_write_latency": {"p99_ms": 17},
                 "strong_read_latency": {"p99_ms": 8},
                 "ms_to_first_new_write_ack": 150,
+                "longest_ack_gap_ms": 170,
             },
             storage,
         )
         self.assertNotIn("data_operations_per_s", crash)
         self.assertEqual(crash["acknowledged_writes_per_s"], 45)
         self.assertEqual(crash["ms_to_first_new_write_ack"], 150)
+        self.assertEqual(crash["longest_write_ack_gap_ms"], 170)
 
     def test_voter_outcomes_survive_unrelated_log_traffic(self):
         with tempfile.TemporaryDirectory() as root:
@@ -196,14 +380,88 @@ class ComparisonTests(unittest.TestCase):
                 + "\n"
                 + "warning: data raft pre-admission failed phase=metadata_refresh\n"
                 * 60
+                + "warning: data read-index wait failed error=ReadIndexTimeout\n" * 40
+                + "info: antfly_stall_lookup phase=lookup_unavailable err=StorageBusy\n"
                 + "warning: data raft document apply deferred\n" * 100
             )
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
             self.assertEqual(len(report["refusals"]), 8)
+            self.assertEqual(len(report["reads"]), 12)
+            self.assertIn("StorageBusy", report["reads"][-1])
+
+    def test_cold_reader_keeps_connections_per_gateway_and_closes_failed_get(self):
+        reader = ColdReader()
+        first, second = Mock(), Mock()
+        for conn in (first, second):
+            conn.sock = None
+        path = "/documents/key?consistency=read_index"
+        with patch(
+            "hosted_catalog_recovery.http.client.HTTPConnection",
+            side_effect=[first, second],
+        ) as connect:
+            first.request.side_effect = OSError(errno.EADDRNOTAVAIL, "busy")
+            with self.assertRaises(OSError):
+                reader.get("http://one" + path, 5)
+            first.close.assert_called_once()
+            first.request.side_effect = None
+            for conn, origin in ((first, "one"), (second, "two")):
+                response = conn.getresponse.return_value = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=False)
+                response.status = 200
+                response.read.return_value = origin.encode()
+                self.assertEqual(
+                    reader.get("http://" + origin + path, 4), (200, origin.encode())
+                )
+                conn.request.assert_called_with("GET", path)
+            first.sock = Mock()
+            self.assertEqual(reader.get("http://one" + path, 2), (200, b"one"))
+            first.sock.settimeout.assert_called_with(2)
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(reader.connects, 3)
+        reader.close()
+        second.close.assert_called_once()
+        self.assertEqual(first.close.call_count, 2)
+
+    def test_cold_document_backoff_releases_admission_and_shares_deadline(self):
+        busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
+        permit = Mock()
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic",
+                side_effect=[0, 0, 0, 0.25, 0.5, 0.5, 0.75, 1.75, 1.75],
+            ),
+            patch(
+                "hosted_catalog_recovery.time.sleep",
+                side_effect=lambda _: self.assertEqual(
+                    permit.acquire.call_count, permit.release.call_count
+                ),
+            ) as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                side_effect=[
+                    busy,
+                    (503, b"", {"Retry-After": "1"}),
+                    (200, b'{"count":1}', {}),
+                ],
+            ) as get,
+        ):
+            self.assertEqual(
+                read_mixed_document(
+                    "peer", "row", 1, False, cold=True, admission=permit, timeout=2
+                ),
+                (True, {"loopback_unavailable": 1, "cold_unavailable": 1}),
+            )
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.25, 1])
+        self.assertEqual(
+            [c.kwargs["timeout"] for c in get.call_args_list], [2, 1.5, 0.25]
+        )
+        self.assertEqual(permit.release.call_count, 3)
 
     def test_cold_receipt_reads_share_the_original_deadline_across_port_pressure(self):
         uri = "http://localhost/documents/key?consistency=read_index"
+        reader = ColdReader()
         busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
         with (
             patch(
@@ -211,12 +469,12 @@ class ComparisonTests(unittest.TestCase):
             ),
             patch("hosted_catalog_recovery.time.sleep") as sleep,
             patch(
-                "hosted_catalog_recovery.json_request",
+                "hosted_catalog_recovery.ColdReader.get",
                 side_effect=[busy, (503, b""), (404, b"")],
             ) as get,
         ):
-            self.assertEqual(read_cold_receipt(uri, 2), (404, b"", 1))
-        self.assertEqual([call.args for call in get.call_args_list], [(uri, "GET")] * 3)
+            self.assertEqual(read_cold_receipt(uri, 2, reader=reader), (404, b"", 1))
+        self.assertEqual([call.args for call in get.call_args_list], [(uri,)] * 3)
         self.assertEqual(
             [call.kwargs["timeout"] for call in get.call_args_list], [2, 1, 0.95]
         )
@@ -225,21 +483,21 @@ class ComparisonTests(unittest.TestCase):
         with (
             patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.5]),
             patch("hosted_catalog_recovery.time.sleep") as sleep,
-            patch("hosted_catalog_recovery.json_request", side_effect=busy) as get,
+            patch("hosted_catalog_recovery.ColdReader.get", side_effect=busy) as get,
             self.assertRaises(TimeoutError),
         ):
-            read_cold_receipt(uri, 0.5)
+            read_cold_receipt(uri, 0.5, reader=reader)
         sleep.assert_called_once_with(0.5)
         get.assert_called_once()
         with (
             patch("hosted_catalog_recovery.time.monotonic", return_value=0),
             patch(
-                "hosted_catalog_recovery.json_request",
+                "hosted_catalog_recovery.ColdReader.get",
                 side_effect=ConnectionResetError(),
             ) as get,
             self.assertRaises(ConnectionResetError),
         ):
-            read_cold_receipt(uri, 1)
+            read_cold_receipt(uri, 1, reader=reader)
         get.assert_called_once()
 
     def test_unknown_increments_are_observed_without_replay_or_success(self):
@@ -325,6 +583,27 @@ class ComparisonTests(unittest.TestCase):
         for d in diagnostics:
             self.assertEqual(d["attempted"], {"count": 1})
 
+    def test_failed_read_before_cut_keeps_original_error(self):
+        process = Mock()
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response",
+                return_value=(201, b'{"status":"committed","inserted":1}', {}),
+            ),
+            patch(
+                "hosted_catalog_recovery.read_mixed_document",
+                side_effect=TimeoutError("read timed out"),
+            ),
+            self.assertRaisesRegex(
+                AssertionError,
+                "Crash read failed.*survivor.*'acknowledged': True.*'start_ms_from_crash': None.*read timed out",
+            ),
+        ):
+            measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        process.kill.assert_not_called()
+
     def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
         killed = Event()
         process = Mock()
@@ -332,17 +611,19 @@ class ComparisonTests(unittest.TestCase):
         process.kill.side_effect = killed.set
         endpoints = []
 
-        def send(url, method, payload, timeout):
+        reads = []
+
+        def send(url, method, payload=None, *, timeout):
+            if method == "GET":
+                reads.append(url)
+                return 200, json.dumps({"count": len(reads)}), {}
             endpoints.append(url.split("/")[0])
             if len(endpoints) == 3:
                 self.assertTrue(killed.wait(5))
                 raise ConnectionResetError()
             return 201, b'{"status":"committed","inserted":1}', {}
 
-        with (
-            patch("hosted_catalog_recovery.json_response", side_effect=send),
-            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
-        ):
+        with patch("hosted_catalog_recovery.json_response", side_effect=send):
             receipts, timing = measure_public_voter_crash(
                 "writer", ["survivor"], process, 1, 4, indexed=False
             )
@@ -351,7 +632,158 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
         self.assertEqual(timing["pre_crash_acknowledged"], 2)
         self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
-        self.assertEqual([ack for _, _, ack in receipts], [True, True, False, True])
+        self.assertEqual([r.acknowledged for r in receipts], [True, True, False, True])
+        self.assertIn(
+            "/voter-crash-0000-00003?consistency=read_index",
+            reads[2],
+        )
+        self.assertEqual(timing["unacknowledged_visible"], 1)
+        self.assertEqual(timing["unacknowledged_missing"], 0)
+        receipts[2].check_recovery([True, True])
+        with self.assertRaises(AssertionError):
+            receipts[2].check_recovery([False, False])
+
+    def test_crash_separates_inflight_rejection_from_uncertain_retry(self):
+        killed = Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.kill.side_effect = killed.set
+        endpoints = []
+
+        def send(url, method, payload=None, *, timeout):
+            endpoints.append(url.split("/")[0])
+            if len(endpoints) == 3:
+                self.assertTrue(killed.wait(5))
+                return 429, b"write capacity exhausted", {}
+            if len(endpoints) == 4:
+                return 409, b"write outcome unknown", {}
+            return 201, b'{"status":"committed","inserted":1}', {}
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch(
+                "hosted_catalog_recovery.read_mixed_document", return_value=(True, {})
+            ),
+        ):
+            receipts, timing = measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        self.assertEqual(endpoints, ["writer"] * 3 + ["survivor"] * 2)
+        self.assertFalse(receipts[2].acknowledged)
+        self.assertEqual(timing["definite_write_retries"], 1)
+        self.assertEqual(timing["in_flight_definite_rejections"], 1)
+        self.assertEqual(timing["post_crash_dispatched_unacknowledged"], 1)
+
+    def test_read_index_election_retries_only_the_same_get_within_budget(self):
+        failure = b"group leader unavailable"
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0, 1]),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                side_effect=[
+                    (503, failure, {"Retry-After": "1"}),
+                    (200, b'{"count":1}', {}),
+                ],
+            ) as get,
+        ):
+            self.assertEqual(
+                assert_mixed_document("peer", "row", 1, False, timeout=2),
+                {"group_leader_unavailable": 1},
+            )
+        sleep.assert_called_once_with(1)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in get.call_args_list], [2, 1]
+        )
+        self.assertEqual(
+            [call.args for call in get.call_args_list],
+            [("peer/db/v1/tables/placed/documents/row?consistency=read_index", "GET")]
+            * 2,
+        )
+        for reply in ((500, failure), (503, b"other failure")):
+            with patch(
+                "hosted_catalog_recovery.json_response", return_value=(*reply, {})
+            ) as get:
+                with self.assertRaises(AssertionError):
+                    assert_mixed_document("peer", "row", 1, False)
+                get.assert_called_once()
+
+    def test_storage_read_backoff_does_not_extend_the_deadline(self):
+        failure = b'{"code":"storage_read_temporarily_unavailable","retryable":true}'
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.1, 0.5]
+            ),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_response",
+                return_value=(503, failure, {"Retry-After": "1"}),
+            ) as get,
+            self.assertRaises(AssertionError),
+        ):
+            assert_mixed_document("peer", "row", 1, False, timeout=0.5)
+        sleep.assert_called_once_with(0.4)
+        get.assert_called_once()
+
+    def test_crash_payload_verifies_all_bytes_even_after_reply_loss(self):
+        key = "voter-crash-0000-00001"
+        size = 65537
+        payload = crash_payload(key, size)
+        self.assertEqual(size, len(payload.encode()))
+        for received in (payload, payload[:-1], crash_payload("another", size), None):
+            body = json.dumps({"count": 1, "payload": received})
+            with patch(
+                "hosted_catalog_recovery.json_response", return_value=(200, body, {})
+            ):
+
+                def read():
+                    return read_mixed_document(
+                        "reader", key, 1, False, allow_absent=True, payload_bytes=size
+                    )
+
+                if received == payload:
+                    self.assertTrue(read()[0])
+                else:
+                    with self.assertRaisesRegex(AssertionError, "65537-byte payload"):
+                        read()
+        for engine in ("raft", "quepaxa"):
+            args = arguments("antfly", engine, "public_voter_crash", payload_bytes=size)
+            self.assertEqual(str(size), args[args.index("--crash-payload-bytes") + 1])
+
+    def test_mixed_reads_return_only_retry_counts(self):
+        with patch(
+            "hosted_catalog_recovery.json_response",
+            side_effect=[
+                (504, b"request deadline exceeded", {}),
+                (200, b'{"count":1}', {}),
+                (404, b"", {}),
+            ],
+        ):
+            self.assertEqual(
+                assert_mixed_document("peer", "row", 1, False), {"deadline": 1}
+            )
+            self.assertEqual(assert_mixed_document("peer", "deleted", None, False), {})
+
+    def test_unconfirmed_crash_read_accepts_late_commit_but_checks_payload(self):
+        with patch(
+            "hosted_catalog_recovery.json_response", return_value=(404, b"", {})
+        ):
+            visible, _ = read_mixed_document("peer", "row", 1, True, allow_absent=True)
+            self.assertFalse(visible)
+            with self.assertRaises(AssertionError):
+                read_mixed_document("peer", "row", 1, True)
+        row = CrashRead("row", 1, False, visible)
+        row.check_recovery([False, False])
+        row.check_recovery([True, True])
+        with self.assertRaises(AssertionError):
+            row.check_recovery([False, True])
+        for invalid in ({"count": 2}, {"count": 1, "label": "wrong"}):
+            with patch(
+                "hosted_catalog_recovery.json_response",
+                return_value=(200, json.dumps(invalid), {}),
+            ):
+                with self.assertRaises(AssertionError):
+                    read_mixed_document("peer", "row", 1, True, allow_absent=True)
 
     def test_partial_placement_waits_only_for_missing_intents(self):
         ids = [100, 101, 102]
@@ -457,7 +889,7 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 150,
-            "voter_resources": {"samples": 2},
+            "voter_resources": voter_samples(),
             "write_admission_limit_override": 32,
             "read_voters": 2,
             "read_concurrency_limit": 8,
@@ -541,7 +973,7 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 25,
-            "voter_resources": {"samples": 2},
+            "voter_resources": voter_samples(),
             "write_admission_limit_override": 32,
             "read_voters": 2,
             "read_concurrency_limit": 8,
@@ -580,6 +1012,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("--mixed-metadata-crash", arguments("antfly", "raft", fault))
         measured.update(
             phase="metadata_crash",
+            voter_resources=voter_samples(metadata=2),
             pre_crash_acknowledged_updates=70,
             post_crash_dispatched_and_acknowledged_updates=316,
             ms_to_first_new_catalog_commit=30,
@@ -720,12 +1153,18 @@ class ComparisonTests(unittest.TestCase):
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "writes_per_client": 25,
-            "voter_resources": {"samples": 2},
+            "write_admission_limit_override": 32,
+            "unacknowledged_visible": 1,
+            "unacknowledged_missing": 1,
+            "voter_resources": voter_samples(data=2),
             "strong_read_latency": {"count": 400},
             "acknowledged_write_latency": {"count": 398},
             "pre_crash_acknowledged": 200,
             "post_crash_dispatched_and_acknowledged": 198,
             "write_attempts_in_flight_at_crash": 2,
+            "in_flight_definite_rejections": 0,
+            "definite_write_retries": 1,
+            "post_crash_dispatched_unacknowledged": 0,
         }
         cold = {
             "phase": "public_voter_crash_cold_verification",
@@ -734,9 +1173,36 @@ class ComparisonTests(unittest.TestCase):
             "unacknowledged_present": 1,
             "unacknowledged_absent": 1,
         }
-        verify([measured, cold], "raft", measured["phase"])
+        report = verify([measured, cold], "raft", measured["phase"])
+        self.assertEqual(report["unacknowledged_absent_cold"], 1)
+        retried = measured | {
+            "in_flight_definite_rejections": 1,
+            "post_crash_dispatched_unacknowledged": 1,
+        }
+        delayed = cold | {"unacknowledged_present": 2, "unacknowledged_absent": 0}
+        report = verify([retried, delayed], "raft", measured["phase"])
+        self.assertEqual(report["unacknowledged_first_seen_cold"], 1)
+        for change in (
+            {"post_crash_dispatched_unacknowledged": 1},
+            {"pre_crash_acknowledged": 201},
+            {"write_attempts_in_flight_at_crash": 3},
+            {"in_flight_definite_rejections": -1},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([measured | change, cold], "raft", measured["phase"])
+        large = {"crash_payload_bytes": 65536}
+        verify(
+            [measured | large, cold | large],
+            "raft",
+            measured["phase"],
+            payload_bytes=65536,
+        )
+        for rows in ([measured, cold | large], [measured | large, cold]):
+            with self.assertRaises(ValueError):
+                verify(rows, "raft", measured["phase"], payload_bytes=65536)
         for change in (
             {"acknowledged_recovered": 397, "unacknowledged_present": 2},
+            {"unacknowledged_present": 0, "unacknowledged_absent": 2},
             {"unacknowledged_absent": 0},
             {"cold_voters": 1},
             {"metadata_backend": "quepaxa"},

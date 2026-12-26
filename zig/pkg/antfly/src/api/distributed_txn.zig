@@ -1881,6 +1881,7 @@ pub const ExternalPreparation = struct {
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
+        if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var record = try authority.admit(authority.ptr, a, identity, self.manifest);
         try record.validate(a);
         if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
@@ -10936,6 +10937,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         local_acknowledgements: usize = 0,
         lose_local_ack: bool = false,
         unknown_local_ack: bool = false,
+        admissions: usize = 0,
         begins: usize = 0,
         votes: usize = 0,
         visibility_calls: usize = 0,
@@ -10960,6 +10962,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         }
         fn admit(raw: *anyopaque, a: std.mem.Allocator, identity: ExternalIdentity, manifest: []const ExternalParticipant) anyerror!ExternalRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            self.admissions += 1;
             try std.testing.expect((try identity.owner(a)).eql(try self.record.identity.owner(a)));
             try std.testing.expectEqualDeep(self.record.participants, manifest);
             return self.record;
@@ -11156,6 +11159,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         const resumed = try recoverExternalTransaction(a, harness.worker(), harness.authority(), scoped.operation_id, 1000, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, resumed.phase);
         try std.testing.expectEqual(@as(usize, 2), harness.catalog_attempts);
+    }
+    {
+        var expired: Harness = .{ .record = .{ .identity = identity, .participants = &manifest } };
+        try std.testing.expectError(error.CommitDecisionUnknown, preparation.prepare(a, expired.worker(), expired.authority(), identity, .{ .external_deadline_ns = 0 }));
+        try std.testing.expectEqual(@as(usize, 0), expired.admissions);
+        try std.testing.expectEqual(@as(usize, 0), expired.begins);
     }
     const losses = [_]?ExternalAction{ null, .prepare, .{ .activate = 3 }, .{ .resolve = 3 }, .handoff };
     for (losses) |loss| {

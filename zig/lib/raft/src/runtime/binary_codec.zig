@@ -133,8 +133,10 @@ pub const BinaryCodec = struct {
         if (group_count > (data.len - cursor.*) / (@sizeOf(u64) + @sizeOf(u32))) return error.InvalidCodecFrame;
         const groups = try alloc.alloc(transport_iface.GroupMessageBatch, group_count);
         errdefer alloc.free(groups);
-        var initialized_groups: usize = 0;
-        errdefer freeGroupMessages(alloc, groups[0..initialized_groups]);
+        // The in-progress group owns its partial messages until the entire
+        // group has decoded. A peer can disconnect at any byte boundary.
+        var completed: usize = 0;
+        errdefer freeGroupMessages(alloc, groups[0..completed]);
 
         for (groups) |*group| {
             group.group_id = try readInt(u64, data, cursor);
@@ -155,7 +157,7 @@ pub const BinaryCodec = struct {
                 initialized += 1;
             }
             group.messages = messages;
-            initialized_groups += 1;
+            completed += 1;
         }
 
         return .{
@@ -511,6 +513,17 @@ test "binary codec round-trips peer batch with entries and snapshot" {
 
     const frame = try codec.encodePeerBatch(std.testing.allocator, batch);
     defer codec.freeFrame(std.testing.allocator, frame);
+    const multi = try codec.encodePeerBatch(std.testing.allocator, .{
+        .peer_id = batch.peer_id,
+        .groups = &.{ batch.groups[0], .{ .group_id = 8, .messages = batch.groups[0].messages } },
+    });
+    defer codec.freeFrame(std.testing.allocator, multi);
+    for (0..multi.bytes.len) |end| {
+        var partial = multi;
+        partial.bytes = multi.bytes[0..end];
+        try std.testing.expectError(error.InvalidCodecFrame, codec.decodeFrame(std.testing.allocator, partial));
+    }
+
     const decoded = try codec.decodeFrame(std.testing.allocator, frame);
     defer codec.freeDecoded(std.testing.allocator, decoded);
 

@@ -30,6 +30,7 @@ const authorize = @import("catalog_auth.zig").authorizeTarget;
 
 fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.SnapshotRequest) !seq.Snapshot {
     try context.ensureActive();
+    if (context.sql_sequence_decoder_ready) |ready| ready.* = false;
     const bytes = server.source.systemCatalog(a, context, .{ .sql_sequence_snapshot = request }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
         else => return err,
@@ -40,6 +41,32 @@ fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.Sn
     };
     try result.validate(request);
     return result;
+}
+
+// Discovery can exhaust executor capacity before delivering this decoder
+// check. Keep the retry before nonce creation. Never retry the sequence
+// mutation here, or reinterpret an ambiguous preparation as non-admission.
+fn prepareDecoder(server: *http.ApiHttpServer, a: A, context: Context) !void {
+    const ddl_read = @import("ddl_read.zig");
+    var retries: usize = 0;
+    while (true) {
+        try context.ensureActive();
+        const prepared = server.source.systemCatalog(a, context, .sql_sequence_prepare) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                try context.ensureActive();
+                if (retries == 2) return error.SqlStatementReadUnavailable;
+                if (try context.remainingTimeoutMs()) |ms| {
+                    if (ms <= ddl_read.pause_ms) return error.SqlStatementReadUnavailable;
+                }
+                retries += 1;
+                try ddl_read.pause(server, context);
+                continue;
+            },
+            else => return err,
+        };
+        a.free(prepared);
+        return;
+    }
 }
 
 fn integerType(intent: ast.SequenceOptions) !?seq.sequence.Integer {
@@ -124,6 +151,8 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     }
     var private = context;
     private.setting_admin = true;
+    var decoder_ready = false;
+    private.sql_sequence_decoder_ready = &decoder_ready;
     var cut = try snapshot(server, a, private, .{ .targets = targets[0..used], .include_counters = ddl.action == .alter_sequence });
     var entry = (try selected(cut, creating, path_lookup, ddl.conditional)) orelse {
         if (ddl.conditional) return .{};
@@ -179,11 +208,10 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     // Only the fully validated, authorized mutating request may activate the
     // decoder. Read-only name binding and conditional no-ops stay read-only.
-    const prepared = server.source.systemCatalog(a, private, .sql_sequence_prepare) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
-        else => return err,
-    };
-    a.free(prepared);
+    private.sql_sequence_decoder_ready = null;
+    // The snapshot only attests to the ordinary decoder. Fenced commands
+    // need a higher floor. Older owners omit the hint altogether.
+    if (!decoder_ready or context.sql_command_fence != null) try prepareDecoder(server, a, private);
     try context.ensureActive();
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);

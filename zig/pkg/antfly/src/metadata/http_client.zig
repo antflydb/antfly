@@ -1332,10 +1332,12 @@ pub const MetadataHttpClient = struct {
 
     pub const sql_snapshot_header = "x-antfly-catalog-sql-snapshots";
     pub const sql_scope_supersession_header = "x-antfly-sql-scope-supersession";
+    pub const sql_sequence_decoder_header = "x-antfly-sql-sequence-decoder";
 
     pub const CatalogRead = struct {
         sql_snapshot_version: u8 = 0,
         sql_scope_supersession_ready: bool = false,
+        sql_sequence_decoder_ready: bool = false,
         body: []u8,
         metadata_group_id: u64,
         metadata_incarnation: metadata_api.MetadataClusterIncarnation,
@@ -1620,6 +1622,7 @@ pub const MetadataHttpClient = struct {
             .metadata_incarnation = incarnation,
             .sql_snapshot_version = if (input.requiresSqlSnapshotCapability()) sqlSnapshotVersion(response) else 0,
             .sql_scope_supersession_ready = input == .sql_prepared_read and std.mem.eql(u8, responseHeader(response, sql_scope_supersession_header) orelse "", "1"),
+            .sql_sequence_decoder_ready = input == .sql_sequence_snapshot and std.mem.eql(u8, responseHeader(response, sql_sequence_decoder_header) orelse "", "1"),
             .body = try self.alloc.dupe(u8, response.body),
         };
     }

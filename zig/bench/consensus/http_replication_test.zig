@@ -960,6 +960,15 @@ test "QuePaxa HTTP batches waiting reads without reusing an in-flight or complet
 }
 
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
+    try exerciseColdRead(null);
+}
+
+test "QuePaxa HTTP cold repair and voting survive peer worker exhaustion" {
+    try exerciseColdRead(.nothing);
+    try exerciseColdRead(.limited(1));
+}
+
+fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
     defer cluster.deinit();
@@ -981,6 +990,13 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     }
     cluster.stop(0);
     try cluster.recover(2);
+    // The mounted HTTP transport has its own finite worker budget. Limit
+    // only the cold reader's ability to fan out calls to that transport.
+    var workers = std.Io.Threaded.init(a, .{ .concurrent_limit = limit orelse .unlimited });
+    defer workers.deinit();
+    const original = reader.io;
+    if (limit != null) reader.io = workers.io();
+    defer reader.io = original;
     try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
     // The other survivor intersects the write quorum. Its vote must
     // invalidate the frozen proof without applying under a storage fence.
@@ -1008,9 +1024,25 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.SqlRelationOwnerChanged, reader.validateRetainedPrefix(&sink, wrong_prefix, rng.random(), 0, 0));
     // A later read always requires fresh evidence, including immediately
     // after a successful read with no local writes in between.
+    if (limit != null) {
+        try std.testing.expectEqual(3, try reader.submit(3, "put:r=three", rng.random(), 64));
+        try std.testing.expectEqual(3, try reader.readBarrier(&sink, rng.random(), 1, 64));
+    }
     const current = try reader.captureFrozenPrefix(&sink);
     _ = try reader.validateFrozenPrefix(&sink, current);
+    reader.config.decoder_version = 1;
+    reader.config.read_capabilities = 1;
+    const other = &cluster.peers[1];
+    other.mutex.lockUncancelable(other.io);
+    other.config.decoder_version = 1;
+    other.config.read_capabilities = 1;
+    other.mutex.unlock(other.io);
+    try reader.requireDecoderQuorum(1);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, reader.readBarrierWithCapabilities(&sink, rng.random(), 0, 0, 1));
+    try std.testing.expectEqual(current.index, try reader.readActivated(&sink, rng.random(), 0, 0, 1));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, reader.requireDecoderQuorumAmong(1, &.{ members[0], members[2] }));
     cluster.stop(1);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, reader.requireDecoderQuorum(1));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateFrozenPrefix(&sink, current));
     try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
@@ -1079,11 +1111,18 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         inner: Http.RequestExecutor,
         key: [32]u8,
         range_error: ?u16 = null,
+        racing_follower: ?*Follower = null,
         fail_allocation: bool = false,
         limit_response: bool = false,
         online: bool = true,
         ranges: usize = 0,
         single: usize = 0,
+
+        // Only the donor branch touches the counters. The injected catch-up
+        // needs to issue a lookup while the candidate request is in flight.
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
 
         fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1092,6 +1131,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             switch (frame.message) {
                 .lookup_range, .candidate_range => {
                     self.ranges += 1;
+                    if (self.racing_follower) |follower| {
+                        // The independent follower learns this slot during
+                        // the read's candidate RPC. Lose that RPC's reply.
+                        self.racing_follower = null;
+                        if (!try follower.catchUp(0, frame.slot.index)) return error.ExpectedDecision;
+                        return .{ .status = 503 };
+                    }
                     if (self.fail_allocation) {
                         self.fail_allocation = false;
                         return error.OutOfMemory;
@@ -1136,11 +1182,11 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure, racing_follow };
     const modes: []const Mode = if (operation == .follow)
         &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
     else
-        &.{ .full, .limited, .oversized, .local_limit };
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .racing_follow };
     for (modes) |mode| {
         var wal = qp.testing.MemoryWal{ .allocator = a };
         defer wal.deinit();
@@ -1161,7 +1207,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .alloc = a,
             .io = std.testing.io,
             .log = &log,
-            .transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange } },
+            .transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange, .supports_concurrent_requests = Trace.concurrent } },
             .config = .{
                 .key = donor.config.key,
                 .endpoints = donor.config.endpoints,
@@ -1173,6 +1219,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        if (mode == .racing_follow) trace.racing_follower = &follower;
+        if (operation == .strong_read and mode == .invalid) {
+            try std.testing.expectError(error.ReadSlotUnavailable, follower.readBarrier(&sink, rng.random(), 5, 0));
+            try std.testing.expectEqual(0, log.committed);
+            try std.testing.expectEqual(0, sink.index);
+            continue;
+        }
         if (mode == .invalid or mode == .allocation_pressure) {
             try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
             try std.testing.expectEqual(1, trace.ranges);
@@ -1197,6 +1250,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .oversized => if (operation == .follow) 3 else 2,
             .local_limit => if (operation == .follow) 6 else 4,
             .allocation_pressure => 3,
+            .racing_follow => 2,
             .invalid => unreachable,
         };
         const singles: usize = switch (mode) {
@@ -1205,6 +1259,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .oversized => 1,
             .local_limit => 5,
             .allocation_pressure => 0,
+            .racing_follow => 1,
             .invalid => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);
@@ -2485,6 +2540,12 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
         try std.testing.expectEqual(@as(u64, 1), checkpoint.index);
         try std.testing.expectEqual(@as(u64, 2), try p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
         try std.testing.expectEqual(@as(?u64, 2), capture.index);
+        capture.index = null;
+        const captured = try p.readAppliedPrefix(&checkpoint, rng.random(), 0, 32, &capture);
+        try std.testing.expectEqual(@as(?u64, 2), capture.index);
+        try std.testing.expectEqual(capture.index.?, captured.index);
+        try std.testing.expectEqualDeep(try p.log.prefixHash(2), captured.hash);
+        try std.testing.expectEqualDeep(captured, try p.readAppliedPrefix(&checkpoint, rng.random(), 0, 32, null));
     }
     var bytes: [256]u8 = undefined;
     const frame = try dir.readFile(io, "quepaxa-applied.v1", &bytes);
@@ -2807,28 +2868,34 @@ fn exerciseTableSnapshot(incarnation: ?[32]u8) !void {
         try std.testing.expectEqual(2, try restored.appliedIndex(group_id));
         try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &restored, 0));
         try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &restored, 0));
-        // A lost reply can be resolved after recovery only from the exact
-        // checkpointed command. A busy peer must not delay that observation.
-        const late = try peer.tryCommandResult(1, 1, "success", &restored);
-        try std.testing.expectEqual(1, try late.requireSuccess());
-        try std.testing.expectError(error.WrongApplicationResult, peer.tryCommandResult(1, 2, "success", &restored));
-        try std.testing.expectError(error.WrongApplicationResult, peer.tryCommandResult(1, 1, "different", &restored));
-        const rejected = try peer.tryCommandResult(2, 2, "reject", &restored);
-        try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
-        {
-            try peer.mutex.lock(io);
-            defer peer.mutex.unlock(io);
-            try std.testing.expectError(error.ReadUnavailable, peer.tryCommandResult(1, 1, "success", &restored));
-        }
+        // An identified receipt cannot resolve a slot-bound invocation.
+        try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(1, 1, "success", &restored));
         const rejection = try restored.commandResult(group_id, 2, Log.digest(2, "reject"), try peer.log.prefixHash(2));
         try std.testing.expect(rejection.primary_effect_absent);
         try std.testing.expectEqual(3, try peer.submitResult(3, "later", random.random(), 32, &restored, 1));
     }
     try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
     try std.testing.expectEqual(3, app.installs);
-    var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
-    defer advanced.deinit();
-    try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+    {
+        var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+        defer advanced.deinit();
+        try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+        try std.testing.expectEqual(4, try peer.submitSlotBoundResultAfter(3, 11, "success", random.random(), 32, &advanced, 1));
+        try std.testing.expectError(error.IntentConflict, peer.submitSlotBoundResultAfter(4, 12, "reject", random.random(), 32, &advanced, 1));
+    }
+    // Recover lost replies from exact slot, nonce and command bytes. A busy
+    // peer must not delay observation or turn a miss into a resubmission.
+    var reopened = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+    defer reopened.deinit();
+    const late = try peer.trySlotBoundCommandResult(4, 11, "success", &reopened);
+    try std.testing.expectEqual(4, try late.requireSuccess());
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(4, 12, "success", &reopened));
+    try std.testing.expectError(error.WrongApplicationResult, peer.trySlotBoundCommandResult(4, 11, "different", &reopened));
+    const rejected = try peer.trySlotBoundCommandResult(5, 12, "reject", &reopened);
+    try std.testing.expectError(error.IntentConflict, rejected.requireSuccess());
+    try peer.mutex.lock(io);
+    defer peer.mutex.unlock(io);
+    try std.testing.expectError(error.ReadUnavailable, peer.trySlotBoundCommandResult(4, 11, "success", &reopened));
 }
 
 test "QuePaxa HTTP native snapshots resume installation against independently retained history" {

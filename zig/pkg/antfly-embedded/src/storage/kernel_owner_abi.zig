@@ -132,7 +132,8 @@ pub const WalOpenRequest = extern struct {
     /// 0 plain, 1 managed enrollment or reopen, 2 managed existing only.
     /// Previous owners reject values greater than one before opening a WAL.
     has_directory_keyring: u8 = 0,
-    _reserved0: [4]u8 = @splat(0),
+    disable_compression: u8 = 0,
+    _reserved0: [3]u8 = @splat(0),
     directory_owner: BorrowedBytes = .{},
     keyring_path: BorrowedBytes = .{},
     wrapping_key_id: BorrowedBytes = .{},

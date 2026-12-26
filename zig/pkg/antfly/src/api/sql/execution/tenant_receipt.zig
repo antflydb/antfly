@@ -37,4 +37,57 @@ pub const Receipt = struct {
     pub fn validate(self: Receipt, requested: Receipt) error{VersionConflict}!void {
         if (self.rows != requested.rows or !std.meta.eql(self.digest, requested.digest)) return error.VersionConflict;
     }
+
+    /// Reconcile an attempt without calling the writer again. A competing
+    /// retry can win between the initial lookup and predicate validation.
+    /// Only a receipt from the atomic commit can establish success.
+    pub fn reconcile(self: Receipt, probe: anytype, failure: anyerror) !usize {
+        for (0..5) |attempt| {
+            if (attempt != 0) probe.pause(@as(u32, 10) << @intCast(attempt - 1)) catch return failure;
+            if (probe.read() catch return failure) |saved| {
+                try saved.validate(self);
+                return saved.rows;
+            }
+            // Wait for propagation only after a possible submission.
+            if (failure != error.SqlMutationOutcomeUnknown) break;
+        }
+        return failure;
+    }
 };
+
+test "tenant transaction reconciles a concurrent winner only with the exact receipt" {
+    const Probe = struct {
+        saved: ?Receipt = null,
+        reads: usize = 0,
+        visible_after: usize = 1,
+        cancelled: bool = false,
+
+        fn read(self: *@This()) !?Receipt {
+            self.reads += 1;
+            return if (self.reads >= self.visible_after) self.saved else null;
+        }
+
+        fn pause(self: *@This(), _: u32) !void {
+            if (self.cancelled) return error.Cancelled;
+        }
+    };
+    const expected = Receipt.init("batch", &.{"grant-a"}, 4096);
+    var probe = Probe{ .saved = expected };
+    try std.testing.expectEqual(@as(usize, 4096), try expected.reconcile(&probe, error.IntentConflict));
+    probe = .{ .saved = expected, .visible_after = 3 };
+    try std.testing.expectEqual(@as(usize, 4096), try expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    for ([_]Receipt{ Receipt.init("other", &.{"grant-a"}, 4096), Receipt.init("batch", &.{"grant-b"}, 4096), Receipt.init("batch", &.{"grant-a"}, 1) }) |other| {
+        probe = .{ .saved = other };
+        try std.testing.expectError(error.VersionConflict, expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));
+    }
+    probe = .{};
+    try std.testing.expectError(error.VersionConflict, expected.reconcile(&probe, error.VersionConflict));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    probe = .{};
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));
+    try std.testing.expectEqual(@as(usize, 5), probe.reads);
+    probe = .{ .cancelled = true };
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, expected.reconcile(&probe, error.SqlMutationOutcomeUnknown));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+}

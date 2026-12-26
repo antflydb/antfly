@@ -76,7 +76,7 @@ pub const Coordinator = struct {
 
     /// Publish SQL metadata and native control intent together. Recovery only
     /// drains native control; it never evaluates this SQL operation again.
-    const SavepointPhase = enum { admission, session, source, executing, load, renewal, plan, publication, drain };
+    const SavepointPhase = enum { admission, session, source, executing, renewal, plan, publication, drain };
 
     pub fn savepoint(ptr: *anyopaque, scope: sql.Scope, id: sql.Id, name: []const u8, action: transactions.SessionRegistry.SqlSavepointAction) !void {
         var phase: SavepointPhase = .admission;
@@ -111,9 +111,7 @@ pub const Coordinator = struct {
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
             phase.* = .executing;
-            try frame.requireExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms);
-            phase.* = .load;
-            var owned = (try producer.load(store, self.server.alloc, connection)) orelse return error.SqlConnectionNotFound;
+            var owned = try frame.loadExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms, self.context);
             defer owned.deinit();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
@@ -177,7 +175,7 @@ pub const Coordinator = struct {
             try self.context.ensureActive();
             const now = platform_time.realtimeNs() / std.time.ns_per_ms;
             try frame.requireExecuting(self.server.alloc, now);
-            var owned = (try producer.load(store, self.server.alloc, connection)) orelse return error.SqlConnectionNotFound;
+            var owned = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
             defer owned.deinit();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
@@ -235,8 +233,7 @@ pub const Coordinator = struct {
         const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
-            try frame.requireExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms);
-            var owned = (try producer.load(store, self.server.alloc, connection)) orelse return error.SqlConnectionNotFound;
+            var owned = try frame.loadExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms, self.context);
             defer owned.deinit();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
@@ -275,7 +272,7 @@ pub const Coordinator = struct {
         var quanta: u8 = 0;
         while (true) {
             try self.context.ensureActive();
-            var current = (try producer.load(store, self.server.alloc, connection)) orelse return error.SqlConnectionNotFound;
+            var current = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
             defer current.deinit();
             if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?producer.Ticket, ticket))) return error.SqlConnectionBusy;
             if (current.value.control_effect == null) return;

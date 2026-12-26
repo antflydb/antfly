@@ -1105,7 +1105,9 @@ pub fn Replica(comptime voters: usize) type {
             else
                 try Genesis.openSuccessor(io, parent, name, config, mode);
             errdefer self.genesis.deinit();
-            if (successor != null and admitted and self.genesis.pending) return error.InvalidReplicaEnrollment;
+            // Admission is persisted only after genesis finishes. Losing the
+            // serving marker cannot make a voter eligible for a fresh journal.
+            if (admitted and self.genesis.pending) return error.InvalidReplicaEnrollment;
             reclaimLearnerSource(io, self.genesis.dir, config.group);
             if (successor) |input| {
                 if (mode == .recover and self.genesis.pending and input.max_replay_entries == 0 and
@@ -1121,12 +1123,14 @@ pub fn Replica(comptime voters: usize) type {
                         return error.DurableCompactionRequired;
                 }
             }
-            const generation_dir = if (generation) |selected| try selected.openDir(io, self.genesis.dir) else null;
+            if (generation == null) try voter_wal.checkInitialWal(io, self.genesis.dir, self.genesis.pending);
+            // A missing part of the selected generation makes this shard's
+            // history unavailable. Keep other groups eligible for reconciliation.
+            const generation_dir = if (generation) |selected| selected.openForReplay(io, self.genesis.dir) catch |err| switch (err) {
+                error.FileNotFound => return error.MissingReplicaLog,
+                else => return err,
+            } else null;
             errdefer if (generation_dir) |dir| dir.close(io);
-            if (generation_dir) |dir| {
-                const existing_wal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
-                existing_wal.close(io);
-            }
             const wal_path = if (generation) |selected|
                 try selected.walPath(a, options.root)
             else
@@ -1211,7 +1215,7 @@ pub fn Replica(comptime voters: usize) type {
                     return error.WrongApplicationHistory;
                 try @import("../quepaxa/results.zig").Results.verifySnapshotFile(&self.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
             };
-            self.checkpoint = if (generation != null and generation.?.checkpoint != .root) checkpoint: {
+            self.checkpoint = (if (generation != null and generation.?.checkpoint != .root) checkpoint: {
                 const dir = generation_dir.?;
                 const machine = self.machine.stateMachine();
                 const observer = self.results.observer();
@@ -1219,10 +1223,15 @@ pub fn Replica(comptime voters: usize) type {
                     const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
                     defer file.close(io);
                     const verified = try checkedVoterSnapshot(io, file, &self.log, generation.?, peer_config.key);
-                    break :checkpoint try Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit, options.apply.quepaxaEnrollmentSnapshotInstaller());
+                    break :checkpoint Checkpoint.openNativeSnapshotFile(io, dir, &self.log, machine, observer, file, verified, peer_config.key, staged_snapshot_limit, options.apply.quepaxaEnrollmentSnapshotInstaller());
                 }
-                break :checkpoint try Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
-            } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
+                break :checkpoint Checkpoint.openWithResults(io, dir, &self.log, machine, .recover, observer);
+            } else self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer())) catch |err| switch (err) {
+                // The WAL exists, but its application cursor or result journal
+                // is absent. Never expose a route backed by a partial projection.
+                error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
+                else => return err,
+            };
             errdefer self.checkpoint.deinit();
             if (generation) |selected| if (selected.checkpoint == .copied) {
                 if (self.checkpoint.results.?.archive) |archive| {

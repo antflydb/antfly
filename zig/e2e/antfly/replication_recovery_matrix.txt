@@ -1,3 +1,5 @@
+test_context_sources.py::test_forwarded_enrichment_wait_reports_committed_pending[caller-deadline-{engine}]
+test_context_sources.py::test_forwarded_enrichment_wait_reports_committed_pending[forwarding-deadline-{engine}]
 test_context_sources.py::test_hosted_enrichment_rejects_late_result_after_worker_handoff[{engine}]
 test_context_sources.py::test_hosted_enrichment_rejects_prior_generation_on_same_node[{engine}]
 test_distributed_artifact_replay.py::test_distributed_pdf_region_recovery[{engine}]

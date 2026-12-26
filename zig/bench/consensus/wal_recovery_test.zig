@@ -323,7 +323,7 @@ fn checkCompactedCatchUp(fault: ?CatchUpFault, no_sync: bool) !void {
 }
 
 test "QuePaxa quota probe waits for writable WAL storage even when free blocks stay constant" {
-    const canAttemptRecovery = @import("quepaxa_voter_wal").canAttemptRecovery;
+    const canAttemptRecovery = @import("wal").voter_wal.canAttemptRecovery;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -358,11 +358,23 @@ test "QuePaxa quota probe waits for writable WAL storage even when free blocks s
     try std.testing.expect(try entries.next(io) == null);
 }
 
+// Run the actual directory and file operations up to one failed barrier.
+// Other threads and the recovery reads keep the unmodified testing IO.
+const PublicationFault = struct {
+    threadlocal var remaining: usize = 0;
+
+    fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        if (remaining == 0) return error.NoSpaceLeft;
+        remaining -= 1;
+        try std.testing.io.vtable.fileSync(userdata, file);
+    }
+};
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const Generation = @import("quepaxa_voter_wal").Generation;
-    const voter_wal = @import("quepaxa_voter_wal");
+    const Generation = @import("wal").voter_wal.Generation;
+    const voter_wal = @import("wal").voter_wal;
     const Log = qp.ReplicaLog(3, WAL);
     const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
     var tmp = std.testing.tmpDir(.{});
@@ -402,10 +414,20 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         // The data host separately authenticates the native snapshot package.
         const snapshot = try generation_dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
         defer snapshot.close(io);
+        try std.testing.expectError(error.InvalidVoterWalGeneration, selected.publish(io, tmp.dir));
+        try std.testing.expectEqual(@as(?Generation, null), try Generation.read(io, tmp.dir));
         try snapshot.writeStreamingAll(io, "test snapshot");
         try snapshot.sync(io);
         try selected.publish(io, tmp.dir);
     }
+    try std.Io.Dir.rename(tmp.dir, voter_wal.selected_name, tmp.dir, "pointer", io);
+    try std.Io.Dir.rename(tmp.dir, voter_wal.wal_name, tmp.dir, "original", io);
+    try voter_wal.checkInitialWal(io, tmp.dir, true);
+    try std.testing.expectError(error.MissingReplicaLog, voter_wal.checkInitialWal(io, tmp.dir, false));
+    try std.testing.expectError(error.MissingReplicaLog, Generation.reclaimSuperseded(null, io, tmp.dir));
+    try tmp.dir.access(io, &selected.name(), .{});
+    try std.Io.Dir.rename(tmp.dir, "original", tmp.dir, voter_wal.wal_name, io);
+    try std.Io.Dir.rename(tmp.dir, "pointer", tmp.dir, voter_wal.selected_name, io);
     const reopened = (try Generation.read(io, tmp.dir)).?;
     try std.testing.expectEqualDeep(selected, reopened);
     const path = try reopened.walPath(a, root);
@@ -443,13 +465,66 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         defer snapshot.close(io);
         try snapshot.writeStreamingAll(io, "later test snapshot");
         try snapshot.sync(io);
-        try later.publish(io, tmp.dir);
+        var vtable = io.vtable.*;
+        vtable.fileSync = PublicationFault.sync;
+        var faulty = io;
+        faulty.vtable = &vtable;
+        // Journal, generation directory, root and temporary selector all
+        // have to reach storage before the selector can be replaced.
+        for (0..4) |barrier| {
+            PublicationFault.remaining = barrier;
+            try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+            try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
+            try tmp.dir.access(io, &later.name(), .{});
+        }
+
+        // The final root sync fails *after* replacement. A re-open can
+        // observe the new selector, but cleanup must first settle it.
+        PublicationFault.remaining = 4;
+        try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+        const visible = (try Generation.read(io, tmp.dir)).?;
+        try std.testing.expectEqualDeep(later, visible);
+        try std.testing.expectError(error.NoSpaceLeft, Generation.reclaimSuperseded(visible, faulty, tmp.dir));
+        try tmp.dir.access(io, &reopened.name(), .{});
+        try tmp.dir.access(io, voter_wal.wal_name, .{});
         break :published later;
     };
 
     try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
+    // Reopen through the selected path, without repeating publication.
+    {
+        const active = try successor.walPath(a, root);
+        defer a.free(active);
+        var journal = try WAL.open(active, .{ .backend = .lsm });
+        defer journal.close();
+        var recovered = try Log.recoverCompactedVoter(a, &journal, config, successor.cut, .{ .snapshot = successor.snapshot, .key = key });
+        defer recovered.deinit();
+        try recovered.confirmCompactedApplication(successor.snapshot);
+        try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(1, value));
+        try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(2, next));
+    }
     try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.reclaimSuperseded(reopened, io, tmp.dir));
     try tmp.dir.access(io, &reopened.name(), .{});
+    // The selector alone is insufficient authority to discard older WALs.
+    try std.Io.Dir.rename(tmp.dir, &successor.name(), tmp.dir, "offline", io);
+    try std.testing.expectError(error.FileNotFound, Generation.reclaimSuperseded(successor, io, tmp.dir));
+    try std.Io.Dir.rename(tmp.dir, "offline", tmp.dir, &successor.name(), io);
+    {
+        const dir = try successor.openDir(io, tmp.dir);
+        defer dir.close(io);
+        for ([_][]const u8{ voter_wal.wal_name, voter_wal.snapshot_name }) |artifact| {
+            try std.Io.Dir.rename(dir, artifact, dir, "offline", io);
+            try std.testing.expectError(error.FileNotFound, Generation.reclaimSuperseded(successor, io, tmp.dir));
+            try std.testing.expectError(error.FileNotFound, dir.access(io, artifact, .{}));
+            try std.Io.Dir.rename(dir, "offline", dir, artifact, io);
+        }
+        try std.Io.Dir.rename(dir, voter_wal.snapshot_name, dir, "offline", io);
+        try dir.writeFile(io, .{ .sub_path = voter_wal.snapshot_name, .data = "" });
+        try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.reclaimSuperseded(successor, io, tmp.dir));
+        try std.Io.Dir.rename(dir, "offline", dir, voter_wal.snapshot_name, io);
+    }
+    try tmp.dir.access(io, &reopened.name(), .{});
+    try tmp.dir.access(io, voter_wal.wal_name, .{});
     try tmp.dir.createDir(io, "quepaxa-wal-operator-file", .default_dir);
     try Generation.reclaimSuperseded(successor, io, tmp.dir);
     try Generation.reclaimSuperseded(successor, io, tmp.dir);

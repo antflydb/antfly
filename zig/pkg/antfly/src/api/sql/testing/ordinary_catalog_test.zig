@@ -41,6 +41,7 @@ const Source = struct {
     applied: usize = 0,
     prepares: usize = 0,
     observations: usize = 0,
+    unavailable_reads: usize = 0,
     locked: bool = false,
     lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
@@ -139,6 +140,10 @@ const Source = struct {
             .sql_catalog_mutate => |command| @import("../../../system_catalog/operations.zig").mutateSqlCatalog(self, alloc, context, command),
             .sql_catalog_outcome => |request| blk: {
                 self.observations += 1;
+                if (self.unavailable_reads != 0) {
+                    self.unavailable_reads -= 1;
+                    return error.ReadUnavailable;
+                }
                 if (self.hide) return error.MetadataMutationOutcomeUnknown;
                 break :blk self.store.sqlCatalogOutcome(alloc, group, request);
             },
@@ -218,6 +223,10 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
         defer server.deinit();
         for ([_][]const u8{ "CREATE DATABASE receipt_db", "COMMENT ON DATABASE receipt_db IS 'retained'", "ALTER DATABASE receipt_db RENAME TO renamed_db", "DROP DATABASE renamed_db", "CREATE SCHEMA receipt_ns", "COMMENT ON SCHEMA receipt_ns IS 'retained'", "ALTER SCHEMA receipt_ns RENAME TO renamed_ns", "DROP SCHEMA renamed_ns", "CREATE TABLESPACE receipt_space LOCATION '/tmp/antfly-receipt-space'", "ALTER TABLESPACE receipt_space RENAME TO renamed_space", "DROP TABLESPACE renamed_space" }, 0..) |sql, index| {
             source.lose = .after;
+            // The namespace journal is also used by CREATE TEMP TABLE.
+            const namespace = std.mem.startsWith(u8, sql, "CREATE SCHEMA");
+            const reads = source.observations;
+            if (namespace) source.unavailable_reads = 1;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
             try std.testing.expectEqual(@as(usize, index + 1), source.attempts);
@@ -231,6 +240,7 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
                 continue;
             }
             try std.testing.expectEqual(.committed, receipt.state);
+            if (namespace) try std.testing.expectEqual(reads + 2, source.observations);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);
@@ -263,8 +273,17 @@ test "SQL catalog ordinary connectionless database creation returns a recoverabl
     try std.testing.expectEqual(.unknown, receipt.state);
     try std.testing.expectEqual(@as(usize, 1), source.applied);
 
+    // An unclassified error stops immediately. Persistent read failures
+    // remain unknown after three attempts at the same receipt.
+    try std.testing.expectEqual(@as(usize, 1), source.observations);
     source.hide = false;
-    const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
+    source.unavailable_reads = 4;
+    const recovery = @import("../recovery/catalog_recovery.zig");
+    const unavailable = try recovery.recover(&server, null, .{}, alloc, receipt.recovery_token);
+    try std.testing.expectEqual(.unknown, unavailable.state);
+    try std.testing.expectEqual(@as(usize, 1), source.unavailable_reads);
+    source.unavailable_reads = 0;
+    const observed = try recovery.recover(&server, null, .{}, alloc, receipt.recovery_token);
     try std.testing.expectEqual(.committed, observed.state);
     try std.testing.expectEqual(@as(usize, 1), source.attempts);
 }
@@ -738,16 +757,31 @@ test "SQL catalog ordinary relation completion owns response identities before a
 }
 
 test "SQL catalog ordinary schema preparation refreshes an incomplete route cut within the request budget" {
+    const preparation = @import("../../schema_validation/preparation.zig");
     const router = @import("../../table_router.zig");
     const metadata_api = @import("../../../metadata/api.zig");
     const tables = @import("../../../metadata/table_manager.zig");
     const State = struct {
         calls: usize = 0,
+        hints: usize = 0,
+        preparations: usize = 0,
+        route_deadline: ?u64 = null,
         table_records: [1]tables.TableRecord = .{.{ .table_id = 1, .name = "items" }},
         range_records: [2]tables.RangeRecord = .{
             .{ .table_id = 1, .group_id = 11, .range_id = 1, .start_key = "", .end_key = "x" },
             .{ .table_id = 1, .group_id = 12, .range_id = 2, .start_key = "x", .end_key = null },
         },
+        fn hint(raw: *anyopaque, _: A, _: u64, budget: router.RouteBudget) !?router.GroupRoute {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try budget.check();
+            self.hints += 1;
+            return error.MetadataSnapshotUnavailable;
+        }
+        fn prepare(raw: *anyopaque, _: A, _: u64, _: []const u8, _: preparation.Request, _: Context) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.preparations += 1;
+            return error.Forbidden;
+        }
         fn node(_: *anyopaque) u64 {
             return 1;
         }
@@ -764,7 +798,12 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
             try budget.check();
             try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, groups);
             self.calls += 1;
+            const deadline = budget.clock.deadline_ns orelse return error.MissingDeadline;
+            if (self.route_deadline) |first| try std.testing.expectEqual(first, deadline);
+            self.route_deadline = deadline;
             if (self.calls == 1) return null;
+            if (self.calls == 2) return error.ReadUnavailable;
+            if (self.calls == 4) return error.Forbidden;
             const routes = try alloc.alloc(router.GroupRoute, groups.len);
             @memset(routes, .local);
             return routes;
@@ -787,14 +826,23 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
     var server = http.ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = std.testing.io } }, .{ .ptr = &state, .vtable = &.{ .status = State.status, .admin_snapshot = State.snapshot, .free_admin_snapshot = State.freeSnapshot, .routing_snapshot = State.routing, .linearizable_routing_snapshot = State.routing, .free_routing_snapshot = State.freeRouting } }, null, null);
     defer server.deinit();
     server.cfg.deployment_mode = .distributed;
-    server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve } };
+    server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve, .projection_work_route = State.hint } };
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
     try transport.prepareCohort(&state.range_records, .{});
     try std.testing.expectEqual(@as(usize, 0), state.calls);
     try transport.refreshRoutes("items", .{});
-    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 3), state.calls);
     try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
+    // Losing an optional work-owner hint must still reach the normal
+    // preparation path. Neither route nor owner authorization is retryable.
+    server.cfg.schema_validation_preparation = .{ .ptr = &state, .prepare_fn = State.prepare };
+    const request: preparation.Request = .{ .group_id = 11, .metadata_incarnation = @splat('1'), .id = @splat(2), .provisional_plan = @splat(3), .transition_id = 4, .namespace = .{ .table_id = 1, .shard_id = 11, .range_id = 11 }, .before_schema = "{}", .after_schema = "{}", .selection = .{ .not_null = &.{"n"} } };
+    try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "items", request, .{}));
+    try std.testing.expectEqual(@as(usize, 1), state.hints);
+    try std.testing.expectEqual(@as(usize, 1), state.preparations);
+    try std.testing.expectError(error.Forbidden, transport.refreshRoutes("items", .{}));
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
 }
 
 test "SQL catalog ordinary schema preparation waits for the complete route cut before any admission" {

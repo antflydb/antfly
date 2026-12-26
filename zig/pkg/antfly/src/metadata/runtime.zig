@@ -75,7 +75,7 @@ const KernelReplicaRootReconciler = if (linked_storage) struct {
 } else struct {};
 
 const setup_io_thread_stack_size = 1 * 1024 * 1024;
-const catalog_io_thread_stack_size = 16 * 1024 * 1024;
+const catalog_io_thread_stack_size = @max(16 * 1024 * 1024, @import("http_server.zig").catalog_handler_stack_size);
 const metadata_raft_retained_entries = 1024;
 const metadata_raft_compaction_min_interval_entries = 512;
 const metadata_raft_election_max_ticks = 60;

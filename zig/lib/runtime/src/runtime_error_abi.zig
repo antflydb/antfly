@@ -1448,6 +1448,9 @@ pub const Detail = enum(c_int) {
     invalid_primary_key_policy_binding = 1316,
     backend_runtime_unavailable = 1317,
     application_decoder_unavailable = 1318,
+    shard_work_changed = 1319,
+    missing_agent_placement = 1320,
+    stream_write_failed = 1321,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2010,6 +2013,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.LockEffectExpired => status(.conflict, .lock_effect_expired),
         error.LockEffectOutOfOrder => status(.conflict, .lock_effect_out_of_order),
         error.LockOwnerChanged => status(.conflict, .lock_owner_changed),
+        error.ShardWorkChanged => status(.conflict, .shard_work_changed),
+        error.MissingAgentPlacement => status(.unavailable, .missing_agent_placement),
+        // A failed sink may already have published bytes.
+        error.StreamWriteFailed => status(.internal, .stream_write_failed),
         error.LockOwnerNotRegistered => status(.conflict, .lock_owner_not_registered),
         error.StaleSplitBootstrap => status(.conflict, .stale_split_bootstrap),
         error.TemporalOverlapViolation => status(.conflict, .temporal_overlap_violation),
@@ -3380,6 +3387,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lock_effect_expired => "LockEffectExpired",
         .lock_effect_out_of_order => "LockEffectOutOfOrder",
         .lock_owner_changed => "LockOwnerChanged",
+        .shard_work_changed => "ShardWorkChanged",
+        .missing_agent_placement => "MissingAgentPlacement",
+        .stream_write_failed => "StreamWriteFailed",
         .lock_owner_not_registered => "LockOwnerNotRegistered",
         .stale_split_bootstrap => "StaleSplitBootstrap",
         .temporal_overlap_violation => "TemporalOverlapViolation",
@@ -5303,5 +5313,21 @@ test "storage capacity and resolver namespace errors survive compiled callbacks"
 test "reader deadlines retain their stable runtime identity" {
     inline for (.{ error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "worker fencing and interrupted delivery preserve stable callback identities" {
+    const failures = [_]anyerror{ error.ShardWorkChanged, error.MissingAgentPlacement, error.StreamWriteFailed };
+    const codes = [_]Code{ .conflict, .unavailable, .internal };
+    for (failures, codes, 1319..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+            .code = @backingInt(Code.retryable),
+            .detail = wire.detail,
+        }));
     }
 }

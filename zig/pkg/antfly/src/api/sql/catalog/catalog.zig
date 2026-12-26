@@ -19,6 +19,7 @@ const server_mod = @import("../../http_server.zig");
 const catalog = @import("antfly_local_sources").sql_catalog;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const operation = @import("antfly_local_sources").api_operation;
+const ddl_read = @import("ddl_read.zig");
 const tables = @import("../../tables.zig");
 const restore_jobs = @import("../../restore_jobs.zig");
 
@@ -746,7 +747,7 @@ fn rewriteAdmissionSnapshot(server: *server_mod.ApiHttpServer, context: operatio
             server.source.adminSnapshot();
         const snapshot = read catch |err| switch (err) {
             error.MetadataSnapshotUnavailable => {
-                try activationPause(server, bounded);
+                try ddl_read.pause(server, bounded);
                 continue;
             },
             else => return err,
@@ -973,7 +974,7 @@ fn retirementSnapshot(server: *server_mod.ApiHttpServer, context: operation.Requ
         }
         // Read-only observation only: neither the mutation nor any owner
         // command has been submitted. Every later identity/CAS guard remains.
-        try activationPause(server, bounded);
+        try ddl_read.pause(server, bounded);
     }
 }
 
@@ -1918,26 +1919,10 @@ fn awaitIndexActivation(server: *server_mod.ApiHttpServer, context: operation.Re
         if (try activationNow(context) >= observation_deadline) return error.ConstraintActivationPending;
         // Reclaim each observation independently of the result region. Memory
         // does not grow with build duration or number of historical rows.
-        const state = observeIndexActivation(server, reader, bounded, alloc, physical, name, expected_id, receipt.schema_version) catch |err| switch (err) {
-            error.PreparedGenerationChanged,
-            error.TopologyChanged,
-            error.Unavailable,
-            error.StorageReadTemporarilyUnavailable,
-            error.StorageKernelOwnerUnavailable,
-            error.NotLeader,
-            error.GroupLeaderUnavailable,
-            error.LeaderUnavailable,
-            error.UnknownGroup,
-            error.ReadIndexTimeout,
-            error.MetadataSnapshotUnavailable,
-            error.CatalogRoutingSnapshotTimeout,
-            error.IndexNotFound,
-            error.TableNotFound,
-            => {
-                try activationPause(server, bounded);
-                continue;
-            },
-            else => return err,
+        const state = observeIndexActivation(server, reader, bounded, alloc, physical, name, expected_id, receipt.schema_version) catch |err| {
+            if (err != error.Unavailable and err != error.IndexNotFound and err != error.TableNotFound and !ddl_read.retryable(err)) return err;
+            try ddl_read.pause(server, bounded);
+            continue;
         };
         switch (state) {
             .ready => {
@@ -1949,7 +1934,7 @@ fn awaitIndexActivation(server: *server_mod.ApiHttpServer, context: operation.Re
                 receipt.diagnostic = "The committed online index build failed. Inspect its /indexes status and repair or drop the declaration; do not replay the DDL.";
                 return;
             },
-            .building => try activationPause(server, bounded),
+            .building => try ddl_read.pause(server, bounded),
         }
     }
 }
@@ -1990,27 +1975,10 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
     while (true) {
         try bounded.ensureActive();
         if (try activationNow(context) >= observation_deadline) return error.ConstraintActivationPending;
-        const bytes = @import("../../relational_constraint_status.zig").collect(alloc, server.source, reader, physical, bounded) catch |err| switch (err) {
-            // The declaration is already durable, but its new owner/route may
-            // not be readable yet. Retry only the observation within the same
-            // deadline; never resubmit the DDL or infer coverage from absence.
-            error.ConstraintActivationPending,
-            error.PreparedGenerationChanged,
-            error.TopologyChanged,
-            error.StorageReadTemporarilyUnavailable,
-            error.StorageKernelOwnerUnavailable,
-            error.NotLeader,
-            error.GroupLeaderUnavailable,
-            error.LeaderUnavailable,
-            error.UnknownGroup,
-            error.ReadIndexTimeout,
-            error.MetadataSnapshotUnavailable,
-            error.CatalogRoutingSnapshotTimeout,
-            => {
-                try activationPause(server, bounded);
-                continue;
-            },
-            else => return err,
+        const bytes = @import("../../relational_constraint_status.zig").collect(alloc, server.source, reader, physical, bounded) catch |err| {
+            if (err != error.ConstraintActivationPending and !ddl_read.retryable(err)) return err;
+            try ddl_read.pause(server, bounded);
+            continue;
         };
         defer alloc.free(bytes);
         var status = try std.json.parseFromSlice(struct { schema_version: u32, state: enum { enforced, validating, invalid }, retirement: ?struct { failure: ?[]const u8 = null } = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
@@ -2021,7 +1989,7 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
                 receipt.diagnostic = "The committed retirement needs repair; inspect the table constraint retirement status. Do not replay the DDL.";
                 return;
             }
-            try activationPause(server, bounded);
+            try ddl_read.pause(server, bounded);
             continue;
         }
         if (status.value.schema_version != receipt.schema_version) return error.SchemaVersionChanged;
@@ -2037,7 +2005,7 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
             },
             .validating => {},
         }
-        try activationPause(server, bounded);
+        try ddl_read.pause(server, bounded);
     }
 }
 
@@ -2134,7 +2102,7 @@ test "SQL catalog DDL readiness retries transient observations without replaying
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
     const alloc = std.testing.allocator;
-    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
+    for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
         var fixture: Fixture = .{ .failure = failure };
         var server = server_mod.ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, null, null);
         defer server.deinit();
@@ -2169,16 +2137,6 @@ fn activationNow(context: operation.RequestContext) !u64 {
         return @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds));
     }
     return @import("antfly_platform").time.monotonicNs();
-}
-
-fn activationPause(server: *server_mod.ApiHttpServer, context: operation.RequestContext) !void {
-    try context.ensureActive();
-    if (context.fanout_io orelse context.deadline_io) |borrow| {
-        var receiver = try borrow.receive();
-        return receiver.io().sleep(.fromMilliseconds(20), .awake);
-    }
-    const io = server.sharedApiIo() orelse return error.ConstraintActivationPending;
-    try io.sleep(.fromMilliseconds(20), .awake);
 }
 
 test "SQL catalog DDL schema validates through native public admission" {
@@ -2423,6 +2381,10 @@ test "SQL sequence intent cannot fall back to physical resource creation before 
 const SequenceProducerFixture = struct {
     const seq = @import("../../../system_catalog/sequence_catalog.zig");
     const Reply = enum { success, rejected, not_applied, lost, malformed, invalid_identity, missing };
+    prepares: usize = 0,
+    prepare_failures: usize = 0,
+    prepare_error: anyerror = error.ConcurrencyUnavailable,
+    ready_snapshot: ?usize = null,
     existing: enum { absent, sequence, other } = .absent,
     reply: Reply = .success,
     observed: Reply = .success,
@@ -2486,9 +2448,14 @@ const SequenceProducerFixture = struct {
                     .relation_epoch = .{ .revision = 9, .incarnation = @splat(7) },
                 }, .{});
             },
-            .sql_sequence_prepare => return a.dupe(u8, "null"),
+            .sql_sequence_prepare => {
+                self.prepares += 1;
+                if (self.prepares <= self.prepare_failures) return self.prepare_error;
+                return a.dupe(u8, "null");
+            },
             .sql_sequence_snapshot => |value| {
                 self.reads += 1;
+                if (self.ready_snapshot == self.reads) context.sql_sequence_decoder_ready.?.* = true;
                 try value.validate();
                 const record = try seq.sequence.Record.create(.{ .start = 100, .restart = .{ .value = 7 } });
                 const entries = try a.alloc(seq.Snapshot.Entry, value.targets.len);
@@ -2574,6 +2541,38 @@ const SequenceProducerFixture = struct {
         return @import("../recovery/catalog_recovery.zig").recover(&server, self.identity, self.context, a, token);
     }
 };
+
+test "SQL sequence intent producer bounds saturated decoder preparation before admission" {
+    const sql = "CREATE SEQUENCE counter AS bigint";
+    var source: SequenceProducerFixture = .{ .prepare_failures = 1 };
+    try source.runCommitted(sql);
+    try std.testing.expectEqual(@as(usize, 2), source.prepares);
+    try std.testing.expectEqual(@as(usize, 1), source.reads);
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+
+    source = .{ .prepare_failures = 4 };
+    try std.testing.expectError(error.SqlStatementReadUnavailable, source.run(sql));
+    try std.testing.expectEqual(@as(usize, 3), source.prepares);
+    try std.testing.expectEqual(@as(usize, 0), source.writes);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
+
+    source = .{ .prepare_failures = 1, .prepare_error = error.MetadataMutationOutcomeUnknown };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.run(sql));
+    try std.testing.expectEqual(@as(usize, 1), source.prepares);
+    try std.testing.expectEqual(@as(usize, 0), source.writes);
+}
+
+test "SQL sequence intent producer skips preparation only for the current ready snapshot" {
+    var source: SequenceProducerFixture = .{ .ready_snapshot = 1 };
+    try source.runCommitted("CREATE SEQUENCE counter AS bigint");
+    try std.testing.expectEqual(@as(usize, 0), source.prepares);
+    // A second snapshot for OWNED BY must not inherit the first hint.
+    source = .{ .ready_snapshot = 1 };
+    try source.runCommitted("CREATE SEQUENCE counter OWNED BY owner_rows.id");
+    try std.testing.expectEqual(@as(usize, 2), source.reads);
+    try std.testing.expectEqual(@as(usize, 1), source.prepares);
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+}
 
 test "SQL sequence intent producer binds typed options and actual identities without table receipts" {
     for ([_]struct { sql: []const u8, integer: SequenceProducerFixture.seq.sequence.Integer }{
@@ -4025,6 +4024,6 @@ fn awaitTableDrop(server: *server_mod.ApiHttpServer, context: operation.RequestC
             receipt.diagnostic = "The admitted DROP was canceled before catalog deletion. Inspect its publication status; the table remains present.";
             return;
         }
-        try activationPause(server, context);
+        try ddl_read.pause(server, context);
     }
 }

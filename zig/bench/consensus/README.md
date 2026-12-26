@@ -11,6 +11,396 @@ command, source revision, executable digest, host, durability settings and
 summary here. Link to a retained artifact for the trial data. Historical
 links below point to the files as merged in [PR #2102](https://github.com/antflydb/antfly/pull/2102).
 
+## QuePaxa qualification evidence
+
+These macOS arm64 runs provide a baseline for follow-up work. Raft remains
+the default. See the [production qualification notes](../../lib/quepaxa/README.md#production-qualification)
+for workload details and remaining release checks.
+
+| Evidence | What the run established | Scope |
+| --- | --- | --- |
+| [Public API and recovery](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json) | Both engines passed the same 137 workflows on December 24. | Stripped Debug builds |
+| [Rolling restarts](#rolling-restarts-of-the-distributed-servers) | Each build passed 34 cases, including four rolling upgrades. | Development builds within the first release series |
+| [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
+| [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
+
+The [matched harness](hosted_failover_comparison.py) reports two
+client-visible measures of interruption. Resume time starts at the fault
+and ends with the first successful request dispatched after it. The longest
+acknowledgement gap measures the largest interval between consecutive
+successful replies over the entire trial, including requests already in
+flight. Data and catalog operations have separate timelines. Only confirmed
+catalog receipts contribute. A stream with fewer than two confirmations has
+no measurable gap. Neither metric measures the internal quorum commit time.
+
+For public voter loss, the verifier accounts for every write attempt in
+flight at the fault. Each attempt must have a confirmed reply, an explicit
+rejection before admission, or an unknown outcome. Only explicit rejections
+permit a retry. The report counts unknown outcomes on fresh survivor
+requests separately in `post_crash_dispatched_unacknowledged`. Cold reads
+distinguish keys first found after restart (`unacknowledged_first_seen_cold`)
+from keys still absent (`unacknowledged_absent_cold`). Absence alone does
+not establish that retrying a write is safe.
+
+Each matched report also includes `catalog_totals` for profiles that issue
+catalog DDL. Use `trials_with_retries` to find the corresponding trial logs.
+The totals separate dispatch failures, pre-admission retries by reason,
+commits recovered by receipt and unconfirmed operations. One operation
+may need more than one retry. Inspect these counts alongside the median
+of trial p99s, which can hide an isolated interruption.
+
+### Repeated 256 KiB voter loss after checkpoint changes
+
+The December 25 stripped ReleaseFast server used production changes through
+`b17c42bd77` and the harness at `7b67c94790` on macOS arm64. Its SHA-256
+was `ef8483ce7e4d0519f0e88afbfc068f9ac9da2bafc7d22b19a5a70242059f3b51`.
+The [earlier failures](#256-kib-documents-during-voter-loss) prompted six
+alternating pairs with the same eight-second read deadline. All 12 trials
+passed live and cold verification.
+
+```sh
+cd zig
+zig build antfly -Dstrip=true -Doptimize=ReleaseFast -Dantfly-bin-name=antfly-release-quorum-fix -j2
+mkdir -p zig-out/bin/release-quorum-fix
+ln zig-out/bin/antfly-release-quorum-fix zig-out/bin/release-quorum-fix/antfly
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-quorum-fix/antfly bench/consensus/results/paired-1285 \
+  --profile public_voter_crash --pairs-per-client 12 --crash-payload-bytes 262144 --rounds 6
+```
+
+The 16 clients wrote 192 indexed documents per trial and issued ReadIndex
+GETs. Each trial killed the writer during traffic. Values below are medians
+of six trial statistics per engine, including medians of trial p99s. CPU
+and peak RSS cover voters. Retained space counts allocated bytes across
+the data and metadata directories after cold verification.
+
+| Engine | Ack/s | Write p99 ms | GET p99 ms | Longest gap ms | Resume ms | CPU s | RSS MiB | Retained MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 23.4 | 517.5 | 4974.5 | 4183.9 | 4186.5 | 12.5 | 2485.7 | 972.4 |
+| QuePaxa | 46.0 | 609.3 | 219.0 | 235.1 | 90.3 | 11.1 | 2529.6 | 787.1 |
+
+Both engines recovered all 1,107 acknowledged keys each. Of 45 unconfirmed
+writes per engine, six were present on Raft and none on QuePaxa. The clients
+did not resubmit these writes. Three Raft trials needed temporary storage
+retries for strong reads. The highest Raft trial GET p99 was 6,131 ms.
+QuePaxa had higher write p99 and a shorter interruption. This shared host
+run cannot establish deployment latency bounds or explain every historical
+timeout.
+
+### Mixed workloads after checkpoint changes
+
+All 24 trials on the [same December 25 release build](#repeated-256-kib-voter-loss-after-checkpoint-changes)
+passed cold verification. The second round reversed engine order. Each
+trial used 16 clients, 75 write/read pairs per client, default full-text
+indexing, a write admission limit of 32 and ReadIndex GETs. The mixed
+profiles distributed reads across two voters with concurrency eight. The
+contended profile checked the counter history with 16 writers on one key.
+Each cell gives the median of two trial statistics on a shared macOS arm64
+host. A dash means the profile did not measure that operation.
+
+```sh
+cd zig
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-quorum-fix/antfly bench/consensus/results/paired-1286 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Rate counts mixed operations per second except for public voter loss,
+where it counts acknowledged inserts per second. Gap is the longest
+interval between write acknowledgements. CPU, peak RSS and sampled disk
+writes cover voters. Host busy includes other processes.
+
+| Profile | Engine | Rate | Write p99 ms | GET p99 ms | Gap ms | Resume ms | CPU s | RSS MiB | Disk MiB | Host busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 679.5 | 45.8 | 123.7 | 47.2 | — | 24.3 | 1539.5 | 295.4 | 90.7 |
+| steady | QuePaxa | 944.5 | 47.4 | 35.6 | 34.7 | — | 15.2 | 2155.2 | 111.6 | 84.1 |
+| contended | Raft | 617.6 | 61.6 | 123.3 | 47.4 | — | 25.1 | 1149.0 | 306.8 | 85.2 |
+| contended | QuePaxa | 975.2 | 47.0 | 43.1 | 46.7 | — | 14.3 | 1578.5 | 109.9 | 82.5 |
+| catalog_concurrent | Raft | 577.6 | 75.6 | 129.8 | 48.6 | — | 25.3 | 1299.8 | 300.2 | 86.3 |
+| catalog_concurrent | QuePaxa | 870.0 | 93.0 | 44.3 | 45.9 | — | 14.4 | 1953.4 | 120.8 | 80.5 |
+| metadata_crash | Raft | 303.0 | 43.7 | 4498.3 | 4495.6 | 4499.9 | 22.1 | 1217.8 | 298.8 | 50.7 |
+| metadata_crash | QuePaxa | 926.9 | 461.3 | 47.4 | 51.5 | 64.1 | 11.9 | 1856.6 | 105.7 | 71.6 |
+| catalog_concurrent_crash | Raft | 288.8 | 101.0 | 2559.9 | 4818.0 | 4826.5 | 22.1 | 1451.7 | 295.5 | 47.7 |
+| catalog_concurrent_crash | QuePaxa | 953.2 | 110.2 | 44.8 | 33.4 | 58.7 | 13.3 | 1980.3 | 119.2 | 75.2 |
+| public_voter_crash | Raft | 141.3 | 156.3 | 4701.5 | 4770.8 | 4770.6 | 23.0 | 850.1 | 247.3 | 54.5 |
+| public_voter_crash | QuePaxa | 455.5 | 72.5 | 36.3 | 31.7 | 15.5 | 11.8 | 1501.5 | 95.1 | 74.2 |
+
+Both cold survivors verified every acknowledged insert after public voter
+loss, 2,390 on Raft and 2,391 on QuePaxa. One unconfirmed Raft write
+survived. Each engine had nine unconfirmed writes absent after recovery.
+
+The catalog workers created SQL sequences alongside the data workload.
+Gap measures the interval between confirmed receipts. Resume measures the
+first new catalog commit after a metadata fault.
+
+| Profile | Engine | Creates/s | Create p99 ms | Gap ms | Resume ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| steady | Raft | 67.1 | 26.5 | 26.5 | — |
+| steady | QuePaxa | 76.8 | 38.0 | 35.0 | — |
+| contended | Raft | 62.4 | 30.2 | 30.2 | — |
+| contended | QuePaxa | 87.7 | 32.1 | 32.1 | — |
+| catalog_concurrent | Raft | 141.8 | 287.1 | 153.2 | — |
+| catalog_concurrent | QuePaxa | 93.2 | 548.2 | 313.8 | — |
+| metadata_crash | Raft | 3.5 | 4497.3 | 4507.9 | 4503.9 |
+| metadata_crash | QuePaxa | 39.1 | 235.4 | 230.2 | 32.1 |
+| catalog_concurrent_crash | Raft | 12.5 | 4841.4 | 4801.8 | 4828.2 |
+| catalog_concurrent_crash | QuePaxa | 115.8 | 71.4 | 25.7 | 44.1 |
+
+QuePaxa reached 1.39× Raft’s steady rate and 1.58× its contended rate.
+Peak voter RSS was higher on QuePaxa in every profile. With concurrent
+catalog creation and no fault, QuePaxa recorded 53.56 and 132.92 creates/s.
+The first trial recorded a statement read retry and a 1,034 ms create p99.
+During metadata loss, QuePaxa update p99 varied from 65 to 858 ms.
+These samples do not establish the cause of that variation. Repeat on
+isolated hosts before setting deployment limits.
+
+### 256 KiB documents during voter loss
+
+On December 25, 2026 the harness at `91a74a7ee1` ran on a shared macOS arm64
+host with stripped ReleaseFast servers. The candidate SHA-256 was
+`86ffd99ddaace0271ecc8727264e414610c3d1a9fbeaed49839073445abf8e03`.
+The earlier server was the build at `43e2621c17` described below.
+
+```sh
+cd zig
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-peer-frames/antfly bench/consensus/results/paired-1229 \
+  --profile public_voter_crash --pairs-per-client 12 --crash-payload-bytes 262144 --rounds 2
+```
+
+Each trial used 16 clients and 192 distinct keys with default full-text
+indexing, write acknowledgements and ReadIndex GETs. The harness killed the
+writer during traffic and checked each recovered payload on both cold survivors.
+The first complete blocks (`results/paired-1229` and `results/paired-1230`)
+give two trials per row in reversed order. Rates, latencies and voter resource
+samples are medians of trial statistics. Resume measures the first acknowledged
+write dispatched after the kill. Recovered counts sum acknowledged keys.
+
+| Server | Engine | Ack/s | Write p99 ms | GET p99 ms | Resume ms | CPU s | Peak RSS MiB | Recovered |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 91a74a7ee1 | Raft | 20.1 | 1039.7 | 5150.9 | 3592.1 | 16.5 | 2382.1 | 383/383 |
+| 91a74a7ee1 | QuePaxa | 43.4 | 734.5 | 287.4 | 139.8 | 11.7 | 2546.7 | 366/366 |
+| 43e2621c17 | Raft | 19.4 | 535.9 | 5779.3 | 3717.8 | 16.3 | 2033.2 | 375/375 |
+| 43e2621c17 | QuePaxa | 40.5 | 1071.2 | 278.6 | 150.6 | 12.2 | 2510.9 | 381/381 |
+
+One additional unacknowledged Raft key was visible and survived cold recovery
+on the candidate. The remaining 30 unacknowledged keys were absent. The small
+samples and shared host limit performance conclusions.
+
+**Repeat failures** prevent qualification. Raft GETs exhausted the eight-second
+budget on both builds (`paired-1231`, `paired-1232`, `paired-1233`). Two further
+diagnostic runs with stall tracing also failed. In `paired-1235` an acknowledged
+key received eight temporary refusals over 8009 ms starting 3844 ms before
+the crash. Those blocks stopped early and are excluded from the medians.
+The failures occurred during live verification, before cold recovery.
+
+#### Checkpoint and disconnect regressions
+
+Repeating the workload with stripped Debug servers exposed two separate
+failures. Cutting a peer upload short could free uninitialized groups in
+the Raft decoder. The decoder now releases only completed groups and the
+HTTP listener discards short bodies. A second failure exhausted the read
+deadline while both survivors reclaimed the WAL prefix. In a sampled run
+(`paired-1268`), a 3,075 ms truncate overlapped the outage. Samples traced
+the work through the LSM flush into Snappy encoding of the folded image.
+
+At `b17c42bd77`, Raft data groups run checkpoint I/O through the bounded
+storage worker. Reads can advance only through the durable prefix. Raft
+WAL runs default to raw blocks, which can cost additional disk space.
+The application store keeps its own compression policy. The snapshot
+publication suite checks both directions of the WAL codec change.
+
+Two more blocks (`paired-1272` and `paired-1273`) passed all eight trials
+with the original eight-second read limit. Both used stripped Debug binary
+`8fc0882f6eaa6a59e2e7f417a3fa6a0a45f12389d4a43c863a582dc20bf95e48`.
+The two cold voters checked each document. Each key counts once.
+
+| Engine | Acknowledged and recovered | Unconfirmed and present | Unconfirmed and absent |
+| --- | ---: | ---: | ---: |
+| Raft | 738/738 | 11 | 19 |
+| QuePaxa | 733/733 | 4 | 31 |
+
+These runs check correctness on a shared host. The sample identifies one
+cause of stalls in Debug. The earlier release failures need independent
+verification on an optimized build.
+
+### Matched release trials at `43e2621c17`
+
+On December 25, 2026 all 24 trials passed cold verification using the
+[comparison harness](hosted_failover_comparison.py) at `5e5ce98c99` on a
+shared macOS arm64 host. All roles ran one stripped ReleaseFast binary,
+SHA-256 `dea72b7751934034453ca1ede43af3bb622c182c9e8f0694bae0fd24b8c9184e`.
+The local report is `results/hosted-paired-43e2621c17.json`.
+
+```sh
+cd zig
+zig build antfly -Dstrip=true -Doptimize=ReleaseFast -j1 -Dantfly-bin-name=antfly-release-ddl-recovery
+mkdir -p zig-out/bin/release-ddl-recovery
+ln zig-out/bin/antfly-release-ddl-recovery zig-out/bin/release-ddl-recovery/antfly
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-ddl-recovery/antfly .zig-cache/paired-1191 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Each trial used 16 clients, a write admission limit of 32, the default
+full-text index, write acknowledgements and read-index lookups. Each row
+gives medians from two trials with reversed engine order, including medians
+of trial p99s. Rate counts mixed operations/s except for public voter loss,
+which counts acknowledged inserts/s. Resume measures time to the first
+acknowledgement of a new write or catalog commit dispatched after the fault.
+CPU seconds and peak RSS cover voters. Host busy includes other processes.
+
+| Profile | Engine | Rate | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | Write resume ms | Catalog resume ms | CPU s | RSS MiB | Host busy % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 483.5 | 52.0 | 1027.4 | 72.8 | 43.4 | — | — | 26.1 | 1344.9 | 74.2 |
+| steady | QuePaxa | 880.1 | 83.0 | 64.9 | 76.4 | 29.4 | — | — | 15.0 | 2082.8 | 76.9 |
+| contended | Raft | 528.0 | 54.7 | 1033.6 | 67.9 | 31.2 | — | — | 26.4 | 1535.0 | 80.8 |
+| contended | QuePaxa | 749.0 | 55.9 | 49.8 | 82.9 | 20.3 | — | — | 15.1 | 2448.8 | 77.7 |
+| catalog_concurrent | Raft | 392.2 | 481.1 | 1038.0 | 37.5 | 791.5 | — | — | 27.5 | 1614.6 | 72.7 |
+| catalog_concurrent | QuePaxa | 820.2 | 104.6 | 67.6 | 141.1 | 54.6 | — | — | 15.4 | 2754.8 | 75.2 |
+| metadata_crash | Raft | 199.4 | 358.7 | 3791.0 | 3.6 | 4371.8 | 4364.5 | 4380.8 | 25.5 | 1444.8 | 44.2 |
+| metadata_crash | QuePaxa | 844.2 | 49.3 | 57.9 | 61.1 | 36.7 | 32.2 | 21.4 | 13.3 | 2155.5 | 81.5 |
+| catalog_concurrent_crash | Raft | 277.8 | 118.9 | 2222.0 | 15.5 | 3816.6 | 3776.4 | 3784.7 | 24.3 | 1436.7 | 57.8 |
+| catalog_concurrent_crash | QuePaxa | 813.3 | 120.3 | 59.2 | 111.0 | 88.3 | 86.4 | 58.6 | 13.6 | 1970.0 | 77.7 |
+| public_voter_crash | Raft | 109.2 | 223.7 | 4083.8 | — | — | 4068.0 | — | 23.9 | 1447.2 | 52.7 |
+| public_voter_crash | QuePaxa | 412.2 | 43.1 | 30.6 | — | — | 20.6 | — | 11.6 | 1604.1 | 72.2 |
+
+QuePaxa achieved 1.82× Raft's steady mixed rate and 1.42× its contended
+rate. Steady write p99 was 83 ms versus 52 ms and peak RSS was 1.55×
+Raft's. The two Raft steady runs included 16 and 20 temporary storage read
+refusals per 1,200 reads. QuePaxa had none. The updated client honors the
+server's one-second `Retry-After` within the original read deadline. This
+wait contributes to p99 and limits comparison with earlier client versions.
+
+Across four data voter crashes, both survivors verified all 4,771
+acknowledged inserts and three more inserts observed after reply loss.
+The other 26 uncertain writes were absent on both live and cold reads.
+Every trial used 16 connections for 2,400 cold reads with zero port
+retries. Earlier attempts stopped on a client return type error, local
+port exhaustion, a plain-text election refusal and a cold read timeout
+with address errors in the server logs. The table excludes all interrupted
+runs. Host activity and short trial counts limit generalization.
+
+All four [rolling upgrade scenarios](../../e2e/antfly/test_replication_recovery.py)
+from `38c41e3c7d` to `43e2621c17` passed with stripped ReleaseFast
+executables. Raft and QuePaxa each preserved live writes and catalog
+receipts and replayed the index backlog. Both revisions are development
+builds within the first QuePaxa release series.
+
+### SQL receipt and route recovery at `a312933ad3`
+
+The [catalog fixture](../../pkg/antfly/src/api/sql/testing/ordinary_catalog_test.zig)
+lost a namespace mutation reply after apply and failed the first journal
+read. The original code reported an unknown outcome. The fixed path found
+the committed receipt on its second read with a single proposal. Persistent
+read failures left the outcome unknown after three observations. The same
+suite injected an unavailable route read during schema preparation. The
+complete route lookup recovered within its original deadline. When the
+optional work hint failed, the normal owner check ran and its authorization
+refusal stopped preparation.
+
+Three runs on both engines passed all 18 cases covering cold schema
+validation, temporary-table owner crashes and catalog owner loss during
+connection close. All four rolling tests from `f255ec3ca7` to `a312933ad3`
+passed with live writes, catalog receipts and index backlog replay. Both
+builds were stripped Debug on macOS arm64. The target SHA-256 was
+`4ec24754008c5c156f7a425dccb15f7af65d3cbb08cd87cee3f610ea70b00a1c`.
+The earlier intermittent failures below lacked enough detail to attribute
+them to these specific faults.
+
+### Forwarded visibility and session recovery at `219209e6d9`
+
+On December 25 the stripped Debug server passed all 278 cases in
+`replication_matrix.py --include-recovery` on macOS arm64 in 7,403.74 seconds.
+The 139 paired workflows recorded successful calls on 241 routes. Five
+connection routes returned the expected 403 and three storage migration
+routes returned the expected 400 on both engines. The local report is
+`results/hosted-matrix-219209e6d9.json`. All roles used SHA-256
+`7616a5ca60b423fc83cfefdc83d67f4f92c653e2e4a1c24f42b35edf3d95353f`.
+
+The [forwarding test](../../e2e/antfly/test_context_sources.py) blocks
+enrichment and requires HTTP 202 with `committed_pending` under both a
+2.5-second caller deadline and the default peer deadline. After release,
+a read-index lookup must observe the generated artifact without another
+write. Three additional paired runs of grouped enrichment and SQL scope
+retirement passed all 12 cases.
+
+An injected stale session read reproduced a missed heartbeat. The
+[session fixture](../../pkg/antfly/src/metadata/remote_transaction_sessions.zig)
+also checks a rejected compare, a lost reply after apply, and renewal of
+another session in the same pass. Earlier matrix runs recorded intermittent
+SQL ownership loss, an unknown temporary-table creation outcome and a
+schema-validation admission timeout. The passing matrix does not establish
+that these historical failures all arose from the heartbeat race.
+
+### Catalog submission and SQL lock recovery at `38c41e3c7d`
+
+On macOS 27.0.1 arm64 the stripped Debug server passed all 274 cases in
+`replication_matrix.py --include-recovery`. The paired report recorded
+241 routes with matching successes and eight with matching rejections only.
+The local report is `results/hosted-matrix-38c41e3c7d.json`.
+The executable SHA-256 was
+`8aeda6e48a9697fcf039efb5846884c585f1220ac1e9e76c3c02825120ac6da8`.
+
+An earlier run passed 272 cases. QuePaxa returned an unknown outcome during
+managed CDC table creation and timed out on SQL PREPARE. A later lock probe
+logged a routing timeout followed by a cleanup deadline while draining lock
+control. The original failures lack a confirmed cause. The updated server
+tracks catalog submission at peer dispatch, passes the caller deadline to
+PREPARE participants and checks a control receipt in the same snapshot as its
+assignment when available. Both affected scenarios passed on both engines
+in a focused rerun and the full matrix with unchanged timeouts.
+
+Four rolling tests from `8fa6f2ee51` to `38c41e3c7d` passed using stripped
+ReleaseFast builds. Both engines preserved live writes and catalog receipts
+and replayed the index backlog. These runs exercise development builds
+within the first QuePaxa release series.
+
+### Matched release trials at `38c41e3c7d`
+
+Run from `zig/` with the stripped ReleaseFast binary. All 24 trials passed
+cold verification on the same shared macOS 27.0.1 arm64 host after the API
+matrix finished. The binary SHA-256 was
+`4a7e8793b30217ea4e65eb3dd93026ce97762ab876ca7d7047bf1ac34b41f1e1`.
+The local trial data is in `results/hosted-paired-38c41e3c7d.json`.
+
+```sh
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-control-receipt/antfly .zig-cache/paired-1125 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Each engine ran both metadata and data voters with the same full-text
+index, write admission limit of 32, write acknowledgements and strong reads.
+The second round reversed engine order. Values are medians of two trials,
+including medians of the per-trial p99s. Rate counts mixed operations per
+second except for public voter crashes, where it counts acknowledged writes
+per second. Resume measures milliseconds to the first new acknowledged
+write after the fault. CPU seconds and peak RSS cover the sampled voters.
+
+| Profile | Engine | Rate | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | Resume ms | CPU s | Peak RSS MiB | Peak threads |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 557.5 | 79.8 | 84.0 | 57.4 | 34.1 | — | 25.4 | 1085.1 | 431.5 |
+| steady | QuePaxa | 898.5 | 40.8 | 76.6 | 64.5 | 37.3 | — | 14.8 | 2077.8 | 619.5 |
+| contended | Raft | 546.0 | 81.2 | 95.3 | 55.9 | 36.6 | — | 26.1 | 1132.7 | 436.0 |
+| contended | QuePaxa | 751.9 | 58.7 | 43.8 | 69.4 | 32.6 | — | 15.9 | 2395.1 | 643.0 |
+| catalog_concurrent | Raft | 584.9 | 99.2 | 80.8 | 184.0 | 47.2 | — | 25.7 | 952.8 | 449.0 |
+| catalog_concurrent | QuePaxa | 652.3 | 153.2 | 68.8 | 81.1 | 316.8 | — | 18.2 | 2535.3 | 693.0 |
+| metadata_crash | Raft | 291.6 | 60.3 | 2865.5 | 3.3 | 4741.2 | 4768.2 | 22.0 | 1426.7 | 403.5 |
+| metadata_crash | QuePaxa | 884.7 | 51.6 | 43.8 | 71.2 | 34.4 | 34.8 | 13.1 | 2157.0 | 577.0 |
+| catalog_concurrent_crash | Raft | 272.3 | 2122.2 | 210.7 | 13.0 | 4606.6 | 4619.5 | 21.4 | 1445.4 | 411.5 |
+| catalog_concurrent_crash | QuePaxa | 669.5 | 155.1 | 105.9 | 106.2 | 97.5 | 81.3 | 14.8 | 2174.2 | 579.0 |
+| public_voter_crash | Raft | 151.1 | 181.3 | 3660.3 | — | — | 4033.2 | 27.2 | 1453.7 | 408.0 |
+| public_voter_crash | QuePaxa | 344.9 | 94.8 | 47.2 | — | — | 30.4 | 13.9 | 2047.2 | 554.5 |
+
+QuePaxa handled 1.61× the steady mixed rate and 1.38× the contended rate.
+Its steady peak RSS was 1.91× Raft’s. With four concurrent catalog writers
+QuePaxa created fewer tables in both rounds (101 and 61 creates/s versus
+170 and 198). Its create p99 varied from 66 to 568 ms. The first new catalog
+commit after metadata loss took 32 ms for QuePaxa and 4,750 ms for Raft
+with one writer, or 44 ms and 4,605 ms with four writers. The short samples
+and shared host limit how far these results generalize.
+
 ## Workload and faults
 
 Three voting replicas replicate 96 writes of three bytes each, arriving every
@@ -205,11 +595,20 @@ metadata engine, or `--quepaxa-data` with QuePaxa metadata. Add
 after its ready receipt. The surviving voters must adopt a different
 physical root, preserve the accepted progress, and publish both partitions.
 
+On December 25, the owner-loss scenario passed three consecutive runs
+on macOS arm64 with the stripped Debug server at `a13a429495` (SHA-256
+`c344b3cadefaf3879df65f112da3d2c0d1478a06b70b20434a6c854aa1cc925b`).
+Before `7673934093`, nested catalog projection exhausted a metadata
+worker’s 16 MiB stack during recovery. The surviving voter then timed
+out without quorum. Debug catalog workers now use 32 MiB. The fixture
+checks for unexpected voter exits during publication and before restart.
+
 Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
-Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
-QuePaxa metadata. The harness enrolls the signed store roots, submits the schema
-change on a populated table, and cold-restarts a metadata majority immediately
-after admission. It waits for publication and restarts the majority again to
+the backend selectors shown for `--sql-session` to check distributed
+`ALTER COLUMN … SET NOT NULL`. The harness enrolls the signed store roots,
+submits the schema change on a populated table, stops the Raft leader or
+QuePaxa catalog worker, and cold-restarts the other two metadata voters.
+It waits for publication and restarts the majority again to
 verify the publication receipt. It then reads the original row and verifies
 that the published schema rejects a new NULL value.
 
@@ -271,12 +670,48 @@ It checks the lagging voter's local applied position and reads every inserted
 row, the updated value and the deletion through its API.
 
 Use `--voter-log-loss --quepaxa-data` in place of
-`--voter-rejoin --quepaxa-data` to also take the lagging voter's shard
-directory offline. The fixture keeps its durable enrollment marker and
-checks that the missing log cannot supply a vote. With just one healthy voter
-left for that shard, a strong read must fail. A separate shard on the same
-servers must still serve strong reads and acknowledge a write. The fixture
-returns the original shard directory and verifies catch-up.
+`--voter-rejoin --quepaxa-data` to take the lagging voter's journal offline,
+then repeat with its local serving marker also missing. A third restart
+flips one bit in the application cursor checksum. The durable admission
+marker remains in place. During each fault the voter must preserve the
+affected files in their observed state and serve a strong read on a separate
+shard. Finally, the fixture takes the entire shard directory offline and
+checks that the missing log cannot supply a vote.
+With just one healthy voter left for that shard, a strong read must fail.
+A separate shard on the same servers must still serve strong reads and
+acknowledge a write. The fixture returns the original shard directory and
+verifies catch-up.
+
+A truncated application cursor previously caused the entire data process to
+exit during startup. With the December 25 macOS arm64 stripped Debug build
+(SHA-256 `d67d1cdb82d6a40e21701816e4d4cbc3d0fe62e68977f0d3072cd328755a9d15`),
+the damaged voter stayed unmounted. Both engines passed rejoin and QuePaxa
+passed three log-loss runs. Two compaction runs recovered 174 and 122
+acknowledged writes after ten restart faults each.
+
+One earlier run stopped before fault injection when the placement poll
+received HTTP 503. The recovery fixture now makes at most three attempts
+to read the linearizable snapshot within the poll deadline, honoring the
+server's authority and retry headers. The seven repeated runs needed no
+such retries. The original authority refusal remains unexplained.
+
+On December 25, the macOS arm64 stripped Debug server (SHA-256
+`16acba2ab07319f1411887143cb7c28d49fa67115fad7c02684694fd31d267ea`)
+passed the shared rejoin scenario on both engines and all three QuePaxa
+log-loss runs. The earlier server recreated the missing journal directory
+before refusing to open the voter. The same updated build passed
+`--mounted-compaction` with 83 acknowledged writes and all three
+checkpoint outage checks. These tests simulate missing files on restart.
+They do not exercise device power loss.
+
+The same server passed all four [rolling restart cases](../../e2e/antfly/test_replication_recovery.py)
+from the earlier stripped Debug build (SHA-256
+`7e73143473f9e8416586c04a487e8bc3a2abe804f140c03172f70a13c175c332`).
+Raft and QuePaxa preserved writes and catalog receipts during the upgrade
+and replayed the index backlog. All three [tenant upgrade cases and six
+operator restores](../../e2e/antfly/test_tenant_failover.py) passed, including
+restores with offline and live grant authorities. Both executables were
+development builds within the first QuePaxa release series.
 
 ### Mixed reads and writes through the public API
 
@@ -1143,6 +1578,30 @@ showed higher p99. This comparison cannot isolate a speedup. The earlier
 rejection saves encoding work on an already obsolete proposal. It leaves
 the competing writes that cause conflicts in place.
 
+#### Reusing an applied successor during catalog retries, December 24
+
+A local experiment let a losing journaled mutation repeat its preflight
+on a verified, locally applied extension of its original quorum read.
+The final proposal still required an exact prefix match. The change was
+removed because it did not show a clear advantage.
+
+All 16 stripped ReleaseFast trials passed cold verification. Four blocks
+alternated baseline, candidate, candidate, baseline on the shared macOS
+arm64 host. Each used `--profile catalog_concurrent --rounds 2
+--pairs-per-client 25 --cooldown-seconds 20`. The baseline at `38c41e3c7d`
+used SHA-256 `4a7e8793b30217ea4e65eb3dd93026ce97762ab876ca7d7047bf1ac34b41f1e1`.
+The experimental binary used
+`fa3832ac1756f22d09dd74ea45315a5ae7c1b3ae063504933a298675c6d6769f`.
+Local observations are in `results/hosted-journal-extension-local.json`.
+
+Across four QuePaxa trials per build, median catalog creates/s moved
+from 151.3 to 154.6 and median create p99 from 50.1 to 52.3 ms.
+The unchanged Raft control varied from 200.6 to 129.3 creates/s.
+One trial per engine in the second block recorded a pre-admission
+statement read failure and a create p99 above one second. These times
+include the client retry delay. Neither a rejected statement nor a slow
+response by itself establishes where the server spent that time.
+
 #### Sequence admission experiment, December 23–24
 
 The [32 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
@@ -1945,10 +2404,14 @@ surviving voter. After half the writes are acknowledged, the fixture kills the
 initial Raft leader or QuePaxa writer and redirects new requests across both
 surviving gateways. It measures the time from the kill to the first acknowledgement
 for a write dispatched after the kill. The acknowledgement gap starts at the last
-acknowledgement before the kill. It leaves writes with ambiguous outcomes
-unreplayed. After a cold restart, strong reads through both surviving gateways
-must agree on which documents exist and return the expected contents for every
-acknowledged insert.
+acknowledgement before the kill. The client never replays an ambiguous
+write. For each such write the current harness reads the affected key and
+counts it as `unacknowledged_visible` or `unacknowledged_missing`. An
+initially missing key can commit later. After a cold restart, strong reads
+through both surviving gateways must agree on presence and payload. Every
+acknowledged insert and every insert visible to the earlier strong read
+must still be present. Earlier trials used a setup row for the live read
+after an ambiguous write and checked that write only after cold restart.
 
 Four interleaved pairs on December 12, 2026 used the same stripped arm64 macOS
 Debug executables on a shared workstation. Each trial issued 256 inserts and
@@ -2358,6 +2821,14 @@ This comparison measures the change to QuePaxa's repair path on one host.
 The process recovery suite exercises the same fault with a 120-second RPC
 timeout, a 30-second controller deadline, and subsequent writes and rejoin.
 
+The [HTTP cold-read test](http_replication_test.zig) also forces a follower
+to learn the missing slot while a candidate request is in flight. When that
+request fails, the reader checks the committed prefix under the replica lock.
+It continues applying within the original read budget only if the slot has
+committed. The test checks all five applied entries against the donor prefix.
+Without concurrent progress the same unavailable slot still fails the read.
+A later read without a quorum must fail even after the follower catches up.
+
 ## Three-process durable write comparison
 
 From `zig/`, run `zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe`.
@@ -2734,9 +3205,15 @@ Use `--mounted-compaction` with the same binaries to exercise
 distinct documents with 8 KiB of generated payload each, stops a peer, and
 checks that the local voter defers cutover. Eight clients issue identified
 increments and strong reads against that voter while the peer comes back
-and compaction publishes. After a cold restart of a data majority, the
-harness retries every client increment and checks both voters' counters and
-the original seeded documents.
+and compaction publishes. The harness then restarts the voter with one
+fault at a time. It removes the selected WAL, snapshot, application cursor,
+result journal and receipt archive in separate runs. It also corrupts the
+selector checksum, truncates the cursor, archive and snapshot, and appends
+more than one frame to the result journal. Each restart must leave the shard
+unavailable, preserve the on-disk evidence and avoid creating a fallback WAL.
+After restoring the files and cold-starting a data majority, the harness
+retries every client increment and checks both voters' counters and the
+original seeded documents.
 
 Use `--scheduled-mounted-compaction` to exercise automatic scheduling with
 an eight-slot threshold. The data voter defers while one peer is offline.
@@ -2872,6 +3349,23 @@ four cutovers per build. All six trials recovered acknowledged writes on a
 cold quorum, and the scheduled trials also replayed exact receipts.
 Live voter snapshot repair passed with the same candidate binary.
 [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-compaction-remount-2026-12-15-macos-arm64.jsonl)
+
+Use `--root-loss-voter-replacement` with `--quepaxa-data` to lose a retained
+voter after the predecessor seals. Pass `--store-root-cli` if the Antfly CLI
+is separate from the data binary. The fixture checks the original reporter’s
+signed boot, stops the voter, then enrolls a fresh root with
+`internal store-root proof --replaces-root`. The replacement cannot use the
+old root’s seat. The surviving voters activate the sealed roster and repair
+it in the next epoch. A cold quorum must return the original receipt and
+commit another write.
+
+On arm64 macOS, the old registration interval left the witness advertising
+capability 3 for 56 seconds after sealing, even though metadata advertised
+registration version 376. With the earlier probe for an activated proof
+version, three stripped Debug runs observed the signed boot after 1.675,
+1.478, and 2.749 seconds. All three recovered the original receipt and
+committed a new write on a cold successor quorum. These intervals start at
+the fixture’s first boot check after sealing and exclude earlier setup.
 
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
@@ -3659,6 +4153,14 @@ Four interleaved trials per load sent 96 independent inserts and 96 independent 
 | Prior QuePaxa | 336.9 | 322.1 | 52.0 ms | 56.4 ms |
 | QuePaxa with local batching | 1,255.7 | 1,239.1 | 15.9 ms | 18.0 ms |
 | Routed Raft | 1,379.2 | 1,458.0 | 22.0 ms | 26.7 ms |
+
+The current process test checks ordered counter batching before and after
+a cold majority restart. With sixteen clients it requires the 64 increments
+to use fewer than 64 slots and enough slots to respect the configured
+batch width. It checks the counter is exactly 64 on the live proposer and
+again without that proposer. Run both application orders from `zig/` with
+`ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=16 zig build quepaxa-process-test -Dstrip=true`.
+The slot counts below predate ordered counter batching.
 
 The opt-in process test recovered 64 same-key updates and 64 independent inserts from a cold majority running the previous executable. The updates each used their own slot, and the inserts used 17 slots. The `quepaxa-local-batch-recovery-test` target also withholds both follower vote replies for a cohort, kills its proposer, and verifies every row of that cohort from the cold majority. Pass `-- --previous-binary /path/to/quepaxa-test-replica` to exercise cold recovery with an older executable.
 

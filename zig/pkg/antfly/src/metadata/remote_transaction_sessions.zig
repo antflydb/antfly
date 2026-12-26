@@ -47,7 +47,7 @@ pub const Runtime = struct {
         self.durable = sessions.DurableSessionStore.initRuntime(a, &self.store);
         self.durable.routing_access = .{
             .ptr = &self.adapter_store,
-            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled },
+            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled, .get_owned = getOwned },
         };
     }
 
@@ -63,6 +63,21 @@ pub const Runtime = struct {
         request.sql_command_fence = null;
         request.sql_completion = null;
         return self.source.call(self.source.ptr, a, request, input);
+    }
+
+    fn getOwned(ptr: *anyopaque, a: A, context: Context, key: []const u8) !?[]u8 {
+        const store: *adapter.Store = @ptrCast(@alignCast(ptr));
+        const self: *Runtime = @ptrCast(@alignCast(store.host.ptr));
+        const encoded = try wire.encodeBytes(a, key);
+        defer a.free(encoded);
+        const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .{ .get = encoded } } });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        defer value.deinit();
+        const identity = value.value.cut.identity;
+        if (identity.group == 0 or std.mem.allEqual(u8, &identity.incarnation, 0))
+            return error.InvalidTransactionSessionRecord;
+        return Read.decodePoint(a, value.value, encoded);
     }
 
     fn open(ptr: *anyopaque, a: A, context: Context) !adapter.Host.Snapshot {
@@ -180,9 +195,14 @@ const Read = struct {
         defer a.free(encoded);
         const value = try self.query(a, .{ .get = encoded });
         defer value.deinit();
-        const entry = value.value.entry orelse return error.NotFound;
+        return (try decodePoint(self.arena.allocator(), value.value, encoded)) orelse error.NotFound;
+    }
+
+    fn decodePoint(a: A, result: wire.ReadResult, encoded: []const u8) !?[]u8 {
+        if (result.count != null) return error.InvalidTransactionSessionRecord;
+        const entry = result.entry orelse return null;
         if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
-        return wire.decodeBytes(self.arena.allocator(), entry.value, record.max_bytes + record.max_receipt_growth);
+        return try wire.decodeBytes(a, entry.value, record.max_bytes + record.max_receipt_growth);
     }
 
     fn contains(ptr: *anyopaque, key: []const u8) !bool {
@@ -313,6 +333,10 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         lag_once: bool = false,
         interrupt_scans: usize = 0,
         interrupt_gets: usize = 0,
+        reject_compare_once: bool = false,
+        lose_compare_reply_once: bool = false,
+        malformed: ?wire.ReadResult = null,
+        reads: usize = 0,
         quorum_gets: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
@@ -321,6 +345,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
             try std.testing.expect(request.setting_admin);
             switch (input) {
                 .transaction_session_read => |query| {
+                    self.reads += 1;
+                    if (self.malformed) |result| return std.json.Stringify.valueAlloc(a, result, .{});
                     if (query.selection == .scan and self.interrupt_scans != 0) {
                         self.interrupt_scans -= 1;
                         var advanced = query.cut.?;
@@ -365,13 +391,24 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                 },
                 .transaction_session_compare => |compare_value| {
                     self.proposals += 1;
+                    if (self.reject_compare_once) {
+                        self.reject_compare_once = false;
+                        return a.dupe(u8, "false");
+                    }
                     try std.testing.expectEqualDeep(identity, compare_value.identity);
                     const bytes = try wire.decodeBytes(a, compare_value.frame, record.max_bytes);
                     defer a.free(bytes);
-                    var txn = try self.store.beginWrite();
-                    errdefer txn.abort();
-                    const matched = try record.apply(&txn, a, identity.group, bytes);
-                    try txn.commit();
+                    const matched = committed: {
+                        var txn = try self.store.beginWrite();
+                        errdefer txn.abort();
+                        const applied = try record.apply(&txn, a, identity.group, bytes);
+                        try txn.commit();
+                        break :committed applied;
+                    };
+                    if (self.lose_compare_reply_once) {
+                        self.lose_compare_reply_once = false;
+                        return error.MetadataMutationOutcomeUnknown;
+                    }
                     return a.dupe(u8, if (matched) "true" else "false");
                 },
                 else => return error.TestUnexpectedResult,
@@ -400,6 +437,25 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         try write.put("receipt", "\x00\x80\xff");
         try write.commit();
     }
+    const access = second.durable.routing_access.?;
+    const before = fixture.reads;
+    const bytes = (try access.getOwned(a, .{}, "receipt")).?;
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("\x00\x80\xff", bytes);
+    try std.testing.expect((try access.getOwned(a, .{}, "absent")) == null);
+    try std.testing.expectEqual(before + 2, fixture.reads);
+    try std.testing.expectEqual(@as(usize, 2), fixture.quorum_gets);
+    fixture.quorum_gets = 0;
+    const cut: wire.Cut = .{ .identity = Fixture.identity, .epoch = 1 };
+    for ([_]wire.ReadResult{
+        .{ .cut = cut, .entry = .{ .key = "b3RoZXI", .value = "" } },
+        .{ .cut = cut, .count = 0 },
+        .{ .cut = .{ .identity = .{ .group = 7, .incarnation = @splat(0) }, .epoch = 1 } },
+    }) |invalid| {
+        fixture.malformed = invalid;
+        try std.testing.expectError(error.InvalidTransactionSessionRecord, access.getOwned(a, .{}, "receipt"));
+    }
+    fixture.malformed = null;
     try std.testing.expectError(error.SessionLeaseLost, old_read.get("receipt"));
     var current = try second.store.beginRead();
     defer current.abort();
@@ -443,6 +499,54 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
     const guard = try registry.mutation(a, id, 7);
     registry.durable_scope = .cluster_shared;
+    const before_lookup = fixture.reads;
+    const quorum_before_lookup = fixture.quorum_gets;
+    const info = (try registry.readInfo(id)).?;
+    try std.testing.expectEqual(@as(u64, 7), info.version.owner);
+    try std.testing.expectEqual(before_lookup + 1, fixture.reads);
+    try std.testing.expectEqual(quorum_before_lookup + 1, fixture.quorum_gets);
+    try std.testing.expectError(error.DeadlineExceeded, access.getOwned(a, .{ .deadline_ns = 0 }, "receipt"));
+    try std.testing.expectEqual(before_lookup + 1, fixture.reads);
+    // A heartbeat between opening a cut and fetching a lease invalidates
+    // that cut even when the owner is unchanged. An independent lease check
+    // must use one quorum read, leaving the split-read fault unconsumed.
+    const before_validation = fixture.reads;
+    fixture.interrupt_gets = 1;
+    try registry.validateSqlLease(a, id, 7);
+    try std.testing.expectEqual(before_validation + 1, fixture.reads);
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    fixture.interrupt_gets = 0;
+    try std.testing.expectError(error.SessionLeaseLost, registry.validateSqlLease(a, id, 8));
+    try std.testing.expectError(error.SessionLeaseLost, registry.validateSqlLease(a, sessions.newSessionTxnId(7), 7));
+
+    // Heartbeats can race a session compare before the owner changes.
+    // A rejected compare is safe to rebuild. Losing a reply after apply
+    // must never issue another proposal during the same heartbeat.
+    const heartbeat = @import("antfly_platform").time.realtimeNs() + std.time.ns_per_s;
+    const before_heartbeat = fixture.proposals;
+    fixture.interrupt_gets = 1;
+    fixture.reject_compare_once = true;
+    try std.testing.expectEqual(@as(usize, 1), try registry.renewOwnedLeases(a, 7, heartbeat));
+    try std.testing.expectEqual(before_heartbeat + 2, fixture.proposals);
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+    fixture.lose_compare_reply_once = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.renewOwnedLeases(a, 7, heartbeat + std.time.ns_per_s));
+    try std.testing.expectEqual(before_heartbeat + 3, fixture.proposals);
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+
+    const sibling = sessions.newSessionTxnId(7);
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, sibling);
+    const sibling_guard = try registry.mutation(a, sibling, 7);
+    const before_pair = fixture.proposals;
+    fixture.lose_compare_reply_once = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.renewOwnedLeases(a, 7, heartbeat + 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(before_pair + 2, fixture.proposals);
+    for ([_]sessions.Mutation{ guard, sibling_guard }) |original| {
+        try std.testing.expectEqualDeep(original, try registry.mutation(a, original.id, 7));
+        const status = (try registry.getStatus(a, original.id)).?;
+        try std.testing.expect(status.lease_expires_at >= heartbeat + 31 * std.time.ns_per_s);
+    }
+
     const before_renewal = fixture.proposals;
     fixture.competitor = &second.store;
     try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
@@ -535,9 +639,10 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.SessionLeaseLost, before_delete.get("receipt"));
     // A lagging projection cannot use the newer quorum bytes when the
     // proof history for the original cut has already expired.
+    const before_lag = fixture.quorum_gets;
     fixture.lag_once = true;
     try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
-    try std.testing.expectEqual(@as(usize, 4), fixture.quorum_gets);
+    try std.testing.expectEqual(before_lag + 1, fixture.quorum_gets);
 
     // Lose the cut during the guarded BEGIN read, before a compare is sent.
     // The original revision remains mandatory and only one proposal escapes.

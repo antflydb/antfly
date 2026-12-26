@@ -164,49 +164,7 @@ pub const IoHttpExecutor = struct {
             return common.canonicalTransportError(err);
         defer response.deinit();
 
-        const content_type = if (response.contentType()) |value|
-            try response_alloc.dupe(u8, value)
-        else
-            null;
-        errdefer if (content_type) |value| response_alloc.free(value);
-
-        var header_count: usize = 0;
-        for (response.headers.iterator()) |header| {
-            if (!std.ascii.eqlIgnoreCase(header.name, "content-type")) header_count += 1;
-        }
-        const headers: []common.Header = if (header_count == 0)
-            @constCast((&[_]common.Header{})[0..])
-        else
-            try response_alloc.alloc(common.Header, header_count);
-        var copied_headers: usize = 0;
-        errdefer {
-            for (headers[0..copied_headers]) |*header| header.deinit(response_alloc);
-            if (header_count > 0) response_alloc.free(headers);
-        }
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            const owned_name = try response_alloc.dupe(u8, header.name);
-            errdefer response_alloc.free(owned_name);
-            headers[copied_headers] = .{
-                .name = owned_name,
-                .value = try response_alloc.dupe(u8, header.value),
-            };
-            copied_headers += 1;
-        }
-
-        const body = if (response.body) |value|
-            if (value.len == 0)
-                @constCast((&[_]u8{})[0..])
-            else
-                try response_alloc.dupe(u8, value)
-        else
-            @constCast((&[_]u8{})[0..]);
-        return .{
-            .status = response.status.code,
-            .content_type = content_type,
-            .headers = headers,
-            .body = body,
-        };
+        return wire.takeResponse(response_alloc, &response);
     }
 };
 
