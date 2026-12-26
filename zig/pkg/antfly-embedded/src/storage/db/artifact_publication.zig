@@ -2033,7 +2033,7 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
 
 pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Authority, sources: []const Source, mutations: []const Mutation, coverage: []const Coverage) !void {
     const epoch = @import("artifact_coverage_epoch.zig");
-    const outcomes = [_][]const u8{ "produced", "skipped", "terminal_failed" };
+    const layout = @import("artifact_coverage_layout.zig").Layout;
     for (coverage) |item| {
         var produced = false;
         for (item.artifact_keys) |key| {
@@ -2069,41 +2069,15 @@ pub fn stageCoverageForSources(alloc: std.mem.Allocator, txn: anytype, scope: Au
         } else if (produced) 0 else 1;
         const marker = try epoch.marker(alloc, scope, item.index_name, item.generation, item.document_key);
         defer alloc.free(marker);
-        const previous_raw = txn.get(marker) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const previous: ?usize = if (previous_raw) |raw| for (outcomes, 0..) |name, index| {
-            if (std.mem.eql(u8, name, raw)) break index;
-        } else return error.InvalidDerivedCoverageOutcome else null;
-        var counters: [3][]u8 = undefined;
+        var counters: [3][]const u8 = undefined;
         var initialized: usize = 0;
         defer for (counters[0..initialized]) |counter| alloc.free(counter);
-        var counts: [3]u64 = undefined;
-        for (outcomes, 0..) |name, index| {
+        for (layout.outcomes, 0..) |name, index| {
             const counter = try epoch.counter(alloc, scope, item.index_name, item.generation, name);
             counters[index] = counter;
             initialized += 1;
-            const raw = txn.get(counter) catch |err| switch (err) {
-                error.NotFound => return error.ArtifactCoverageBaselinePending,
-                else => return err,
-            };
-            counts[index] = try keys.decodeDerivedCoverageOutcomeCount(raw);
         }
-        // Even an unchanged marker needs a complete accounting baseline.
-        // Otherwise an old marker can certify a new publication while its
-        // generation is still missing the counters required for drain/seal.
-        if (previous == target) continue;
-        for (counts, 0..) |old_count, index| {
-            if (previous != index and target != index) continue;
-            var count = old_count;
-            if (previous == index) count = std.math.sub(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            if (target == index) count = std.math.add(u64, count, 1) catch return error.InvalidDerivedCoverageCounter;
-            var encoded: [8]u8 = undefined;
-            std.mem.writeInt(u64, &encoded, count, .little);
-            try txn.put(counters[index], &encoded);
-        }
-        if (target) |index| try txn.put(marker, outcomes[index]) else try txn.delete(marker);
+        try layout.transition(txn, marker, counters, target, .publication);
     }
 }
 
