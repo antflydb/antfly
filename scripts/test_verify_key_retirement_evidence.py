@@ -2259,6 +2259,13 @@ def test_identical_directory_artifacts_across_rewraps(
         "different_block_filename",
         "wrong_store_directory",
         "duplicate_physical_block",
+        "renamed_native_control",
+        "detached_control_native_wal",
+        "retained_wal_generation",
+        "retained_block_shard",
+        "retained_wrong_store",
+        "retained_duplicate_path",
+        "retained_posting_owner",
     ],
 )
 def test_replay_control_against_retained_members(change):
@@ -2326,7 +2333,38 @@ def test_replay_control_against_retained_members(change):
     copies[1]["path"] = "vector-blocks/wal-1.afvw"
     copies[2]["path"] = "vector-blocks/block-2-0.afvb"
     verify()
-    if change == "different_wal_directory":
+    if change.startswith("retained_"):
+        # A historical generation can survive without its CURRENT. Replay
+        # must still bind its receipt to the declared native location.
+        copies.pop(0)
+        rows.pop(0)
+        for item in (*copies, *rows):
+            del item["control_ref"]
+        verify()
+        if change == "retained_wal_generation":
+            copies[0]["path"] = "vector-blocks/wal-2.afvw"
+        elif change == "retained_block_shard":
+            copies[1]["path"] = "vector-blocks/block-2-1.afvb"
+        elif change == "retained_wrong_store":
+            copies[1]["path"] = "source-vectors/block-2-0.afvb"
+        elif change == "retained_duplicate_path":
+            copies.append(
+                dict(copies[1], ref="other", path="old/../" + copies[1]["path"])
+            )
+            rows.append(dict(block, ref="other"))
+        else:
+            copies[0]["path"] = "indexes/live/posting-segments/wal-1.afpw"
+            for item in (copies[0], wal):
+                item.update(kind="hbc_posting", index_name="live")
+            verify()
+            copies[0]["path"] = "indexes/other/posting-segments/wal-1.afpw"
+    elif change == "renamed_native_control":
+        copies[0]["path"] = "vector-blocks/CURRENT.tmp-pending"
+    elif change == "detached_control_native_wal":
+        copies[0]["path"] = "archive/previous"
+        verify()
+        copies[1]["path"] = "vector-blocks/wal-2.afvw"
+    elif change == "different_wal_directory":
         copies[1]["path"] = "old/vector-blocks/wal-1.afvw"
     elif change == "different_block_directory":
         copies[2]["path"] = "old/vector-blocks/block-2-0.afvb"

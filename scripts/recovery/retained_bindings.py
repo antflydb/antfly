@@ -565,27 +565,37 @@ def reconcile_index_control_members(copies, results, inventory_dir=None):
     )
 
     def validate_native(control_path, entries):
-        if (
-            control_path.name != "CURRENT"
-            or control_path.parent.name not in INDEX_DIRECTORIES
-        ):
-            return  # Detached archives may rename files.
+        native_control = (
+            control_path is not None and control_path.parent.name in INDEX_DIRECTORIES
+        )
         inventory = VectorInventory()
         for entry, audit in entries:
             path = physical_path(entry)
+            if native_control and path.parent != control_path.parent:
+                raise ValueError("displaced native index member")
+            if path.parent.name not in INDEX_DIRECTORIES:
+                continue  # Detached archives may rename files.
             identity = native_member(path)
-            if (
-                identity is None
-                or path.parent != control_path.parent
-                or physical_counts[path] != 1
-            ):
-                raise ValueError("ambiguous or displaced native index member")
+            if identity is None or physical_counts[path] != 1:
+                raise ValueError("ambiguous native index member")
             inventory.register(path, identity, entry, audit)
         inventory.validate()
 
     for copy, result in zip(copies, results, strict=True):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
+        elif (
+            copy["format"] in ("directory_index_wal", "directory_index_artifact")
+            and "disposition" not in copy
+            and result["status"] != "unverified"
+            and physical_path(copy).parent.name in INDEX_DIRECTORIES
+        ):
+            # A retained generation may outlive its CURRENT. Its native
+            # filename, store and posting owner remain authoritative.
+            try:
+                validate_native(None, [(copy, result)])
+            except ValueError:
+                mark_unverified(result, "index_member_path_mismatch")
         if copy["format"] == "directory_index_wal" and "disposition" not in copy:
             physical_wals.setdefault(physical_path(copy), []).append((copy, result))
 
