@@ -226,6 +226,7 @@ test {
     // Explicit discovery for the metadata graph/logical contract gate.
     _ = @import("system_catalog/graph_preparation.zig");
     _ = @import("antfly_local_sources").sql_catalog.trigger_preparation;
+    _ = @import("api/dense_search_profile.zig");
     _ = @import("system_catalog/server_call.zig");
     _ = @import("system_catalog/operations.zig");
     _ = @import("vopr/index_maintenance.zig");

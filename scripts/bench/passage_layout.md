@@ -14,8 +14,11 @@ snapshot ordinal ranges bypasses both policies. The cache shares resolved
 vector IDs across authorized selections of the same pinned primary snapshot
 and index.
 Each aligned window holds up to 1,920 IDs and 240 bytes of validity bits in
-the existing 16 KiB slot. Sparse selections spanning more than eight ordinals
-per requested ID or more than 2,048 windows use compact selection pages.
+the existing 16 KiB slot. On Linux, a selection spanning more than 16
+ordinals per requested ID or more than 2,048 windows at the default
+budget uses compact selection pages. The first successful lookup of at
+least 120 positions in an aligned window can fill a vacant slot. A
+replacement still needs reuse. Publication rechecks vacancy after I/O.
 Missing mappings still require primary proof. No page stores a permission
 decision or extends the lifetime of a snapshot.
 
@@ -76,17 +79,50 @@ measure warm filtering on generated data. The default keeps the existing
 cache ceiling and snapshot proof. First-pass latency after a full
 replacement build needs separate measurement.
 
+### Same-tree window comparison
+
+The Linux policy was selected on a 3,901,463-row four-bit cosine index at
+v0.3.x revision `93f10f50b1`. The test used four virtual CPUs, 8 GiB RAM
+and 6,000 read IOPS. Each process reopened the same tree on the same VM,
+ran two timed passes of 408 tenant-scoped searches, waited 60 seconds and
+profiled a third pass. The guest page cache survived process restarts.
+
+| Policy in execution order | First p95 (ms) | Repeat p95 (ms) | Profiled mapping hit rate |
+| --- | ---: | ---: | ---: |
+| Both switches off | 977 | 888 | 58.0% |
+| Expanded windows and first fill | 396 | 150 | 93.1% |
+| Also allow the three-position cursor | 317 | 215 | 95.4% |
+| Also allow the three-position cursor | 399 | 163 | 95.4% |
+| Expanded windows and first fill | 489 | 242 | 93.1% |
+| Both switches off | 499 | 279 | 62.4% |
+
+All 7,344 responses preserved candidate and projection order. Compared
+with the previous policy, paired p95 fell 37% on first passes and 62%
+on repeats. Resampling the 90 original questions together with their
+variants gave conditional 95% intervals of 27–49% and 35–71% reductions.
+The extra cursor had inconclusive intervals. Every profiled position
+fit the expanded windows, so the overflow prefix was inapplicable.
+Both additional options remain experimental.
+
+Idle device reads fell from 266,534 to zero across these six processes.
+The paired results do not capture all variation across builds or
+background activity. On the fresh build with both switches active, write
+p95 was 203 ms and all 8,378 scheduled reads succeeded. Dense p95 before
+restart was still 1,834 ms at 26.46% page recall@20. The 795 ms
+post-ingestion target and the separate 300-IOPS stress test remain open.
+
 ### Ordinal reuse diagnostics
 
 These experiments require snapshot ordinal windows and snapshot range reads.
-The default policy keeps the 32 MiB ceiling, full snapshot identity, admission
-on reuse and a minimum density of one in eight for aligned windows.
+The Linux policy keeps the 32 MiB ceiling and full snapshot identity.
+To restore the previous density and admission policy, set both switches
+below to zero. On other platforms these two switches default to zero.
 
 | Extra setting | Treatment |
 | --- | --- |
-| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=0` | Require at least 1/8 density within the selected ordinal span |
 | `ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1` | Reuse positions across unrelated memtable writes when the pinned LSM view proves the index's ordinal key prefix is unaffected |
-| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1` | Allow the first successful lookup of at least 120 positions in one aligned 1,920-ordinal window to populate an empty slot. Keep normal probation for replacements, compact selections and sparse tails. Recheck vacancy at publication and charge the same optional page budget |
+| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0` | Require reuse before filling an empty slot |
 | `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
 | `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
@@ -154,6 +190,107 @@ and makes no physical skip claim. Run with
 ```sh
 zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
 ```
+
+### Locally interleaved ordinal lookups
+
+A filter can select 10% of an index while selecting every second or third
+row within each matching source. The aligned page decision uses density
+over the full selection. The cursor decision uses only the current batch.
+Test those two decisions independently.
+
+From `zig/`, build the stripped fixture for the test host and run it in a
+writable directory. The example uses a native build.
+
+```sh
+zig build -Dstrip=true antfly-ordinal-lookup-test
+zig build -Dstrip=true -Doptimize=fast install-ordinal-lookup-bench
+export ANTFLY_BENCH_ORDINAL_GROUPS=380
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=0 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=0 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+```
+
+Each group creates 10,240 synthetic ordinal mappings. The fixture accepts
+1–512 groups. Using 380 covers 3,891,200 mappings, close to the aligned
+capacity of the 32 MiB cache. Four disjoint filters select one row per
+triple within their source blocks. Two select one per pair. All six have
+the same number of matches. The fixture reads all six in order six times
+against one pinned transaction. Each line reports the resolved row count,
+positions evaluated with windows, hit positions, requested IDs read by
+cursor and elapsed nanoseconds.
+Every ID is checked against its expected value outside the timer. Compare
+the first wave, the second wave and waves 3–6 separately. Reverse the order
+of the settings for a repeat.
+
+This exercise uses the memory-backed LSM and the production snapshot
+reader. It isolates lookup work and cache collisions. It cannot predict
+device I/O, HBC scoring, cache invalidation by concurrent writes or API
+latency. The generated ordinals follow insertion order. Measure the range
+lookup share before assuming that order in a database run.
+
+Use `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED=1` to test streaming up to three
+ordinal positions per requested mapping in a strictly increasing batch.
+The default allows two. A permit still covers at most 256 requested
+positions. Unselected keys never supply IDs. Missing mappings use the
+existing snapshot fallback. The `ranges` counter in this fixture and
+`ordinal_range_lookups` in a dense profile count requested IDs resolved
+by cursor. Subtract that count and `ordinal_cache_hits` from
+`ordinal_lookups` to get positional lookups. These are logical counts.
+
+Repeat with 400 groups for 4,096,000 positions. This exceeds the aligned
+capacity of 32 MiB. By default an oversized span falls back to compact
+pages. Add `ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX=1` to keep the part of
+an aligned scan that fits when it covers more than half the positions.
+The suffix uses the pinned store and cannot wrap into an earlier slot.
+Only the aligned part contributes to `ordinal_window_lookups`. The
+density requirement and admission policy still apply. Compare against
+`ANTFLY_EXPERIMENT_ORDINAL_MIB=64` separately. The three-position cursor
+and overflow prefix are off by default.
+
+### Filtered searches across the database lifecycle
+
+Run the embedded comparison on Linux. Each case starts with a fresh store.
+The driver fixes the initial small tree and subsequent replay boundary,
+then checks ordered results across cases. The example uses 66,560 vectors.
+With 32 test slots, the 61,440-position aligned span ends inside the dataset.
+Use 56,320 rows for a comparison below capacity.
+
+```sh
+zig build -Doptimize=fast -Dstrip=true install-memory-cycle-bench
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --rows 66560 --cycles 1 --idle-ms 0 --filtered --transition-queries 96 \
+  --interleaved --mapping-slots 32 --cases ordinal_control ordinal_expand \
+  ordinal_fill ordinal_cursor ordinal_prefix ordinal_prefix ordinal_cursor \
+  ordinal_fill ordinal_expand ordinal_control
+```
+
+All five cases clear inherited ordinal overrides and enable snapshot
+ranges and windows. The control explicitly disables all four treatments.
+The subsequent cases add expanded windows, first fill, the three-position
+cursor and the bounded prefix in succession. The third case matches the
+Linux defaults. All five use the same collection settings.
+The test-only slot mask scales the placement of ordinal mappings while
+leaving file pages, page size, memory accounting and eviction intact.
+Omit `--mapping-slots` to use the real cache capacity. The allowed override
+is a power of two from 2 through 2,048. The shipped binary has no override.
+
+Each 5,120-row period contains six disjoint groups of 512 documents plus
+distractors. The groups exercise local strides of three or two. Each query
+uses the text index to filter to one group, then runs four-bit cosine HBC
+at effort 0.50 and requests the page and revision. Use multiples of six
+held-out queries. Each run compares scores and ordered IDs after indexing,
+after consolidation and the idle interval, on an immediate repeat, after
+reopening the database and on a warm repeat. The zero idle interval in
+the example skips waiting. Set `--idle-ms 300000` for five minutes.
+
+Each phase reports logical ordinal positions, cache hits, aligned window
+positions, cursor reads, ordinal resolution time and HBC time. Window
+positions can include both hits and reads. The driver verifies every
+phase's counts and the ordered ID digest. The Zig fixture independently
+checks group membership and the projected fields on every hit, then
+calculates recall@10 against exhaustive cosine search within each group.
+These filters exercise the mapping path. Authorization with two API keys
+is a separate lifecycle test.
 
 ## DB route controls
 
@@ -478,6 +615,36 @@ also requires the same documents across separate builds. A database reopen
 preserves the process allocator and kernel page cache. Measure actual
 process restart separately.
 
+The transition report computes recall@10 against exhaustive cosine search
+on the held-out queries after closing the database. It separates the full
+consolidation operation, quiet interval and post-idle search. The five query
+passes each have a separate I/O interval. The diagnostic reports process
+bytes where available. For Linux cgroup v2 device counters, set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the backing device's major and minor number
+inside the test container, for example `254:0`. Keep the choice fixed for
+the run. Other workers in the same cgroup contribute to these counts.
+
+On Linux, set `ANTFLY_BENCH_MAINTENANCE_IO=1` on the process at startup to
+record per-thread block I/O and major faults for posting and exact-vector
+checkpoints, posting refresh, source maintenance, text merges and LSM work.
+The outermost instrumented operation on a thread owns its nested work.
+Workers with no charged bytes or major faults produce no events. Thread
+charges can exclude writeback or work performed elsewhere. They must never
+be added to cgroup totals or interpreted as device operation counts.
+
+For a separate server run, save its worker log and the aggregate sample
+timeline on the same Unix clock. Keep both on the benchmark host.
+
+```sh
+python3 ../scripts/bench/passage_transition_io.py transition.jsonl --maintenance server.log
+```
+
+Omit `--maintenance` for older runs. The five quiet minutes run from
+`start_idle` to `end_idle`. The following 408-query repeat ends at
+`after_idle`. Do not treat the repeat's counters as idle work. A worker
+span that crosses a boundary is reported once in a separate group. No
+proportional allocation of its I/O to the two windows is assumed.
+
 The `purge` case asks glibc to release unused pages. For the storage-owner
 slab comparison use `--cases slabs slabs_release slabs_release slabs`.
 On musl the intervention releases only idle slab spares. On glibc it
@@ -489,6 +656,45 @@ the change at the same point in the placebo. Check anonymous bytes across
 that boundary, major and minor faults, process read bytes, first latency,
 and p50/p95/p99. These process counters include background work. Measure
 physical read operations separately on the benchmark device.
+
+### Forward merge reads
+
+The opt-in `ANTFLY_EXPERIMENT_LSM_MERGE_READS=1` experiment groups
+consecutive physical blocks of each immutable merge input. It borrows
+up to 128 KiB per stream and 1 MiB per merge from the LSM builder budget.
+The planner skips single-block inputs without successors and sizes scratch
+from the physical block lengths. If a fair share cannot hold a pair, fewer
+streams receive buffers. Admission stays within soft limits without evicting
+serving pages. A declined allocation, a gap or a single oversized block
+falls back to the existing scalar reader. The
+cursor still verifies each block before decoding it. Point reads and
+resumable GC keep their existing admission boundaries.
+
+Run the same executable with the switch off, on, on and off. The
+`collect` and `merge_reads` cases explicitly set it in their child
+processes. Use a dedicated cgroup and the device backing the test files.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 ANTFLY_BENCH_MAINTENANCE_IO=1 \
+  python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect merge_reads merge_reads collect --cycles 1 --rows 65536 \
+  --filtered --transition-queries 128 --idle-ms 15000 --cycle-truth --check-order
+```
+
+The controlled fixture holds the initial replay boundary fixed. Run
+another comparison without `--cycle-truth` to check schedule sensitivity.
+Require matching held-out orders before comparing storage costs. Compare
+consolidation and quiet I/O together as well as separately. Some LSM work
+can continue after the explicit collection step returns. Check for work
+that spans the post-idle query pass before drawing conclusions.
+
+To check whether rereading new sorted tables explains the post-idle
+latency, rerun the control with `ANTFLY_BENCH_RETAIN_SST_PAGES=1`.
+This test-binary-only setting keeps sequential writeback but omits
+eviction of clean pages for streamed SST output. It does not pin pages.
+Keep this separate from `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE=all`, which
+changes the vector writer. Check process and device bytes, page faults,
+write volume and latency for each phase before attributing a gain.
 
 ### Allocation controls
 
@@ -1164,6 +1370,67 @@ was 275–278 MiB with packing and 319–329 MiB without it. By cycle three
 the ranges overlapped at 679–757 and 680–807 MiB respectively. Both
 orders returned to zero tracked bytes on close. Use these as a reason
 to check reclamation across cycles before considering a default change.
+
+### Tenant isolation, shutdown and recovery
+
+Use a static Linux server, a local Docker context with cgroup v2 and
+`busybox:1.36`, and Python 3.11 or later. Run from the repository root.
+The fixture creates two tables in one disposable container with four CPUs
+and a 3 GiB memory limit. All documents, 768-dimensional vectors, credentials
+and probes are generated locally. The output contains aggregate measurements.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --tenant-lifecycle --verify-restart --unprofiled --rows 4096 --polls 0 \
+  --restarts 3 --idle-seconds 5 --snapshot-diagnostics
+```
+
+The first process uses the binary's ordinal defaults. Use `--force-windows`
+only for a reference build that predates the Linux default. Two API keys
+have disjoint server-side row filters. Each key submits eight queries without
+a client filter. The fixture checks every returned ID and projected group,
+requires hits on ordinal windows for both keys and verifies direct document
+reads, including 404s for foreign and absent keys.
+
+The fixture moves the first probe's nearest neighbor to the other tenant,
+deletes it and reinserts the same key with a new vector. The deletion wave
+can take guarded HBC while a tombstone invalidates the all-visible proof.
+Reinsertion must restore verified window hits and rank the new vector first.
+The Zig `dense bulk-ingest populates primary ordinal windows keep pinned`
+test holds an older reader across all three operations and compares each new
+snapshot with its own uncached mapping reads.
+
+Both tenants continue searching while the second table acknowledges a
+different document version and vector at `sync_level=write` before each
+restart. A stop requires a clean exit and the close milestones for both
+owners. Each reader completes one search and sends a second request before
+shutdown can start. The fixture accepts transport disconnects only after
+initiating shutdown. It checks every successful response through drain. Each restart
+must return the acknowledged document and rank its vector first. It also
+repeats all 16 ordered top tens on the unchanged tenant table with ordinal
+ranges disabled and requires positive point lookup counts with zero cache
+hits, window lookups or cursor reads on every control query.
+
+The snapshot route in a profile identifies the reader. The same reader can
+choose exhaustive scoring for one probe and HBC for the next. Each wave
+reports scorer counts using the exact executor's positive candidate count.
+`ordered_checks` pairs probes and counts scorer switches, changed lists,
+lists that changed on a switch and replaced hits. Any changed list fails
+the comparison, including pure reordering. The fixture completes the
+independent shutdown checks before reporting ordering failures.
+Run `--conservative-exact` separately to apply the experimental guard on
+speculative exhaustive reads to both processes. Compare its aggregate
+results with the ordinary run before drawing conclusions about the cache.
+
+The receipt separates query waves and idle time. `rios`, `wios`, `rbytes`,
+`wbytes`, major faults and file refaults are interval deltas for the whole
+container. Anonymous and file bytes are end-of-phase gauges. Use
+`--idle-seconds 300` to measure five minutes without client traffic.
+`--snapshot-diagnostics` counts snapshot refusals in the last 4,096 lines
+of the initial process log. Omit it for timing comparisons. The restart
+timers include Docker launch and readiness polling. This small fixture
+checks correctness and exposes background traffic. Use the matched
+workload to evaluate latency targets and physical device contention.
 
 ### Check allocation scopes in the linked Linux server
 
