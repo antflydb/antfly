@@ -10887,6 +10887,7 @@ def test_fleet_replays_signed_native_recovery(
         staged=dict(
             version=1,
             status="staged",
+            reference_revision=dict(generation=1, updated_at_unix_ns=123),
             ref="saved",
             inventory_sha256=digest,
             manifest_sha256=manifest,

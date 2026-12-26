@@ -30,7 +30,12 @@ from recovery.authority import (
     read_pinned,
 )
 from recovery.staging import NativeStage
-from recovery.native import generation_digest, publication_reference, publication_seal
+from recovery.native import (
+    check_backup_id,
+    generation_digest,
+    publication_reference,
+    publication_seal,
+)
 from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import unique_fields
@@ -55,11 +60,7 @@ def receipt_bytes(report):
 
 def publication(digest, manifest, read_member):
     backup_id = manifest["backup_id"]
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", backup_id) or backup_id in (
-        ".",
-        "..",
-    ):
-        raise ValueError("invalid backup ID")
+    check_backup_id(backup_id)
     seal = read_member(Path("seals") / digest)
     if seal != publication_seal(digest, len(manifest["blobs"])):
         raise ValueError("incomplete generation")

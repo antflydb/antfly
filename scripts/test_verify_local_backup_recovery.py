@@ -244,6 +244,7 @@ def test_native_recovery_requires_pinned_cold_observations(
         staged=dict(
             version=1,
             status="staged",
+            reference_revision=dict(generation=1, updated_at_unix_ns=123),
             inventory_sha256=pin,
             manifest_sha256=row["sha256"],
             generation_sha256="ed" * 32,
@@ -388,6 +389,10 @@ def test_native_recovery_requires_pinned_cold_observations(
         "absent",
         "wrong_target",
         "inconsistent_policy",
+        "missing_sibling_revision",
+        "invalid_sibling_generation",
+        "invalid_target_timestamp",
+        "invalid_sibling_name",
         "unchanged_write",
         "missing_write",
     ],
@@ -406,6 +411,7 @@ def test_batch_receipt_rejected_before_native_restore(fault):
     first = dict(
         version=1,
         status="staged",
+        reference_revision=dict(generation=1, updated_at_unix_ns=123),
         inventory_sha256=inventory,
         ref="one",
         backup_id="daily",
@@ -447,6 +453,14 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         first["ref"] = "two"
     elif fault == "absent":
         copy["ref"] = "unknown"
+    elif fault == "missing_sibling_revision":
+        del first["reference_revision"]
+    elif fault == "invalid_sibling_generation":
+        first["reference_revision"] = dict(generation=True, updated_at_unix_ns=123)
+    elif fault == "invalid_target_timestamp":
+        second["reference_revision"] = dict(generation=2, updated_at_unix_ns=2**127)
+    elif fault == "invalid_sibling_name":
+        first["backup_id"] = ".."
     elif fault == "wrong_target":
         expected["generation_sha256"] = first["generation_sha256"]
     elif fault == "unchanged_write":

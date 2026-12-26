@@ -84,25 +84,43 @@ def validate_directory_control(report, kind, digest, envelope_digest):
         raise ValueError("directory control differs from physical owner")
 
 
-def publication_reference(backup_id, manifest_sha256, revision):
-    """Encode the repository ref exactly as published, including its revision."""
+def check_backup_id(backup_id):
+    if (
+        not isinstance(backup_id, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", backup_id)
+        or backup_id in (".", "..")
+    ):
+        raise ValueError("invalid backup ID")
+
+
+def check_revision(revision):
+    if not isinstance(revision, dict) or revision.keys() != {
+        "generation",
+        "updated_at_unix_ns",
+    }:
+        raise ValueError("invalid publication revision")
     generation = revision["generation"]
     updated = revision["updated_at_unix_ns"]
     if (
-        revision.keys() != {"generation", "updated_at_unix_ns"}
-        or type(generation) is not int
+        type(generation) is not int
         or not 0 < generation < 2**64
         or type(updated) is not int
         or not -(2**127) <= updated < 2**127
     ):
         raise ValueError("invalid publication revision")
+
+
+def publication_reference(backup_id, manifest_sha256, revision):
+    """Encode the repository ref exactly as published, including its revision."""
+    check_backup_id(backup_id)
+    check_revision(revision)
     return json.dumps(
         dict(
             schema_version=1,
             backup_id=backup_id,
             manifest_sha256=manifest_sha256,
-            generation=generation,
-            updated_at_unix_ns=updated,
+            generation=revision["generation"],
+            updated_at_unix_ns=revision["updated_at_unix_ns"],
         ),
         separators=(",", ":"),
         allow_nan=False,
@@ -180,6 +198,10 @@ def observe(voters, read, document_key, roster, *prior, same_as=None):
 
 
 def check_stage(staged):
+    if not isinstance(staged, dict):
+        raise ValueError("invalid native staging receipt")
+    check_backup_id(staged.get("backup_id"))
+    check_revision(staged.get("reference_revision"))
     pin = trust_pin(staged)
     if (
         type(staged.get("version")) is not int
@@ -188,8 +210,8 @@ def check_stage(staged):
         or not valid_source_pin(staged.get("manifest_sha256"))
         or type(staged.get("verified_object_count")) is not int
         or staged["verified_object_count"] <= 0
-        or not isinstance(staged.get("backup_id"), str)
-        or not staged["backup_id"]
+        or not valid_source_pin(staged.get("inventory_sha256"))
+        or not valid_source_pin(staged.get("generation_sha256"))
         or type(staged.get("manifest_policy_generation")) is not int
         or staged["manifest_policy_generation"] != pin["generation"]
     ):
