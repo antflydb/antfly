@@ -667,9 +667,10 @@ pub const IndexedFile = struct {
         var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
+        var keep_frame = false;
         defer {
             std.crypto.secureZero(u8, frame_buffer);
-            alloc.free(frame_buffer);
+            if (!keep_frame) alloc.free(frame_buffer);
         }
         var self: IndexedFile = .{
             .alloc = alloc,
@@ -735,7 +736,15 @@ pub const IndexedFile = struct {
             .envelope_cipher = header.envelope_cipher,
         };
         if (body_hash) |*hash| self.sha256 = hash.finalResult();
-        if (self.resident == null) self.cache = try alloc.alloc(u8, max_group);
+        // Aligned archives need exactly one frame for a positional read.
+        // Hand off the cleared scan buffer only after verifying EOF and all
+        // pins. Short or coalesced groups still get their exact allocation.
+        if (self.resident == null) {
+            if (max_group == frame_buffer.len) {
+                self.cache = frame_buffer;
+                keep_frame = true;
+            } else self.cache = try alloc.alloc(u8, max_group);
+        }
         return self;
     }
 

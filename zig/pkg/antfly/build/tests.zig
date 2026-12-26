@@ -2026,6 +2026,41 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_api_restore_jobs_test_step = b.step("antfly-api-restore-jobs-test", "Run durable restore job store tests");
     lib_api_restore_jobs_test_step.dependOn(&run_api_restore_jobs_tests.step);
 
+    // Exercise the production envelope and keyring without linking the
+    // database or inference archives into a file-only measurement.
+    inline for (.{ false, true }) |benchmark| {
+        const stream_mod = b.createModule(.{
+            .root_source_file = b.path(if (benchmark) "pkg/antfly/src/backup_stream_benchmark.zig" else "pkg/antfly/src/backup_encryption_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        const stream_owner = @import("../../../build_support/embedded/source_owner.zig");
+        stream_owner.attach(stream_mod);
+        stream_owner.registerStorageIndependent(stream_mod);
+        stream_mod.addImport("antfly_platform", platform_mod);
+        stream_mod.addImport("antfly_credentials", antfly_imports.credentials);
+        stream_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
+        stream_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
+        stream_mod.addImport("antfly_cancellation", antfly_imports.cancellation);
+        const stream_tests = b.addTest(.{
+            .root_module = stream_mod,
+            .filters = if (benchmark) &.{"backup stream epoch benchmark"} else &.{
+                "encrypted backup stream",
+                "inspection retains small authenticated frames and leaves larger bodies sparse",
+                "encrypted backup rewrap with AES local recovery key",
+            },
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        const run_stream = b.addRunArtifact(stream_tests);
+        run_stream.addArg("--require-no-skips");
+        const step = if (benchmark)
+            b.step("antfly-backup-stream-bench", "Compare synced plaintext and AFE writes and full reads across a key epoch")
+        else
+            b.step("antfly-backup-stream-test", "Verify encrypted backup streams and bounded positional reads");
+        step.dependOn(&run_stream.step);
+    }
+
     const portable_backup_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/portable_backup_test_root.zig"),
         .target = target,

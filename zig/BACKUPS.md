@@ -800,6 +800,29 @@ stay together through commit, and larger vectors need more page scratch.
   Backup/restore extends into serverless only once that stateful contract's
   remaining gaps (see [Open work](#open-work)) are closed.
 
+#### Backup stream benchmark
+
+Run the file codec checks and benchmark from `zig/` with a single
+compiler job. The benchmark writes four synthetic archives in sequence
+and uses a little over 1 GiB of temporary disk. The fixture is removed
+when the test exits.
+
+```sh
+zig build antfly-backup-stream-test -Doptimize=Debug -Dstrip=true -j1
+zig build antfly-backup-stream-bench -Doptimize=ReleaseFast -Dstrip=true -j1
+```
+
+The benchmark alternates order across two pairs. Each file contains
+4,097 full 256 KiB blocks and a 71-byte tail. Each block includes its
+logical offset so a misplaced frame fails comparison. The write timer
+includes the final file sync. The read timer covers sequential reading
+and checking every byte on the same open file. The encrypted trials
+also scan the entire archive to build a sparse index, then verify every
+group in reverse order across the first AES-256-GCM key change. The
+768 KiB allocator limit applies to the sparse reader. The keyring,
+comparison buffers, stack and process runtime are separate. These
+measurements exclude SQL, indexing, database publication and remote KMS.
+
 #### Clustered portable archive benchmark
 
 `scripts/bench/cluster_portable_backup.py` captures one synthetic backup

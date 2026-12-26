@@ -394,3 +394,43 @@ test "encrypted backup stream classifies an embedded header split across frames"
         try std.testing.expectEqual(case.expected, report.payload_format);
     }
 }
+
+test "encrypted backup stream reuses a cleared scan frame within a single frame budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    const frame = 256 * 1024;
+    const payload = try a.alloc(u8, 2 * frame + 9);
+    defer a.free(payload);
+    @memset(payload, 0x56);
+    @memset(payload[frame .. 2 * frame], 0x34);
+    var bytes: std.Io.Writer.Allocating = .init(a);
+    defer bytes.deinit();
+    var input = std.Io.Reader.fixed(payload);
+    try codec.seal(a, io, ring.provider(), "", &input, &bytes.writer);
+    const wire = bytes.written();
+    const file = try tmp.dir.createFile(io, "archive", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, wire, 0);
+    const workspace = try a.alloc(u8, frame + 64 * 1024);
+    defer a.free(workspace);
+    var budget = std.heap.FixedBufferAllocator.init(workspace);
+    var indexed = try codec.IndexedFile.init(budget.allocator(), io, file, ring.provider(), wire.len, payload.len);
+    defer indexed.deinit();
+    try std.testing.expectEqual(frame, indexed.cache.len);
+    try std.testing.expect(std.mem.allEqual(u8, indexed.cache, 0));
+    var out: [13]u8 = undefined;
+    try std.testing.expectEqual(out.len, try indexed.readAt(&out, frame - 5));
+    try std.testing.expectEqualSlices(u8, payload[frame - 5 ..][0..out.len], &out);
+    const at = indexed.groups.items[0].wire + 4;
+    try file.writePositionalAll(io, &.{wire[@intCast(at)] ^ 1}, at);
+    try std.testing.expectError(error.InvalidEncryptedBackup, indexed.readAt(&out, 0));
+    try std.testing.expect(std.mem.allEqual(u8, indexed.cache, 0));
+}
