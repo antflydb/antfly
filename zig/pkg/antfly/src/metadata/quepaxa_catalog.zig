@@ -391,13 +391,13 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn readCut(self: *Self) !ReadCut {
-            return self.cutAt(try self.readBarrier());
+            return self.captureReadCut(null);
         }
 
         pub fn readWorkCut(self: *Self, token: jobs.WorkToken) !ReadCut {
             const observed = try observeOwnership(self, null);
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
-            return self.cutAt(observed.index);
+            return observed.cut();
         }
 
         fn cutAt(self: *Self, index: u64) !ReadCut {
@@ -415,15 +415,13 @@ pub fn Group(comptime Peer: type) type {
         pub fn captureReadCut(self: *Self, capture: anytype) !ReadCut {
             const cfg = self.peer.log.config;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const index = try self.peer.readSnapshot(self, entropy.interface(), self.max_entries, self.max_rounds, capture);
+            const applied = try self.peer.readAppliedPrefix(self, entropy.interface(), self.max_entries, self.max_rounds, capture);
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
-            try self.peer.mutex.lock(self.peer.io);
-            defer self.peer.mutex.unlock(self.peer.io);
             return .{
                 .group = cfg.group,
                 .incarnation = cfg.incarnation.?,
-                .index = index,
-                .prefix = try self.peer.log.prefixHash(index),
+                .index = applied.index,
+                .prefix = applied.hash,
             };
         }
 
@@ -800,12 +798,19 @@ pub fn Group(comptime Peer: type) type {
             group: *Self,
             index: u64 = 0,
             holder: ?Owner = null,
+            prefix: [32]u8 = undefined,
+
+            fn cut(self: Ownership) ReadCut {
+                const cfg = self.group.peer.log.config;
+                return .{ .group = cfg.group, .incarnation = cfg.incarnation.?, .index = self.index, .prefix = self.prefix };
+            }
 
             pub fn open(capture: *Ownership, index: u64) !void {
                 const self = capture.group;
                 const cfg = self.peer.log.config;
                 try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
                 capture.index = index;
+                capture.prefix = try self.peer.log.prefixHash(index);
                 if (try self.store.getJobState(self.peer.alloc, cfg.group, owner_key)) |bytes| {
                     defer self.peer.alloc.free(bytes);
                     capture.holder = try Owner.decode(bytes, index, cfg);

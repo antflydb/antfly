@@ -1882,14 +1882,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn readBarrierWithCapabilities(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0, null);
         }
 
         /// Only for a feature already activated by the complete membership.
         /// A legacy peer cannot contribute a bound to this read quorum.
         pub fn readActivated(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
             if (required == 0) return error.ReadCapabilityUnavailable;
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false, null);
         }
 
         /// Capture a local view of multiple apply destinations at one cursor.
@@ -1898,10 +1898,20 @@ pub fn Peer(comptime Log: type) type {
         /// must not reenter this peer. A failed capture does not yield a view.
         pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
-            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, null);
         }
 
-        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
+        pub const AppliedPrefix = struct { index: u64, hash: [32]u8 };
+
+        /// Return the hash at the applied cursor before maintenance can
+        /// compact it. A null capture preserves the ordinary barrier target.
+        pub fn readAppliedPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !AppliedPrefix {
+            var hash: [32]u8 = undefined;
+            const index = try self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, &hash);
+            return .{ .index = index, .hash = hash };
+        }
+
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool, prefix: ?*[32]u8) !u64 {
             const upper = try self.readQuorum(required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
@@ -1919,6 +1929,7 @@ pub fn Peer(comptime Log: type) type {
                     const progress = try self.advanceApplicationLocked(sink, target, &entries);
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
+                        if (prefix) |hash| hash.* = try self.log.prefixHash(progress.ready);
                         if (@TypeOf(capture) != @TypeOf(null)) try capture.open(progress.ready);
                         return progress.ready;
                     }

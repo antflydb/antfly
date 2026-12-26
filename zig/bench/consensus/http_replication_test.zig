@@ -2484,6 +2484,12 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
         try std.testing.expectEqual(@as(u64, 1), checkpoint.index);
         try std.testing.expectEqual(@as(u64, 2), try p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
         try std.testing.expectEqual(@as(?u64, 2), capture.index);
+        capture.index = null;
+        const captured = try p.readAppliedPrefix(&checkpoint, rng.random(), 0, 32, &capture);
+        try std.testing.expectEqual(@as(?u64, 2), capture.index);
+        try std.testing.expectEqual(capture.index.?, captured.index);
+        try std.testing.expectEqualDeep(try p.log.prefixHash(2), captured.hash);
+        try std.testing.expectEqualDeep(captured, try p.readAppliedPrefix(&checkpoint, rng.random(), 0, 32, null));
     }
     var bytes: [256]u8 = undefined;
     const frame = try dir.readFile(io, "quepaxa-applied.v1", &bytes);
