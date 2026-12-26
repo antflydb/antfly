@@ -43,6 +43,32 @@ fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.Sn
     return result;
 }
 
+// Discovery can exhaust executor capacity before delivering this decoder
+// check. Keep the retry before nonce creation. Never retry the sequence
+// mutation here, or reinterpret an ambiguous preparation as non-admission.
+fn prepareDecoder(server: *http.ApiHttpServer, a: A, context: Context) !void {
+    const ddl_read = @import("ddl_read.zig");
+    var retries: usize = 0;
+    while (true) {
+        try context.ensureActive();
+        const prepared = server.source.systemCatalog(a, context, .sql_sequence_prepare) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                try context.ensureActive();
+                if (retries == 2) return error.SqlStatementReadUnavailable;
+                if (try context.remainingTimeoutMs()) |ms| {
+                    if (ms <= ddl_read.pause_ms) return error.SqlStatementReadUnavailable;
+                }
+                retries += 1;
+                try ddl_read.pause(server, context);
+                continue;
+            },
+            else => return err,
+        };
+        a.free(prepared);
+        return;
+    }
+}
+
 fn integerType(intent: ast.SequenceOptions) !?seq.sequence.Integer {
     const name = intent.data_type orelse return null;
     // Named/custom-type resolution must use the future type catalog, never
@@ -185,13 +211,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     private.sql_sequence_decoder_ready = null;
     // The snapshot only attests to the ordinary decoder. Fenced commands
     // need a higher floor. Older owners omit the hint altogether.
-    if (!decoder_ready or context.sql_command_fence != null) {
-        const prepared = server.source.systemCatalog(a, private, .sql_sequence_prepare) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
-            else => return err,
-        };
-        a.free(prepared);
-    }
+    if (!decoder_ready or context.sql_command_fence != null) try prepareDecoder(server, a, private);
     try context.ensureActive();
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);

@@ -2386,6 +2386,8 @@ const SequenceProducerFixture = struct {
     const seq = @import("../../../system_catalog/sequence_catalog.zig");
     const Reply = enum { success, rejected, not_applied, lost, malformed, invalid_identity, missing };
     prepares: usize = 0,
+    prepare_failures: usize = 0,
+    prepare_error: anyerror = error.ConcurrencyUnavailable,
     ready_snapshot: ?usize = null,
     existing: enum { absent, sequence, other } = .absent,
     reply: Reply = .success,
@@ -2452,6 +2454,7 @@ const SequenceProducerFixture = struct {
             },
             .sql_sequence_prepare => {
                 self.prepares += 1;
+                if (self.prepares <= self.prepare_failures) return self.prepare_error;
                 return a.dupe(u8, "null");
             },
             .sql_sequence_snapshot => |value| {
@@ -2542,6 +2545,26 @@ const SequenceProducerFixture = struct {
         return @import("../recovery/catalog_recovery.zig").recover(&server, self.identity, self.context, a, token);
     }
 };
+
+test "SQL sequence intent producer bounds saturated decoder preparation before admission" {
+    const sql = "CREATE SEQUENCE counter AS bigint";
+    var source: SequenceProducerFixture = .{ .prepare_failures = 1 };
+    try source.runCommitted(sql);
+    try std.testing.expectEqual(@as(usize, 2), source.prepares);
+    try std.testing.expectEqual(@as(usize, 1), source.reads);
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+
+    source = .{ .prepare_failures = 4 };
+    try std.testing.expectError(error.SqlStatementReadUnavailable, source.run(sql));
+    try std.testing.expectEqual(@as(usize, 3), source.prepares);
+    try std.testing.expectEqual(@as(usize, 0), source.writes);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
+
+    source = .{ .prepare_failures = 1, .prepare_error = error.MetadataMutationOutcomeUnknown };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.run(sql));
+    try std.testing.expectEqual(@as(usize, 1), source.prepares);
+    try std.testing.expectEqual(@as(usize, 0), source.writes);
+}
 
 test "SQL sequence intent producer skips preparation only for the current ready snapshot" {
     var source: SequenceProducerFixture = .{ .ready_snapshot = 1 };
