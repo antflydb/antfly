@@ -2058,10 +2058,13 @@ through guessing. Missing, extra or mismatched pins block verification.
 
 The `lite_scan` object contains
 the destination file digest, file identity, page and envelope ciphers,
-wrapping key ID, document count and the inspector's key descriptor when
-available. A scope pinned to `key_dependency_version: 1` requires the
-descriptor. For a physical snapshot the scanned digest must match the
-retained file. Restores of identical archives can use different destination
+wrapping key ID, document count and the inspector's key descriptor.
+New local, GCS and S3 recovery drills require native descriptors for
+both the authenticated archive stream and the inspected Lite destination.
+A physical Lite snapshot requires only the latter. For previously collected
+receipts, pin `key_dependency_version: 1` to require descriptors on replay.
+For a physical snapshot the scanned digest must match the retained file.
+Restores of identical archives can use different destination
 keys but must agree on the document count. The verifier also reconciles
 identical destination bytes across scopes and provider receipts. A conflict
 blocks retirement and suppresses the dependency manifest. The disposable

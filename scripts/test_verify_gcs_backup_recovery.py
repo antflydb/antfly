@@ -663,6 +663,9 @@ def test_no_evidence_if_recovery_changes_after_download(
         ("source", "format", "afe"),
         ("source", "sha256", "1234"),
         ("file_protection", "file_id", "AB" * 16),
+        ("file_protection", "key_dependency", None),
+        ("file_protection", "object_id", "ef" * 16),
+        ("file_protection", "archive_cipher", "unknown"),
         ("file_protection", "wrapping_key_id", " "),
         ("file_protection", "cipher", "plaintext"),
         ("file_protection", "envelope_cipher", None),
@@ -675,6 +678,17 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         "wrapping_key_id": "file",
         "cipher": "aes256-gcm",
     }
+    protection["key_dependency"] = dict(
+        version=1,
+        scope="antfly/lite-file-key/aes256-gcm/v1",
+        role="file",
+        member=protection["file_id"],
+        revision=1,
+        key_reference="file",
+        key_version=None,
+        cipher="aes256-gcm",
+        recovery="cold_reopen_and_read",
+    )
     report = {
         "source": {
             "format": "lite",
@@ -685,11 +699,16 @@ def test_invalid_lite_inventory_cannot_prove_recovery(tmp_path, section, field, 
         "completeness": {"scan_complete": True},
     }
     part = protection if section == "file_protection" else report[section]
-    part[field] = value
 
     def inspect(*command):
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
+    proof = drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
+    assert proof["key_dependency"] == protection["key_dependency"]
+    if field == "key_dependency":
+        del part[field]
+    else:
+        part[field] = value
     with pytest.raises(gcs.VerificationError, match="incomplete encrypted Lite"):
         drills.inspect_destination(inspect, tmp_path / "db", tmp_path / "keys")
 

@@ -241,6 +241,18 @@ def test_conflicting_native_archive_claim_blocks_local_cloud_and_restore(change)
         drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
 
 
+def test_new_recovery_requires_an_authenticated_stream_dependency():
+    row = archive()
+
+    def cli(*args):
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(row))
+
+    assert drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"]) == row
+    del row["key_dependency"]
+    with pytest.raises(drills.VerificationError, match="archive dependency"):
+        drills.verify_recovery_archive(cli, "copy", "ring", 7, row["sha256"])
+
+
 def native_repository():
     catalog = archive()
     del catalog["format"]

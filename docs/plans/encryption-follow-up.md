@@ -1183,3 +1183,14 @@ rejected all 45 stale substitutions across three voters, three shards
 and five boundaries. Those boundaries were the two subsequent pre-stop
 samples, isolated reopen, post-recovery write and post-restore write.
 The revised collector still needs a fresh live run.
+
+### Native dependencies on recovered files
+
+Based at `10ebfaba74`, the shared archive verifier requires a native
+stream descriptor before restoration. The Lite inspector also validates
+the native file descriptor and any redundant identity or cipher fields
+before projecting the receipt. Local dependency, authority, GCS, local
+backup and AWS storage tests passed 463 cases and 205 subtests with CLI
+`6d7a4a1181e9` and library `09083e75f644`. The providers were simulated.
+This changes new collection. It leaves the policy for replaying older
+key-only inventory reports unchanged.

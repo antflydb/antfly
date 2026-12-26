@@ -135,7 +135,7 @@ def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
             "authenticated archive differs from the retained inventory"
         )
     try:
-        EnvelopeDependency.read(protection, "afe")
+        EnvelopeDependency.read(protection, "afe", required=True)
     except (ValueError, TypeError, KeyError) as exc:
         raise VerificationError("invalid authenticated archive dependency") from exc
     return protection
@@ -300,6 +300,12 @@ def inspect_destination(antfly, destination, file_keyring):
     report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
     source = report["source"]
     protection = source["file_protection"]
+    # Validate the native receipt before projecting it into the portable
+    # inventory. Projection omits redundant object IDs and cipher aliases.
+    try:
+        EnvelopeDependency.read(protection, "aflite", required=True)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise VerificationError("incomplete encrypted Lite recovery inventory") from exc
     proof = {
         "sha256": source["sha256"],
         "file_id": protection["file_id"],
