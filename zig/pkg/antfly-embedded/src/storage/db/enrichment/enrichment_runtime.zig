@@ -27631,14 +27631,19 @@ fn readRecoveryView(
     if (offset >= plan.count or (offset != 0 and detected == null)) return .unsupported_geometry;
     for (plan.boxes[offset..plan.count], offset..) |evidence_box, index| {
         const mapped = if (enhanced and detected != null) evidence_box.rescale(original_w, original_h, page.width, page.height) orelse return .unsupported_geometry else evidence_box;
-        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else mapped;
-        const review_box = if (enhanced and plain) box.rescale(page.width, page.height, original_w, original_h) orelse return .unsupported_geometry else evidence_box;
+        // Never change the slot geometry of a resumable multi-crop plan.
+        const detail_box = if (enhanced and detected != null and plan.count == 1)
+            try grounded_page.separateFooter(unit.*, page, mapped, owner)
+        else
+            mapped;
+        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else detail_box;
+        const review_box = if ((enhanced and plain) or detail_box.bottom != mapped.bottom) box.rescale(page.width, page.height, original_w, original_h) orelse return .unsupported_geometry else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
         if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) return .{ .failed = error.RecoveryWindowElapsed };
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
-            mapped.rasterBbox(),
+            detail_box.rasterBbox(),
         ) orelse return .unsupported_geometry;
         const crop_width = box.right - box.left;
         const crop_height = box.bottom - box.top;
