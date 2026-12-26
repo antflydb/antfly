@@ -1108,17 +1108,25 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
                 assert rechecked.returncode == 0, rechecked.stderr
                 assert rechecked.stdout == staged.stdout
-                detached = subprocess.run(
-                    [
-                        *command,
-                        "--verify-published",
-                        "--published-receipt-sha256",
-                        hashlib.sha256(staged.stdout).hexdigest(),
-                    ],
-                    capture_output=True,
-                    timeout=45,
-                    check=True,
-                )
+                # Remove every donor path, including refs, attestations and
+                # seals. The approved digest is held outside both repositories.
+                receipt_pin = hashlib.sha256(staged.stdout).hexdigest()
+                offline = repository.with_name("offline-retained")
+                repository.rename(offline)
+                try:
+                    detached = subprocess.run(
+                        [
+                            *command,
+                            "--verify-published",
+                            "--published-receipt-sha256",
+                            receipt_pin,
+                        ],
+                        capture_output=True,
+                        timeout=45,
+                        check=True,
+                    )
+                finally:
+                    offline.rename(repository)
                 assert detached.stdout == staged.stdout
                 return detached.stdout
 
