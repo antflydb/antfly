@@ -386,3 +386,60 @@ def test_reopened_envelopes_bind_rotation_and_physical_inventory(tmp_path):
     change.write_bytes(b"replaced")
     with pytest.raises(ValueError, match="authenticated receipt"):
         verify_reopened_envelopes(root, pins, rotated)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["omit", "extra", "content", "scope", "checkpoint", "duplicate", "profile", "type"],
+)
+def test_same_cut_reconciles_all_rotated_files(fault):
+    def inventory(profile):
+        def row(name, **fields):
+            return dict(
+                ref=f"{profile}/{name}",
+                path=f"/table-db/{name}",
+                recovery_profile=profile,
+                sha256="ab" * 32,
+                **fields,
+            )
+
+        return [
+            row("directory.key", format="directory_key"),
+            row("CURRENT", format="directory_index_control"),
+            row(
+                "block-7-1.afvb",
+                format="directory_index_artifact",
+                control_ref=f"{profile}/CURRENT",
+                artifact_id=7,
+                shard=1,
+            ),
+        ]
+
+    rotated = inventory("rotated")
+    live = inventory("PRIMARY")
+    live.append(dict(ref="wal", recovery_profile="WAL", path="/raft/directory.key"))
+
+    def check():
+        voter_rotation.require_rotated_primaries(
+            rotated, list(reversed(live)), primary_profile="PRIMARY"
+        )
+
+    check()
+    if fault == "omit":
+        live.pop(2)
+    elif fault == "extra":
+        live.append(dict(live[2], ref="extra", path="/table-db/block-8-1.afvb"))
+    elif fault == "content":
+        live[2]["sha256"] = "cd" * 32
+    elif fault == "scope":
+        live[2]["control_ref"] = live[0]["ref"]
+    elif fault == "checkpoint":
+        live[2]["control_ref"] = rotated[1]["ref"]
+    elif fault == "duplicate":
+        live.append(dict(live[2], ref="other"))
+    elif fault == "profile":
+        live[2]["recovery_profile"] = "WAL"
+    else:
+        live[2]["shard"] = True
+    with pytest.raises(ValueError, match="primary"):
+        check()

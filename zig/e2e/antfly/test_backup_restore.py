@@ -121,6 +121,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_catalog_sample,
         stable_voter_reports,
     )
+    from recovery.voter_rotation import require_rotated_primaries
     from recovery.rolling import prepare_restart
     from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
@@ -9854,6 +9855,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                 directories,
                 graph=graph,
                 leann=leann,
+                generated=generated,
             )
     if not outage or cluster.backend == "raft":
         response = requests.put(
@@ -9906,6 +9908,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             f"expected {successors}, observed {observed}, reports={reports}, shutdown={status.text[:600]}\n"
             f"{cluster.debug_logs()}"
         )
+    activation = None
     if cluster.backend == "quepaxa":
         activation = cluster._assert_activation(group, original, successors, roots)
     assert check(successors, docs) == chunks
@@ -10093,10 +10096,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             leann=leann,
             generated=generated,
         )
-        if cluster.backend == "quepaxa":
-            full_audit = _audit_quepaxa_replacement(
-                cluster, successors, group, successor, cold_plan, original, activation
-            )
+        full_audit, snapshot_key = _audit_live_replacement(
+            cluster, successors, group, successor, cold_plan, original, activation
+        )
         cluster.restart_crashed_nodes(
             metadata=False, indices=[n - 4 for n in successors]
         )
@@ -10108,30 +10110,24 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             assert provider.stats() == cut
             assert not cluster.data_volumes[outgoing - 4].exists()
 
-        rolling = (table, topology, docs | fresh, admitted, verify_replacement)
+        # Reconcile consensus storage and the rotated primaries against
+        # the same stopped cut before rolling the replacement roster.
+        approved = ["data", "data_snapshot", "replacement", "wal"]
         if cluster.backend == "quepaxa":
-            # Verify the full live consensus roster before clearing the
-            # separate primary-only rotation plan.
-            _roll_audited_voters(
-                cluster,
-                table,
-                topology,
-                docs | fresh,
-                *full_audit,
-                ["data", "data_snapshot", "metadata", "replacement", "wal"],
-                verify_replacement,
-                voters=successors,
-                admitted=admitted,
-            )
-            rolling = None
-        _verify_rotated_recovery(
+            approved.append("metadata")
+        _roll_audited_voters(
             cluster,
-            cold_plan,
-            successor,
-            successors,
-            lost_scope,
-            rolling=rolling,
+            table,
+            topology,
+            docs | fresh,
+            *full_audit,
+            approved,
+            verify_replacement,
+            voters=successors,
+            admitted=admitted,
+            expected_snapshot_key=snapshot_key,
         )
+        _verify_rotated_recovery(cluster, cold_plan, successor, successors, lost_scope)
         if cluster.backend == "quepaxa":
             assert (
                 cluster._assert_activation(group, original, successors, roots)
@@ -10337,11 +10333,7 @@ def _audit_replacement_primaries(
             primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
         )
     if generated:
-        assert {
-            Path(row["envelope"]).parent
-            for row in copies
-            if row["format"] == "directory_index_control"
-        } == primaries
+        verify_vector_inventory(primaries, copies)
     if graph:
         for inventory in inventories:
             _assert_graph_and_text_inventory(inventory["copies"])
@@ -10361,25 +10353,9 @@ def _audit_replacement_primaries(
     return _prepare_rotated_recovery(cluster, copies, roots, successor)
 
 
-def _audit_quepaxa_replacement(
-    cluster, successors, group, successor, primary_plan, original, activation
+def _collect_quepaxa_replacement(
+    cluster, successors, group, original, activation, profiles
 ):
-    """Pin the epoch-two WAL and projections alongside the rewrapped primaries."""
-    root = cluster.root
-    profiles = root / "replacement-profiles.json"
-    profiles.write_text(
-        json.dumps(
-            {
-                "PRIMARY": {"keyring": str(successor)},
-                **{
-                    role: {
-                        "keyring": cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
-                    }
-                    for role in ("WAL", "DATA")
-                },
-            }
-        )
-    )
     voters = []
     placements = []
     for node in sorted(successors):
@@ -10408,23 +10384,78 @@ def _audit_quepaxa_replacement(
         antfly=Path(cluster.cli_binary),
         keyring_profiles=profiles,
     )
+    return inventory, [v[1] for v in voters]
+
+
+def _collect_raft_replacement(cluster, successors, group, profiles):
+    voters = []
+    roots = []
+    scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
+    for node in sorted(successors):
+        disk = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
+        identity = (disk / "root_identity.checkpoint").read_bytes()
+        ((wal, owner),) = _raft_wal_directories(disk, node, [group], identity)
+        voter = wal.parent.parent
+        voters.append((voter, owner, scope))
+        roots.extend(
+            [
+                voter,
+                voter.parent / "table-db",
+                disk / "data-apply-store",
+                disk / f"data-apply-groups/group-{group}",
+                disk / "api-transaction-sessions",
+            ]
+        )
+    inventory = raft_inventory.collect(
+        voters,
+        members=sorted(successors),
+        tables=[(v, "PRIMARY") for v, _, _ in voters],
+        voter_profiles=[(v, "WAL", "DATA_SNAPSHOT") for v, _, _ in voters],
+        apply_profiles=[(v, "DATA") for v, _, _ in voters],
+        antfly=Path(cluster.cli_binary),
+        keyring_profiles=profiles,
+    )
+    return inventory, roots
+
+
+def _audit_live_replacement(
+    cluster, successors, group, successor, primary_plan, original, activation
+):
+    """Pin the complete stopped voter inventory before rolling recovery."""
+    root = cluster.root
+    profiles = root / "replacement-profiles.json"
+    prefix = f"ANTFLY_{cluster.backend.upper()}_"
+    roles = ["WAL", "DATA"]
+    if cluster.backend == "raft":
+        roles.append("DATA_SNAPSHOT")
+    profiles.write_text(
+        json.dumps(
+            {
+                "PRIMARY": {"keyring": str(successor)},
+                **{
+                    role: {"keyring": cluster.process_env[prefix + role + "_KEYRING"]}
+                    for role in roles
+                },
+            }
+        )
+    )
+    if cluster.backend == "raft":
+        inventory, roots = _collect_raft_replacement(
+            cluster, successors, group, profiles
+        )
+    else:
+        inventory, roots = _collect_quepaxa_replacement(
+            cluster, successors, group, original, activation, profiles
+        )
     base = root / "replacement-live.json"
     base.write_text(json.dumps(inventory))
-    roots = [v[1] for v in voters]
     primary = json.loads(primary_plan.read_bytes())
     (prior,) = primary["fleet_retiring_keys"]
     (scope,) = primary["scopes"]
     rotated = json.loads((root / scope["inventory"]).read_bytes())
 
-    def envelopes(rows):
-        return {
-            row["path"]: (row["owner"], row["sha256"])
-            for row in rows
-            if row["format"] == "directory_key"
-        }
-
-    assert (
-        envelopes(rotated["copies"]).items() <= envelopes(inventory["copies"]).items()
+    require_rotated_primaries(
+        rotated["copies"], inventory["copies"], primary_profile="PRIMARY"
     )
     result = subprocess.run(
         [
@@ -10447,9 +10478,17 @@ def _audit_quepaxa_replacement(
     )
     assert result.returncode == 0, (result.stderr, result.stdout[:1024])
     report = json.loads(result.stdout)
-    _check_voter_fleet(base, roots, report, [prior], 0)
+    transfer_scope = None
+    if any(row["format"] == "raft_snapshot" for row in inventory["copies"]):
+        transfer_scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
+    _check_voter_fleet(base, roots, report, [prior], 0, transfer_scope=transfer_scope)
     settings = json.loads((root / "replacement-live-plan.json").read_bytes())
-    return settings, {row["ref"]: row for row in report["copies"]}, profiles
+    snapshots = any(
+        row["format"] == "raft_snapshot" or "quepaxa_generation" in row
+        for row in inventory["copies"]
+    )
+    audit = settings, {row["ref"]: row for row in report["copies"]}, profiles
+    return audit, "data_snapshot" if snapshots else None
 
 
 def _prepare_rotated_recovery(cluster, copies, roots, successor):
@@ -10469,9 +10508,7 @@ def _prepare_rotated_recovery(cluster, copies, roots, successor):
     return _check_voter_fleet(manifest, roots, report, [prior], 2, rotated=True)
 
 
-def _verify_rotated_recovery(
-    cluster, plan, successor, voters, lost_scope=None, *, rolling=None
-):
+def _verify_rotated_recovery(cluster, plan, successor, voters, lost_scope=None):
     """Called only after cold restart, quorum progress and direct local reads."""
     settings = json.loads(plan.read_bytes())
     (scope,) = settings["scopes"]
@@ -10541,29 +10578,6 @@ def _verify_rotated_recovery(
         ),
     )
 
-    checkpoint = None
-    if rolling is not None:
-        table, topology, documents, admitted, check_index = rolling
-        approved = ["data", "data_snapshot", "replacement", "wal"]
-        if cluster.backend == "quepaxa":
-            approved.append("metadata")
-        checkpoint = _roll_recovered_voters(
-            cluster,
-            table,
-            topology,
-            documents,
-            None,
-            settings,
-            observations,
-            evidence,
-            plan.parent / "replacement-rolling.json",
-            stores,
-            approved_keys=sorted(approved),
-            retained_dependency=False,
-            check_index=check_index,
-            admitted=admitted,
-        )
-
     def verify(document, code):
         path = plan.parent / "rotated-recovery-plan.json"
         path.write_text(json.dumps(document))
@@ -10574,7 +10588,6 @@ def _verify_rotated_recovery(
                 REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
                 path,
                 "--dependency-manifest",
-                *(["--resume-from", checkpoint] if checkpoint and code == 0 else []),
             ],
             capture_output=True,
             timeout=30,
@@ -20982,7 +20995,15 @@ def _reopen_before_volume_loss(cluster, node):
 
 
 def _lose_voter_volume(
-    cluster, node, disk, stores, directories, *, graph=False, leann=False
+    cluster,
+    node,
+    disk,
+    stores,
+    directories,
+    *,
+    graph=False,
+    leann=False,
+    generated=False,
 ):
     """Pin the stopped disk inventory. Losing access never proves retirement."""
     home = cluster.data_volumes[node - 4]
@@ -21031,6 +21052,8 @@ def _lose_voter_volume(
         verify_leann_inventory(
             primaries, copies, "profiles", replicated=cluster.backend == "quepaxa"
         )
+    if generated:
+        verify_vector_inventory(primaries, copies)
     assert directory_envelope_members(replica, track_payloads=True) == before
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 

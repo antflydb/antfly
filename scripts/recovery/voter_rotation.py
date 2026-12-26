@@ -26,6 +26,7 @@ from .consensus_rotation import RotatedConsensus
 from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
 from .index_controls import WAL_CONTROLS
 from .evidence import (
+    canonical_json_sha256,
     check_catalog_generation,
     validate_data_root,
     validate_voter_generation,
@@ -50,6 +51,41 @@ from .quepaxa import (
     metadata_mount_digest,
     consensus_mount_digest,
 )
+
+
+def require_rotated_primaries(rotated, live, *, primary_profile):
+    """Compare two validated exports of the same stopped primary files.
+
+    The stopped-voter and consensus collectors name their rows independently.
+    Keep every physical field and resolve checkpoint links within each export
+    before comparing. No primary file may appear or disappear between scans.
+    """
+
+    def members(rows):
+        paths = {}
+        for row in rows:
+            if row["ref"] in paths or "disposition" in row:
+                raise ValueError("invalid stopped primary reference")
+            paths[row["ref"]] = row["path"]
+        if not paths or len(set(paths.values())) != len(paths):
+            raise ValueError("empty or duplicated stopped primary inventory")
+        for row in rows:
+            item = dict(row)
+            del item["ref"], item["recovery_profile"]
+            if "control_ref" in item:
+                target = paths.get(item.pop("control_ref"))
+                if target is None:
+                    raise ValueError("missing stopped primary checkpoint")
+                item["control_ref"] = target
+            yield row["path"], canonical_json_sha256(item)
+
+    expected = dict(members(rotated))
+    selected = [row for row in live if row.get("recovery_profile") == primary_profile]
+    for path, digest in members(selected):
+        if expected.pop(path, None) != digest:
+            raise ValueError("changed or unexpected rotated primary member")
+    if expected:
+        raise ValueError("missing rotated primary member")
 
 
 def validate_pins(pins, base, seen):
