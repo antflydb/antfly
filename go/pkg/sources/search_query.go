@@ -80,21 +80,24 @@ func selectRankedStream(binding Binding, request SearchRequest) (*SearchStream, 
 }
 
 func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
-	return buildSearchQuery(binding, request, false)
+	stream, err := validatedRankedStream(binding, request)
+	if err != nil {
+		return nil, err
+	}
+	return buildSearchQuery(binding, request, *stream, false)
 }
 
-func buildSearchQuery(binding Binding, request SearchRequest, published bool) ([]byte, error) {
+func validatedRankedStream(binding Binding, request SearchRequest) (*SearchStream, error) {
 	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
 		return nil, err
 	}
 	if binding.SearchVersion != SearchVersion {
 		return nil, fmt.Errorf("ranked stream retrieval requires search_version=2")
 	}
-	selected, err := selectRankedStream(binding, request)
-	if err != nil {
-		return nil, err
-	}
-	stream := *selected
+	return selectRankedStream(binding, request)
+}
+
+func buildSearchQuery(binding Binding, request SearchRequest, stream SearchStream, published bool) ([]byte, error) {
 	if request.Limit == 0 {
 		request.Limit = 10
 	}
@@ -250,11 +253,11 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
 	}
-	raw, err := buildSearchQuery(binding, request, published)
+	selected, err := validatedRankedStream(binding, request)
 	if err != nil {
 		return nil, err
 	}
-	selected, err := selectRankedStream(binding, request)
+	raw, err := buildSearchQuery(binding, request, *selected, published)
 	if err != nil {
 		return nil, err
 	}
@@ -265,61 +268,30 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	} else {
 		indexName = selected.Retrieval.FullText.Index
 	}
-	type observation struct {
-		fence, config [32]byte
-		incarnation   string
-	}
-	observe := func() (observation, error) {
-		response, err := p.InspectSearchIndex(ctx, binding.Table, indexName)
-		if err != nil {
-			return observation{}, err
-		}
-		index, err := decodeSearchIndex(response)
-		if err != nil {
-			return observation{}, err
-		}
-		if err = checkNativeStream(*selected, index, semantic); err != nil {
-			return observation{}, err
-		}
-		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
-			return observation{}, errSearchIndexIncomplete
-		}
-		encoded, err := json.Marshal(index.Config)
-		return observation{sha256.Sum256(index.Status.fence), sha256.Sum256(encoded), index.Status.incarnation}, err
-	}
-	var before observation
-	if !published {
-		before, err = observe()
+	var response []byte
+	var consistency string
+	if published {
+		// Native evidence travels with the hits. Never consult a second
+		// generation or retry a query when the evidence is missing.
+		response, err = p.Query(ctx, binding.Table, raw)
 		if err != nil {
 			return nil, err
 		}
-	}
-	response, err := p.Query(ctx, binding.Table, raw)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	after := before
-	if !published {
-		after, err = observe()
-	}
-	if err != nil {
-		return nil, err
-	}
-	if time.Now().Unix() >= *binding.ValidUntil {
-		return nil, fmt.Errorf("source access expired during retrieval")
-	}
-	consistency, err := SearchConsistency(response)
-	if err != nil {
-		return nil, err
-	}
-	// A retained full-text result pins the query read even if ingestion
-	// advanced while we were reading. Both observations must still be ready
-	// and identify the same physical index. Never infer stability from a row filter.
-	if before != after && (semantic || consistency != "retained_snapshot" || before.incarnation == "" || before.incarnation != after.incarnation || before.config != after.config) {
-		return nil, errSearchGenerationChanged
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
+			return nil, fmt.Errorf("source access expired during retrieval")
+		}
+		if _, err := SearchConsistency(response); err != nil {
+			return nil, err
+		}
+		consistency = "published"
+	} else {
+		response, consistency, err = queryObservedIndex(ctx, p, binding, selected, indexName, semantic, raw)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if request.RequireSnapshot && consistency != "retained_snapshot" {
 		return nil, fmt.Errorf("operation requires a retained snapshot; native runtime returned %s", consistency)
@@ -351,7 +323,6 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 		if err := publishedMetadata(result, *selected, indexName, meta); err != nil {
 			return nil, err
 		}
-		meta["consistency"] = "published"
 	}
 	metadata, err := json.Marshal(meta)
 	if err != nil {
@@ -363,6 +334,62 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 		return nil, err
 	}
 	return deliverSearchResponse(ctx, binding, encoded)
+}
+
+// queryObservedIndex preserves the compatibility checks for older servers,
+// semantic streams and explicit snapshot requests.
+func queryObservedIndex(ctx context.Context, p IndexedSearchClient, binding Binding, selected *SearchStream, indexName string, semantic bool, raw []byte) ([]byte, string, error) {
+	type observation struct {
+		fence, config [32]byte
+		incarnation   string
+	}
+	observe := func() (observation, error) {
+		response, err := p.InspectSearchIndex(ctx, binding.Table, indexName)
+		if err != nil {
+			return observation{}, err
+		}
+		index, err := decodeSearchIndex(response)
+		if err != nil {
+			return observation{}, err
+		}
+		if err = checkNativeStream(*selected, index, semantic); err != nil {
+			return observation{}, err
+		}
+		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
+			return observation{}, errSearchIndexIncomplete
+		}
+		encoded, err := json.Marshal(index.Config)
+		return observation{sha256.Sum256(index.Status.fence), sha256.Sum256(encoded), index.Status.incarnation}, err
+	}
+	before, err := observe()
+	if err != nil {
+		return nil, "", err
+	}
+	response, err := p.Query(ctx, binding.Table, raw)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	after, err := observe()
+	if err != nil {
+		return nil, "", err
+	}
+	if time.Now().Unix() >= *binding.ValidUntil {
+		return nil, "", fmt.Errorf("source access expired during retrieval")
+	}
+	consistency, err := SearchConsistency(response)
+	if err != nil {
+		return nil, "", err
+	}
+	// A retained full-text result pins the query read even if ingestion
+	// advanced while we were reading. Both observations must still be ready
+	// and identify the same physical index. Never infer stability from a row filter.
+	if before != after && (semantic || consistency != "retained_snapshot" || before.incarnation == "" || before.incarnation != after.incarnation || before.config != after.config) {
+		return nil, "", errSearchGenerationChanged
+	}
+	return response, consistency, nil
 }
 
 // Large hits can take significant time to encode after the last I/O.
