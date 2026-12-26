@@ -17,7 +17,6 @@
 """Verify AWS storage encryption and hybrid TLS on backup and recovery calls."""
 
 import argparse
-import gzip
 import json
 import os
 import re
@@ -51,6 +50,8 @@ from recovery.authority import (
     load_recovery_profiles,
 )
 from recovery.aws import aws, bounded_request
+from recovery.cloudtrail import cloudtrail_records, verify_kms_tls, verify_s3_tls
+from recovery.transport import HYBRID_GROUPS
 from recovery.drills import (
     ArchiveRecovery,
     VerificationError,
@@ -91,11 +92,6 @@ from recovery.retirement_targets import (
     provider_dependencies,
 )
 from recovery.snapshots import VAULTS
-
-HYBRID_GROUPS = {
-    "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
-    "require_mlkem1024": {"SecP384r1MLKEM1024"},
-}
 
 
 def running_instance(request, instance_id):
@@ -804,8 +800,8 @@ def verify_s3_recovery(
         download=download,
     )
     report["recovery_principal"] = identity["Arn"]
+    confirm_recovery_identity(recover, identity)
     if role_id is not None:
-        confirm_recovery_identity(recover, identity)
         report["recovery_role_id"] = role_id
     return report
 
@@ -1249,263 +1245,6 @@ def verify_s3_retirement(audit, recover, args, partial=None):
     return report
 
 
-def verify_cloudtrail_tls(event, label, tls_policy):
-    tls = event.get("tlsDetails") or {}
-    group = tls.get("keyExchange")
-    if (
-        tls.get("tlsVersion") != "TLSv1.3"
-        or not isinstance(group, str)
-        or group not in HYBRID_GROUPS[tls_policy]
-    ):
-        raise VerificationError(f"{label} did not negotiate the required hybrid TLS")
-    return {"tls_version": tls["tlsVersion"], "key_exchange": group}
-
-
-def verify_s3_tls(
-    records,
-    region,
-    bucket,
-    key,
-    writer,
-    recovery,
-    tls_policy,
-    *,
-    multipart=None,
-    recovery_version=None,
-):
-    if recovery_version in ("", "null"):
-        raise VerificationError("expected a non-null S3 recovery version ID")
-    event_ids = {writer[0], recovery[0]}
-    if len(event_ids) != 2:
-        raise VerificationError("expected separate S3 write and read event IDs")
-    if multipart is not None:
-        upload_id, part_count = multipart
-        if not upload_id or not 1 <= part_count <= 10_000:
-            raise VerificationError("expected an upload ID and 1 to 10000 parts")
-    selected = {}
-    part_ids = set()
-    additional_attempts = {}
-    # Drill keys are unique. Include all observed transfers by the named
-    # principals, even failed attempts, retries and parallel range reads.
-    principals = {
-        "PutObject": writer[1],
-        "CreateMultipartUpload": writer[1],
-        "CompleteMultipartUpload": writer[1],
-        "UploadPart": writer[1],
-        "GetObject": recovery[1],
-    }
-    for event in records:
-        event_id = event.get("eventID")
-        parameters = event.get("requestParameters") or {}
-        operation = event.get("eventName")
-        is_s3 = event.get("eventSource") == "s3.amazonaws.com"
-        same_object = (
-            is_s3
-            and parameters.get("bucketName") == bucket
-            and parameters.get("key") == key
-        )
-        is_part_operation = is_s3 and operation in ("UploadPart", "UploadPartCopy")
-        is_part = (
-            multipart is not None
-            and is_part_operation
-            and parameters.get("uploadId") == upload_id
-        )
-        is_scoped_part = is_part_operation and same_object
-        principal = (event.get("userIdentity") or {}).get("arn")
-        if is_scoped_part and not parameters.get("uploadId"):
-            raise VerificationError("S3 upload part is missing its upload ID")
-        if same_object and operation == "UploadPartCopy" and principal == writer[1]:
-            raise VerificationError("expected direct S3 call, not a part copy")
-        if (
-            same_object
-            and not is_part
-            and operation in principals
-            and principal == principals[operation]
-            and event_id not in event_ids
-        ):
-            if not isinstance(event_id, str) or not event_id:
-                raise VerificationError("missing S3 transfer event ID")
-            if operation == "CompleteMultipartUpload" and not parameters.get(
-                "uploadId"
-            ):
-                raise VerificationError("S3 completion is missing its upload ID")
-            # A restarted upload may have a different ID. Verify its TLS, but
-            # never credit its parts to the selected successful completion.
-            additional_attempts[event_id] = operation
-        if is_part:
-            if not isinstance(event_id, str) or not event_id or event_id in event_ids:
-                raise VerificationError("expected a separate S3 upload part event ID")
-            part_ids.add(event_id)
-        if (
-            event_id in event_ids
-            or is_part
-            or is_scoped_part
-            or event_id in part_ids
-            or event_id in additional_attempts
-        ):
-            if event_id in selected and selected[event_id] != event:
-                raise VerificationError(
-                    "conflicting CloudTrail records for an S3 event ID"
-                )
-            selected[event_id] = event
-
-    def verify_event(operation, event_id, principal, *, allow_failed_attempt=False):
-        label = f"S3 {operation} event"
-        if event_id not in selected:
-            raise VerificationError(f"missing CloudTrail record for {label}")
-        event = selected[event_id]
-        identity = event.get("userIdentity") or {}
-        parameters = event.get("requestParameters") or {}
-        if (
-            event.get("eventSource") != "s3.amazonaws.com"
-            or event.get("eventName") != operation
-            or event.get("awsRegion") != region
-            or event.get("eventType") != "AwsApiCall"
-            or event.get("eventCategory") != "Data"
-            or (
-                not allow_failed_attempt
-                and ("errorCode" in event or "errorMessage" in event)
-            )
-            or identity.get("arn") != principal
-            or "invokedBy" in identity
-            or parameters.get("bucketName") != bucket
-            or parameters.get("key") != key
-        ):
-            raise VerificationError(f"{label} differs from the expected direct S3 call")
-        result = {
-            "event_id": event_id,
-            "principal": principal,
-            **verify_cloudtrail_tls(event, label, tls_policy),
-        }
-        if operation == "GetObject" and recovery_version is not None:
-            if parameters.get("versionId") != recovery_version:
-                raise VerificationError(
-                    "S3 recovery read did not request the expected version"
-                )
-            result["version"] = recovery_version
-        return result
-
-    report = {
-        "bucket": bucket,
-        "write": verify_event(
-            "PutObject" if multipart is None else "CompleteMultipartUpload", *writer
-        ),
-        "read": verify_event("GetObject", *recovery),
-    }
-    if additional_attempts:
-        report["additional_attempts"] = []
-        for event_id, operation in sorted(additional_attempts.items()):
-            event = selected[event_id]
-            report["additional_attempts"].append(
-                {
-                    "operation": operation,
-                    "succeeded": "errorCode" not in event
-                    and "errorMessage" not in event,
-                    **verify_event(
-                        operation,
-                        event_id,
-                        principals[operation],
-                        allow_failed_attempt=True,
-                    ),
-                }
-            )
-    report["object_key"] = key
-    if multipart is None:
-        return report
-
-    if selected[writer[0]]["requestParameters"].get("uploadId") != upload_id:
-        raise VerificationError("S3 completion differs from the expected upload ID")
-    completed_parts = set()
-    part_reports = []
-    for event_id in sorted(part_ids):
-        event = selected[event_id]
-        part_report = verify_event(
-            "UploadPart", event_id, writer[1], allow_failed_attempt=True
-        )
-        part = event["requestParameters"].get("partNumber")
-        if not re.fullmatch(r"[1-9][0-9]{0,4}", str(part)) or int(part) > part_count:
-            raise VerificationError(
-                "S3 upload part differs from the expected part range"
-            )
-        part_number = int(part)
-        succeeded = "errorCode" not in event and "errorMessage" not in event
-        if succeeded:
-            completed_parts.add(part_number)
-        part_reports.append(
-            {"part_number": part_number, "succeeded": succeeded, **part_report}
-        )
-    if len(completed_parts) != part_count:
-        raise VerificationError(
-            "missing successful CloudTrail record for an S3 upload part"
-        )
-    report["parts"] = part_reports
-    return report
-
-
-def cloudtrail_records(paths):
-    for path in paths:
-        open_log = gzip.open if path.endswith(".gz") else open
-        with open_log(path, "rt", encoding="utf-8") as log:
-            yield from json.load(log)["Records"]
-
-
-def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
-    def verify_event(operation, event_id, principal):
-        label = f"KMS {operation} event"
-        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", event_id):
-            raise VerificationError(f"{label} requires a CloudTrail event ID")
-        result = audit(
-            "cloudtrail",
-            "lookup-events",
-            "--lookup-attributes",
-            json.dumps([{"AttributeKey": "EventId", "AttributeValue": event_id}]),
-            "--no-paginate",
-        )
-        events = result["Events"]
-        if len(events) != 1 or result.get("NextToken"):
-            raise VerificationError(f"expected one CloudTrail record for {label}")
-        event = json.loads(events[0]["CloudTrailEvent"])
-        identity = event.get("userIdentity") or {}
-        resources = event.get("resources") or []
-        if (
-            events[0].get("EventId") != event_id
-            or event.get("eventID") != event_id
-            or event.get("eventSource") != "kms.amazonaws.com"
-            or event.get("eventName") != operation
-            or event.get("awsRegion") != region
-            or event.get("eventType") != "AwsApiCall"
-            or "errorCode" in event
-            or "errorMessage" in event
-            or identity.get("arn") != principal
-            or "invokedBy" in identity
-            or not any(resource.get("ARN") == key_arn for resource in resources)
-        ):
-            raise VerificationError(
-                f"{label} differs from the expected direct KMS call"
-            )
-
-        parameters = event.get("requestParameters") or {}
-        context = parameters.get("encryptionContext") or {}
-        binding = context.get("antfly-envelope-v1")
-        if (
-            parameters.get("encryptionAlgorithm") != "SYMMETRIC_DEFAULT"
-            or not isinstance(binding, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", binding)
-        ):
-            raise VerificationError(f"{label} lacks a valid Antfly envelope binding")
-        return binding, {
-            "event_id": event_id,
-            "principal": principal,
-            **verify_cloudtrail_tls(event, label, tls_policy),
-        }
-
-    wrapped, wrap = verify_event("Encrypt", *writer)
-    unwrapped, unwrap = verify_event("Decrypt", *recovery)
-    if wrapped != unwrapped:
-        raise VerificationError("KMS events name different Antfly envelope bindings")
-    return {"key_arn": key_arn, "wrap": wrap, "unwrap": unwrap}
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--region", required=True)
@@ -1767,17 +1506,18 @@ def main(argv=None):
             multipart = (
                 None if args.upload_id is None else (args.upload_id, args.part_count)
             )
-            report = verify_s3_tls(
-                cloudtrail_records(args.cloudtrail_log),
-                args.region,
-                args.bucket,
-                args.object_key,
-                (args.writer_event_id, args.writer_principal),
-                (args.recovery_event_id, args.recovery_principal),
-                args.tls_policy,
-                multipart=multipart,
-                recovery_version=args.recovery_version_id,
-            )
+            with cloudtrail_records(args.cloudtrail_log) as records:
+                report = verify_s3_tls(
+                    records,
+                    args.region,
+                    args.bucket,
+                    args.object_key,
+                    (args.writer_event_id, args.writer_principal),
+                    (args.recovery_event_id, args.recovery_principal),
+                    args.tls_policy,
+                    multipart=multipart,
+                    recovery_version=args.recovery_version_id,
+                )
         else:
 
             def recover(*operation):
