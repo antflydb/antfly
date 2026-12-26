@@ -36452,6 +36452,7 @@ pub const IndexManager = struct {
         var admit = enabled and primary;
         pos = 0;
         while (pos < vector_ids.len) {
+            try resource_manager_mod.StorageIo.checkCurrent();
             const end = pos + @min(vector_ids.len - pos, dense_ordinal_probe_batch);
             const slots = out[pos..end];
             const batch = vector_ids[pos..end];
@@ -36857,11 +36858,13 @@ pub const IndexManager = struct {
         var refused: u16 = if (enabled) 0 else Cache.all_stripes;
         var missing_count: usize = 0;
         {
+            try resource_manager_mod.StorageIo.checkCurrent();
             var range = if (useDenseOrdinalRange(lookup_ordinals)) try DenseOrdinalRange.open(read_alloc, txn, index_name, lookup_ordinals[0]) else null;
             defer if (range) |*reader| reader.close(read_alloc);
             var storage: [snapshot_ordinal_batch][8]u8 = undefined;
             pos = 0;
             while (pos < lookup_ordinals.len) {
+                if (pos != 0) try resource_manager_mod.StorageIo.checkCurrent();
                 const start = pos;
                 const end = start + @min(batch_size, lookup_ordinals.len - start);
                 var points = if (range == null) try txn.openReadScope(txn.allocator) else null;
@@ -36910,6 +36913,7 @@ pub const IndexManager = struct {
         const linear_limit = 8;
         pos = 0;
         while (pos < missing_count) {
+            try resource_manager_mod.StorageIo.checkCurrent();
             const end = pos + @min(dense_ordinal_probe_batch, missing_count - pos);
             const batch = lookup_ordinals[pos..end];
             const keys = key_storage[0..batch.len];
@@ -41925,6 +41929,31 @@ test "ordinal map budget keeps mixed current and legacy probes bounded and disti
     try std.testing.expectEqual(count - 3, ids.len);
     std.mem.sort(u64, ids, {}, std.sort.asc(u64));
     for (ids, 1..) |id, i| try std.testing.expectEqual(i, id);
+
+    // Cancel before the next binary or decimal batch. Keep the pinned
+    // transaction usable and release every result scope along the way.
+    const Cancel = struct {
+        remaining: usize,
+        fn check(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.remaining -|= 1;
+            return self.remaining == 0;
+        }
+    };
+    const StorageIo = resource_manager_mod.StorageIo;
+    for ([_]usize{ 2, 4 }) |stop| {
+        const saved = StorageIo.request;
+        defer StorageIo.request = saved;
+        var cancel = Cancel{ .remaining = stop };
+        StorageIo.request = .{ .cancel = .{ .ptr = &cancel, .is_cancelled = Cancel.check } };
+        var partial = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
+        defer partial.deinit(alloc);
+        const prior = backend.snapshotReadStats().get_many_sorted_calls;
+        try std.testing.expectError(error.Canceled, manager.resolvePrimaryDenseVectorIds(alloc, &read, &entry, "dense", &ordinals, 0, &partial));
+        try std.testing.expectEqual(stop - 1, backend.snapshotReadStats().get_many_sorted_calls - prior);
+        _ = cache.reclaimUnpinnedForTest();
+        try std.testing.expectEqual(0, cache.snapshotStats().data_block_used_bytes);
+    }
 
     // A ranked page can also span many batches when the reverse map
     // cannot grow. Each decoded page must release its blocks independently.
@@ -47955,6 +47984,10 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
         const hits = pages.hits.load(.monotonic);
         try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, true, &resources, std.testing.io));
         try std.testing.expectEqual(hits + 1, pages.hits.load(.monotonic));
+        // A miss must check the same deadline when no queue is active.
+        resources.storage_io.enabled = false;
+        defer resources.storage_io.enabled = true;
+        try std.testing.expectError(error.Canceled, reader.readAll(ordinals, ids, false, &resources, std.testing.io));
     }
     // Keep the placement sample unchanged. Alter the last key of
     // the second page, immediately before the uncacheable tail.
@@ -48586,6 +48619,13 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     const ords = try manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &ranked);
     defer alloc.free(ords);
     for (ords, 0..) |ord, i| try std.testing.expectEqual(3 - i % 3, ord.?);
+    try std.testing.expectEqual(1, reverse_budget.bypasses.load(.monotonic) - previous);
+
+    const StorageIo = resource_manager_mod.StorageIo;
+    const saved = StorageIo.request;
+    defer StorageIo.request = saved;
+    StorageIo.request = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.Canceled, manager.lookupDenseOrdinalsForVectorIdsAlloc(alloc, &store, "dv_v1", &ranked));
     try std.testing.expectEqual(1, reverse_budget.bypasses.load(.monotonic) - previous);
 }
 

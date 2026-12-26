@@ -1359,8 +1359,13 @@ pub const StorageIo = struct {
     }
 
     pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
-        const m = manager orelse return .{};
-        if (!m.storage_io.enabled) return .{};
+        // Cold ordinal reads use this boundary once per batch. Keep the
+        // same request checks as cache hits even without a device queue.
+        if (manager == null or !manager.?.storage_io.enabled) {
+            if (class == .interactive and Request.expired(&control)) return error.Canceled;
+            return .{};
+        }
+        const m = manager.?;
         if (class == .interactive and (control.cancel != null or control.deadline_ns != null)) {
             var lease = try m.storage_io.acquire(class, io, .{ .ptr = &control, .is_cancelled = Request.expired });
             // The handoff and cancellation can race. Return a granted
@@ -1441,6 +1446,19 @@ test "storage io reservations pace backlogged ingestion for queued searches with
     try std.testing.expectEqual(2 * std.time.ns_per_ms, probe.sampled);
     try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
     try std.testing.expect(!budget.readPressure());
+}
+
+test "storage io reservations honor interactive deadlines without device queues" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = false;
+    const saved = StorageIo.request;
+    defer StorageIo.request = saved;
+    StorageIo.request = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.Canceled, StorageIo.acquireFor(&manager, .interactive, null));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireFor(null, .interactive, null));
+    var replay = try StorageIo.acquireFor(&manager, .replay, null);
+    replay.release();
 }
 
 test "storage io reservations cancel queued search and return racing permits" {
