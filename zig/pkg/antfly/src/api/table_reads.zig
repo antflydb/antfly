@@ -409,42 +409,7 @@ pub const LookupResponse = table_read_source.LookupResponse;
 pub const ScanResponse = table_read_source.ScanResponse;
 pub const ScanStreamSink = table_read_source.ScanStreamSink;
 
-/// One response budget across every owner and transport chunk. Keep ordinary
-/// document scans unchanged; typed-row APIs have a 16 MiB wire-response limit.
-const ScanResponseCapture = struct {
-    alloc: std.mem.Allocator,
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
-    max_bytes: usize,
-
-    fn init(alloc: std.mem.Allocator, opts: db_mod.types.ScanOptions) ScanResponseCapture {
-        return .{ .alloc = alloc, .max_bytes = if (opts.isRelational()) 16 * 1024 * 1024 else std.math.maxInt(usize) };
-    }
-
-    pub fn deinit(self: *ScanResponseCapture) void {
-        self.bytes.deinit(self.alloc);
-    }
-
-    fn append(self: *ScanResponseCapture, bytes: []const u8) !void {
-        // Check before growing or copying, including for oversized first chunks.
-        if (bytes.len > self.max_bytes -| self.bytes.items.len) return error.RelationalRowsOutputBudgetExceeded;
-        try self.bytes.appendSlice(self.alloc, bytes);
-    }
-
-    fn finish(self: *ScanResponseCapture) !ScanResponse {
-        return .{ .ndjson = try self.bytes.toOwnedSlice(self.alloc) };
-    }
-
-    fn sink(self: *ScanResponseCapture) ScanStreamSink {
-        return .{ .context = self, .start_fn = start, .write_fn = write };
-    }
-
-    fn start(_: ?*anyopaque) anyerror!void {}
-
-    fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
-        const self: *ScanResponseCapture = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
-        try self.append(bytes);
-    }
-};
+pub const ScanResponseCapture = table_read_source.ScanResponseCapture;
 
 const ScanStartOnce = struct {
     downstream: ScanStreamSink,
@@ -4916,6 +4881,12 @@ pub const ProvisionedTableReadSource = struct {
     ) !bool {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(consistency);
+        // A gateway may own only part of the span. Resolve each group
+        // under one routing session before entering its local read barrier.
+        if (self.distributed_router != null) {
+            var hosted = self.routedHostedSource();
+            return HostedProvisionedTableReadSource.scanStream(&hosted, alloc, table_name, from_key, to_key, opts, consistency, sink);
+        }
         if (try ordered_rows.isIndexScan(alloc, opts)) {
             var result = (try scan(ptr, alloc, table_name, from_key, to_key, opts, consistency)) orelse return false;
             defer result.deinit(alloc);
@@ -20289,6 +20260,9 @@ fn consumerTests() type {
             var capture = ScanResponseCapture.init(alloc, .{ .relational_query_json = "{}" });
             defer capture.deinit();
             try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), capture.max_bytes);
+            var protected_page = ScanResponseCapture.init(alloc, .{ .row_policy_principal_proof = "signed" });
+            defer protected_page.deinit();
+            try std.testing.expectEqual(capture.max_bytes, protected_page.max_bytes);
             // Exercise the shared hosted-stream adapter with a tiny budget.
             capture.max_bytes = 6;
             const sink = capture.sink();

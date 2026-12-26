@@ -6717,6 +6717,10 @@ pub const AntflyApiHandler = struct {
             }
         };
         var stream = HttpScanSink{ .ctx = ctx, .privacy_version = input.opts.privacy_policy_version };
+        // A protected owner can reject the scan after its stream starts.
+        // Delay HTTP success until the entire bounded page is authorized.
+        var page = table_reads.ScanResponseCapture.init(ctx.allocator, input.opts);
+        defer page.deinit();
         const found = self.internalGroupOperations().scanStream(
             ctx.allocator,
             request,
@@ -6725,12 +6729,13 @@ pub const AntflyApiHandler = struct {
             input.from,
             input.to,
             input.opts,
-            stream.sink(),
+            if (protected) page.sink() else stream.sink(),
         ) catch |err| {
             if (stream.writer != null) return err;
             return internalGroupErrorResponse(ctx, err);
         };
         if (!found) return internalGroupErrorResponse(ctx, error.NotFound);
+        if (protected) try page.publish(stream.sink());
         try stream.writer.?.close();
         return ctx.response.build();
     }
@@ -15031,6 +15036,10 @@ pub const AntflyApiHandler = struct {
             }
         };
         var stream = HttpScanSink{ .ctx = ctx };
+        // A protected owner can reject the scan after its stream starts.
+        // Delay HTTP success until the entire bounded page is authorized.
+        var page = table_reads.ScanResponseCapture.init(alloc, scan_req.opts);
+        defer page.deinit();
         const found = source.scanStream(
             alloc,
             decoded_table_name,
@@ -15038,7 +15047,7 @@ pub const AntflyApiHandler = struct {
             scan_req.to,
             scan_req.opts,
             .read_index,
-            stream.sink(),
+            if (row_policy_proof != null) page.sink() else stream.sink(),
         ) catch |err| {
             if (stream.writer != null) return err;
             if (http_route_helpers.scanRequestError(err)) |response| {
@@ -15115,6 +15124,7 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(404);
             return ctx.text("not found");
         }
+        if (row_policy_proof != null) try page.publish(stream.sink());
         try stream.writer.?.close();
         return ctx.response.build();
     }
