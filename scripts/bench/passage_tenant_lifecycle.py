@@ -145,6 +145,35 @@ def check_path(stage, group, cached, routes, lookups, windows, hits):
         )
 
 
+def scorer(profile):
+    # search_route reports the snapshot owner even when the planner chose
+    # exhaustive scoring. Only the exact executor fills exact_candidate_count.
+    count = profile.get("exact_candidate_count", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid exact candidate count")
+    return "exact" if count else "hbc"
+
+
+def compare_waves(before, after):
+    previous, previous_routes = before
+    current, current_routes = after
+    changed = switched = changed_on_switch = replaced = 0
+    for left, right, first, last in zip(
+        previous, current, previous_routes, current_routes, strict=True
+    ):
+        changed += left != right
+        switched += first != last
+        changed_on_switch += left != right and first != last
+        replaced += len(set(left).difference(right))
+    return {
+        "queries": len(previous),
+        "changed": changed,
+        "scorer_switches": switched,
+        "changed_on_switch": changed_on_switch,
+        "replaced_hits": replaced,
+    }
+
+
 def sentinel(cycle):
     # A different document version and vector for every close. Keeping this
     # on the second table leaves the ranked generation unchanged for restart.
@@ -218,10 +247,14 @@ class Lifecycle:
 
         return counters(read("io.stat"), read("memory.stat"))
 
-    def query(self, group, probe):
+    def query(self, group, probe, *, work=None):
         body = dict(probe, fields=["group_id"], profile=True)
         reply = self.request(self.table + "/query", body, auth_header=self.keys[group])
-        return validate(reply, group, self.args.rows, self.owner)
+        checked = validate(reply, group, self.args.rows, self.owner)
+        if work is not None:
+            profile = reply.get("responses", [reply])[0]["profile"]["dense_search"]
+            work.append(scorer(profile))
+        return checked
 
     def documents(self):
         # Cross-check the application of the same policy on direct reads.
@@ -238,6 +271,7 @@ class Lifecycle:
 
     def wave(self, stage, *, cached):
         results = []
+        scorers = []
         start = self.sample()
         elapsed = []
         for group in (0, 1):
@@ -245,7 +279,9 @@ class Lifecycle:
             routes = {}
             for i, probe in enumerate(self.probes):
                 begin = time.monotonic_ns()
-                ids, (count, selected, reused), route = self.query(group, probe)
+                ids, (count, selected, reused), route = self.query(
+                    group, probe, work=scorers
+                )
                 routes[route] = routes.get(route, 0) + 1
                 elapsed.append((time.monotonic_ns() - begin) / 1e6)
                 if i == 0 and group == self.owner and ids[0] != "0":
@@ -257,16 +293,32 @@ class Lifecycle:
                 windows += selected
                 hits += reused
             check_path(stage, group, cached, routes, lookups, windows, hits)
-            self.receipt[f"{stage}_group_{group}"] = dict(
-                lookups=lookups, windows=windows, hits=hits, routes=routes
-            )
+            self.receipt[f"{stage}_group_{group}"] = {
+                "lookups": lookups,
+                "windows": windows,
+                "hits": hits,
+                "routes": routes,
+            }
         self.receipt[stage] = dict(
             interval(start, self.sample()),
             queries=len(elapsed),
+            scorers=dict(Counter(scorers)),
             p95_ms=sorted(elapsed)[math.ceil(len(elapsed) * 0.95) - 1],
         )
         self.documents()
-        return results
+        return results, scorers
+
+    def compare(self, stage, before, after):
+        self.receipt.setdefault("ordered_checks", {})[stage] = compare_waves(
+            before, after
+        )
+
+    def require_ordered(self):
+        # Record all independent checks, including shutdown and recovery,
+        # before failing the run. A scorer switch never excuses a mismatch.
+        checks = self.receipt["ordered_checks"]
+        if any(check["changed"] for check in checks.values()):
+            raise ValueError(f"ordered tenant results changed: {checks}")
 
     def exercise(self):
         reference = self.wave("indexed", cached=True)
@@ -277,8 +329,7 @@ class Lifecycle:
             self.receipt["idle"] = dict(
                 interval(start, self.sample()), seconds=time.monotonic() - begin
             )
-            if reference != self.wave("settled", cached=True):
-                raise ValueError("ordered tenant results changed during idle")
+            self.compare("idle", reference, self.wave("settled", cached=True))
         # Change the tenant of a known nearest neighbour, remove it, then
         # reuse the same document key with a different exact vector.
         for stage, owner in (("move", 1), ("delete", None), ("reinsert", 0)):

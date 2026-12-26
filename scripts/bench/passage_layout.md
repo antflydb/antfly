@@ -1194,6 +1194,17 @@ must return the acknowledged document and rank its vector first. It also
 repeats all 16 ordered top tens on the unchanged tenant table with ordinal
 ranges disabled and requires positive lookup counts with zero cache hits.
 
+The snapshot route in a profile identifies the reader. The same reader can
+choose exhaustive scoring for one probe and HBC for the next. Each wave
+reports scorer counts using the exact executor's positive candidate count.
+`ordered_checks` pairs probes and counts scorer switches, changed lists,
+lists that changed on a switch and replaced hits. Any changed list fails
+the comparison, including pure reordering. The fixture completes the
+independent shutdown checks before reporting ordering failures.
+Run `--conservative-exact` separately to apply the experimental guard on
+speculative exhaustive reads to both processes. Compare its aggregate
+results with the ordinary run before drawing conclusions about the cache.
+
 The receipt separates query waves and idle time. `rios`, `wios`, `rbytes`,
 `wbytes`, major faults and file refaults are interval deltas for the whole
 container. Anonymous and file bytes are end-of-phase gauges. Use

@@ -17,10 +17,13 @@ import threading
 import unittest
 
 from passage_tenant_lifecycle import (
+    Lifecycle,
     check_path,
+    compare_waves,
     counters,
     declined,
     interval,
+    scorer,
     sentinel,
     stop_under_load,
     validate,
@@ -46,6 +49,38 @@ def response():
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_snapshot_label_does_not_hide_a_switch_to_exact(self):
+        profile = response()["profile"]["dense_search"]
+        self.assertEqual(scorer(profile), "hbc")
+        profile["exact_candidate_count"] = 2048
+        self.assertEqual(scorer(profile), "exact")
+        for value in (True, -1, 0.5):
+            with self.assertRaises(ValueError):
+                scorer(dict(profile, exact_candidate_count=value))
+
+    def test_order_changes_still_fail_on_a_switch_or_reordering(self):
+        trial = Lifecycle.__new__(Lifecycle)
+        trial.receipt = {}
+        baseline = ([(1, 2), (1, 3)], ["exact", "hbc"])
+        trial.compare("idle", baseline, baseline)
+        trial.require_ordered()
+        after = ([(1, 4), (3, 1)], ["hbc", "hbc"])
+        trial.compare("control", baseline, after)
+        self.assertEqual(
+            trial.receipt["ordered_checks"]["control"],
+            {
+                "queries": 2,
+                "changed": 2,
+                "scorer_switches": 1,
+                "changed_on_switch": 1,
+                "replaced_hits": 1,
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "ordered tenant"):
+            trial.require_ordered()
+        with self.assertRaises(ValueError):
+            compare_waves(baseline, (after[0], []))
+
     def test_reject_stale_id_even_with_current_projection(self):
         result = response()
         self.assertEqual(validate(result, 0, 4096, 0)[0][0], "0")
