@@ -61,6 +61,7 @@ from recovery.retained_inventory import (
     match_history_pin,
     restore_source_envelopes,
     restore_spool_inventory,
+    rewrite_frame_owners,
 )
 from recovery.evidence import (
     canonical_json_sha256,
@@ -799,7 +800,7 @@ def _discover_restore_sources(pending, max_entries):
     roots = {
         path: owner
         for path, owner, _ in pending
-        if live_table_root(path) or RESTORE_SOURCE.fullmatch(path.name)
+        if live_table_root(path) or path.name.startswith("table-db.restore-source-")
     }
     for table, owner in roots.items():
         if not live_table_root(table):
@@ -812,12 +813,14 @@ def _discover_restore_sources(pending, max_entries):
             listings[group] = file_generation(os.fstat(fd))
             with os.scandir(fd) as entries:
                 for child in entries:
-                    match = RESTORE_SOURCE.fullmatch(child.name)
-                    if not match:
+                    # Pending exchange and cleanup trees can still hold
+                    # keys after the canonical source became a tombstone.
+                    if not child.name.startswith("table-db.restore-source-"):
                         continue
                     path = group / child.name
                     if path in roots:
-                        if match[2] and roots[path] != owner:
+                        match = RESTORE_SOURCE.fullmatch(child.name)
+                        if match and match[2] and roots[path] != owner:
                             raise ValueError("conflicting mounted restore spool owner")
                         continue
                     if len(listings) + len(pending) >= max_entries:
@@ -940,7 +943,9 @@ def verify_mounted_files(
             raise ValueError("incomplete mounted enrollment")
         observed[path] = generation
         if (
-            path.name.startswith(("table-db.restore-source-", "source.spool.key"))
+            path.name.startswith(
+                ("table-db.restore-source-", "source.spool.key", "rewrite-frame.")
+            )
             or parent.name.startswith("table-db.restore-source-")
             and path.name
             in ("directory.key", "restore-source.scope", "restore-source.released")
@@ -1033,6 +1038,8 @@ def verify_mounted_files(
         key not in envelopes for key in restore_source_envelopes(None, restore_sources)
     ):
         raise ValueError("unlisted mounted restore decoder")
+    if any(key not in envelopes for key in rewrite_frame_owners(restore_sources)):
+        raise ValueError("unlisted mounted rewrite frame owner")
     if restore_spool_inventory(restore_sources) != {
         table: scopes for table, scopes in inventory.restore_spools.items() if scopes
     }:

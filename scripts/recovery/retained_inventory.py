@@ -21,6 +21,7 @@ import re
 import stat
 from pathlib import Path
 
+from recovery.authority import open_pinned, read_bytes
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import (
     live_table_root,
@@ -748,6 +749,86 @@ RESTORE_SOURCE = re.compile(
 )
 
 
+def _check_rewrite_frame(source, scope, generations):
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("rewrite frame verification requires blake3") from exc
+
+    def check_header(path, magic, minimum):
+        with open_pinned([(path, generations[path])]) as (stream, size):
+            if size < minimum or stream.read(len(magic)) != magic:
+                raise ValueError("invalid protected rewrite frame header")
+
+    receipt = source / "rewrite-frame.receipt"
+    payload = source / "rewrite-frame.ref3"
+    directory = source / "rewrite-frame.directory"
+    if (
+        source / "restore-source.scope" not in generations
+        or source / "restore-source.released" in generations
+        or source / "directory.key" not in generations
+        or payload not in generations
+        or receipt not in generations
+        or generations[receipt][2] != 112
+    ):
+        raise ValueError("incomplete rewrite frame enrollment")
+
+    # Match rewrite_tail_spool.Receipt and its chunked directory flag.
+    raw = read_bytes([(receipt, generations[receipt])], limit=112)
+    encoded = int.from_bytes(raw[72:76], "little")
+    chunked = bool(encoded >> 31)
+    total = encoded & 0x7FFFFFFF
+    progress = int.from_bytes(raw[76:80], "little")
+    if (
+        raw[:32] != scope
+        or blake3(raw[:80]).digest() != raw[80:]
+        or not int.from_bytes(raw[32:40], "little")
+        or not 0 < total <= (256 if chunked else 16) * 1024**2
+        or progress > total
+        or (chunked and directory not in generations)
+    ):
+        raise ValueError("invalid rewrite frame receipt")
+    # A reset can leave an empty frame at zero progress. An unacknowledged
+    # suffix can survive a crash. Check only the committed lower bound.
+    if progress or generations[payload][2]:
+        blocks = (progress + 65535) // 65536
+        check_header(payload, b"AFSRC01\x02", 56 + progress + 40 * blocks)
+    if directory in generations:
+        check_header(directory, b"AFDMCK04", 80)
+
+
+def rewrite_frame_owners(generations):
+    """Resolve retained rewrite files to the live target, never the decoder.
+
+    The engine authenticates the disposable frame when resuming. Inventory
+    pins its generation and checks the receipt's physical scope without
+    reading the (potentially large) frame or treating it as a second key.
+    """
+    sources = {}
+    for path in generations:
+        if not path.name.startswith("rewrite-frame."):
+            continue
+        source = path.parent
+        match = RESTORE_SOURCE.fullmatch(source.name)
+        if (
+            not match
+            or match[2]
+            or not live_table_root(source.parent / "table-db")
+            or path.name
+            not in (
+                "rewrite-frame.ref3",
+                "rewrite-frame.receipt",
+                "rewrite-frame.directory",
+            )
+            or not stat.S_ISREG(path.lstat().st_mode)
+        ):
+            raise ValueError("unexpected rewrite frame member")
+        sources[source] = match[1]
+    for source, scope in sources.items():
+        _check_rewrite_frame(source, bytes.fromhex(scope), generations)
+        yield source.parent / "table-db" / "directory.key"
+
+
 def restore_spool_inventory(generations):
     """Require a committed key for each unfinished protected materialization."""
     pending = {path for path in generations if path.name.startswith("source.spool.key")}
@@ -910,7 +991,7 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
-                    or item.name.startswith("source.spool.key")
+                    or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
                     or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
                     or transfer_member(item.name)
@@ -931,6 +1012,19 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+    owners = set(rewrite_frame_owners(generations))
+    if siblings_only:
+        # The separate live-table audit covers this key. Pin it here too
+        # so restart observation cannot substitute the target underneath us.
+        if owners - {root / "table-db" / "directory.key"}:
+            raise ValueError("unexpected nested rewrite frame")
+        for owner in owners:
+            info = owner.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("invalid rewrite frame owner")
+            generations[owner] = file_generation(info)
+    else:
+        required.update(owners)
     return envelopes, required, generations, snapshot_files
 
 

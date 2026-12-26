@@ -1025,3 +1025,153 @@ def test_overlapping_snapshot_scopes_must_report_the_same_restore_spools(
     merged.include(first)
     with pytest.raises(ValueError, match="conflicting mounted inventory commitments"):
         merged.include(second)
+
+
+def rewrite_receipt(scope, *, chunked=True):
+    from blake3 import blake3
+    import struct
+
+    raw = struct.pack("<32sQ32sII", scope, 1, bytes(32), (chunked << 31) | 100, 32)
+    return raw + blake3(raw).digest()
+
+
+def rewrite_source(group, scope):
+    cache = group / f"table-db.restore-source-{scope.hex()}"
+    cache.mkdir()
+    (cache / "restore-source.scope").write_bytes(scope)
+    (cache / "directory.key").write_bytes(b"decoder")
+    (cache / "rewrite-frame.ref3").write_bytes(b"AFSRC01\x02" + bytes(120))
+    (cache / "rewrite-frame.directory").write_bytes(b"AFDMCK04" + bytes(100))
+    (cache / "rewrite-frame.receipt").write_bytes(rewrite_receipt(scope))
+    return cache
+
+
+def test_restart_pins_rewrite_to_live_owner(voter):
+    from recovery.generations import current_generations
+    from recovery.restart_files import _check_table_group
+    from recovery.retained_inventory import directory_envelope_members
+
+    _, group, _ = voter
+    cache = rewrite_source(group, bytes(range(32)))
+    files = set(group.rglob("directory.key"))
+    target = group / "table-db" / "directory.key"
+    _, required, _, _ = directory_envelope_members(group, table_group=True)
+    assert target in required
+    with pytest.raises(ValueError, match="unlisted restart"):
+        _check_table_group(group, files - {target}, set())
+    for name in (
+        "rewrite-frame.receipt",
+        "rewrite-frame.ref3",
+        "rewrite-frame.directory",
+    ):
+        observed = set()
+        _check_table_group(group, files, observed)
+        assert current_generations(observed)
+        member = cache / name
+        member.write_bytes(member.read_bytes())
+        assert not current_generations(observed)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "flat",
+        "scope",
+        "released",
+        "pending",
+        "owner",
+        "payload",
+        "descriptor",
+        "plaintext",
+        "checksum",
+        "short",
+        "raw_directory",
+    ],
+)
+def test_mounted_rewrite_requires_live_owner_and_decoder(tmp_path, narrow, change):
+    from recovery.snapshots import verify_mounted_files
+
+    group = tmp_path / "group-8"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    scope = bytes(range(32))
+    cache = rewrite_source(group, scope)
+    if change != "owner":
+        (table / "directory.key").write_bytes(b"primary")
+    if change == "scope":
+        (cache / "rewrite-frame.receipt").write_bytes(rewrite_receipt(scope[::-1]))
+    elif change == "released":
+        (cache / "restore-source.scope").unlink()
+        (cache / "directory.key").unlink()
+        (cache / "restore-source.released").write_bytes(scope)
+    elif change == "pending":
+        (cache / "rewrite-frame.directory.pending").touch()
+    elif change == "payload":
+        (cache / "rewrite-frame.ref3").unlink()
+    elif change in ("flat", "descriptor"):
+        (cache / "rewrite-frame.directory").unlink()
+        if change == "flat":
+            (cache / "rewrite-frame.receipt").write_bytes(
+                rewrite_receipt(scope, chunked=False)
+            )
+    elif change == "plaintext":
+        (cache / "rewrite-frame.ref3").write_bytes(bytes(128))
+    elif change == "raw_directory":
+        (cache / "rewrite-frame.directory").write_bytes(bytes(128))
+    elif change == "short":
+        (cache / "rewrite-frame.ref3").write_bytes(b"AFSRC01\x02" + bytes(119))
+    elif change == "checksum":
+        (cache / "rewrite-frame.receipt").write_bytes(
+            rewrite_receipt(scope)[:80] + bytes(32)
+        )
+    owners = {table if narrow else group: "restore"}
+    keys = {
+        path: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in group.rglob("directory.key")
+    }
+    if change in ("none", "flat"):
+        assert (
+            verify_mounted_files(owners, {"restore"}, keys)["verified_envelopes"] == 2
+        )
+    else:
+        with pytest.raises(ValueError, match="rewrite frame"):
+            verify_mounted_files(owners, {"restore"}, keys)
+
+
+@pytest.mark.parametrize("key", ["directory.key", "source.spool.key"])
+def test_narrow_restore_walk_includes_retired_generations(tmp_path, key):
+    from recovery.snapshots import verify_mounted_files
+
+    group = tmp_path / "group-2"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    primary = table / "directory.key"
+    primary.write_bytes(b"primary")
+    scope = bytes(range(32))
+    name = f"table-db.restore-source-{scope.hex()}"
+    if key == "source.spool.key":
+        name += ".materializing"
+    source = group / name
+    source.mkdir()
+    (source / "restore-source.released").write_bytes(scope)
+    (group / (name + ".antfly-generation.lock")).touch()
+    cleanup = group / (name + ".antfly-generation-cleanup-v1")
+    cleanup.mkdir()
+
+    def verify():
+        return verify_mounted_files(
+            {table: "restore"},
+            {"restore"},
+            {primary: hashlib.sha256(b"primary").hexdigest()},
+        )
+
+    assert verify()["verified_envelopes"] == 1
+    staged = group / (name + ".restore-stage-ab-cd")
+    staged.mkdir()
+    (staged / key).write_bytes(b"retained")
+    with pytest.raises(
+        ValueError, match="unlisted mounted directory key|unaccounted restore spool key"
+    ):
+        verify()
