@@ -73,6 +73,10 @@ pub const Context = struct {
             @panic("storage checkpoint relay lifetime mismatch");
     }
 
+    pub fn trimDuringQueries(self: Context) u64 {
+        return abi.antfly_storage_context_trim_during_queries(self.handle);
+    }
+
     pub fn stopPhysicalMaintenance(self: Context) void {
         abi.antfly_storage_context_stop_physical_maintenance(self.handle);
     }
