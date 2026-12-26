@@ -3329,6 +3329,7 @@ pub const ComputeBackend = struct {
         beginPlannedComputeScope: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        setPrefillVisibleSpans: ?*const fn (ctx: *anyopaque, spans: []const [2]u32) bool = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
         streamFrameAhead: ?*const fn (ctx: *anyopaque) void = null,
         wake: ?*const fn (ctx: *anyopaque) void = null,
@@ -8181,6 +8182,18 @@ pub const ComputeBackend = struct {
     /// on.
     pub fn decoderRuntimeSetParallelRowKernels(self: *const ComputeBackend, enabled: bool) void {
         if (self.vtable.regions.decoder.setParallelRowKernels) |op| op(self.ptr, enabled);
+    }
+
+    /// Let the queries inside each span `[first, end)` of absolute prompt
+    /// positions see the span's later keys in sliding-window prefill
+    /// attention (soft tokens of one image attending to each other), until
+    /// cleared with an empty slice. True when the backend applies the spans
+    /// to every sliding-window prefill attention it runs from now on; the
+    /// caller then leaves the visibility out of its attention contexts.
+    /// False leaves the caller's mask to carry it.
+    pub fn decoderRuntimeSetPrefillVisibleSpans(self: *const ComputeBackend, spans: []const [2]u32) bool {
+        const op = self.vtable.regions.decoder.setPrefillVisibleSpans orelse return false;
+        return op(self.ptr, spans);
     }
 
     /// Hand the device what the open frame has encoded so far, without

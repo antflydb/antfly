@@ -21514,6 +21514,17 @@ pub extern fn antfly_metal_decode_runtime_reserve_attention_span_scratch(
     v_row_stride: usize,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_reset_state(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_set_prefill_visible_spans(runtime: ?*RawMetalDecodeRuntime, pairs: ?[*]const u32, span_count: usize) c_int;
+
+/// The spans sliding-window prefill attention reads from now on (empty
+/// clears them). False when there are more than the kernels take inline or
+/// they are not ordered, non-empty and disjoint; the runtime keeps none then.
+pub fn setPrefillVisibleSpans(runtime: *RawMetalDecodeRuntime, spans: []const [2]u32) bool {
+    const pairs: ?[*]const u32 = if (spans.len == 0) null else @ptrCast(spans.ptr);
+    if (antfly_metal_decode_runtime_set_prefill_visible_spans(runtime, pairs, spans.len) == 0) return true;
+    _ = antfly_metal_decode_runtime_set_prefill_visible_spans(runtime, null, 0);
+    return false;
+}
 pub extern fn antfly_metal_decode_runtime_prepare_absolute_embeddings(
     runtime: ?*RawMetalDecodeRuntime,
     token_embedding: [*c]const f32,
@@ -44588,6 +44599,147 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
     try Exercise.run(false, &paged_output);
     try std.testing.expectEqualSlices(f32, &direct_output, &paged_output);
+}
+
+test "Metal sliding-window prefill attention lets a visible span see its later keys and keeps causal rows" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+
+    // Head widths of a split-head-dim (256) and a row-owned (128) layer; a
+    // window of 12 keys so its lower bound cuts into the history; 40 keys,
+    // the last 24 of them queries, with a span of 9 rows inside the queries
+    // and another straddling nothing but history.
+    const kv_tokens: usize = 40;
+    const q_len: usize = 24;
+    const window: usize = 12;
+    const spans = [_][2]u32{ .{ 2, 6 }, .{ 21, 30 } };
+    inline for (.{ 256, 128 }) |head_dim| {
+        const num_heads: usize = 4;
+        const num_kv_heads: usize = 2;
+        const kv_dim = num_kv_heads * head_dim;
+        const q_dim = num_heads * head_dim;
+        const page_size: usize = 16;
+        const key_row_bytes = kv_dim * @sizeOf(f16);
+        const q_data = try std.testing.allocator.alloc(f32, q_len * q_dim);
+        defer std.testing.allocator.free(q_data);
+        const k_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+        defer std.testing.allocator.free(k_data);
+        const v_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+        defer std.testing.allocator.free(v_data);
+        var prng = std.Random.DefaultPrng.init(0x5eed);
+        const random = prng.random();
+        // Values exact in F16 so the oracle sees the cache's keys and values.
+        for (q_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -16, 16))) / 32.0;
+        for (k_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -16, 16))) / 32.0;
+        for (v_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -64, 64))) / 64.0;
+        var q = try testDeviceTensorFromSlice(runtime, q_data, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+        defer q.deinit();
+        var k = try testDeviceTensorFromSlice(runtime, k_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+        defer k.deinit();
+        var v = try testDeviceTensorFromSlice(runtime, v_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+        defer v.deinit();
+        var out = try MetalTensor.deviceAllocate(runtime, q_len * q_dim * @sizeOf(f32), .private, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+        defer out.deinit();
+        const blocks = [_]u32{ 0, 16, 32 };
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+            runtime,
+            0,
+            3,
+            k.deviceHandle(),
+            k.deviceByteOffset(),
+            v.deviceHandle(),
+            v.deviceByteOffset(),
+            kv_tokens,
+            kv_tokens,
+            num_kv_heads,
+            head_dim,
+            key_row_bytes,
+            key_row_bytes,
+            kv_dim,
+            0,
+            &blocks,
+            blocks.len,
+            page_size,
+        ));
+        const query_offset = kv_tokens - q_len;
+        for ([_]bool{ false, true }) |with_spans| {
+            try std.testing.expect(setPrefillVisibleSpans(runtime, if (with_spans) &spans else &.{}));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
+                runtime,
+                0,
+                3,
+                q.deviceHandle(),
+                q.deviceByteOffset(),
+                &blocks,
+                blocks.len,
+                page_size,
+                q_len,
+                kv_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                query_offset,
+                0,
+                window,
+                0.0,
+                null,
+                0,
+                out.deviceHandle(),
+                out.deviceByteOffset(),
+            ));
+            var view = try out.readView();
+            defer view.deinit();
+            const got = try tensorHostSlice(&view);
+            var worst: f64 = 0;
+            for (0..q_len) |row| {
+                const qpos = query_offset + row;
+                var last = qpos;
+                if (with_spans) for (spans) |span| {
+                    if (qpos >= span[0] and qpos < span[1]) last = span[1] - 1;
+                };
+                for (0..num_heads) |h| {
+                    const kvh = h / (num_heads / num_kv_heads);
+                    var scores: [kv_tokens]f64 = undefined;
+                    var top: f64 = -std.math.inf(f64);
+                    for (0..kv_tokens) |key| {
+                        const visible = key <= last and (key > qpos or qpos - key < window);
+                        if (!visible) {
+                            scores[key] = -std.math.inf(f64);
+                            continue;
+                        }
+                        var dot: f64 = 0;
+                        for (0..head_dim) |d| dot += @as(f64, q_data[row * q_dim + h * head_dim + d]) * @as(f64, k_data[key * kv_dim + kvh * head_dim + d]);
+                        scores[key] = dot / @sqrt(@as(f64, @floatFromInt(head_dim)));
+                        top = @max(top, scores[key]);
+                    }
+                    var mass: f64 = 0;
+                    for (&scores) |*score| {
+                        score.* = if (score.* == -std.math.inf(f64)) 0 else @exp(score.* - top);
+                        mass += score.*;
+                    }
+                    for (0..head_dim) |d| {
+                        var want: f64 = 0;
+                        for (0..kv_tokens) |key| want += scores[key] * @as(f64, v_data[key * kv_dim + kvh * head_dim + d]);
+                        want /= mass;
+                        worst = @max(worst, @abs(want - @as(f64, got[row * q_dim + h * head_dim + d])));
+                    }
+                }
+            }
+            // Probabilities are rounded to F16 before P*V.
+            try std.testing.expect(worst < 2e-3);
+        }
+        try std.testing.expect(setPrefillVisibleSpans(runtime, &.{}));
+    }
+    // Unordered or overlapping spans are refused and leave none set.
+    try std.testing.expect(!setPrefillVisibleSpans(runtime, &.{ .{ 5, 9 }, .{ 7, 12 } }));
+    try std.testing.expect(!setPrefillVisibleSpans(runtime, &.{.{ 4, 4 }}));
 }
 
 test "metal native paged attention f16 single row uses 1x kernel across pages" {

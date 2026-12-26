@@ -41952,6 +41952,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         metal_runtime.antfly_metal_decode_runtime_set_parallel_row_kernels(runtime, @intFromBool(enabled));
     }
 
+    pub fn decoderRuntimeSetPrefillVisibleSpansOp(ctx: *anyopaque, spans: []const [2]u32) bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return false;
+        return metal_runtime.setPrefillVisibleSpans(runtime, spans);
+    }
+
     pub fn decoderRuntimeStreamFrameOp(ctx: *anyopaque) void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return;
@@ -42886,6 +42892,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.applyLinearKvInto = decoderRuntimeApplyLinearKvIntoOp;
         vt.regions.decoder.beginPlannedComputeScope = decoderRuntimeBeginPlannedComputeScopeOp;
         vt.regions.decoder.setParallelRowKernels = decoderRuntimeSetParallelRowKernelsOp;
+        vt.regions.decoder.setPrefillVisibleSpans = decoderRuntimeSetPrefillVisibleSpansOp;
         vt.regions.decoder.streamFrame = decoderRuntimeStreamFrameOp;
         vt.regions.decoder.streamFrameAhead = decoderRuntimeStreamFrameAheadOp;
         vt.regions.decoder.wake = decoderRuntimeWakeOp;

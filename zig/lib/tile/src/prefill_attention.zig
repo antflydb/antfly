@@ -63,8 +63,20 @@ pub const metal_helpers =
     \\// pipeline made without them reads the strides from the parameters.
     \\constant uint antfly_prefill_key_row_halves [[function_constant(2)]];
     \\constant uint antfly_prefill_value_row_halves [[function_constant(3)]];
+    \\// Visible spans, specialized at pipeline creation: a query inside a span
+    \\// [first, end) of absolute positions also sees the keys after it up to
+    \\// end - 1 (soft tokens of one image attending to each other). The
+    \\// sliding window still bounds the keys before the query. `spans` holds
+    \\// the span count, then the (first, end) pairs. Without the constant the
+    \\// spans buffer is never read and the mask is causal.
+    \\constant bool antfly_prefill_visible_spans [[function_constant(4)]];
+    \\inline uint antfly_prefill_visible_last(device const uint *spans, uint pos) {
+    \\    const uint n = spans[0];
+    \\    for (uint i = 0u; i < n; ++i) { const uint first = spans[1u + 2u * i]; const uint end = spans[2u + 2u * i]; if (pos >= first && pos < end) return end - 1u; }
+    \\    return pos;
+    \\}
     \\template<uint HD>
-    \\inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {
+    \\inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, device const uint *spans, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {
     \\    constexpr uint DT = HD / 8u;
     \\    constexpr uint SGS = 8u * HD > 448u + 4u * HD ? 8u * HD : 448u + 4u * HD;
     \\    const uint h = tg.y; const uint q0 = tg.x * 32u + uint(sg) * 8u;
@@ -91,7 +103,11 @@ pub const metal_helpers =
     \\    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;
     \\    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);
     \\    float m = -INFINITY; float l = 0.0f;
-    \\    const uint last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
+    \\    const bool spans_on = is_function_constant_defined(antfly_prefill_visible_spans) && antfly_prefill_visible_spans;
+    \\    const uint qlast = spans_on ? antfly_prefill_visible_last(spans, qpos) : qpos;
+    \\    // A span holding an earlier row of the tile holds its last row too, so
+    \\    // the last row's visible end bounds the tile's keys.
+    \\    const uint last_pos = spans_on ? antfly_prefill_visible_last(spans, p.query_position_offset + min(q0 + 7u, p.q_len - 1u)) : p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
     \\    const uint kv_visible = last_pos >= p.kv_position_offset ? min(p.kv_tokens, last_pos - p.kv_position_offset + 1u) : 0u;
     \\    // Sliding window: skip whole chunks before the first query's window.
     \\    const uint first_pos = p.query_position_offset + q0;
@@ -129,7 +145,7 @@ pub const metal_helpers =
     \\        for (uint c = 0u; c < 8u; ++c) {
     \\            const uint ki = kc + col0 + c;
     \\            const uint kpos = p.kv_position_offset + ki;
-    \\            const bool ok = ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window);
+    \\            const bool ok = spans_on ? (ki < p.kv_tokens && kpos <= qlast && (p.sliding_window == 0u || kpos > qpos || qpos - kpos < p.sliding_window)) : (ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window));
     \\            e[c] = ok ? ss[row * 32u + col0 + c] * scale : -INFINITY; mx = max(mx, e[c]);
     \\        }
     \\        mx = max(mx, simd_shuffle_xor(mx, 1)); mx = max(mx, simd_shuffle_xor(mx, 2));
@@ -182,7 +198,7 @@ pub const metal_dsplit_helpers =
     \\// tiles sum through threadgroup memory, every simdgroup runs the same online
     \\// softmax on the sum and accumulates P*V over its own slice.
     \\template<uint HD>
-    \\inline void antfly_prefill_attention_dsplit(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {
+    \\inline void antfly_prefill_attention_dsplit(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, device const uint *spans, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {
     \\    constexpr uint SLICE = HD / 4u;
     \\    constexpr uint DT = SLICE / 8u;
     \\    const uint h = tg.y; const uint q0 = tg.x * 8u;
@@ -210,7 +226,11 @@ pub const metal_dsplit_helpers =
     \\    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;
     \\    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);
     \\    float m = -INFINITY; float l = 0.0f;
-    \\    const uint last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
+    \\    const bool spans_on = is_function_constant_defined(antfly_prefill_visible_spans) && antfly_prefill_visible_spans;
+    \\    const uint qlast = spans_on ? antfly_prefill_visible_last(spans, qpos) : qpos;
+    \\    // A span holding an earlier row of the tile holds its last row too, so
+    \\    // the last row's visible end bounds the tile's keys.
+    \\    const uint last_pos = spans_on ? antfly_prefill_visible_last(spans, p.query_position_offset + min(q0 + 7u, p.q_len - 1u)) : p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
     \\    const uint kv_visible = last_pos >= p.kv_position_offset ? min(p.kv_tokens, last_pos - p.kv_position_offset + 1u) : 0u;
     \\    const uint first_pos = p.query_position_offset + q0;
     \\    uint kc_start = 0u;
@@ -247,7 +267,7 @@ pub const metal_dsplit_helpers =
     \\        for (uint c = 0u; c < 8u; ++c) {
     \\            const uint col = col0 + c; const uint ki = kc + col;
     \\            const uint kpos = p.kv_position_offset + ki;
-    \\            const bool ok = ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window);
+    \\            const bool ok = spans_on ? (ki < p.kv_tokens && kpos <= qlast && (p.sliding_window == 0u || kpos > qpos || qpos - kpos < p.sliding_window)) : (ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window));
     \\            const uint at = row * 32u + col;
     \\            const float sc = ((partial[at] + partial[256u + at]) + partial[512u + at]) + partial[768u + at];
     \\            e[c] = ok ? sc * scale : -INFINITY; mx = max(mx, e[c]);
@@ -1197,8 +1217,8 @@ pub fn renderCudaPagedCausalSource(comptime descs: []const PagedCausal) []const 
 
 pub fn renderEntry(comptime desc: Prefill) []const u8 {
     return fmt(
-        \\kernel void {0s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{
-        \\    antfly_prefill_attention_{2s}<{1d}u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);
+        \\kernel void {0s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{
+        \\    antfly_prefill_attention_{2s}<{1d}u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);
         \\}}
         \\
     , .{ desc.name, desc.head_dim, if (desc.head_dim > 128) "dsplit" else "sg8" });

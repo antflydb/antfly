@@ -1890,6 +1890,9 @@ typedef struct {
     uint64_t generation;
 } antfly_metal_q6_screen;
 
+// Spans that fit one inline `setBytes` argument (2 KiB with the count).
+#define ANTFLY_METAL_PREFILL_VISIBLE_SPAN_CAPACITY 255u
+
 typedef struct antfly_metal_decode_runtime {
     uint16_t pipeline_quant_formats;
     bool prefer_dense_mps_linear;
@@ -2051,6 +2054,15 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> prefill_attention_sg8_stride_pipelines[4];
     uint32_t prefill_attention_sg8_stride_keys[4][3];
     uint32_t prefill_attention_sg8_stride_count;
+    // Visible spans of the prompt in prefill (`antfly_prefill_visible_spans`):
+    // the count, then (first, end) pairs of absolute positions. Sliding-window
+    // prefill attention lets a query inside a span see the span's later keys.
+    uint32_t prefill_visible_spans[1u + 2u * ANTFLY_METAL_PREFILL_VISIBLE_SPAN_CAPACITY];
+    // Span-reading variants of the prefill description, keyed as the stride
+    // variants are.
+    id<MTLComputePipelineState> prefill_attention_spans_pipelines[4];
+    uint32_t prefill_attention_spans_keys[4][3];
+    uint32_t prefill_attention_spans_count;
     id<MTLComputePipelineState> prefill_attention_dsplit_hd256_pipeline;
     id<MTLComputePipelineState> prefill_attention_dsplit_hd512_pipeline;
     id<MTLComputePipelineState> prefill_ordered_query_pair_pipeline;
@@ -25143,8 +25155,20 @@ static NSString *antfly_metal_shader_source(void) {
            "// pipeline made without them reads the strides from the parameters.\n"
            "constant uint antfly_prefill_key_row_halves [[function_constant(2)]];\n"
            "constant uint antfly_prefill_value_row_halves [[function_constant(3)]];\n"
+           "// Visible spans, specialized at pipeline creation: a query inside a span\n"
+           "// [first, end) of absolute positions also sees the keys after it up to\n"
+           "// end - 1 (soft tokens of one image attending to each other). The\n"
+           "// sliding window still bounds the keys before the query. `spans` holds\n"
+           "// the span count, then the (first, end) pairs. Without the constant the\n"
+           "// spans buffer is never read and the mask is causal.\n"
+           "constant bool antfly_prefill_visible_spans [[function_constant(4)]];\n"
+           "inline uint antfly_prefill_visible_last(device const uint *spans, uint pos) {\n"
+           "    const uint n = spans[0];\n"
+           "    for (uint i = 0u; i < n; ++i) { const uint first = spans[1u + 2u * i]; const uint end = spans[2u + 2u * i]; if (pos >= first && pos < end) return end - 1u; }\n"
+           "    return pos;\n"
+           "}\n"
            "template<uint HD>\n"
-           "inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
+           "inline void antfly_prefill_attention_sg8(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, device const uint *spans, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
            "    constexpr uint DT = HD / 8u;\n"
            "    constexpr uint SGS = 8u * HD > 448u + 4u * HD ? 8u * HD : 448u + 4u * HD;\n"
            "    const uint h = tg.y; const uint q0 = tg.x * 32u + uint(sg) * 8u;\n"
@@ -25171,7 +25195,11 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;\n"
            "    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);\n"
            "    float m = -INFINITY; float l = 0.0f;\n"
-           "    const uint last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
+           "    const bool spans_on = is_function_constant_defined(antfly_prefill_visible_spans) && antfly_prefill_visible_spans;\n"
+           "    const uint qlast = spans_on ? antfly_prefill_visible_last(spans, qpos) : qpos;\n"
+           "    // A span holding an earlier row of the tile holds its last row too, so\n"
+           "    // the last row's visible end bounds the tile's keys.\n"
+           "    const uint last_pos = spans_on ? antfly_prefill_visible_last(spans, p.query_position_offset + min(q0 + 7u, p.q_len - 1u)) : p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
            "    const uint kv_visible = last_pos >= p.kv_position_offset ? min(p.kv_tokens, last_pos - p.kv_position_offset + 1u) : 0u;\n"
            "    // Sliding window: skip whole chunks before the first query's window.\n"
            "    const uint first_pos = p.query_position_offset + q0;\n"
@@ -25209,7 +25237,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        for (uint c = 0u; c < 8u; ++c) {\n"
            "            const uint ki = kc + col0 + c;\n"
            "            const uint kpos = p.kv_position_offset + ki;\n"
-           "            const bool ok = ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window);\n"
+           "            const bool ok = spans_on ? (ki < p.kv_tokens && kpos <= qlast && (p.sliding_window == 0u || kpos > qpos || qpos - kpos < p.sliding_window)) : (ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window));\n"
            "            e[c] = ok ? ss[row * 32u + col0 + c] * scale : -INFINITY; mx = max(mx, e[c]);\n"
            "        }\n"
            "        mx = max(mx, simd_shuffle_xor(mx, 1)); mx = max(mx, simd_shuffle_xor(mx, 2));\n"
@@ -25258,7 +25286,7 @@ static NSString *antfly_metal_shader_source(void) {
            "// tiles sum through threadgroup memory, every simdgroup runs the same online\n"
            "// softmax on the sum and accumulates P*V over its own slice.\n"
            "template<uint HD>\n"
-           "inline void antfly_prefill_attention_dsplit(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
+           "inline void antfly_prefill_attention_dsplit(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float *output, constant antfly_metal_paged_attention_params &p, device const uint *spans, threadgroup float *scratch, ushort lane, ushort sg, uint2 tg) {\n"
            "    constexpr uint SLICE = HD / 4u;\n"
            "    constexpr uint DT = SLICE / 8u;\n"
            "    const uint h = tg.y; const uint q0 = tg.x * 8u;\n"
@@ -25286,7 +25314,11 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint row = lane / 4u; const uint col0 = (lane % 4u) * 8u;\n"
            "    const uint qpos = p.query_position_offset + min(q0 + row, p.q_len - 1u);\n"
            "    float m = -INFINITY; float l = 0.0f;\n"
-           "    const uint last_pos = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
+           "    const bool spans_on = is_function_constant_defined(antfly_prefill_visible_spans) && antfly_prefill_visible_spans;\n"
+           "    const uint qlast = spans_on ? antfly_prefill_visible_last(spans, qpos) : qpos;\n"
+           "    // A span holding an earlier row of the tile holds its last row too, so\n"
+           "    // the last row's visible end bounds the tile's keys.\n"
+           "    const uint last_pos = spans_on ? antfly_prefill_visible_last(spans, p.query_position_offset + min(q0 + 7u, p.q_len - 1u)) : p.query_position_offset + min(q0 + 7u, p.q_len - 1u);\n"
            "    const uint kv_visible = last_pos >= p.kv_position_offset ? min(p.kv_tokens, last_pos - p.kv_position_offset + 1u) : 0u;\n"
            "    const uint first_pos = p.query_position_offset + q0;\n"
            "    uint kc_start = 0u;\n"
@@ -25323,7 +25355,7 @@ static NSString *antfly_metal_shader_source(void) {
            "        for (uint c = 0u; c < 8u; ++c) {\n"
            "            const uint col = col0 + c; const uint ki = kc + col;\n"
            "            const uint kpos = p.kv_position_offset + ki;\n"
-           "            const bool ok = ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window);\n"
+           "            const bool ok = spans_on ? (ki < p.kv_tokens && kpos <= qlast && (p.sliding_window == 0u || kpos > qpos || qpos - kpos < p.sliding_window)) : (ki < p.kv_tokens && kpos <= qpos && (p.sliding_window == 0u || qpos - kpos < p.sliding_window));\n"
            "            const uint at = row * 32u + col;\n"
            "            const float sc = ((partial[at] + partial[256u + at]) + partial[512u + at]) + partial[768u + at];\n"
            "            e[c] = ok ? sc * scale : -INFINITY; mx = max(mx, e[c]);\n"
@@ -25374,20 +25406,20 @@ static NSString *antfly_metal_shader_source(void) {
            "            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = lr > 0.0f ? so[i] / lr : 0.0f; } }\n"
            "        }\n"
            "    }\n"
-           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end attention.prefill_sg8 family
            // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)
@@ -37980,7 +38012,7 @@ static void antfly_metal_lightonocr3_dispatch_prefill_attention(
 // the specializing call. `strides` is {head_dim, key, value}; NULL leaves
 // the constants undefined and the kernel reads its parameters.
 static id<MTLComputePipelineState> antfly_metal_make_prefill_sg8_pipeline(
-    antfly_metal_decode_runtime *runtime, uint32_t hd, const uint32_t *strides) {
+    antfly_metal_decode_runtime *runtime, uint32_t hd, const uint32_t *strides, bool visible_spans) {
     NSString *name = hd == 64u ? @"antfly_prefill_attention_sg8_hd64" : hd == 96u ? @"antfly_prefill_attention_sg8_hd96"
         : hd == 128u ? @"antfly_prefill_attention_sg8_hd128"
         : hd == 256u ? @"antfly_prefill_attention_dsplit_hd256" : @"antfly_prefill_attention_dsplit_hd512";
@@ -37989,6 +38021,10 @@ static id<MTLComputePipelineState> antfly_metal_make_prefill_sg8_pipeline(
     if (strides != NULL) {
         [values setConstantValue:&strides[1] type:MTLDataTypeUInt atIndex:2];
         [values setConstantValue:&strides[2] type:MTLDataTypeUInt atIndex:3];
+    }
+    if (visible_spans) {
+        const bool on = true;
+        [values setConstantValue:&on type:MTLDataTypeBool atIndex:4];
     }
     id<MTLFunction> function = [runtime->precise_library newFunctionWithName:name constantValues:values error:&error];
     id<MTLComputePipelineState> pipeline = function == nil ? nil : [runtime->device newComputePipelineStateWithFunction:function error:&error];
@@ -38035,15 +38071,69 @@ static id<MTLComputePipelineState> antfly_metal_prefill_sg8_pipeline(
         if (stride_constants && !known && runtime->prefill_attention_sg8_stride_count < 4u) {
             const uint32_t i = runtime->prefill_attention_sg8_stride_count++;
             memcpy(runtime->prefill_attention_sg8_stride_keys[i], key, sizeof(key));
-            runtime->prefill_attention_sg8_stride_pipelines[i] = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, key);
+            runtime->prefill_attention_sg8_stride_pipelines[i] = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, key, false);
             if (runtime->prefill_attention_sg8_stride_pipelines[i] != nil) return runtime->prefill_attention_sg8_stride_pipelines[i];
         }
     }
     id<MTLComputePipelineState> __strong *slot = hd == 64u ? &runtime->prefill_attention_sg8_hd64_pipeline
         : hd == 96u ? &runtime->prefill_attention_sg8_hd96_pipeline : hd == 128u ? &runtime->prefill_attention_sg8_hd128_pipeline
         : hd == 256u ? &runtime->prefill_attention_dsplit_hd256_pipeline : &runtime->prefill_attention_dsplit_hd512_pipeline;
-    if (*slot == nil) *slot = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, NULL);
+    if (*slot == nil) *slot = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, NULL, false);
     return *slot;
+}
+
+// Whether a prefill attention encode must read the runtime's visible spans:
+// a sliding-window layer, several query rows and spans set. Such an encode
+// takes the span-reading prefill description or fails; no other kernel
+// applies the spans.
+static bool antfly_metal_prefill_spans_apply(const antfly_metal_decode_runtime *runtime, size_t sliding_window, size_t q_len) {
+    return runtime->prefill_visible_spans[0] != 0u && sliding_window != 0u && q_len > 1u;
+}
+
+static size_t antfly_metal_prefill_spans_bytes(const antfly_metal_decode_runtime *runtime) {
+    return (1u + 2u * (size_t)runtime->prefill_visible_spans[0]) * sizeof(uint32_t);
+}
+
+// The span-reading prefill description for these parameters, specialized
+// with the K/V row strides when they are even, as the causal one is. Nil
+// when the description does not take the shape.
+static id<MTLComputePipelineState> antfly_metal_prefill_spans_pipeline(
+    antfly_metal_decode_runtime *runtime,
+    const antfly_metal_paged_attention_params *params,
+    float softcap,
+    const float *sinks
+) {
+    if (params->format != 3u || (params->contiguous_blocks == 0u && (params->page_size == 0u || params->page_size % 8u != 0u)) ||
+        softcap != 0.0f || sinks != NULL || params->num_kv_heads == 0u || params->num_heads % params->num_kv_heads != 0u ||
+        (params->head_dim != 64u && params->head_dim != 96u && params->head_dim != 128u &&
+         params->head_dim != 256u && params->head_dim != 512u)) return nil;
+    const uint32_t hd = params->head_dim;
+    const bool even = params->key_row_bytes % 2u == 0u;
+    const uint32_t key[3] = { hd, even ? params->key_row_bytes / 2u : 0u, even ? params->v_row_stride : 0u };
+    for (uint32_t i = 0; i < runtime->prefill_attention_spans_count; i++) {
+        const uint32_t *have = runtime->prefill_attention_spans_keys[i];
+        if (have[0] == key[0] && have[1] == key[1] && have[2] == key[2]) return runtime->prefill_attention_spans_pipelines[i];
+    }
+    id<MTLComputePipelineState> pipeline = antfly_metal_make_prefill_sg8_pipeline(runtime, hd, even ? key : NULL, true);
+    if (pipeline != nil && runtime->prefill_attention_spans_count < 4u) {
+        const uint32_t i = runtime->prefill_attention_spans_count++;
+        memcpy(runtime->prefill_attention_spans_keys[i], key, sizeof(key));
+        runtime->prefill_attention_spans_pipelines[i] = pipeline;
+    }
+    return pipeline;
+}
+
+int antfly_metal_decode_runtime_set_prefill_visible_spans(
+    antfly_metal_decode_runtime *runtime, const uint32_t *pairs, size_t span_count) {
+    if (runtime == NULL) return -1;
+    if (span_count > ANTFLY_METAL_PREFILL_VISIBLE_SPAN_CAPACITY || (span_count != 0u && pairs == NULL)) return -2;
+    for (size_t i = 0; i < span_count; i++) {
+        if (pairs[2u * i] >= pairs[2u * i + 1u]) return -3;
+        if (i > 0 && pairs[2u * i] < pairs[2u * i - 1u]) return -3;
+    }
+    if (span_count != 0u) memcpy(runtime->prefill_visible_spans + 1u, pairs, span_count * 2u * sizeof(uint32_t));
+    runtime->prefill_visible_spans[0] = (uint32_t)span_count;
+    return 0;
 }
 
 static size_t antfly_metal_prefill_sg8_memory_bytes(size_t head_dim) {
@@ -39307,6 +39397,9 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         .softcap = softcap,
         .swa_scan_clamp = runtime->swa_scan_clamp_enabled ? 1u : 0u,
     };
+    const bool use_spans = antfly_metal_prefill_spans_apply(runtime, sliding_window, q_len);
+    id<MTLComputePipelineState> spans_pipeline = use_spans ? antfly_metal_prefill_spans_pipeline(runtime, &params, softcap, sinks) : nil;
+    if (use_spans && spans_pipeline == nil) return failure_code;
     const float zero_sink = 0.0f;
     const size_t block_table_bytes = needed_blocks * sizeof(uint32_t);
     const size_t sinks_bytes = sinks != NULL ? num_heads * sizeof(float) : sizeof(zero_sink);
@@ -39324,7 +39417,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     antfly_metal_decode_gqa_split_launch split_launch = {0};
     id<MTLBuffer> decode_gqa_split_scratch_buffer = nil;
     bool decode_gqa_split_strict_failure = false;
-    const bool use_decode_gqa_split = antfly_metal_decode_gqa_split_eligible(
+    const bool use_decode_gqa_split = !use_spans && antfly_metal_decode_gqa_split_eligible(
         runtime,
         runtime,
         format,
@@ -39360,8 +39453,8 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
         return failure_code;
     }
 
-    const bool use_lightonocr3_prefill = antfly_metal_lightonocr3_prefill_attention_mpp_eligible(runtime, &params);
-    const bool use_ordered_query_pair = !use_decode_gqa_split && !use_lightonocr3_prefill &&
+    const bool use_lightonocr3_prefill = !use_spans && antfly_metal_lightonocr3_prefill_attention_mpp_eligible(runtime, &params);
+    const bool use_ordered_query_pair = !use_spans && !use_decode_gqa_split && !use_lightonocr3_prefill &&
         antfly_metal_use_prefill_ordered_query_pair(runtime, &params);
     id<MTLComputePipelineState> decode_1x_pipeline = runtime->attention_1x_generated_pipeline != nil
         ? runtime->attention_1x_generated_pipeline
@@ -39415,9 +39508,10 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     }
     // The prefill-attention description serves every head width it covers,
     // ahead of the generated flash kernels and the compat kernel.
-    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
         !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
-        ? antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks) : nil;
+        ? (use_spans ? spans_pipeline : antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks)) : nil;
+    if (use_spans && prefill_sg8_pipeline == nil) return failure_code;
     if (prefill_sg8_pipeline != nil) prefill_sg_pipeline = prefill_sg8_pipeline;
     const bool decode_1x_shape = !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
         format == 3u &&
@@ -39464,8 +39558,13 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     }
     [encoder setBuffer:(use_decode_gqa_split ? decode_gqa_split_scratch_buffer : output_buffer) offset:(use_decode_gqa_split ? 0u : output_offset) atIndex:5];
     [encoder setBytes:&params length:sizeof(params) atIndex:6];
-    if (!use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg && !use_decode_1x) {
+    if (use_spans) {
+        [encoder setBytes:runtime->prefill_visible_spans length:antfly_metal_prefill_spans_bytes(runtime) atIndex:7];
+    } else if (!use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg && !use_decode_1x) {
         [encoder setBytes:&params.kv_position_offset length:sizeof(params.kv_position_offset) atIndex:7];
+    } else if (prefill_sg8_pipeline != nil) {
+        const uint32_t no_spans = 0u;
+        [encoder setBytes:&no_spans length:sizeof(no_spans) atIndex:7];
     }
     if (use_lightonocr3_prefill) {
         antfly_metal_lightonocr3_dispatch_prefill_attention(runtime, encoder, &params);
@@ -43729,6 +43828,8 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->prefill_attention_sg8_hd128_pipeline = nil;
     runtime->prefill_attention_sg8_hd96_pipeline = nil;
     for (uint32_t i = 0; i < 4u; i++) runtime->prefill_attention_sg8_stride_pipelines[i] = nil;
+    for (uint32_t i = 0; i < 4u; i++) runtime->prefill_attention_spans_pipelines[i] = nil;
+    runtime->prefill_attention_spans_count = 0u;
     runtime->prefill_attention_sg8_stride_count = 0;
     runtime->prefill_ordered_query_pair_pipeline = nil;
     runtime->resident_packed_norm_pipeline = nil;
@@ -79817,6 +79918,9 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         .swa_scan_clamp = !has_explicit_positions && runtime->swa_scan_clamp_enabled ? 1u : 0u,
         .has_explicit_positions = has_explicit_positions ? 1u : 0u,
     };
+    const bool use_spans = antfly_metal_prefill_spans_apply(frame_runtime, sliding_window, q_len);
+    id<MTLComputePipelineState> spans_pipeline = use_spans ? antfly_metal_prefill_spans_pipeline(runtime, &params, softcap, sinks) : nil;
+    if (use_spans && (has_explicit_positions || spans_pipeline == nil)) return -16;
     const float zero_sink = 0.0f;
     const uint32_t zero_position = 0u;
     const size_t block_table_bytes = needed_blocks * sizeof(uint32_t);
@@ -79846,7 +79950,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     antfly_metal_decode_gqa_split_launch split_launch = {0};
     id<MTLBuffer> decode_gqa_split_scratch_buffer = nil;
     bool decode_gqa_split_strict_failure = false;
-    const bool use_decode_gqa_split = !has_explicit_positions && antfly_metal_decode_gqa_split_eligible(
+    const bool use_decode_gqa_split = !use_spans && !has_explicit_positions && antfly_metal_decode_gqa_split_eligible(
         runtime,
         frame_runtime,
         format,
@@ -79939,8 +80043,8 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     {
         return -15;
     }
-    const bool use_lightonocr3_prefill = antfly_metal_lightonocr3_prefill_attention_mpp_eligible(runtime, &params);
-    const bool use_ordered_query_pair = !use_decode_gqa_split && !use_lightonocr3_prefill &&
+    const bool use_lightonocr3_prefill = !use_spans && antfly_metal_lightonocr3_prefill_attention_mpp_eligible(runtime, &params);
+    const bool use_ordered_query_pair = !use_spans && !use_decode_gqa_split && !use_lightonocr3_prefill &&
         antfly_metal_use_prefill_ordered_query_pair(runtime, &params);
     id<MTLComputePipelineState> decode_1x_pipeline = runtime->attention_1x_generated_pipeline != nil
         ? runtime->attention_1x_generated_pipeline
@@ -79994,9 +80098,10 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     }
     // The prefill-attention description serves every head width it covers,
     // ahead of the generated flash kernels and the compat kernel.
-    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
+    id<MTLComputePipelineState> prefill_sg8_pipeline = (use_spans || use_prefill_sg || use_prefill_hd512 || q_len >= 8u) &&
         !use_decode_gqa_split && !use_ordered_query_pair && !use_lightonocr3_prefill
-        ? antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks) : nil;
+        ? (use_spans ? spans_pipeline : antfly_metal_prefill_sg8_pipeline(runtime, &params, softcap, sinks)) : nil;
+    if (use_spans && prefill_sg8_pipeline == nil) return -16;
     if (prefill_sg8_pipeline != nil) prefill_sg_pipeline = prefill_sg8_pipeline;
     const bool decode_1x_shape = !has_explicit_positions && !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
         format == 3u &&
@@ -80042,6 +80147,8 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     [encoder setBytes:&params length:sizeof(params) atIndex:6];
     if (has_explicit_positions) {
         [encoder setBuffer:key_positions_buffer offset:0 atIndex:7];
+    } else if (use_spans) {
+        [encoder setBytes:frame_runtime->prefill_visible_spans length:antfly_metal_prefill_spans_bytes(frame_runtime) atIndex:7];
     } else {
         [encoder setBytes:&zero_position length:sizeof(zero_position) atIndex:7];
     }
@@ -83282,6 +83389,7 @@ int antfly_metal_decode_runtime_reset_state(antfly_metal_decode_runtime *runtime
         antfly_metal_decode_runtime_wait_frame(runtime) != 0) return -2;
     if (runtime->active_frame_cb != nil &&
         antfly_metal_decode_runtime_cancel_frame(runtime) != 0) return -3;
+    runtime->prefill_visible_spans[0] = 0u;
     antfly_metal_decode_runtime_drain_reuse_pool(runtime, 0);
     runtime->attention_span_slot_tokens[0] = 0;
     runtime->attention_span_slot_key_row_bytes[0] = 0;
