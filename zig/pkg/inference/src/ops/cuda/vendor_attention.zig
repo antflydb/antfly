@@ -30,8 +30,10 @@
 //!
 //! The products accumulate in another order than the kernel, so outputs are
 //! not bit-identical to it: `ANTFLY_CUDA_VENDOR_ATTENTION=1` opts in.
-//! Under a CUDA graph capture it declines with an error, so a plan frame
-//! that reaches it reruns the segment unframed.
+//! It runs inside a plan's CUDA graph frame too: the score scratch comes
+//! from the planned arena and the handle's workspace exists from the
+//! unframed first forward; anything the capture refuses fails the frame,
+//! which then reruns unframed.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
@@ -84,7 +86,6 @@ pub fn run(
     if (mask) |values| {
         if (!prefixLengths(values, batch, seq_len, lengths)) return false;
     } else @memset(lengths, seq_len);
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeVendorAttention;
 
     const hidden = num_heads * head_dim;
     const sequence_elements = seq_len * hidden;
