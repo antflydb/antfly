@@ -174,3 +174,66 @@ test "S3 strong ETag pinning rejects weak validators and malformed ranges" {
     try std.testing.expectError(error.InvalidRemoteRange, input.read(2, 4));
     try std.testing.expectEqual(@as(usize, 0), input.retained_bytes);
 }
+
+const azure_version = "2026-01-02T03:04:05.0678901Z";
+test "Azure authenticated media ranges pin a blob version or strong ETag over HTTP" {
+    const httpx = @import("httpx");
+    const Verify = struct {
+        fn common(request: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("bytes=2-5", request.header("Range").?);
+            try std.testing.expect(std.mem.startsWith(u8, request.header("Authorization").?, "SharedKey acct:"));
+        }
+        fn version(request: httpx.testing_mod.RequestInfo) !void {
+            try common(request);
+            try std.testing.expectEqualStrings("versionid=2026-01-02T03%3A04%3A05.0678901Z", request.query);
+        }
+        fn etag(request: httpx.testing_mod.RequestInfo) !void {
+            try common(request);
+            try std.testing.expectEqualStrings("", request.query);
+            try std.testing.expectEqualStrings("\"0x9\"", request.header("If-Match").?);
+        }
+    };
+    const Case = struct { pin: []const u8, kind: media.remote.VersionKind, served: ?[]const u8 = azure_version, etag: []const u8 = "\"0x9\"", expected: ?anyerror = null };
+    for ([_]Case{
+        .{ .pin = azure_version, .kind = .azure_version_id },
+        .{ .pin = "\"0x9\"", .kind = .strong_etag },
+        .{ .pin = azure_version, .kind = .azure_version_id, .served = "2026-01-03T00:00:00.0000000Z", .expected = error.SourceVersionChanged },
+        .{ .pin = azure_version, .kind = .azure_version_id, .served = null, .expected = error.InvalidAzureResponse },
+        .{ .pin = "\"0x9\"", .kind = .strong_etag, .etag = "\"0xA\"", .expected = error.SourceVersionChanged },
+    }) |case| {
+        const headers = [_]httpx.testing_mod.HeaderPair{ .{ .name = "Content-Range", .value = "bytes 2-5/16" }, .{ .name = "ETag", .value = case.etag }, .{ .name = "x-ms-version-id", .value = case.served orelse "" } };
+        var server = try httpx.testing_mod.TestServer.start(alloc, std.testing.io, &.{.{
+            .path = "/box/folder/key",
+            .assert_request = if (case.kind == .strong_etag) Verify.etag else Verify.version,
+            .respond = .{ .status = 206, .headers = headers[0..if (case.served == null) 2 else 3], .body = "cdef" },
+        }});
+        defer server.deinit();
+        const adapter = try Adapter.createAzure(alloc, .{
+            .account = try alloc.dupe(u8, "acct"),
+            .endpoint = try alloc.dupe(u8, server.baseUrl()),
+            .auth = .{ .shared_key = try alloc.dupe(u8, "fixture-key") },
+            .io = std.testing.io,
+        }, "box", "folder/key", case.pin, case.kind, 16);
+        defer adapter.destroy();
+        var serving = try std.testing.io.concurrent(httpx.testing_mod.TestServer.handleOne, .{&server});
+        defer _ = serving.cancel(std.testing.io) catch {};
+        var input = media.source.Source{ .allocator = alloc, .identity = "azure-test", .storage = .{ .range = try adapter.range() } };
+        if (case.expected) |expected| {
+            try std.testing.expectError(expected, input.read(2, 4));
+        } else {
+            var lease = try input.read(2, 4);
+            defer lease.deinit();
+            try std.testing.expectEqualStrings("cdef", lease.bytes);
+        }
+        try serving.await(std.testing.io);
+    }
+}
+
+test "Azure media adapter rejects foreign and malformed version pins before owning its config" {
+    var cfg = store.azure.Config{ .account = try alloc.dupe(u8, "acct"), .endpoint = try alloc.dupe(u8, "https://acct.blob.core.windows.net") };
+    defer cfg.deinit(alloc);
+    for ([_]media.remote.VersionKind{ .s3_version_id, .gcs_generation }) |kind|
+        try std.testing.expectError(error.InvalidObjectProvider, Adapter.createAzure(alloc, cfg, "box", "key", "1", kind, 16));
+    for ([_][]const u8{ "", "null", "2026-01-02", azure_version ++ "&x=1Z" }) |pin|
+        try std.testing.expectError(error.ImmutableVersionRequired, Adapter.createAzure(alloc, cfg, "box", "key", pin, .azure_version_id, 16));
+}

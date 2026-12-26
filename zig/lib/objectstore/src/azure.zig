@@ -456,6 +456,8 @@ pub const TransportResponse = struct {
     server_date: ?[]u8 = null,
     content_length: ?u64 = null,
     content_range: ?types.ContentRange = null,
+    /// Only account and Data Lake file system properties report this.
+    hierarchical_namespace: ?bool = null,
 
     pub fn deinit(self: *TransportResponse, alloc: Allocator) void {
         alloc.free(self.body);
@@ -481,13 +483,17 @@ pub const TransportRequest = struct {
 };
 const RequestFn = *const fn (?*anyopaque, Allocator, TransportRequest) anyerror!TransportResponse;
 
+/// Azure Storage has no hybrid key exchange, so the common default would refuse
+/// every connection. `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` can require it.
+pub const default_tls_key_exchange: httpx.tls.KeyExchangePolicy = .prefer_hybrid;
+
 const HttpxTransport = struct {
     alloc: Allocator,
     io_impl: ?*std.Io.Threaded,
     client: httpx.Client,
 
     fn init(alloc: Allocator, cfg: Config) !HttpxTransport {
-        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config, &.{cfg.endpoint});
+        var client_config = try @import("storage_tls.zig").forEndpoints("AZURE_BLOB", cfg.http_client_config orelse .{ .tls_key_exchange = default_tls_key_exchange }, &.{cfg.endpoint});
         const io_impl: ?*std.Io.Threaded = if (cfg.io == null) blk: {
             const owned = try alloc.create(std.Io.Threaded);
             owned.* = std.Io.Threaded.init(alloc, .{});
@@ -551,6 +557,10 @@ const HttpxTransport = struct {
         };
         if (response.headers.get(if (partial) "x-ms-blob-content-md5" else "Content-MD5")) |value| result.content_md5 = try alloc.dupe(u8, value);
         if (response.headers.get("Content-Length")) |value| result.content_length = std.fmt.parseInt(u64, value, 10) catch null;
+        for ([_][]const u8{ "x-ms-namespace-enabled", "x-ms-is-hns-enabled" }) |name| if (response.headers.get(name)) |value| {
+            if (std.ascii.eqlIgnoreCase(value, "true")) result.hierarchical_namespace = true;
+            if (std.ascii.eqlIgnoreCase(value, "false")) result.hierarchical_namespace = false;
+        };
         if (partial) if (response.headers.get("Content-Range")) |value| {
             result.content_range = try types.ContentRange.parse(value);
         };
@@ -573,6 +583,8 @@ const Request = struct {
     content_type: ?[]const u8 = null,
     limit: ?usize = control_response_limit,
     cancellation: ?types.CancellationToken = null,
+    /// Another service of the same account, with the same base path.
+    endpoint: ?[]const u8 = null,
 };
 
 pub const Client = struct {
@@ -647,7 +659,7 @@ pub const Client = struct {
         else
             try std.fmt.allocPrint(arena, "/{s}", .{container});
         var url: std.ArrayList(u8) = .empty;
-        try url.print(arena, "{s}{s}", .{ self.cfg.endpoint, path });
+        try url.print(arena, "{s}{s}", .{ req.endpoint orelse self.cfg.endpoint, path });
         for (req.query, 0..) |pair, index| try url.print(arena, "{c}{s}={s}", .{ @as(u8, if (index == 0) '?' else '&'), pair[0], try percentEncodeAlloc(arena, pair[1], false) });
 
         var headers: std.ArrayList(HeaderPair) = .empty;
@@ -962,16 +974,19 @@ pub const Client = struct {
     }
 
     fn metadataAlloc(alloc: Allocator, bucket: []const u8, key: []const u8, requested_version: ?[]const u8, response: *const TransportResponse, content_length: u64) !types.ObjectMetadata {
-        if (requested_version) |expected| if (response.version_id) |actual| {
+        // A server that ignores `versionid` answers with the current blob, so a
+        // pinned read needs the response to name its version.
+        if (requested_version) |expected| {
+            const actual = response.version_id orelse return error.InvalidAzureResponse;
             if (!std.mem.eql(u8, expected, actual)) return error.PreconditionFailed;
-        };
+        }
         const owned_bucket = try alloc.dupe(u8, bucket);
         errdefer alloc.free(owned_bucket);
         const owned_key = try alloc.dupe(u8, key);
         errdefer alloc.free(owned_key);
         const etag = if (response.etag) |value| try alloc.dupe(u8, stripQuotes(value)) else null;
         errdefer if (etag) |value| alloc.free(value);
-        const version_id = if (response.version_id orelse requested_version) |value| try alloc.dupe(u8, value) else null;
+        const version_id = if (response.version_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (version_id) |value| alloc.free(value);
         const content_type = if (response.content_type) |value| try alloc.dupe(u8, value) else null;
         errdefer if (content_type) |value| alloc.free(value);
@@ -1076,6 +1091,101 @@ pub const Client = struct {
         };
     }
 
+    /// The cursor's first byte is the listing phase: versions and snapshots,
+    /// snapshots alone where versioning does not exist, then paths which a
+    /// hierarchical namespace soft-deleted, which only `showonly` reports.
+    /// Azure keeps listing retained copies after soft delete is disabled.
+    fn listStoredCopies(self: *Client, alloc: Allocator, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
+        var phase: u8 = 'v';
+        var marker: []const u8 = "";
+        if (opts.continuation_token) |token| {
+            if (token.len == 0) return error.InvalidContinuationToken;
+            phase = token[0];
+            marker = token[1..];
+        }
+        while (true) {
+            var buffer: [6]QueryPair = undefined;
+            var query: std.ArrayList(QueryPair) = .initBuffer(&buffer);
+            var limit_buffer: [16]u8 = undefined;
+            query.appendSliceAssumeCapacity(&.{
+                .{ "restype", "container" },
+                .{ "comp", "list" },
+                .{ "maxresults", try std.fmt.bufPrint(&limit_buffer, "{d}", .{@min(opts.max_keys, max_list_results)}) },
+                switch (phase) {
+                    'v' => .{ "include", "snapshots,versions,deleted" },
+                    'h' => .{ "include", "snapshots" },
+                    's', 'd' => .{ "showonly", "deleted" },
+                    else => return error.InvalidContinuationToken,
+                },
+            });
+            if (opts.prefix.len != 0) query.appendAssumeCapacity(.{ "prefix", opts.prefix });
+            if (marker.len != 0) query.appendAssumeCapacity(.{ "marker", marker });
+            var response = try self.perform(alloc, .{ .method = .GET, .bucket = bucket, .query = query.items, .limit = listing_response_limit, .cancellation = opts.cancellation });
+            defer response.deinit(alloc);
+            if (response.status != 200) {
+                if (phase == 'v' and marker.len == 0 and (response.status == 400 or response.status == 409) and
+                    (response.hasCode("FeatureNotYetSupportedForHierarchicalNamespaceAccounts") or try self.hierarchicalNamespace(alloc, bucket, opts.cancellation)))
+                {
+                    phase = 'h';
+                    marker = "";
+                    continue;
+                }
+                // A hierarchical account has no other listing of deleted paths.
+                if (phase == 'd' and marker.len == 0 and (response.status == 400 or response.status == 409))
+                    return error.AzureDeletedListingUnavailable;
+                // Flat accounts reject `showonly`; `deleted` above covered them.
+                if (phase == 's' and marker.len == 0 and (response.status == 400 or response.status == 409))
+                    return .{ .entries = try alloc.alloc(types.StoredCopy, 0) };
+                return statusError(&response);
+            }
+            return parseStoredCopiesAlloc(alloc, response.body, phase);
+        }
+    }
+
+    /// The Data Lake endpoint answers with ordinary container read access.
+    /// Account properties need a permission that data roles lack, but also work
+    /// where only the Blob endpoint is reachable.
+    fn hierarchicalNamespace(self: *Client, alloc: Allocator, bucket: []const u8, cancellation: ?types.CancellationToken) !bool {
+        if (endpointAuthority(self.cfg.endpoint)) |authority| {
+            const endpoint = try std.fmt.allocPrint(alloc, "https://{s}.dfs.{s}", .{ authority.account, authority.cloud_suffix });
+            defer alloc.free(endpoint);
+            if (self.perform(alloc, .{ .method = .HEAD, .bucket = bucket, .query = &.{.{ "resource", "filesystem" }}, .endpoint = endpoint, .cancellation = cancellation })) |value| {
+                var response = value;
+                defer response.deinit(alloc);
+                if (response.status == 200) if (response.hierarchical_namespace) |enabled| return enabled;
+            } else |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                // A private network may expose the Blob endpoint only.
+                else => {},
+            }
+        }
+        var response = try self.perform(alloc, .{ .method = .HEAD, .bucket = bucket, .query = &.{ .{ "restype", "account" }, .{ "comp", "properties" } }, .cancellation = cancellation });
+        defer response.deinit(alloc);
+        if (response.status == 200) if (response.hierarchical_namespace) |enabled| return enabled;
+        return error.AzureNamespaceKindUnavailable;
+    }
+
+    fn deleteStoredCopy(self: *Client, bucket: []const u8, copy: types.StoredCopy, cancellation: ?types.CancellationToken) !void {
+        try validateKey(copy.key);
+        if (copy.kind != .current and copy.id.len == 0) return error.InvalidArgument;
+        var response = try self.perform(self.alloc, .{
+            .method = .DELETE,
+            .bucket = bucket,
+            .key = copy.key,
+            // Azure does not delete a current version by its ID.
+            .query = switch (copy.kind) {
+                .current => &.{},
+                .version => &.{.{ "versionid", copy.id }},
+                .snapshot => &.{.{ "snapshot", copy.id }},
+                .delete_marker, .retained => return error.InvalidArgument,
+            },
+            .headers = if (copy.kind == .current) &.{.{ "x-ms-delete-snapshots", "include" }} else &.{},
+            .cancellation = cancellation,
+        });
+        defer response.deinit(self.alloc);
+        if (response.status != 202) return statusError(&response);
+    }
+
     fn providerTime(self: *Client, alloc: Allocator, bucket: []const u8, cancellation: ?types.CancellationToken) !?u64 {
         var response = try self.perform(alloc, .{ .method = .HEAD, .bucket = bucket, .query = &.{.{ "restype", "container" }}, .cancellation = cancellation });
         defer response.deinit(alloc);
@@ -1098,7 +1208,8 @@ pub const Client = struct {
     // Object-version inventory is deliberately unsupported: Azure refuses to
     // delete the current version by ID, so the shared contract's exact-version
     // physical deletion cannot be honored. Collectors delete current names and
-    // the account's lifecycle policy expires previous versions.
+    // the account's lifecycle policy expires previous versions. Callers which
+    // must empty a prefix use `list_stored_copies` and `delete_stored_copy`.
     const vtable: client_mod.Client.VTable = .{
         .provider_time = erasedProviderTime,
         .deinit = erasedDeinit,
@@ -1112,6 +1223,8 @@ pub const Client = struct {
         .stat_object_with_options = erasedStatObjectWithOptions,
         .delete_object = erasedDeleteObject,
         .list_objects = erasedListObjects,
+        .list_stored_copies = erasedListStoredCopies,
+        .delete_stored_copy = erasedDeleteStoredCopy,
     };
 
     fn from(ptr: *anyopaque) *Client {
@@ -1150,6 +1263,12 @@ pub const Client = struct {
     }
     fn erasedDeleteObject(ptr: *anyopaque, bucket: []const u8, key: []const u8, opts: types.DeleteOptions) !void {
         return from(ptr).deleteObject(bucket, key, opts);
+    }
+    fn erasedListStoredCopies(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
+        return from(ptr).listStoredCopies(alloc, bucket, opts);
+    }
+    fn erasedDeleteStoredCopy(ptr: *anyopaque, bucket: []const u8, copy: types.StoredCopy, cancellation: ?types.CancellationToken) !void {
+        return from(ptr).deleteStoredCopy(bucket, copy, cancellation);
     }
     fn erasedListObjects(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, opts: types.ListOptions) !types.ListResult {
         return from(ptr).listObjects(alloc, bucket, opts);
@@ -1397,6 +1516,52 @@ fn parseListAlloc(alloc: Allocator, xml: []const u8) !types.ListResult {
     return .{ .entries = owned_entries, .common_prefixes = try prefixes.toOwnedSlice(alloc), .next_continuation_token = next };
 }
 
+fn parseStoredCopiesAlloc(alloc: Allocator, xml: []const u8, phase: u8) !types.ListStoredCopiesResult {
+    if (std.mem.indexOf(u8, xml, "</EnumerationResults>") == null) return error.InvalidAzureResponse;
+    var entries: std.ArrayList(types.StoredCopy) = .empty;
+    errdefer {
+        for (entries.items) |*entry| entry.deinit(alloc);
+        entries.deinit(alloc);
+    }
+    var cursor: usize = 0;
+    // Directories count: they keep a hierarchical prefix from being empty.
+    while (try findElement(xml, "Blob", cursor)) |blob| {
+        cursor = blob.end;
+        const snapshot = try findElement(blob.inner, "Snapshot", 0);
+        const version = try findElement(blob.inner, "VersionId", 0);
+        const kind: types.StoredCopy.Kind = if (phase == 's' or phase == 'd' or try elementIsTrue(blob.inner, "Deleted"))
+            .retained
+        else if (snapshot != null)
+            .snapshot
+        else if (version == null or try elementIsTrue(blob.inner, "IsCurrentVersion"))
+            .current
+        else
+            .version;
+        const key = try nameAlloc(alloc, blob.inner);
+        errdefer alloc.free(key);
+        const id = try xmlTextAlloc(alloc, if (snapshot orelse version) |value| value.inner else "");
+        errdefer alloc.free(id);
+        if (kind != .retained and kind != .current and id.len == 0) return error.InvalidAzureResponse;
+        try entries.append(alloc, .{ .key = key, .id = id, .kind = kind });
+    }
+    const marker = if (try findElement(xml, "NextMarker", 0)) |value| try xmlTextAlloc(alloc, value.inner) else try alloc.alloc(u8, 0);
+    defer alloc.free(marker);
+    const next: ?[]u8 = if (marker.len != 0)
+        try std.fmt.allocPrint(alloc, "{c}{s}", .{ phase, marker })
+    else switch (phase) {
+        'v' => try alloc.dupe(u8, "s"),
+        'h' => try alloc.dupe(u8, "d"),
+        else => null,
+    };
+    errdefer if (next) |value| alloc.free(value);
+    return .{ .entries = try entries.toOwnedSlice(alloc), .next_continuation_token = next };
+}
+
+fn elementIsTrue(xml: []const u8, comptime name: []const u8) !bool {
+    const value = try findElement(xml, name, 0) orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value.inner, &std.ascii.whitespace), "true");
+}
+
 const FakeStep = struct {
     method: HttpMethod,
     url: []const u8,
@@ -1411,6 +1576,7 @@ const FakeStep = struct {
     error_code: ?[]const u8 = null,
     content_length: ?u64 = null,
     content_range: ?types.ContentRange = null,
+    hierarchical_namespace: ?bool = null,
 };
 
 const FakeTransport = struct {
@@ -1434,7 +1600,7 @@ const FakeTransport = struct {
         }
         if (step.absent_header) |name| for (req.headers) |actual| try std.testing.expect(!std.ascii.eqlIgnoreCase(name, actual[0]));
         if (step.body) |body| try std.testing.expectEqualStrings(body, req.body.?);
-        var response = TransportResponse{ .status = step.status, .body = try alloc.dupe(u8, step.response_body), .content_length = step.content_length, .content_range = step.content_range };
+        var response = TransportResponse{ .status = step.status, .body = try alloc.dupe(u8, step.response_body), .content_length = step.content_length, .content_range = step.content_range, .hierarchical_namespace = step.hierarchical_namespace };
         errdefer response.deinit(alloc);
         inline for (.{ "etag", "version_id", "content_md5", "error_code" }) |name| {
             if (@field(step, name)) |value| @field(response, name) = try alloc.dupe(u8, value);
@@ -1462,6 +1628,18 @@ test "azure blob transport enforces the configured TLS minimum before opening a 
     alloc.free(cfg.endpoint);
     cfg.endpoint = plain;
     try std.testing.expectError(error.StorageTlsRequired, Client.init(alloc, cfg));
+}
+
+test "azure blob transport accepts classical key exchange unless a minimum forbids it" {
+    const alloc = std.testing.allocator;
+    const minimum = @import("antfly_platform").env.getenvSlice("ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE");
+    if (minimum != null or @import("antfly_platform").env.getenvSlice("ANTFLY_AZURE_BLOB_TLS_CA_FILE") != null) return error.SkipZigTest;
+    var client = try Client.init(alloc, try testConfig(alloc));
+    defer client.deinit();
+    try std.testing.expectEqual(.prefer_hybrid, client.owned_httpx.?.client.config.tls_key_exchange);
+    const storage_tls = @import("storage_tls.zig");
+    const strict = try storage_tls.configure(.{ .tls_key_exchange = default_tls_key_exchange }, true, "require_hybrid", null);
+    try std.testing.expectEqual(.require_hybrid, strict.tls_key_exchange);
 }
 
 test "azure bucket authorities pin the storage account and a Microsoft host" {
@@ -1916,8 +2094,18 @@ test "azure client round-trips against env-configured account" {
 
     try std.testing.expectError(error.PreconditionFailed, client.deleteObject(bucket, key, .{ .if_match_etag = created.etag.? }));
     try client.deleteObject(bucket, key, .{ .if_match_etag = replaced.etag.? });
-    try client.deleteObject(bucket, large, .{});
     try std.testing.expectError(error.FileNotFound, client.getObject(bucket, key, .{}));
+
+    // Purge also removes a snapshot, which plain listing does not show.
+    var snapshot = try azure.perform(a, .{ .method = .PUT, .bucket = bucket, .key = large, .query = &.{.{ "comp", "snapshot" }}, .body = "" });
+    defer snapshot.deinit(a);
+    try std.testing.expectEqual(@as(u16, 201), snapshot.status);
+    var copies = try client.listStoredCopies(bucket, .{ .prefix = prefix });
+    defer copies.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), copies.entries.len);
+    try @import("purge.zig").prefix(a, &client, bucket, prefix, .{ .max_keys = 1 }, null);
+    try std.testing.expectError(error.FileNotFound, client.getObject(bucket, large, .{}));
+    try std.testing.expectError(error.FileNotFound, @import("purge.zig").prefix(a, &client, "antfly-missing-container", prefix, .{}, null));
 }
 
 test "azure long error pages keep their status" {
@@ -1949,4 +2137,138 @@ test "azure long error pages keep their status" {
         provider.owned_httpx.?.client.config.retry_policy.max_retries = 0;
         try std.testing.expectError(case[1], client.getObject("bucket", "small", .{ .skip_metadata_probe = true, .max_response_bytes = 1 }));
     }
+}
+
+fn copyBody(comptime blobs: []const []const u8, comptime next: []const u8) []const u8 {
+    comptime var body: []const u8 = "";
+    inline for (blobs) |blob| body = body ++ "<Blob>" ++ blob ++ "<Properties><Content-Length>1</Content-Length></Properties></Blob>";
+    return "<EnumerationResults><Blobs>" ++ body ++ "</Blobs><NextMarker>" ++ next ++ "</NextMarker></EnumerationResults>";
+}
+
+const box_url = "https://acct.blob.core.windows.net/box";
+const box_list = box_url ++ "?restype=container&comp=list&maxresults=1000";
+const copies_url = box_list ++ "&include=snapshots%2Cversions%2Cdeleted&prefix=p%2F";
+const soft_url = box_list ++ "&showonly=deleted&prefix=p%2F";
+
+fn purgeWith(steps: []const FakeStep) !void {
+    const a = std.testing.allocator;
+    var fake = FakeTransport{ .steps = steps };
+    var azure = try testClient(a, &fake);
+    defer azure.deinit();
+    var client = azure.client();
+    const result = @import("purge.zig").prefix(a, &client, "box", "p/", .{}, null);
+    try std.testing.expectEqual(steps.len, fake.next);
+    return result;
+}
+
+test "azure purge demotes current versions then deletes history and snapshots" {
+    const v1 = "2026-01-01T00:00:00.0000001Z";
+    const v2 = "2026-01-02T00:00:00.0000001Z";
+    const escaped = "00%3A00%3A00.0000001Z";
+    try purgeWith(&.{
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{ "<Name>p/a</Name><VersionId>" ++ v1 ++ "</VersionId>", "<Name>p/a</Name><VersionId>" ++ v2 ++ "</VersionId><IsCurrentVersion>true</IsCurrentVersion>" }, "m1") },
+        .{ .method = .GET, .url = copies_url ++ "&marker=m1", .status = 200, .response_body = copyBody(&.{ "<Name>p/b</Name><Snapshot>" ++ v1 ++ "</Snapshot>", "<Name>p/b</Name>" }, "") },
+        .{ .method = .GET, .url = soft_url, .status = 400, .error_code = "InvalidQueryParameterValue" },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a", .status = 202 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a?versionid=2026-01-01T" ++ escaped, .status = 202 },
+        // Without the header Azure refuses to delete a blob that has snapshots.
+        .{ .method = .DELETE, .url = box_url ++ "/p/b", .headers = &.{.{ "x-ms-delete-snapshots", "include" }}, .status = 202 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/b?snapshot=2026-01-01T" ++ escaped, .absent_header = "x-ms-delete-snapshots", .status = 404 },
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{"<Name>p/a</Name><VersionId>" ++ v2 ++ "</VersionId>"}, "") },
+        .{ .method = .GET, .url = soft_url, .status = 400 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a?versionid=2026-01-02T" ++ escaped, .status = 202 },
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{}, "") },
+        .{ .method = .GET, .url = soft_url, .status = 400 },
+    });
+}
+
+test "azure purge never reports soft-deleted blobs as gone" {
+    const held = "<Name>p/a</Name><Deleted>true</Deleted>";
+    try std.testing.expectError(error.PrefixRetentionActive, purgeWith(&.{
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{"<Name>p/a</Name>"}, "") },
+        .{ .method = .GET, .url = soft_url, .status = 400 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/a", .status = 202 },
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{held}, "") },
+        .{ .method = .GET, .url = soft_url, .status = 400 },
+    }));
+}
+
+const dfs_kind_url = "https://acct.dfs.core.windows.net/box?resource=filesystem";
+const account_kind_url = box_url ++ "?restype=account&comp=properties";
+const rejected_versions: FakeStep = .{ .method = .GET, .url = copies_url, .status = 400, .error_code = "UndocumentedCode" };
+
+test "azure purge empties hierarchical namespaces children first" {
+    const flat = box_list ++ "&include=snapshots&prefix=p%2F";
+    const nothing = copyBody(&.{}, "");
+    const dfs: FakeStep = .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = true };
+    try purgeWith(&.{
+        rejected_versions,
+        dfs,
+        .{ .method = .GET, .url = flat, .status = 200, .response_body = copyBody(&.{ "<Name>p/d</Name>", "<Name>p/d/x</Name>" }, "") },
+        .{ .method = .GET, .url = soft_url, .status = 200, .response_body = nothing },
+        .{ .method = .DELETE, .url = box_url ++ "/p/d/x", .status = 202 },
+        .{ .method = .DELETE, .url = box_url ++ "/p/d", .status = 202 },
+        // A self-explanatory code needs no lookup.
+        .{ .method = .GET, .url = copies_url, .status = 409, .error_code = "FeatureNotYetSupportedForHierarchicalNamespaceAccounts" },
+        .{ .method = .GET, .url = flat, .status = 200, .response_body = nothing },
+        .{ .method = .GET, .url = soft_url, .status = 200, .response_body = nothing },
+    });
+    // The Data Lake endpoint can be closed while account properties work.
+    try std.testing.expectError(error.PrefixRetentionActive, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 403 },
+        .{ .method = .HEAD, .url = account_kind_url, .status = 200, .hierarchical_namespace = true },
+        .{ .method = .GET, .url = flat, .status = 200, .response_body = nothing },
+        .{ .method = .GET, .url = soft_url, .status = 200, .response_body = copyBody(&.{"<Name>p/d/x</Name>"}, "") },
+    }));
+}
+
+test "azure purge needs the deleted listing on hierarchical namespaces" {
+    const rejected: FakeStep = .{ .method = .GET, .url = soft_url, .status = 400, .error_code = "InvalidQueryParameterValue" };
+    try std.testing.expectError(error.AzureDeletedListingUnavailable, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = true },
+        .{ .method = .GET, .url = box_list ++ "&include=snapshots&prefix=p%2F", .status = 200, .response_body = copyBody(&.{}, "") },
+        rejected,
+    }));
+    // A flat account already listed its deleted blobs.
+    try purgeWith(&.{ .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{}, "") }, rejected });
+}
+
+test "azure purge never drops versions from the listing on a guess" {
+    // A flat account keeps its original error, and an unknown kind says so.
+    try std.testing.expectError(error.InvalidRequest, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 200, .hierarchical_namespace = false },
+    }));
+    try std.testing.expectError(error.AzureNamespaceKindUnavailable, purgeWith(&.{
+        rejected_versions,
+        .{ .method = .HEAD, .url = dfs_kind_url, .status = 403 },
+        .{ .method = .HEAD, .url = account_kind_url, .status = 403 },
+    }));
+}
+
+test "azure purge fails closed on missing containers denied listings and escaped names" {
+    try std.testing.expectError(error.FileNotFound, purgeWith(&.{.{ .method = .GET, .url = copies_url, .status = 404 }}));
+    try std.testing.expectError(error.AccessDenied, purgeWith(&.{
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{}, "") },
+        .{ .method = .GET, .url = soft_url, .status = 403 },
+    }));
+    try std.testing.expectError(error.PrefixListingEscaped, purgeWith(&.{
+        .{ .method = .GET, .url = copies_url, .status = 200, .response_body = copyBody(&.{ "<Name>p/a</Name>", "<Name>q/a</Name>" }, "") },
+    }));
+}
+
+test "azure stored copy parsing releases every partial allocation" {
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            var page = try parseStoredCopiesAlloc(a, comptime copyBody(&.{ "<Name>p/a&amp;b</Name><Snapshot>s1</Snapshot>", "<Name>p/c</Name>" }, "n1"), 'v');
+            defer page.deinit(a);
+            try std.testing.expectEqualStrings("p/a&b", page.entries[0].key);
+            try std.testing.expectEqual(types.StoredCopy.Kind.snapshot, page.entries[0].kind);
+            try std.testing.expectEqual(types.StoredCopy.Kind.current, page.entries[1].kind);
+            try std.testing.expectEqualStrings("vn1", page.next_continuation_token.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

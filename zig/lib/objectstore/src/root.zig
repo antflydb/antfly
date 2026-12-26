@@ -31,6 +31,7 @@ pub const gcs = @import("gcs.zig");
 pub const azure = @import("azure.zig");
 pub const s3_compat = @import("s3_compat.zig");
 pub const scripted_fault = @import("scripted_fault.zig");
+pub const purge = @import("purge.zig");
 
 pub const ObjectRevision = types.ObjectRevision;
 pub const ObjectMetadata = types.ObjectMetadata;
@@ -60,6 +61,9 @@ pub const ListEntry = types.ListEntry;
 pub const ListResult = types.ListResult;
 pub const ObjectVersionEntry = types.ObjectVersionEntry;
 pub const ListObjectVersionsResult = types.ListObjectVersionsResult;
+pub const StoredCopy = types.StoredCopy;
+pub const ListStoredCopiesOptions = types.ListStoredCopiesOptions;
+pub const ListStoredCopiesResult = types.ListStoredCopiesResult;
 
 pub const Client = client.Client;
 pub const FilesystemClient = filesystem.FilesystemClient;
@@ -85,6 +89,7 @@ pub const s3PutObjectShapeAlloc = s3_compat.putObjectShapeAlloc;
 
 test "objectstore module compiles" {
     _ = work_quantum;
+    _ = purge;
     _ = ordered_tree;
     _ = ordered_pages;
     _ = immutable_log;

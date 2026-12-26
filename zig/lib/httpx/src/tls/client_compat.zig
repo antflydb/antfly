@@ -123,6 +123,10 @@ const mldsa87: tls.SignatureScheme = @fromBackingInt(0x0906);
 
 pub const KeyExchangePolicy = enum {
     compatible,
+    /// Permit explicitly configured HTTP. HTTPS requires TLS 1.3 and offers
+    /// hybrid groups first, but accepts classical ones for services that have
+    /// no hybrid support yet.
+    prefer_hybrid,
     /// Permit explicitly configured HTTP, but require hybrid TLS 1.3 for HTTPS.
     hybrid_on_tls,
     require_hybrid,
@@ -131,7 +135,7 @@ pub const KeyExchangePolicy = enum {
 
     pub fn requiresTls(self: @This()) bool {
         return switch (self) {
-            .compatible, .hybrid_on_tls => false,
+            .compatible, .prefer_hybrid, .hybrid_on_tls => false,
             else => true,
         };
     }
@@ -144,9 +148,14 @@ pub const KeyExchangePolicy = enum {
         return self == .require_mlkem1024 or self.requiresMldsa87();
     }
 
+    fn offersClassical(self: @This()) bool {
+        return self == .compatible or self == .prefer_hybrid;
+    }
+
     fn allows(self: @This(), version: tls.ProtocolVersion, group: ?tls.NamedGroup) bool {
         return switch (self) {
             .compatible => true,
+            .prefer_hybrid => version == .tls_1_3,
             .hybrid_on_tls, .require_hybrid => version == .tls_1_3 and (group == .x25519_ml_kem768 or group == secp384r1_mlkem1024),
             .require_mlkem1024, .require_mlkem1024_mldsa87 => version == .tls_1_3 and group == secp384r1_mlkem1024,
         };
@@ -1508,7 +1517,7 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
         .rsa_pkcs1_sha1,
         .ed25519,
     })) ++ tls.extension(.supported_groups, array(u16, tls.NamedGroup, switch (policy) {
-        .compatible => .{ .x25519_ml_kem768, secp384r1_mlkem1024, .secp256r1, .secp384r1, .x25519 },
+        .compatible, .prefer_hybrid => .{ .x25519_ml_kem768, secp384r1_mlkem1024, .secp256r1, .secp384r1, .x25519 },
         .hybrid_on_tls, .require_hybrid => .{ .x25519_ml_kem768, secp384r1_mlkem1024 },
         .require_mlkem1024, .require_mlkem1024_mldsa87 => .{secp384r1_mlkem1024},
     })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
@@ -1520,7 +1529,7 @@ fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *c
             array(u16, u8, key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key) else .{}) ++
             int(u16, @backingInt(secp384r1_mlkem1024)) ++
             array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1() ++ key_share.ml_kem1024_kp.public_key.toBytes()) ++
-            (if (policy == .compatible) int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
+            (if (comptime policy.offersClassical()) int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
                 array(u16, u8, key_share.secp256r1_kp.public_key.toUncompressedSec1()) ++
                 int(u16, @backingInt(tls.NamedGroup.secp384r1)) ++
                 array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1()) ++

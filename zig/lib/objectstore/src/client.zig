@@ -78,6 +78,10 @@ pub const Client = struct {
         delete_object: *const fn (*anyopaque, []const u8, []const u8, types.DeleteOptions) anyerror!void,
         list_objects: *const fn (*anyopaque, Allocator, []const u8, types.ListOptions) anyerror!types.ListResult,
         list_object_versions: ?*const fn (*anyopaque, Allocator, []const u8, types.ListObjectVersionsOptions) anyerror!types.ListObjectVersionsResult = null,
+        /// Providers whose physical copies are not all exact versions implement
+        /// this pair. Others derive it from version listing.
+        list_stored_copies: ?*const fn (*anyopaque, Allocator, []const u8, types.ListStoredCopiesOptions) anyerror!types.ListStoredCopiesResult = null,
+        delete_stored_copy: ?*const fn (*anyopaque, []const u8, types.StoredCopy, ?types.CancellationToken) anyerror!void = null,
     };
 
     /// The runtime for overlapping requests, or null when requests must be sent
@@ -523,6 +527,83 @@ pub const Client = struct {
         errdefer result.deinit(self.allocator);
         if (opts.cancellation) |token| try token.check();
         return result;
+    }
+
+    /// Lists every physical copy under a prefix, including history and copies
+    /// retained by soft delete. A missing bucket is an error, not an empty list.
+    pub fn listStoredCopies(self: *Client, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
+        if (opts.max_keys == 0) return error.InvalidPageSize;
+        if (opts.max_keys > max_list_page_keys) return error.PageSizeTooLarge;
+        const list = self.vtable.list_stored_copies orelse return self.storedCopiesFromVersions(bucket, opts);
+        const operation = operation_metrics.runtime.start(.list_versions);
+        defer operation.finish();
+        errdefer operation.failed();
+        if (opts.cancellation) |token| try token.check();
+        var result = try list(self.ptr, self.allocator, bucket, opts);
+        errdefer result.deinit(self.allocator);
+        if (opts.cancellation) |token| try token.check();
+        return result;
+    }
+
+    fn storedCopiesFromVersions(self: *Client, bucket: []const u8, opts: types.ListStoredCopiesOptions) !types.ListStoredCopiesResult {
+        const alloc = self.allocator;
+        var request: types.ListObjectVersionsOptions = .{ .prefix = opts.prefix, .max_keys = opts.max_keys, .cancellation = opts.cancellation };
+        // `c` carries an opaque cursor, `k` a key marker, and `m` a key and
+        // version marker separated by NUL, which XML listings cannot contain.
+        if (opts.continuation_token) |token| {
+            if (token.len == 0) return error.InvalidContinuationToken;
+            const value = token[1..];
+            switch (token[0]) {
+                'c' => request.continuation_token = value,
+                'k' => request.key_marker = value,
+                'm' => {
+                    const split = std.mem.indexOfScalar(u8, value, 0) orelse return error.InvalidContinuationToken;
+                    request.key_marker = value[0..split];
+                    request.version_id_marker = value[split + 1 ..];
+                },
+                else => return error.InvalidContinuationToken,
+            }
+        }
+        var page = try self.listObjectVersions(bucket, request);
+        defer page.deinit(alloc);
+        const next: ?[]u8 = if (!page.is_truncated)
+            null
+        else if (page.next_continuation_token) |value|
+            try std.fmt.allocPrint(alloc, "c{s}", .{value})
+        else if (page.next_key_marker) |key|
+            (if (page.next_version_id_marker) |version|
+                try std.fmt.allocPrint(alloc, "m{s}\x00{s}", .{ key, version })
+            else
+                try std.fmt.allocPrint(alloc, "k{s}", .{key}))
+        else
+            return error.InvalidListVersionsResponse;
+        errdefer if (next) |value| alloc.free(value);
+        const entries = try alloc.alloc(types.StoredCopy, page.entries.len);
+        // The IDs move; empty placeholders keep the version page releasable.
+        for (entries, page.entries) |*copy, *entry| {
+            copy.* = .{ .key = entry.key, .id = entry.version_id, .kind = if (entry.is_delete_marker) .delete_marker else .version };
+            entry.key = &.{};
+            entry.version_id = &.{};
+        }
+        return .{ .entries = entries, .next_continuation_token = next };
+    }
+
+    /// Deletes one listed copy. Deleting `current` on a versioned provider can
+    /// leave a `version` behind, so callers relist until nothing remains.
+    pub fn deleteStoredCopy(self: *Client, bucket: []const u8, copy: types.StoredCopy, cancellation: ?types.CancellationToken) !void {
+        if (copy.kind == .retained) return error.ObjectRetentionActive;
+        if (self.vtable.delete_stored_copy) |delete| {
+            const operation = operation_metrics.runtime.start(.delete);
+            defer operation.finish();
+            errdefer operation.failed();
+            if (cancellation) |token| try token.check();
+            return delete(self.ptr, bucket, copy, cancellation);
+        }
+        return switch (copy.kind) {
+            .current => self.deleteObject(bucket, copy.key, .{ .cancellation = cancellation }),
+            .version, .delete_marker => self.deleteObject(bucket, copy.key, .{ .version_id = copy.id, .cancellation = cancellation }),
+            .snapshot, .retained => error.InvalidArgument,
+        };
     }
 };
 

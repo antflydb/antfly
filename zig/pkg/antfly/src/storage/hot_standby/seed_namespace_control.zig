@@ -48,12 +48,19 @@ const State = struct {
     topology_generation: u64,
     owner: []const u8,
     final_receipt_json: ?[]const u8 = null,
+    /// Written only when soft delete is active, so that other control objects
+    /// stay readable by releases without this field.
+    retained_until_ms: ?u64 = null,
 };
+
+const json_options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
 
 pub const Lease = struct {
     key: []u8,
     etag: []u8,
     revision: u64,
+    /// Soft delete may still hold objects that this deletion removed.
+    retained_until_ms: u64 = 0,
 
     pub fn deinit(self: *Lease, alloc: Allocator) void {
         alloc.free(self.key);
@@ -126,7 +133,7 @@ pub fn releasePublish(alloc: Allocator, store: Store, binding: Binding, owner: [
         .topology_id = binding.topology_id,
         .topology_generation = binding.topology_generation,
         .owner = owner,
-    }, .{});
+    }, json_options);
     defer alloc.free(body);
     var result = store.client.putObject(store.bucket, lease.key, body, .{
         .content_type = "application/json",
@@ -138,7 +145,10 @@ pub fn releasePublish(alloc: Allocator, store: Store, binding: Binding, owner: [
     result.deinit(alloc);
 }
 
-pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []const u8) !DeleteAcquisition {
+/// `writers_stopped` asserts that no publication can still be running, which
+/// only the controller that runs them can know. Deletion then replaces a lease
+/// that a failed publication never released.
+pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []const u8, writers_stopped: bool) !DeleteAcquisition {
     const key = try controlKeyAlloc(alloc, store.prefix);
     errdefer alloc.free(key);
     var current = store.client.getObject(store.bucket, key, .{}) catch |err| switch (err) {
@@ -159,7 +169,7 @@ pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []
     defer parsed.deinit();
     const state = parsed.value;
     try validateState(state);
-    if (state.phase == .publishing) return error.SeedPrefixCleanupWriterActive;
+    if (state.phase == .publishing and !writers_stopped) return error.SeedPrefixCleanupWriterActive;
     if (state.phase == .deleted) {
         if (!sameAuthority(state, binding) or !std.mem.eql(u8, state.owner, owner))
             return error.SeedNamespaceUnavailable;
@@ -170,7 +180,7 @@ pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []
     if (state.phase == .deleting) {
         if (!sameAuthority(state, binding) or !std.mem.eql(u8, state.owner, owner))
             return error.SeedNamespaceUnavailable;
-        return .{ .lease = .{ .key = key, .etag = try alloc.dupe(u8, etag), .revision = state.revision } };
+        return .{ .lease = .{ .key = key, .etag = try alloc.dupe(u8, etag), .revision = state.revision, .retained_until_ms = state.retained_until_ms orelse 0 } };
     }
     if (!sameAuthority(state, binding)) return error.SeedNamespaceUnavailable;
     return .{ .lease = try replaceWithLease(alloc, store, key, etag, .{
@@ -183,6 +193,25 @@ pub fn acquireDelete(alloc: Allocator, store: Store, binding: Binding, owner: []
     }) };
 }
 
+/// Records under the delete lease how long soft delete may hold objects, so a
+/// later attempt still knows after the bucket's policy is turned off.
+pub fn recordRetention(alloc: Allocator, store: Store, binding: Binding, owner: []const u8, lease: *Lease, retained_until_ms: u64) !void {
+    if (lease.retained_until_ms == retained_until_ms) return;
+    const revision = try std.math.add(u64, lease.revision, 1);
+    const next = replaceWithLease(alloc, store, lease.key, lease.etag, .{
+        .version = version,
+        .revision = revision,
+        .phase = .deleting,
+        .topology_id = binding.topology_id,
+        .topology_generation = binding.topology_generation,
+        .owner = owner,
+        .retained_until_ms = retained_until_ms,
+    }) catch |err| return if (err == error.SeedNamespaceControlConflict) error.SeedNamespaceControlLost else err;
+    alloc.free(lease.etag);
+    lease.* = next;
+    lease.retained_until_ms = retained_until_ms;
+}
+
 pub fn finishDelete(alloc: Allocator, store: Store, binding: Binding, owner: []const u8, lease: Lease, receipt_json: []const u8) !void {
     if (receipt_json.len > max_control_bytes) return error.SeedNamespaceControlTooLarge;
     const body = try std.json.Stringify.valueAlloc(alloc, State{
@@ -193,7 +222,7 @@ pub fn finishDelete(alloc: Allocator, store: Store, binding: Binding, owner: []c
         .topology_generation = binding.topology_generation,
         .owner = owner,
         .final_receipt_json = receipt_json,
-    }, .{});
+    }, json_options);
     defer alloc.free(body);
     var result = store.client.putObject(store.bucket, lease.key, body, .{
         .content_type = "application/json",
@@ -206,7 +235,7 @@ pub fn finishDelete(alloc: Allocator, store: Store, binding: Binding, owner: []c
 }
 
 fn createLease(alloc: Allocator, store: Store, key: []u8, state: State) !Lease {
-    const body = try std.json.Stringify.valueAlloc(alloc, state, .{});
+    const body = try std.json.Stringify.valueAlloc(alloc, state, json_options);
     defer alloc.free(body);
     var result = store.client.putObject(store.bucket, key, body, .{
         .content_type = "application/json",
@@ -221,7 +250,7 @@ fn createLease(alloc: Allocator, store: Store, key: []u8, state: State) !Lease {
 }
 
 fn replaceWithLease(alloc: Allocator, store: Store, key: []u8, etag: []const u8, state: State) !Lease {
-    const body = try std.json.Stringify.valueAlloc(alloc, state, .{});
+    const body = try std.json.Stringify.valueAlloc(alloc, state, json_options);
     defer alloc.free(body);
     var result = store.client.putObject(store.bucket, key, body, .{
         .content_type = "application/json",
@@ -284,5 +313,7 @@ fn validateState(state: State) !void {
     if (state.phase == .deleted and state.final_receipt_json == null)
         return error.InvalidSeedNamespaceControl;
     if (state.phase != .deleted and state.final_receipt_json != null)
+        return error.InvalidSeedNamespaceControl;
+    if (state.phase != .deleting and state.retained_until_ms != null)
         return error.InvalidSeedNamespaceControl;
 }

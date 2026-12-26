@@ -24,10 +24,10 @@ pub const Response = struct {
     bytes_written: usize,
     /// Length declared by Content-Range, independently of the copied body.
     range_length: usize,
-    /// S3 version ID or strong HTTP ETag, according to the request identity.
+    /// Provider version ID or strong HTTP ETag, according to the request identity.
     version: []const u8,
 };
-pub const VersionKind = enum { strong_etag, s3_version_id, gcs_generation };
+pub const VersionKind = enum { strong_etag, s3_version_id, gcs_generation, azure_version_id };
 pub const Request = struct { object: []const u8, version: []const u8, version_kind: VersionKind, offset: u64 };
 pub const Transport = struct {
     context: *anyopaque,
@@ -56,6 +56,13 @@ pub const ObjectRange = struct {
             },
             .s3_version_id => if (std.mem.eql(u8, self.version, "null")) {
                 return error.ImmutableVersionRequired;
+            },
+            // Azure version IDs are the write time, such as 2026-01-02T03:04:05.0678901Z.
+            .azure_version_id => {
+                if (self.version.len < 20 or self.version[10] != 'T' or self.version[self.version.len - 1] != 'Z') return error.ImmutableVersionRequired;
+                for (self.version) |byte| if (!std.ascii.isDigit(byte) and std.mem.indexOfScalar(u8, "-:.TZ", byte) == null) {
+                    return error.ImmutableVersionRequired;
+                };
             },
             .gcs_generation => {
                 if (self.version[0] == '0') return error.ImmutableVersionRequired;

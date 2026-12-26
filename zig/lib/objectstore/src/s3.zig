@@ -52,8 +52,21 @@ fn configureS3Tls(configured: httpx.ClientConfig, use_ssl: bool, minimum: ?[]con
     };
 }
 
+/// Amazon S3 offers hybrid key exchange in every partition. Many compatible
+/// stores do not, so requiring it there would refuse every connection.
+/// `ANTFLY_S3_TLS_KEY_EXCHANGE` can still require it.
+fn defaultKeyExchange(endpoint: []const u8) KeyExchangePolicy {
+    const authority = if (std.mem.indexOf(u8, endpoint, "://")) |at| endpoint[at + 3 ..] else endpoint;
+    const host = std.mem.trimEnd(u8, authority[0 .. std.mem.indexOfAny(u8, authority, ":/") orelse authority.len], ".");
+    for ([_][]const u8{ ".amazonaws.com", ".amazonaws.com.cn", ".api.aws" }) |suffix| {
+        if (std.ascii.endsWithIgnoreCase(host, suffix)) return .hybrid_on_tls;
+    }
+    return .prefer_hybrid;
+}
+
 pub const Config = struct {
-    tls_key_exchange: KeyExchangePolicy = .hybrid_on_tls,
+    /// Null selects the default for the endpoint.
+    tls_key_exchange: ?KeyExchangePolicy = null,
     credentials: Credentials,
     sse_kms_key_id: ?[]u8 = null,
     addressing_style: AddressingStyle = .virtual_hosted,
@@ -565,6 +578,41 @@ test "S3 transport selects the strongest configured key exchange" {
     try std.testing.expectEqual(KeyExchangePolicy.require_mlkem1024, scoped.owned_context_httpx.?.client.config.tls_key_exchange);
 }
 
+test "S3 accepts classical key exchange only from stores outside Amazon" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "s3.amazonaws.com", "https://bucket.s3.us-west-2.AMAZONAWS.com:443/x", "s3.cn-north-1.amazonaws.com.cn", "s3.us-east-1.api.aws." }) |endpoint|
+        try std.testing.expectEqual(.hybrid_on_tls, defaultKeyExchange(endpoint));
+    for ([_][]const u8{ "s3.us-west-004.backblazeb2.com", "localhost:9000", "", "s3.amazonaws.com.example.test", "notamazonaws.com", "store.test/s3.amazonaws.com" }) |endpoint|
+        try std.testing.expectEqual(.prefer_hybrid, defaultKeyExchange(endpoint));
+
+    const env = @import("antfly_platform").env;
+    if (env.getenvSlice("ANTFLY_S3_TLS_KEY_EXCHANGE") != null or env.getenvSlice("ANTFLY_S3_TLS_CA_FILE") != null) return error.SkipZigTest;
+    const Case = struct { endpoint: []const u8, configured: ?KeyExchangePolicy = null, caller: ?KeyExchangePolicy = null, expected: KeyExchangePolicy };
+    for ([_]Case{
+        .{ .endpoint = "s3.wasabisys.com", .expected = .prefer_hybrid },
+        .{ .endpoint = "s3.amazonaws.com", .expected = .hybrid_on_tls },
+        .{ .endpoint = "s3.wasabisys.com", .configured = .hybrid_on_tls, .expected = .hybrid_on_tls },
+        .{ .endpoint = "s3.wasabisys.com", .caller = .require_hybrid, .expected = .require_hybrid },
+    }) |case| {
+        var cfg: Config = .{
+            .credentials = .{ .endpoint = try alloc.dupe(u8, case.endpoint), .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{} },
+            .tls_key_exchange = case.configured,
+            .io = std.testing.io,
+        };
+        var context: HttpContext = .{ .io = std.testing.io };
+        if (case.caller) |policy| context.client_config.tls_key_exchange = policy;
+        var scoped = try Client.initWithHttpContext(alloc, cfg, context);
+        defer scoped.deinit();
+        try std.testing.expectEqual(case.expected, scoped.owned_context_httpx.?.client.config.tls_key_exchange);
+        if (case.caller != null) continue;
+        // Each client owns the endpoint it was given.
+        cfg.credentials.endpoint = try alloc.dupe(u8, case.endpoint);
+        var owned = try Client.init(alloc, cfg);
+        defer owned.deinit();
+        try std.testing.expectEqual(case.expected, owned.owned_httpx.?.client.config.tls_key_exchange);
+    }
+}
+
 test "S3 transport refuses plaintext when a hybrid minimum is configured" {
     const cfg: Config = .{
         .credentials = .{ .endpoint = &.{}, .access_key_id = &.{}, .secret_access_key = &.{}, .region = &.{}, .use_ssl = false },
@@ -762,7 +810,7 @@ pub const Client = struct {
     pub fn init(alloc: Allocator, cfg: Config) !Client {
         const transport = try alloc.create(HttpxTransport);
         errdefer alloc.destroy(transport);
-        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter, cfg.tls_key_exchange, cfg.credentials.use_ssl);
+        transport.* = try HttpxTransport.init(alloc, cfg.request_timeout_ms, cfg.io, cfg.address_filter, cfg.tls_key_exchange orelse defaultKeyExchange(cfg.credentials.endpoint), cfg.credentials.use_ssl);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -781,8 +829,11 @@ pub const Client = struct {
         const transport = try alloc.create(ContextHttpxTransport);
         errdefer alloc.destroy(transport);
         var effective = context;
-        const configured: KeyExchangePolicy = @fromBackingInt(@max(@backingInt(cfg.tls_key_exchange), @backingInt(effective.client_config.tls_key_exchange)));
-        effective.client_config.tls_key_exchange = configured;
+        // The HTTP client's own default says nothing about this endpoint, so
+        // only a stricter caller policy raises the storage one.
+        const configured = cfg.tls_key_exchange orelse defaultKeyExchange(cfg.credentials.endpoint);
+        const caller = effective.client_config.tls_key_exchange;
+        effective.client_config.tls_key_exchange = if (@backingInt(caller) > @backingInt(KeyExchangePolicy.hybrid_on_tls) and @backingInt(caller) > @backingInt(configured)) caller else configured;
         effective.client_config = try s3TlsConfig(effective.client_config, cfg.credentials.use_ssl);
         transport.* = ContextHttpxTransport.init(alloc, effective);
         return .{
