@@ -41141,6 +41141,10 @@ test "embeddinggemma2 CUDA vision graphs replay fresh batches with bounded geome
     compute.embedding_gemma2.policy.packed_projections = true;
     compute.embedding_gemma2.policy.fused_backbone = true;
     compute.embedding_gemma2.policy.graph_replay = true;
+    // The source receiver below compares the tiled BF16 schedule's funded
+    // score workspace with the online native one; pin the tiled schedule
+    // over the configured register default (which funds none).
+    compute.embedding_gemma2.policy.prefix_rf_q64_k64 = false;
     var zero = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 3072 * 768 * 2);
     defer zero.free(&compute.ctx);
     var ones = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 768 * 2);
