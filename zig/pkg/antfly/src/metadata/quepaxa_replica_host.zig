@@ -408,19 +408,21 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             try rewrite.log.confirmCompactedApplication(.{ .index = applied, .hash = try self.log.prefixHash(applied) });
             try candidate.sync(true);
-            publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &rewrite.log, null);
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &rewrite.log, null);
             installed = true;
             return true;
         }
 
         const ProjectionInstall = struct { bytes: []const u8, prior: ?[32]u8 };
 
-        fn publishLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
+        fn publishLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, dir: std.Io.Dir, path: [:0]u8, candidate: *wal.WAL, replacement: *Log, projection: ?ProjectionInstall) !void {
             const io = self.genesis.io;
             // Rename or projection application may already be durable when
             // an operation fails. Keep both generations and stop voting.
-            self.selectLiveGenerationLocked(generation, projection, replacement) catch |err| {
+            self.selectLiveGenerationLocked(publishing, generation, projection, replacement) catch |err| {
+                // No selector replacement or projection change was attempted.
+                // The worker can release the private stage and retry later.
+                if (!publishing.*) return err;
                 std.log.err("QuePaxa catalog WAL selection failed err={s}", .{@errorName(err)});
                 self.log.store.poisoned = true;
                 return error.CatalogWalSelectionUncertain;
@@ -437,8 +439,8 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             self.voter.peer.voter_snapshot_dir = dir;
         }
 
-        fn selectLiveGenerationLocked(self: *Self, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
-            try generation.publish(self.genesis.io, self.genesis.dir);
+        fn selectLiveGenerationLocked(self: *Self, publishing: *bool, generation: voter_wal.Generation, projection: ?ProjectionInstall, replacement: *Log) !void {
+            try generation.publishTracked(self.genesis.io, self.genesis.dir, publishing);
             if (projection) |input| {
                 const cfg = self.log.config;
                 try self.store.installQuePaxaSnapshot(self.a, cfg.group, generation.snapshot.index, input.bytes, input.prior, generation.snapshot.hash);
@@ -532,8 +534,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             if (!try pinned.finishCatchUp(&self.log, &replacement)) return false;
             const applied = try self.voter.catalog.appliedIndex(cfg.group);
             const prior = if (applied == 0) null else try self.log.prefixHash(applied);
-            publishing = true;
-            try self.publishLiveGenerationLocked(generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
+            try self.publishLiveGenerationLocked(&publishing, generation, dir, path, &candidate, &replacement, .{ .bytes = image.snapshot.payload, .prior = prior });
             installed = true;
             return true;
         }
@@ -621,8 +622,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 defer recovered.deinit();
                 try recovered.confirmCompactedApplication(anchor);
             }
-            publishing = true;
-            try generation.publish(io, root_dir);
+            try generation.publishTracked(io, root_dir, &publishing);
             return generation;
         }
 

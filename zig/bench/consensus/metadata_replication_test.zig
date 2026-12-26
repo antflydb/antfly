@@ -3711,11 +3711,46 @@ test "QuePaxa HTTP paired store enrollment and signed boot survive proposer loss
     try checkSigned(.paired_root);
 }
 
+test "QuePaxa HTTP catalog keeps serving after selector staging runs out of space" {
+    try checkSigned(.selector_failure);
+}
+
+const SelectorFault = struct {
+    const Failure = error{ NoSpaceLeft, DiskQuota };
+    threadlocal var failure: ?Failure = null;
+
+    fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        // Fail only the sync of the 132-byte temporary generation selector.
+        if (failure) |err| {
+            if ((file.length(std.testing.io) catch 0) == 132) {
+                failure = null;
+                return err;
+            }
+        }
+        try std.testing.io.vtable.fileSync(userdata, file);
+    }
+};
+
 // Paired enrollment durably raises the decoder floor beyond the versions
 // under test in the rolling upgrade. Use fresh roots for each history.
-fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
+const SignedHistory = enum { rolling_upgrade, paired_root, selector_failure };
+
+fn checkSigned(history: SignedHistory) !void {
+    // Stripped test binaries omit the error return trace.
+    var phase: []const u8 = "bootstrap";
+    runSigned(history, &phase) catch |err| {
+        std.debug.print("signed catalog history={s} phase={s} err={s}\n", .{ @tagName(history), phase, @errorName(err) });
+        return err;
+    };
+}
+
+fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const runtime = antfly.metadata.quepaxa_catalog_runtime;
     const Server = runtime.Server(3);
+    var fault_table = std.testing.io.vtable.*;
+    fault_table.fileSync = SelectorFault.sync;
+    var injected = std.testing.io;
+    injected.vtable = &fault_table;
     const host_module = antfly.metadata.quepaxa_catalog_host;
     const group = 42;
     const io = std.testing.io;
@@ -3749,7 +3784,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         roots[i] = try std.fmt.allocPrint(tmp, "{s}/catalog-{d}", .{ root, peer.node_id });
         locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
         try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
-        hosts[i] = try Server.Host.open(a, io, profile, peer.node_id, &peers, roots[i], key, null);
+        hosts[i] = try Server.Host.open(a, if (history == .selector_failure and i == 0) injected else io, profile, peer.node_id, &peers, roots[i], key, null);
         const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
         servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials);
     }
@@ -3792,6 +3827,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         try std.testing.expectEqualStrings(expected, &prefix);
         try std.testing.expectEqual(before, peer.requestCount());
     }
+    phase.* = "activation";
     const ready_uri = try std.fmt.allocPrint(tmp, "{s}/readyz", .{leader_uri});
     var starting = try transport.executor().execute(a, .{ .method = .GET, .uri = ready_uri });
     defer starting.deinit(a);
@@ -3823,10 +3859,43 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
     try client.createTable(leader_uri, "signed", "{}");
+    phase.* = "selector staging";
+    if (history == .selector_failure) {
+        const host = hosts[0].?;
+        const cut = try host.voter.catalog.readBarrier();
+        for (hosts[1..]) |other| try std.testing.expectEqual(cut, try other.?.voter.catalog.readBarrier());
+        for ([_]SelectorFault.Failure{ error.NoSpaceLeft, error.DiskQuota }) |failure| {
+            SelectorFault.failure = failure;
+            defer SelectorFault.failure = null;
+            try std.testing.expectError(failure, host.compactLiveCatalog(roots[0], key, 1));
+            try std.testing.expect(SelectorFault.failure == null);
+            try std.testing.expect(!host.log.store.poisoned);
+            try std.testing.expect(host.snapshot_dir == null);
+            // A failed retry must not consume more space with every attempt.
+            const root_dir = try host.genesis.dir.openDir(io, ".", .{ .iterate = true });
+            defer root_dir.close(io);
+            var entries = root_dir.iterate();
+            while (try entries.next(io)) |entry| {
+                try std.testing.expect(!std.mem.startsWith(u8, entry.name, "quepaxa-wal-"));
+                try std.testing.expect(!std.mem.eql(u8, entry.name, "quepaxa-voter-wal.v1"));
+            }
+        }
+        try client.createTable(leader_uri, "after-full", "{}");
+        const next = try host.voter.catalog.readBarrier();
+        try std.testing.expect(next > cut);
+        for (hosts[1..]) |other| try std.testing.expectEqual(next, try other.?.voter.catalog.readBarrier());
+        try std.testing.expect(try host.compactLiveCatalog(roots[0], key, 1));
+        try std.testing.expect(host.snapshot_dir != null);
+        var route = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "after-full", null);
+        defer route.deinit();
+        try std.testing.expectEqual(1, route.value.tables.len);
+        return;
+    }
     const wire = antfly.metadata.topology_protocol;
     try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
     try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
     try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    phase.* = "enrichment";
     try client.putArtifactEnrichment(leader_uri, "signed", "turns",
         \\{"name":"turns","kind":"group","source":{"group_by":"thread","order_by":"ordinal","segment_by":"turn","field":"text","max_bytes":8192,"max_members":16}}
     );
@@ -3882,6 +3951,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     };
     const root_pq = try proofs.signer(physical_root);
     const SignedPage = @FieldType(CatalogCall, "fk_initial_retirement_signed_page");
+    phase.* = "store enrollment";
     const signed_retirement_page = try SignedPage.sign(enrollment.identity, registration.reporter_incarnation, .{
         .store_id = registration.store_id,
         .root_incarnation = registration.replica_root_incarnation,
@@ -4001,6 +4071,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         }
     }
     const report_receipt_count = catalog.peer.log.indexedRequestCount();
+    phase.* = "store reports";
     const before_reports = try catalog.readCut();
     var group_facts = [_]antfly.metadata.table_manager.GroupStatusReport{.{ .group_id = 700, .raft_term = 1 }};
     var report: antfly.metadata.table_manager.StoreStatusReport = .{
@@ -4107,6 +4178,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     locks[0] = null;
     try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, roots[0], .raft));
     try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, alias, .raft));
+    phase.* = "survivor capabilities";
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
@@ -4165,6 +4237,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     var compatibility = try client.fetchSnapshot(follower_uri);
     defer compatibility.deinit();
     try std.testing.expectEqual(1, compatibility.value.tables.len);
+    phase.* = "survivor routing";
     var privacy_binding = try client.fetchPrivacyPolicyBinding(follower_uri, "signed", null);
     defer privacy_binding.deinit();
     try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), privacy_binding.value.metadata_incarnation);
@@ -4229,6 +4302,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     defer drop.deinit(a);
     try std.testing.expectEqual(projected.value.tables[0].table_id, drop.table_id);
 
+    phase.* = "initial placement";
     try client.createTable(follower_uri, "placed", "{}");
     const survivor = &hosts[1].?.voter.catalog;
     for ([_]u64{ 100, 101, 102 }) |id| {
@@ -4348,6 +4422,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     // Reconcile from either survivor after the original voter has stopped.
     // The receiving voter may need several bounded local proof slices before
     // it can durably apply the same publication.
+    phase.* = "relation reconciliation";
     var prefer_gc = false;
     const live_peer = &hosts[2].?.voter.catalog;
     for (0..64) |round| {
@@ -4377,6 +4452,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         break;
     } else return error.RelationCatalogPublicationPending;
 
+    phase.* = "SQL catalog receipts";
     const prepared = try client.readSystemCatalog(follower_uri, .{ .sql_catalog_prepare = .{
         .request = .{
             .mutation = .{ .kind = .table, .action = .create, .name = "sql_receipt" },
@@ -4419,6 +4495,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     try std.testing.expectEqual(1, sql_table.value.tables.len);
     try std.testing.expectEqual(mutation.table_id, sql_table.value.tables[0].table_id);
 
+    phase.* = "foreign key preview";
     const fk_prepare: CatalogCall = .{ .fk_initial_create_prepare = .{
         .namespace_id = 2,
         .logical_name = "nodes",
@@ -4468,6 +4545,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         try std.testing.expectEqual(scope.database, record.parent_id);
         break;
     } else return error.MissingNamespace;
+    phase.* = "table retirement";
     const table_binding = try client.readSystemCatalog(follower_uri, .{ .resolve_many = .{ .relations = &.{table_target} } }, 5000, null);
     defer table_binding.deinit(a);
     const Resolved = struct {
@@ -4593,6 +4671,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     }, credentials.primary);
     defer denied_schema_submit.deinit(a);
     try std.testing.expectEqual(403, denied_schema_submit.status);
+    phase.* = "lock discovery";
     const lock_discovery: CatalogCall = .{ .sql_lock_read = .{
         .incarnation = @splat(0),
         .standalone = false,
@@ -4635,6 +4714,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
     defer legacy_routing.deinit(a);
     try std.testing.expectEqual(404, legacy_routing.status);
 
+    phase.* = "scope lifecycle";
     // Both objects are catalog-only. Preparing on one survivor and retrying on
     // the other must preserve the exact outcome and leave the log unchanged.
     const CatalogCommand = antfly.metadata.storage.raft_apply_store.SystemCatalogCommand;
@@ -4815,6 +4895,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         .read = .{ .kind = .database, .name = "tenant_current" },
     }, 5000, null));
 
+    phase.* = "restore activation";
     // Activate restore support before admitting the plan, then exercise the
     // separate decoder gate for the metadata planner's hidden roster.
     const restore_id: [16]u8 = @splat(83);
@@ -4960,6 +5041,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         defer recovered_voter.peer.mutex.unlock(io);
         recovered_voter.peer.config.decoder_version = antfly.metadata.quepaxa_catalog.restore_placement_decoder_version;
     }
+    phase.* = "restore placement";
     var retained_restore = (try survivor.store.loadRestoreStaging(tmp, group, restore_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
     defer retained_restore.deinit();
     var forged_placements: [3]antfly.raft.reconciler.PlacementIntent = undefined;
@@ -5181,6 +5263,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         }
         return error.RestorePlacementMissing;
     };
+    phase.* = "restore donor";
     const donor_id: [16]u8 = .{ 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 };
     const Donor = @typeInfo(@FieldType(RestoreAuthorityRequest, "rewrite_donor")).optional.child;
     const donor_scope: @typeInfo(@FieldType(Donor, "scope")).optional.child = .{
@@ -5427,6 +5510,7 @@ fn checkSigned(history: enum { rolling_upgrade, paired_root }) !void {
         try std.testing.expectEqual(@as(u64, 100), lake_page.item.state.stores[0].query_until_ms);
     }
 
+    phase.* = "quorum loss";
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});

@@ -573,6 +573,14 @@ write receipts and verifies that a failed cleanup barrier preserves the old
 generations. This exercises reported sync errors. Physical power interruption
 still needs separate qualification.
 
+Live catalog compaction and snapshot catch-up can discard their private
+generation if staging fails before the selector rename starts. The old
+WAL remains authoritative. Once the rename has been attempted, any error
+during publication or projection installation fences the voter and keeps
+both generations for recovery. The [metadata HTTP test](../../bench/consensus/metadata_replication_test.zig)
+injects a capacity failure while syncing the temporary selector, then
+creates another table and retries compaction without restarting the voter.
+
 `ReplicaLog.writeCaughtUpVoter` stages the committed prefix covered by a newer
 snapshot from an authenticated voter in the same ordered configuration. It
 checks the recipient's overlapping history, preserves payloads it holds outside

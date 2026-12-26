@@ -473,7 +473,9 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         // have to reach storage before the selector can be replaced.
         for (0..4) |barrier| {
             PublicationFault.remaining = barrier;
-            try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+            var attempted = false;
+            try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &attempted));
+            try std.testing.expect(!attempted);
             try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
             try tmp.dir.access(io, &later.name(), .{});
         }
@@ -481,7 +483,9 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         // The final root sync fails *after* replacement. A re-open can
         // observe the new selector, but cleanup must first settle it.
         PublicationFault.remaining = 4;
-        try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+        var replaced = false;
+        try std.testing.expectError(error.NoSpaceLeft, later.publishTracked(faulty, tmp.dir, &replaced));
+        try std.testing.expect(replaced);
         const visible = (try Generation.read(io, tmp.dir)).?;
         try std.testing.expectEqualDeep(later, visible);
         try std.testing.expectError(error.NoSpaceLeft, Generation.reclaimSuperseded(visible, faulty, tmp.dir));

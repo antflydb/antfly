@@ -311,8 +311,7 @@ pub fn Replica(comptime voters: usize) type {
                 _ = try self.stageCompactionSnapshot(dir, &log, generation, key);
                 try self.verifyCompactedCheckpoint(dir, &log, generation);
             }
-            publishing = true;
-            try generation.publish(io, root);
+            try generation.publishTracked(io, root, &publishing);
         }
 
         fn verifyCompactedCheckpoint(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation) !void {
@@ -380,8 +379,7 @@ pub fn Replica(comptime voters: usize) type {
                 var replacement = try source.openCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
                 defer if (replacement) |*cursor| cursor.deinit();
                 try self.journal.sync(true);
-                self.publishing = true;
-                try self.generation.publish(io, root);
+                try self.generation.publishTracked(io, root, &self.publishing);
 
                 std.mem.swap(wal.WAL, &source.journal, &self.journal);
                 source.log.exchangeVoterHistory(&self.rewrite.log);
@@ -689,8 +687,7 @@ pub fn Replica(comptime voters: usize) type {
                 const source = self.source;
                 if (source.registration != null) return error.ReplicaStillServing;
                 if (!try self.pinned.finishCatchUp(&source.log, &self.log)) return;
-                self.publishing = true;
-                try self.generation.publish(source.genesis.io, source.genesis.dir);
+                try self.generation.publishTracked(source.genesis.io, source.genesis.dir, &self.publishing);
             }
         };
 

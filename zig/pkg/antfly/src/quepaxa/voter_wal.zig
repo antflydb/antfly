@@ -185,6 +185,15 @@ pub const Generation = struct {
     /// after replacement can be ambiguous. Reopen via read before serving
     /// again and leave the candidate in place.
     pub fn publish(self: Generation, io: std.Io, root: std.Io.Dir) !void {
+        var attempted = false;
+        try self.publishTracked(io, root, &attempted);
+    }
+
+    /// The caller owns a fresh, unselected stage and an initially false latch.
+    /// Before rename it can discard the stage and continue with the old WAL.
+    /// Once rename starts, preserve both generations even on an error.
+    pub fn publishTracked(self: Generation, io: std.Io, root: std.Io.Dir, replacement_attempted: *bool) !void {
+        std.debug.assert(!replacement_attempted.*);
         try self.validate();
         const dir = try self.openDir(io, root);
         defer dir.close(io);
@@ -213,6 +222,7 @@ pub const Generation = struct {
         defer atomic.deinit(io);
         try atomic.file.writeStreamingAll(io, &bytes);
         try atomic.file.sync(io);
+        replacement_attempted.* = true;
         try atomic.replace(io);
         try fs.syncDirectoryHandlePortable(io, root);
     }
