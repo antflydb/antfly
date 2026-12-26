@@ -155,6 +155,61 @@ and makes no physical skip claim. Run with
 zig build -Dstrip=true antfly-cold-split-test -- --test-filter 'HBC ordinal plane filters'
 ```
 
+### Locally interleaved ordinal lookups
+
+A filter can select 10% of an index while selecting every second or third
+row within each matching source. The aligned page decision uses density
+over the full selection. The cursor decision uses only the current batch.
+Test those two decisions independently.
+
+From `zig/`, build the stripped fixture for the test host and run it in a
+writable directory. The example uses a native build.
+
+```sh
+zig build -Dstrip=true -Doptimize=fast install-ordinal-lookup-bench
+export ANTFLY_BENCH_ORDINAL_GROUPS=380
+./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1 ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ./zig-out/bin/ordinal-lookup-bench --test-filter 'ordinal mixed density benchmark'
+```
+
+Each group creates 10,240 synthetic ordinal mappings. The fixture accepts
+1–512 groups. Using 380 covers 3,891,200 mappings, close to the aligned
+capacity of the 32 MiB cache. Four disjoint filters select one row per
+triple within their source blocks. Two select one per pair. All six have
+the same number of matches. The fixture reads all six in order six times
+against one pinned transaction. Each line reports the resolved row count,
+positions evaluated with windows, hit positions, requested IDs read by
+cursor and elapsed nanoseconds.
+Every ID is checked against its expected value outside the timer. Compare
+the first wave, the second wave and waves 3–6 separately. Reverse the order
+of the settings for a repeat.
+
+This exercise uses the memory-backed LSM and the production snapshot
+reader. It isolates lookup work and cache collisions. It cannot predict
+device I/O, HBC scoring, cache invalidation by concurrent writes or API
+latency. The generated ordinals follow insertion order. Measure the range
+lookup share before assuming that order in a database run.
+
+Use `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED=1` to test streaming up to three
+ordinal positions per requested mapping in a strictly increasing batch.
+The default allows two. A permit still covers at most 256 requested
+positions. Unselected keys never supply IDs. Missing mappings use the
+existing snapshot fallback. The `ranges` counter in this fixture and
+`ordinal_range_lookups` in a dense profile count requested IDs resolved
+by cursor. Subtract that count and `ordinal_cache_hits` from
+`ordinal_lookups` to get positional lookups. These are logical counts.
+
+Repeat with 400 groups for 4,096,000 positions. This exceeds the aligned
+capacity of 32 MiB. By default an oversized span falls back to compact
+pages. Add `ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX=1` to keep the part of
+an aligned scan that fits when it covers more than half the positions.
+The suffix uses the pinned store and cannot wrap into an earlier slot.
+Only the aligned part contributes to `ordinal_window_lookups`. The
+density requirement and admission policy still apply. Compare against
+`ANTFLY_EXPERIMENT_ORDINAL_MIB=64` separately. All new settings are off
+by default.
+
 ## DB route controls
 
 From `zig/`, run the standalone suite on the synthetic two-tenant fixture.

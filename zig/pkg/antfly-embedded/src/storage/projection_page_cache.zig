@@ -257,6 +257,9 @@ pub const Cache = struct {
         source: []const u8,
         base: u64,
         windows: bool = false,
+        // Exclusive upper window for a partial scan. Page numbers alone
+        // cannot prevent wrapping when an ordered selection contains gaps.
+        window_end: usize = std.math.maxInt(usize),
         hits: u64 = 0,
         misses: u64 = 0,
 
@@ -266,6 +269,7 @@ pub const Cache = struct {
             if (page >= self.cache.capacitySlots()) return .miss;
             const window = if (self.windows) ordinals[0] / Mapping.width else null;
             if (window) |w| {
+                if (w >= self.window_end) return .miss;
                 // A window must never conflate the same position in two ranges.
                 if (ordinals[ordinals.len - 1] / Mapping.width != w) return .miss;
             }
@@ -320,10 +324,15 @@ pub const Cache = struct {
         const first = ordinals[0];
         const last = ordinals[ordinals.len - 1];
         const density_limit: usize = if (self.manager.ordinal_expand) 16 else 8;
-        if (last / Mapping.width - first / Mapping.width >= self.capacitySlots() or
-            (last - first) / density_limit >= ordinals.len or source.len > 512)
+        if ((last - first) / density_limit >= ordinals.len or source.len > 512)
             return self.mappingScan(source, ordinals);
-        return .{ .cache = self, .source = source, .base = std.hash.Wyhash.hash(0, source), .windows = true };
+        const end = first / Mapping.width + self.capacitySlots();
+        // Keep compact mappings for wide, scattered filters. An aligned
+        // prefix is eligible only when it covers a majority of positions.
+        if (last / Mapping.width >= end and
+            (!self.manager.ordinal_window_prefix or ordinals[ordinals.len / 2] / Mapping.width >= end))
+            return self.mappingScan(source, ordinals);
+        return .{ .cache = self, .source = source, .base = std.hash.Wyhash.hash(0, source), .windows = true, .window_end = end };
     }
 
     // Probe without changing probation. A race can only degrade placement.
@@ -1018,6 +1027,36 @@ test "projection page cache ordinal validity survives partial fills and expires 
     try std.testing.expect(cache.copyMapping(key, &out) != .hit);
     try std.testing.expectEqual(.hit, cache.copyMapping(compact, &out));
     try std.testing.expectEqualSlices(u64, &.{ 100, 101 }, &out);
+}
+
+test "projection page cache ordinal prefix cannot evict a window through a sparse suffix" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.ordinal_expand = true;
+    manager.ordinal_window_prefix = false;
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    const width = Cache.Mapping.width;
+    const rows = try std.testing.allocator.alloc(u32, cache.capacitySlots() * width / 16 + 1);
+    defer std.testing.allocator.free(rows);
+    for (rows, 0..) |*row, j| row.* = @intCast(17 * width + j * 16);
+    const tail = rows[rows.len - 1 ..];
+    try std.testing.expect(!cache.windowScan("proof", rows).windows);
+    manager.ordinal_window_prefix = true;
+    var scan = cache.windowScan("proof", rows);
+    defer scan.finish();
+    try std.testing.expect(scan.windows);
+    try std.testing.expectEqual(tail[0] / width, scan.window_end);
+    var ids: [1]u64 = undefined;
+    const key: Cache.Mapping = .{ .source = scan.source, .ordinals = rows[0..1], .hash = scan.base +% 17, .window = 17 };
+    cache.putMapping(key, &.{392});
+    for (0..4) |_| try std.testing.expect(scan.copy(1, tail, &ids) == .miss);
+    try std.testing.expect(scan.copy(0, rows[0..1], &ids) == .hit);
+    try std.testing.expectEqual(392, ids[0]);
+    // A majority outside the first span still gets compact pages.
+    @memset(rows[rows.len / 2 ..], tail[0]);
+    try std.testing.expect(!cache.windowScan("proof", rows).windows);
 }
 
 test "projection page cache two ways keep colliding mappings and charge expanded directories" {
