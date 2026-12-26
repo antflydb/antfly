@@ -22,7 +22,7 @@ import os
 from dataclasses import dataclass
 from typing import Callable
 
-from recovery.kind import delete_resource, rotation_inventory
+from recovery.kind import ROTATION_STOPS, delete_resource, rotation_inventory
 from recovery.rolling import digest
 from recovery.evidence import unique_fields
 
@@ -300,14 +300,8 @@ class Rotation:
     def exercise(self):
         # Spawn instead of forking the parent with its credentials and
         # port-forward descriptors. A crash must happen at each intended cut.
-        for cut, expected in (
-            ("checkpointed", 69),
-            ("pinned", 70),
-            ("deleted", 71),
-            ("rewrapped", 73),
-            ("interruption_removed", 74),
-            ("created", 72),
-        ):
+        stops = []
+        for cut, expected in ROTATION_STOPS:
             worker = multiprocessing.get_context("spawn").Process(
                 target=self._worker, args=(cut, expected)
             )
@@ -330,7 +324,13 @@ class Rotation:
                 interrupted = self.verify_interruption(
                     self.get("pod", self.name), before, original
                 )
+            if (
+                cut in ("deleted", "interruption_removed")
+                and self.get("pod", self.name) is not None
+            ):
+                raise RuntimeError("unexpected pod at rotation restart")
+            stops.append(cut)
         prepared, inventory, binding, pod = self.reconcile()
         if binding != original:
             raise RuntimeError("rotation checkpoint changed across restart")
-        return interrupted, prepared, inventory, binding, pod
+        return interrupted, prepared, inventory, binding, pod, stops

@@ -471,7 +471,7 @@ class Drill:
             manifest("interrupt-rotation"),
             manifest("rotate"),
         )
-        interrupted, prepared, before, binding, pod = rotation.exercise()
+        interrupted, prepared, before, binding, pod, stops = rotation.exercise()
         self.connect(node)
         rotation.check_binding(binding)
         current = rotation.get("pod", name)
@@ -491,6 +491,7 @@ class Drill:
                 pvc_uid=self.claims[node],
                 inventory_pod_uid=prepared,
                 interrupted_pod_uid=interrupted,
+                worker_stops=stops,
                 resumed_pod_uid=resumed,
                 checkpoint_sha256=binding,
                 wal_controls_sha256=control_digest(receipts, node),

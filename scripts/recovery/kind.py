@@ -281,6 +281,18 @@ def control_digest(rows, voter):
     )
 
 
+# Each worker exits at exactly one durable boundary. Preserve the order
+# in the report so offline replay can distinguish a full restart drill.
+ROTATION_STOPS = (
+    ("checkpointed", 69),
+    ("pinned", 70),
+    ("deleted", 71),
+    ("rewrapped", 73),
+    ("interruption_removed", 74),
+    ("created", 72),
+)
+
+
 def verify_restarts(report, voters):
     """Bind every interrupted rotation to the subsequent fleet observation."""
     restarts = report.get("rotation_restarts", [])
@@ -304,6 +316,8 @@ def verify_restarts(report, voters):
         if not isinstance(claim, str) or not claim or claim in claims.values():
             raise ValueError("invalid restart PVC inventory")
         claims[voter] = claim
+        if restart.get("worker_stops") != [name for name, _ in ROTATION_STOPS]:
+            raise ValueError("incomplete rotation worker stops")
         binding = restart.get("checkpoint_sha256")
         if not valid_source_pin(binding) or binding in bindings:
             raise ValueError("invalid rotation checkpoint binding")

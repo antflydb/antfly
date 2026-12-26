@@ -828,6 +828,9 @@ fi
         "resume_image_race",
         "substituted_binding",
         "substituted_after_interruption",
+        "unexpected_after_delete",
+        "unexpected_after_interruption",
+        "missed_stop",
         "lost_interruption",
         "unverified_interruption",
         "prepare_log_race",
@@ -1050,13 +1053,16 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             assert events[-1] == cut
         if fault == "changed_checkpoint":
             objects["configmap"]["metadata"]["uid"] = "other"
-        return interrupted, *self.reconcile()
+        return interrupted, *self.reconcile(), []
 
     monkeypatch.setattr(voters, "run", run)
     if fault in (
         None,
         "substituted_binding",
         "substituted_after_interruption",
+        "unexpected_after_delete",
+        "unexpected_after_interruption",
+        "missed_stop",
         "lost_interruption",
         "unverified_interruption",
     ):
@@ -1078,6 +1084,14 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     self.rotation.reconcile(stop, inject=self.cut == "rewrapped")
 
             def join(self):
+                if fault == "missed_stop" and self.cut == "interruption_removed":
+                    self.exitcode = 0
+                if (fault == "unexpected_after_delete" and self.cut == "deleted") or (
+                    fault == "unexpected_after_interruption"
+                    and self.cut == "interruption_removed"
+                ):
+                    launch(3, 2, rotation_step="prepare-rotation")
+                    objects["pod"]["metadata"]["uid"] = "unexpected"
                 if (fault == "substituted_binding" and self.cut == "deleted") or (
                     fault == "substituted_after_interruption"
                     and self.cut == "interruption_removed"
@@ -1099,6 +1113,12 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
+        if fault == "unexpected_after_delete":
+            assert events[-1] == "deleted"
+            assert "create-pod" not in events
+        if fault in ("unexpected_after_interruption", "missed_stop"):
+            assert events[-1] == "interruption_removed"
+            assert events.count("create-pod") == 1
         if fault == "substituted_after_interruption":
             assert events[-1] == "interruption_removed"
             assert events.count("create-pod") == 1
@@ -1162,6 +1182,14 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     ]
     [restart] = drill.restarts
     assert restart["inventory_pod_uid"] == "first"
+    assert restart["worker_stops"] == [
+        "checkpointed",
+        "pinned",
+        "deleted",
+        "rewrapped",
+        "interruption_removed",
+        "created",
+    ]
     assert restart["interrupted_pod_uid"] == "injected"
     assert restart["resumed_pod_uid"] == "replacement"
     assert restart["pvc_uid"] == "claim"
@@ -1266,6 +1294,14 @@ def fleet_report(audit="kind-volume-recovery"):
                 pvc_uid=claims[node],
                 inventory_pod_uid=f"prepare-{node}",
                 interrupted_pod_uid=f"old-{node}",
+                worker_stops=[
+                    "checkpointed",
+                    "pinned",
+                    "deleted",
+                    "rewrapped",
+                    "interruption_removed",
+                    "created",
+                ],
                 resumed_pod_uid=f"new-{node}",
                 checkpoint_sha256=str(node) * 64,
             )
@@ -1370,6 +1406,11 @@ def test_restart_report_covers_rolling_inventory(audit):
     for field, value in (
         ("voter", 2),
         ("voter", True),
+        ("worker_stops", ["checkpointed", "pinned", "deleted", "rewrapped", "created"]),
+        (
+            "worker_stops",
+            list(reversed(report["rotation_restarts"][0]["worker_stops"])),
+        ),
         ("checkpoint_sha256", "2" * 64),
         ("checkpoint_sha256", ""),
         ("resumed_pod_uid", "old-2"),
