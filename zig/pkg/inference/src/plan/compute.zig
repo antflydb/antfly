@@ -655,6 +655,8 @@ pub const PlanCompute = struct {
     eager_by_op: [op_count]u64 = @splat(0),
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
+    /// `ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` with profiling (`noteProfile`).
+    sync_profile: bool = false,
     forward_start: u64 = 0,
 
     /// Resident slots rewrites resolved, by weight names and dimensions
@@ -679,6 +681,7 @@ pub const PlanCompute = struct {
             .scratch = std.heap.ArenaAllocator.init(allocator),
         };
         if (options.regions == .fallback) self.vtable.regions = fallbackRegions(&inner.vtable.regions);
+        self.sync_profile = options.profile and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_PROFILE_SYNC", false);
         for (inner.vtable.regions.plan_segment.step_ops) |name| {
             if (std.meta.stringToEnum(Op, name)) |op| self.step_ops.insert(op);
         }
@@ -2040,12 +2043,20 @@ pub const PlanCompute = struct {
     fn runNode(self: *PlanCompute, node: *Node) anyerror!void {
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
-        defer {
-            const at = @backingInt(node.op);
-            self.profile_calls[at] += 1;
-            self.profile_ns[at] += monotonicNs() -| start;
-        }
+        defer self.noteProfile(node.op, start);
         return node.exec(self, node);
+    }
+
+    /// Charge the time since `start` to `op`. With
+    /// `ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` an unframed entry waits for the
+    /// device first, so the per-op line is device time rather than the
+    /// time the host took to queue the entry (frames are left alone: run
+    /// with them off for a whole forward's attribution).
+    fn noteProfile(self: *PlanCompute, op: Op, start: u64) void {
+        if (self.sync_profile and !self.segment_submission and !self.frame_scope) self.inner.synchronize() catch {};
+        const at = @backingInt(op);
+        self.profile_calls[at] += 1;
+        self.profile_ns[at] += monotonicNs() -| start;
     }
 
     /// The entries that ended segments, most frequent first: where a
@@ -2254,6 +2265,7 @@ pub const PlanCompute = struct {
             const apply_start = if (self.options.profile) monotonicNs() else 0;
             defer if (self.options.profile) {
                 self.stats.rewrite_ns += monotonicNs() -| apply_start;
+                if (self.sync_profile) self.noteProfile(root.op, apply_start);
             };
             break :blk chain.rule.apply(&match) catch |err| {
                 for (chain.nodes) |node| self.discard(node);
@@ -2312,7 +2324,9 @@ pub const PlanCompute = struct {
         if (self.options.executor.allow_fusion) |allow| {
             if (!allow(self.options.executor.ctx, node.op, consumer.op)) return false;
         }
+        const fuse_start = if (self.sync_profile) monotonicNs() else 0;
         if (!try node.fuse.?(self, node, consumer)) return false;
+        if (self.sync_profile) self.noteProfile(consumer.op, fuse_start);
         self.stats.fused_nodes += 1;
         consumer.done = true;
         consumer.out.pending = false;
