@@ -612,3 +612,80 @@ The application must authenticate the event and separately verify the result aga
 before promotion. Antfly cannot attest to a reviewer identity supplied by
 a source document. Keep the journal, reviewer authorization, comparison
 policy and serving alias in the application.
+
+### Retiring a reader without rewriting accepted OCR
+
+Use [model replacement](../artifact-pipeline-migrations.md#replacing-a-model-in-place)
+for a compatible change to the primary reader or the recovery role. Resolve
+the effective model after parsing the original recipe. Preserve page source
+identity, render settings, provider transport and credentials. A replacement
+must satisfy the same reader and recovery constraints as initial admission.
+A receipt for a crop from another model cannot prove recovery by the new one.
+
+The previous-model selector checks the frozen outgoing role against each
+stored page. A primary grounded read names its reader. Plain transcription
+records a digest of the configured model when accepting its text. This
+identifies the binding used for dispatch, without claiming a verified model
+installation. For older output, use exact reader and revision evidence when
+available. Recovery must have a nonzero call
+count and the digest of the configured recovery model. That proves an
+attempt, even when its text was rejected. Selecting a page runs the page
+pipeline with the new binding. It does not force an unconditional crop.
+Unattributed results, unrelated models and authenticated transcripts are
+outside that selection.
+
+Inspect the published page inventory before fetching a PDF. Read one unit at
+a time and stop at the first eligible page. The worker checks the active
+model binding, PDF digest, descriptor fingerprints and prior page identities
+again before merging. A missing or malformed selection receipt must stop the
+work. A retry keeps the original selection across provider backoff. A prior
+review remains bound to its source and the existing correction journal.
+
+An optional AI reviewer can propose text against a page digest and a specific
+generation. Treat it as machine evidence. A proposed reading cannot sign a
+human review, revoke a correction, clear a review flag or authorize sending
+documents to a different provider. Changing that advisor only affects new
+suggestions. Keep the review queue independent of transcription and of the
+search alias.
+
+## Truncated scans with sparse labels
+
+A scanned page can have just two short hidden text lines and a visible
+footer while containing substantial handwriting. After grounding reaches
+the output limit, allow one plain full-page recovery within the existing
+budget if the hidden layer is intact and sparse. Exclude tables, numeric
+rows, markup and explicit redaction markers from this shortcut. The
+alternate must include the exact footer and additional literal evidence.
+Keep it as a private suggestion against the original page geometry. Preserve
+the failure, the original text and the review requirement.
+
+A truncated contact sheet may retain garbled filenames in an invisible layer
+without usable bands or a detector frame. For a suspect layer up to 4 KiB
+with at least four numbered photo labels and one distinct footer, use the
+same one-call plain fallback. The alternative must include the exact stamp
+and at least four numbered labels. A detector frame keeps its existing
+localized recovery path. For malformed grounding on these sheets or on short
+stamped pages, discard the invalid blocks entirely before asking the
+alternate reader for a private suggestion. An invalid caption in a
+description-only producer never triggers a literal read. Timeouts,
+cancellation and capacity errors retain their existing retry policies.
+
+### Detector, caption and review lifetimes
+
+The [artifact model policy](../artifact-pipeline-migrations.md#model-roles-and-ownership)
+also applies to the detector and the independent visual-description producer.
+A detector match needs the recorded detector identity on the grounded page.
+For a hosted caption, bind the provider, model and immutable revision to the
+receipt and send only the model ID to the provider. Carry earlier descriptions
+with their own attribution. A regenerated description may use different words. It must remain a valid description of
+the same kind with bound regions. Reject a failed read, abstention or
+literal OCR in place of a previously successful caption. An abstention
+with no identity cannot justify selecting a previous model. Replacing a reviewer
+does not schedule OCR or change a correction. Keep machine advice separate
+from source-bound human decisions.
+
+A nearly full-page black panel can have hidden PDF text boxes extending
+slightly beyond the physical page. Allow a bounded overhang only in the margin
+test used to suggest a private review. Keep the original evidence and
+publication requirements intact. A corroborated footer does not establish
+that a redacted interior is blank or that its transcript has been verified.

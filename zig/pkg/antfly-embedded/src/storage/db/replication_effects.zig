@@ -134,7 +134,10 @@ pub const restore_artifact_lineage_version: u32 = 56;
 pub const ordered_restore_artifact_page_version: u32 = 57;
 pub const restore_query_lineage_version: u32 = 58;
 pub const ordered_restore_query_lineage_version: u32 = 59;
-pub const artifact_journal_format = bound_artifact_publication_version;
+// Reader capability for catalog execution overrides, independent of the
+// bound publication envelope. Older standbys must upgrade before rotation.
+pub const model_rotation_reader: u32 = bound_artifact_publication_version + 1;
+pub const artifact_journal_format = model_rotation_reader;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {

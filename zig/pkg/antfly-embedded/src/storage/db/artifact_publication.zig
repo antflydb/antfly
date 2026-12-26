@@ -229,6 +229,7 @@ pub const ChunkGeneration = struct {
 pub const Command = struct {
     /// Null for ordinary work. Zero selects all review reasons.
     extraction_review_mask: ?u8 = null,
+    extraction_model_binding: ?@import("types.zig").ModelRotation.Binding = null,
     extraction_digest_only: bool = false,
     mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction } = .publish,
     producer_kind: enum { index, enrichment, resolver, graph, promotion } = .index,
@@ -293,6 +294,10 @@ pub const Command = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-artifact-publication-v1\x00");
         bytes(&hash, @tagName(self.mode));
+        if (self.extraction_model_binding) |binding| {
+            hash.update("extraction-model-binding-v1\x00");
+            hash.update(&binding);
+        }
         if (self.extraction_digest_only) hash.update("extraction-page-digests-v1\x00");
         if (self.extraction_review_mask) |mask| {
             hash.update("extraction-review-v1\x00");
@@ -426,6 +431,9 @@ pub const Command = struct {
     /// Structural validation is shared by proposal and apply. Family-specific
     /// codecs and catalog consumer authorization are checked by the owner too.
     pub fn validate(self: Command, alloc: std.mem.Allocator) !void {
+        if (self.extraction_model_binding) |binding| {
+            if (binding[0] > @import("types.zig").ModelRotation.detector or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
+        }
         if (self.extraction_digest_only and self.extraction_review_mask != null) return error.InvalidBatchRequest;
         if ((self.extraction_review_mask != null or self.extraction_digest_only) and (self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
         if (self.execution_identity != null) {

@@ -16,7 +16,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const ExecutionModelName = @import("../types.zig").ExecutionModelName;
+
 pub const ExecutionPolicy = struct {
+    ocr_reader_model: ?ExecutionModelName = null,
+    ocr_recovery_model: ?ExecutionModelName = null,
+    ocr_detector_model: ?ExecutionModelName = null,
+    invocation_model: ?ExecutionModelName = null,
     max_encoded_bytes_per_attachment: ?usize = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?usize = null,
@@ -24,6 +30,13 @@ pub const ExecutionPolicy = struct {
     max_document_pages: ?usize = null,
     max_ocr_recovery_regions: ?u8 = null,
 };
+
+fn modelField(policy: *ExecutionPolicy, key: []const u8) ?*?ExecutionModelName {
+    inline for (.{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" }) |field| {
+        if (std.mem.eql(u8, key, field)) return &@field(policy, field);
+    }
+    return null;
+}
 
 pub fn parseExecutionPolicyJson(alloc: Allocator, execution_json: []const u8) !ExecutionPolicy {
     if (execution_json.len == 0) return .{};
@@ -37,7 +50,11 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
     var out = ExecutionPolicy{};
     var iter = value.object.iterator();
     while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "max_output_tokens_per_item")) {
+        if (modelField(&out, entry.key_ptr.*)) |dest| {
+            const raw = entry.value_ptr.*;
+            if (raw != .string or !@import("../../../common/model_replacement.zig").validName(raw.string)) return error.InvalidEnrichmentExecutionConfig;
+            dest.* = ExecutionModelName.init(raw.string);
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "max_output_tokens_per_item")) {
             if (entry.value_ptr.* == .null) continue;
             out.max_output_tokens_per_item = std.math.cast(u32, try parsePositiveExecutionInteger(entry.value_ptr.*)) orelse return error.InvalidEnrichmentExecutionConfig;
         } else if (std.mem.eql(u8, entry.key_ptr.*, "max_encoded_bytes_per_attachment")) {

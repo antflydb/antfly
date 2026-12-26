@@ -19,6 +19,7 @@
 const std = @import("std");
 const inventory = @import("artifact_inventory.zig");
 const publication = @import("artifact_publication.zig");
+const model_fence_key = "\x00\x00__metadata__:artifact_model_fence";
 const recovery_fence_key = "\x00\x00__metadata__:artifact_ocr_recovery_fence";
 const window_fence_key = "\x00\x00__metadata__:artifact_window_set_fence";
 const reader_provenance_fence_key = "\x00\x00__metadata__:artifact_reader_provenance_fence";
@@ -31,6 +32,10 @@ pub fn windowSetFenced(txn: anytype, active: publication.Authority) !bool {
 
 pub fn readerProvenanceFenced(txn: anytype, active: publication.Authority) !bool {
     return hasAuthorityMarker(txn, reader_provenance_fence_key, active);
+}
+
+pub fn modelFenced(txn: anytype, active: publication.Authority) !bool {
+    return hasAuthorityMarker(txn, model_fence_key, active);
 }
 
 pub fn recoveryFenced(txn: anytype, active: publication.Authority) !bool {
@@ -55,6 +60,8 @@ fn stageReaderMarkers(txn: anytype, command: inventory.Command) !void {
         @memcpy(marker[8..32], &command.namespace);
         @memcpy(marker[32..64], &command.binding.digest);
         try txn.put(window_fence_key, &marker);
+        if (command.binding.effect_protocol >= inventory.model_rotation_protocol)
+            try txn.put(model_fence_key, &marker);
         if (command.binding.effect_protocol >= inventory.ocr_recovery_protocol)
             try txn.put(recovery_fence_key, &marker);
         if (command.binding.effect_protocol >= inventory.document_reader_provenance_protocol)
@@ -153,4 +160,27 @@ test "OCR recovery fence requires an installed decoder floor at the exact author
     try std.testing.expect(try recoveryFenced(&txn, active));
     active.epoch += 1;
     try std.testing.expect(!try recoveryFenced(&txn, active));
+}
+
+test "content aware OCR ordered attribution requires the matching model protocol and authority" {
+    const Txn = struct {
+        marker: ?[64]u8 = null,
+        fn put(self: *@This(), key: []const u8, bytes: []const u8) !void {
+            if (std.mem.eql(u8, key, model_fence_key)) self.marker = bytes[0..64].*;
+        }
+        fn get(self: *const @This(), key: []const u8) ![]const u8 {
+            try std.testing.expectEqualStrings(model_fence_key, key);
+            return if (self.marker) |*marker| marker else error.NotFound;
+        }
+    };
+    var txn = Txn{};
+    var active: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
+    var command: inventory.Command = .{ .namespace = active.namespace, .catalogs = .{}, .binding = .{ .epoch = active.epoch, .digest = active.catalog_digest, .semantic_digest = @splat(4), .effect_protocol = inventory.ocr_recovery_protocol } };
+    try stageReaderMarkers(&txn, command);
+    try std.testing.expect(!try modelFenced(&txn, active));
+    command.binding.effect_protocol = inventory.model_rotation_protocol;
+    try stageReaderMarkers(&txn, command);
+    try std.testing.expect(try modelFenced(&txn, active));
+    active.epoch += 1;
+    try std.testing.expect(!try modelFenced(&txn, active));
 }

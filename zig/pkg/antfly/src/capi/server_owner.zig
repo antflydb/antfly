@@ -11768,7 +11768,7 @@ pub fn storageOwnerArtifactOperationJson(
                 const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
                 return storageOwnerArtifactJsonResponse(out_response, .{ .handled = sequence != null, .accepted_sequence = sequence });
             }
-            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete, parsed.value.review_mask, parsed.value.digest_only) catch |err| switch (err) {
+            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete, parsed.value.review_mask, parsed.value.digest_only, parsed.value.previous_binding) catch |err| switch (err) {
                 error.ArtifactReplayAlreadyComplete => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false }),
                 error.ArtifactReplayNotSubmitted => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .retry_admission = true }),
                 else => return storageOwnerStatusFromError(err),
@@ -11777,7 +11777,7 @@ pub fn storageOwnerArtifactOperationJson(
             }
             // A selective replay must never fall back to unconditional work
             // if the producer changed while the page was being dispatched.
-            if (parsed.value.review_mask != null or parsed.value.only_incomplete or parsed.value.digest_only) return .invalid_argument;
+            if (parsed.value.review_mask != null or parsed.value.only_incomplete or parsed.value.digest_only or parsed.value.previous_binding != null) return .invalid_argument;
             const accepted = handle.db.reprocessDocumentArtifactAcceptance(
                 handle.alloc,
                 parsed.value.doc_key,

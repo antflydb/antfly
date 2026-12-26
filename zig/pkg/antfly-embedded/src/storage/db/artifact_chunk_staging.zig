@@ -712,7 +712,7 @@ test "model aware media staged chunk commands own bounded preparation through al
     try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, forged, catalogs));
 }
 
-test "ordered artifact inventory staged extraction binds page order, producer and source" {
+test "ordered artifact inventory staged extraction binds page order, producer and source for content aware OCR" {
     const a = std.testing.allocator;
     const encoded_catalog = try catalog.serializeCatalog(a, &.{.{ .name = "units", .kind = .asset, .source_field = "url", .producer_json = "{\"type\":\"document_extraction\"}" }});
     defer a.free(encoded_catalog);
@@ -896,6 +896,19 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     const codec = @import("artifact_publication_transport_codec.zig");
     const guarded = try requests.request(&token);
     const review = try requests.reviewRequest(&token, 0x81);
+    const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
+    const rotate = try requests.modelRequest(&token, binding);
+    const rotate_wire = try codec.encodeAlloc(a, rotate);
+    defer a.free(rotate_wire);
+    var rotated = try codec.decodeBorrowed(a, rotate_wire);
+    defer rotated.deinit();
+    try std.testing.expectEqual(binding, rotated.command.extraction_model_binding.?);
+    try std.testing.expect(!std.meta.eql(guarded.publication_digest, rotated.command.publication_digest));
+    const json = try std.json.Stringify.valueAlloc(a, rotate, .{});
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(publication.Command, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(binding, parsed.value.extraction_model_binding.?);
     const repair = try requests.digestRequest(&token);
     try std.testing.expect(!std.meta.eql(guarded.publication_digest, repair.publication_digest));
     const repair_wire = try codec.encodeAlloc(a, repair);

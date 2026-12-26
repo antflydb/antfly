@@ -6307,6 +6307,10 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(inventory.multi_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     try std.testing.expectEqual(@as(u16, 105), protocol.batch_multi_literal_protocol_version);
+    try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.artifact_effect_protocol);
+    request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
+    try std.testing.expect(@import("antfly_local_sources").storage_db_types.requiresCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.multi_literal_protocol;
     try std.testing.expectEqual(@as(u16, 106), protocol.batch_context_artifact_output_binding_protocol_version);
     // Combined requests must retain the higher authorization floor.
     request.record_context_artifact_audience = true;

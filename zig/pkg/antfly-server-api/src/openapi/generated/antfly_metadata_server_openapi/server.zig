@@ -1243,6 +1243,19 @@ pub const DeleteArtifactEnrichmentPathParams = struct {
     artifact_name: []const u8,
 };
 
+/// Replace a compatible artifact model
+pub const ReplaceArtifactModelPathParams = struct {
+    /// Name of the table
+    table_name: []const u8,
+    /// Stable generated artifact name.
+    artifact_name: []const u8,
+};
+
+/// Parse the JSON request body for replaceArtifactModel.
+pub fn parseReplaceArtifactModelBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ArtifactModelReplacement) {
+    return std.json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Reprocess a derived artifact across a table range
 pub const ReprocessDocumentArtifactRangePathParams = struct {
     /// Name of the table
@@ -2396,6 +2409,7 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/tables/{tableName}/artifacts", .operation_id = "listArtifactEnrichments", .request_body = .none, .streaming_response = false },
     .{ .method = "PUT", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "putArtifactEnrichment", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "deleteArtifactEnrichment", .request_body = .none, .streaming_response = false },
+    .{ .method = "PATCH", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "replaceArtifactModel", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess", .operation_id = "reprocessDocumentArtifactRange", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs", .operation_id = "startDocumentArtifactReprocessJob", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}", .operation_id = "getDocumentArtifactReprocessJob", .request_body = .none, .streaming_response = false },
@@ -2650,6 +2664,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "listArtifactEnrichments")) @compileError("ServerRouter: Impl missing required method 'listArtifactEnrichments'");
         if (!@hasDecl(Impl, "putArtifactEnrichment")) @compileError("ServerRouter: Impl missing required method 'putArtifactEnrichment'");
         if (!@hasDecl(Impl, "deleteArtifactEnrichment")) @compileError("ServerRouter: Impl missing required method 'deleteArtifactEnrichment'");
+        if (!@hasDecl(Impl, "replaceArtifactModel")) @compileError("ServerRouter: Impl missing required method 'replaceArtifactModel'");
         if (!@hasDecl(Impl, "reprocessDocumentArtifactRange")) @compileError("ServerRouter: Impl missing required method 'reprocessDocumentArtifactRange'");
         if (!@hasDecl(Impl, "startDocumentArtifactReprocessJob")) @compileError("ServerRouter: Impl missing required method 'startDocumentArtifactReprocessJob'");
         if (!@hasDecl(Impl, "getDocumentArtifactReprocessJob")) @compileError("ServerRouter: Impl missing required method 'getDocumentArtifactReprocessJob'");
@@ -2902,6 +2917,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.get("/tables/:tableName/artifacts", httpx.Handler.bind(self.impl, listArtifactEnrichments));
             try server.put("/tables/:tableName/artifacts/:artifactName/enrichment", httpx.Handler.bind(self.impl, putArtifactEnrichment));
             try server.delete("/tables/:tableName/artifacts/:artifactName/enrichment", httpx.Handler.bind(self.impl, deleteArtifactEnrichment));
+            try server.patch("/tables/:tableName/artifacts/:artifactName/enrichment", httpx.Handler.bind(self.impl, replaceArtifactModel));
             try server.post("/tables/:tableName/artifacts/:artifactName/reprocess", httpx.Handler.bind(self.impl, reprocessDocumentArtifactRange));
             try server.post("/tables/:tableName/artifacts/:artifactName/reprocess-jobs", httpx.Handler.bind(self.impl, startDocumentArtifactReprocessJob));
             try server.get("/tables/:tableName/artifacts/:artifactName/reprocess-jobs/:jobId", httpx.Handler.bind(self.impl, getDocumentArtifactReprocessJob));
@@ -4157,6 +4173,14 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.deleteArtifactEnrichment(ctx, table_name, artifact_name);
         }
 
+        /// Replace a compatible artifact model
+        /// PATCH /tables/{tableName}/artifacts/{artifactName}/enrichment
+        fn replaceArtifactModel(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            return impl.replaceArtifactModel(ctx, table_name, artifact_name);
+        }
+
         /// Reprocess a derived artifact across a table range
         /// POST /tables/{tableName}/artifacts/{artifactName}/reprocess
         fn reprocessDocumentArtifactRange(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -5154,6 +5178,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn listArtifactEnrichments(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn putArtifactEnrichment(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn deleteArtifactEnrichment(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
+//   fn replaceArtifactModel(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn reprocessDocumentArtifactRange(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn startDocumentArtifactReprocessJob(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn getDocumentArtifactReprocessJob(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !httpx.Response

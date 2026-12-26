@@ -86,6 +86,28 @@ pub fn validatePublicConfig(alloc: Allocator, cfg: types.EnrichmentConfig) !void
     if (cfg.field.len == 0 and cfg.template.len == 0 and !consumes_asset_artifact)
         return error.InvalidEnrichmentConfig;
     if (cfg.execution) |execution| {
+        if (execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or execution.invocation_model != null) {
+            if (cfg.kind != .asset) return error.InvalidEnrichmentExecutionConfig;
+            var recipe = try asset_producer.parseProducerConfig(alloc, cfg.producer_json);
+            defer recipe.deinit(alloc);
+            const raw = try std.json.Stringify.valueAlloc(alloc, execution, .{});
+            defer alloc.free(raw);
+            if (recipe.type == .document_extraction) {
+                var config = try document_extraction.parseConfig(alloc, recipe.config_json);
+                defer config.deinit(alloc);
+                try document_extraction.applyExecutionPolicy(alloc, &config, raw);
+            } else {
+                if (execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or
+                    @import("../../../privacy/document.zig").isArtifactName(cfg.name)) return error.InvalidEnrichmentExecutionConfig;
+                try asset_producer.applyBinding(alloc, &recipe, raw);
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const cfg_value = try std.json.parseFromSliceLeaky(std.json.Value, a, recipe.config_json, .{});
+                const updated = try std.json.Stringify.valueAlloc(a, .{ .type = @tagName(recipe.type), .config = cfg_value }, .{});
+                try validateAssetProducerConfig(alloc, updated);
+            }
+        }
         if (execution.max_encoded_bytes_per_attachment == 0) return error.InvalidEnrichmentExecutionConfig;
         if (execution.batch_items) |items| if (items == 0)
             return error.InvalidEnrichmentExecutionConfig;

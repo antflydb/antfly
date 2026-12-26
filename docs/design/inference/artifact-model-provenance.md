@@ -108,3 +108,18 @@ publication path.
 - Keep rejected candidates, retries and timing in the run diagnostics.
   An optional run identifier links the published provenance to those details.
   Redact credential and endpoint material from both surfaces.
+
+## Inference model replacement
+
+A recipe can outlive the provider model that first served it. Resolve a
+[replacement binding](../artifact-pipeline-migrations.md#replacing-a-model-in-place)
+at invocation time. Retain the original model, revision and source evidence
+on carried pages. The installed model describes the next dispatch. It cannot
+supply missing provenance for an earlier page. Recovery attempt identity is
+independent of the selected literal transcript and of a reviewer decision.
+
+For a direct asset, bind the dispatched adapter model to the exact output.
+A legacy receipt, cache hit or reviewer submission cannot acquire a model
+identity retroactively. A query-time reranker has no publication proof to
+migrate. Deployment changes affect subsequent calls. The storage and
+configuration boundaries are defined in the [role matrix](../artifact-pipeline-migrations.md#model-roles-and-ownership).

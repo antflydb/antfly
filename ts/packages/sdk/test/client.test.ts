@@ -84,6 +84,24 @@ describe("AntflyClient", () => {
     });
   });
 
+  it("only returns a model replacement job for an explicitly queued replay", async () => {
+    const change = { provider: "openai", role: "reviewer", model: "next" } as const;
+    mockPatch.mockResolvedValueOnce({ data: {}, response: new Response("{}", { status: 200 }) });
+    expect(await client.tables.artifacts.replaceModel("t", "a", change)).toBeUndefined();
+    expect(mockPatch).toHaveBeenCalledWith(
+      "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
+      { params: { path: { tableName: "t", artifactName: "a" } }, body: change }
+    );
+    const job = { job_id: 23, phase: "queued" };
+    mockPatch.mockResolvedValueOnce({ data: job, response: new Response(null, { status: 202 }) });
+    expect(
+      await client.tables.artifacts.replaceModel("t", "a", {
+        ...change,
+        reprocess: { selection: "previous_model" },
+      })
+    ).toEqual(job);
+  });
+
   describe("constructor", () => {
     it("should initialize with config", () => {
       expect(client).toBeInstanceOf(AntflyClient);

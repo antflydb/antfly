@@ -3362,6 +3362,7 @@ pub fn handleReprocessDocumentArtifactRange(
 
     if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
     if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
+    if (parsed.value.selection == .previous_model) return .{ .status = 400, .body = try alloc.dupe(u8, "previous_model requires a model replacement") };
     if (parsed.value.selection == .preview_review) return .{ .status = 400, .body = try alloc.dupe(u8, "use dry_run with needs_review") };
     if (parsed.value.exact_key.value) |key| {
         if (key.len == 0 or parsed.value.from_key.len != 0 or parsed.value.to_key.len != 0 or parsed.value.shard_cursors.len != 0)

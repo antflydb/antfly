@@ -1140,6 +1140,56 @@ pub const ArtifactDependencies = struct {
     }
 };
 
+pub const ArtifactModelReplacement = struct {
+    /// Select an existing artifact invocation. Query-time rerankers use named configuration and have no stored work.
+    role: ?[]const u8 = null,
+    /// Existing provider for this role.
+    provider: []const u8,
+    /// Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+    model: []const u8,
+    /// Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+    revision: ?[]const u8 = null,
+    reprocess: ?ModelReprocessOptions = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "role", "role", true },
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "revision", "revision", true },
+        .{ "reprocess", "reprocess", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.role) |value| {
+            try jw.objectField("role");
+            try jw.write(value);
+        }
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.reprocess) |value| {
+            try jw.objectField("reprocess");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const ArtifactNotCurrent = struct {
     @"error": []const u8,
     message: []const u8,
@@ -8976,6 +9026,47 @@ pub const MetadataLeaderUnavailableError = struct {
     message: []const u8,
     retryable: bool,
     retry_after_ms: i32,
+};
+
+pub const ModelReprocessOptions = struct {
+    /// One-time work. previous_model requires attributable evidence for the outgoing model. Unknown attribution never implies a match. needs_review requires a PDF review queue.
+    selection: ?[]const u8 = null,
+    /// Match any of these reasons. Valid only with needs_review.
+    reasons: ?[]const []const u8 = null,
+    /// Maximum source records per advance.
+    limit: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "selection", "selection", true },
+        .{ "reasons", "reasons", true },
+        .{ "limit", "limit", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.selection) |value| {
+            try jw.objectField("selection");
+            try jw.write(value);
+        }
+        if (self.reasons) |value| {
+            try jw.objectField("reasons");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 /// Cross-table batch operations in a single atomic transaction. Groups batch operations by table name. All operations across all tables are committed atomically using distributed 2-phase commit (2PC). **Atomicity**: Either all operations across all tables succeed, or none do. This enables use cases like transferring a record from one table to another, or maintaining referential integrity across tables.

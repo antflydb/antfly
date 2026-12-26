@@ -62,6 +62,13 @@ pub fn request(token: *Token) !publication.Command {
     return command;
 }
 
+pub fn modelRequest(token: *Token, binding: @import("types.zig").ModelRotation.Binding) !publication.Command {
+    var command = try request(token);
+    command.extraction_model_binding = binding;
+    command.publication_digest = command.digest();
+    return command;
+}
+
 pub fn digestRequest(token: *Token) !publication.Command {
     var command = try request(token);
     command.extraction_digest_only = true;
@@ -137,7 +144,7 @@ pub const Prepared = struct {
         const generation = if (manifest) |raw| (try @import("enrichment/document_extraction_completion.zig").snapshot(a, raw)).generation else 0;
         const next = std.math.add(u64, generation, 1) catch return error.InvalidBatchRequest;
         const key = try intent.keyAlloc(owned, document, config.name);
-        return .{ .arena = arena, .command = command, .root_guard = root_guard, .target_key = key, .target = intent.encodeExtraction(config.producer_json, next, command.extraction_digest_only) };
+        return .{ .arena = arena, .command = command, .root_guard = root_guard, .target_key = key, .target = if (command.extraction_model_binding != null) intent.modelTarget(config.producer_json, next) else intent.encodeExtraction(config.producer_json, next, command.extraction_digest_only) };
     }
 
     pub fn stage(self: *const @This(), a: Allocator, txn: anytype, index: u64) !void {
@@ -149,7 +156,8 @@ pub const Prepared = struct {
         try publication.validateArtifactSources(a, txn, c.namespace, c.sources, c.artifact_sources);
         const source = c.sources[0];
         const receipt_key = c.artifact_sources[0].key;
-        const receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0, c.extraction_review_mask);
+        var receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0, c.extraction_review_mask);
+        if (c.extraction_model_binding) |binding| intent.bindModel(&receipt, binding);
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
         try txn.put(self.target_key, &self.target);
         try txn.put(receipt_key, &receipt);

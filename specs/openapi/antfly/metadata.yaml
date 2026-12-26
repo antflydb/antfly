@@ -4891,6 +4891,50 @@ components:
           description: Per-shard continuation cursors for distributed repairs. Durable background repair jobs should persist and resume these independently instead of collapsing progress into a single global cursor.
           items:
             $ref: "#/components/schemas/DocumentArtifactReprocessShardCursor"
+    ArtifactModelReplacement:
+      type: object
+      additionalProperties: false
+      required: [provider, model]
+      properties:
+        role:
+          type: string
+          enum: [reader, recovery, detector, captioner, generator, extractor, classifier, reviewer, transcriber]
+          default: reader
+          description: Select an existing artifact invocation. Query-time rerankers use named configuration and have no stored work.
+        provider:
+          type: string
+          description: Existing provider for this role.
+        model:
+          type: string
+          maxLength: 256
+          description: Provider model ID. An Antfly registry model requires a revision or an inline @ pin.
+        revision:
+          type: string
+          description: Registry revision, omitted for a model ID that already includes its version. Hosted visual descriptions require an explicit revision.
+        reprocess:
+          $ref: "#/components/schemas/ModelReprocessOptions"
+    ModelReprocessOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        selection:
+          type: string
+          enum: [none, incomplete, needs_review, previous_model, all]
+          default: none
+          description: One-time work. previous_model requires attributable evidence for the outgoing model. Unknown attribution never implies a match. needs_review requires a PDF review queue.
+        reasons:
+          type: array
+          maxItems: 8
+          description: Match any of these reasons. Valid only with needs_review.
+          items:
+            type: string
+            enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+          description: Maximum source records per advance.
     DocumentArtifactReprocessJobStartRequest:
       type: object
       description: Request to create a durable table artifact reprocess job.
@@ -4955,7 +4999,7 @@ components:
             enum: [footer_only, uncovered_text_regions, identifier_disagreement, identifier_unverified, low_confidence, garbled_text, redaction_marker, table_fragment]
         selection:
           type: string
-          enum: [all, incomplete, needs_review, page_digests]
+          enum: [all, incomplete, needs_review, page_digests, previous_model]
           default: all
           description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. page_digests republishes completed PDF pages without inference after verifying the original PDF digest and all stored page identities. Use it for legacy pages missing source_sha256. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         job_id:
@@ -19269,6 +19313,41 @@ paths:
         description: Stable generated artifact name.
         schema:
           type: string
+    patch:
+      summary: Replace a compatible artifact model
+      description: |
+        Change the model used for subsequent invocations of an existing
+        asset enrichment. The provider must match the installed
+        connection. Preserves credentials, endpoint, recipe, accepted pages
+        and reviewer decisions. A changed binding can optionally create a
+        bounded, queued reprocess job. Advance it with the standard job API.
+        Repeating an already applied change creates no new work.
+      tags:
+        - index_management
+      operationId: replaceArtifactModel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArtifactModelReplacement"
+      responses:
+        "200":
+          description: Binding active. No job created.
+        "202":
+          description: Binding active and reprocessing queued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentArtifactReprocessJob"
+        "400":
+          description: Invalid model, provider, role or reprocess options.
+        "404":
+          description: Table or extraction artifact not found.
+        "409":
+          description: Concurrent catalog change.
+        "503":
+          description: Catalog or job store unavailable. Check the binding before retrying.
     put:
       summary: Register or replace an artifact enrichment
       description: |

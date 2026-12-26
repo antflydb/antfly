@@ -92,7 +92,56 @@ const quality_bit: u8 = 0x40;
 // A page digest repair is accepted only after the same reader floor as
 // content-aware OCR. It cannot fall through to a full extraction.
 const digest_bit: u8 = 0x20;
-const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit;
+const model_bit: u8 = 0x10;
+const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit | model_bit;
+
+// ARM1 requires its companion receipt. Its final 81 diagnostic bytes
+// carry the immutable job binding and checksum, even across backoff.
+const Binding = @import("types.zig").ModelRotation.Binding;
+const binding_start = diagnostic_receipt_len - @sizeOf(Binding) - 16;
+const binding_end = diagnostic_receipt_len - 16;
+
+fn requiresBinding(raw: []const u8) bool {
+    return raw.len == encoded_len and std.mem.eql(u8, raw[0..4], "ARM1");
+}
+
+pub fn modelTarget(config: []const u8, target: u64) [encoded_len]u8 {
+    var raw = encode(config, target);
+    @memcpy(raw[0..4], "ARM1");
+    std.crypto.hash.Blake3.hash(raw[0..44], raw[44..76], .{});
+    return raw;
+}
+
+fn bindingChecksum(raw: []const u8) [16]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(raw[4..36]);
+    hash.update(raw[binding_start..binding_end]);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    return digest[0..16].*;
+}
+
+pub fn bindModel(receipt: []u8, binding: Binding) void {
+    receipt[receipt_len] = model_bit;
+    @memcpy(receipt[binding_start..binding_end], &binding);
+    @memcpy(receipt[binding_end..diagnostic_receipt_len], &bindingChecksum(receipt));
+}
+
+pub fn modelReceipt(target: *const [encoded_len]u8, binding: Binding) [diagnostic_receipt_len]u8 {
+    var result = incompleteReceipt(target);
+    bindModel(&result, binding);
+    return result;
+}
+
+fn hasModel(raw: []const u8) bool {
+    return raw.len >= diagnostic_receipt_len and raw[receipt_len] & model_bit != 0;
+}
+
+pub fn modelBinding(raw: []const u8) ?Binding {
+    if (!hasModel(raw) or raw[receipt_len] & selection_bits != model_bit or raw[binding_start] > @import("types.zig").ModelRotation.detector or
+        !std.mem.eql(u8, raw[binding_end..diagnostic_receipt_len], &bindingChecksum(raw))) return null;
+    return raw[binding_start..binding_end].*;
+}
 
 pub fn digestReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
     var receipt = incompleteReceipt(intent);
@@ -137,6 +186,7 @@ pub fn stampReceipt(raw: []u8, sequence: u64) !void {
 pub fn receiptSequence(raw: []const u8, checked_intent: []const u8) ?u64 {
     if (!isReceipt(raw) or checked_intent.len != encoded_len or
         !std.mem.eql(u8, raw[4..36], checked_intent[44..76])) return null;
+    if (requiresBinding(checked_intent) != hasModel(raw) or (hasModel(raw) and modelBinding(raw) == null)) return null;
     if (requiresDigestReceipt(checked_intent) != digestOnly(raw) or (digestOnly(raw) and reviewOnly(raw))) return null;
     return stampedSequence(raw);
 }
@@ -149,9 +199,9 @@ pub fn receiptIdentity(raw: []const u8) ![]const u8 {
 pub fn extractionSequence(checked_intent: []const u8, receipt: ?[]const u8) !?u64 {
     if (receipt) |raw| {
         if (receiptSequence(raw, checked_intent)) |seq| return seq;
-        if (digestOnly(raw)) return error.InvalidArtifactPayload;
+        if (digestOnly(raw) or hasModel(raw)) return error.InvalidArtifactPayload;
     }
-    if (requiresDigestReceipt(checked_intent)) return error.InvalidArtifactPayload;
+    if (requiresDigestReceipt(checked_intent) or requiresBinding(checked_intent)) return error.InvalidArtifactPayload;
     return null;
 }
 
@@ -177,7 +227,7 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
     if (raw.len >= diagnostic_receipt_len) {
         observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~selection_bits);
-        const code = std.mem.sliceTo(raw[receipt_len + 1 .. diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
+        const code = std.mem.sliceTo(raw[receipt_len + 1 .. if (hasModel(raw)) binding_start else diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
     return observation;
@@ -201,6 +251,11 @@ pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservatio
     if (retry.stage) |stage| revised[receipt_len] = @backingInt(stage);
     if (incompleteOnly(raw)) revised[receipt_len] |= raw[receipt_len] & selection_bits;
     if (retry.error_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
+    if (hasModel(raw)) {
+        if (modelBinding(raw) == null) return null;
+        revised[receipt_len] |= model_bit;
+        @memcpy(revised[binding_start..], raw[binding_start..diagnostic_receipt_len]);
+    }
     if (reviewOnly(raw)) {
         revised[diagnostic_receipt_len - 2] = 0;
         revised[diagnostic_receipt_len - 1] = reviewMask(raw);
@@ -269,7 +324,7 @@ pub fn pending(raw: []const u8, config: []const u8, completed_generation: u64) !
 /// representation compatible with existing stores; assets still use the
 /// config-scoped accessor below.
 pub fn generation(raw: []const u8) !u64 {
-    if (requiresDigestReceipt(raw)) return error.InvalidArtifactPayload;
+    if (requiresDigestReceipt(raw) or requiresBinding(raw)) return error.InvalidArtifactPayload;
     return extractionGeneration(raw);
 }
 
@@ -278,7 +333,7 @@ fn requiresDigestReceipt(raw: []const u8) bool {
 }
 
 pub fn extractionGeneration(raw: []const u8) !u64 {
-    if (raw.len != encoded_len or !(requiresDigestReceipt(raw) or std.mem.eql(u8, raw[0..4], "ARP1"))) return error.InvalidArtifactPayload;
+    if (raw.len != encoded_len or !(requiresBinding(raw) or requiresDigestReceipt(raw) or std.mem.eql(u8, raw[0..4], "ARP1"))) return error.InvalidArtifactPayload;
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(raw[0..44], &checksum, .{});
     if (!std.mem.eql(u8, &checksum, raw[44..76])) return error.InvalidArtifactPayload;
@@ -423,4 +478,20 @@ test "content aware OCR page digest receipt keeps its selection across durable b
     try std.testing.expect(observeRetry(&next).?.stage == .source_fetch);
     try std.testing.expect(!digestOnly(&incompleteReceipt(&target)));
     try std.testing.expect(!digestOnly(&reviewReceipt(&target, 1)));
+}
+
+test "content aware OCR model rotation receipt rejects lost or stale selection on retry" {
+    const rotation = @import("types.zig").ModelRotation;
+    const binding = rotation.bind(false, "old", "recipe", "new", "");
+    const target = modelTarget("recipe", 4);
+    try std.testing.expectEqual(@as(u64, 4), try generationForConfig(&target, "recipe"));
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, null));
+    var receipt = modelReceipt(&target, binding);
+    try stampReceipt(&receipt, 123);
+    const next = withRetry(&receipt, 123, .{ .reason = .transient, .retry_at_ms = 55, .stage = .ocr, .error_code = RetryErrorCode.init("ResourceTemporarilyUnavailable") }).?;
+    try std.testing.expectEqual(binding, modelBinding(&next).?);
+    try std.testing.expectEqual(@as(u64, 123), (try extractionSequence(&target, &next)).?);
+    try std.testing.expectEqual(RetryStage.ocr, observeRetry(&next).?.stage.?);
+    receipt[binding_start + 1] ^= 1;
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &receipt));
 }

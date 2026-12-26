@@ -112,6 +112,7 @@ pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_
 pub const consensus_proof_decoder_version = protocol.batch_protocol_version;
 pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable_batch_protocol_version + 1;
 pub const context_capability: u64 = 1 << 8;
+pub const model_rotation_capability: u64 = 1 << 9;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -2683,6 +2684,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+
+            if (types.requiresCatalogEffectProtocol(req, protocol.artifact_effect_protocol)) {
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, model_rotation_capability });
+            }
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);

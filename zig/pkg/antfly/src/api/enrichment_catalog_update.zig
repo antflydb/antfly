@@ -38,6 +38,16 @@ fn inheritFrom(alloc: std.mem.Allocator, items: std.json.Value, name: []const u8
         const candidate = entry.object.get("name") orelse continue;
         const old_kind = entry.object.get("kind") orelse continue;
         if (candidate != .string or old_kind != .string or !std.mem.eql(u8, candidate.string, name) or !std.mem.eql(u8, old_kind.string, kind)) continue;
+        // Updating a budget must not silently undo an installed rotation.
+        if (entry.object.get("execution")) |old| if (old == .object) {
+            var policy = replacement.object.get("execution") orelse .null;
+            if (policy == .null) policy = .{ .object = .empty };
+            if (policy != .object) return error.InvalidExtensionEnrichment;
+            for ([_][]const u8{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" }) |key| {
+                if (old.object.get(key)) |v| try policy.object.put(alloc, key, v);
+            }
+            if (policy.object.count() != 0) try replacement.object.put(alloc, "execution", policy);
+        };
         for ([_][]const u8{ "producer_json", "producer", "transcriber" }) |field| if (entry.object.get(field)) |value| {
             try replacement.object.put(alloc, field, value);
             return true;

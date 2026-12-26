@@ -372,6 +372,27 @@ func (c *AntflyClient) ReprocessDocumentArtifactRange(ctx context.Context, table
 	return &result, nil
 }
 
+// ReplaceArtifactModel changes the active artifact model binding.
+// It returns a queued job when requested and nil when no job was created.
+func (c *AntflyClient) ReplaceArtifactModel(ctx context.Context, tableName, artifactName string, request ArtifactModelReplacement) (*DocumentArtifactReprocessJob, error) {
+	resp, err := c.client.ReplaceArtifactModel(ctx, tableName, artifactName, request)
+	if err != nil {
+		return nil, fmt.Errorf("replacing artifact model: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		return nil, fmt.Errorf("replacing artifact model: %w", readErrorResponse(resp))
+	}
+	var job DocumentArtifactReprocessJob
+	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
+		return nil, fmt.Errorf("parsing artifact reprocess job: %w", err)
+	}
+	return &job, nil
+}
+
 // StartDocumentArtifactReprocessJob starts a durable table-wide artifact reprocess job.
 func (c *AntflyClient) StartDocumentArtifactReprocessJob(ctx context.Context, tableName, artifactName string, request DocumentArtifactReprocessJobStartRequest) (*DocumentArtifactReprocessJob, error) {
 	resp, err := c.client.StartDocumentArtifactReprocessJob(ctx, tableName, artifactName, request)

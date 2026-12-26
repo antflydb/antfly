@@ -101,6 +101,7 @@ pub const context_inherited_rows_reader = replication_effects.context_inherited_
 pub const ordered_restore_artifact_page_reader = replication_effects.ordered_restore_artifact_page_version;
 
 pub const restore_query_lineage_reader = replication_effects.ordered_restore_query_lineage_version;
+pub const model_rotation_reader = replication_effects.model_rotation_reader;
 
 pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
     const text = raw orelse return 0;

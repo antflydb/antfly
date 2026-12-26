@@ -702,6 +702,20 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !u16 {
+        return (try self.fetchDataRaftCapabilities(base_uri, timeout_ms, cancellation)).data_raft_batch_protocol_version;
+    }
+
+    pub const DataRaftCapabilities = struct {
+        data_raft_batch_protocol_version: u16 = 0,
+        artifact_effect_protocol: u16 = 0,
+    };
+
+    pub fn fetchDataRaftCapabilities(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !DataRaftCapabilities {
         const uri = try self.joinRoute(base_uri, routes.Routes.internal_capabilities);
         defer self.alloc.free(uri);
         var resp = try self.executeRequest(.{
@@ -712,12 +726,12 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const Parsed = struct { data_raft_batch_protocol_version: u16 = 0 };
+        const Parsed = DataRaftCapabilities;
         const parsed = try std.json.parseFromSlice(Parsed, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
-        return parsed.value.data_raft_batch_protocol_version;
+        return parsed.value;
     }
 
     pub fn fetchLookup(

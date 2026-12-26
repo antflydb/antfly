@@ -30801,6 +30801,39 @@ pub const DataServer = struct {
         }
     }
 
+    // Probe only on catalog installation. Do not infer support from a
+    // snapshot barrier or reuse a quorum after its membership has changed.
+    fn requireModelRotationReaders(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !u64 {
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
+        var plan = blk: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+            break :blk try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
+        };
+        defer plan.deinit(alloc);
+        if (!plan.routes_complete) return error.LeaderUnavailable;
+        var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        for (plan.peers) |peer| {
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            const caps = client.fetchDataRaftCapabilities(
+                peer.raft_url,
+                @min(self.dataRaftBatchHttpTimeoutMs(deadline_ns), data_raft_protocol_capability_probe_timeout_ms),
+                cancellation,
+            ) catch return error.LeaderUnavailable;
+            if (caps.artifact_effect_protocol < @import("../common/data_raft_protocol.zig").artifact_effect_protocol)
+                return error.TableTopologyProtocolUpgradeRequired;
+        }
+        return plan.conf_state_fingerprint;
+    }
+
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
@@ -30814,7 +30847,9 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
-        const format = if (restores_query_lineage)
+        const format = if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("../common/data_raft_protocol.zig").artifact_effect_protocol))
+            api.model_rotation_reader
+        else if (restores_query_lineage)
             api.restore_query_lineage_reader
         else if (restored_artifact_page)
             api.ordered_restore_artifact_page_reader
@@ -30956,6 +30991,7 @@ pub const DataServer = struct {
             var restore_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
             defer if (restore_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
             var protocol_preflight: DataRaftBatchProtocolPreflight = .{};
+            var artifact_roster: ?u64 = null;
             var protocol_activation_entry: ?*DataRaftProtocolActivationEntry = null;
             var protocol_activation_lock_owned = false;
             var routed_write_admission: ?antfly.public_api.table_writes.ProvisionedTableWriteSource.RoutedWriteAdmission = null;
@@ -31035,6 +31071,8 @@ pub const DataServer = struct {
                         if (merge_source.phase == .finalized) return error.MergeSourceFenced;
                     }
                 }
+                if (antfly.db.types.requiresCatalogEffectProtocol(req, protocol.artifact_effect_protocol))
+                    artifact_roster = try self.requireModelRotationReaders(alloc, group_id, deadline_ns, route.cancellation);
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
                 const active = activation_entry.protocol_version.load(.acquire);
@@ -31409,6 +31447,9 @@ pub const DataServer = struct {
                             }
                             const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
                             if (!provider.supportsNativeReturnIdentifiedRows(group_id)) return error.IdentifiedBatchUnsupported;
+                        }
+                        if (artifact_roster) |fingerprint| {
+                            if (fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the

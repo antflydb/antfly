@@ -5197,7 +5197,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (privacy_output) |value| alloc.free(value);
             const validated = privacy_output orelse produced;
             try appendPreparedArtifactCopy(alloc, artifact_writes, item.artifact_key, validated);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, item.state_key, item.state_value);
+            var model_receipt = asset_producer_mod.ModelReceipt{};
+            try appendPreparedArtifactCopy(alloc, artifact_writes, item.state_key, model_receipt.encode(item.state_value, item.invocation_digest, validated));
 
             const text_indexes: []const []const u8 = item.request.consumer_indexes;
             try appendInlineFullTextDocument(alloc, documents, item.artifact_key, validated, text_indexes);
@@ -7161,7 +7162,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!force_reprocess and state_key != null and state_value != null) {
                 const existing_state = try S.ownerField(db, "core").*.getStoreValue(alloc, state_key.?);
                 defer if (existing_state) |value| alloc.free(value);
-                if (existing_state != null and std.mem.eql(u8, existing_state.?, state_value.?)) {
+                if (existing_state != null and asset_producer_mod.ModelReceipt.sameInput(existing_state.?, state_value.?)) {
                     const existing_asset = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
                     defer if (existing_asset) |value| alloc.free(value);
                     if (existing_asset) |value| {
@@ -7173,6 +7174,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            try asset_producer_mod.applyBinding(alloc, &producer_cfg, request.execution_json);
             if (producer_cfg.type == .reader or producer_cfg.type == .generator) {
                 if (try enrichment_types.withGenerationBudgetAlloc(alloc, producer_cfg.config_json, request.execution_json)) |updated| {
                     alloc.free(producer_cfg.config_json);
@@ -7205,6 +7207,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .artifact_key = item_artifact_key,
                         .state_key = item_state_key,
                         .state_value = item_state_value,
+                        .invocation_digest = producer_cfg.invocation_digest,
                     };
                     try appendPrecomputeAssetProducerBatchItem(alloc, db, items, item, artifact_writes, documents, coverage_outcomes);
                     return;
@@ -7240,7 +7243,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
 
             if (producer_cfg.type != .copy) {
-                try appendPreparedArtifactCopy(alloc, artifact_writes, state_key.?, state_value.?);
+                var model_receipt = asset_producer_mod.ModelReceipt{};
+                try appendPreparedArtifactCopy(alloc, artifact_writes, state_key.?, model_receipt.encode(state_value.?, producer_cfg.invocation_digest, validated));
             }
         }
 

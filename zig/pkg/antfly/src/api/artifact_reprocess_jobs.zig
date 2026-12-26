@@ -59,6 +59,7 @@ pub const JobPhase = enum {
 };
 
 pub const StartRequest = struct {
+    model_binding: ?db_mod.types.ModelRotation.Binding = null,
     selection: db_mod.types.ArtifactReprocessSelection = .all,
     reasons: []const db_mod.types.ReviewReason = &.{},
     from_key: []const u8 = "",
@@ -68,6 +69,7 @@ pub const StartRequest = struct {
 };
 
 pub const JobState = struct {
+    model_binding: ?db_mod.types.ModelRotation.Binding = null,
     selection: db_mod.types.ArtifactReprocessSelection = .all,
     reasons: []const db_mod.types.ReviewReason = &.{},
     job_id: u64,
@@ -167,6 +169,7 @@ pub const Store = struct {
             .reprocess_status = "in_progress",
             .from_key = req.from_key,
             .to_key = req.to_key,
+            .model_binding = req.model_binding,
             .selection = req.selection,
             .reasons = reasons[0..n],
             .limit = if (req.limit == 0) 100 else req.limit,
@@ -226,6 +229,7 @@ pub const Store = struct {
             .reprocess_status = reprocessStatusForPhase(phase, previous.pending_shards),
             .from_key = previous.from_key,
             .to_key = previous.to_key,
+            .model_binding = previous.model_binding,
             .selection = previous.selection,
             .reasons = previous.reasons,
             .limit = previous.limit,
@@ -284,6 +288,7 @@ pub const Store = struct {
             .reprocess_status = reprocessStatusForPhase(final_phase, pending_shards),
             .from_key = previous.from_key,
             .to_key = previous.to_key,
+            .model_binding = previous.model_binding,
             .selection = previous.selection,
             .reasons = previous.reasons,
             .limit = pass.limit,
@@ -339,6 +344,7 @@ pub const Store = struct {
             .reprocess_status = reprocessStatusForPhase(.running, current.pending_shards),
             .from_key = current.from_key,
             .to_key = current.to_key,
+            .model_binding = current.model_binding,
             .selection = current.selection,
             .reasons = current.reasons,
             .limit = current.limit,
@@ -384,6 +390,7 @@ pub const Store = struct {
             .reprocess_status = reprocessStatusForPhase(phase, current.pending_shards),
             .from_key = current.from_key,
             .to_key = current.to_key,
+            .model_binding = current.model_binding,
             .selection = current.selection,
             .reasons = current.reasons,
             .limit = current.limit,
@@ -518,6 +525,7 @@ pub const Store = struct {
                     .reprocess_status = reprocessStatusForPhase(recovered_phase, parsed.value.pending_shards),
                     .from_key = parsed.value.from_key,
                     .to_key = parsed.value.to_key,
+                    .model_binding = parsed.value.model_binding,
                     .selection = parsed.value.selection,
                     .reasons = parsed.value.reasons,
                     .limit = parsed.value.limit,
@@ -563,6 +571,7 @@ pub const Store = struct {
             .reprocess_status = reprocessStatusForPhase(.cancelled, current.pending_shards),
             .from_key = current.from_key,
             .to_key = current.to_key,
+            .model_binding = current.model_binding,
             .selection = current.selection,
             .reasons = current.reasons,
             .limit = current.limit,
@@ -902,4 +911,226 @@ test "artifact reprocess job cleanup removes recovered durable expired jobs" {
         store.cleanupExpiredJobs();
         try std.testing.expect((try store.loadJobAlloc(alloc, 42)) == null);
     }
+}
+
+pub const ModelChange = struct {
+    role: enum { reader, recovery, detector, captioner, generator, extractor, classifier, reviewer, transcriber } = .reader,
+    provider: []const u8,
+    model: []const u8,
+    revision: ?[]const u8 = null,
+    reprocess: struct {
+        selection: enum { none, incomplete, needs_review, previous_model, all } = .none,
+        reasons: []const db_mod.types.ReviewReason = &.{},
+        limit: u32 = 100,
+    } = .{},
+
+    pub const Update = struct { admitted: []const u8, job: ?StartRequest };
+
+    fn text(object: std.json.Value, name: []const u8) ![]const u8 {
+        if (object != .object) return error.InvalidModel;
+        const v = object.object.get(name) orelse return error.InvalidModel;
+        if (v != .string or v.string.len == 0) return error.InvalidModel;
+        return v.string;
+    }
+
+    fn find(root: std.json.Value, name: []const u8) !std.json.Value {
+        if (root != .object) return error.InvalidModel;
+        var entries = root.object.iterator();
+        while (entries.next()) |entry| {
+            const v = entry.value_ptr.*;
+            const list = if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) v else if (v == .object) v.object.get("enrichments") orelse continue else continue;
+            if (list != .array) continue;
+            for (list.array.items) |item| {
+                if (std.mem.eql(u8, text(item, "name") catch continue, name)) return item;
+            }
+        }
+        return error.ArtifactNotFound;
+    }
+
+    pub fn guard(table: anytype) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(std.mem.asBytes(&table.table_id));
+        hash.update(table.indexes_json);
+        return hash.finalResult();
+    }
+
+    /// Use arena-owned parsed values. Keep the private recipe opaque on the
+    /// way out, including API keys and the existing provider connection.
+    pub fn prepare(self: ModelChange, arena: std.mem.Allocator, catalog: []const u8, name: []const u8) !?Update {
+        const r = self.reprocess;
+        if (r.limit == 0 or r.limit > 1000 or r.reasons.len > 8 or (r.reasons.len != 0 and r.selection != .needs_review)) return error.InvalidSelection;
+        if (self.model.len == 0 or self.model.len > 256 or self.provider.len == 0) return error.InvalidModel;
+        const target = if (self.revision) |rev| blk: {
+            if ((!std.mem.eql(u8, self.provider, "antfly") and self.role != .captioner) or std.mem.indexOfScalar(u8, self.model, '@') != null or (rev.len != 40 and rev.len != 64)) return error.InvalidModel;
+            for (rev) |c| if (!std.ascii.isHex(c)) return error.InvalidModel;
+            break :blk try std.fmt.allocPrint(arena, "{s}@{s}", .{ self.model, rev });
+        } else self.model;
+        if (target.len > 256) return error.InvalidModel;
+        var item = try find(try std.json.parseFromSliceLeaky(std.json.Value, arena, catalog, .{}), name);
+        if (!std.mem.eql(u8, try text(item, "kind"), "asset")) return error.InvalidModel;
+        const raw = try text(item, "producer_json");
+        const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        const kind = try text(recipe, "type");
+        const cfg = recipe.object.get("config") orelse return error.InvalidModel;
+        if (cfg != .object) return error.InvalidModel;
+        const pdf = std.mem.eql(u8, kind, "document_extraction");
+        const Rotation = db_mod.types.ModelRotation;
+        var slot: u8 = Rotation.invocation;
+        var original: []const u8 = undefined;
+        var spec: std.json.Value = undefined;
+        var visual_provider: ?[]const u8 = null;
+        if (pdf and self.role != .transcriber) {
+            const ocr = cfg.object.get("ocr") orelse return error.InvalidModel;
+            if (ocr != .object) return error.InvalidModel;
+            const visual = std.mem.eql(u8, text(ocr, "mode") catch "", "visual_descriptions");
+            if (self.role == .captioner and !visual) return error.InvalidModel;
+            const primary = ocr.object.get("reader") orelse ocr.object.get("generator") orelse return error.InvalidModel;
+            slot = switch (self.role) {
+                .reader, .captioner => 0,
+                .generator => if (ocr.object.contains("generator")) 0 else return error.InvalidModel,
+                .recovery => 1,
+                .detector => Rotation.detector,
+                else => return error.InvalidModel,
+            };
+            spec = switch (slot) {
+                1 => ocr.object.get("recovery_generator") orelse primary,
+                Rotation.detector => ocr.object.get("detector") orelse return error.InvalidModel,
+                else => primary,
+            };
+            original = if (slot == 1 and !ocr.object.contains("recovery_generator")) try text(ocr, "recovery_model") else try text(spec, "model");
+            if (visual and !std.mem.eql(u8, self.provider, "antfly")) {
+                if (self.role != .captioner or self.revision == null) return error.InvalidModel;
+                visual_provider = self.provider;
+                original = try std.fmt.allocPrint(arena, "{s}@{s}", .{ original, try text(ocr, "caption_revision") });
+            }
+        } else {
+            if (r.selection == .needs_review or (pdf and r.selection == .previous_model)) return error.InvalidSelection;
+            if (pdf) {
+                const audio = cfg.object.get("transcription") orelse return error.InvalidModel;
+                if (audio != .object) return error.InvalidModel;
+                spec = audio.object.get("transcriber") orelse return error.InvalidModel;
+            } else {
+                const compatible = switch (self.role) {
+                    .classifier => std.mem.eql(u8, kind, "decision"),
+                    .reviewer, .captioner => std.mem.eql(u8, kind, "generator") or std.mem.eql(u8, kind, "reader"),
+                    .reader, .transcriber, .generator, .extractor => std.mem.eql(u8, kind, @tagName(self.role)),
+                    else => false,
+                };
+                if (!compatible) return error.InvalidModel;
+                const inner = if (self.role == .classifier) cfg.object.get("decider") orelse return error.InvalidModel else cfg;
+                if (inner != .object) return error.InvalidModel;
+                const generator = inner.object.get("generator") orelse .null;
+                spec = if (generator == .null) inner else generator;
+            }
+            original = try text(spec, "model");
+        }
+        if (!std.mem.eql(u8, try text(spec, "provider"), self.provider)) return error.ProviderMismatch;
+        const key: []const u8 = switch (slot) {
+            0 => "ocr_reader_model",
+            1 => "ocr_recovery_model",
+            Rotation.detector => "ocr_detector_model",
+            else => "invocation_model",
+        };
+        var policy = item.object.get("execution") orelse .null;
+        if (policy == .null) policy = .{ .object = .empty };
+        if (policy != .object) return error.InvalidModel;
+        const previous = if (policy.object.contains(key)) try text(policy, key) else original;
+        if (std.mem.eql(u8, target, previous)) return null;
+        try policy.object.put(arena, key, .{ .string = target });
+        try item.object.put(arena, "execution", policy);
+        // Captions publish provider-qualified identity but send the raw
+        // provider ID to the adapter. Match the published identity on replay.
+        const attributed = if (visual_provider) |provider| try std.fmt.allocPrint(arena, "{s}/{s}", .{ provider, previous }) else previous;
+        const binding = Rotation.bindRole(slot, attributed, raw, text(policy, "ocr_reader_model") catch "", text(policy, "ocr_recovery_model") catch "", text(policy, "ocr_detector_model") catch "", text(policy, "invocation_model") catch "");
+        const update = try std.json.Stringify.valueAlloc(arena, item, .{});
+        return .{ .admitted = update, .job = if (r.selection == .none) null else .{
+            .model_binding = binding,
+            .selection = switch (r.selection) {
+                .none => unreachable,
+                .all => .all,
+                .needs_review => .needs_review,
+                .previous_model => .previous_model,
+                .incomplete => .incomplete,
+            },
+            .advance = false,
+            .reasons = r.reasons,
+            .limit = r.limit,
+        } };
+    }
+};
+
+test "model rotation preserves the private recipe and defaults to no replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const recipe = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"a/old\",\"api_url\":\"https://example.test\"}}}}";
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "pdf", .kind = "asset", .producer_json = recipe, .execution = .{ .batch_items = 3 } }} }, .{});
+    var change = ModelChange{ .model = "a/v2", .provider = "antfly", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+    const first = (try change.prepare(a, catalog, "pdf")).?;
+    try std.testing.expect(first.job == null);
+    const persisted = try std.fmt.allocPrint(a, "{{\"enrichments\":[{s}]}}", .{first.admitted});
+    try std.testing.expect((try change.prepare(a, persisted, "pdf")) == null);
+    change.model = "a/v3";
+    change.reprocess.selection = .previous_model;
+    const second = (try change.prepare(a, persisted, "pdf")).?;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, second.admitted, .{});
+    try std.testing.expectEqualStrings(recipe, try ModelChange.text(parsed, "producer_json"));
+    try std.testing.expectEqual(@as(i64, 3), parsed.object.get("execution").?.object.get("batch_items").?.integer);
+    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "a/v2@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", recipe, "a/v3@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""), second.job.?.model_binding.?);
+    change.provider = "vertex";
+    change.revision = null;
+    try std.testing.expectError(error.ProviderMismatch, change.prepare(a, persisted, "pdf"));
+    change.reprocess.reasons = &.{.low_confidence};
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, persisted, "pdf"));
+}
+
+test "model rotation accepts only compatible invocation slots and replay selections" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const provider = .{ .provider = "vertex", .model = "old" };
+    const gen = try std.json.Stringify.valueAlloc(a, .{ .type = "generator", .config = .{ .generator = provider } }, .{});
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "advice", .kind = "asset", .producer_json = gen }} }, .{});
+    var change = ModelChange{ .provider = "vertex", .model = "new", .role = .reviewer };
+    const updated = (try change.prepare(a, catalog, "advice")).?;
+    try std.testing.expect(updated.job == null);
+    try std.testing.expect(std.mem.indexOf(u8, updated.admitted, "\"invocation_model\":\"new\"") != null);
+    change.reprocess.selection = .needs_review;
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "advice"));
+    change.reprocess.selection = .previous_model;
+    const job = (try change.prepare(a, catalog, "advice")).?.job.?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.invocation, job.model_binding.?[0]);
+    change.role = .detector;
+    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "advice"));
+    inline for (.{ .{ "decision", .classifier }, .{ "extractor", .extractor }, .{ "reader", .reader }, .{ "generator", .captioner }, .{ "generator", .generator }, .{ "transcriber", .transcriber } }) |pair| {
+        const cfg = if (comptime std.mem.eql(u8, pair[0], "decision")) .{ .decider = provider } else provider;
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .type = pair[0], .config = cfg }, .{});
+        const old = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "item", .kind = "asset", .producer_json = raw }} }, .{});
+        change.role = pair[1];
+        try std.testing.expect((try change.prepare(a, old, "item")).?.job != null);
+    }
+}
+
+test "model rotation binds hosted caption and detector selectors to the outgoing dispatch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pin = "0123456789abcdef0123456789abcdef01234567";
+    const generator = .{ .provider = "openai", .model = "old" };
+    const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .generator = generator, .caption_revision = pin } } }, .{});
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
+    var change = ModelChange{ .role = .captioner, .provider = "openai", .model = "new", .reprocess = .{ .selection = .previous_model } };
+    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "caption"));
+    change.revision = pin;
+    const update = (try change.prepare(a, catalog, "caption")).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new@" ++ pin, ""), update.job.?.model_binding.?);
+    const detector = .{ .provider = "antfly", .model = "owner/detector@" ++ pin };
+    const raw = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "auto", .reader = generator, .detector = detector } } }, .{});
+    const installed = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "pages", .kind = "asset", .producer_json = raw }} }, .{});
+    change.role = .detector;
+    change.provider = "antfly";
+    change.model = "owner/next";
+    const rotated = (try change.prepare(a, installed, "pages")).?;
+    const rotation = db_mod.types.ModelRotation;
+    try std.testing.expectEqual(rotation.bindRole(rotation.detector, detector.model, raw, "", "", "owner/next@" ++ pin, ""), rotated.job.?.model_binding.?);
 }

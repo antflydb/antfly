@@ -1486,6 +1486,19 @@ pub const DeleteArtifactEnrichmentPathParams = struct {
     artifact_name: []const u8,
 };
 
+/// Replace a compatible artifact model
+pub const ReplaceArtifactModelPathParams = struct {
+    /// Name of the table
+    table_name: []const u8,
+    /// Stable generated artifact name.
+    artifact_name: []const u8,
+};
+
+/// Parse the JSON request body for replaceArtifactModel.
+pub fn parseReplaceArtifactModelBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ArtifactModelReplacement) {
+    return std.json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Reprocess a derived artifact across a table range
 pub const ReprocessDocumentArtifactRangePathParams = struct {
     /// Name of the table
@@ -2663,6 +2676,7 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/tables/{tableName}/artifacts", .operation_id = "listArtifactEnrichments", .request_body = .none, .streaming_response = false },
     .{ .method = "PUT", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "putArtifactEnrichment", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "deleteArtifactEnrichment", .request_body = .none, .streaming_response = false },
+    .{ .method = "PATCH", .path = "/tables/{tableName}/artifacts/{artifactName}/enrichment", .operation_id = "replaceArtifactModel", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess", .operation_id = "reprocessDocumentArtifactRange", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs", .operation_id = "startDocumentArtifactReprocessJob", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}", .operation_id = "getDocumentArtifactReprocessJob", .request_body = .none, .streaming_response = false },
@@ -2932,6 +2946,7 @@ pub const routes = [_]Route{
 //   fn listArtifactEnrichments(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn putArtifactEnrichment(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn deleteArtifactEnrichment(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
+//   fn replaceArtifactModel(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn reprocessDocumentArtifactRange(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn startDocumentArtifactReprocessJob(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8) !httpx.Response
 //   fn getDocumentArtifactReprocessJob(self: *Impl, ctx: *httpx.Context, table_name: []const u8, artifact_name: []const u8, job_id: []const u8) !httpx.Response

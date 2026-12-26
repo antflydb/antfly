@@ -252,6 +252,8 @@ export type {
   DocumentArtifactManifestList,
   DocumentArtifactReprocessFailure,
   DocumentArtifactReprocessJob,
+  ArtifactModelReplacement,
+  ModelReprocessOptions,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
   DocumentArtifactReprocessRetry,

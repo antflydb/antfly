@@ -26,6 +26,7 @@ pub const StorageKernelArtifactDocumentRequest = struct {
     observe_extraction: ?[32]u8 = null,
     only_incomplete: bool = false,
     review_mask: ?u8 = null,
+    previous_binding: ?@import("../storage/db/types.zig").ModelRotation.Binding = null,
     digest_only: bool = false,
     doc_key: []const u8,
     artifact_name: []const u8,

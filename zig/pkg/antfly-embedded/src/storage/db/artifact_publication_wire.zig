@@ -21,6 +21,7 @@ const binary = @import("relational/integrity/json.zig");
 const WireMutation = struct { family: publication.Family, key: []const u8, value_base64: ?[]const u8, source_index: u32 };
 const Wire = struct {
     extraction_review_mask: ?u8 = null,
+    extraction_model_binding: ?@import("types.zig").ModelRotation.Binding = null,
     extraction_digest_only: bool = false,
     mode: @FieldType(publication.Command, "mode") = .publish,
     producer_kind: @FieldType(publication.Command, "producer_kind") = .index,
@@ -64,6 +65,13 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
     }
     inline for (comptime std.meta.fieldNames(publication.Command)) |reflected_name| {
         if (comptime std.mem.eql(u8, reflected_name, "execution_identity")) continue;
+        if (comptime std.mem.eql(u8, reflected_name, "extraction_model_binding")) {
+            if (command.extraction_model_binding) |binding| {
+                try stream.objectField(reflected_name);
+                try stream.write(binding);
+            }
+            continue;
+        }
         if (comptime std.mem.eql(u8, reflected_name, "extraction_digest_only")) {
             if (command.extraction_digest_only) {
                 try stream.objectField(reflected_name);
