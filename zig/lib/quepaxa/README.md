@@ -329,13 +329,20 @@ The test then crashes both successors and reopens only those two disks.
 It checks the restored rows, retries the original request again, verifies
 the later update survived, and commits a new write.
 
-A published SQL `TRUNCATE` binds its empty generation to the predecessor
-table, shard and range. Voter replacement reconstructs this identity from
-the published job. Native loss recovery and schema-only snapshots have
-separate origin proofs and remain ineligible for this handoff.
+Voter replacement reconstructs a published restore's identity from the
+job and checks the destination catalog incarnation at admission and
+snapshot recovery. Backup restores bind an artifact descriptor. SQL
+`TRUNCATE` binds an empty generation to the predecessor table, shard and
+range. `CREATE TABLE AS SELECT` and materialized views bind a sealed query
+capture. For a transaction that retained two images, only the current
+image can authorize replacement. Native loss recovery and schema-only
+snapshots have separate origin proofs and remain ineligible for this handoff.
+
 The [relational drain test](../../e2e/antfly/test_relational_integrity_recovery.py)
-writes before and after truncation, replaces a voter, then forces reads
-and a new write through a quorum that includes the replacement.
+writes before and after publication, replaces a voter, restarts the
+catalog and forces reads and a new write through a quorum that includes
+the replacement. It checks that the first row survives a copy and stays
+absent after truncation.
 
 A backup coordinator can run on a gateway without a local shard. It sends
 checkpoint pin and cleanup requests to the capture node recorded at admission.

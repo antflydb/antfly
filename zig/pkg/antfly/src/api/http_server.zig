@@ -29093,6 +29093,9 @@ pub const ApiHttpServer = struct {
             for (names, statuses) |name, *status| status.* = .{ .name = name, .status = "skipped", .@"error" = null };
             return backups_api.encodeClusterRestoreResponse(self.alloc, statuses);
         };
+        // Successor admission and snapshot recovery reconstruct the owner
+        // from this exact destination catalog, even for unbound HTTP calls.
+        plan.expected_incarnation = snapshot.status.metadata_incarnation;
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
         if (proof != null) {

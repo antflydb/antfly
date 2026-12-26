@@ -2802,6 +2802,7 @@ def test_truncate_child_retires_external_parent_references(
     [
         backups._quepaxa_backend(
             auth_enabled=True,
+            shared_bootstrap_admin=True,
             repair_placements=True,
             protect_quepaxa_replica=True,
             enroll_store_roots=True,
@@ -2810,9 +2811,12 @@ def test_truncate_child_retires_external_parent_references(
     indirect=True,
 )
 @pytest.mark.usefixtures("policy_credentials")
-def test_quepaxa_drain_relocates_truncated_relation(three_by_three_backup_cluster):
+@pytest.mark.parametrize("operation", ["truncate", "ctas"])
+def test_quepaxa_drain_relocates_published_relation(
+    three_by_three_backup_cluster, operation
+):
     cluster = three_by_three_backup_cluster
-    table = "drained_truncate"
+    table = "drained_source"
     base = cluster.data_api_urls[0]
     with requests.Session() as session, ExitStack() as stack:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
@@ -2826,6 +2830,24 @@ def test_quepaxa_drain_relocates_truncated_relation(three_by_three_backup_cluste
                 restart_read_snapshot=statement.startswith("SELECT "),
                 timeout_s=60,
             )
+
+        def observations():
+            return [
+                {
+                    "table_id": cluster.table_ids.get(table),
+                    "statuses": snapshot.get("merged_group_statuses"),
+                    "placements": [
+                        (
+                            intent["record"]["group_id"],
+                            intent["record"]["local_node_id"],
+                            intent["serving_state"],
+                        )
+                        for intent in snapshot["placement_intents"]
+                    ],
+                }
+                for snapshot in cluster.last_metadata_snapshots
+                if snapshot
+            ]
 
         def topology(previous_id=None):
             # TRUNCATE publishes a new physical owner under the same SQL name.
@@ -2842,23 +2864,33 @@ def test_quepaxa_drain_relocates_truncated_relation(three_by_three_backup_cluste
         sql(f"INSERT INTO {table} VALUES (1)")
         before = wait_until(topology, timeout_s=30)
         assert before, (
-            cluster.last_metadata_snapshot_observations,
+            observations(),
             cluster.debug_logs(),
         )
-        statement = f"TRUNCATE TABLE {table}"
+        if operation == "truncate":
+            statement = f"TRUNCATE TABLE {table}"
+            expected = [["2"]]
+        else:
+            source = table
+            table = "drained_copy"
+            statement = f"CREATE TABLE {table} AS SELECT id FROM {source}"
+            expected = [["1"], ["2"]]
         wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
         sql(f"INSERT INTO {table} VALUES (2)")
         after = wait_until(lambda: topology(before[0]), timeout_s=30)
         assert after and after[1].isdisjoint(before[1]), (
             before,
             after,
-            cluster.last_metadata_snapshot_observations,
+            observations(),
             cluster.debug_logs(),
         )
         drain = backups._QuePaxaDrain(cluster, after[1])
         base, _, _ = drain.replace_voter(stack, 0, max(cluster.data_node_ids))
+        # Reopen the catalog that authorized the replacement, then force
+        # the new voter to participate in every data quorum.
+        cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False, voters=(1,))
         select = f"SELECT id FROM {table} ORDER BY id"
-        assert sql(select)["rows"] == [["2"]], drain.diagnostics()
+        assert sql(select)["rows"] == expected, drain.diagnostics()
         sql(f"INSERT INTO {table} VALUES (3)")
-        assert sql(select)["rows"] == [["2"], ["3"]], drain.diagnostics()
+        assert sql(select)["rows"] == expected + [["3"]], drain.diagnostics()

@@ -64031,7 +64031,7 @@ pub const ApplyStore = struct {
         const source_raw = (try stagingGet(txn, try rangeKeyForGroup(&key, group, proof.source_group_id))) orelse return null;
         const source = try decodeRangeRecord(a, source_raw);
         if (source_genesis.value.restore_reservation) |restore| {
-            const owner = (try restoreReplicaOwnerTxn(a, txn, group, source_genesis.value, restore, null)) orelse return null;
+            const owner = (try restoreReplicaOwnerTxn(a, txn, group, source_genesis.value, restore, null, null)) orelse return null;
             if (!owner.published) return null;
         }
         if (source_genesis.value.fk_reservation) |fk| {
@@ -64347,7 +64347,9 @@ pub const ApplyStore = struct {
     // check. Backup restores bind an artifact descriptor. SQL population
     // replacements must bind the current transaction image, never its base.
     fn supportsRestoreSuccessor(scope: @FieldType(initial_placement.RestoreOwner, "scope")) bool {
-        if (scope.population != null) return scope.isCatalogCurrentPopulation();
+        // CTAS and materialized views seal a query capture. Only SQL
+        // transaction cohorts have a separate frozen and current image.
+        if (scope.population) |capture| return capture.transaction_rows == null or scope.isCatalogCurrentPopulation();
         // TRUNCATE replaces the old range with an empty generation. Its
         // scope binds the predecessor namespace instead of an artifact.
         // Native reset and schema-only restore use separate loss proofs.
@@ -64365,7 +64367,7 @@ pub const ApplyStore = struct {
             return .{ .id = try identity.splitDestination(metadata_group, incarnation, table.table_id, table.name, proof, range.group_id) };
         }
         if (genesis.restore_reservation) |reservation| {
-            const owner = (try restoreReplicaOwnerTxn(a, txn, metadata_group, genesis, reservation, range)) orelse return null;
+            const owner = (try restoreReplicaOwnerTxn(a, txn, metadata_group, genesis, reservation, range, incarnation)) orelse return null;
             if (!owner.published or !supportsRestoreSuccessor(owner.scope) or !std.mem.eql(u8, owner.table_name, table.name)) return null;
             const origin = try identity.RestoreOrigin.fromScope(owner.scope);
             try origin.validateFor(table.table_id, range.group_id);
@@ -64469,7 +64471,7 @@ pub const ApplyStore = struct {
                 try relationOptional(txn, try rangeKeyForGroup(&key, metadata_group, genesis.group_id)) != null) return null;
             break :historical (try retainedRestoreTarget(a, txn, metadata_group, genesis.table_id, genesis.group_id, proof)) orelse return null;
         };
-        if (restored.job.state != .published or (restored.target.population != null and restored.job.plan.catalog_binding == null) or
+        if (restored.job.state != .published or
             !std.meta.eql(restored.job.plan.expected_incarnation, @as(?[32]u8, incarnation)) or
             restored.target.table.sql_persistence != null) return null;
         const original = restored.target.ranges[restored.range_index];
@@ -65287,7 +65289,7 @@ pub const ApplyStore = struct {
             try stagingGet(&txn, try rangeKeyForGroup(&key, metadata_group, request.group_id)) == null)
             return a.dupe(u8, "null");
         const restore_owner = if (genesis.value.restore_reservation) |proof|
-            (try restoreReplicaOwnerTxn(tmp, &txn, metadata_group, genesis.value, proof, retained_range)) orelse return a.dupe(u8, "null")
+            (try restoreReplicaOwnerTxn(tmp, &txn, metadata_group, genesis.value, proof, retained_range, if (successor) |value| value.plan.metadata_incarnation else null)) orelse return a.dupe(u8, "null")
         else
             null;
         if (successor) |current| if (restore_owner) |owner| {
@@ -65381,8 +65383,11 @@ pub const ApplyStore = struct {
         return donor;
     }
 
-    fn restoreReplicaOwnerTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, genesis: initial_placement.Genesis, proof: initial_placement.RestoreReservation, retained_range: ?metadata.RangeRecord) !?initial_placement.RestoreOwner {
+    fn restoreReplicaOwnerTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, genesis: initial_placement.Genesis, proof: initial_placement.RestoreReservation, retained_range: ?metadata.RangeRecord, successor_incarnation: ?[32]u8) !?initial_placement.RestoreOwner {
         const restored = (try restorePlacementTargetTxn(a, txn, group, genesis.table_id, genesis.group_id, proof)) orelse return null;
+        // A successor must reproduce the incarnation binding checked by
+        // snapshot recovery. Initial owners can still reopen older jobs.
+        if (successor_incarnation != null and !std.meta.eql(restored.job.plan.expected_incarnation, successor_incarnation)) return null;
         switch (restored.job.state) {
             .importing, .validating, .cutover, .activating, .canceling, .published => {},
             .canceled, .preparing_sources => return null,
@@ -69361,6 +69366,46 @@ fn initialFkRootGeneration(
 fn decodePlacementIntent(alloc: std.mem.Allocator, encoded: []const u8) !raft_reconciler.PlacementIntent {
     var pos: usize = 0;
     return try readPlacementIntent(alloc, encoded, &pos);
+}
+
+test "QuePaxa restore successors accept sealed query captures and reject frozen transaction images" {
+    var scope: @FieldType(initial_placement.RestoreOwner, "scope") = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 0, .shard_id = 0, .range_id = 0 },
+        .target_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+        .target_schema_digest = @splat(3),
+        .population = .{
+            .capture_id = @splat(4),
+            .definition = @splat(5),
+            .source_definition = @splat(6),
+            .target_schema = @splat(3),
+            .principal_instance = @splat(7),
+            .catalog_revision = 8,
+            .write_version = 9,
+            .partition = 5,
+        },
+    };
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+
+    scope.catalog_intent_digest = @splat(10);
+    scope.population.?.transaction_rows = .{
+        .transaction = @splat(11),
+        .generation_nonce = @splat(4),
+        .source_rows = 1,
+        .rows = 1,
+        .content = @splat(12),
+    };
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(ApplyStore.supportsRestoreSuccessor(scope));
+    scope.population.?.transaction_rows.?.image = .frozen;
+    scope.source_artifact_digest = try scope.population.?.digest();
+    try scope.validate();
+    try std.testing.expect(!ApplyStore.supportsRestoreSuccessor(scope));
 }
 
 test "QuePaxa restore successors distinguish TRUNCATE from native empty origins" {

@@ -257,6 +257,7 @@ fn executeInner(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         prepared = try std.json.parseFromSliceLeaky(create.Prepared, a, bytes, .{ .allocate = .alloc_always });
         break;
     }
+    try context.checkMetadataIncarnation(prepared.metadata_incarnation);
     const guard = prepared.creation_guard orelse return error.InvalidSqlBackendResponse;
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
@@ -292,7 +293,7 @@ fn executeInner(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         .ranges = prepared.child_ranges,
         .catalog_binding = .{ .sql_relation_id = if (view_definition == null and refresh == null) prepared.catalog_id else null, .kind = if (view_definition != null or refresh != null) .view else .table, .id = prepared.child.sql_materialized_view_id orelse prepared.child.table_id, .parent_id = ns, .tablespace_id = prepared.tablespace_id, .name = target.table, .storage_name = prepared.child.name },
     };
-    const plan: stages.Plan = .{ .id = id, .cohort_digest = source.definition, .targets = &.{destination} };
+    const plan: stages.Plan = .{ .id = id, .expected_incarnation = prepared.metadata_incarnation, .cohort_digest = source.definition, .targets = &.{destination} };
     try plan.validate(a);
     var receipt = try receiptAlloc(allocators.result, target, prepared.child.sql_materialized_view_id orelse prepared.child.table_id, job_id, key);
     var transferred = false;
@@ -300,6 +301,7 @@ fn executeInner(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     const start_request: jobs.StartRequest = .{
         .scope = .cluster,
         .source_kind = .query_population,
+        .expected_incarnation = plan.expected_incarnation,
         .routine_actor = if (try @import("../triggers/restore.zig").needsActorForPlan(a, plan)) try @import("../triggers/restore.zig").actorForAdmission(server, identity) else null,
         .restore_mode = if (refresh != null) "overwrite" else "fail_if_exists",
         .backup_id = try a.dupe(u8, &std.fmt.bytesToHex(source.definition, .lower)),
