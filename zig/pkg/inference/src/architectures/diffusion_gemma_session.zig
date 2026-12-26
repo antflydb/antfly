@@ -500,11 +500,15 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const has_media = prepared.video != null or prepared.images.items.len != 0;
             var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length), has_media);
             if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg, has_media);
+            const text_scratch = estimate.scratch_bytes;
             if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
+            const source_scratch = estimate.scratch_bytes - text_scratch;
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
             estimate.host_metadata_bytes +|= prepared.host;
             estimate.scratch_bytes +|= prepared.workspace;
             if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+                std.log.info("diffusion admission prompt_rows={d} kv={d} scratch={d} (text {d}, source arithmetic {d}, media {d}) host={d} (media {d})", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, text_scratch, source_scratch, prepared.workspace, estimate.host_metadata_bytes, prepared.host });
             var waiter: Scheduler.Waiter = .{};
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);

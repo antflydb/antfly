@@ -2921,6 +2921,12 @@ test "DiffusionGemma Metal reference scratch includes packed projections and ran
     try std.testing.expectEqual(@as(usize, 13 + 2 * (2816 * 262144 + 256 * 2816 + 256 * 262144)), estimate.scratch_bytes);
     try std.testing.expectEqual(@as(usize, 17 + 256 * 2816 * 8 * 4), estimate.host_metadata_bytes);
     try std.testing.expectEqual(@as(usize, 9), estimate.kv_bytes);
+    // A long media prompt adds its packed hidden rows and ranked experts,
+    // never prompt-row logits.
+    var long = Estimate{ .prompt_tokens = 2370, .retained_tokens = 2626, .kv_bytes = 0, .kv_tier = .backend, .scratch_bytes = 0, .scratch_tier = .backend };
+    mps_reference.reserveWorkspace(&long, 2816, 262144, 8);
+    try std.testing.expectEqual(@as(usize, 2 * (2816 * 262144 + 2370 * 2816 + 256 * 262144)), long.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 2370 * 2816 * 8 * 4), long.host_metadata_bytes);
 }
 
 test "DiffusionGemma whole text model first refinement from real prompt and canvas IDs" {

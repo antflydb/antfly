@@ -8617,14 +8617,25 @@ const DiffusionMediaInputs = struct {
             self.workspace_bytes +|= plan.workspace;
             self.host_bytes +|= plan.host;
         }
+        const media = @import("pipelines/diffusion_media.zig");
+        var geometries: [8]Projector.Geometry = undefined;
         for (paths) |image_path| {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
             self.bytes[self.count] = data;
+            const plan = try media.imagePlan(self.projector.?, data, backend);
+            geometries[self.count] = plan.geometry;
             self.count += 1;
-            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, backend);
             self.rows[self.count - 1] = plan.tokens;
-            self.host_bytes +|= plan.host;
-            self.workspace_bytes +|= plan.workspace;
+            if (backend == .cuda) {
+                self.host_bytes +|= plan.host;
+                self.workspace_bytes +|= plan.workspace;
+            } else self.host_bytes +|= plan.pixels;
+        }
+        // Metal charges the largest tower pass once (see `diffusion_media.imagesWorkspace`).
+        if (backend != .cuda and self.count != 0) {
+            const pass = try media.imagesWorkspace(self.projector.?, geometries[0..self.count], backend);
+            self.host_bytes +|= pass.host;
+            self.workspace_bytes +|= pass.device;
         }
     }
 

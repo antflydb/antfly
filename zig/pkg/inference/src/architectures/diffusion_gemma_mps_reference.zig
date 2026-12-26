@@ -64,11 +64,16 @@ pub fn qualifiedOption(name: [:0]const u8) bool {
     return option(name, enabled_by_default);
 }
 
-/// Additional peak workspace for the largest BF16 weight bank conversion
-/// and canvas output packing, plus the FP32 ranked expert contributions.
+/// Additional peak workspace for the largest BF16 weight bank conversion,
+/// packed hidden rows and canvas output packing, plus the FP32 ranked expert
+/// contributions. Only a canvas is projected onto the vocabulary: prompt
+/// prefill (`TextModel.encode`) stops at the last layer's hidden rows, so the
+/// output term is the canvas's even when the prompt is longer (it was charged
+/// per prompt row, 1.1 GB too much at 2,370 prompt tokens).
 pub fn reserveWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, width: usize, vocab: usize, ranks: usize) void {
-    const rows = @max(estimate.prompt_tokens, @import("../pipelines/block_diffusion.zig").canvas_length);
-    estimate.scratch_bytes +|= 2 *| (width *| vocab +| rows *| width +| rows *| vocab);
+    const canvas = @import("../pipelines/block_diffusion.zig").canvas_length;
+    const rows = @max(estimate.prompt_tokens, canvas);
+    estimate.scratch_bytes +|= 2 *| (width *| vocab +| rows *| width +| canvas *| vocab);
     estimate.host_metadata_bytes +|= rows *| width *| ranks *| @sizeOf(f32);
 }
 
