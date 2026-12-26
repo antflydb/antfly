@@ -5991,12 +5991,86 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         }
         var reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
         defer reopened.deinit();
+        // A competing snapshot with a structurally valid historical key
+        // must not rewrite the authority for the released attestation. The
+        // registered successor and all ML-DSA pins remain unchanged.
+        {
+            var historical = upgrade.identity;
+            historical.public_key = peer.public_key;
+            try historical.validate();
+            var buf: [160]u8 = undefined;
+            const key = try store_root_enrollment.key(&buf, group, identity.store_id, identity.root_incarnation);
+            var write = try seeded.store.beginWriteTxn();
+            errdefer write.abort();
+            try write.put(key, try std.json.Stringify.valueAlloc(a, historical, .{}));
+            try write.commit();
+        }
+        const conflicting = try seeded.snapshotBuilder().buildSnapshot(a, group);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, reopened.snapshotBuilder().installSnapshot(a, group, 2, conflicting));
         // A retained verifier confers no current enrollment authority.
         try std.testing.expectError(error.StoreRootEnrollmentChanged, reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
         _ = try reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = try rotated_envelope.toDomain() });
+        const old = archived.attestation;
+        // Accept a new child receipt only for the activated successor
+        // with its own signature, current reporter and exact placement.
+        const replica: fk_initial_retirement.Replica = .{
+            .plan_id = @splat(1),
+            .plan_digest = @splat(2),
+            .child_table_id = 10,
+            .group_id = 11,
+            .range_id = 12,
+            .node_id = rotated.node_id,
+            .store_id = rotated.store_id,
+            .store_incarnation = boot.reporter_incarnation,
+            .store_root_incarnation = rotated.root_incarnation,
+            .replica_id = old.replica_id,
+            .root_generation = old.root_generation + 1,
+        };
+        var receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt = .{
+            .plan_id = replica.plan_id,
+            .child_table_id = replica.child_table_id,
+            .child_group_id = replica.group_id,
+            .action = .provision,
+            .namespace = .{ .table_id = replica.child_table_id, .shard_id = replica.group_id, .range_id = replica.range_id },
+            .plan_digest = replica.plan_digest,
+            .schema_version = 1,
+            .schema_digest = @splat(3),
+            .public_schema_json_digest = @splat(4),
+            .catalog_digest = @splat(5),
+            .row_count = 0,
+            .applied_term = 2,
+            .applied_index = 9,
+        };
+        var current = old;
+        current.identity = rotated;
+        current.reporter_incarnation = boot.reporter_incarnation;
+        current.root_generation = replica.root_generation;
+        receipt.root_attestation = try current.signHybrid(rotated_root, &rotated_pq, receipt.digest());
+        const encoded_receipt = try std.json.Stringify.valueAlloc(a, receipt, .{});
+        const admitted = try std.json.parseFromSliceLeaky(@TypeOf(receipt), a, encoded_receipt, .{});
+        {
+            var txn = try reopened.store.beginReadTxn();
+            defer txn.abort();
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted));
+        }
+        try reopened.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
+        {
+            var txn = try reopened.store.beginWriteTxn();
+            defer txn.abort();
+            var buf: [256]u8 = undefined;
+            try txn.put(try fk_initial_retirement.liveKey(&buf, group, replica.group_id, replica.node_id), &try replica.encode());
+            try reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted);
+            var stale = admitted;
+            stale.root_attestation = try old.signHybrid(root, &pq, admitted.digest());
+            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stale));
+            var stripped = admitted;
+            stripped.root_attestation.?.mldsa87 = null;
+            try stripped.root_attestation.?.verify(stripped.digest());
+            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stripped));
+        }
+        // Historical verification still resolves each original enrollment.
         var read = try reopened.store.beginReadTxn();
         defer read.abort();
-        const old = archived.attestation;
         try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, old.identity, false) == null);
         try old.verify(archived.digest);
         const promoted = try std.json.parseFromSliceLeaky(@TypeOf(old), a, promoted_bytes, .{});
@@ -6004,11 +6078,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         try std.testing.expectEqual(public, prior_key);
         try promoted.verifyPq(&prior_key, archived.digest);
         try std.testing.expectError(error.InvalidGenerationPublication, old.verifyPq(&prior_key, archived.digest));
-        var next = old;
-        next.identity = rotated;
-        next.reporter_incarnation = boot.reporter_incarnation;
-        next.root_generation += 1;
-        const fresh = try next.signHybrid(rotated_root, &rotated_pq, archived.digest);
+        const fresh = try current.signHybrid(rotated_root, &rotated_pq, archived.digest);
         const next_key = (try proofs.retainedRootVerifier(a, &read, group, rotated, true)).?.*;
         try fresh.verifyPq(&next_key, archived.digest);
         try std.testing.expectError(error.InvalidGenerationPublication, promoted.verifyPq(&next_key, archived.digest));
@@ -6504,14 +6574,17 @@ test "initial child root receipt requires enrollment current reporter and exact 
         receipt.root_attestation = try receipt.root_attestation.?.signHybrid(root, &pq, receipt.digest());
         try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
     }
-    // Reporter restart is allowed for the same enrolled physical root, but a
-    // replacement root cannot inherit its receipt or admitted generation.
+    // Registration alone cannot replace the enrolled physical root. Its
+    // current receipt stays valid until the authorized transition commits.
     current.replica_root_incarnation += 1;
     try store.applyStandaloneCommand(group_id, .{ .register_store = current });
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
+        const header = (try store.loadStoreHeaderTxn(&txn, group_id, current.store_id)).?;
+        defer metadata_table_manager.freeStore(alloc, header);
+        try std.testing.expectEqual(root.root_incarnation, header.replica_root_incarnation);
     }
 }
 
