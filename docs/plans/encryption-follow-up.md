@@ -200,3 +200,79 @@ behavior.
   generator calls succeeded, but the origin artifact was unavailable
   and one worker reported 59 `StorageKernelFailure` events. The isolated
   rerun passed in 81 seconds. Publication repeatability remains open.
+
+### Key retirement, restart admission and signing inventory
+
+- At `344136d894`, the retirement verifier and managed lifecycle suites
+  passed 2,151 tests on macOS arm64 with Python 3.12.11, local CLI SHA-256
+  `6d7a4a1181e957002e09c477197524eb69141d74c9c44aaf0ed0d98a628148e8`
+  and embedded library SHA-256
+  `09083e75f6447d1efc4284c07460846e828f723c2536d37c3f58bd9abde7c313`.
+  The binaries predate the worker changes below. The verifier now compares
+  managed file and field envelopes separately across active, retired and
+  cancelled generations and independently encrypted archives. A conflicting
+  owner, role or key reference blocks clearance and manifest issuance.
+  A file-only rewrap may preserve the unchanged field envelope.
+- At `c2a4ffa00e`, the architecture, GCP disk and GCS retirement suites
+  passed 327 tests and 829 subtests. The signer inventory covers one-,
+  two- and three-argument signing calls, known signer aliases and bound
+  callbacks across the Zig packages and libraries. This guard detects new
+  call sites. Historical proof verification still needs artifact evidence.
+  The key dependency, retained voter, rolling recovery, AWS, GCS recovery
+  and retained backup suites passed 1,679 tests and 116 subtests with the
+  local binaries. Provider tests used fixtures without hosted credentials.
+- At `d45f29ff88`, seven previously accepted inconsistent live restart
+  decisions now fail before the controller can stop a voter. The gate
+  reconstructs the approved stage for fixed and changing membership and
+  rechecks the decision, plan and audited dependency index after sampling.
+  The verifier, voter rotation and rolling recovery suites passed 2,492
+  tests. With two additional joint and stable handoff cases the standalone
+  rolling suite passed all 489 tests.
+
+### Encrypted graph publication and replay
+
+- Three additional isolated three-shard runs on the previous binary
+  (`39e03475…`) passed. The intermittent setup failure above did not
+  reproduce in those runs.
+- At `2694afaf77`, two stripped Debug storage owner tests passed on
+  spiderbeetle with Zig 0.17.0. They exercised bounded retry classification
+  and actual callbacks that decline to issue a stale work token or plan.
+  CLI SHA-256
+  `b12f931a79e7008df41059a4d095eebfe806e231ab84be14573a641d23707d7e`
+  passed four of five encrypted QuePaxa graph cases. In the populated
+  three-shard case a follower stopped with
+  `PersistentDescriptorAdmissionExhausted`, followed by
+  `ApplicationRecoveryRequired` and an HTTP 503 during a graph projection.
+  A quorum response alone cannot establish that every voter is healthy.
+- At `81f7419db2`, stripped Debug tests on spiderbeetle passed for
+  committed batch replay and durable projection admission. The committed
+  index stayed at 16 through all four descriptor refusals and advanced
+  on retry. The separate storage test also checked that invalid application
+  checkpoints cannot retry. The local log classification test passed.
+  CLI SHA-256
+  `4d209bbf680a626457b10c04b0bab0237ba82744652b39bef3ca1c71ca6201aa`
+  passed all five encrypted QuePaxa graph cases in 294 seconds, including
+  the populated three-shard case. The fixture now checks every stopped
+  voter's log for follower failure and recovery-required errors before
+  accepting the storage audit. This was one successful run after the fix.
+
+### Retained primary reconciliation
+
+- At `3c680825cc`, the stopped replica audit hashes both authenticated
+  envelopes with the same routine used by managed backup inspection.
+  Descriptor-bearing primary reports must include both fingerprints.
+  Reconciliation rejects conflicting descriptors for the same envelope
+  across containers and conflicting envelopes for the same pinned primary.
+  Key-ID-only inventories cannot satisfy a descriptor-required audit.
+- On spiderbeetle, the stripped Debug managed Raft report test and Lite
+  relational grant and replica audit test passed. Locally the dependency,
+  fleet retirement, managed lifecycle, rolling recovery, retained voter
+  and backup, AWS and GCS fixture suites passed 3,842 tests and 116
+  subtests using the existing local CLI and embedded library.
+- The local encrypted-volume test
+  `test_live_replica_rotation_waits_for_quorum` passed on spiderbeetle
+  in 191 seconds with the rebuilt stripped Debug CLI SHA-256
+  `91ea67a108a252bcaa2e4e8af4db17ebdbf9750abe660114376e61ed59d2c854`.
+  It checked four distinct authenticated fingerprints across the original
+  and rotated primary, then verified the retained reports with descriptors
+  required. This exercise covered a local Raft cluster, not hosted recovery.
