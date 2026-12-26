@@ -813,6 +813,7 @@ const LocalStandaloneMetadata = struct {
     storage_engine: antfly.common.config.StorageEngine = .local,
     vector_source_storage_allowed: bool = true,
     hot_standby_catalog_server: ?*antfly.data.runtime.DataServer = null,
+    hot_standby_auth: ?*antfly.usermgr.UserManager = null,
     /// PostgreSQL CDC rounds; see standalone/cdc.zig.
     cdc: @import("cdc.zig").Scheduler = .{},
 
@@ -1351,8 +1352,26 @@ const LocalStandaloneMetadata = struct {
         self.empty_provisioning_cut = null;
         self.coordinated_lifecycle_allowed = true;
     }
+    const KeyWithdrawal = antfly.usermgr.UserManager.KeyWithdrawal;
+    const WithdrawalResult = antfly.usermgr.UserManager.KeyWithdrawalPublisher.Result;
+
+    fn publishKeyWithdrawal(ptr: *anyopaque, event: KeyWithdrawal) WithdrawalResult {
+        const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
+        const server = self.hot_standby_catalog_server orelse return .unavailable;
+        const manager = self.hot_standby_auth orelse return .unavailable;
+        return @import("../usermgr/ha_withdrawal.zig").publish(server, manager, event);
+    }
+
+    fn applyKeyWithdrawalRecord(ptr: *anyopaque, record: antfly.hot_standby.replication_record.RecordView) !void {
+        const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
+        const manager = self.hot_standby_auth orelse return error.HAAuthSeedMissing;
+        return @import("../usermgr/ha_withdrawal.zig").replay(manager, record);
+    }
+
     fn applyHotStandbyMetadata(ptr: *anyopaque, record: antfly.hot_standby.replication_record.RecordView) !void {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
+        if (record.payload_codec == .json and std.mem.startsWith(u8, record.payload, KeyWithdrawal.prefix))
+            return applyKeyWithdrawalRecord(ptr, record);
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
@@ -8366,6 +8385,11 @@ pub fn runFromIterator(
         return err;
     };
     defer if (hot_standby_primary) |*primary| primary.close();
+    if (user_manager) |*manager| {
+        if (hot_standby_mutation_guard_enabled) manager.auth_mutations = .seeded;
+        local_metadata.hot_standby_auth = manager;
+    }
+    defer local_metadata.hot_standby_auth = null;
     if (hot_standby_primary) |*primary| try local_metadata.replayHotStandbyCatalog(primary);
     var hot_standby_standby = openHotStandbyStandbyFromCli(alloc, setup_io.io(), cli) catch |err| {
         std.log.err("standalone startup failed step=open_ha_standby err={}", .{err});
@@ -8703,6 +8727,13 @@ pub fn runFromIterator(
     // Initialize API server (wires caches + sources) without binding a listener.
     if (hot_standby_role_requested and cli.hot_standby_table_id == 0 and cli.hot_standby_shard_id == 0) {
         local_metadata.hot_standby_catalog_server = &data_server;
+        const policy = hot_standby_sync_policy.policy;
+        if (@import("../usermgr/ha_withdrawal.zig").enabled(policy)) {
+            if (user_manager) |*manager| manager.auth_mutations = .{ .replicated_keys = .{
+                .ptr = &local_metadata,
+                .publish = LocalStandaloneMetadata.publishKeyWithdrawal,
+            } };
+        }
     }
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
@@ -21605,4 +21636,84 @@ test "standalone provider adapters carry caller progress and document storage" {
     try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderChunkPageWithContext(&lifetime, alloc, "model", .{ .binary = .{ .data = &.{1}, .mime_type = "audio/wav" } }, config, context));
     try std.testing.expectEqual(@as(usize, 8), observer.updates);
     try std.testing.expectEqual(@as(usize, 0), lifetime.activeCallCount());
+}
+
+test "standalone HA key withdrawal waits for replay before promotion" {
+    const a = std.testing.allocator;
+    const ha = hot_standby_protocol;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", paths);
+    const identity = ha.primary.Identity{ .cluster_id = 17, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+    var primary = try ha.primary.Primary.open(a, (try std.fs.path.joinZ(paths, &.{ root, "wal" })).ptr, (try std.fs.path.joinZ(paths, &.{ root, "slots" })).ptr, identity, .{});
+    defer primary.close();
+    try primary.createSlot("backup", 0);
+    var standby = try ha.standby.Standby.open(a, (try std.fs.path.joinZ(paths, &.{ root, "receive" })).ptr, (try std.fs.path.joinZ(paths, &.{ root, "progress" })).ptr, identity, .{});
+    defer standby.close();
+
+    var source = antfly.usermgr.MemoryStore.init(a);
+    defer source.deinit();
+    var target = antfly.usermgr.MemoryStore.init(a);
+    defer target.deinit();
+    var policies = antfly.casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try antfly.usermgr.UserManager.init(a, source.iface(), try antfly.usermgr.initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var user = try manager.createUser("reader", "initial", &.{});
+    defer user.deinit(a);
+    var key = try manager.createApiKey("reader", "first", &.{}, &.{}, null);
+    defer key.deinit(a);
+    var sibling = try manager.createApiKey("reader", "other", &.{}, &.{}, null);
+    defer sibling.deinit(a);
+    try target.iface().saveUser(a, &user);
+    for (source.api_keys.items) |*record| try target.iface().saveApiKey(a, record);
+    var replica = try antfly.usermgr.UserManager.init(a, target.iface(), try antfly.usermgr.initDefaultEnforcer(a, policies.iface()));
+    defer replica.deinit();
+
+    const Receiver = struct {
+        standby: *ha.standby.Standby,
+        metadata: *LocalStandaloneMetadata,
+        fn poll(ptr: *anyopaque, writer: *ha.primary.Primary, _: u64, _: ha.primary.SyncPolicy, _: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = try ha.session.replicateAvailable(std.testing.allocator, writer, "backup", self.standby, self.metadata, LocalStandaloneMetadata.applyKeyWithdrawalRecord);
+        }
+    };
+    var remote: LocalStandaloneMetadata = undefined;
+    remote.alloc = a;
+    remote.hot_standby_auth = &replica;
+    var receiver = Receiver{ .standby = &standby, .metadata = &remote };
+    var server: antfly.data.runtime.DataServer = undefined;
+    server.hot_standby_cfg = .{
+        .admin_context = .{ .primary = &primary, .primary_node_id = "primary" },
+        .primary_sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"backup"}, .failure_policy = .block },
+    };
+    server.hot_standby_mutation_barrier = .{};
+    server.hot_standby_state_mutex = .unlocked;
+    server.hot_standby_public_gate_state = .{};
+    server.hot_standby_public_gate_state.configurePrimary(&primary, false);
+    server.hot_standby_primary_mirror_last_lsn = .init(0);
+    server.hot_standby_primary_sync_wait = .{ .max_rounds = 1, .poll_ctx = &receiver, .poll_fn = Receiver.poll };
+    var local: LocalStandaloneMetadata = undefined;
+    local.hot_standby_auth = &manager;
+    local.hot_standby_catalog_server = &server;
+    manager.auth_mutations = .{ .replicated_keys = .{ .ptr = &local, .publish = LocalStandaloneMetadata.publishKeyWithdrawal } };
+    server.hot_standby_cfg.primary_sync_policy.mode = .remote_write;
+    try std.testing.expectError(error.KeyWithdrawalUnavailable, manager.deleteApiKey("reader", key.key.key_id));
+    try std.testing.expectEqual(@as(u64, 0), primary.lastLsn());
+    server.hot_standby_cfg.primary_sync_policy.mode = .remote_apply;
+    try manager.deleteApiKey("reader", key.key.key_id);
+    try std.testing.expectEqual(@as(u64, 1), primary.slot("backup").?.applied_lsn);
+    try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(key.key.key_id, key.key_secret));
+    try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));
+    server.hot_standby_primary_sync_wait.poll_fn = null;
+    try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, manager.deleteApiKey("reader", sibling.key.key_id));
+    try std.testing.expectError(error.ApiKeyNotFound, manager.validateApiKey(sibling.key.key_id, sibling.key_secret));
+    try std.testing.expect(replica.api_keys.contains(sibling.key.key_id));
+    try Receiver.poll(&receiver, &primary, 2, server.hot_standby_cfg.primary_sync_policy, 0);
+    _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 2, .fencing_confirmed = true });
+    try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(sibling.key.key_id, sibling.key_secret));
+    try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));
 }

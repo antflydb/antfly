@@ -1932,6 +1932,13 @@ pub const AntflyApiHandler = struct {
                 mutation,
             )) return null;
         }
+        if (mutation.surface == .auth_api_key and ctx.request.method == .DELETE and
+            routes.matchUserApiKey(path) != null and policy.catalog_create_enabled and policy.remote_apply_mutations_enabled)
+        {
+            if (self.api_server.cfg.user_manager) |manager| {
+                if (manager.auth_mutations == .replicated_keys) return null;
+            }
+        }
         if (mutation.disposition != .reject and
             (mutation.disposition != .remote_apply or policy.remote_apply_mutations_enabled))
         {
@@ -17174,6 +17181,11 @@ pub const AntflyApiHandler = struct {
             error.ApiKeyNotFound => {
                 _ = ctx.status(404);
                 return ctx.text("not found");
+            },
+            error.KeyWithdrawalUnavailable, error.KeyWithdrawalOutcomeUnknown => {
+                _ = ctx.status(503);
+                const code: []const u8 = if (err == error.KeyWithdrawalUnavailable) "key_withdrawal_unavailable" else "key_withdrawal_outcome_unknown";
+                return ctx.json(.{ .code = code });
             },
             else => return err,
         };

@@ -7,7 +7,7 @@
   {"surface":"auth_permission","disposition":"reject","path_pattern":"/auth/v1/users/{user}/permissions","methods":["POST","DELETE"],"reason":"Casbin permission changes are not continuously replicated"},
   {"surface":"auth_role","disposition":"reject","path_pattern":"/auth/v1/users/{user}/roles","methods":["POST","DELETE"],"reason":"Casbin role changes are not continuously replicated"},
   {"surface":"auth_row_filter","disposition":"reject","path_pattern":"/auth/v1/{users|subjects}/{subject}/row-filters/{table}","methods":["PUT","DELETE"],"reason":"authorization filters are not continuously replicated"},
-  {"surface":"auth_api_key","disposition":"reject","path_pattern":"/auth/v1/users/{user}/api-keys[/{key}]","methods":["POST","DELETE"],"reason":"API key creation and revocation are not continuously replicated"},
+  {"surface":"auth_api_key","disposition":"reject","path_pattern":"/auth/v1/users/{user}/api-keys[/{key}]","methods":["POST","DELETE"],"reason":"creation is local and deletion requires a whole-instance withdrawal publisher with blocking RemoteApply on all configured standbys"},
   {"surface":"secret","disposition":"reject","path_pattern":"/secrets/{key}","methods":["PUT","DELETE"],"reason":"the node-local secret store is not part of the HA seed or continuous stream"},
   {"surface":"table_catalog","disposition":"reject","path_pattern":"/tables/{table}","methods":["POST","DELETE"],"reason":"table-scoped streams reject catalog changes; whole-instance catalog replication admits table creation only"},
   {"surface":"table_schema","disposition":"reject","path_pattern":"/tables/{table}/schema","methods":["PUT"],"reason":"schema catalog generations are not continuously replicated"},

@@ -724,6 +724,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     usermgr_mod.link_libc = link_libc;
     usermgr_mod.addImport("antfly_source_root", usermgr_mod);
     usermgr_mod.addImport("antfly_casbin", casbin_mod);
+    usermgr_mod.addImport("antfly_credentials", credentials_mod);
     usermgr_mod.addImport("bloom", bloom_mod);
     usermgr_mod.addImport("antfly_platform", platform_mod);
     usermgr_mod.addImport("antfly_hash", hash_mod);

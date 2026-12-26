@@ -3414,6 +3414,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     _revoke_during_rerank(
         api, inference_reranker_server, filtered_key, ranked_alias, restrict_walk
     )
+    streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -3548,11 +3549,45 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         _check_ranked_graph_path(client, middle=True)
         denied(client)
 
+    def check_streamed_withdrawal(client):
+        client.s.headers["Authorization"] = f"Bearer {streamed_key['encoded']}"
+        before = inference_reranker_server.requests_received
+        rejected = client.request_raw(
+            "POST", "/tables/outputs/query", json=ranked_alias
+        )
+        assert rejected.status_code == 401, rejected.text
+        assert inference_reranker_server.requests_received == before
+        assert "moon" not in rejected.text and '"hits"' not in rejected.text
+
     verify(api)
-    reject_unreplicated_deletion(api)
+    api.s.headers["Authorization"] = f"Bearer {streamed_key['encoded']}"
+    check(api, status=200)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    refused = api.request_raw("POST", credentials, json={"name": "unreplicated"})
+    assert refused.status_code == 503, refused.text
+    assert refused.json()["code"] == "ha_mutation_not_replicated"
+    before_lsn = _primary_lsn(cluster)
+
+    def withdraw_streamed_key():
+        response = api.request_raw(
+            "DELETE", f"{credentials}/{streamed_key['key_id']}", timeout=60
+        )
+        assert response.status_code == 204, response.text
+
+    _revoke_during_rerank(
+        api,
+        inference_reranker_server,
+        streamed_key,
+        ranked_alias,
+        withdraw_streamed_key,
+        delete_key=True,
+    )
+    assert _primary_lsn(cluster) > before_lsn
+    check_streamed_withdrawal(api)
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    check_streamed_withdrawal(promoted)
     reject_unreplicated_deletion(promoted)
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
     blocked = promoted.request_raw("DELETE", row_policy)

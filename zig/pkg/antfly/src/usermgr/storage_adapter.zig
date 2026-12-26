@@ -914,6 +914,40 @@ fn checkPortableAuthSeed(split: bool) !void {
     try std.testing.expectError(error.InvalidPortableAuthSeed, materializePortableSeedToPath(alloc, rejected, "seed-auth-7", inconsistent));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, rejected, .{}));
 
+    // Replay a post-seed withdrawal on the restored account. Neither a
+    // different principal nor a reused credential ID may take its place.
+    const Withdrawal = user_manager.UserManager.KeyWithdrawal;
+    try std.testing.expectError(error.ApiKeyNotFound, source.prepareKeyWithdrawal("other", key.key.key_id));
+    const event = try source.prepareKeyWithdrawal("alice", key.key.key_id);
+    var buf: [Withdrawal.max_bytes]u8 = undefined;
+    const payload = try event.encode(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, payload, key.key_secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "alice") == null);
+    const decoded = try Withdrawal.decode(alloc, payload);
+    try std.testing.expectEqual(event, decoded);
+    try std.testing.expectError(error.InvalidKeyWithdrawal, Withdrawal.decode(alloc, payload[0 .. payload.len - 1]));
+    var conflict = decoded;
+    conflict.auth_key_withdrawal_v1[0] ^= 1;
+    try std.testing.expectError(error.KeyWithdrawalConflict, restored.applyKeyWithdrawal(conflict));
+    conflict = decoded;
+    conflict.created_at_ns ^= 1;
+    try std.testing.expectError(error.KeyWithdrawalConflict, restored.applyKeyWithdrawal(conflict));
+    const revision = restored.authorization_revision.load(.acquire);
+    const principal = try std.fmt.allocPrint(alloc, "api-key:{s}", .{key.key.key_id});
+    defer alloc.free(principal);
+    const grant = try restored.registerDocumentGrant(revision, "alice", alice.instance_id, principal, hash);
+    defer restored.releaseDocumentGrant(grant);
+    try restored.confirmDocumentGrant(grant, hash);
+    try restored.applyKeyWithdrawal(decoded);
+    try std.testing.expectError(error.Forbidden, restored.confirmDocumentGrant(grant, hash));
+    try std.testing.expectError(error.ApiKeyNotFound, restored.validateApiKey(key.key.key_id, key.key_secret));
+    const after = restored.authorization_revision.load(.acquire);
+    try restored.applyKeyWithdrawal(decoded);
+    try std.testing.expectEqual(after, restored.authorization_revision.load(.acquire));
+    const remaining = try target_users.iface().loadApiKeys(alloc);
+    defer alloc.free(remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining.len);
+
     const wrong_target = try std.fs.path.join(alloc, &.{ root, "wrong-auth" });
     defer alloc.free(wrong_target);
     try std.testing.expectError(
@@ -1189,4 +1223,103 @@ test "usermgr.seed capture rejects malformed credentials and duplicate identitie
     try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userinstance:zero", &@as([16]u8, @splat(0))));
     try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "apikey:ci", "{\"key_id\":\"ci\",\"username\":\"reader\"}"));
     try std.testing.expectError(error.InvalidPortableAuthSeed, identities.observe(ns, "userpass:reader", user_manager.deletion_marker));
+}
+
+test "usermgr.HA withdrawal reaches the promoted standby through the durable WAL" {
+    const ha = @import("../replication/hot_standby/mod.zig");
+    const record = @import("antfly_local_sources").storage_db_replication_record;
+    const withdrawal = @import("ha_withdrawal.zig");
+    const Receiver = struct {
+        fn apply(ctx: *anyopaque, entry: record.RecordView) !void {
+            const manager: *user_manager.UserManager = @ptrCast(@alignCast(ctx));
+            try withdrawal.replay(manager, entry);
+        }
+    };
+    const Writer = struct {
+        primary: *ha.primary.Primary,
+        manager: *user_manager.UserManager,
+        hot_standby_cfg: struct { primary_sync_policy: ha.primary.SyncPolicy },
+        hot_standby_mutation_barrier: @import("antfly_runtime_abi").mutation_barrier.MutationBarrier = .{},
+        hot_standby_public_gate_state: @import("../storage/hot_standby/public_gate_state.zig").State = .{},
+        waited: bool = false,
+
+        fn submit(ptr: *anyopaque, event: user_manager.UserManager.KeyWithdrawal) user_manager.UserManager.KeyWithdrawalPublisher.Result {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return withdrawal.publish(self, self.manager, event);
+        }
+
+        pub fn appendHotStandbyCatalogCreate(self: *@This(), payload: []const u8) !u64 {
+            const lsn = try self.primary.append(.{ .kind = .metadata_mutation, .payload_codec = .json, .table_id = 0, .shard_id = 0, .payload = payload });
+            try self.primary.log.wal.sync(true);
+            return lsn;
+        }
+
+        pub fn acknowledgeHotStandbyCatalogCreate(self: *@This(), lsn: u64) !void {
+            var snapshot = self.hot_standby_mutation_barrier.tryAcquireExclusive() orelse return error.BarrierStillHeld;
+            defer snapshot.release();
+            self.waited = true;
+            if (!(try ha.commit_gate.evaluate(self.primary, lsn, self.hot_standby_cfg.primary_sync_policy)).shouldAcknowledge())
+                return error.SyncPolicyUnsatisfied;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", paths);
+    const identity = ha.primary.Identity{ .cluster_id = 17, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+    const log = try std.fs.path.joinZ(paths, &.{ root, "wal" });
+    const slots = try std.fs.path.joinZ(paths, &.{ root, "slots" });
+    var standby = try ha.standby.Standby.open(a, (try std.fs.path.joinZ(paths, &.{ root, "receive" })).ptr, (try std.fs.path.joinZ(paths, &.{ root, "progress" })).ptr, identity, .{});
+    defer standby.close();
+    var store = user_manager.MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var replica = try user_manager.UserManager.init(a, store.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+    defer replica.deinit();
+    var account = try replica.createUser("reader", "initial", &.{});
+    defer account.deinit(a);
+    var key = try replica.createApiKey("reader", "withdraw", &.{}, &.{}, null);
+    defer key.deinit(a);
+    var local_store = user_manager.MemoryStore.init(a);
+    defer local_store.deinit();
+    try local_store.iface().saveUser(a, &account);
+    try local_store.iface().saveApiKey(a, &store.api_keys.items[0]);
+    var local = try user_manager.UserManager.init(a, local_store.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+    defer local.deinit();
+    const policy = ha.primary.SyncPolicy{ .mode = .remote_apply, .standby_names = &.{"backup"}, .failure_policy = .block };
+    {
+        var primary = try ha.primary.Primary.open(a, log.ptr, slots.ptr, identity, .{});
+        defer primary.close();
+        try primary.createSlot("backup", 0);
+        var writer = Writer{ .primary = &primary, .manager = &local, .hot_standby_cfg = .{ .primary_sync_policy = policy } };
+        local.auth_mutations = .{ .replicated_keys = .{ .ptr = &writer, .publish = Writer.submit } };
+        replica.auth_mutations = .seeded;
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, replica.deleteApiKey("reader", key.key.key_id));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, local.createApiKey("reader", "local", &.{}, &.{}, null));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, local.deleteUser("reader"));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, local.updatePassword("reader", "replacement"));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, replica.addRoleToSubject("reader", "role:reader"));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, replica.removePermissionFromUser("reader", "docs", .table));
+        try std.testing.expectError(error.HAAuthMutationNotReplicated, local.setRowFilter("reader", "docs", "{}"));
+        defer local.auth_mutations = .seeded;
+        writer.hot_standby_cfg.primary_sync_policy.standby_names = &.{ "backup", "second" };
+        try std.testing.expectError(error.KeyWithdrawalUnavailable, local.deleteApiKey("reader", key.key.key_id));
+        try std.testing.expectEqual(@as(u64, 0), primary.lastLsn());
+        writer.hot_standby_cfg.primary_sync_policy = policy;
+        try std.testing.expectError(error.KeyWithdrawalOutcomeUnknown, local.deleteApiKey("reader", key.key.key_id));
+        try std.testing.expect(writer.waited);
+        try std.testing.expectError(error.ApiKeyNotFound, local.validateApiKey(key.key.key_id, key.key_secret));
+        try std.testing.expect(replica.api_keys.contains(key.key.key_id));
+    }
+    var primary = try ha.primary.Primary.open(a, log.ptr, slots.ptr, identity, .{});
+    defer primary.close();
+    const result = try ha.session.replicateAvailable(a, &primary, "backup", &standby, &replica, Receiver.apply);
+    try std.testing.expectEqual(@as(usize, 1), result.applied_count);
+    try std.testing.expect((try ha.commit_gate.evaluate(&primary, 1, policy)).shouldAcknowledge());
+    _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 1, .fencing_confirmed = true });
+    try std.testing.expectError(error.ApiKeyNotFound, replica.validateApiKey(key.key.key_id, key.key_secret));
 }

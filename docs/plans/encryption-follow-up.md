@@ -1343,3 +1343,42 @@ authorization architecture checks passed 59 tests and 31 subtests.
 These checks cover the caller wiring statically. Running the complete
 standby promotion with the rebuilt server, testing a released binary
 and proving distributed revocation after capture remain separate gates.
+
+### Post-capture key withdrawal on whole-instance HA
+
+The standalone primary can publish a versioned API key withdrawal as
+a whole-instance metadata WAL record. This requires blocking RemoteApply
+with a positive required count equal to the configured standby list.
+The record binds the original account instance, public key ID and key
+creation time. It carries no credential secret, verifier or username.
+Primary restart and standby apply dispatch the same record. Duplicate
+replay is harmless and a conflicting identity stops replay.
+
+The writer orders WAL sync and local withdrawal against seed capture,
+then releases the shared mutation barrier before waiting for RemoteApply.
+An uncertain outcome returns HTTP 503 and does not restore a locally
+withdrawn key. Successful public deletion requires the live generation
+check and the replication acknowledgement. Operators must verify the
+applied frontier before promotion after a timeout. Lossy promotion or
+restoring an earlier seed without its WAL can still lose a withdrawal.
+
+The user manager rejects local-only credential and policy writes while
+continuous HA is active. Creation, password changes, user deletion, role,
+permission and row-filter changes remain unavailable under that policy.
+A promoted node without matching synchronous configuration cannot publish
+new withdrawals.
+
+The stripped Debug storage suite on spiderbeetle passed 77 tests without
+skips or leaks. The focused protocol test used memory credential stores,
+the production withdrawal coordinator and a test publisher adapter over
+real primary and standby WALs. It checked a partial standby requirement,
+a withheld acknowledgement, release of the seed barrier, primary log
+reopen, replication, apply and promotion. Separate LSM tests checked
+replay against restored credentials, retained grants and identity conflicts.
+The authorization suite passed 60 tests and 31 subtests.
+
+The standalone runtime fixture and the HTTP ranked graph test now cover
+the production writer and post-capture revocation respectively. The latter
+was collected only. Both still need execution with full server dependencies.
+The standalone build graph exceeds the 16 GiB secondary host's capacity.
+No hosted deployment or mixed-version qualification was performed.

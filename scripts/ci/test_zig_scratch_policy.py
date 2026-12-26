@@ -3329,6 +3329,38 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_ha_key_withdrawal_requires_local_and_remote_apply(self):
+        runtime = (ROOT / "antfly/src/standalone/runtime.zig").read_text()
+        replay = function_flow(runtime, "applyHotStandbyMetadata")
+        restart = function_flow(runtime, "replayHotStandbyCatalogEntry")
+        self.assertIn("applyKeyWithdrawalRecord(ptr,record)", replay)
+        self.assertIn("applyHotStandbyMetadata(self,record)", restart)
+        self.assertIn("manager.auth_mutations = .seeded", runtime)
+        handler = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        gate = function_flow(handler, "hotStandbyMutationRejection")
+        start = gate.index("mutation.surface==.auth_api_key")
+        exception = gate[start : gate.index("returnnull", start)]
+        for guard in (
+            "ctx.request.method==.DELETE",
+            "routes.matchUserApiKey(path)!=null",
+            "policy.catalog_create_enabled",
+            "policy.remote_apply_mutations_enabled",
+            "manager.auth_mutations==.replicated_keys",
+        ):
+            self.assertIn(guard, exception)
+        source = (ROOT / "antfly/src/usermgr/ha_withdrawal.zig").read_text()
+        publish = function_flow(source, "publish")
+        position = 0
+        for operation in (
+            "enabled(",
+            "acquireShared()",
+            "appendHotStandbyCatalogCreate(",
+            "applyKeyWithdrawal(",
+            "acknowledgeHotStandbyCatalogCreate(",
+            "return.applied",
+        ):
+            position = publish.index(operation, position) + len(operation)
+
     def test_standby_and_direct_restore_install_the_checked_auth_seed(self):
         root = ROOT / "antfly/src"
         standby = root / "storage/hot_standby"
