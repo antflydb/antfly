@@ -19914,71 +19914,100 @@ extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attenti
 // tile-codegen:begin attention.cross_split_hd64.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include <cuda_fp16.h>
 // Dense BSHD layout and KV dtype are static program properties. The key tile
-// is 128 and its four warps retain the tuned two-lane dot/reduction order.
+// is 128 over four warps. Scores: eight lanes own a key, each reading eight
+// head dimensions with 16-byte loads, folded by three butterfly shuffles.
+// P*V: every warp takes every fourth key, each lane two adjacent dimensions,
+// and the four warp partials are summed (0+1)+(2+3). The partial layout
+// (maximum, weight sum, 64 numerators) is the merge kernel's.
 // No runtime dtype/layout switch occurs in the arithmetic body.
 template<typename Kv> struct AntflyCrossKvLoad;
 template<> struct AntflyCrossKvLoad<float> {
-    __device__ static float get(const float* data, size_t index) { return data[index]; }
+    __device__ static void load8(const float* p, float* out) {
+        const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w; out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    }
+    __device__ static float2 load2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 };
 template<> struct AntflyCrossKvLoad<__half> {
-    __device__ static float get(const __half* data, size_t index) { return __half2float(data[index]); }
+    __device__ static void load8(const __half* p, float* out) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(p);
+        const __half2* h = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(h[i]); out[2 * i] = f.x; out[2 * i + 1] = f.y; }
+    }
+    __device__ static float2 load2(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
 };
 struct AntflyCrossBshd64 {
     __device__ static size_t row(unsigned batch, unsigned token, unsigned tokens, unsigned head, unsigned heads) {
         return ((size_t(batch) * tokens + token) * heads + head) * 64;
     }
 };
+// `scores` holds KeyTile floats; `weights` holds 2 * KeyTile + 256 (16-byte aligned).
 template<typename Kv, typename Layout, unsigned KeyTile>
 __device__ void antfly_cross_split_hd64_impl(float* partial, const float* q,
     const Kv* k, const Kv* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits,
     float* scores, float* weights) {
-    static_assert(KeyTile == 128, "qualified four-warp key schedule");
+    static_assert(KeyTile == 128, "four-warp key schedule");
     const unsigned t = threadIdx.x, lane = t % 32, warp = t / 32;
     const unsigned h = blockIdx.x % heads, row = blockIdx.x / heads;
     const unsigned b = row / queries, qi = row % queries, start = blockIdx.y * KeyTile;
     const float* qr = q + Layout::row(b, qi, queries, h, heads);
-    for (unsigned j = warp; j < KeyTile; j += 4) {
+    const unsigned sub = lane / 8, part = lane % 8;
+    float qv[8];
+    {
+        const float4 a = *reinterpret_cast<const float4*>(qr + part * 8), c = *reinterpret_cast<const float4*>(qr + part * 8 + 4);
+        qv[0] = a.x; qv[1] = a.y; qv[2] = a.z; qv[3] = a.w; qv[4] = c.x; qv[5] = c.y; qv[6] = c.z; qv[7] = c.w;
+    }
+    for (unsigned j = warp * 4 + sub; j < KeyTile; j += 16) {
         const unsigned key = start + j;
+        const bool valid = key < keys && (!mask || mask[size_t(b) * keys + key]);
         float dot = 0;
-        if (key < keys && (!mask || mask[size_t(b) * keys + key])) {
-            const size_t base = Layout::row(b, key, keys, h, heads);
-            dot = qr[lane] * AntflyCrossKvLoad<Kv>::get(k, base + lane)
-                + qr[lane + 32] * AntflyCrossKvLoad<Kv>::get(k, base + lane + 32);
-            for (unsigned offset = 16; offset; offset >>= 1)
-                dot += __shfl_down_sync(0xffffffff, dot, offset);
+        if (valid) {
+            float kv[8];
+            AntflyCrossKvLoad<Kv>::load8(k + Layout::row(b, key, keys, h, heads) + part * 8, kv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(qv[i], kv[i], dot);
         }
-        if (lane == 0)
-            scores[j] = key < keys && (!mask || mask[size_t(b) * keys + key]) ? dot * 0.125f : -INFINITY;
+        dot += __shfl_xor_sync(0xffffffff, dot, 4);
+        dot += __shfl_xor_sync(0xffffffff, dot, 2);
+        dot += __shfl_xor_sync(0xffffffff, dot, 1);
+        if (part == 0) scores[j] = valid ? dot * 0.125f : -INFINITY;
     }
     __syncthreads();
     float maximum = scores[t];
     for (unsigned off = 16; off; off >>= 1)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, off));
-    if (lane == 0) weights[warp] = maximum;
+    if (lane == 0) weights[KeyTile + warp] = maximum;
     __syncthreads();
-    maximum = fmaxf(fmaxf(weights[0], weights[1]), fmaxf(weights[2], weights[3]));
+    maximum = fmaxf(fmaxf(weights[KeyTile], weights[KeyTile + 1]), fmaxf(weights[KeyTile + 2], weights[KeyTile + 3]));
     float weight = isfinite(maximum) ? expf(scores[t] - maximum) : 0;
-    __syncthreads();
     weights[t] = weight;
     __syncthreads();
-    float* out = partial + (size_t(blockIdx.x) * splits + blockIdx.y) * 66;
-    if (t < 64) {
-        float sum = 0;
-        for (unsigned j = 0; j < KeyTile && start + j < keys; ++j)
-            sum += weights[j] * AntflyCrossKvLoad<Kv>::get(v, Layout::row(b, start + j, keys, h, heads) + t);
-        out[t + 2] = sum;
+    float2 acc = make_float2(0, 0);
+    const unsigned limit = min(KeyTile, keys > start ? keys - start : 0u);
+    for (unsigned j = warp; j < limit; j += 4) {
+        const float w = weights[j];
+        const float2 value = AntflyCrossKvLoad<Kv>::load2(v + Layout::row(b, start + j, keys, h, heads) + lane * 2);
+        acc.x = fmaf(w, value.x, acc.x);
+        acc.y = fmaf(w, value.y, acc.y);
     }
+    reinterpret_cast<float2*>(weights + 2 * KeyTile)[warp * 32 + lane] = acc;
     for (unsigned off = 16; off; off >>= 1)
         weight += __shfl_down_sync(0xffffffff, weight, off);
     if (lane == 0) scores[warp] = weight;
     __syncthreads();
+    float* out = partial + (size_t(blockIdx.x) * splits + blockIdx.y) * 66;
+    if (t < 64) {
+        const float* sums = weights + 2 * KeyTile;
+        out[t + 2] = (sums[t] + sums[64 + t]) + (sums[128 + t] + sums[192 + t]);
+    }
     if (t == 0) { out[0] = maximum; out[1] = scores[0] + scores[1] + scores[2] + scores[3]; }
 }
 extern "C" __global__ void antfly_cross_split_hd64_f32(float* partial,
     const float* q, const float* k, const float* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
-    __shared__ float scores[128], weights[128];
+    __shared__ __align__(16) float scores[128], weights[2 * 128 + 256];
     antfly_cross_split_hd64_impl<float, AntflyCrossBshd64, 128>(partial, q, k, v, mask,
         queries, keys, heads, splits, scores, weights);
 }
@@ -19988,7 +20017,7 @@ extern "C" __global__ void antfly_cross_split_hd64_f32(float* partial,
 extern "C" __global__ void antfly_cross_split_hd64_f16(float* partial,
     const float* q, const __half* k, const __half* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
-    __shared__ float scores[128], weights[128];
+    __shared__ __align__(16) float scores[128], weights[2 * 128 + 256];
     antfly_cross_split_hd64_impl<__half, AntflyCrossBshd64, 128>(partial, q, k, v, mask,
         queries, keys, heads, splits, scores, weights);
 }
@@ -20011,6 +20040,171 @@ extern "C" __global__ void antfly_cross_split_hd64_merge_f32(float* out,
     out[size_t(blockIdx.x) * 64 + c] = denominator > 0 ? numerator / denominator : 0;
 }
 // tile-codegen:end attention.cross_split_hd64.2 family
+
+// tile-codegen:begin attention.flash_unmasked_hd64.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include <cuda_fp16.h>
+// Unmasked token-major attention over width-64 heads with F32 query, key,
+// value and output planes ([batch, sequence, heads * 64]). One CTA owns
+// Warps * 16 query rows of one head; each warp holds its 16 rows' query
+// fragments (pre-scaled, rounded to F16) in registers for the whole key loop.
+// Key tiles of 64 are staged once per CTA as F16, keys row-major and values
+// transposed, so both products read 32-bit shared words in mma.sync
+// m16n8k16 (F16 operands, F32 accumulators) fragment order. The online
+// softmax state and the output accumulators stay in F32 registers; the
+// probabilities are rounded to F16 for the P*V product. Keys past the end are
+// excluded; rows past the end are not written. A row with no finite score
+// writes zeros.
+__device__ __forceinline__ void antfly_flash_mma_m16n8k16_f16(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ uint32_t antfly_flash_pack_half2(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+template <unsigned Warps>
+__device__ __forceinline__ void antfly_flash_attention_unmasked_f16_hd64_impl(float* __restrict__ out, const float* __restrict__ q,
+    const float* __restrict__ k, const float* __restrict__ v, unsigned seq, unsigned heads, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr unsigned D = 64, KT = 64, P = 72; // padded F16 row stride: conflict-free fragment reads
+    constexpr unsigned M = Warps * 16;
+    __shared__ __align__(16) half ks[KT * P];
+    __shared__ __align__(16) half vt[D * P];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    const unsigned qblocks = (seq + M - 1) / M;
+    const unsigned qb = blockIdx.x % qblocks, h = (blockIdx.x / qblocks) % heads, b = blockIdx.x / (qblocks * heads);
+    const unsigned hidden = heads * D;
+    const size_t base = (size_t)b * seq * hidden + h * D;
+    const unsigned r0 = qb * M + warp * 16 + lane / 4, r1 = r0 + 8;
+    const unsigned c = (lane % 4) * 2;
+    uint32_t qa[4][4];
+#pragma unroll
+    for (unsigned step = 0; step < 4; ++step) {
+        const unsigned d0 = step * 16 + c;
+        const float2 x0 = r0 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r0 * hidden + d0) : make_float2(0, 0);
+        const float2 x1 = r1 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r1 * hidden + d0) : make_float2(0, 0);
+        const float2 x2 = r0 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r0 * hidden + d0 + 8) : make_float2(0, 0);
+        const float2 x3 = r1 < seq ? *reinterpret_cast<const float2*>(q + base + (size_t)r1 * hidden + d0 + 8) : make_float2(0, 0);
+        qa[step][0] = antfly_flash_pack_half2(x0.x * scale, x0.y * scale);
+        qa[step][1] = antfly_flash_pack_half2(x1.x * scale, x1.y * scale);
+        qa[step][2] = antfly_flash_pack_half2(x2.x * scale, x2.y * scale);
+        qa[step][3] = antfly_flash_pack_half2(x3.x * scale, x3.y * scale);
+    }
+    float o[8][4];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    for (unsigned key0 = 0; key0 < seq; key0 += KT) {
+        __syncthreads();
+        for (unsigned i = tid; i < KT * D / 4; i += Warps * 32) {
+            const unsigned row = i / (D / 4), d = (i % (D / 4)) * 4, key = key0 + row;
+            float4 kv = make_float4(0, 0, 0, 0), vv = make_float4(0, 0, 0, 0);
+            if (key < seq) {
+                kv = *reinterpret_cast<const float4*>(k + base + (size_t)key * hidden + d);
+                vv = *reinterpret_cast<const float4*>(v + base + (size_t)key * hidden + d);
+            }
+            *reinterpret_cast<uint32_t*>(ks + row * P + d) = antfly_flash_pack_half2(kv.x, kv.y);
+            *reinterpret_cast<uint32_t*>(ks + row * P + d + 2) = antfly_flash_pack_half2(kv.z, kv.w);
+            vt[(d + 0) * P + row] = __float2half_rn(vv.x);
+            vt[(d + 1) * P + row] = __float2half_rn(vv.y);
+            vt[(d + 2) * P + row] = __float2half_rn(vv.z);
+            vt[(d + 3) * P + row] = __float2half_rn(vv.w);
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (unsigned n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+#pragma unroll
+            for (unsigned step = 0; step < 4; ++step) {
+                uint32_t frag[2];
+                const half* kp = ks + (n * 8 + lane / 4) * P + step * 16 + c;
+                frag[0] = *reinterpret_cast<const uint32_t*>(kp);
+                frag[1] = *reinterpret_cast<const uint32_t*>(kp + 8);
+                antfly_flash_mma_m16n8k16_f16(s[n], qa[step], frag);
+            }
+        }
+        if (key0 + KT > seq) {
+#pragma unroll
+            for (unsigned n = 0; n < 8; ++n) {
+                const unsigned key = key0 + n * 8 + c;
+                if (key >= seq) { s[n][0] = -INFINITY; s[n][2] = -INFINITY; }
+                if (key + 1 >= seq) { s[n][1] = -INFINITY; s[n][3] = -INFINITY; }
+            }
+        }
+        float next0 = m0, next1 = m1;
+#pragma unroll
+        for (unsigned n = 0; n < 8; ++n) {
+            next0 = fmaxf(next0, fmaxf(s[n][0], s[n][1]));
+            next1 = fmaxf(next1, fmaxf(s[n][2], s[n][3]));
+        }
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffff, next0, 1));
+        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffff, next0, 2));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffff, next1, 1));
+        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffff, next1, 2));
+        // A row with no finite score so far keeps a zero state.
+        const float base0 = isfinite(next0) ? next0 : 0.f, base1 = isfinite(next1) ? next1 : 0.f;
+        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+        m0 = next0;
+        m1 = next1;
+        float sum0 = 0.f, sum1 = 0.f;
+        uint32_t pa[4][4];
+#pragma unroll
+        for (unsigned n = 0; n < 8; ++n) {
+            const float p0 = expf(s[n][0] - base0), p1 = expf(s[n][1] - base0);
+            const float p2 = expf(s[n][2] - base1), p3 = expf(s[n][3] - base1);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            pa[n / 2][(n & 1) * 2 + 0] = antfly_flash_pack_half2(p0, p1);
+            pa[n / 2][(n & 1) * 2 + 1] = antfly_flash_pack_half2(p2, p3);
+        }
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            o[i][0] *= a0; o[i][1] *= a0;
+            o[i][2] *= a1; o[i][3] *= a1;
+        }
+#pragma unroll
+        for (unsigned step = 0; step < 4; ++step) {
+#pragma unroll
+            for (unsigned n = 0; n < 8; ++n) {
+                uint32_t frag[2];
+                const half* vp = vt + (n * 8 + lane / 4) * P + step * 16 + c;
+                frag[0] = *reinterpret_cast<const uint32_t*>(vp);
+                frag[1] = *reinterpret_cast<const uint32_t*>(vp + 8);
+                antfly_flash_mma_m16n8k16_f16(o[n], pa[step], frag);
+            }
+        }
+    }
+    l0 += __shfl_xor_sync(0xffffffff, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffff, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 2);
+    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+#pragma unroll
+    for (unsigned n = 0; n < 8; ++n) {
+        const unsigned d = n * 8 + c;
+        if (r0 < seq) *reinterpret_cast<float2*>(out + base + (size_t)r0 * hidden + d) = make_float2(o[n][0] * i0, o[n][1] * i0);
+        if (r1 < seq) *reinterpret_cast<float2*>(out + base + (size_t)r1 * hidden + d) = make_float2(o[n][2] * i1, o[n][3] * i1);
+    }
+#else
+    (void)out; (void)q; (void)k; (void)v; (void)seq; (void)heads; (void)scale;
+#endif
+}
+extern "C" __global__ __launch_bounds__(128) void antfly_flash_attention_unmasked_f16_hd64_w4(float* out,
+    const float* q, const float* k, const float* v, unsigned seq, unsigned heads, float scale) {
+    antfly_flash_attention_unmasked_f16_hd64_impl<4>(out, q, k, v, seq, heads, scale);
+}
+// tile-codegen:end attention.flash_unmasked_hd64.0 family
+
+// tile-codegen:begin attention.flash_unmasked_hd64.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ __launch_bounds__(256) void antfly_flash_attention_unmasked_f16_hd64_w8(float* out,
+    const float* q, const float* k, const float* v, unsigned seq, unsigned heads, float scale) {
+    antfly_flash_attention_unmasked_f16_hd64_impl<8>(out, q, k, v, seq, heads, scale);
+}
+// tile-codegen:end attention.flash_unmasked_hd64.1 family
 
 // tile-codegen:begin layer_norm.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_add_layer_norm_sum_f32(
@@ -20039,7 +20233,36 @@ __device__ void antfly_f16_rowpair_impl(float* out, const float* input,
     const unsigned lane = threadIdx.x % 32;
     const unsigned row = blockIdx.x * 8 + (threadIdx.x / 32) * 2;
     float a = 0, b = 0;
-    if ((inputs & 1) == 0) {
+    if ((inputs & 7) == 0 && ((reinterpret_cast<size_t>(input) | reinterpret_cast<size_t>(weight)) & 15) == 0) {
+        // Eight columns a lane from one 16-byte weight load per row; the
+        // even and odd columns keep separate accumulators as below.
+        float a1 = 0, b1 = 0;
+        for (unsigned c = lane * 8; c < inputs; c += 256) {
+            const float4 x0 = *reinterpret_cast<const float4*>(input + c);
+            const float4 x1 = *reinterpret_cast<const float4*>(input + c + 4);
+            const float2 f0 = __half22float2(__floats2half2_rn(x0.x, x0.y)), f1 = __half22float2(__floats2half2_rn(x0.z, x0.w));
+            const float2 f2 = __half22float2(__floats2half2_rn(x1.x, x1.y)), f3 = __half22float2(__floats2half2_rn(x1.z, x1.w));
+            if (row < outputs) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(weight + size_t(row) * inputs + c);
+                const __half2* w = reinterpret_cast<const __half2*>(&raw);
+                const float2 w0 = __half22float2(w[0]), w1 = __half22float2(w[1]), w2 = __half22float2(w[2]), w3 = __half22float2(w[3]);
+                a = fmaf(f0.x, w0.x, a); a1 = fmaf(f0.y, w0.y, a1);
+                a = fmaf(f1.x, w1.x, a); a1 = fmaf(f1.y, w1.y, a1);
+                a = fmaf(f2.x, w2.x, a); a1 = fmaf(f2.y, w2.y, a1);
+                a = fmaf(f3.x, w3.x, a); a1 = fmaf(f3.y, w3.y, a1);
+            }
+            if (row + 1 < outputs) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(weight + size_t(row + 1) * inputs + c);
+                const __half2* w = reinterpret_cast<const __half2*>(&raw);
+                const float2 w0 = __half22float2(w[0]), w1 = __half22float2(w[1]), w2 = __half22float2(w[2]), w3 = __half22float2(w[3]);
+                b = fmaf(f0.x, w0.x, b); b1 = fmaf(f0.y, w0.y, b1);
+                b = fmaf(f1.x, w1.x, b); b1 = fmaf(f1.y, w1.y, b1);
+                b = fmaf(f2.x, w2.x, b); b1 = fmaf(f2.y, w2.y, b1);
+                b = fmaf(f3.x, w3.x, b); b1 = fmaf(f3.y, w3.y, b1);
+            }
+        }
+        a += a1; b += b1;
+    } else if ((inputs & 1) == 0) {
         float a1 = 0, b1 = 0;
         for (unsigned c = lane * 2; c < inputs; c += 64) {
             const float x = __half2float(__float2half_rn(input[c]));
@@ -20102,12 +20325,75 @@ extern "C" __global__ void antfly_linear_f16_rowpair_qkv_f32(float* q, float* k,
 // tile-codegen:end projection.f16_rowpair.2 family
 
 // tile-codegen:begin projection.f16_rowpair.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// The F32-weight form of the same schedule: one warp reduces two rows, each
+// lane accumulating four lane-strided columns from 16-byte loads (scalar when
+// the width or an address is not 16-byte aligned), folded x+y and z+w, then
+// the same shuffle tree and epilogue. No activation rounding.
+template<bool Gelu>
+__device__ void antfly_f32_rowpair_impl(float* out, const float* input,
+    const float* weight, const float* bias, unsigned inputs, unsigned outputs) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned row = blockIdx.x * 8 + (threadIdx.x / 32) * 2;
+    float a = 0, b = 0;
+    if ((inputs & 3) == 0 && ((reinterpret_cast<size_t>(input) | reinterpret_cast<size_t>(weight)) & 15) == 0) {
+        float4 av = make_float4(0, 0, 0, 0), bv = make_float4(0, 0, 0, 0);
+        for (unsigned c = lane * 4; c < inputs; c += 128) {
+            const float4 x = *reinterpret_cast<const float4*>(input + c);
+            if (row < outputs) {
+                const float4 w = *reinterpret_cast<const float4*>(weight + size_t(row) * inputs + c);
+                av.x = fmaf(x.x, w.x, av.x); av.y = fmaf(x.y, w.y, av.y);
+                av.z = fmaf(x.z, w.z, av.z); av.w = fmaf(x.w, w.w, av.w);
+            }
+            if (row + 1 < outputs) {
+                const float4 w = *reinterpret_cast<const float4*>(weight + size_t(row + 1) * inputs + c);
+                bv.x = fmaf(x.x, w.x, bv.x); bv.y = fmaf(x.y, w.y, bv.y);
+                bv.z = fmaf(x.z, w.z, bv.z); bv.w = fmaf(x.w, w.w, bv.w);
+            }
+        }
+        a = (av.x + av.y) + (av.z + av.w);
+        b = (bv.x + bv.y) + (bv.z + bv.w);
+    } else {
+        for (unsigned c = lane; c < inputs; c += 32) {
+            const float x = input[c];
+            if (row < outputs) a = fmaf(x, weight[size_t(row) * inputs + c], a);
+            if (row + 1 < outputs) b = fmaf(x, weight[size_t(row + 1) * inputs + c], b);
+        }
+    }
+    for (unsigned offset = 16; offset; offset >>= 1) {
+        a += __shfl_down_sync(0xffffffff, a, offset);
+        b += __shfl_down_sync(0xffffffff, b, offset);
+    }
+    if (lane == 0) {
+        if (row < outputs) {
+            const float x = a + (bias ? bias[row] : 0);
+            out[row] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
+        }
+        if (row + 1 < outputs) {
+            const float x = b + (bias ? bias[row + 1] : 0);
+            out[row + 1] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
+        }
+    }
+}
+extern "C" __global__ void antfly_linear_f32_rowpair_f32(float* dst,
+    const float* input, const float* weight, const float* bias, unsigned inputs, unsigned outputs) {
+    antfly_f32_rowpair_impl<false>(dst, input, weight, bias, inputs, outputs);
+}
+// tile-codegen:end projection.f16_rowpair.3 family
+
+// tile-codegen:begin projection.f16_rowpair.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_linear_f32_rowpair_gelu_f32(float* dst,
+    const float* input, const float* weight, const float* bias, unsigned inputs, unsigned outputs) {
+    antfly_f32_rowpair_impl<true>(dst, input, weight, bias, inputs, outputs);
+}
+// tile-codegen:end projection.f16_rowpair.4 family
+
+// tile-codegen:begin projection.f16_rowpair.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_add_bias_gelu_rows_f32(float* dst,
     const float* bias, unsigned rows, unsigned outputs) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * outputs) dst[i] = antfly_decoder_activation_precise_f32(dst[i] + bias[i % outputs], 0u);
 }
-// tile-codegen:end projection.f16_rowpair.3 family
+// tile-codegen:end projection.f16_rowpair.5 family
 
 // tile-codegen:begin layout.im2col family (do not edit; run: zig build tile-kernel-codegen -- --write)
 struct antfly_tile_im2col_params { unsigned int channels; unsigned int t_in; unsigned int t_out; };

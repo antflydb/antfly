@@ -2818,6 +2818,10 @@ pub const KernelModule = struct {
     linear_f16_rowpair_f32: driver_mod.CUfunction = null,
     linear_f16_rowpair_gelu_f32: driver_mod.CUfunction = null,
     linear_f16_rowpair_qkv_f32: driver_mod.CUfunction = null,
+    linear_f32_rowpair_f32: driver_mod.CUfunction = null,
+    linear_f32_rowpair_gelu_f32: driver_mod.CUfunction = null,
+    flash_attention_unmasked_f16_hd64_w4: driver_mod.CUfunction = null,
+    flash_attention_unmasked_f16_hd64_w8: driver_mod.CUfunction = null,
     add_bias_gelu_rows_f32: driver_mod.CUfunction = null,
     argmax_last_row_f32: driver_mod.CUfunction = null,
     argmax_rows_f32: driver_mod.CUfunction = null,
@@ -5887,6 +5891,37 @@ pub const KernelModule = struct {
         };
         if (function == null) return error.CudaKernelUnavailable;
         try validateF16RowPair(dst, input, weight, bias, inputs, outputs);
+        var dst_ptr = dst.ptr;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var bias_ptr = bias.ptr;
+        var inputs_u32 = try toU32(inputs);
+        var outputs_u32 = try toU32(outputs);
+        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &bias_ptr, &inputs_u32, &outputs_u32 });
+        try launchBlocks(function, ctx, (outputs + 7) / 8, 128, &params);
+    }
+
+    /// One-row F32-weight projection: the row-pair schedule over F32 weights.
+    pub fn launchLinearF32RowPair(self: *KernelModule, ctx: *context_mod.CudaContext, epilogue: F16RowPairEpilogue, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, inputs: usize, outputs: usize) driver_mod.Error!void {
+        const function = switch (epilogue) {
+            .identity => self.linear_f32_rowpair_f32,
+            .gelu => self.linear_f32_rowpair_gelu_f32,
+        };
+        if (function == null) return error.CudaKernelUnavailable;
+        if (inputs == 0 or outputs == 0 or inputs > std.math.maxInt(i32) or outputs > std.math.maxInt(i32)) return error.InvalidCudaState;
+        const matrix_bytes = try checkedTensorElements(try checkedTensorElements(inputs, outputs), 4);
+        const input_bytes = try checkedTensorElements(inputs, 4);
+        const output_bytes = try checkedTensorElements(outputs, 4);
+        try checkRawBytes(dst, output_bytes);
+        try checkRawBytes(input, input_bytes);
+        try checkRawBytes(weight, matrix_bytes);
+        if (dst.ptr == 0 or input.ptr == 0 or weight.ptr == 0 or dst.ptr % 4 != 0 or input.ptr % 4 != 0 or weight.ptr % 4 != 0) return error.InvalidCudaState;
+        if (bias.ptr != 0) {
+            try checkRawBytes(bias, output_bytes);
+            if (bias.ptr % 4 != 0) return error.InvalidCudaState;
+        }
+        const output = buffer_mod.DeviceBuffer{ .ptr = dst.ptr, .len = output_bytes };
+        for ([_]buffer_mod.DeviceBuffer{ .{ .ptr = input.ptr, .len = input_bytes }, .{ .ptr = weight.ptr, .len = matrix_bytes }, .{ .ptr = bias.ptr, .len = if (bias.ptr != 0) output_bytes else 0 } }) |source| if (rmsQ8RangesOverlap(output, source)) return error.InvalidCudaState;
         var dst_ptr = dst.ptr;
         var input_ptr = input.ptr;
         var weight_ptr = weight.ptr;
@@ -9505,6 +9540,35 @@ pub const KernelModule = struct {
         const kernel = if (wide) self.gliner_encoder_attention_tc_f16_m64 else self.gliner_encoder_attention_tc_f16;
         try launchBlocks(kernel orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + tile - 1) / tile), 256, &params);
     }
+    /// Unmasked width-64 attention over token-major F32 planes with F16
+    /// tensor-core products and an F32 online softmax (one pass over keys).
+    pub fn launchFlashAttentionUnmaskedF16Hd64(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize) driver_mod.Error!void {
+        if (ctx.info.compute_major < 8 or batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, 64));
+        try checkBytes(dst, count);
+        try checkBytes(q, count);
+        try checkBytes(k, count);
+        try checkBytes(v, count);
+        for ([_]buffer_mod.DeviceBuffer{ dst, q, k, v }) |plane| if (plane.ptr == 0 or plane.ptr % 16 != 0) return error.InvalidCudaState;
+        const output = buffer_mod.DeviceBuffer{ .ptr = dst.ptr, .len = count * 4 };
+        for ([_]buffer_mod.DeviceBuffer{ q, k, v }) |source| if (rmsQ8RangesOverlap(output, .{ .ptr = source.ptr, .len = count * 4 })) return error.InvalidCudaState;
+        // Eight warps (128 rows a CTA) unless that leaves too few CTAs to fill
+        // the device; then four.
+        const wide_blocks = try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + 127) / 128);
+        const wide = wide_blocks >= 2 * @as(usize, @intCast(@max(ctx.info.multiprocessor_count, 1))) and heads <= 16 and self.flash_attention_unmasked_f16_hd64_w8 != null;
+        const rows: usize = if (wide) 128 else 64;
+        const function = (if (wide) self.flash_attention_unmasked_f16_hd64_w8 else self.flash_attention_unmasked_f16_hd64_w4) orelse return error.CudaKernelUnavailable;
+        var dst_ptr = dst.ptr;
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var seq_u32 = try toU32(seq);
+        var heads_u32 = try toU32(heads);
+        var scale: f32 = 0.125;
+        var params = launch_abi.addresses(.{ &dst_ptr, &q_ptr, &k_ptr, &v_ptr, &seq_u32, &heads_u32, &scale });
+        const blocks = try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + rows - 1) / rows);
+        try launchBlocks(function, ctx, blocks, if (wide) 256 else 128, &params);
+    }
     pub fn launchLayaPackedGegluF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, src: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
         if (rows == 0 or width == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(rows, width);
@@ -9749,7 +9813,7 @@ pub const KernelModule = struct {
         try checkRawBytes(v, kv_bytes);
         try checkRawBytes(partial, partial_bytes);
         if (q.ptr == 0 or k.ptr == 0 or v.ptr == 0 or dst.ptr == 0 or partial.ptr == 0 or
-            q.ptr % 4 != 0 or dst.ptr % 4 != 0 or partial.ptr % 4 != 0 or k.ptr % width != 0 or v.ptr % width != 0)
+            q.ptr % 16 != 0 or dst.ptr % 4 != 0 or partial.ptr % 4 != 0 or k.ptr % 16 != 0 or v.ptr % 16 != 0)
             return error.InvalidCudaState;
         const output_range = buffer_mod.DeviceBuffer{ .ptr = dst.ptr, .len = q_bytes };
         const partial_range = buffer_mod.DeviceBuffer{ .ptr = partial.ptr, .len = partial_bytes };
@@ -27185,6 +27249,9 @@ test "CUDA split cross validates complete static plan and output ranges before S
     try std.testing.expectError(error.InvalidCudaState, module.launchCrossSplitHd64(&ctx, .f16, out, q, k, v, .{}, .{ .ptr = out.ptr, .len = 264 }, 1, 1, 1, 1));
     try std.testing.expectError(error.InvalidCudaState, module.launchCrossSplitHd64(&ctx, .f16, out, q, k, v, .{}, .{ .ptr = scratch.ptr, .len = 263 }, 1, 1, 1, 1));
     try std.testing.expectError(error.InvalidCudaState, module.launchCrossSplitHd64(&ctx, .f16, out, q, k, v, .{ .ptr = 3, .len = 8 }, scratch, 1, 1, 1, 1));
+    // The 16-byte key and query loads need 16-byte aligned rows.
+    try std.testing.expectError(error.InvalidCudaState, module.launchCrossSplitHd64(&ctx, .f16, out, .{ .ptr = q.ptr + 4, .len = q.len }, k, v, .{}, scratch, 1, 1, 1, 1));
+    try std.testing.expectError(error.InvalidCudaState, module.launchCrossSplitHd64(&ctx, .f16, out, q, .{ .ptr = k.ptr + 8, .len = k.len }, v, .{}, scratch, 1, 1, 1, 1));
 }
 
 test "CUDA F16 rowpair validates vector alignment ranges and supplied QKV overlap before SDK borrowing" {

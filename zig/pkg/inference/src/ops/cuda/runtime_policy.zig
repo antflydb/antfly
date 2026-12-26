@@ -32,6 +32,17 @@ pub const Seq2seq = struct {
     cross_schedule: CrossSchedule = .legacy,
     encoder_attention: Precision = .f32,
     vendor_attention: bool = true,
+    /// One-row F32-weight projections take the warp row-pair GEMV instead of
+    /// the one-thread-per-output kernel (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR=0`
+    /// restores it).
+    f32_rowpair: bool = true,
+    /// F16 encoder self-attention takes the one-pass tensor-core flash kernel
+    /// (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION=0` restores the
+    /// shared-score tile kernel).
+    flash_attention: bool = true,
+    /// Released KV banks are kept for the next window of the same size
+    /// (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE=0` frees them at once).
+    kv_reuse: bool = true,
 
     pub fn reduced() Seq2seq {
         return .{ .im2col = true, .residual_sum = true, .projection_schedule = .rowpair_epilogue, .projections = .f16, .encoder_attention = .f16, .cross_kv = .f16, .cross_schedule = .split_kv_128 };
@@ -80,6 +91,9 @@ pub const Policy = struct {
         var seq2seq: Seq2seq = if (seq2seq_f16) .reduced() else .{};
         seq2seq.im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq.im2col);
         seq2seq.vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", seq2seq.vendor_attention);
+        seq2seq.f32_rowpair = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR", seq2seq.f32_rowpair);
+        seq2seq.flash_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION", seq2seq.flash_attention);
+        seq2seq.kv_reuse = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE", seq2seq.kv_reuse);
         return .{
             .seq2seq = seq2seq,
             .temp_cache_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB"),

@@ -330,9 +330,14 @@ fn encoderForwardOutput(
             profile.mark(cb, "ffn");
             break :fused fused;
         } else unfused: {
-            const fc1_out = try w.fc1.apply(cb, after_attn.normed, total, d_model, ffn_dim);
-            defer cb.free(fc1_out);
-            const activated = try cb.gelu(fc1_out);
+            // CUDA adds the bias and applies the GELU in one pass over the
+            // projection (the same F32 arithmetic as the two passes).
+            const fused_fc1 = if (cb.kind() == .cuda and w.fc1.b != null) try cb.linearGelu(after_attn.normed, w.fc1.w, w.fc1.b.?, total, d_model, ffn_dim) else null;
+            const activated = fused_fc1 orelse activated: {
+                const fc1_out = try w.fc1.apply(cb, after_attn.normed, total, d_model, ffn_dim);
+                defer cb.free(fc1_out);
+                break :activated try cb.gelu(fc1_out);
+            };
             defer cb.free(activated);
             profile.mark(cb, "fc1");
             const out = try w.fc2.apply(cb, activated, total, ffn_dim, d_model);

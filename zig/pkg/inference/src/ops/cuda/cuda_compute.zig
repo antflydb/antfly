@@ -1601,6 +1601,9 @@ pub const RuntimeStats = struct {
     f16_cublaslt_activation_staging_calls: usize = 0,
     f16_cublaslt_fallbacks: usize = 0,
     f16_scalar_linear_calls: usize = 0,
+    f32_rowpair_linear_calls: usize = 0,
+    flash_attention_unmasked_calls: usize = 0,
+    kv_state_pool_hits: usize = 0,
     rms_norm_bf16_mirror_hits: usize = 0,
     rms_norm_q8_1_mirror_produces: usize = 0,
     rms_norm_q8_1_mirror_hits: usize = 0,
@@ -5324,6 +5327,12 @@ pub const CudaCompute = struct {
     dense_host_prefetch_initialized: bool = false,
     dense_host_prefetch_epoch: u64 = 1,
     temp_buffer_mutex: std.atomic.Mutex = .unlocked,
+    /// Released dense seq2seq KV banks kept for the next window of the same
+    /// size (exact length match), so a Whisper window does not allocate and
+    /// free its cross and self caches through the driver every time. Bounded
+    /// by `kv_state_pool_limit_bytes`; freed at deinit.
+    kv_state_pool: std.ArrayListUnmanaged(buffer_mod.DeviceBuffer) = .empty,
+    kv_state_pool_bytes: usize = 0,
     temp_buffers: @import("buffer_cache.zig").Cache(buffer_mod.DeviceBuffer) = .empty,
     /// Request-scoped reuse of idle temporaries (`request_high_water.zig`).
     request_high_water: request_high_water.State = .{},
@@ -7587,6 +7596,7 @@ pub const CudaCompute = struct {
     }
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         @import("plan_frame.zig").deinit(self);
+        releaseKvStatePool(self);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
         if (self.activation_mul_q8_mirror.ptr != 0) releaseDeviceBuffer(self, &self.activation_mul_q8_mirror);
         var step_weights = self.gated_delta_step_weights.valueIterator();
@@ -26711,9 +26721,26 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
     return;
 }
 
+/// One-row F32-weight projection of the dense seq2seq family on the warp
+/// row-pair GEMV. Declines (false) before any launch when it does not apply.
+fn tryF32RowPairProjection(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, bias: ?*const CudaTensor, rows: usize, in_dim: usize, out_dim: usize, epilogue: kernels_mod.KernelModule.F16RowPairEpilogue) !bool {
+    if (rows != 1 or self.capability_profile != .transformer_seq2seq or !self.runtime_policy.seq2seq.f32_rowpair or
+        weight.dtype != .f32 or weight.quant_type != null) return false;
+    const function = switch (epilogue) {
+        .identity => self.kernels.linear_f32_rowpair_f32,
+        .gelu => self.kernels.linear_f32_rowpair_gelu_f32,
+    };
+    if (function == null) return false;
+    try self.kernels.launchLinearF32RowPair(&self.ctx, epilogue, device, input.buffer, weight.buffer, if (bias) |value| value.buffer else .{}, in_dim, out_dim);
+    self.stats.f32_rowpair_linear_calls += 1;
+    return true;
+}
+
 fn linearF32BiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_tensor: *const CudaTensor, weight_tensor: *const CudaTensor, bias_tensor: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !void {
     if (try tryGliner25F32BiasLinear(self, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, rows, in_dim, out_dim)) {
         self.dispatch_stats.note(self.allocator, .linear, .f32, .dense_lt, .bias, .none, rows, in_dim, out_dim, 0);
+    } else if (try tryF32RowPairProjection(self, device, input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim, .identity)) {
+        self.dispatch_stats.note(self.allocator, .linear, .f32, .f32_cuda, .bias, .none, rows, in_dim, out_dim, 0);
     } else if (try tryCublasLtF32Linear(self, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
         try self.kernels.launchAddBiasRowsF32(&self.ctx, device, bias_tensor.buffer, rows, out_dim);
         self.dispatch_stats.note(self.allocator, .linear, .f32, .dense_lt, .bias, .none, rows, in_dim, out_dim, 0);
@@ -26865,6 +26892,19 @@ fn linearGelu(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_
         return output.intoTensor();
     }
     if (isF16Weight(weight_tensor)) return null;
+    if (rows == 1 and weight_tensor.dtype == .f32 and weight_tensor.quant_type == null and
+        self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.f32_rowpair and
+        self.kernels.linear_f32_rowpair_gelu_f32 != null)
+    {
+        try validateProjectionOperands(input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim);
+        var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_dim);
+        defer output.deinit();
+        if (try tryF32RowPairProjection(self, output.buffer, input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim, .gelu)) {
+            self.dispatch_stats.note(self.allocator, .linear_gelu, .f32, .f32_cuda, .bias_gelu, .none, rows, in_dim, out_dim, 0);
+            self.stats.launch_linear += 1;
+            return output.intoTensor();
+        }
+    }
     const use_dense = weight_tensor.quant_type == null and rows >= 2 and in_dim >= 256 and out_dim >= 4;
     if (q8_variant == null and q4_variant == null and !use_dense) return null;
     try ensureF32(input_tensor);
@@ -27712,6 +27752,8 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
     {
         try self.kernels.launchLinearF32M32N32K32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows);
         self.stats.a4b_router_f32_prefill_calls +|= 1;
+        self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .f32_cuda, .none, .none, rows, in_dim, out_dim, 0);
+    } else if (!primitive_training and try tryF32RowPairProjection(self, device, input_tensor, weight_tensor, null, rows, in_dim, out_dim, .identity)) {
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .f32_cuda, .none, .none, rows, in_dim, out_dim, 0);
     } else if (try tryCublasLtF32Linear(self, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
@@ -33466,6 +33508,17 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
     if (self.runtime_policy.seq2seq.vendor_attention) {
         if (try tryReducedVisionCudnn(self, qt, kt, vt, batch, sequence, heads, dim)) |output| return output;
     }
+    if (self.runtime_policy.seq2seq.flash_attention and self.ctx.info.compute_major >= 8 and
+        (self.kernels.flash_attention_unmasked_f16_hd64_w4 != null or self.kernels.flash_attention_unmasked_f16_hd64_w8 != null))
+    {
+        var output = try OwnedF32Output.alloc(self, qt.shape, count);
+        defer output.deinit();
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        try self.kernels.launchFlashAttentionUnmaskedF16Hd64(&self.ctx, output.buffer, qt.buffer, kt.buffer, vt.buffer, batch, sequence, heads);
+        self.stats.launch_attention += 1;
+        self.stats.flash_attention_unmasked_calls += 1;
+        return output.intoTensor();
+    }
     const mask = try uploadAllOnesAttentionMask(self, try checkedMul(batch, sequence));
     var output = try OwnedF32Output.alloc(self, qt.shape, count);
     defer output.deinit();
@@ -37315,6 +37368,43 @@ fn decoderRuntimeApplyLinearPairOp(ctx: *anyopaque, request: *const ops.DecoderR
     return try linearNoBiasPair(ctx, request.input, &slot_a.weight, &slot_b.weight, rows, request.in_dim, request.out_dim);
 }
 
+/// Several rows of the reduced seq2seq Q/K/V projections: the shared input is
+/// rounded to F16 once and read by all three F16 GEMMs (the same values each
+/// separate projection would stage), each followed by its F32 bias. Null
+/// before any staging or launch when the route does not apply.
+fn reducedRowsLinearQkv(self: *CudaCompute, request: *const ops.DecoderRuntimeApplyLinearQkvRequest, slots: [3]*CudaDecoderRuntimeLinearSlot) !?ops.LinearNoBiasTripleResult {
+    if (!reducedRowPairProjection(self) or request.in_dim == 0) return null;
+    const rows = try decoderRuntimeInputRows(request.input, request.in_dim);
+    if (rows < 2) return null;
+    for (slots) |slot| if (!isF16Weight(&slot.weight)) return null;
+    for (slots) |slot| if (slot.bias != null and self.kernels.add_bias_rows_f32 == null) return null;
+    const blas = if (self.cublaslt) |*value| value else return null;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    const outputs = [3]usize{ request.q_out_dim, request.kv_out_dim, request.kv_out_dim };
+    var tensors: [3]?CT = .{ null, null, null };
+    errdefer for (tensors) |maybe| if (maybe) |tensor| freeTensor(self, tensor);
+    for (&tensors, outputs) |*tensor, width| {
+        var output = try OwnedF32Output.alloc2(self, rows, width, try checkedMul(rows, width));
+        defer output.deinit();
+        tensor.* = output.intoTensor();
+    }
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const staged = (try stageF16ActivationForCublasLt(self, input, rows, request.in_dim)) orelse return error.CudaKernelUnavailable;
+    const workspace = cublasLtWorkspace(self);
+    for (slots, tensors, outputs) |slot, tensor, width| {
+        const destination = tensorFromCt(tensor.?).buffer;
+        try blas.matmulF16WeightF32Out(&self.ctx, destination, staged, slot.weight.buffer, workspace, rows, request.in_dim, width);
+        self.stats.f16_cublaslt_linear_calls += 1;
+        if (slot.bias) |*bias| try self.kernels.launchAddBiasRowsF32(&self.ctx, destination, bias.buffer, rows, width);
+        self.dispatch_stats.note(self.allocator, .linear, .f16, .dense_lt, if (slot.bias != null) .bias else .none, .none, rows, request.in_dim, width, 0);
+    }
+    self.stats.decoder_runtime_linear_apply_hits += 3;
+    self.stats.decoder_runtime_linear_qkv_apply_hits += 1;
+    self.stats.launch_linear_qkv += 1;
+    return .{ .first = tensors[0].?, .second = tensors[1].?, .third = tensors[2].? };
+}
+
 fn decoderRuntimeApplyLinearQkvOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyLinearQkvRequest) anyerror!?ops.LinearNoBiasTripleResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const q_slot = self.decoder_runtime_linear_slots.getPtr(request.q_slot) orelse {
@@ -37334,6 +37424,7 @@ fn decoderRuntimeApplyLinearQkvOp(ctx: *anyopaque, request: *const ops.DecoderRu
     {
         return error.UnexpectedOutputShape;
     }
+    if (try reducedRowsLinearQkv(self, request, .{ q_slot, k_slot, v_slot })) |triple| return triple;
     if (q_slot.bias != null or k_slot.bias != null or v_slot.bias != null) return null;
     self.stats.decoder_runtime_linear_apply_hits += 3;
     self.stats.decoder_runtime_linear_qkv_apply_hits += 1;
@@ -43572,6 +43663,7 @@ fn allocatePhysicalRequest(ctx: *anyopaque, request: ops.physical_storage.Reques
     const tensor = try self.allocator.create(CudaTensor);
     errdefer self.allocator.destroy(tensor);
     const device = if (request.usage == .kv_state) kv: {
+        if (takeKvStatePoolBuffer(self, byte_size)) |reused| break :kv reused;
         const backing = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, byte_size, .kv_state);
         self.noteDeviceBytes(byte_size);
         self.stats.device_alloc_calls += 1;
@@ -52052,18 +52144,98 @@ test "CUDA RMS direct route keeps live auxiliary policy invocation scoped" {
 
 /// Planned banks have one direct allocation. Confirm physical retirement before
 /// any header/Lease reservation can disappear; uncertainty restarts the worker.
+const kv_state_pool_limit_bytes: usize = 1024 * 1024 * 1024;
+
+fn kvStatePoolEnabled(self: *const CudaCompute) bool {
+    return self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.kv_reuse and
+        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active;
+}
+
+/// A pooled KV bank of exactly `bytes`, or null. Work on the one stream that
+/// used it before is ordered ahead of the new owner's.
+fn takeKvStatePoolBuffer(self: *CudaCompute, bytes: usize) ?buffer_mod.DeviceBuffer {
+    if (!kvStatePoolEnabled(self)) return null;
+    for (self.kv_state_pool.items, 0..) |buffer, index| {
+        if (buffer.len != bytes) continue;
+        _ = self.kv_state_pool.swapRemove(index);
+        self.kv_state_pool_bytes -= bytes;
+        self.stats.kv_state_pool_hits += 1;
+        return buffer;
+    }
+    return null;
+}
+
+/// True when the released bank went to the pool instead of the driver.
+fn keepKvStatePoolBuffer(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer) !bool {
+    if (!kvStatePoolEnabled(self) or buffer.allocation_purpose != .kv_state or buffer.borrowed or
+        buffer.allocation_bytes != buffer.len or self.kv_state_pool_bytes + buffer.len > kv_state_pool_limit_bytes) return false;
+    try self.kv_state_pool.append(self.allocator, buffer);
+    self.kv_state_pool_bytes += buffer.len;
+    return true;
+}
+
+fn releaseKvStatePool(self: *CudaCompute) void {
+    for (self.kv_state_pool.items) |*buffer| {
+        self.stats.device_free_calls += 1;
+        _ = buffer.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+    }
+    self.kv_state_pool.deinit(self.allocator);
+    self.kv_state_pool = .empty;
+    self.kv_state_pool_bytes = 0;
+}
+
 fn freePhysicalRootChecked(self: *CudaCompute, tensor: *CudaTensor) !void {
     if (!tensor.physical_storage_base or !tensor.owns_buffer or tensor.buffer.borrowed or tensor.physical_lease != null or tensor.resident_parent != null or tensor.model_constant or tensor.retained_quota.hasLease() or tensor.storage_retirement != null or tensor.tc_quant != null or tensor.bf16_mirror.ptr != 0 or tensor.training_upload_host.ptr != null or tensor.resident_indices != null) return error.InvalidPhysicalStorageRoot;
     for (tensor.auxiliary_leases) |lease| if (lease != null) return error.InvalidPhysicalStorageRoot;
-    if (tensor.buffer.ptr != 0) {
+    if (tensor.buffer.ptr != 0 and !try keepKvStatePoolBuffer(self, tensor.buffer)) {
         self.stats.device_free_calls += 1;
         _ = try tensor.buffer.freeChecked(&self.ctx);
     }
+    tensor.buffer = .{};
     if (tensor.owns_shape) {
         self.allocator.free(tensor.shape);
         tensor.shape = &.{};
         tensor.owns_shape = false;
     }
+}
+
+test "CUDA dense seq2seq KV banks go back to an exact-size pool and the next window reuses them" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    const cb = compute.computeBackend();
+    const shape = [_]i32{ 448, 64 };
+    const request = ops.physical_storage.KvPair.request(448 * 64 * @sizeOf(f32)).?;
+    const first = (try ops.physical_storage.KvPair.allocate(a, cb, &shape, .f32, request)) orelse return error.SkipZigTest;
+    const first_address = tensorFromCt(first.k).buffer.ptr;
+    cb.free(first.k);
+    cb.free(first.v);
+    try std.testing.expectEqual(@as(usize, 1), compute.kv_state_pool.items.len);
+    const hits = compute.stats.kv_state_pool_hits;
+    const second = (try ops.physical_storage.KvPair.allocate(a, cb, &shape, .f32, request)) orelse return error.ExpectedKvPair;
+    try std.testing.expectEqual(hits + 1, compute.stats.kv_state_pool_hits);
+    try std.testing.expectEqual(first_address, tensorFromCt(second.k).buffer.ptr);
+    try std.testing.expectEqual(@as(usize, 0), compute.kv_state_pool.items.len);
+    // A different size allocates its own bank.
+    const other = (try ops.physical_storage.KvPair.allocate(a, cb, &.{ 4, 64 }, .f32, ops.physical_storage.KvPair.request(4 * 64 * @sizeOf(f32)).?)) orelse return error.ExpectedKvPair;
+    try std.testing.expectEqual(hits + 1, compute.stats.kv_state_pool_hits);
+    cb.free(other.k);
+    cb.free(other.v);
+    cb.free(second.k);
+    cb.free(second.v);
+    try std.testing.expectEqual(@as(usize, 2), compute.kv_state_pool.items.len);
+    // The switch frees at once.
+    compute.runtime_policy.seq2seq.kv_reuse = false;
+    const third = (try ops.physical_storage.KvPair.allocate(a, cb, &shape, .f32, request)) orelse return error.ExpectedKvPair;
+    try std.testing.expectEqual(hits + 1, compute.stats.kv_state_pool_hits);
+    cb.free(third.k);
+    cb.free(third.v);
+    try std.testing.expectEqual(@as(usize, 2), compute.kv_state_pool.items.len);
 }
 
 test "CUDA failed physical bank free preserves device ledger serving quota shape and authority until confirmed retirement" {
@@ -57221,7 +57393,7 @@ test "CUDA dense seq2seq reduced encoder reuses selected mask and matches indepe
     };
     defer compute.deinit();
     compute.capability_profile = .transformer_seq2seq;
-    compute.configureSeq2seqPolicy(.{ .encoder_attention = .f16, .vendor_attention = false }) catch |err| switch (err) {
+    compute.configureSeq2seqPolicy(.{ .encoder_attention = .f16, .vendor_attention = false, .flash_attention = false }) catch |err| switch (err) {
         error.CudaKernelUnavailable => return error.SkipZigTest,
         else => return err,
     };
@@ -57281,6 +57453,78 @@ test "CUDA dense seq2seq reduced encoder reuses selected mask and matches indepe
     try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(qt, kt, vt, 1, sequence, heads, dimension));
     try std.testing.expectEqualDeep(allocations, compute.ctx.device_allocations.snapshot());
     compute.debug_cuda_graph_capture_active = false;
+}
+
+test "CUDA dense seq2seq F16 encoder attention takes the flash kernel and matches an F64 oracle on tails" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    compute.configureSeq2seqPolicy(.{ .encoder_attention = .f16, .vendor_attention = false }) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    if (compute.kernels.flash_attention_unmasked_f16_hd64_w4 == null or compute.kernels.flash_attention_unmasked_f16_hd64_w8 == null or compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const dimension = 64;
+    const Case = struct { sequence: usize, heads: usize };
+    // One key tile with a tail, a tail past two tiles, and the encoder's
+    // 1,500 rows with enough heads for the eight-warp schedule.
+    for ([_]Case{ .{ .sequence = 7, .heads = 6 }, .{ .sequence = 130, .heads = 2 }, .{ .sequence = 1500, .heads = 12 } }) |shape| {
+        const count = shape.sequence * shape.heads * dimension;
+        const q = try a.alloc(f32, count);
+        defer a.free(q);
+        const k = try a.alloc(f32, count);
+        defer a.free(k);
+        const v = try a.alloc(f32, count);
+        defer a.free(v);
+        // Multiples of 1/64 below 2 in magnitude are exact in F16.
+        for (q, k, v, 0..) |*qr, *kr, *vr, index| {
+            qr.* = @as(f32, @floatFromInt(@as(i32, @intCast(index * 7 % 19)) - 9)) / 16;
+            kr.* = @as(f32, @floatFromInt(@as(i32, @intCast(index * 5 % 13)) - 6)) / 16;
+            vr.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 23)) - 11)) / 64;
+        }
+        const shape2 = [_]i64{ @intCast(shape.sequence), @intCast(shape.heads * dimension) };
+        const qt = try cb.fromFloat32Shape(q, &shape2);
+        defer cb.free(qt);
+        const kt = try cb.fromFloat32Shape(k, &shape2);
+        defer cb.free(kt);
+        const vt = try cb.fromFloat32Shape(v, &shape2);
+        defer cb.free(vt);
+        const calls = compute.stats.flash_attention_unmasked_calls;
+        const output = try cb.scaledDotProductAttentionQwen3VlVision(qt, kt, vt, 1, shape.sequence, shape.heads, dimension);
+        defer cb.free(output);
+        try std.testing.expectEqual(calls + 1, compute.stats.flash_attention_unmasked_calls);
+        const actual = try cb.toFloat32(output, a);
+        defer a.free(actual);
+        const scores = try a.alloc(f64, shape.sequence);
+        defer a.free(scores);
+        var query: usize = 0;
+        while (query < shape.sequence) : (query += if (shape.sequence > 200) 61 else 1) for (0..shape.heads) |head| {
+            var maximum: f64 = -std.math.inf(f64);
+            for (scores, 0..) |*score, key| {
+                var dot: f64 = 0;
+                for (0..dimension) |lane| dot += @as(f64, q[(query * shape.heads + head) * dimension + lane]) * @as(f64, k[(key * shape.heads + head) * dimension + lane]);
+                score.* = dot / 8;
+                maximum = @max(maximum, score.*);
+            }
+            var total: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - maximum);
+                total += score.*;
+            }
+            for (0..dimension) |lane| {
+                var expected: f64 = 0;
+                for (scores, 0..) |score, key| expected += score / total * @as(f64, v[(key * shape.heads + head) * dimension + lane]);
+                // F16 probabilities: about three decimal digits of each weight.
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), actual[(query * shape.heads + head) * dimension + lane], 0.002);
+            }
+        };
+    }
 }
 
 test "CUDA split cross static dtype cache survives source release and matches independent masked oracle" {
@@ -57553,7 +57797,7 @@ test "CUDA reduced projection rowpair odd even tails and batched fused epilogue 
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Case = struct { rows: usize, inputs: usize, outputs: usize };
-    for ([_]Case{ .{ .rows = 1, .inputs = 7, .outputs = 9 }, .{ .rows = 1, .inputs = 8, .outputs = 9 }, .{ .rows = 3, .inputs = 64, .outputs = 64 } }) |shape| {
+    for ([_]Case{ .{ .rows = 1, .inputs = 7, .outputs = 9 }, .{ .rows = 1, .inputs = 8, .outputs = 9 }, .{ .rows = 1, .inputs = 6, .outputs = 5 }, .{ .rows = 1, .inputs = 1280, .outputs = 17 }, .{ .rows = 3, .inputs = 64, .outputs = 64 } }) |shape| {
         var compute = CudaCompute.init(a) catch |err| switch (err) {
             error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
             else => return err,
@@ -57588,6 +57832,120 @@ test "CUDA reduced projection rowpair odd even tails and batched fused epilogue 
             defer a.free(actual);
             try expectRowPairOracle(x, weight, if (kind == 0) &.{} else bias, actual, shape.rows, shape.inputs, shape.outputs, kind == 2);
         }
+    }
+}
+
+test "CUDA one-row F32 seq2seq projections take the row-pair GEMV and match an F64 oracle" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Case = struct { inputs: usize, outputs: usize };
+    // Odd and unaligned widths take the scalar lane loop; 384 and 1,280 the
+    // 16-byte loads; 51,865 outputs is the token head's tail.
+    for ([_]Case{ .{ .inputs = 7, .outputs = 9 }, .{ .inputs = 6, .outputs = 3 }, .{ .inputs = 384, .outputs = 1536 }, .{ .inputs = 1280, .outputs = 1280 }, .{ .inputs = 384, .outputs = 51865 } }) |shape| {
+        var compute = CudaCompute.init(a) catch |err| switch (err) {
+            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            else => return err,
+        };
+        defer compute.deinit();
+        compute.capability_profile = .transformer_seq2seq;
+        if (compute.kernels.linear_f32_rowpair_f32 == null or compute.kernels.linear_f32_rowpair_gelu_f32 == null) return error.SkipZigTest;
+        const cb = compute.computeBackend();
+        const x = try a.alloc(f32, shape.inputs);
+        defer a.free(x);
+        const weight = try a.alloc(f32, shape.inputs * shape.outputs);
+        defer a.free(weight);
+        const bias = try a.alloc(f32, shape.outputs);
+        defer a.free(bias);
+        for (x, 0..) |*item, i| item.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) / 39;
+        for (weight, 0..) |*item, i| item.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) / 41;
+        for (bias, 0..) |*item, i| item.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) / 31;
+        const w = try cb.fromFloat32Shape(weight, &.{ @intCast(shape.outputs), @intCast(shape.inputs) });
+        defer cb.free(w);
+        const xt = try cb.fromFloat32Shape(x, &.{ 1, @intCast(shape.inputs) });
+        defer cb.free(xt);
+        const bt = try cb.fromFloat32Shape(bias, &.{@intCast(shape.outputs)});
+        defer cb.free(bt);
+        for ([_]u8{ 0, 1, 2 }) |kind| {
+            const before = compute.stats.f32_rowpair_linear_calls;
+            const output = switch (kind) {
+                0 => try cb.linearNoBias(xt, w, 1, shape.inputs, shape.outputs),
+                1 => try cb.linear(xt, w, bt, 1, shape.inputs, shape.outputs),
+                else => (try cb.linearGelu(xt, w, bt, 1, shape.inputs, shape.outputs)) orelse return error.ExpectedRowPairEpilogue,
+            };
+            defer cb.free(output);
+            try std.testing.expectEqual(before + 1, compute.stats.f32_rowpair_linear_calls);
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            for (actual, 0..) |got, column| {
+                var sum: f64 = if (kind == 0) 0 else bias[column];
+                for (0..shape.inputs) |k| sum += @as(f64, x[k]) * @as(f64, weight[column * shape.inputs + k]);
+                const want: f64 = if (kind == 2) 0.5 * sum * (1 + std.math.tanh(0.7978845608028654 * (sum + 0.044715 * sum * sum * sum))) else sum;
+                try std.testing.expectApproxEqAbs(want, @as(f64, got), 1e-4 + 1e-5 * @abs(want));
+            }
+        }
+        compute.runtime_policy.seq2seq.f32_rowpair = false;
+        const before = compute.stats.f32_rowpair_linear_calls;
+        const legacy = try cb.linear(xt, w, bt, 1, shape.inputs, shape.outputs);
+        cb.free(legacy);
+        try std.testing.expectEqual(before, compute.stats.f32_rowpair_linear_calls);
+    }
+}
+
+test "CUDA reduced multi-row Q/K/V stages its input once and matches three separate projections bit for bit" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    compute.configureSeq2seqPolicy(.{ .projections = .f16, .projection_schedule = .rowpair_epilogue }) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const cb = compute.computeBackend();
+    const rows = 5;
+    const width = 64;
+    var x: [rows * width]f32 = undefined;
+    for (&x, 0..) |*item, i| item.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 7 % 29)) - 14)) / 37;
+    var weights: [3][width * width]f16 = undefined;
+    for (&weights, 0..) |*plane, p| for (plane, 0..) |*item, i| {
+        item.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i + 11 * p) % 23)) - 11)) / 53);
+    };
+    var biases: [2][width]f32 = undefined;
+    for (&biases, 0..) |*plane, p| for (plane, 0..) |*item, i| {
+        item.* = @as(f32, @floatFromInt(@as(i32, @intCast((i + p) % 9)) - 4)) / 17;
+    };
+    const names = [_][]const u8{ "q.weight", "k.weight", "v.weight" };
+    var w: [3]CT = undefined;
+    for (&w, names, &weights) |*handle, name, *plane| handle.* = try uploadRowPairTestWeight(&compute, name, width, width, plane);
+    defer for (w) |handle| cb.free(handle);
+    const qb = try cb.fromFloat32Shape(&biases[0], &.{width});
+    defer cb.free(qb);
+    const vb = try cb.fromFloat32Shape(&biases[1], &.{width});
+    defer cb.free(vb);
+    // Whisper's key projection has no bias.
+    const q_slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w[0], .bias = qb, .in_dim = width, .out_dim = width })) orelse return error.ExpectedLinearSlot;
+    const k_slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w[1], .bias = null, .in_dim = width, .out_dim = width })) orelse return error.ExpectedLinearSlot;
+    const v_slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w[2], .bias = vb, .in_dim = width, .out_dim = width })) orelse return error.ExpectedLinearSlot;
+    const xt = try cb.fromFloat32Shape(&x, &.{ rows, width });
+    defer cb.free(xt);
+    const staging = compute.stats.f16_cublaslt_activation_staging_calls;
+    const triple = (try cb.decoderRuntimeApplyLinearQkv(&.{ .q_slot = q_slot, .k_slot = k_slot, .v_slot = v_slot, .input = xt, .in_dim = width, .q_out_dim = width, .kv_out_dim = width })) orelse return error.ExpectedFusedQkv;
+    defer cb.free(triple.first);
+    defer cb.free(triple.second);
+    defer cb.free(triple.third);
+    const staged_once = compute.stats.f16_cublaslt_activation_staging_calls - staging;
+    try std.testing.expect(staged_once <= 1);
+    const separate = [_]CT{ try cb.linear(xt, w[0], qb, rows, width, width), try cb.linearNoBias(xt, w[1], rows, width, width), try cb.linear(xt, w[2], vb, rows, width, width) };
+    defer for (separate) |tensor| cb.free(tensor);
+    for ([_]CT{ triple.first, triple.second, triple.third }, separate) |fused, alone| {
+        const got = try cb.toFloat32(fused, a);
+        defer a.free(got);
+        const want = try cb.toFloat32(alone, a);
+        defer a.free(want);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
     }
 }
 
