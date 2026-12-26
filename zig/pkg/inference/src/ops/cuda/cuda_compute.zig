@@ -17445,11 +17445,11 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
     var best_index: ?usize = null;
     var best_len: usize = std.math.maxInt(usize);
     const scan_sample = self.temp_scan_profile.begin(0);
-    // Under request high-water reuse a temporary takes an idle buffer at
-    // most `fit_eighths` eighths larger than it asked for (twice its size by
-    // default): a much larger one would raise the bytes in use, and with
-    // them the peak the request may keep.
+    // Under request high-water reuse a temporary takes a larger idle buffer
+    // only while the request's handed-out excess stays within the cache
+    // budget (`request_high_water.fits`).
     const tight_fit = highWaterActive(self);
+    const waste_budget = if (tight_fit) cudaTempCacheBudgetBytes(self) else 0;
     if (reuse_cached) {
         for (self.temp_buffers.buffers.items, 0..) |buffer, i| {
             if (stable_reuse) {
@@ -17458,7 +17458,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
                     break;
                 }
             } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len) and
-                (!tight_fit or request_high_water.fits(buffer.len, len, self.request_high_water.fit_eighths)))
+                (!tight_fit or request_high_water.fits(buffer.len, len, self.request_high_water.waste, waste_budget)))
             {
                 best_index = i;
                 best_len = buffer.len;
@@ -17475,10 +17475,17 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         // Optional and scoped allocations do not advance the legacy ordinal.
         // A recording that borrowed this cache still has an unleased address.
         if (self.debug_cuda_graph_capture_active) self.debug_cuda_graph_capture_used_ordinary_scratch = true;
+        var handed = buffer;
+        if (tight_fit and buffer.len > len) {
+            // The release restores the allocation's length; the difference
+            // is the excess this request holds until then.
+            self.request_high_water.waste += buffer.len - len;
+            handed.len = len;
+        }
         noteHighWaterUnlocked(self);
         self.stats.temp_buffer_hits += 1;
         traceCudaTempAlloc(self, seq, "alloc_hit", len, buffer);
-        return buffer;
+        return handed;
     }
     if (self.debug_cuda_graph_capture_active) {
         self.debug_cuda_graph_capture_disabled = true;
@@ -17756,6 +17763,8 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
         buffer.free(&self.ctx);
         return;
     }
+    if (highWaterActive(self) and buffer.allocation_bytes > buffer.len)
+        self.request_high_water.waste -|= buffer.allocation_bytes - buffer.len;
     if (buffer.allocation_bytes != 0) buffer.len = buffer.allocation_bytes;
     const cache_budget = cudaTempCacheBudgetBytes(self);
     const max_buffers = cudaTempCacheMaxBuffers(self);

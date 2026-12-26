@@ -62,7 +62,9 @@ def call(kind, url, uri, prompt, tokens):
         ],
     }
     if kind == "ref":
+        # Our server answers without a thought; ask llama.cpp the same.
         body["cache_prompt"] = False
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     path = "/v1/chat/completions" if kind == "ref" else "/ai/v1/generate"
     request = urllib.request.Request(
         url + path, json.dumps(body).encode(), {"Content-Type": "application/json"}

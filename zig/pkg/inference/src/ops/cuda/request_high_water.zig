@@ -28,8 +28,6 @@
 
 const std = @import("std");
 
-pub const default_fit_eighths: usize = 8;
-
 pub const State = struct {
     /// Set at load for the sessions that open requests.
     enabled: bool = false,
@@ -39,9 +37,9 @@ pub const State = struct {
     peak: usize = 0,
     retained: usize = 0,
     evictions: usize = 0,
-    /// Larger idle buffers a temporary may take, in eighths of its size
-    /// (`ANTFLY_INFERENCE_CUDA_HIGH_WATER_FIT_EIGHTHS`).
-    fit_eighths: usize = default_fit_eighths,
+    /// Bytes by which the buffers handed out during the request exceed what
+    /// their temporaries asked for.
+    waste: usize = 0,
     /// Temporary cache counters when the request began (trace only).
     hits_at_begin: usize = 0,
     misses_at_begin: usize = 0,
@@ -50,11 +48,13 @@ pub const State = struct {
         if (!self.enabled) return;
         self.active = true;
         self.peak = 0;
+        self.waste = 0;
     }
 
     pub fn end(self: *State) void {
         self.active = false;
         self.peak = 0;
+        self.waste = 0;
     }
 
     pub fn note(self: *State, in_use: usize) void {
@@ -77,20 +77,21 @@ pub fn idleAllowance(in_use: usize, len: usize, peak: usize, budget: usize) usiz
     return @max(ceiling -| (in_use +| len), budget);
 }
 
-/// Whether an idle buffer of `cached` bytes may serve a request of `len`:
-/// at most `slack_eighths` eighths of `len` larger. A much larger buffer
-/// would raise the bytes in use, and with them the peak the request keeps.
-pub fn fits(cached: usize, len: usize, slack_eighths: usize) bool {
-    return cached >= len and cached - len <= len / 8 *| slack_eighths;
+/// Whether an idle buffer of `cached` bytes may serve a request of `len`
+/// while the request's buffers already exceed their temporaries by `waste`:
+/// the excess may reach the ordinary cache budget, no more, so a large idle
+/// buffer serves a small temporary only while that cannot raise the peak by
+/// more than the cache already holds.
+pub fn fits(cached: usize, len: usize, waste: usize, budget: usize) bool {
+    return cached >= len and cached - len <= budget -| waste;
 }
 
-test "request high-water reuse serves a temporary only from a buffer close to its size" {
-    try std.testing.expect(fits(1024, 1024, 1));
-    try std.testing.expect(fits(1152, 1024, 1));
-    try std.testing.expect(!fits(1153, 1024, 1));
-    try std.testing.expect(!fits(1023, 1024, 1));
-    try std.testing.expect(fits(2048, 1024, 8));
-    try std.testing.expect(!fits(2049, 1024, 8));
+test "request high-water reuse bounds the excess of larger buffers by the cache budget" {
+    const mb: usize = 1 << 20;
+    try std.testing.expect(fits(4 * mb, 4 * mb, 1024 * mb, 1024 * mb));
+    try std.testing.expect(fits(512 * mb, mb, 0, 1024 * mb));
+    try std.testing.expect(!fits(512 * mb, mb, 600 * mb, 1024 * mb));
+    try std.testing.expect(!fits(mb - 1, mb, 0, 1024 * mb));
 }
 
 test "request high-water reuse never holds more than the request had in use" {
