@@ -168,6 +168,11 @@ def compare(root, binary, repeats, device, cold_exact, sweep=False):
                     ):
                         raise RuntimeError("reopen cache comparison failed")
             trial = result["trial"]
+            if name == "four-runs" and (
+                trial["parts"] != 4
+                or result["work.pinned_with_background"]["trees"] != 4 * cfg["queries"]
+            ):
+                raise RuntimeError("expected four searchable runs before consolidation")
             if trial["mode"] != mode or trial["peak_admitted"] > mem * 1024 * 1024:
                 raise RuntimeError("wrong arm or exceeded HBC allocation budget")
             result.update(

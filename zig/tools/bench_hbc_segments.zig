@@ -915,6 +915,8 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     var policy = runs.Policy{ .target = unit, .streaming = resume_index or single };
     var appends: usize = 0;
     var through = recovered_rows;
+    var captured: ?Service.View = null;
+    defer if (captured) |*view| view.release(&host);
     while (through < source.count) {
         const state = try service.waitForSlot();
         const from = state.through;
@@ -924,16 +926,17 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
         const span = runs.Span{ .start = from, .end = @min(from + unit, source.count), .generation = 0 };
         const value = try host.build(span, &.{}, &service.stopping);
         errdefer host.release(value);
-        try service.publish(value, span, epoch, null);
+        if (record != 0 and span.end == source.count) {
+            captured = try service.appendAndPin(value, span, epoch);
+        } else try service.publish(value, span, epoch, null);
         if (appends == 0) std.debug.print("first_segment through={} ready_ns={}\n", .{ span.end, now() - start });
         through = span.end;
         appends += 1;
     }
     const all_ready = now() - start;
     std.debug.print("all_searchable through={} ns={}\n", .{ through, all_ready });
-    var previous = service.pin();
-    var held = true;
-    defer if (held) previous.release(&host);
+    if (captured == null) captured = service.pin();
+    const previous = &captured.?;
     const parts = previous.layout.len;
     service.drain();
     try ColdInput.finish(cold, initial, "build", all_ready);
@@ -945,7 +948,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     var before_hits: usize = 0;
     for (truth, 0..) |ids, i| {
         const began = now();
-        before_ids[i] = try rankView(&previous, queries[i * source.dims ..][0..source.dims], width, scratch);
+        before_ids[i] = try rankView(previous, queries[i * source.dims ..][0..source.dims], width, scratch);
         times[i] = now() - began;
         for (before_ids[i]) |id| before_hits += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
     }
@@ -966,11 +969,11 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     if (service.live.layout.len != 1 or service.live.layout.through() != source.count) return error.IncompleteMerge;
     const check_count = if (record != 0) before_ids.len else 1;
     for (before_ids[0..check_count], 0..) |ids, i| {
-        const old = try rankView(&previous, queries[i * source.dims ..][0..source.dims], width, scratch);
+        const old = try rankView(previous, queries[i * source.dims ..][0..source.dims], width, scratch);
         if (!std.mem.eql(u64, &old, &ids)) return error.PredecessorChanged;
     }
-    held = false;
     previous.release(&host);
+    captured = null;
     if (host.cleanup_failed.load(.acquire)) return error.RetirementFailed;
     std.debug.print("tiered appends={} max_parts={} merges={} live_merges={} merged_rows={} merge_ns={} consolidated_ns={} retire_ns={}\n", .{ appends, service.high_water, service.merges, service.concurrent_merges, host.merged_rows, host.merged_ns, host.completed_ns - start, now() - start });
     if (cold) |c| try ColdInput.finish(c, initial, "through_merge", now() - start);
