@@ -142,6 +142,80 @@ def test_retry_preserves_verified_cut_across_reencoding():
     require_continuation(previous, current, RECOVERY)
 
 
+def test_rotation_checkpoint_worker_exit_after_install(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from recovery import rolling
+
+    output = tmp_path / "progress"
+    progress = checkpoint(1)
+    worker = """
+import json, os, sys
+from pathlib import Path
+from recovery import evidence, rolling
+
+install = evidence._publish_new_checkpoint
+
+def stop_after_install(*args):
+    install(*args)
+    os._exit(71)
+
+evidence._publish_new_checkpoint = stop_after_install
+rolling.publish_checkpoint(Path(sys.argv[1]), json.load(sys.stdin))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", worker, str(output)],
+        cwd=Path(__file__).resolve().parent,
+        input=json.dumps(progress).encode(),
+        timeout=30,
+    )
+    assert result.returncode == 71
+    assert output.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".rotation-*"))
+    original = output.stat()
+    rolling.publish_checkpoint(output, progress, retry=True)
+    assert output.stat().st_ino == original.st_ino
+    assert json.loads(output.read_text()) == progress
+
+
+def test_rotation_checkpoint_rejects_truncated_name(tmp_path):
+    from recovery import rolling
+
+    with pytest.raises(ValueError, match="null byte"):
+        rolling.publish_checkpoint(tmp_path / "progress\0suffix", checkpoint(1))
+    assert not list(tmp_path.iterdir())
+
+
+def test_rotation_checkpoint_requires_exclusive_rename(tmp_path, monkeypatch):
+    import ctypes
+    import errno
+    from recovery import rolling
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: object())
+    with pytest.raises(OSError) as result:
+        rolling.publish_checkpoint(tmp_path / "progress", checkpoint(1))
+    assert result.value.errno == errno.ENOTSUP
+    assert not list(tmp_path.iterdir())
+
+
+def test_rotation_checkpoint_concurrent_publisher_keeps_first_cut(tmp_path):
+    from recovery import rolling
+
+    output = tmp_path / "progress"
+
+    def publish_first():
+        rolling.publish_checkpoint(output, checkpoint(1))
+
+    with pytest.raises(FileExistsError):
+        rolling.publish_checkpoint(
+            output, checkpoint(2), retry=True, check_current=publish_first
+        )
+    assert json.loads(output.read_text()) == checkpoint(1)
+    assert not list(tmp_path.glob(".rotation-*"))
+
+
 @pytest.mark.parametrize(
     "fault", ["changed", "perms", "symlink", "alias", "directory", "swap"]
 )

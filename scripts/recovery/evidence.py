@@ -15,12 +15,14 @@
 
 """Shared recovery evidence validation and manifest receipt attribution."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import time
 import zlib
 from contextlib import suppress
@@ -278,6 +280,37 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _publish_new_checkpoint(directory, staged, target):
+    """Install a single-link checkpoint atomically without replacing a prior cut."""
+    # A link followed by unlink leaves two names if the worker exits between
+    # calls. Such a receipt cannot pass private-file validation on restart.
+    import ctypes
+
+    staged, target = os.fsencode(staged), os.fsencode(target)
+    if b"\0" in staged or b"\0" in target:
+        raise ValueError("embedded null byte in checkpoint name")
+    if sys.platform == "darwin":
+        symbol, flags = "renameatx_np", 4  # RENAME_EXCL
+    elif sys.platform == "linux":
+        symbol, flags = "renameat2", 1  # RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive checkpoint rename unavailable")
+    rename = getattr(ctypes.CDLL(None, use_errno=True), symbol, None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "exclusive checkpoint rename unavailable")
+    rename.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename.restype = ctypes.c_int
+    if rename(directory, staged, directory, target, flags):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
 def publish_checkpoint_bytes(
     directory, path, expected, *, replace_if=None, resume_from=None, check_current=None
 ):
@@ -307,8 +340,7 @@ def publish_checkpoint_bytes(
             ):
                 raise ValueError("checkpoint changed during staging")
             if replace_if is None:
-                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-                os.unlink(name, dir_fd=directory)
+                _publish_new_checkpoint(directory, name, path.name)
             else:
                 os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:

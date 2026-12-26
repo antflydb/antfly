@@ -9038,11 +9038,11 @@ def test_rotation_progress_publishes_only_verified_checkpoints(
     assert not invalid.exists()
 
 
-@pytest.mark.parametrize("failure", ["file", "link", "directory"])
+@pytest.mark.parametrize("failure", ["file", "rename", "directory"])
 def test_rotation_checkpoint_publication_failure(
     voter_plan, rolling_plan, tmp_path, capsys, monkeypatch, failure
 ):
-    from recovery import rolling
+    from recovery import evidence as publication, rolling
 
     _, _, document, _ = rolling_plan
     path = voter_plan[4](document)
@@ -9057,13 +9057,13 @@ def test_rotation_checkpoint_publication_failure(
         original_sync(fd)
         synced.append(stage)
 
-    def fail_link(*args, **kwargs):
-        raise OSError("link failed")
+    def fail_rename(*args, **kwargs):
+        raise OSError("rename failed")
 
     with monkeypatch.context() as faults:
         faults.setattr(rolling.os, "fsync", sync)
-        if failure == "link":
-            faults.setattr(rolling.os, "link", fail_link)
+        if failure == "rename":
+            faults.setattr(publication, "_publish_new_checkpoint", fail_rename)
         assert (
             evidence.main(
                 ["--rotation-progress", "--checkpoint-out", str(output), str(path)]

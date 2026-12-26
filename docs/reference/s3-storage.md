@@ -1620,15 +1620,19 @@ storage and pass the latest one to the next invocation. Use distinct files
 for input and output. Exit 2 means stop and investigate. Keep the previous
 checkpoint on failure. A progress report never authorizes key removal.
 
-Use `--checkpoint-out` in a trusted operator directory on a filesystem
-supporting hard links and directory sync. It creates a private file,
-syncs its contents, publishes the new name without replacing any existing
-file and syncs the directory. Before acknowledging publication it verifies
+Use `--checkpoint-out` in a trusted operator directory that supports
+directory sync and atomic exclusive rename. The verifier uses Linux
+`renameat2(RENAME_NOREPLACE)` or macOS `renameatx_np(RENAME_EXCL)`.
+If the runtime or filesystem lacks this operation, publication fails.
+The verifier syncs a private staging file, renames it without replacing
+any existing file and syncs the directory. Even if the worker exits
+immediately after the rename, the checkpoint has only one name.
+Before acknowledging publication it verifies
 the private file contents and confirms that the requested path still names
 the same file, even if the containing directory moved during sync.
 The verifier rechecks the evidence window, plan, inventories, reports,
-mounted files and any resume input before linking a new checkpoint and
-after directory sync, including on retry. If a check fails after linking,
+mounted files and any resume input before publishing a new checkpoint and
+after directory sync, including on retry. If a check fails after rename,
 the file may exist but exit 2 withholds the next restart decision.
 The JSON on stdout remains available.
 If the process is interrupted or the final sync fails, the new name may
