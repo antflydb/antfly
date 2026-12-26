@@ -358,6 +358,18 @@ test "QuePaxa quota probe waits for writable WAL storage even when free blocks s
     try std.testing.expect(try entries.next(io) == null);
 }
 
+// Run the actual directory and file operations up to one failed barrier.
+// Other threads and the recovery reads keep the unmodified testing IO.
+const PublicationFault = struct {
+    threadlocal var remaining: usize = 0;
+
+    fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        if (remaining == 0) return error.NoSpaceLeft;
+        remaining -= 1;
+        try std.testing.io.vtable.fileSync(userdata, file);
+    }
+};
+
 test "QuePaxa voter WAL publication selects a complete generation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -453,11 +465,44 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         defer snapshot.close(io);
         try snapshot.writeStreamingAll(io, "later test snapshot");
         try snapshot.sync(io);
-        try later.publish(io, tmp.dir);
+        var vtable = io.vtable.*;
+        vtable.fileSync = PublicationFault.sync;
+        var faulty = io;
+        faulty.vtable = &vtable;
+        // Journal, generation directory, root and temporary selector all
+        // have to reach storage before the selector can be replaced.
+        for (0..4) |barrier| {
+            PublicationFault.remaining = barrier;
+            try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+            try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
+            try tmp.dir.access(io, &later.name(), .{});
+        }
+
+        // The final root sync fails *after* replacement. A re-open can
+        // observe the new selector, but cleanup must first settle it.
+        PublicationFault.remaining = 4;
+        try std.testing.expectError(error.NoSpaceLeft, later.publish(faulty, tmp.dir));
+        const visible = (try Generation.read(io, tmp.dir)).?;
+        try std.testing.expectEqualDeep(later, visible);
+        try std.testing.expectError(error.NoSpaceLeft, Generation.reclaimSuperseded(visible, faulty, tmp.dir));
+        try tmp.dir.access(io, &reopened.name(), .{});
+        try tmp.dir.access(io, voter_wal.wal_name, .{});
         break :published later;
     };
 
     try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
+    // Reopen through the selected path, without repeating publication.
+    {
+        const active = try successor.walPath(a, root);
+        defer a.free(active);
+        var journal = try WAL.open(active, .{ .backend = .lsm });
+        defer journal.close();
+        var recovered = try Log.recoverCompactedVoter(a, &journal, config, successor.cut, .{ .snapshot = successor.snapshot, .key = key });
+        defer recovered.deinit();
+        try recovered.confirmCompactedApplication(successor.snapshot);
+        try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(1, value));
+        try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(2, next));
+    }
     try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.reclaimSuperseded(reopened, io, tmp.dir));
     try tmp.dir.access(io, &reopened.name(), .{});
     // The selector alone is insufficient authority to discard older WALs.

@@ -528,6 +528,13 @@ The generation pointer continues to fence the root after reclamation.
 Normal startup settles the selected pointer and verifies the WAL, snapshot,
 and application cursor before reclaiming superseded WAL directories. An
 incomplete selected generation leaves the prior generation on disk.
+The [WAL recovery test](../../bench/consensus/wal_recovery_test.zig) injects
+a full disk at each publication sync. The first four failures leave the old
+selector visible. If the final directory sync fails after replacement, the
+new selector may already be visible. The test reopens that WAL, checks both
+write receipts and verifies that a failed cleanup barrier preserves the old
+generations. This exercises reported sync errors. Physical power interruption
+still needs separate qualification.
 
 `ReplicaLog.writeCaughtUpVoter` stages the committed prefix covered by a newer
 snapshot from an authenticated voter in the same ordered configuration. It
