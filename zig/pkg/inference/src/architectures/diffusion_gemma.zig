@@ -3277,11 +3277,14 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
         _ = unsetenv(name.ptr);
     }
 
-    // The baseline is the tower before this change: per-request F32 weights
-    // and broadcast rotary planes rebuilt at every rotation.
+    // The baseline is the tower before this change: per-request F32 weights,
+    // broadcast rotary planes rebuilt at every rotation and per-call linear
+    // workspaces.
     const baseline = baseline: {
         _ = setenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE", "0", 1);
         defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_VISION_ROTARY_REUSE");
+        _ = setenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", "0", 1);
+        defer _ = unsetenv("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE");
         const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
         defer store.close();
         try std.testing.expect(store.diffusion_source);

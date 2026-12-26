@@ -72,6 +72,13 @@ pub fn cacheCudaLinearWorkspace() bool {
     return residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE");
 }
 
+/// The vision tower's source linears take their packed operands and vendor
+/// workspace from the temporary cache, as the shared-input projections
+/// already did. Same arithmetic; `=0` allocates them per call again.
+pub fn cacheCudaVisionLinearWorkspace() bool {
+    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", true);
+}
+
 pub fn cudaActive(cb: *const ops.ComputeBackend) bool {
     return cb.kind() == .cuda and cudaEnabled();
 }

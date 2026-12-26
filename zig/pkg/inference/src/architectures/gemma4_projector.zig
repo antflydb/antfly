@@ -8904,7 +8904,7 @@ fn tryUnclippedSourceProjections(
         const name = try std.fmt.bufPrint(&weight_buf, "{s}.weight", .{prefix});
         weight.* = try projectorLinearWeightCt(cb, allocator, store, name, width, columns);
     }
-    const cache_workspace = platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", true);
+    const cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace();
     const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, cache_workspace);
     if (result != null and platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
         std.log.info("shared BF16 vision input projections={d} rows={d}", .{ count, rows });
@@ -9542,15 +9542,21 @@ fn linearNoBiasMaybeClippedInternal(
     if (store.diffusionSource()) {
         const spec = (try store.owner.?.clampSpec(prefix)) orelse return error.UnsupportedDiffusionVisionBounds;
         const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-        return (try cb.tryBf16SourceOperation(&.{ .linear = .{
-            .input = input,
-            .weight = weight,
-            .rows = rows,
-            .width = in_dim,
-            .columns = out_dim,
-            .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
-            .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
-        } })) orelse error.SourceArithmeticUnavailable;
+        return (try cb.tryBf16SourceOperation(&.{
+            .linear = .{
+                .input = input,
+                .weight = weight,
+                // The packed operands and vendor workspace come from the ordinary
+                // temporary cache: otherwise every tower linear allocated and freed
+                // its own (two driver calls each, about 190 a request).
+                .cache_workspace = @import("diffusion_gemma_arithmetic.zig").cacheCudaVisionLinearWorkspace(),
+                .rows = rows,
+                .width = in_dim,
+                .columns = out_dim,
+                .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
+                .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
+            },
+        })) orelse error.SourceArithmeticUnavailable;
     }
     if (!audioHostOps().clamp) {
         const scalar_spec = if (store.owner) |owner| try owner.clampSpec(prefix) else if (store.huggingface and cb.kind() == .cuda) resident: {
