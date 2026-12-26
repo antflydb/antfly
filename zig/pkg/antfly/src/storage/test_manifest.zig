@@ -190,6 +190,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_relational_integrity_activation;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_retirement;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_topology;
+    _ = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
     _ = @import("antfly_local_sources").storage_db_empty_generation_handoff;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_generation_admission;
@@ -320,8 +321,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_state;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_types;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_worker;
-    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
-    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_pass;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
@@ -718,6 +717,7 @@ test {
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
     _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_transcript;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_page_review;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;

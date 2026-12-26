@@ -474,6 +474,7 @@ pub const storage_db_enrichment_enrichment_types = @import("storage/db/enrichmen
 pub const storage_db_enrichment_enrichment_worker = @import("storage/db/enrichment/enrichment_worker.zig");
 pub const storage_db_enrichment_grounded_page = @import("storage/db/enrichment/grounded_page.zig");
 pub const storage_db_enrichment_pdf_evidence = @import("storage/db/enrichment/pdf_evidence.zig");
+pub const storage_db_enrichment_pdf_transcript = @import("storage/db/enrichment/pdf_transcript.zig");
 pub const storage_db_enrichment_media_pass = @import("storage/db/enrichment/media_pass.zig");
 pub const storage_db_context_api = @import("storage/db/context_api.zig");
 pub const storage_db_context_dependency_db = @import("storage/db/context_dependency_db.zig");
