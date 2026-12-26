@@ -521,3 +521,80 @@ func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
 		}
 	}
 }
+
+func scanPageForTest() map[string]any {
+	const text = "The original owner's copy is unchanged and includes every word."
+	pdf := strings.Repeat("a", 64)
+	reader := "org/reader@" + strings.Repeat("b", 40)
+	frame := fmt.Sprintf(`{"version":1,"reader":%q,"width":800,"height":1000,"candidates":[],"missing":[],"ambiguous_table":[]}`, reader)
+	receipt := fmt.Sprintf(`{"embedded_text_proof":{"version":1,"pdf_sha256":%q,"page":1,"reader":%q,"text_sha256":%q,"reading_sha256":%q,"grounding_sha256":%q}}`, pdf, reader, reviewHash([]byte(text)), reviewHash([]byte(strings.ReplaceAll(text, "'", "’"))), reviewHash([]byte(frame)))
+	return map[string]any{"text": text, "provenance": map[string]any{
+		"source_url": "gs://originals/objects/sha256/" + pdf + ".pdf?generation=1", "page_number": float64(1), "method": "pdf_text", "source_sha256": pdf,
+		"ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_embedded_preferred", "ocr_output_quality": receipt, "ocr_trigger_reasons": "unverified_text_layer",
+		"ocr_rendered_width": 800, "ocr_rendered_height": 1000, "grounded_page_json": frame,
+		"tasks": map[string]any{"native_text": "completed", "ocr": "completed"}, "quality": map[string]any{"version": float64(1), "status": "accepted"},
+		"native_text_diagnostics": map[string]any{"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true, "invisible_runs": 1, "source_run_count": 2, "glyph_mappings": map[string]int{"fallback": 99}},
+	}}
+}
+
+func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
+	for _, tc := range []string{"match", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
+		t.Run(tc, func(t *testing.T) {
+			row := scanPageForTest()
+			p := row["provenance"].(map[string]any)
+			receipt := p["ocr_output_quality"].(string)
+			frame := p["grounded_page_json"].(string)
+			switch tc {
+			case "old":
+				delete(p, "ocr_output_quality")
+			case "stale":
+				row["text"] = "stale"
+			case "other source":
+				p["ocr_output_quality"] = strings.Replace(receipt, strings.Repeat("a", 64), strings.Repeat("c", 64), 1)
+			case "other page":
+				p["ocr_output_quality"] = strings.Replace(receipt, `"page":1`, `"page":2`, 1)
+			case "mutable":
+				p["ocr_output_quality"] = strings.Replace(receipt, "@"+strings.Repeat("b", 40), "", 1)
+			case "crop":
+				p["ocr_trigger_reasons"] = "too_short,ink_region:0:0:100:100"
+			case "conflict":
+				p["ocr_output_quality"] = `{"comparison_disagreement":true,` + receipt[1:]
+			case "missing":
+				p["grounded_page_json"] = strings.Replace(frame, `"missing":[]`, `"missing":[[1,2,3,4]]`, 1)
+			case "wrong reader":
+				p["grounded_page_json"] = strings.Replace(frame, "org/reader", "org/other", 1)
+			case "warning":
+				p["extraction_warning"] = "pdf_render_quality:degraded"
+			case "incomplete":
+				p["tasks"].(map[string]any)["ocr"] = "partial"
+			case "no diagnostics":
+				delete(p, "native_text_diagnostics")
+			case "altered frame":
+				p["grounded_page_json"] = frame + " "
+			case "changed task":
+				p["ocr_used"] = true
+			case "malformed":
+				p["ocr_output_quality"] = "{"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(body), "provenance.ocr_trigger_reasons") {
+					t.Error("no corroboration trigger requested")
+				}
+				filtered := map[string]any{}
+				for k, v := range p {
+					if strings.Contains(string(body), "provenance."+k) {
+						filtered[k] = v
+					}
+				}
+				raw, _ := json.Marshal(map[string]any{"text": row["text"], "provenance": filtered})
+				fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":%s}]}}]}`, raw)
+			}))
+			defer srv.Close()
+			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", p["source_url"].(string), 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, 1, true, nil, nil, nil, nil)
+			if (err == nil) != (tc == "match") {
+				t.Fatalf("unexpected qualification: %v", err)
+			}
+		})
+	}
+}

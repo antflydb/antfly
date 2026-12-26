@@ -1529,7 +1529,7 @@ pub const PageQuality = struct {
     pub fn reviewReason(self: @This(), u: Unit, version: u8) ?@import("../types.zig").ReviewReason {
         const reason = self.retryReason(u) orelse return null;
         if (version == 1) return reason;
-        if (std.mem.eql(u8, u.method, "ocr_retained")) return null;
+        if (@import("pdf_corroboration.zig").requested(u) or std.mem.eql(u8, u.method, "ocr_retained")) return null;
         // Legacy photo candidates still need one local projection against
         // the verified native stamp. Quarantined prose alone cannot trigger
         // a fresh reader guess, even when the original had no grounding.
@@ -1751,13 +1751,8 @@ fn unverifiedTextLayer(unit: Unit) bool {
     if (unit.ocr_attempted) {
         if (!std.mem.eql(u8, status, "completed_embedded_preferred")) return false;
     } else if (status.len != 0 and !std.mem.eql(u8, status, "skipped_covered")) return false;
-    const diag = unit.native_text_diagnostics orelse return false;
-    const glyphs = diag.glyph_mappings orelse return false;
-    return diag.policy == .page and diag.has_nontext_visual and diag.semantic_coverage == .partial and
-        // Even a single visible footer can tie the hidden run count or add
-        // direct glyphs to a much larger fallback-mapped scan.
-        diag.invisible_runs != 0 and diag.invisible_runs >= diag.source_run_count -| diag.invisible_runs and
-        glyphs.fallback > glyphs.direct;
+    const proof = @import("pdf_corroboration.zig");
+    return proof.suspect(unit.native_text_diagnostics orelse return false) and !proof.confirmed(unit);
 }
 
 pub fn pageTasks(unit: Unit) ?PageTasks {
@@ -2170,6 +2165,9 @@ const CaptionSelection = struct {
 };
 
 pub const NativeTextConfig = struct {
+    // Derived from the existing pinned, content-aware grounding recipe.
+    // Both collection and materialization must make the same decision.
+    corroborate_scans: bool = false,
     captions: CaptionSelection = .{},
     policy: NativeTextPolicy = .page,
     quality: TextQualityConfig = .{},
@@ -2987,10 +2985,10 @@ const PendingOcrMetadata = struct {
     trigger_reasons: ?[]u8 = null,
     embedded_quality: ?[]u8 = null,
 
-    fn initAlloc(alloc: Allocator, quality: TextQuality, forced: bool) !PendingOcrMetadata {
+    fn initAlloc(alloc: Allocator, quality: TextQuality, forced: bool, corroborate: bool) !PendingOcrMetadata {
         var metadata = PendingOcrMetadata{};
         errdefer metadata.deinit(alloc);
-        metadata.trigger_reasons = try ocrTriggerReasonsAlloc(alloc, quality, forced);
+        metadata.trigger_reasons = if (corroborate) try alloc.dupe(u8, @import("pdf_corroboration.zig").trigger) else try ocrTriggerReasonsAlloc(alloc, quality, forced);
         metadata.embedded_quality = try ocrQualityJsonAlloc(alloc, quality);
         return metadata;
     }
@@ -3303,6 +3301,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
+    config.native_text.corroborate_scans = config.pinned_ocr_reader and config.ocr_quality.grounded_reader.len != 0;
     if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
         if (!config.pinned_ocr_reader or config.ocr_quality.grounded_reader.len == 0) return error.InvalidDocumentExtractionConfig;
         if (ocr.get("preserve_from")) |reference| config.preserve_from = try literalProducerName(alloc, reference);
@@ -4342,6 +4341,12 @@ const NativeTextAssessment = struct {
     quality: TextQuality,
     needs_ocr: bool,
 
+    // Additional reads only apply to otherwise successful native text.
+    // Short or damaged pages keep their existing fallback and recovery policy.
+    fn corroborate(self: @This(), config: NativeTextConfig, diagnostics: NativeTextDiagnostics) bool {
+        return !self.needs_ocr and config.corroborate_scans and @import("pdf_corroboration.zig").eligible(diagnostics);
+    }
+
     fn init(text: []const u8, config: NativeTextConfig, mode: OcrMode) NativeTextAssessment {
         const quality = assessTextQuality(text, config.quality);
         return .{ .quality = quality, .needs_ocr = mode == .always or quality.needsFallback() };
@@ -4481,14 +4486,15 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
         const quality = native_quality;
         const native_tables = try nativeEmptyGridTables(alloc, &parsed, page_num, ocr_mode, quality, native_diagnostics, text_regions);
         errdefer if (native_tables) |tables| alloc.free(tables);
-        const scanned_page = assessment.needs_ocr and native_tables == null;
+        const corroborate = assessment.corroborate(native_text, native_diagnostics);
+        const scanned_page = (assessment.needs_ocr or corroborate) and native_tables == null;
         var method: ?[]u8 = try alloc.dupe(u8, if (scanned_page) "pdf_ocr_pending" else "pdf_text");
         errdefer if (method) |value| alloc.free(value);
         var extraction_status: ?[]u8 = if (scanned_page) try alloc.dupe(u8, "pending_ocr") else null;
         errdefer if (extraction_status) |value| alloc.free(value);
         var page_label: ?[]u8 = try std.fmt.allocPrint(alloc, "{d}", .{page_num});
         errdefer if (page_label) |value| alloc.free(value);
-        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr) else PendingOcrMetadata{};
+        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr, corroborate) else PendingOcrMetadata{};
         defer ocr_metadata.deinit(alloc);
         units[initialized] = .{
             .unit_id = unit_id.?,
@@ -4686,7 +4692,8 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         const quality = native_quality;
         var native_tables = try nativeEmptyGridTables(alloc, parsed, page_num, ocr_mode, quality, page.native_text_diagnostics, text_regions);
         errdefer if (native_tables) |tables| alloc.free(tables);
-        const scanned_page = assessment.needs_ocr and native_tables == null;
+        const corroborate = assessment.corroborate(native_text, page.native_text_diagnostics);
+        const scanned_page = (assessment.needs_ocr or corroborate) and native_tables == null;
         var unit_id: ?[]u8 = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page_num});
         errdefer if (unit_id) |value| alloc.free(value);
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
@@ -4697,7 +4704,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         errdefer if (extraction_status) |value| alloc.free(value);
         var page_label: ?[]u8 = try std.fmt.allocPrint(alloc, "{d}", .{page_num});
         errdefer if (page_label) |value| alloc.free(value);
-        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr) else PendingOcrMetadata{};
+        var ocr_metadata = if (scanned_page) try PendingOcrMetadata.initAlloc(alloc, quality, force_ocr, corroborate) else PendingOcrMetadata{};
         defer ocr_metadata.deinit(alloc);
         var unit = Unit{
             .unit_id = unit_id.?,
@@ -7380,7 +7387,7 @@ test "OCR pending metadata construction is allocation-failure safe" {
                 .garbled = true,
                 .font_corrupted = true,
                 .replacement_corrupted = true,
-            }, true);
+            }, true, false);
             defer metadata.deinit(alloc);
             try std.testing.expect(std.mem.indexOf(u8, metadata.trigger_reasons.?, "always") != null);
             try std.testing.expect(std.mem.indexOf(u8, metadata.embedded_quality.?, "too_short") != null);
@@ -8661,5 +8668,29 @@ test "content aware OCR review policy is pinned bounded and distinct from the pr
     try std.testing.expect(cfg.recovery_render.?.dpi == 240 and cfg.recovery_render.?.pixels == 6000000 and cfg.ocr_render_dpi == 150 and cfg.ocr_max_rendered_pixels == 2000000);
     inline for (.{ "\"corrections_field\":\"a.b\"", "\"recovery_render\":{\"max_pixels\":40000001}", "\"recovery_render\":{\"max_dimension\":8193}" }) |bad| {
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+    }
+}
+
+test "content aware OCR routes only eligible hidden scans through pinned grounding" {
+    const a = std.testing.allocator;
+    const text = "This large embedded layer previously looked complete without reading the visible page.";
+    var d = NativeTextDiagnostics{ .source_run_count = 2, .emitted_run_count = 2, .invisible_runs = 1, .has_nontext_visual = true, .semantic_coverage = .partial, .glyph_mappings = .{ .fallback = 60, .direct = 12 } };
+    const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    inline for (.{ model, "org/mutable" }) |name| {
+        var config = try parseConfig(a, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ name ++ "\"},\"content_aware\":true,\"prompt\":\"grounding\"}}");
+        defer config.deinit(a);
+        const cfg = config.native_text;
+        const assessment = NativeTextAssessment.init(text, cfg, .auto);
+        try std.testing.expect(!assessment.needs_ocr);
+        try std.testing.expectEqual(config.pinned_ocr_reader, assessment.corroborate(cfg, d));
+        try std.testing.expect(!assessment.corroborate(.{}, d));
+        try std.testing.expect(!NativeTextAssessment.init("short", cfg, .auto).corroborate(cfg, d));
+        try std.testing.expect(!NativeTextAssessment.init(text, cfg, .always).corroborate(cfg, d));
+        d.has_unrendered_annotations = true;
+        try std.testing.expect(!assessment.corroborate(cfg, d));
+        d.has_unrendered_annotations = false;
+        d.invisible_runs = 0;
+        try std.testing.expect(!assessment.corroborate(cfg, d));
+        d.invisible_runs = 1;
     }
 }

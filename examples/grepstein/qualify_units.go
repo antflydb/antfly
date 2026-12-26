@@ -153,7 +153,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
-				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics")
+				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
 				withGrounding = withGrounding || len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize
 				if withGrounding {
 					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
@@ -195,6 +195,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							Text       *string `json:"text"`
 							Provenance struct {
 								alternateEvidence
+								Trigger string       `json:"ocr_trigger_reasons"`
 								Native  *nativeLayer `json:"native_text_diagnostics"`
 								Receipt string       `json:"ocr_output_quality"`
 								Digest  string       `json:"source_sha256"`
@@ -261,7 +262,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if checkAlternate && !withGrounding {
 			for _, hit := range hits {
 				p := hit.Source.Provenance
-				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) {
+				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) || needsScanProof(p.Method, p.Quality.Status, p.Trigger) {
 					fetchAlternate = true
 					break
 				}
@@ -371,7 +372,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					// An attempted read can still publish the original PDF text.
 					// Recheck earlier receipts even when the OCR task completed.
-					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && p.Native.unverified() {
+					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && (p.Native.unverified() || p.Trigger == "unverified_text_layer") &&
+						!(p.Native.unverified() && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
+							p.Tasks.OCR == "completed" && p.Tasks.Native == "completed" && p.Status == "completed_embedded_preferred" &&
+							needsScanProof(p.Method, p.Quality.Status, p.Trigger) &&
+							p.scanConfirmed(p.Receipt, p.Page, p.Digest, text)) {
 						reason = "unverified_text_layer"
 					}
 					if checkAlternate && reason == "" && p.Method == "ocr_retained" && p.alternateDisagrees(text) {
@@ -561,6 +566,51 @@ type nativeLayer struct {
 func (l *nativeLayer) unverified() bool {
 	return l != nil && l.Policy == "page" && l.HasVisual && l.Coverage == "partial" &&
 		l.Invisible != 0 && l.Invisible >= l.Runs/2+l.Runs%2 && l.Glyphs.Fallback > l.Glyphs.Direct
+}
+
+func needsScanProof(method, quality, trigger string) bool {
+	return method == "pdf_text" && quality == "accepted" && trigger == "unverified_text_layer"
+}
+
+// A successful read is not sufficient by itself. The producer compares the
+// independent whole-page literal before any stamp repair or numeric merge.
+// Verify its fingerprinted receipt against this page, without fetching the
+// original PDF or retaining a second transcript.
+func (g alternateEvidence) scanConfirmed(raw string, page int, pdf, text string) bool {
+	if page <= 0 || !reviewDigest.MatchString(pdf) || strings.TrimSpace(text) == "" ||
+		len(raw) > 8192 || len(g.Grounding) > 2<<20 || g.Width <= 0 || g.Height <= 0 || g.Warning != "" || g.Recovery != (recoveryReceipt{}) {
+		return false
+	}
+	var envelope struct {
+		Proof struct {
+			Version, Page int
+			PDF           string `json:"pdf_sha256"`
+			Text          string `json:"text_sha256"`
+			Reading       string `json:"reading_sha256"`
+			Grounding     string `json:"grounding_sha256"`
+			Reader        string
+		} `json:"embedded_text_proof"`
+		Disagreement bool `json:"comparison_disagreement"`
+	}
+	if json.Unmarshal([]byte(raw), &envelope) != nil || envelope.Disagreement {
+		return false
+	}
+	p := envelope.Proof
+	if p.Version != 1 || p.Page != page || p.PDF != pdf || p.Text != reviewHash([]byte(text)) ||
+		!reviewDigest.MatchString(p.Reading) || p.Grounding != reviewHash([]byte(g.Grounding)) || len(p.Reader) > 512 || !pinnedReader(p.Reader) {
+		return false
+	}
+	var frame struct {
+		Version, Width, Height int
+		Reader                 string
+		Rejected               bool `json:"rejected_visual"`
+		Missing, Candidates    []struct{}
+		Ambiguous              []int  `json:"ambiguous_table"`
+		Recovery               string `json:"recovery_reader"`
+	}
+	return json.Unmarshal([]byte(g.Grounding), &frame) == nil && frame.Version == 1 &&
+		frame.Width == g.Width && frame.Height == g.Height && frame.Reader == p.Reader && !frame.Rejected &&
+		len(frame.Missing) == 0 && len(frame.Ambiguous) == 0 && len(frame.Candidates) == 0 && frame.Recovery == ""
 }
 
 // A completed extraction can publish a caption alongside partial OCR.

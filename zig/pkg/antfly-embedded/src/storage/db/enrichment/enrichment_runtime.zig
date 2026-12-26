@@ -25835,6 +25835,9 @@ fn plainReview(config: document_extraction_mod.Config, page: document_extraction
 }
 
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
+    // A partial or failed visual check cannot authorize replacing an
+    // otherwise complete native layer with a recovery crop.
+    if (scan_proof.requested(unit)) return null;
     if ((config.max_ocr_recovery_regions orelse 0) == 0 or unit.ocr_recovery != null) return null;
     if (std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
         if (!extraction_completion.permitsRegionRecovery(unit.extraction_warning orelse "")) return null;
@@ -30013,13 +30016,17 @@ fn applyRuntimeGeneratedUnitTextInPlace(
         return error.EmptyGeneratedText;
     }
     defer produced_alloc.free(produced);
-    var parsed = try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
+    var parsed = if (kind == .ocr and output_mode == .structured_reader and scan_proof.requested(unit.*))
+        try parseStructuredReaderWithScanCheck(alloc, produced, quality_config.grounded_reader)
+    else
+        try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
     try applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
     if (kind == .ocr and unit.grounded_page_json != null) try grounded_page.reconcile(alloc, unit);
 }
 
 const pdf_evidence = @import("pdf_evidence.zig");
+const scan_proof = @import("pdf_corroboration.zig");
 
 /// A quality retry can migrate older photo crops without another paid read.
 /// Borrow all fields except text and quality. The source digest, unit identity
@@ -30065,6 +30072,12 @@ fn applyParsedRuntimeGeneratedUnitText(
     // Grounded image/chart bodies are model interpretations. Project before
     // native quality selection so they can never compete with literal text.
     const visual = kind == .ocr and std.mem.eql(u8, unit.method, "visual_pending");
+    // Grounding discards confidence and displaces reader coordinates. Check
+    // the original response before splitting it, then compare only literals.
+    const checking_scan = selection == .compare_quality and kind == .ocr and !visual and scan_proof.requested(unit.*);
+    const credible = checking_scan and output_mode == .structured_reader and std.mem.eql(u8, ocr_prompt, "grounding") and
+        parsed.warning == null and (parsed.confidence == null or (parsed.confidence.? >= 0.70 and parsed.confidence.? <= 1)) and
+        parsed.complete_read;
     if (selection == .compare_quality and kind == .ocr and !visual and output_mode == .structured_reader and std.mem.eql(u8, ocr_prompt, "grounding") and unit.page_number != null and std.mem.eql(u8, unit.unit_type, "page")) {
         var frame = unit.*;
         if (ocr_routing.cropBox(unit.ocr_trigger_reasons)) |box| {
@@ -30118,7 +30131,9 @@ fn applyParsedRuntimeGeneratedUnitText(
         unit.ocr_attempted = true;
         const embedded_quality = unit.native_text_quality orelse document_extraction_mod.assessTextQuality(unit.text, .{});
         const output_quality = document_extraction_mod.assessTextQuality(parsed.text, quality_config);
-        const text_choice: document_extraction_mod.OcrTextChoice = if (visual or selection == .corroborated) .ocr else try document_extraction_mod.chooseOcrTextForContentAlloc(alloc, unit.text, parsed.text, embedded_quality, output_quality);
+        // An extra read requested only for corroboration does not authorize
+        // replacement, even if the alternate is longer or scores better.
+        const text_choice: document_extraction_mod.OcrTextChoice = if (checking_scan) .embedded else if (visual or selection == .corroborated) .ocr else try document_extraction_mod.chooseOcrTextForContentAlloc(alloc, unit.text, parsed.text, embedded_quality, output_quality);
         {
             const owned_embedded_quality = try document_extraction_mod.ocrQualityJsonAlloc(alloc, embedded_quality);
             errdefer alloc.free(owned_embedded_quality);
@@ -30126,6 +30141,11 @@ fn applyParsedRuntimeGeneratedUnitText(
             const owned_output_quality = if (projection) |value| blk: {
                 defer alloc.free(base);
                 break :blk try value.quality(alloc, base, raw);
+            } else if (credible and !output_quality.needsFallback() and !embedded_quality.needsFallback()) blk: {
+                errdefer alloc.free(base);
+                const confirmed = try scan_proof.record(alloc, unit.*, quality_config.grounded_reader, parsed.text, base) orelse break :blk base;
+                alloc.free(base);
+                break :blk confirmed;
             } else base;
             errdefer alloc.free(owned_output_quality);
             if (unit.ocr_embedded_quality) |value| alloc.free(value);
@@ -30393,6 +30413,7 @@ fn runtimeGeneratedTextFailureStage(err: anyerror) []const u8 {
 
 const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
+    complete_read: bool = false,
     confidence: ?f64 = null,
     bbox: ?[4]f64 = null,
     warning: ?[]u8 = null,
@@ -30495,6 +30516,14 @@ fn parseStructuredReaderUnitTextOutputAlloc(
     alloc: Allocator,
     produced: []const u8,
 ) !RuntimeParsedGeneratedUnitText {
+    return parseStructuredReaderWithScanCheck(alloc, produced, null);
+}
+
+fn parseStructuredReaderWithScanCheck(
+    alloc: Allocator,
+    produced: []const u8,
+    scan_reader: ?[]const u8,
+) !RuntimeParsedGeneratedUnitText {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, produced, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.InvalidReaderResponseIdentity;
@@ -30509,6 +30538,13 @@ fn parseStructuredReaderUnitTextOutputAlloc(
 
     var out = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text_value.string) };
     errdefer out.deinit(alloc);
+    if (scan_reader) |reader| {
+        // Verification never publishes reader spans. Check the independent
+        // result once and retain only its confidence and literal input.
+        out.complete_read = try scan_proof.completeRead(alloc, result.object, reader, text_value.string);
+        out.confidence = runtimeGeneratedTextJsonFloatField(result.object, "confidence");
+        return out;
+    }
     out.confidence = runtimeGeneratedTextJsonFloatField(result.object, "confidence");
     out.bbox = runtimeGeneratedTextJsonBboxField(result.object, "ocr_bbox") orelse runtimeGeneratedTextJsonBboxField(result.object, "bbox") orelse runtimeGeneratedTextJsonBboxField(result.object, "coordinates");
     if (runtimeGeneratedTextJsonStringField(result.object, "warning") orelse runtimeGeneratedTextJsonStringField(result.object, "extraction_warning")) |warning| {
@@ -31224,6 +31260,9 @@ fn retainLiteral(a: Allocator, selection: LiteralSelection, baseline: document_e
     const source_digest = prior.source_sha256 orelse return null;
     if (!std.mem.eql(u8, source_digest, &digest)) return error.OcrEvidenceRegression;
     if (@hasField(doc.Unit, "page_review") and (prior.page_review != null or next.page_review != null)) return null;
+    // Verification-only reads never authorize a machine substitution.
+    // Independent witnesses still participate in literal comparison.
+    if (scan_proof.requested(next)) return null;
     // This only covers the transition from plain machine OCR to grounding.
     // A failed read, ambiguous baseline or different identifier stays visible
     // to the qualification gate. Never assign a new digest to legacy text.
@@ -31443,6 +31482,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
         }
         if (self.resume_units.len != 0 and (self.retry_literal or self.review_only or generated_kind == .ocr or unit.extraction_status == null) and
             try self.resumePage(unit)) return;
+        if (generated_kind == .ocr and scan_proof.requested(unit.*)) {
+            // Bind the evidence to the freshly read PDF before the batch
+            // clones the page. Never derive a digest from the source URL.
+            var bound = unit.*;
+            if (self.fresh_pdf_sha256) |*digest| bound.source_sha256 = digest;
+            return self.acceptUnit(&bound, generated_kind);
+        }
         return self.acceptUnit(unit, generated_kind);
     }
 
@@ -31541,9 +31587,11 @@ const RuntimeDocumentExtractionCollectContext = struct {
             return true;
         }
         if (!saved.unit.ocr_attempted) {
+            // An incomplete-only resume must not turn a classifier upgrade
+            // into a new paid read of a successfully published native page.
             if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
                 if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
-            } else if (!self.review_only and !self.retry_literal) return false;
+            } else if (!self.review_only and !self.retry_literal and !scan_proof.requested(unit.*)) return false;
             try self.acceptUnit(&saved.unit, null);
             return true;
         }
@@ -63332,4 +63380,126 @@ test "content aware OCR migration binds the physical publication and recomputes 
     try std.testing.expectEqualStrings(check, fingerprints.items[0]);
     try storePutWithRetry(&runtime, manifest_key, "{}");
     try std.testing.expectError(error.OcrEvidenceRegression, frozen.verify(&runtime, a));
+}
+
+test "content aware OCR preserves the native transcript and binds a corroborating page to its source" {
+    const a = std.testing.allocator;
+    const doc = document_extraction_mod;
+    const native = "A complete native reading for this page with the owner's reference\nEFTA00003201";
+    const pin = "org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha: [64]u8 = @splat('a');
+    const other: [64]u8 = @splat('b');
+    const fixture = doc.Unit{
+        .unit_id = @constCast("page:000001"),
+        .unit_type = @constCast("page"),
+        .page_number = 1,
+        .method = @constCast("pdf_ocr_pending"),
+        .extraction_status = @constCast("pending_ocr"),
+        .text = @constCast(native),
+        .source_sha256 = @constCast(&sha),
+        .ocr_trigger_reasons = @constCast(scan_proof.trigger),
+        .native_text_quality = doc.assessTextQuality(native, .{}),
+        .native_text_diagnostics = .{ .source_run_count = 2, .emitted_run_count = 2, .invisible_runs = 1, .semantic_coverage = .partial, .has_nontext_visual = true, .glyph_mappings = .{ .fallback = 60, .direct = 12 } },
+        .ocr_rendered_width = 800,
+        .ocr_rendered_height = 1000,
+        .ocr_effective_render_dpi = 72,
+        .page_bbox = .{ 0, 0, 800, 1000 },
+        .ocr_attempted = true,
+    };
+    const body = "![text](10,10,900,900) A complete native reading for this page with the owner’s reference\n![footer](0,901,1000,980) ";
+    const reading = body ++ "EFTA00003201";
+    const Case = struct { text: []const u8 = reading, completion: []const u8 = "complete", confidence: f64 = 0.9, warn: bool = false, expect: bool = false };
+    for ([_]Case{
+        .{ .expect = true },
+        .{ .completion = "length" },
+        .{ .completion = "unresolved" },
+        .{ .confidence = 0.3 },
+        .{ .warn = true },
+        .{ .text = body ++ "EFTA0003201" },
+        .{ .text = body ++ "EFTA00003202" },
+        .{ .text = reading ++ "\n![text](20,30,40,60) Additional material that should be reviewed" },
+        .{ .text = "![image](10,10,900,900) " ++ native },
+        .{ .text = "![footer](10,10,900,900) EFTA00003201" },
+    }) |case| {
+        var unit = try cloneDocumentExtractionUnit(a, fixture);
+        defer unit.deinit(a);
+        if (case.warn) unit.extraction_warning = try a.dupe(u8, "pdf_render_quality:degraded");
+        const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = case.text, .completion = case.completion, .confidence = case.confidence }}, .{});
+        try applyRuntimeGeneratedUnitText(a, a, &unit, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
+        try std.testing.expectEqualStrings(native, unit.text);
+        try std.testing.expectEqualStrings("pdf_text", unit.method);
+        try std.testing.expect(!unit.ocr_used and unit.ocr_attempted and !doc.pageQuality(unit).human_verified);
+        try std.testing.expectEqual(case.expect, scan_proof.confirmed(unit));
+        try std.testing.expect(recoveryRoute(.{ .max_ocr_recovery_regions = 4, .ocr_recovery_model = pin }, unit) == null);
+        try std.testing.expect(doc.pageQuality(unit).reviewReason(unit, doc.review_selection_version) == null);
+        try std.testing.expectEqual(case.expect, doc.pageQuality(unit).status == .accepted);
+        try std.testing.expectEqual(case.expect, doc.pageTasks(unit).?.ocr == .completed);
+        try std.testing.expect(try resumableOcrPage(a, unit));
+        if (!case.expect) continue;
+        const payload = @import("document_unit_payload.zig");
+        const fp = try @import("document_unit_fingerprint.zig").fingerprintAlloc(a, unit);
+        defer a.free(fp);
+        const raw = try payload.encodeAlloc(a, "doc", "units", unit, fp, "input", "application/pdf", .{ .range_id = "range:0", .route_status = "remote_committed", .owner_group_id = 9 });
+        defer a.free(raw);
+        var saved = try payload.decodeAlloc(a, raw, .{ .document = "doc", .producer = "units", .unit = unit.unit_id, .fingerprint = fp });
+        defer saved.deinit();
+        try std.testing.expect(scan_proof.confirmed(saved.unit));
+        // Comparisons are appended after text selection. Matching receipts
+        // must survive that step without dropping the independent proof.
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var agreed = saved.unit;
+        try recordLiteralComparisons(scratch.allocator(), &agreed, &.{.{ .artifact = "baseline", .generation = 3, .result = .matches }});
+        try std.testing.expect(scan_proof.confirmed(agreed));
+        try std.testing.expect(doc.pageQuality(agreed).status == .accepted);
+        var changed = saved.unit;
+        changed.text = @constCast("another reading");
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        changed.source_sha256 = @constCast(&other);
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        changed.page_number = 2;
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        changed.grounded_page_json = @constCast("{}");
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        changed.ocr_trigger_reasons = @constCast("too_short,ink_region:0:0:50:60");
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try recordLiteralComparisons(arena.allocator(), &changed, &.{.{ .artifact = "prior", .generation = 5, .result = .differs }});
+        try std.testing.expectEqualStrings("literal_disagreement", doc.pageQuality(changed).reasons[0]);
+        try std.testing.expect(doc.pageTasks(changed).?.ocr == .partial);
+    }
+}
+
+test "content aware OCR replays independent full-page literal checks" {
+    const a = std.testing.allocator;
+    const path = platform.env.getenv("ANTFLY_TEST_SCAN_READINGS") orelse return error.SkipZigTest;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct { unit: document_extraction_mod.Unit, reading: []const u8, expected: bool };
+    var rows = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer rows.deinit();
+    try std.testing.expect(rows.value.len != 0);
+    for (rows.value) |row| {
+        var page = try cloneDocumentExtractionUnit(a, row.unit);
+        defer page.deinit(a);
+        try std.testing.expect(scan_proof.eligible(page.native_text_diagnostics.?));
+        try std.testing.expect(!page.native_text_quality.?.needsFallback());
+        try std.testing.expect(page.ocr_trigger_reasons == null and page.extraction_status == null);
+        page.ocr_trigger_reasons = try a.dupe(u8, scan_proof.trigger);
+        page.extraction_status = try a.dupe(u8, "pending_ocr");
+        page.ocr_effective_render_dpi = 150;
+        page.ocr_rendered_width = 1200;
+        page.ocr_rendered_height = 1600;
+        const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = row.reading, .completion = "complete" }}, .{});
+        try applyRuntimeGeneratedUnitText(a, a, &page, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = "test/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "grounding");
+        try std.testing.expect(std.mem.eql(u8, page.text, row.unit.text));
+        try std.testing.expectEqual(row.expected, scan_proof.confirmed(page));
+        try std.testing.expectEqual(row.expected, document_extraction_mod.pageQuality(page).status == .accepted);
+    }
 }
