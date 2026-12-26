@@ -402,6 +402,10 @@ const Output = struct {
         const self: *Output = @ptrCast(@alignCast(raw));
         for (block) |id| try self.ids.append(self.allocator, id);
         if (self.projection) |*projection| projection.update(self.ids.items);
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) {
+            const public = if (self.projection) |projection| projection.publicTokens(self.ids.items).len else self.ids.items.len;
+            std.log.info("diffusion_block committed={d} public={d} first_ids={any}", .{ self.ids.items.len, public, block[0..@min(block.len, 16)] });
+        }
         if (self.callback != null) {
             const bytes = try self.text();
             defer self.allocator.free(bytes);
