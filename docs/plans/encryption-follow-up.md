@@ -30,7 +30,8 @@ behavior.
 
 ## Deployment qualification
 
-- [ ] Run local and kind recovery scenarios against an isolated fixture.
+- [x] Run local and kind recovery scenarios against an isolated fixture.
+  See the APFS rotation and live kind evidence below.
 - [ ] Qualify GCP volumes, retained backups, KMS and recovery identities in an
   approved environment. Reconcile Antfly dependencies with Colony inventory
   and operator observations before retiring any key.
@@ -751,3 +752,52 @@ On macOS with Python 3.12.11, the kind recovery and Zig policy suites
 passed 498 tests and 863 subtests. The one skipped native control test
 passed separately with the CLI above and the local embedded library.
 The new worker stop has only been exercised in simulation.
+
+### Native retained members and provider calls
+
+At `af264cc071`, retirement replay checks the native store, generation,
+shard, posting owner and path uniqueness for vector members even if
+CURRENT was archived separately or no longer exists. Detached files
+outside native directories may still be renamed. At `d3f6ae27b0`,
+archive recovery rechecks its current input and scratch identities
+around individual AWS and Google storage calls. Google downloads also
+check scratch after receiving media headers and before writing data.
+The two retirement suites, AWS storage, GCS backup and recovery
+authority suites passed 2,931 tests and 149 subtests in 97.59 seconds
+on macOS with Python 3.12.11, the local CLI identified in the standby
+section and the embedded library. Provider responses were simulated.
+
+### Live rotation worker stops
+
+At `68b1805b02`, each kind voter reports the six observed worker stops
+in order. The supervisor checks that the pod is absent after both
+deletions. Older reports without worker stops cannot establish this
+coverage and must be regenerated. The local kind suite passed all 322
+tests. The following live drills used an isolated three-node kind
+cluster on Kubernetes v1.37.0 and the existing stripped Debug Linux
+arm64 CLI with SHA-256
+`2c349093904afe18f0d32f2900a9783c55b6b8cb0d2dbf1aa4dd9289d4ee78b4`.
+
+- The catalog drill ran on 2026-12-26 from 17:40:25 to 17:41:34 UTC.
+  All three QuePaxa voters rotated six envelopes in total. Three of
+  eight catalog writes occurred with a voter offline. Independent
+  replay accepted report SHA-256
+  `5fca512190608a7db4d13dc56eafb9b9675e720fce0670c89422b9a2b9b1b936`
+  and rejected 18 modified copies, each missing one worker stop.
+- The three-shard volume drill ran from 17:41:55 to 17:47:48 UTC
+  on the same date and cluster. Independent replay accepted report
+  SHA-256
+  `d47a3d69f72cff7051cfa7e98db078b00b4960ce6ced2a1998221eb4e7aff5a2`.
+  It records 36 worker stops across six voters, six replaced volumes,
+  48 restored envelopes and 27 writes, including nine during voter
+  outages and one per shard after restore.
+
+At `72a140a1ca`, the kind volume drill also checks the backing PV
+UID, local path and reverse claim binding and rechecks the restored
+bindings after replication catches up. The 47 volume tests passed.
+These changes were made during the drill. Separate calls checked live
+source and replacement bindings, and replay of captured Kubernetes
+metadata matched all 12 physical identities to the report. The new
+checks did not gate the running drill. Both drills used synthetic data
+and local-path storage. Neither establishes hosted recovery or key
+retirement eligibility. The disposable cluster and image were removed.
