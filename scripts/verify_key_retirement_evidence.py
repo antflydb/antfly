@@ -3634,7 +3634,11 @@ def reconcile(
                             recovery_sources.extend(files.check_fleet(orders, index))
 
                         mounted_checkpoints = MountedCheckpoints(
-                            partial(files.data_checkpoints, sources=checkpoint_sources),
+                            partial(
+                                files.data_checkpoints,
+                                sources=recovery_sources,
+                                cursor_sources=checkpoint_sources,
+                            ),
                             previous if resume_from is not None else None,
                         )
                     outcome = match_voter_recovery(
@@ -3803,7 +3807,7 @@ def reconcile(
             raise ValueError("retirement plan changed during fleet reconciliation")
         if checkpoint_sources and not current_generations(checkpoint_sources):
             raise ValueError(
-                "QuePaxa checkpoint evidence changed during fleet reconciliation"
+                "QuePaxa application checkpoint changed during fleet reconciliation"
             )
         verification_time()
 

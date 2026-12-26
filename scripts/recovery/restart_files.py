@@ -317,7 +317,14 @@ class RestartFiles:
         return self.loaded[scope]
 
     def data_checkpoints(
-        self, cluster, key_index, members, *, offline=None, sources=None
+        self,
+        cluster,
+        key_index,
+        members,
+        *,
+        offline=None,
+        sources=None,
+        cursor_sources=None,
     ):
         """Sample only the approved QuePaxa WAL generations on available voters."""
         if offline is not None and not any(
@@ -410,7 +417,10 @@ class RestartFiles:
             raise ValueError("changed QuePaxa checkpoint inventory")
         if not current_generations(cursors):
             raise ValueError("QuePaxa application checkpoint changed during sampling")
-        observed.update(cursors)
+        if cursor_sources is None:
+            observed.update(cursors)
+        else:
+            cursor_sources.extend(cursors)
         if sources is not None:
             sources.extend(observed)
         return reports

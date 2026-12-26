@@ -17777,7 +17777,7 @@ def _roll_audited_voters(
         snapshot_voters=snapshot_voters,
         admitted=admitted,
     )
-    result = subprocess.run(
+    result = _run_rolling_verification(
         [
             sys.executable,
             "-B",
@@ -17787,8 +17787,6 @@ def _roll_audited_voters(
             "--dependency-manifest",
             plan,
         ],
-        capture_output=True,
-        timeout=30,
     )
     assert result.returncode == 0, (result.stderr, result.stdout[:1500])
     verified = json.loads(result.stdout)
@@ -17904,6 +17902,81 @@ def test_rolling_placement_discards_partial_samples(monkeypatch):
         assert _sample_rolling_placement(cluster, "cluster", {}, 7) is None
     with pytest.raises(ValueError, match="conflicting voter reports"):
         _sample_rolling_placement(cluster, "cluster", {}, 7)
+
+
+def _run_rolling_verification(command, output=None):
+    # A serving QuePaxa voter can advance during the inventory walk. Only
+    # resample an unpublished decision when the verifier isolated a cursor
+    # race. Keep the original deadline and rerun the entire verification.
+    deadline = time.monotonic() + 30
+    for attempt in range(4):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("rolling verification deadline expired")
+        result = subprocess.run(command, capture_output=True, timeout=remaining)
+        if (
+            result.returncode != 2
+            or attempt == 3
+            or (output is not None and os.path.lexists(output))
+        ):
+            return result
+        reply = json.loads(result.stdout)
+        if reply.get("status") != "unverified":
+            return result
+        if reply.get("failures") != [
+            {
+                "check": "voter_recovery",
+                "reason": "QuePaxa application checkpoint changed during sampling",
+            }
+        ] and reply != {
+            "status": "unverified",
+            "reason": "QuePaxa application checkpoint changed during fleet reconciliation",
+        }:
+            return result
+        time.sleep(0.1 * (attempt + 1))
+
+
+@pytest.mark.parametrize(
+    "mode", ["sampling", "publication", "inventory", "published", "busy"]
+)
+def test_rolling_verification_retries_only_unpublished_cursor_races(
+    tmp_path, monkeypatch, mode
+):
+    output = tmp_path / "progress"
+    calls = []
+
+    def verify(command, *, capture_output, timeout):
+        assert capture_output and 0 < timeout <= 30
+        calls.append(timeout)
+        if mode == "published":
+            output.write_bytes(b"prior")
+        if len(calls) > 1 and mode != "busy":
+            return subprocess.CompletedProcess(command, 3, b"{}")
+        reply = {
+            "status": "unverified",
+            "reason": "QuePaxa application checkpoint changed during fleet reconciliation",
+        }
+        if mode == "sampling":
+            reply = {
+                "status": "unverified",
+                "failures": [
+                    {
+                        "check": "voter_recovery",
+                        "reason": "QuePaxa application checkpoint changed during sampling",
+                    }
+                ],
+            }
+        elif mode == "inventory":
+            reply["reason"] = "retirement evidence changed during fleet reconciliation"
+        return subprocess.CompletedProcess(command, 2, json.dumps(reply).encode())
+
+    monkeypatch.setattr(subprocess, "run", verify)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = _run_rolling_verification(["verify"], output)
+    if mode in ("sampling", "publication"):
+        assert result.returncode == 3 and len(calls) == 2
+    else:
+        assert result.returncode == 2 and len(calls) == (4 if mode == "busy" else 1)
 
 
 def _roll_recovered_voters(
@@ -18102,8 +18175,8 @@ def _roll_recovered_voters(
                     "reason": "invalid successor keyring for voter",
                 }
             ]
-        result = subprocess.run([*command, plan], capture_output=True, timeout=30)
-        assert result.returncode == 3, (result.stdout, result.stderr)
+        result = _run_rolling_verification([*command, plan], output)
+        assert result.returncode == 3, (result.stdout, result.stderr, output.exists())
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
         assert progress["retained_dependency"] is retained_dependency
