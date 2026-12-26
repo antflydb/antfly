@@ -22,6 +22,10 @@ const staging = @import("db/restore_staging_contract.zig");
 const native = @import("db/native_backup.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const Digest = [32]u8;
+const Mount = @import("db/protection.zig").Mount;
+const Protection = @import("lsm_backend/mod.zig").WalProtection;
+const Artifact = @import("db/source_artifact_file.zig").Artifact;
+const checkpoint = @import("lsm_backend/wal_checkpoint.zig");
 const verified = @import("verified_retained_frame.zig");
 const resources = @import("resource_manager.zig");
 const streamed = @import("retained_frame.zig");
@@ -37,6 +41,7 @@ pub const Cache = struct {
     reclaimer: u64 = 0,
     entry: ?Entry = null,
     pending: ?Pending = null,
+    owner_tag: ?Digest = null,
     frame_loads: u64 = 0,
     payload_bytes_read: u64 = 0,
     cache_hits: u64 = 0,
@@ -65,6 +70,7 @@ pub const Cache = struct {
         }
         if (self.entry) |*entry| {
             entry.frame.deinit();
+            std.crypto.secureZero(u8, entry.bytes);
             entry.alloc.free(entry.bytes);
             if (entry.source) |source| source.destroy();
             if (entry.reservation) |*reservation| reservation.release();
@@ -123,6 +129,15 @@ const Receipt = struct {
         std.crypto.hash.Blake3.hash(bytes[0..80], bytes[80..112], .{});
         return bytes;
     }
+    fn artifactPin(self: Receipt) Digest {
+        // Exclude mutable progress and the checksum that covers it.
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/restore/rewrite-frame/v1");
+        const raw = self.encode();
+        hash.update(raw[0..76]);
+        return hash.finalResult();
+    }
+
     fn decode(bytes: []const u8) !Receipt {
         if (bytes.len != 112) return error.InvalidRestoreSourceCheckpoint;
         var digest: Digest = undefined;
@@ -196,11 +211,25 @@ pub fn resetCorruptCopy(alloc: std.mem.Allocator, io: std.Io, root: []const u8, 
 /// terminal cleanup, then cache.mutex through transformation and proposal.
 /// One acknowledged chunk performs at most 64 KiB payload IO; completing a
 /// frame verifies at most the fixed 16 MiB retained-frame ceiling.
-pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: staging.Scope, after: u64, chunk: contract.TailChunk, cache: *Cache, cache_alloc: std.mem.Allocator, manager: ?*resources.ResourceManager) !Result {
+pub fn receive(alloc: std.mem.Allocator, io: std.Io, mount: Mount, root: []const u8, scope: staging.Scope, after: u64, chunk: contract.TailChunk, cache: *Cache, cache_alloc: std.mem.Allocator, manager: ?*resources.ResourceManager) !Result {
+    const owner = switch (mount.indexes()) {
+        .plaintext => null,
+        .scratch_only => mount.journal() orelse return error.LsmWalKeyRequired,
+        .directory => |key| key,
+    };
+    return receiveScoped(alloc, io, owner, root, scope, after, chunk, cache, cache_alloc, manager);
+}
+
+fn receiveScoped(alloc: std.mem.Allocator, io: std.Io, owner: ?*const Protection, root: []const u8, scope: staging.Scope, after: u64, chunk: contract.TailChunk, cache: *Cache, cache_alloc: std.mem.Allocator, manager: ?*resources.ResourceManager) !Result {
     try chunk.validate();
     const binding = scope.rewrite orelse return error.InvalidRestoreStagingCommand;
     if (!std.mem.eql(u8, &chunk.pin, &binding.retained_pin) or chunk.sequence != try std.math.add(u64, after, 1)) return error.RestoreStagingProgressChanged;
     try cache.bind(io, manager);
+    const owner_tag = if (owner) |key| key.controlTag("antfly/restore/rewrite-cache/v1", &scope.digest()) else null;
+    if (!std.meta.eql(owner_tag, cache.owner_tag)) {
+        cache.clear();
+        cache.owner_tag = owner_tag;
+    }
     if (cache.entry) |*entry| {
         if (entry.sequence == chunk.sequence and std.mem.eql(u8, &entry.scope, &scope.digest())) {
             if (entry.frame.totalBytes() != chunk.total or !std.mem.eql(u8, &entry.frame.digest(), &chunk.frame_digest) or
@@ -208,6 +237,7 @@ pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: st
             if (entry.source) |source| {
                 const existing = try alloc.alloc(u8, chunk.data.len);
                 defer alloc.free(existing);
+                defer std.crypto.secureZero(u8, existing);
                 if (try source.view.readAt(chunk.offset, existing, &source.cache) != existing.len or !std.mem.eql(u8, existing, chunk.data)) return error.InvalidRestoreSourceCheckpoint;
                 if (chunk.descriptor) |descriptor| if (!std.mem.eql(u8, descriptor, source.descriptor)) return error.InvalidRestoreSourceCheckpoint;
             } else if (!std.mem.eql(u8, entry.bytes[chunk.offset..][0..chunk.data.len], chunk.data)) return error.InvalidRestoreSourceCheckpoint;
@@ -242,23 +272,58 @@ pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: st
     }
     const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false });
     defer file.close(io);
+    if (chunk.offset > receipt.next) return .{ .next = receipt.next };
+    const pin = receipt.artifactPin();
+    // Read and authenticate the prior header before appending. Never
+    // reinterpret an unprotected prefix under an enrolled target.
+    const actual_size = (try file.stat(io)).size;
+    var temporary: ?resources.Reservation = if (owner != null and manager != null)
+        try manager.?.reserve(.relational_preparation_working_set, 384 * 1024)
+    else
+        null;
+    defer if (temporary) |*value| value.release();
+    var archive = Artifact.initScoped(alloc, io, file, owner, pin, if (receipt.next == 0) .create else .{ .reopen = receipt.next }) catch |err| {
+        if (err != error.SourceSnapshotCorrupt or !receipt.chunked or receipt.next == 0) return err;
+        // A torn disposable file cannot advance the replicated rewrite.
+        // Plaintext keeps the intact block prefix. A lost authenticated
+        // header requires a new generation and a fresh donor transfer.
+        if (owner != null) {
+            // Authentication failure (including another key) cannot
+            // authorize erasing a prior generation.
+            if (actual_size != 0) return err;
+        } else if (actual_size >= receipt.next) return err;
+        receipt.next = if (owner == null) @intCast(actual_size / streamed.chunk_bytes * streamed.chunk_bytes) else 0;
+        try persistReceipt(alloc, io, root, state_path, receipt);
+        try file.setLength(io, receipt.next);
+        try file.sync(io);
+        cache.clear();
+        return .{ .next = receipt.next };
+    };
+    defer archive.deinit();
     if (receipt.chunked and receipt.next == 0 and chunk.offset == 0) {
+        cache.clear();
         const descriptor = chunk.descriptor orelse return error.InvalidRestoreSourceCheckpoint;
         // Directory publication precedes the first durable data receipt.
         // A crash before the receipt leaves only disposable staging bytes.
         const pending = try std.fmt.allocPrint(alloc, "{s}.pending", .{descriptor_path});
         defer alloc.free(pending);
-        _ = try native.writeFileDurable(io, pending, descriptor);
+        const encoded = if (owner) |key| sealed: {
+            var child = key.deriveIndex(&pin, "antfly/restore/rewrite-directory/v1");
+            defer child.deinit();
+            break :sealed try checkpoint.seal(alloc, &child, descriptor);
+        } else descriptor;
+        defer if (owner != null) alloc.free(encoded);
+        _ = try native.writeFileDurable(io, pending, encoded);
         try std.Io.Dir.rename(.cwd(), pending, .cwd(), descriptor_path, io);
         try fs.syncDirPortable(io, root);
     }
     var stream_reservation: ?resources.Reservation = if (receipt.chunked and cache.pending == null and manager != null)
-        try manager.?.reserve(.relational_preparation_working_set, streamed.chunk_bytes + 272 * 1024)
+        try manager.?.reserve(.relational_preparation_working_set, streamed.chunk_bytes + 272 * 1024 + @as(u64, if (owner != null) 264 * 1024 else 0))
     else
         null;
     defer if (stream_reservation) |*value| value.release();
     if (receipt.chunked and cache.pending == null and (receipt.next != 0 or chunk.offset == 0)) {
-        const source = try SpoolSource.open(cache_alloc, io, path, descriptor_path, receipt.sequence, receipt.digest, receipt.total);
+        const source = try SpoolSource.open(cache_alloc, io, path, descriptor_path, receipt.sequence, receipt.digest, receipt.total, owner, pin);
         cache.pending = .{ .scope = scope.digest(), .sequence = receipt.sequence, .source = source, .reservation = stream_reservation };
         stream_reservation = null;
     }
@@ -267,58 +332,58 @@ pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: st
         if (!receipt.chunked or source.view.total != receipt.total or !std.mem.eql(u8, &source.view.descriptor_digest, &receipt.digest)) return error.RestoreStagingScopeChanged;
         if (chunk.descriptor) |descriptor| if (!std.mem.eql(u8, descriptor, source.descriptor)) return error.RestoreStagingScopeChanged;
     }
-    if (receipt.next != 0) {
-        const actual_size = (try file.stat(io)).size;
-        if (actual_size < receipt.next) {
-            if (!receipt.chunked) return error.InvalidRestoreSourceCheckpoint;
-            // Losing acknowledged disposable bytes must not strand retries.
-            // Preserve only whole authenticated blocks preceding truncation.
-            receipt.next = @intCast(actual_size / streamed.chunk_bytes * streamed.chunk_bytes);
-            try persistReceipt(alloc, io, root, state_path, receipt);
-            try file.setLength(io, receipt.next);
-            try file.sync(io);
-            if (stream_source) |source| source.cache.invalidate();
-            return .{ .next = receipt.next };
-        }
-    }
-    if (chunk.offset > receipt.next) return .{ .next = receipt.next };
     if (chunk.offset < receipt.next) {
         if (chunk.data.len > receipt.next - chunk.offset) return error.RestoreStagingProgressChanged;
         const existing = try alloc.alloc(u8, chunk.data.len);
         defer alloc.free(existing);
-        if (try file.readPositionalAll(io, existing, chunk.offset) != existing.len or !std.mem.eql(u8, existing, chunk.data)) return error.InvalidRestoreSourceCheckpoint;
+        defer std.crypto.secureZero(u8, existing);
+        if (try archive.reader().readAt(existing, chunk.offset) != existing.len or !std.mem.eql(u8, existing, chunk.data)) return error.InvalidRestoreSourceCheckpoint;
     } else {
         // Ignore an unacknowledged torn suffix from a previous process.
-        try file.setLength(io, receipt.next);
-        try file.writePositionalAll(io, chunk.data, chunk.offset);
+        try file.setLength(io, try archive.diskSize(receipt.next));
+        archive.appendFragment(chunk.data) catch |err| {
+            // A torn reseal can invalidate a previously acknowledged
+            // partial page. The header and earlier whole blocks are intact.
+            if (err != error.SourceSnapshotCorrupt or owner == null) return err;
+            receipt.next -= receipt.next % streamed.chunk_bytes;
+            try persistReceipt(alloc, io, root, state_path, receipt);
+            archive.size = receipt.next;
+            try archive.sync();
+            cache.clear();
+            return .{ .next = receipt.next };
+        };
         if (stream_source) |source| {
             const end = receipt.next + @as(u32, @intCast(chunk.data.len));
             // Only a complete authenticated block can cross its receipt
             // boundary. Partial bytes are not visible to row transformation.
-            if (end / streamed.chunk_bytes != receipt.next / streamed.chunk_bytes or end == receipt.total) {
-                const ordinal = (end - 1) / streamed.chunk_bytes;
+            // A short RPC can cross a block boundary and also finish
+            // the frame. Authenticate both blocks before advancing.
+            const complete = end / streamed.chunk_bytes + @as(u32, @intFromBool(end == receipt.total and end % streamed.chunk_bytes != 0));
+            var ordinal = receipt.next / streamed.chunk_bytes;
+            while (ordinal < complete) : (ordinal += 1) {
                 var probe: [1]u8 = undefined;
                 _ = source.view.readAt(ordinal * streamed.chunk_bytes, &probe, &source.cache) catch |err| {
                     if (err == error.RestoreSpoolCorrupt) {
                         // The receipt describes disposable transport, never
                         // target progress. Rewind before truncating so crashes
                         // cannot leave a receipt beyond the repaired file.
-                        receipt.next = ordinal * streamed.chunk_bytes;
+                        receipt.next -= receipt.next % streamed.chunk_bytes;
                         try persistReceipt(alloc, io, root, state_path, receipt);
-                        try file.setLength(io, receipt.next);
-                        try file.sync(io);
+                        archive.size = receipt.next;
+                        try archive.sync();
+                        cache.clear();
                     }
                     return err;
                 };
             }
         }
-        try file.sync(io);
+        try archive.sync();
         receipt.next += @intCast(chunk.data.len);
         try persistReceipt(alloc, io, root, state_path, receipt);
     }
     if (receipt.next != receipt.total) return .{ .next = receipt.next };
     if (stream_source) |source| {
-        if ((try file.stat(io)).size != receipt.total) return error.InvalidRestoreSourceCheckpoint;
+        if ((try file.stat(io)).size != try archive.diskSize(receipt.total)) return error.InvalidRestoreSourceCheckpoint;
         const indexed = try verified.Frame.fromStream(source.view, &source.cache);
         cache.entry = .{ .alloc = cache_alloc, .scope = scope.digest(), .sequence = receipt.sequence, .bytes = &.{}, .frame = indexed, .reservation = cache.pending.?.reservation, .source = source };
         cache.pending = null;
@@ -331,7 +396,13 @@ pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: st
     errdefer if (reservation) |*value| value.release();
     const frame = try cache_alloc.alloc(u8, receipt.total);
     errdefer cache_alloc.free(frame);
-    if ((try file.stat(io)).size != receipt.total or try file.readPositionalAll(io, frame, 0) != frame.len) return error.InvalidRestoreSourceCheckpoint;
+    errdefer std.crypto.secureZero(u8, frame);
+    if ((try file.stat(io)).size != try archive.diskSize(receipt.total)) return error.InvalidRestoreSourceCheckpoint;
+    const count = archive.reader().readAt(frame, 0) catch |err| switch (err) {
+        error.SourceSnapshotCorrupt => return error.RestoreSpoolCorrupt,
+        else => return err,
+    };
+    if (count != frame.len) return error.InvalidRestoreSourceCheckpoint;
     var indexed = try verified.Frame.init(cache_alloc, frame, receipt.sequence);
     errdefer indexed.deinit();
     if (!std.mem.eql(u8, &indexed.reader.frame_digest, &receipt.digest)) return error.RetainedEffectsCorrupt;
@@ -342,6 +413,16 @@ pub fn receive(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: st
 }
 
 test "relational index system rewrite tail verifies once resumes exact boundaries and reclaims under pressure" {
+    try contiguousSpool(null);
+}
+
+test "relational index system rewrite tail protects contiguous pages across cold retries" {
+    var key = Protection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer key.deinit();
+    try contiguousSpool(&key);
+}
+
+fn contiguousSpool(owner: ?*const Protection) !void {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -399,10 +480,15 @@ test "relational index system rewrite tail verifies once resumes exact boundarie
     var cache: Cache = .{};
     defer cache.deinit(io);
     var chunk: contract.TailChunk = .{ .pin = scope.rewrite.?.retained_pin, .sequence = 1, .frame_digest = digest, .total = @intCast(bytes.items.len), .offset = 0, .data = "" };
+    if (owner != null) {
+        chunk.data = bytes.items[0..4093];
+        chunk.offset = (try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager)).next;
+        try std.testing.expectEqual(4093, try resumeOffset(alloc, io, root, scope, 0));
+    }
     while (chunk.offset < chunk.total) {
         chunk.data = bytes.items[chunk.offset..@min(bytes.items.len, chunk.offset + 64 * 1024)];
         try cache.mutex.lock(io);
-        const result = receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager) catch |err| {
+        const result = receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager) catch |err| {
             cache.mutex.unlock(io);
             return err;
         };
@@ -420,7 +506,7 @@ test "relational index system rewrite tail verifies once resumes exact boundarie
         defer cache.mutex.unlock(io);
         // Hot page retries need neither allocations nor disk payload reads.
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        const result = try receive(failing.allocator(), io, root, scope, 0, chunk, &cache, failing.allocator(), &manager);
+        const result = try receiveScoped(failing.allocator(), io, owner, root, scope, 0, chunk, &cache, failing.allocator(), &manager);
         var reader = try result.frame.?.readerAt(offset, remaining);
         const retry = try result.frame.?.readerAt(offset, remaining);
         try std.testing.expectEqual(reader.pos, retry.pos);
@@ -449,16 +535,16 @@ test "relational index system rewrite tail verifies once resumes exact boundarie
         defer cache.mutex.unlock(io);
         for (0..2) |failure| {
             var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = failure });
-            try std.testing.expectError(error.OutOfMemory, receive(alloc, io, root, scope, 0, chunk, &cache, failing.allocator(), &manager));
+            try std.testing.expectError(error.OutOfMemory, receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, failing.allocator(), &manager));
             try std.testing.expect(cache.entry == null);
             try std.testing.expectEqual(@as(u64, 0), manager.snapshot().memory.used_bytes);
         }
-        const restored = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+        const restored = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
         try std.testing.expectEqual(@as(u64, 2), cache.frame_loads);
         _ = try restored.frame.?.readerAt(offset, remaining);
         var bad = chunk;
         bad.frame_digest[0] ^= 1;
-        try std.testing.expectError(error.RestoreStagingScopeChanged, receive(alloc, io, root, scope, 0, bad, &cache, alloc, &manager));
+        try std.testing.expectError(error.RestoreStagingScopeChanged, receiveScoped(alloc, io, owner, root, scope, 0, bad, &cache, alloc, &manager));
     }
     // Pressure from another slice must reclaim this cache too, not only
     // contention among relational owners sharing the local slice ceiling.
@@ -472,15 +558,33 @@ test "relational index system rewrite tail verifies once resumes exact boundarie
     defer alloc.free(path);
     const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false });
     defer file.close(io);
+    if (owner != null) {
+        const raw = try native.readFileAlloc(alloc, io, path, 16 * 1024 * 1024);
+        defer alloc.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, &payload) == null);
+        var wrong = Protection.initForDirectory(io, &@splat(7), @splat(2));
+        defer wrong.deinit();
+        try std.testing.expectError(error.SourceSnapshotCorrupt, receiveScoped(alloc, io, &wrong, root, scope, 0, chunk, &cache, alloc, &manager));
+    }
     try file.writePositionalAll(io, "X", 0);
     try cache.mutex.lock(io);
     defer cache.mutex.unlock(io);
-    try std.testing.expectError(error.RetainedEffectsCorrupt, receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager));
+    try std.testing.expectError(if (owner == null) error.RetainedEffectsCorrupt else error.SourceSnapshotCorrupt, receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager));
     try std.testing.expect(cache.entry == null);
     try std.testing.expectEqual(@as(u64, 0), manager.snapshot().memory.used_bytes);
 }
 
 test "relational index system rewrite tail chunked spool resumes with bounded memory and authenticates cold reads" {
+    try chunkedSpool(null);
+}
+
+test "relational index system rewrite tail protects chunked pages and directory across cold retries" {
+    var key = Protection.initForDirectory(std.testing.io, &@splat(1), @splat(2));
+    defer key.deinit();
+    try chunkedSpool(&key);
+}
+
+fn chunkedSpool(owner: ?*const Protection) !void {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -542,7 +646,7 @@ test "relational index system rewrite tail chunked spool resumes with bounded me
     defer cache.deinit(io);
     var chunk: contract.TailChunk = .{ .pin = scope.rewrite.?.retained_pin, .sequence = 1, .frame_digest = descriptor[descriptor.len - 32 ..][0..32].*, .total = @intCast(bytes.items.len), .offset = 0, .data = "", .frame_format = .chunked, .descriptor = descriptor };
     chunk.data = bytes.items[0 .. 64 * 1024];
-    _ = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+    _ = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     {
         const path = try std.fmt.allocPrint(alloc, "{s}/rewrite-frame.ref3", .{root});
         defer alloc.free(path);
@@ -553,7 +657,7 @@ test "relational index system rewrite tail chunked spool resumes with bounded me
     chunk.offset = 64 * 1024;
     chunk.descriptor = null;
     chunk.data = bytes.items[chunk.offset..][0 .. 64 * 1024];
-    const shortened = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+    const shortened = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     try std.testing.expectEqual(@as(u32, 0), shortened.next);
     chunk.offset = 0;
     chunk.descriptor = descriptor;
@@ -561,24 +665,39 @@ test "relational index system rewrite tail chunked spool resumes with bounded me
     // to the authenticated block boundary, allowing the donor to resend it.
     bytes.items[100] ^= 1;
     chunk.data = bytes.items[0 .. 64 * 1024];
-    _ = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+    _ = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     bytes.items[100] ^= 1;
     chunk.descriptor = null;
     chunk.offset = 64 * 1024;
     while (chunk.offset < streamed.chunk_bytes - 64 * 1024) : (chunk.offset += 64 * 1024) {
         chunk.data = bytes.items[chunk.offset..][0 .. 64 * 1024];
-        _ = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+        _ = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     }
     chunk.data = bytes.items[chunk.offset..][0 .. 64 * 1024];
-    try std.testing.expectError(error.RestoreSpoolCorrupt, receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager));
+    try std.testing.expectError(error.RestoreSpoolCorrupt, receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager));
     try std.testing.expectEqual(@as(u32, 0), try resumeOffset(alloc, io, root, scope, 0));
     chunk.offset = 0;
     chunk.descriptor = descriptor;
+    if (owner != null) {
+        // Force unaligned encrypted page appends and a cold pending reopen.
+        chunk.data = bytes.items[0..4093];
+        chunk.offset = (try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager)).next;
+        chunk.descriptor = null;
+        cache.clear();
+    }
     while (chunk.offset < chunk.total) {
         chunk.data = bytes.items[chunk.offset..@min(bytes.items.len, chunk.offset + 64 * 1024)];
-        const result = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+        const result = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
         chunk.offset = result.next;
         chunk.descriptor = null;
+    }
+    if (owner != null) {
+        const encoded = try tmp.dir.readFileAlloc(io, "rewrite-frame.directory", alloc, .limited(272 * 1024));
+        defer alloc.free(encoded);
+        try std.testing.expect(std.mem.indexOf(u8, encoded, descriptor) == null);
+        const raw = try tmp.dir.readFileAlloc(io, "rewrite-frame.ref3", alloc, .limited(streamed.max_logical_bytes));
+        defer alloc.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, payload[0..128]) == null);
     }
     try std.testing.expect(cache.entry.?.bytes.len == 0);
     try std.testing.expect(manager.snapshot().memory.used_bytes < 2 * 1024 * 1024);
@@ -595,14 +714,17 @@ test "relational index system rewrite tail chunked spool resumes with bounded me
     try std.testing.expectEqual(@as(u64, 0), manager.snapshot().memory.used_bytes);
     chunk.offset = try resumeOffset(alloc, io, root, scope, 0);
     chunk.data = bytes.items[chunk.offset..];
-    _ = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+    _ = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     cache.clear();
     const path = try std.fmt.allocPrint(alloc, "{s}/rewrite-frame.ref3", .{root});
     defer alloc.free(path);
     const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false });
     defer file.close(io);
-    try file.writePositionalAll(io, "X", offsets[10] + 100);
-    _ = try receive(alloc, io, root, scope, 0, chunk, &cache, alloc, &manager);
+    var damaged: [1]u8 = undefined;
+    try std.testing.expectEqual(1, try file.readPositionalAll(io, &damaged, offsets[10] + 100));
+    damaged[0] ^= 1;
+    try file.writePositionalAll(io, &damaged, offsets[10] + 100);
+    _ = try receiveScoped(alloc, io, owner, root, scope, 0, chunk, &cache, alloc, &manager);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var cursor = try cache.entry.?.frame.cursorAt(offsets[10], 10);

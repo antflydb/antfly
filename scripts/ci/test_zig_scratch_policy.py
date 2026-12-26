@@ -6450,3 +6450,32 @@ class DatabaseFilePolicy(unittest.TestCase):
         for module, calls in actual.items():
             with self.subTest(module=module):
                 self.assertEqual(calls, reviewed[module])
+
+    def test_rewrite_tail_inherits_target_mount_for_payload_and_directory(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        control = (ROOT / "antfly/src/storage/restore_owner.zig").read_text()
+        self.assertIn(
+            "storage_rewrite_tail_spool.receive(alloc,env.io,"
+            "target.core.primary_store_owner.storageMount(),",
+            function_flow(control, "executeResident"),
+        )
+        spool = (storage / "rewrite_tail_spool.zig").read_text()
+        receive = function_flow(spool, "receive")
+        self.assertIn("switch(mount.indexes())", receive)
+        self.assertIn(
+            ".scratch_only=>mount.journal()orelsereturnerror.LsmWalKeyRequired", receive
+        )
+        self.assertIn(".directory=>|key|key", receive)
+        write = function_flow(spool, "receiveScoped")
+        self.assertIn("Artifact.initScoped(alloc,io,file,owner,pin,", write)
+        self.assertIn("checkpoint.seal(alloc,&child,descriptor)", write)
+        self.assertIn("archive.appendFragment(chunk.data)", write)
+        self.assertNotIn("file.writePositional", write)
+        self.assertNotIn("file.readPositional", write)
+        reader = (storage / "retained_spool_view.zig").read_text()
+        self.assertIn(
+            "checkpoint.open(alloc,&child,encoded)", function_flow(reader, "open")
+        )
+        self.assertIn(
+            "self.archive.reader().readAt(", function_flow(reader, "readChunk")
+        )

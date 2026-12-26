@@ -678,7 +678,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 const cache = &target.rewrite_tail_cache;
                 try cache.mutex.lock(env.io);
                 defer cache.mutex.unlock(env.io);
-                const assembled = @import("antfly_local_sources").storage_rewrite_tail_spool.receive(alloc, env.io, env.cache_path, input.scope, progress.sequence, chunk, cache, target.alloc, target.core.index_manager.resource_manager) catch |err| {
+                const assembled = @import("antfly_local_sources").storage_rewrite_tail_spool.receive(alloc, env.io, target.core.primary_store_owner.storageMount(), env.cache_path, input.scope, progress.sequence, chunk, cache, target.alloc, target.core.index_manager.resource_manager) catch |err| {
                     if (err == error.RestoreSpoolCorrupt) {
                         try @import("antfly_local_sources").storage_rewrite_tail_spool.resetCorruptCopy(alloc, env.io, env.cache_path, input.scope, chunk.sequence, cache);
                         return error.StorageReadTemporarilyUnavailable;

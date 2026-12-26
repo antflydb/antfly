@@ -227,8 +227,8 @@ fn runRewrite(preserve_document: bool, using: bool, rename: bool, uuid_defaults:
         try std.testing.expectEqual(wire_frame.items.len, value.offset);
         if (wire_frame.items.len != 0) try std.testing.expectEqualSlices(u8, &frame_digest, &value.frame_digest);
         frame_digest = value.frame_digest;
-        const spooled = try @import("../../../rewrite_tail_spool.zig").receive(alloc, std.testing.io, spool_root, scope, start, value, &frame_cache, alloc, null);
-        const repeated = try @import("../../../rewrite_tail_spool.zig").receive(alloc, std.testing.io, spool_root, scope, start, value, &frame_cache, alloc, null);
+        const spooled = try @import("../../../rewrite_tail_spool.zig").receive(alloc, std.testing.io, target.core.primary_store_owner.storageMount(), spool_root, scope, start, value, &frame_cache, alloc, null);
+        const repeated = try @import("../../../rewrite_tail_spool.zig").receive(alloc, std.testing.io, target.core.primary_store_owner.storageMount(), spool_root, scope, start, value, &frame_cache, alloc, null);
         try std.testing.expectEqual(value.offset + value.data.len, spooled.next);
         try std.testing.expectEqual(spooled.next, repeated.next);
         try std.testing.expectEqual(if (spooled.next == value.total) spooled.next - 1 else spooled.next, try @import("../../../rewrite_tail_spool.zig").resumeOffset(alloc, std.testing.io, spool_root, scope, start));
