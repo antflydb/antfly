@@ -42,6 +42,7 @@ test_sql_schema_validation.py::test_distributed_sql_validation_receipts_survive_
 test_system_catalog.py::test_distributed_catalog_receipts_and_pagination[{engine}]
 test_system_catalog.py::test_distributed_catalog_renames_preserve_table_identity[{engine}]
 test_system_catalog.py::test_distributed_constraint_drop_rejection_preserves_durable_identity[False-{engine}]
+test_system_catalog.py::test_distributed_constraint_drop_rejection_preserves_durable_identity[True-{engine}]
 test_system_catalog.py::test_distributed_graph_and_saved_source_survive_cold_catalog[{engine}]
 test_system_catalog.py::test_distributed_graph_metric_actions_follow_identity_after_rename[{engine}]
 test_system_catalog.py::test_distributed_relational_rows_keep_scope_and_identity_after_rename[{engine}]

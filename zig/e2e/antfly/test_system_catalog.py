@@ -3003,7 +3003,8 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
     _assert_table_restore(backup_api, long_names=long_names)
 
 
-@both_replication_backends
+# Backup freezes require every voter to support protected snapshots.
+@_replication_backends(enroll_store_roots=True)
 @pytest.mark.parametrize("scoped", [False, True])
 def test_distributed_table_restore_preserves_destination_identity(
     three_by_three_backup_cluster, replicated_api, scoped

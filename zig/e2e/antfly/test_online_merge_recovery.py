@@ -3789,24 +3789,24 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             lambda: has_edge(cluster, session, table, target), timeout_s=45
         ), cluster.debug_logs()
 
+        # Recover the receiver's graph or the surviving DAG authority
+        # without the voter that owned it before the restart.
+        assert surviving_group is not None
+        owner = cluster.wait_for_group_work_owner(session, table, surviving_group)
+        excluded = cluster.data_node_ids[owner]
+        majority = len(cluster.data_node_ids) // 2 + 1
+        voters = tuple(
+            index
+            for index, node_id in enumerate(cluster.data_node_ids)
+            if node_id != excluded
+        )[:majority]
+        assert len(voters) == majority
+        cluster.restart_cold_majority(metadata=False, voters=voters)
+        assert wait_until(
+            lambda: has_edge(cluster, session, table, target, voters=voters),
+            timeout_s=60,
+        ), cluster.debug_logs()
         if dag:
-            # A cold majority must recover cycle state without the voter
-            # that held authority immediately before the restart.
-            assert surviving_group is not None
-            owner = cluster.wait_for_group_work_owner(session, table, surviving_group)
-            excluded = cluster.data_node_ids[owner]
-            majority = len(cluster.data_node_ids) // 2 + 1
-            voters = tuple(
-                index
-                for index, node_id in enumerate(cluster.data_node_ids)
-                if node_id != excluded
-            )[:majority]
-            assert len(voters) == majority
-            cluster.restart_cold_majority(metadata=False, voters=voters)
-            assert wait_until(
-                lambda: has_edge(cluster, session, table, target, voters=voters),
-                timeout_s=60,
-            ), cluster.debug_logs()
             response = session.post(
                 f"{cluster.data_api_urls[voters[0]]}/tables/{table}/batch",
                 json={"inserts": {target: {"neighbors": [source]}}},
