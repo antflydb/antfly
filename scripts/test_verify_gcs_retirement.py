@@ -70,6 +70,7 @@ def provider(monkeypatch):
             return {"items": recovery_buckets}
         assert path == BUCKET + "/o"
         assert params["prefix"] == "tenant/"
+        assert "customerEncryption" in params["fields"]
         assert ("versions" in params) != ("softDeleted" in params)
         if failed_modes.intersection(params):
             raise ValueError("listing unavailable")
@@ -196,6 +197,51 @@ def test_gcs_budget_spans_adc_and_listing_pages(
     else:
         assert budgets == [5, 4, 3, 2]
         assert [row["required_retiring_keys"] for row in report["copies"]] == [[OLD]]
+
+
+@pytest.mark.parametrize("state", ["live", "noncurrent", "soft_deleted"])
+@pytest.mark.parametrize("wrapper", ["omitted", "null", "customer", "conflicting"])
+def test_gcs_object_encryption_inventory(tmp_path, capsys, provider, state, wrapper):
+    inventory, versions, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    item = {"live": versions[1], "noncurrent": versions[0], "soft_deleted": soft[0]}[
+        state
+    ]
+    if wrapper != "conflicting":
+        del item["kmsKeyName"]
+    if wrapper == "null":
+        item["kmsKeyName"] = None
+    elif wrapper in ("customer", "conflicting"):
+        item["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
+
+    status, report = run_audit(tmp_path, capsys, inventory, OLD)
+    if wrapper == "omitted":
+        assert status == 0 and report["status"] == "verified_clear"
+        copy = next(row for row in report["copies"] if row["state"] == state)
+        assert copy["kms_key_name"] is None
+    else:
+        assert status == 2 and report["status"] == "unverified"
+        mode = "soft_deleted" if state == "soft_deleted" else "version"
+        assert mode + "_listing_failed" in report["incomplete_reasons"]
+
+
+@pytest.mark.parametrize("default", [None, "", False])
+def test_gcs_rejects_malformed_default_key(
+    tmp_path, capsys, provider, monkeypatch, default
+):
+    inventory, _, soft, *_ = provider
+    soft[0]["kmsKeyName"] = NEXT
+    request = gcp.metadata_client("fixture", compute=False)
+
+    def read(path, params, *, timeout):
+        row = request(path, params, timeout=timeout)
+        if path == BUCKET:
+            row["encryption"] = {"defaultKmsKeyName": default}
+        return row
+
+    monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: read)
+    status, report = run_audit(tmp_path, capsys, inventory, OLD)
+    assert status == 2 and report["status"] == "unverified"
 
 
 def test_paginated_versions_and_soft_delete_reconcile(tmp_path, capsys, provider):

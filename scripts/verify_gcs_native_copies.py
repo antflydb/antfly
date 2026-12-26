@@ -30,29 +30,24 @@ from recovery.spool import BLOCK, encrypted_spool
 from recovery.gcp import GoogleReader, pages
 from recovery.generations import scratch_identity
 from recovery.retirement_targets import NUMBER
+from recovery.gcs_inventory import OBJECT_ENCRYPTION_FIELDS, encryption_key
 from recovery.gcs_native import copy_summary, layout, require
 from recovery.authority import PinnedInventory
 from recovery.evidence import VerificationError, remaining_seconds
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
-OBJECT_FIELDS = (
-    "bucket,name,generation,metageneration,size,kmsKeyName,customerEncryption"
-)
+OBJECT_FIELDS = f"bucket,name,generation,metageneration,size,{OBJECT_ENCRYPTION_FIELDS}"
 
 
 def verify_metadata(row, bucket, name, pin):
-    require(
-        row["bucket"] == bucket
-        and row["name"] == name
-        and "customerEncryption" not in row
-    )
+    require(row["bucket"] == bucket and row["name"] == name)
     require(
         row["generation"] == pin["generation"]
         and row["metageneration"] == pin["metageneration"]
     )
     require(
         row["size"] == str(pin["size_bytes"])
-        and row.get("kmsKeyName") == pin["kms_key_name"]
+        and encryption_key(row) == pin["kms_key_name"]
     )
 
 

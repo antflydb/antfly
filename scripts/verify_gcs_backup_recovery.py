@@ -29,7 +29,11 @@ from recovery.drills import (
     VerificationError,
 )
 from recovery.gcp import GoogleReader
-from recovery.gcs_inventory import generation_state
+from recovery.gcs_inventory import (
+    OBJECT_ENCRYPTION_FIELDS,
+    encryption_key,
+    generation_state,
+)
 from recovery.retirement_targets import KMS_KEY, NUMBER
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
@@ -75,10 +79,13 @@ def verify(args):
     selector = {"generation": args.generation, "ifGenerationMatch": args.generation}
     metadata_query = {
         **selector,
-        "fields": "bucket,name,generation,metageneration,size,kmsKeyName,timeDeleted,softDeleteTime,restoreToken",
+        "fields": (
+            f"bucket,name,generation,metageneration,size,{OBJECT_ENCRYPTION_FIELDS},"
+            "timeDeleted,softDeleteTime,restoreToken"
+        ),
     }
     obj = meta(path, metadata_query)
-    key = obj.get("kmsKeyName")
+    key = encryption_key(obj)
     if (
         obj["bucket"] != args.bucket
         or obj["name"] != args.object
@@ -87,8 +94,7 @@ def verify(args):
         or obj["generation"] != args.generation
         or obj["size"] != str(args.archive_size)
         or not NUMBER.fullmatch(obj["metageneration"])
-        or not isinstance(key, str)
-        or not KMS_KEY.fullmatch(key)
+        or key is None
         or args.kms_key not in (key, key.split("/cryptoKeyVersions/", 1)[0])
     ):
         raise VerificationError(

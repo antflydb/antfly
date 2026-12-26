@@ -19,10 +19,29 @@ import re
 from datetime import datetime
 
 from .object_inventory import generation_key, valid_object_text
-from .retirement_targets import NUMBER
+from .retirement_targets import KMS_KEY, NUMBER
 
 
 SCOPE = ("project_number", "bucket", "prefix")
+
+
+# Use the same partial response in generation listings and direct object GETs.
+# Omitting customerEncryption would make customer-supplied keys indistinguishable
+# from provider-managed encryption when no Cloud KMS resource is present.
+OBJECT_ENCRYPTION_FIELDS = "kmsKeyName,customerEncryption"
+
+
+def encryption_key(metadata, *, bucket_default=False):
+    """Only an absent key field can describe a resource without a KMS pin."""
+    if not isinstance(metadata, dict) or "customerEncryption" in metadata:
+        raise ValueError("unsupported GCS encryption metadata")
+    field = "defaultKmsKeyName" if bucket_default else "kmsKeyName"
+    if field not in metadata:
+        return None
+    key = metadata[field]
+    if not isinstance(key, str) or not KMS_KEY.fullmatch(key):
+        raise ValueError("invalid GCS encryption key")
+    return key
 
 
 def _deletion_time(value):

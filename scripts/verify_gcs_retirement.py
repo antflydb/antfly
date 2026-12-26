@@ -26,7 +26,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from recovery.gcs_inventory import (
+    OBJECT_ENCRYPTION_FIELDS,
     SCOPE,
+    encryption_key,
     generation_state,
     identity,
     inventory_copies,
@@ -42,7 +44,10 @@ from recovery.authority import PinnedInventory
 from recovery.gcp import GoogleReader, pages
 from recovery.evidence import VerificationError, audit_timestamp
 
-COPY_FIELDS = "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,restoreToken,kmsKeyName),nextPageToken"
+COPY_FIELDS = (
+    "items(bucket,name,generation,metageneration,size,timeDeleted,softDeleteTime,"
+    f"restoreToken,{OBJECT_ENCRYPTION_FIELDS}),nextPageToken"
+)
 
 
 def key_dependencies(key, retiring, *, bucket_default=False):
@@ -65,7 +70,7 @@ def scan_objects(get, path, inventory, targets, soft_deleted):
             "generation": item["generation"],
             **lifecycle,
             "restore_token": item.get("restoreToken"),
-            "kms_key_name": item.get("kmsKeyName"),
+            "kms_key_name": encryption_key(item),
         }
         # Retain the metadata revision for independently pinned restore
         # reports. A metadata-only audit can still account for a soft-deleted
@@ -124,7 +129,7 @@ def audit(get, inventory, retiring, report):
     before = read_bucket()
     report["bucket_created_at"] = before["timeCreated"]
     report["bucket_metageneration"] = before["metageneration"]
-    default_key = before.get("encryption", {}).get("defaultKmsKeyName")
+    default_key = encryption_key(before.get("encryption", {}), bucket_default=True)
     # The current default names a key resource for future writes. Exact
     # historical object versions have to come from the objects themselves.
     matched, unresolved_default = targets.cloud(default_key, bucket_default=True)

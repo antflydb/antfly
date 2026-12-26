@@ -113,6 +113,8 @@ def provider(monkeypatch):
     def get(path, params, *, timeout):
         if path in ("/storage/v1/b", BUCKET + "/o"):
             return storage.listing(path, params)
+        if path != BUCKET:
+            assert "customerEncryption" in params["fields"]
         return storage.metadata(path, params, timeout=timeout)
 
     monkeypatch.setattr(gcp, "metadata_client", lambda token, *, compute: get)
@@ -492,6 +494,7 @@ def test_gcs_rechecks_object_after_scratch_cleanup(
         "soft-deleted",
         "restore-token",
         "invalid-deleted",
+        "customer",
         "overlong",
         "truncated",
         "changed",
@@ -508,6 +511,8 @@ def test_invalid_gcs_media_never_reaches_archive_restore(
         provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
     elif fault == "restore-token":
         provider.changes = {"restoreToken": "soft-deleted"}
+    elif fault == "customer":
+        provider.changes = {"customerEncryption": {"encryptionAlgorithm": "AES256"}}
     elif fault == "invalid-deleted":
         provider.changes = {"softDeleteTime": False}
     elif fault == "key":

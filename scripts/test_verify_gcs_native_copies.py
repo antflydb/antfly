@@ -112,6 +112,7 @@ def fixture(fault, rows=None, backup_id="native-4"):
         "stale",
         "rotated",
         "customer",
+        "null_key",
         "fingerprint",
         "record",
         "wrong_zip",
@@ -193,6 +194,7 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                     else "604800"
                 },
             )
+        assert "customerEncryption" in params["fields"]
         if path == root + "/o":
             assert params["prefix"] == prefix
             if "pageToken" not in params:
@@ -213,6 +215,8 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                 obj["metageneration"] = "42"
             if fault == "rotated":
                 obj["kmsKeyName"] = pins[prefix + first]["kms_key_name"]
+            if fault == "null_key":
+                obj["kmsKeyName"] = None
             if fault == "customer":
                 obj["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
             return {"items": [obj, *(meta(prefix + name) for name in remaining)]}
