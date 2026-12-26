@@ -423,6 +423,15 @@ Exact grep covers the indexed view only.
 
 ## Federated ranked retrieval
 
+For a self-hosted database that supports scoped published full-text reads,
+set `"require_published_text": true` in the top level of the profile used
+by `antfly-source serve`. Each full-text search then sends one scoped query
+and requires matching index configuration, read revision and freshness
+evidence for every reported shard. Missing evidence fails the request.
+Changing this setting requires fresh discovery. Existing profiles retain
+compatibility checks. The setting leaves semantic queries, explicit
+snapshots and live providers unchanged.
+
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
 `federated_search`. On the authenticated source service mount, page through
 `GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the

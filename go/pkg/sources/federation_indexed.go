@@ -34,6 +34,16 @@ func (b localManagement) Federation() management.RankedService {
 	return Federation{Models: b.sourceModels, Scope: "standalone-admin", Resolve: b.rankedTargets}
 }
 
+// Require evidence on every native response. Include the policy in
+// discovery so changing it invalidates outstanding catalog revisions.
+func (p Profile) indexedTarget(rec CatalogRecord, client IndexedSearchClient, fence string) SearchTarget {
+	if p.RequirePublishedText {
+		client = PublishedTextClient{IndexedSearchClient: client}
+		fence += ":published-text"
+	}
+	return IndexedTarget(rec, client, fence)
+}
+
 func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, error) {
 	s := b.s
 	s.mu.Lock()
@@ -88,7 +98,7 @@ func (b localManagement) rankedTargets(ctx context.Context) ([]SearchTarget, err
 		}
 		if err == nil && identity != "" && rec.Source.ID == v.ID && rec.Source.Table == v.Table && rec.Provider == conn.Provider &&
 			loadJSON(filepath.Join(s.runnerPath(), v.ID+".publication.json"), &receipt, 1<<20) == nil && receipt.Endpoint == p.Endpoint && receipt.SourceID == v.ID && receipt.Table == v.Table && receipt.Identity == identity && receipt.Revision == rec.PublishedRevision {
-			t = IndexedTarget(rec, publisher, t.Fence+":"+identity)
+			t = p.indexedTarget(rec, publisher, t.Fence+":"+identity)
 			if s.hybridView != nil {
 				live, key, e := s.hybridView(ctx, t.Source)
 				if e != nil {

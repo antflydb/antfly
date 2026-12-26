@@ -633,7 +633,7 @@ func TestGrepafDistributedPublishedRead(t *testing.T) {
 		}}})
 	}))
 	defer native.Close()
-	target := IndexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), PublishedTextClient{&Publisher{Endpoint: native.URL}}, "policy")
+	target := (Profile{RequirePublishedText: true}).indexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), &Publisher{Endpoint: native.URL}, "policy")
 	svc := &Service{token: strings.Repeat("s", 32)}
 	backend := rankedHTTPFixture{localManagement{svc}, Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) {
 		if revoked.Load() {
@@ -741,4 +741,35 @@ func TestViewerRevocationAtFederatedDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStandalonePublishedTextPolicy(t *testing.T) {
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	rec := NewCatalogRecord(b, "google_workspace", "r1", Permissions{})
+	var calls atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` {
+			http.Error(w, "expected published read", 400)
+			return
+		}
+		// Older servers may ignore the requested mode and return valid hits.
+		_, _ = w.Write([]byte(`{"status":200,"hits":{"hits":[]}}`))
+	}))
+	defer native.Close()
+	client := &Publisher{Endpoint: native.URL}
+	var profile Profile
+	require.NoError(t, decodeJSONExact([]byte(`{"require_published_text":true}`), &profile))
+	strict := cloneProfile(profile).indexedTarget(rec, client, "policy")
+	compatible := (Profile{}).indexedTarget(rec, client, "policy")
+	require.NotEqual(t, compatible.Fence, strict.Fence)
+	require.Same(t, client, compatible.Provider.(indexedProvider).client)
+	raw, err := SearchIndexed(t.Context(), strict.Provider.(indexedProvider).client, b, SearchRequest{Mode: "full_text", Text: "replication"})
+	require.ErrorContains(t, err, "published read evidence")
+	require.Empty(t, raw)
+	require.Equal(t, int32(1), calls.Load())
 }
